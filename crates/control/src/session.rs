@@ -1039,6 +1039,8 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         }
         call::Answer::Stream { index } => Answer::Stream(index),
         call::Answer::OpenPage {} => Answer::OpenPage,
+        call::Answer::FindPlugin {} => Answer::FindPlugin,
+        call::Answer::BackToStreams {} => Answer::BackToStreams,
         call::Answer::Found {} => Answer::Found,
         call::Answer::Install {} => Answer::Install,
         call::Answer::SkipInstall {} => Answer::SkipInstall,

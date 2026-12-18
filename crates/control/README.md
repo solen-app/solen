@@ -103,15 +103,17 @@ solen --control-port 0    # 0 为由系统分配端口
 | `web-quality` | `{ kind: "web", choice, folder?, name? }`：`choices` 的下标 |
 | `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder?, name? }` |
 | `confirm`（有 `file`） | `{ kind: "file", folder?, name? }` |
-| `streams` | `{ kind: "stream", index }`，或 `{ kind: "open-page" }` |
+| `streams` | `{ kind: "stream", index }`、`{ kind: "open-page" }` 或 `{ kind: "find-plugin" }` |
 | `browsing` | `{ kind: "found" }` |
-| `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，改为在应用的网页中找视频流 |
-| `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`：不登录，任务失败 |
+| `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，已有候选时返回选片，否则在应用的网页中找视频流 |
+| `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`。已有视频候选时跳过登录会返回选片，否则任务失败 |
 | `page`（其余） | 在应用的网页中操作，不用回答 |
 | `duplicate` | `{ kind: "duplicate", mode: "auto-number" \| "overwrite" \| "rename", name? }`（`offer` 含 `folder`、`name`、`suggested`、`canOverwrite`；`mode: "rename"` 时 `name` 必填） |
 | `account-required` | 在桌面应用的插件原生登录界面完成授权，不经 `tasks.choose` 提交认证输入（`offer` 仅含非敏感插件与等待目标摘要 `{ plugin, name, name_i18n, version, reason, target, message, notice }`，不广播 `login` 交互视图或二维码原文） |
 
-`streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
+每个视频候选包含 `source`（`browser`、`page`、`plugin`）、`plugin`（插件编号或 null）、`url`（仅源站和路径）、`label`（标题或画质线索）和 `kind`。详情位于同名字段 `hls`、`file`（url、name、length、acceptsRanges、contentType）或 `web`（title、choices、preferred）。探测失败时 kind 为 null，reason 为 unavailable，不能选用。
+
+`find-plugin` 查询来源页的插件，安装与登录仍需单独回答。`web-quality` 也可回答 `open-page`。补充来源时 `found` 将结果追加到原任务，按列表下标明确选用。在浏览、账号授权、画质或下载确认阶段有原候选时可回答 `back-to-streams`。未定稿的候选仅在本次运行中有效。
 
 `variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。
 

@@ -8,12 +8,14 @@ use super::Stream;
 pub const MIN_AUTO_ADOPT_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 /// 网页里找到并探测成功的视频流内容。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StreamMedia {
     /// HLS 播放列表
     Hls(Box<Probe>),
     /// 视频直链文件
     File(Box<FileInfo>),
+    /// 同一插件媒体的格式集合，保留解析时的来源与账号。
+    Web(std::sync::Arc<crate::Resolved>),
 }
 
 impl StreamMedia {
@@ -22,6 +24,7 @@ impl StreamMedia {
     pub fn auto_adoptable(&self) -> bool {
         match self {
             StreamMedia::Hls(_) => true,
+            StreamMedia::Web(_) => false,
             StreamMedia::File(info) => info
                 .length
                 .is_some_and(|length| length >= MIN_AUTO_ADOPT_FILE_BYTES),
@@ -30,7 +33,7 @@ impl StreamMedia {
 }
 
 /// 一条流在后台探测到哪一步。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Check {
     Waiting,
     Running,
@@ -49,9 +52,9 @@ pub enum Check {
 }
 
 /// 找到的一条流。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Found {
-    /// 去掉低延迟直播的刷新参数（`_HLS_` 起头的查询参数）与片段的地址：同一个框架报来的、它相同的算一条流
+    /// 去掉低延迟直播的刷新参数与片段的地址：同一个框架报来的、它相同的算一条流
     pub key: String,
     /// 最近一次报来的地址；探测中与探测成了的不再换
     pub url: Url,
@@ -106,47 +109,33 @@ impl Found {
     /// `other` 与它是同一条流：同一个框架报的（网页引擎认不出框架时都算同一个），地址只差低延迟直播的刷新参数。别的
     /// 框架报的另算一条，不能顶替这一条。
     pub fn same(&self, other: &Found) -> bool {
-        self.key == other.key && self.frame == other.frame
+        self.key == other.key && self.frame == other.frame && self.top == other.top
     }
 
-    /// `other` 是它列着的一个播放列表（见 [`Check::Ready`]）：同一条流的一档或一条音轨。按源站与路径认，不看查询参数
-    /// （签名每取一次主播放列表就换）；主播放列表常与它的各档同一路径、只差参数，所以 `other` 探测完、不是主播放列表的
-    /// 才算。几个视频用同一个接口、靠参数区分时（`id=1`），主播放列表与它那一档都带着的参数，`other` 也得带着。
-    ///
-    /// 简化：只有各档带着视频的编号、主播放列表的地址里没有时，同一路径上另一个视频的一档也会算进来；遇到这样的网站时，
-    /// 再按各档之间不变的参数区分。
+    /// 同一文档、同一框架内，只有清单明确列出的地址才是它的一档。签名变化与内容编号变化无法区分。
     fn lists(&self, other: &Found) -> bool {
-        let media = match &other.check {
-            Check::Ready {
-                media: StreamMedia::Hls(probe),
-                ..
-            } => probe.master.is_none(),
-            Check::Failed { .. } => true,
-            Check::Ready {
-                media: StreamMedia::File(_),
-                ..
-            }
-            | Check::Waiting
-            | Check::Running => false,
-        };
         let Check::Ready {
             media: StreamMedia::Hls(_),
             parts,
-            ..
+            headers,
         } = &self.check
         else {
             return false;
         };
-        media
-            && parts.iter().any(|part| {
-                part.origin() == other.url.origin()
-                    && part.path() == other.url.path()
-                    && self
-                        .url
-                        .query_pairs()
-                        .filter(|own| part.query_pairs().any(|pair| pair == *own))
-                        .all(|shared| other.url.query_pairs().any(|pair| pair == shared))
-            })
+        self.frame == other.frame
+            && self.top == other.top
+            && match &other.check {
+                Check::Ready {
+                    media: StreamMedia::Hls(probe),
+                    headers: other_headers,
+                    ..
+                } => probe.master.is_none() && other_headers == headers,
+                Check::Failed { .. } => true,
+                _ => false,
+            }
+            && parts
+                .iter()
+                .any(|part| key(part) == other.key && self.key != other.key)
     }
 
     /// 同一条流（[`Found::same`]）又报来了：还没探测或没成的换成新报来的地址与来历，没成的重新排队；探测中与探测成了
@@ -181,22 +170,24 @@ pub(crate) fn drop_parts(found: &mut Vec<Found>) {
     for later in 1..found.len() {
         let Check::Ready {
             media: StreamMedia::File(later_info),
+            headers: later_headers,
             ..
         } = &found[later].check
         else {
             continue;
         };
-        let later_url = later_info.url.clone();
         let later_frame = found[later].frame.clone();
         if let Some(earlier) = (0..later).find(|&idx| {
             !duplicate[idx]
                 && found[idx].frame == later_frame
+                && found[idx].top == found[later].top
                 && matches!(
                     &found[idx].check,
                     Check::Ready {
                         media: StreamMedia::File(info),
+                        headers,
                         ..
-                    } if info.url == later_url
+                    } if info == later_info && headers == later_headers
                 )
         }) {
             if found[earlier].label.is_none() {
@@ -209,23 +200,22 @@ pub(crate) fn drop_parts(found: &mut Vec<Found>) {
     found.retain(|_| !duplicate.next().expect("与 found 一一对应"));
 }
 
-/// 低延迟直播（RFC 8216bis 6.2.5）每次刷新都换的查询参数：`_HLS_msn`、`_HLS_part`、`_HLS_skip` 等，都以 `_HLS_` 起头。
-const REFRESH_PARAMETER: &str = "_HLS_";
-
-/// 地址去掉低延迟直播的刷新参数（见 [`REFRESH_PARAMETER`]）、片段；协议、主机、端口、路径与别的参数都留着（同一个
+/// 地址去掉低延迟直播的刷新参数、片段；协议、主机、端口、路径与别的参数都留着（同一个
 /// 接口常只靠参数区分不同的视频）。
 fn key(url: &Url) -> String {
     let mut key = url.clone();
     key.set_fragment(None);
-    let kept: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(name, _)| !name.starts_with(REFRESH_PARAMETER))
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect();
-    if kept.is_empty() {
-        key.set_query(None);
-    } else {
-        key.query_pairs_mut().clear().extend_pairs(kept);
+    if let Some(query) = url.query() {
+        let kept = query
+            .split('&')
+            .filter(|pair| {
+                !matches!(
+                    pair.split('=').next(),
+                    Some("_HLS_msn" | "_HLS_part" | "_HLS_skip")
+                )
+            })
+            .collect::<Vec<_>>();
+        key.set_query((!kept.is_empty()).then(|| kept.join("&")).as_deref());
     }
     key.into()
 }
@@ -244,7 +234,7 @@ mod tests {
         })
     }
 
-    /// 播放器取了主播放列表之后再取选中的那一档：只算一条流。签名每次都换；没探测完的不去掉。
+    /// 播放器取了主播放列表之后再取选中的那一档：只算一条流。签名不一致、跨框架或没探测完的不去掉。
     #[test]
     fn playlists_listed_by_a_master_are_part_of_it() {
         let ready = |text, parts: &[&str]| {
@@ -264,19 +254,29 @@ mod tests {
             "https://cdn.example/v/master.m3u8",
             &["https://cdn.example/v/720.m3u8?sign=1"],
         );
-        let part = ready("https://cdn.example/v/720.m3u8?sign=2", &[]);
+        let part = ready("https://cdn.example/v/720.m3u8?sign=1", &[]);
+        let mut framed = part.clone();
+        framed.frame = Some(Url::parse("https://embed.example/").unwrap());
+        let another = ready("https://cdn.example/v/720.m3u8?sign=2", &[]);
         let waiting = found("https://cdn.example/v/720.m3u8?sign=2");
         let other = ready("https://cdn.example/w/720.m3u8", &[]);
-        let mut all = vec![part, master.clone(), waiting.clone(), other.clone()];
+        let mut all = vec![
+            part,
+            master.clone(),
+            waiting.clone(),
+            other.clone(),
+            framed.clone(),
+            another.clone(),
+        ];
         drop_parts(&mut all);
-        assert_eq!(all, [master, waiting, other]);
+        assert_eq!(all, [master, waiting, other, framed, another]);
 
         // 同一个接口靠参数区分视频：另一个视频不是它的一档
         let master = ready(
             "https://cdn.example/master.php?id=1",
             &["https://cdn.example/media.php?id=1&res=720&sign=1"],
         );
-        let part = ready("https://cdn.example/media.php?id=1&res=720&sign=2", &[]);
+        let part = ready("https://cdn.example/media.php?id=1&res=720&sign=1", &[]);
         let other = ready("https://cdn.example/media.php?id=2&res=720&sign=3", &[]);
         let mut all = vec![master.clone(), part, other.clone()];
         drop_parts(&mut all);

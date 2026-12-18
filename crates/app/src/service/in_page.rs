@@ -114,6 +114,9 @@ impl Shared {
         failure: Failure,
         browsing: bool,
     ) -> Result<Next, Stop> {
+        if !browsing && self.saved_videos(flow.id).is_some() {
+            return Err(Stop::Failed(failure));
+        }
         let Some((host, pace)) = self.pages.host() else {
             return Err(Stop::Failed(Failure {
                 kind: failure.kind,
@@ -162,7 +165,16 @@ impl Shared {
             Left::Away { .. } => unreachable!("宿主关掉网页的在上面排回去了"),
             Left::Adopted(adopted) => {
                 let Adopted { media, origin } = *adopted;
-                self.adopt_stream(flow, task, media, origin, folder, settings)
+                let next =
+                    self.adopt_stream(flow, task, media.clone(), origin.clone(), folder, settings)?;
+                if matches!(next, Next::Ask(_)) {
+                    let mut choices = Asked::plain(Offer::Streams(Vec::new()));
+                    choices.push_video(super::StreamSource::Page, origin, Ok(media), None, None);
+                    let _store = lock(&self.store);
+                    self.live(flow)?;
+                    lock(&self.video_choices).insert(flow.id, choices);
+                }
+                Ok(next)
             }
             Left::Streams(found, title) => Ok(Next::ask(Asked::streams(found, title.as_deref()))),
             Left::Document(document) => {
@@ -388,6 +400,11 @@ impl Shared {
             // 取到的不是网页，没有网页的标题：任务由地址取名
             title: None,
         };
+        if let Some(previous) = self.saved_videos(flow.id) {
+            return self
+                .supplement_video(settings, previous, super::StreamSource::Page, origin)
+                .await;
+        }
         let mut source = Source::new(task.spec.url.clone());
         source.http.headers = headers;
         source.http.proxy = settings.proxy.clone();
@@ -753,9 +770,19 @@ impl Watch<'_> {
         let engine = self.shared.engine.clone();
         let proxy = self.settings.proxy.clone();
         let preference = crate::preference::probe_preference(self.settings);
-        let own = self
+        let mut own = self
             .shared
             .effective_headers(self.task.id, &self.task.spec.headers);
+        let origin = self.task.spec.url.origin();
+        if stream.url.origin() != origin
+            || stream
+                .frame
+                .as_ref()
+                .is_none_or(|frame| frame.origin() != origin)
+            || stream.top.as_ref().is_none_or(|top| top.origin() != origin)
+        {
+            own.retain(|(name, _)| !crate::browser::is_sensitive_header_name(name));
+        }
         self.probing = Some(Box::pin(async move {
             let cookies = within_cookie_timeout(cookies).await;
             check(&engine, proxy, preference, &stream, cookies, &own).await

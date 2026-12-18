@@ -1,4 +1,4 @@
-import { formatBytes, formatDuration } from "../shared/media.js";
+import { canChooseVideo, formatBytes, formatDuration } from "../shared/media.js";
 import { api } from "../shared/native.js";
 
 function msg(key, substitutions) {
@@ -37,6 +37,7 @@ const elMediaBatchBar = document.getElementById("media-batch-bar");
 const elChkSelectAll = document.getElementById("chk-select-all");
 const elSelectAllText = document.getElementById("select-all-text");
 const elSelectedCount = document.getElementById("selected-count");
+const elBtnChooseVideo = document.getElementById("btn-choose-video");
 const elBtnDownloadSelected = document.getElementById("btn-download-selected");
 const elMediaList = document.getElementById("media-list");
 const elMediaEmpty = document.getElementById("media-empty");
@@ -49,6 +50,7 @@ const selectedUrls = new Set();
 let currentState = null;
 
 function initStaticText() {
+  elBtnChooseVideo.textContent = msg("btnChooseVideo");
   elRefresh.textContent = msg("btnRefresh");
   elSettings.textContent = msg("btnOpenApp");
   elMediaHeading.textContent = msg("sectionMedia");
@@ -95,6 +97,10 @@ function syncBatchBar() {
       count += 1;
     }
   }
+  elBtnChooseVideo.classList.toggle("hidden", !currentState.host?.chooseVideo ||
+    currentState.drmDetected || !downloadable.some(canChooseVideo));
+  elBtnChooseVideo.disabled = !count || !currentState.host?.appRunning ||
+    downloadable.some((item) => selectedUrls.has(item.url) && !canChooseVideo(item));
   elChkSelectAll.checked = count > 0 && count === totalDownloadable;
   elChkSelectAll.indeterminate = count > 0 && count < totalDownloadable;
   elSelectedCount.textContent = msg("selectedCount", [String(count)]);
@@ -195,7 +201,7 @@ function renderMedia(state) {
 
     const name = document.createElement("div");
     name.className = "media-name";
-    name.textContent = item.filename || item.url;
+    name.textContent = item.title || item.filename || item.url;
     name.title = item.url;
     info.appendChild(name);
 
@@ -297,6 +303,25 @@ elChkSelectAll.addEventListener("change", () => {
   }
   if (currentState) {
     renderMedia(currentState);
+  }
+});
+
+elBtnChooseVideo.addEventListener("click", async () => {
+  elBtnChooseVideo.disabled = true;
+  try {
+    const res = await sendBg({
+      type: "popup_choose_video",
+      urls: [...selectedUrls],
+      tabId: currentState.tab.id,
+      pageUrl: currentState.tab.url,
+    });
+    if (!res?.ok || !res.accepted) throw new Error(res?.message || msg("errRequestFailed"));
+    selectedUrls.clear();
+    renderMedia(currentState);
+    showFeedback(msg("overlaySent"), true);
+  } catch (err) {
+    showFeedback(msg("sendFailed", [err instanceof Error ? err.message : String(err)]));
+    syncBatchBar();
   }
 });
 

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 def test_verify_extension_matches_rust_and_locales() -> None:
     info = browser_ext.verify_extension()
-    assert info["version"] == "0.7.4"
+    assert info["version"] == "0.7.5"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"
     assert info["native_host"] == "org.solenapp.solen"

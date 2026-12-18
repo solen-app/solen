@@ -75,6 +75,11 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
                             });
                         });
                     }
+                    crate::native_messaging::BrowserUiAction::SelectVideo(id) => {
+                        let _ = window.update(cx, |_, window, cx| {
+                            shell.update(cx, |shell, cx| shell.show_browser_video(id, window, cx));
+                        });
+                    }
                     crate::native_messaging::BrowserUiAction::SelectBatch(batch_id) => {
                         let _ = window.update(cx, |_, window, cx| {
                             shell.update(cx, |shell, cx| {

@@ -124,6 +124,9 @@
       "count": { "content": "$1" }
     }
   },
+  "btnChooseVideo": {
+    "message": "在 Solen 选片"
+  },
   "btnDownloadSelected": {
     "message": "下载已选（$COUNT$）",
     "placeholders": {

@@ -31,7 +31,9 @@ import {
   utf8JsonByteLength,
 } from "./shared/batch.js";
 import {
+  canChooseVideo,
   classifyMediaResource,
+  formatDuration,
   formatDrmSystem,
   inspectDashManifest,
   inspectHlsManifest,
@@ -275,7 +277,7 @@ async function syncHostAndRules() {
       throw new Error(reply.message || i18nMsg("errRequestFailed", "Invalid host reply"));
     }
     appRunning = reply.appRunning;
-    return { reachable: true, appRunning, hostVersion: reply.hostVersion, rules: reply.rules };
+    return { reachable: true, appRunning, hostVersion: reply.hostVersion, rules: reply.rules, chooseVideo: reply.chooseVideo === true };
   } catch (err) {
     appRunning = false;
     return { reachable: false, appRunning, lastError: err instanceof Error ? err.message : String(err) };
@@ -351,10 +353,15 @@ function recordMediaItem(tabId, rawItem) {
   const downloadable = rawItem.downloadable ?? existing?.downloadable ?? true;
   const merged = {
     url: rawItem.url,
+    // 多个框架报告同址时不能据此折叠另一个框架的子清单。
+    frameId: existing && rawItem.frameId !== undefined && existing.frameId !== rawItem.frameId
+      ? null : (rawItem.frameId ?? existing?.frameId ?? null),
+    nonGet: Boolean(existing?.nonGet || rawItem.nonGet),
     format: rawItem.format || existing?.format || "MEDIA",
     filename: rawItem.filename || existing?.filename || deriveNameFromUrl(rawItem.url),
     sizeBytes: rawItem.sizeBytes ?? existing?.sizeBytes ?? null,
     durationSec: rawItem.durationSec ?? existing?.durationSec ?? null,
+    title: rawItem.title || existing?.title || null,
     quality: rawItem.quality || existing?.quality || null,
     width: rawItem.width ?? existing?.width ?? null,
     height: rawItem.height ?? existing?.height ?? null,
@@ -759,16 +766,53 @@ async function getActiveTabSafe() {
   }
 }
 
+async function chooseVideo(msg) {
+  const tab = await getActiveTabSafe();
+  const bucket = tabMedia.get(msg.tabId);
+  const invalid = () => new Error(i18nMsg("errNoDownloadableMedia", "No downloadable media items selected"));
+  if (!tab || tab.id !== msg.tabId || tab.url !== msg.pageUrl || !bucket ||
+      bucket.pageUrl !== tab.url || bucket.drmDetected || !Array.isArray(msg.urls) || !msg.urls.length) {
+    throw invalid();
+  }
+  const selected = filterSelectableMediaItems([...bucket.items.values()], msg.urls);
+  if (selected.length !== msg.urls.length || !selected.every(canChooseVideo)) throw invalid();
+  const incognito = Boolean(tab.incognito || bucket.incognito);
+  const store = await resolveCookieStoreId(tab.id, incognito, tab.cookieStoreId);
+  const origin = new URL(tab.url).origin;
+  const items = await Promise.all(selected.map(async (item) => {
+    if (item.pageUrl !== tab.url) throw invalid();
+    const { url, frameId, drm, downloadable } = item;
+    const headers = new URL(url).origin === origin && frameId === 0
+      ? await collectHeaders(url, origin + "/", store, incognito, { strictSameSiteCookies: true })
+      : buildTargetHeaders({ targetUrl: url, userAgent: navigator.userAgent });
+    const label = item.title || (["HLS", "DASH"].includes(item.format) ? null :
+      [item.quality, formatDuration(item.durationSec)].filter(Boolean).join(" · ") || null);
+    return { url, frameId, headers, label, drm, downloadable };
+  }));
+  const current = await getActiveTabSafe();
+  if (current?.id !== tab.id || current.url !== tab.url || tabMedia.get(tab.id) !== bucket ||
+      bucket.drmDetected || !selected.every((item) => canChooseVideo(bucket.items.get(item.url) ?? {}))) {
+    throw invalid();
+  }
+  const payload = { pageUrl: tab.url, incognito, items };
+  if (utf8JsonByteLength(payload) > MAX_BATCH_FRAME_BYTES) {
+    throw new Error(i18nMsg("errBatchTooLarge", "Select fewer videos and retry."));
+  }
+  return bridge.request("choose_video", payload, 10_000);
+}
+
 async function inspectManifestForTab(tabId, url, format, incognito) {
   // 私密窗口不额外发起持久化侧探测，仅使用已有响应/EME 信号
   if (incognito || (format !== "HLS" && format !== "DASH")) {
     return;
   }
+  const bucket = tabMedia.get(tabId);
   try {
     const resp = await fetch(url, { method: "GET", credentials: "include" });
     if (!resp.ok) return;
     const text = await resp.text();
     if (text.length > 512 * 1024) return;
+    if (bucket !== tabMedia.get(tabId) || !bucket?.items.has(url)) return;
     const parsed = format === "HLS" ? inspectHlsManifest(text) : inspectDashManifest(text);
     recordMediaItem(tabId, {
       url,
@@ -905,9 +949,13 @@ if (api.webRequest) {
       if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) return;
       const classified = classifyMediaResource(details.url, contentType);
       if (!classified) return;
+      const bucket = getTabMediaBucket(details.tabId);
       void (async () => {
         const ctx = await resolveTabContext(details.tabId);
+        if (tabMedia.get(details.tabId) !== bucket || !ctx.pageUrl) return;
         recordMediaItem(details.tabId, {
+          frameId: details.frameId >= 0 ? details.frameId : null,
+          nonGet: details.method !== "GET",
           url: details.url,
           format: classified.format,
           downloadable: classified.downloadable,
@@ -939,10 +987,10 @@ if (api.tabs) {
     void maybeClearSessionOverlayOverrides(tabId);
   });
   api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.status === "loading" && changeInfo.url) {
+    if (changeInfo.status === "loading" || changeInfo.url) {
       tabMedia.delete(tabId);
       tabLastFeedback.delete(tabId);
-      getTabMediaBucket(tabId, changeInfo.url, Boolean(tab?.incognito));
+      getTabMediaBucket(tabId, changeInfo.url || tab.url, Boolean(tab?.incognito));
     }
   });
 }
@@ -986,9 +1034,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (classified) {
         recordMediaItem(tabId, {
           url: entry.url,
+          frameId: sender.frameId,
+          drm: entry.drm,
           format: classified.format,
           downloadable: classified.downloadable,
-          quality: entry.quality || null,
+          title: entry.title,
+          quality: ["HLS", "DASH"].includes(classified.format) ? null : entry.quality,
           width: entry.width ?? null,
           height: entry.height ?? null,
           durationSec: entry.durationSec || null,
@@ -1220,6 +1271,17 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       }
     })();
+    return true;
+  }
+
+  if (msg.type === "popup_choose_video") {
+    if (sender.id !== api.runtime.id || sender.url !== api.runtime.getURL("popup/popup.html")) {
+      sendResponse({ ok: false, accepted: false, code: "invalid-caller" });
+      return false;
+    }
+    chooseVideo(msg).then(sendResponse, (err) => sendResponse({
+      ok: false, accepted: false, message: err instanceof Error ? err.message : String(err),
+    }));
     return true;
   }
 

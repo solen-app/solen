@@ -187,14 +187,25 @@ impl Shell {
         } = scene;
         let output = self.outputs.get(&row.task.id);
         let editing = output.is_some_and(|d| !d.picks.cloud);
-        if editing && output.is_some_and(|d| !d.ready()) {
-            for act in &mut acts {
-                if let stage::Act::Start { ready, .. } = act {
+        let compact_actions = layout.right - layout.left < 700. && acts.len() >= 4;
+        for act in &mut acts {
+            if let stage::Act::Start { ready, detail, .. } = act {
+                if editing && output.is_some_and(|d| !d.ready()) {
                     *ready = false;
+                }
+                if compact_actions {
+                    *detail = None;
                 }
             }
         }
-        let layout = if editing {
+        let choosing_stream = matches!(
+            &choosing,
+            Some(Choosing {
+                options: Options::Streams(_),
+                ..
+            })
+        );
+        let layout = if editing || choosing_stream {
             let radius = (layout.height * 0.118).clamp(78., 124.);
             let top = if layout.single || self.return_to_batch.is_some() {
                 SINGLE_TITLE_BOTTOM + 12.
@@ -477,9 +488,10 @@ impl Shell {
             } else {
                 20.
             }))
-            .when(!editing || layout.height >= 800., |col| {
-                col.child(widgets::steps(steps, now).flex_none())
-            })
+            .when(
+                !(editing || choosing_stream) || layout.height >= 800.,
+                |col| col.child(widgets::steps(steps, now).flex_none()),
+            )
             .when(!content.is_empty(), |below| {
                 below.child(
                     // 内容矮时按内容的高，高时在里面滚动，右边留出滚动条的位置
@@ -502,7 +514,7 @@ impl Shell {
                     .items_end()
                     .justify_end()
                     .gap(px(24.))
-                    .when(!layout.single, |foot| {
+                    .when(!layout.single && !compact_actions, |foot| {
                         foot.child(stage::record(row).flex_1().min_w_0())
                     })
                     .child(
@@ -511,6 +523,9 @@ impl Shell {
                             .flex_none()
                             .items_center()
                             .gap(px(10.))
+                            .when(compact_actions, |bar| {
+                                bar.max_w_full().flex_wrap().justify_end()
+                            })
                             .children(acts.into_iter().map(|act| self.act(row, act, cx))),
                     ),
             );

@@ -48,7 +48,8 @@ pub use cloud::{CloudPhase, CloudProgress};
 pub use output::OutputPreview;
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
-    Answer, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step, StreamOption,
+    Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step,
+    StreamOption, StreamSource,
 };
 pub use replace::{MismatchItem, ReplaceInput, ReplaceOutcome, UnconfirmedSource};
 pub use resolve::Resolved;
@@ -670,6 +671,8 @@ struct Shared {
     /// 停下等用户的任务的可选项；只在内存里，重开应用后没有（磁力任务选文件的除外，见 `Shared::restore_offers`）。
     /// 增删都在 `store` 锁内，与任务状态的改动不交错
     offers: Mutex<HashMap<TaskId, prepare::Asked>>,
+    /// 正在补充来源的任务保留原候选与各自的请求头，安装和登录期间不换源。
+    video_choices: Mutex<HashMap<TaskId, prepare::Asked>>,
     /// 内置网页的宿主与名额
     pages: pages::Pages,
     /// 被顶掉的准备的一轮（按 [`Running::serial`]）占着的网页名额：它的网页要等它停下才关，名额留到那时
@@ -906,6 +909,7 @@ impl Service {
                 batches::BATCH_PROBE_CONCURRENCY,
             )),
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            video_choices: Mutex::new(HashMap::new()),
             browsing_pages: Mutex::new(HashSet::new()),
             unconfirmed_sources: Mutex::new(HashMap::new()),
             force_auto_number: Mutex::new(HashSet::new()),
@@ -1032,6 +1036,7 @@ impl Service {
             runtime.block_on(session.settle());
         }
         let flushed = self.flush();
+        lock(&self.shared.video_choices).clear();
         lock(&self.shared.ephemeral_headers).clear();
         lock(&self.shared.incognito_batches).clear();
         lock(&self.shared.ephemeral_batch_headers).clear();
@@ -2556,6 +2561,7 @@ impl Shared {
 
     /// 清理该任务仅存内存的私密请求头、建议文件名与换源临时状态。
     pub(super) fn clear_ephemeral(&self, id: TaskId) {
+        lock(&self.video_choices).remove(&id);
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
         lock(&self.unconfirmed_sources).remove(&id);
@@ -2580,26 +2586,6 @@ impl Shared {
             store::set_headers(tx, id, &headers)?;
             Ok(headers)
         }
-    }
-
-    /// 定稿落库前按私密窗口边界脱敏 `TaskSpec`：若该任务是私密任务，从 `spec.headers` 剥离敏感头
-    /// 合并写回纯内存 `ephemeral_headers`，确保 `tasks.sqlite` 与 `Event::Changed` 零敏感头持久化。
-    pub(super) fn sanitize_spec_for_storage(&self, id: TaskId, spec: &TaskSpec) -> TaskSpec {
-        if !self.is_ephemeral(id) {
-            return spec.clone();
-        }
-        let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
-        if !secret.is_empty() {
-            let mut map = lock(&self.ephemeral_headers);
-            let merged = match map.get(&id) {
-                Some(existing) => crate::browser::merge_ephemeral_headers(existing, &secret),
-                None => secret,
-            };
-            map.insert(id, merged);
-        }
-        let mut sanitized = spec.clone();
-        sanitized.headers = safe;
-        sanitized
     }
 
     /// 汇总已安装浏览器的注册状态与扩展连接状态。
@@ -3814,17 +3800,24 @@ impl Shared {
         tx: &Transaction<'_>,
         task: &Task,
         install_first: bool,
+        private: Option<&[(String, String)]>,
     ) -> Result<Launched, Error> {
+        let headers = || {
+            private.map_or_else(
+                || self.effective_headers(task.id, &task.spec.headers),
+                |secret| crate::browser::merge_ephemeral_headers(&task.spec.headers, secret),
+            )
+        };
         Ok(match &task.spec.kind {
             Kind::Pending(_) => unreachable!("还没定下的任务不下载：继续时重新准备"),
             Kind::Hls(_) => {
                 let proxy = store::settings(tx)?.proxy;
-                let headers = self.effective_headers(task.id, &task.spec.headers);
+                let headers = headers();
                 Launched::Hls(self.engine.start(request(task, proxy, &headers)?)?)
             }
             Kind::File(file) => {
                 let proxy = store::settings(tx)?.proxy;
-                let headers = self.effective_headers(task.id, &task.spec.headers);
+                let headers = headers();
                 Launched::File(self.launch_file(task, file, proxy, &headers)?)
             }
             Kind::Torrent(spec) => {
@@ -4150,7 +4143,7 @@ impl Shared {
             return Ok(task);
         }
         let job = match run {
-            Run::Resume => self.launch(&tx, &task, false)?,
+            Run::Resume => self.launch(&tx, &task, false, None)?,
             Run::WriteRecorded => {
                 Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
             }
@@ -4161,7 +4154,7 @@ impl Shared {
                 if !self.plugins.available() {
                     return Err(Error::PluginUnavailable);
                 }
-                self.launch(&tx, &task, true)?
+                self.launch(&tx, &task, true, None)?
             }
         };
         task.status = Status::Running;

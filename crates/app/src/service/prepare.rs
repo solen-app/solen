@@ -138,9 +138,28 @@ pub enum Offer {
     AccountRequired(AccountOffer),
 }
 
-/// 网页里找到的一条流。
+mod videos;
+
+/// 浏览器从同一个标签页中交来的候选。请求头只用于探测和下载这一条。
+pub struct BrowserVideo {
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub label: Option<String>,
+    pub frame_id: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamSource {
+    Page,
+    Browser,
+    Plugin(String),
+    PluginSearch,
+}
+
+/// 原任务中可供比较的视频。
+#[derive(Debug, Clone, PartialEq)]
 pub struct StreamOption {
+    pub source: StreamSource,
     pub url: Url,
     /// 脚本采集到的清晰度或名称线索（如 `1080p`、`HD`）；没有时为 None
     pub label: Option<String>,
@@ -196,10 +215,13 @@ pub enum Answer {
     File { folder: PathBuf },
     /// 网页里找到的流（[`Offer::Streams`]）：采用探测成功的第几条，接着按流的类型和设置决定是否等待选择
     Stream(usize),
+    /// 查找支持来源页的插件。安装与授权各自单独确认。
+    FindPlugin,
+    /// 放弃补充来源，返回已有候选。
+    BackToStreams,
     /// 打开网页、由用户在里面找（[`Offer::Streams`]）：要的不在找到的流里，或要先登录、换一集、点播放
     OpenPage,
-    /// 在自己打开的网页里找好了（[`Offer::Browsing`]，至少要有一条探测成功的）：关掉网页，只有一条探测成功的即用它，
-    /// 有几条时选一条
+    /// 在内置网页找到可用视频后关闭网页，将结果追加到原候选列表。
     Found,
     /// 安装或重装插件并接着解析（[`Offer::Components`]）。插件是各任务共用的：之后暂停或放弃这个任务不停掉安装
     Install,
@@ -220,6 +242,11 @@ pub enum Answer {
 pub(super) enum Entry {
     /// 从头：认地址（磁力链接、种子文件为取种子信息）
     Fresh,
+    Browser(Vec<BrowserVideo>),
+    FindPlugin,
+    Authorized(String),
+    Headers,
+    Return(Box<Asked>),
     /// 先装或重装这个插件，再从头
     Install(Box<PluginOffer>),
     /// 不装插件：不查认领，从自己取这个地址走起
@@ -243,6 +270,8 @@ pub(super) struct Asked {
     origin: Option<Origin>,
     /// [`Offer::Streams`]、[`Offer::Browsing`] 各条流的来历，与可选项一一对应；没探测成的为 None
     streams: Vec<Option<Origin>>,
+    /// 与候选一一对应，用于再次打开同一网页时识别同一框架。
+    frames: Vec<Option<Url>>,
     /// 登录用的网页开着（[`PageAsk::Login`]）时：用户的回答经它交给开着网页的那一轮
     pub login: Option<mpsc::UnboundedSender<LoginAnswer>>,
     /// [`Offer::Duplicate`] 时保留已准备好的草稿，用户决定后直接按该草稿定下
@@ -283,6 +312,7 @@ impl Asked {
             offer,
             origin: None,
             streams: Vec::new(),
+            frames: Vec::new(),
             login: None,
             pending_draft: None,
             account_wait: None,
@@ -316,6 +346,7 @@ impl Asked {
 
     /// 网页里找到的几条流 `found`，所在网页的标题为 `title`。
     pub fn streams(found: Vec<Found>, title: Option<&str>) -> Asked {
+        let mut frames = Vec::with_capacity(found.len());
         let mut options = Vec::with_capacity(found.len());
         let mut streams = Vec::with_capacity(found.len());
         for found in found {
@@ -331,9 +362,18 @@ impl Asked {
                 Check::Failed { reason, .. } => (Err(reason), None),
                 Check::Waiting | Check::Running => (Err("还没轮到探测它".to_owned()), None),
             };
+            // 播放器当前的分辨率只对应正在播放的一档，不能作为主播放列表的名称。
+            let label = found.label.filter(|text| {
+                !matches!(&probed, Ok(StreamMedia::Hls(probe)) if probe.master.is_some())
+                    || !text
+                        .strip_suffix(['p', 'P'])
+                        .is_some_and(|height| height.parse::<u32>().is_ok())
+            });
+            frames.push(found.frame);
             options.push(StreamOption {
+                source: StreamSource::Page,
                 url: found.url,
-                label: found.label,
+                label,
                 probed,
             });
             streams.push(origin);
@@ -342,6 +382,7 @@ impl Asked {
             offer: Offer::Streams(options),
             origin: None,
             streams,
+            frames,
             login: None,
             pending_draft: None,
             account_wait: None,
@@ -530,8 +571,8 @@ pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
         return false;
     };
     let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
-        // 没有音频组时，核心忽略语言偏好，保留混在变体中的音频。
-        return matches!(choice, RenditionChoice::Language(_));
+        // 混合音轨没有可核对的语言或轨道标识。
+        return false;
     };
     probe
         .master
@@ -976,6 +1017,17 @@ impl Shared {
         created_at: i64,
         meta: AddMeta,
     ) -> Result<Task, Error> {
+        self.add_starting(intake, created_at, meta, Entry::Fresh)
+            .await
+    }
+
+    async fn add_starting(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        meta: AddMeta,
+        entry: Entry,
+    ) -> Result<Task, Error> {
         let Intake {
             url,
             headers,
@@ -1099,7 +1151,7 @@ impl Shared {
         if let Some(preset) = redownload_preset {
             lock(&self.redownload_presets).insert(id, preset);
         }
-        match self.begin_flow(tx, applied, task, Entry::Fresh, true) {
+        match self.begin_flow(tx, applied, task, entry, true) {
             Ok(task) => Ok(task),
             Err(error) => {
                 self.clear_ephemeral(id);
@@ -1125,15 +1177,38 @@ impl Shared {
         let id = task.id;
         task.status = Status::Preparing;
         store::set_status(&tx, id, &task.status)?;
-        let refetch = matches!(entry, Entry::Fresh | Entry::Install(_) | Entry::Unclaimed)
-            && !intake::torrent_source(&task.spec.url);
+        let refetch = matches!(
+            entry,
+            Entry::Fresh | Entry::Headers | Entry::Install(_) | Entry::Unclaimed
+        ) && !intake::torrent_source(&task.spec.url);
         if refetch {
             // 之前从这个地址取回的种子作废：这一轮重新取，照取到的再记
             store::drop_fetched_torrent(&tx, id)?;
         }
         self.commit(tx, applied)?;
-        lock(&self.offers).remove(&id);
+        let previous = lock(&self.offers).remove(&id);
+        let entry = if matches!(entry, Entry::Headers) {
+            lock(&self.video_choices).remove(&id);
+            Entry::Fresh
+        } else if matches!(entry, Entry::Fresh)
+            && let Some(wait) = previous
+                .as_ref()
+                .and_then(|asked| asked.account_wait.as_ref())
+            && task.plugin_account.is_some()
+            && lock(&self.video_choices).contains_key(&id)
+        {
+            Entry::Authorized(wait.plugin.clone())
+        } else {
+            entry
+        };
+        if matches!(entry, Entry::FindPlugin | Entry::Page | Entry::Stream(_))
+            && let Some(choices) = previous.and_then(|asked| asked.into_videos(&task))
+        {
+            lock(&self.video_choices).entry(id).or_insert(choices);
+        }
         let step = match &entry {
+            Entry::Browser(_) | Entry::Return(_) => Step::Probing,
+            Entry::FindPlugin | Entry::Authorized(_) | Entry::Headers => Step::Identifying,
             Entry::Fresh if intake::torrent_source(&task.spec.url) => {
                 Step::Metadata(MetadataProgress::default())
             }
@@ -1201,6 +1276,7 @@ impl Shared {
         let applied = self.apply_unsaved(&tx)?;
         // 等用户的任务里只有停在网页上的那种在运行表里（见模块说明）：新的一轮顶掉它
         let mut task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+        let previous = self.saved_videos(id);
         let entry = {
             let offers = lock(&self.offers);
             let asked = offers.get(&id);
@@ -1208,7 +1284,7 @@ impl Shared {
             if let Some(answers) = asked.and_then(|asked| asked.login.as_ref()) {
                 let login = match answer {
                     Answer::LoggedIn => Some(LoginAnswer::Done),
-                    Answer::SkipLogin => Some(LoginAnswer::GaveUp),
+                    Answer::SkipLogin if previous.is_none() => Some(LoginAnswer::GaveUp),
                     _ => None,
                 };
                 if let Some(login) = login {
@@ -1255,7 +1331,20 @@ impl Shared {
                     }
                 }
             }
-            let entry = self.entry_for(&tx, &mut task, asked, answer, name)?;
+            let entry = match (&asked.offer, answer, previous) {
+                (Offer::Page(PageAsk::Login), Answer::SkipLogin, Some(previous))
+                | (Offer::Components(_), Answer::SkipInstall, Some(previous))
+                | (
+                    Offer::AccountRequired(_)
+                    | Offer::Browsing(_)
+                    | Offer::Quality(_)
+                    | Offer::WebQuality(_)
+                    | Offer::Confirm(_),
+                    Answer::BackToStreams,
+                    Some(previous),
+                ) => Entry::Return(Box::new(previous)),
+                (_, answer, _) => self.entry_for(&tx, &mut task, asked, answer, name)?,
+            };
             if matches!(entry, Entry::Page) {
                 lock(&self.browsing_pages).insert(id);
             } else {
@@ -1421,11 +1510,43 @@ impl Shared {
 
     /// 跑一轮准备到结束：定下并开始（登记换成下载的），或把停下的状态写进存储（见 [`Shared::finish_flow`]）。
     pub(super) async fn run_flow(self: Arc<Self>, flow: Flow, entry: Entry) {
+        let supplemental = match &entry {
+            Entry::FindPlugin | Entry::Authorized(_) | Entry::Install(_) => {
+                Some(StreamSource::PluginSearch)
+            }
+            Entry::Page | Entry::Found(_) => Some(StreamSource::Page),
+            _ => None,
+        };
         let walked = flow
             .cancel
             .run_until_cancelled(self.walk(&flow, entry))
             .await
             .unwrap_or(Err(Stop::Cancelled));
+        let walked = match (walked, supplemental) {
+            (Err(Stop::Failed(failure)), Some(source))
+                if matches!(
+                    failure.kind,
+                    FailureKind::Plugin
+                        | FailureKind::Status(_)
+                        | FailureKind::Certificate
+                        | FailureKind::Malformed
+                        | FailureKind::Network
+                        | FailureKind::WebGone
+                        | FailureKind::WebExtract
+                        | FailureKind::WebLogin
+                        | FailureKind::WebGeo
+                        | FailureKind::WebDenied
+                        | FailureKind::WebBlocked
+                        | FailureKind::WebChanged
+                        | FailureKind::WebCookies(_)
+                        | FailureKind::WebCookiesDenied
+                        | FailureKind::Unsupported
+                ) =>
+            {
+                self.video_failure(flow.id, source, failure)
+            }
+            (other, _) => other,
+        };
         let ended = match walked {
             Ok(Next::Ask(asked)) => Ok(*asked),
             Ok(Next::Settle(draft)) => {
@@ -1498,6 +1619,15 @@ impl Shared {
             }
             drop(guard);
             return;
+        }
+        if matches!(
+            &ended,
+            Ok(Asked {
+                offer: Offer::Streams(_) | Offer::Duplicate(_),
+                ..
+            })
+        ) {
+            lock(&self.video_choices).remove(&id);
         }
         let (status, asked) = match ended {
             Ok(asked) => (Status::Waiting(asked.offer.ask()), Some(asked)),
@@ -1650,6 +1780,26 @@ impl Shared {
 
     async fn walk(self: &Arc<Self>, flow: &Flow, entry: Entry) -> Result<Next, Stop> {
         match entry {
+            Entry::Browser(videos) => self.browser_videos(flow, videos).await,
+            Entry::Return(asked) => Ok(Next::Ask(asked)),
+            Entry::FindPlugin => self.fresh(flow, true).await,
+            Entry::Authorized(plugin) => {
+                let (task, folder, settings) = self.unsettled(flow)?;
+                match self.claim(&task.spec.url, &flow.cancel).await {
+                    Claim::Plugin(current) if current == plugin => {
+                        self.resolve(flow, &task, folder, &settings, plugin).await
+                    }
+                    Claim::Invariant(reason) => {
+                        Err(Stop::failed(FailureKind::Unrecoverable, reason))
+                    }
+                    Claim::Unknown(reason) => Err(Stop::failed(FailureKind::Plugin, reason)),
+                    _ => Err(Stop::failed(
+                        FailureKind::Plugin,
+                        "授权的插件已无法解析此网页",
+                    )),
+                }
+            }
+            Entry::Headers => unreachable!("更换请求头后从头准备"),
             Entry::Settle(draft) => Ok(Next::Settle(draft)),
             Entry::Stream(adopted) => {
                 let (task, folder, settings) = self.unsettled(flow)?;
@@ -1662,6 +1812,10 @@ impl Shared {
                     .await
             }
             Entry::Found(asked) => {
+                if let Some(mut previous) = self.saved_videos(flow.id) {
+                    previous.append_videos(*asked)?;
+                    return Ok(Next::ask(previous));
+                }
                 let Offer::Streams(options) = &asked.offer else {
                     unreachable!("找好了的在交上回答时换成了选流")
                 };
@@ -1715,8 +1869,13 @@ impl Shared {
                     Ok(Next::ask(Asked::plain(Offer::Components(updated))))
                 }
             }
-            Entry::Fresh => self.fresh(flow, true).await,
-            Entry::Unclaimed => self.fresh(flow, false).await,
+            Entry::Fresh | Entry::Unclaimed => {
+                self.unsettled(flow)?;
+                if let Some(previous) = self.saved_videos(flow.id) {
+                    return Ok(Next::ask(previous));
+                }
+                self.fresh(flow, matches!(entry, Entry::Fresh)).await
+            }
         }
     }
 
@@ -1739,7 +1898,7 @@ impl Shared {
                         ));
                     }
                     Claim::Invariant(reason) => {
-                        return Err(Stop::failed(FailureKind::Plugin, reason));
+                        return Err(Stop::failed(FailureKind::Unrecoverable, reason));
                     }
                     Claim::Unusable { plugin, reason } => {
                         return Ok(Next::ask(Asked::plain(Offer::Components(
@@ -1785,6 +1944,12 @@ impl Shared {
                     Claim::Nobody => break,
                 }
             }
+        }
+        if self.saved_videos(flow.id).is_some() {
+            return Err(Stop::failed(
+                FailureKind::Plugin,
+                unasked.unwrap_or_else(|| "没有支持此网页的插件".to_owned()),
+            ));
         }
         self.step(flow, Step::Identifying);
         let noted = |mut failure: Failure| {
@@ -1943,6 +2108,10 @@ impl Shared {
         settings: &Settings,
     ) -> Result<Next, Stop> {
         match media {
+            StreamMedia::Web(resolved) => {
+                self.rename(flow, task, naming::clean_title(&resolved.media.title))?;
+                self.web_next(task, folder, settings, (*resolved).clone())
+            }
             StreamMedia::Hls(probe) => {
                 Ok(self.hls_next(task, probe, Some(origin), folder, settings))
             }
@@ -2113,9 +2282,6 @@ impl Shared {
                 let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
                 return Ok(Next::ask(Asked::account_required(offer, wait)));
             }
-            if attempt_account.is_none() {
-                tried_anonymous = true;
-            }
             self.step(
                 flow,
                 Step::Resolving {
@@ -2163,6 +2329,9 @@ impl Shared {
                 }) => {
                     // 严格以宿主本轮实际传入的 attempt_account 为准，禁止不可信插件返回的 account_id 破坏轮转收敛性
                     let used = attempt_account;
+                    if used.is_none() {
+                        tried_anonymous = true;
+                    }
                     if let Some(ref acc) = used {
                         tried_accounts.insert(acc.clone());
                     }
@@ -2276,6 +2445,11 @@ impl Shared {
                     .await;
             }
             PluginResolved::Redirect(redirect) => {
+                if let Some(previous) = self.saved_videos(flow.id) {
+                    return self
+                        .redirect_video(&task, settings, plugin, redirect, previous)
+                        .await;
+                }
                 return self
                     .follow_plugin_redirect(flow, &task, redirect, folder, settings)
                     .await;
@@ -2300,7 +2474,21 @@ impl Shared {
                 .in_page(flow, &task, folder, settings, failure, false)
                 .await;
         }
+        if let Some(mut previous) = self.saved_videos(flow.id) {
+            previous.append_videos(Asked::web_video(&task, Box::new(resolved)))?;
+            return Ok(Next::ask(previous));
+        }
         self.rename(flow, &task, naming::clean_title(&resolved.media.title))?;
+        self.web_next(&task, folder, settings, resolved)
+    }
+
+    fn web_next(
+        &self,
+        task: &Task,
+        folder: PathBuf,
+        settings: &Settings,
+        resolved: Resolved,
+    ) -> Result<Next, Stop> {
         let batch_rule = if task.batch_id.is_some() {
             self.batch_rule(task.id).map_err(|e| Stop::of(&e))?
         } else {
@@ -2318,9 +2506,9 @@ impl Shared {
             };
             let option = &resolved.choices[chosen];
             let cat = settings.categories.classify_web(option);
-            let folder = categorized(&task, folder, settings, cat);
+            let folder = categorized(task, folder, settings, cat);
             return Ok(Next::Settle(Box::new(web_draft(
-                &task, &resolved, chosen, folder,
+                task, &resolved, chosen, folder,
             ))));
         }
         if let Some((want_audio_only, _)) = self.redownload_preset(task.id).and_then(|p| p.web_mode)
@@ -2331,9 +2519,9 @@ impl Shared {
                 .iter()
                 .position(|c| c.video.is_none() && c.audio.is_some())
         {
-            let folder = categorized(&task, folder, settings, crate::Category::Audio);
+            let folder = categorized(task, folder, settings, crate::Category::Audio);
             return Ok(Next::Settle(Box::new(web_draft(
-                &task, &resolved, audio_idx, folder,
+                task, &resolved, audio_idx, folder,
             ))));
         }
         // 仅有 1 档混流视频及由其合成的无损音频提取项时，未开开始前确认也视为单档直接开始
@@ -2354,9 +2542,9 @@ impl Shared {
         Ok(if auto_pick {
             let option = &resolved.choices[resolved.preferred];
             let cat = settings.categories.classify_web(option);
-            let folder = categorized(&task, folder, settings, cat);
+            let folder = categorized(task, folder, settings, cat);
             Next::Settle(Box::new(web_draft(
-                &task,
+                task,
                 &resolved,
                 resolved.preferred,
                 folder,
@@ -2508,13 +2696,20 @@ impl Shared {
             .probe(&source)
             .await
             .map_err(|error| Stop::Failed(Failure::of(&error)))?;
-        self.rename(flow, task, naming::clean_title(&resolved.media.title))?;
         let title = naming::clean_title(&resolved.media.title);
         let origin = Origin {
             url,
             headers,
             title: (!title.is_empty()).then_some(title),
         };
+        if let Some(previous) = self.saved_videos(flow.id) {
+            return previous.with_video(
+                StreamSource::Plugin(resolved.plugin.clone()),
+                origin,
+                Ok(StreamMedia::Hls(Box::new(probe))),
+            );
+        }
+        self.rename(flow, task, naming::clean_title(&resolved.media.title))?;
         Ok(self.hls_next(task, Box::new(probe), Some(origin), folder, settings))
     }
 
@@ -2619,6 +2814,7 @@ impl Shared {
                 offer: Offer::Duplicate(offer),
                 origin: None,
                 streams: Vec::new(),
+                frames: Vec::new(),
                 login: None,
                 pending_draft: Some(Box::new(original)),
                 account_wait: None,
@@ -2655,7 +2851,25 @@ impl Shared {
         let settings = store::settings(&tx)?;
         let needs_slot = super::spec_occupies_slot(spec, Run::Resume);
         let queued = needs_slot && self.active_slots() >= usize::from(settings.max_concurrent);
-        let sanitized = self.sanitize_spec_for_storage(id, spec);
+        // 选片后以该候选的完整请求头为准。空凭据也要替换原网页的登录信息。
+        let mut sanitized = spec.clone();
+        let private = if self.is_ephemeral(id) {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
+            sanitized.headers = safe;
+            let direct = matches!(spec.kind, crate::Kind::Hls(_) | crate::Kind::File(_));
+            let changed = direct
+                && (lock(&self.video_choices).contains_key(&id)
+                    || store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
+            (changed || !secret.is_empty()).then_some(secret)
+        } else {
+            None
+        };
+        let settled = |private| {
+            if let Some(secret) = private {
+                lock(&self.ephemeral_headers).insert(id, secret);
+            }
+            lock(&self.video_choices).remove(&id);
+        };
         store::settle_with(
             &tx,
             id,
@@ -2672,6 +2886,7 @@ impl Shared {
         let task = store::get(&tx, id)?.expect("同一事务里刚定下的行读得到");
         if queued {
             self.commit(tx, applied)?;
+            settled(private);
             // 仍在 store 锁内摘除本轮 Prepare 登记并清空准备阶段，避免与并发的 drain_queue / pause / start_now 竞态
             let retired = {
                 let mut running = lock(&self.running);
@@ -2697,12 +2912,13 @@ impl Shared {
             }
             return Ok(task);
         }
-        let job = self.launch(&tx, &task, false)?;
+        let job = self.launch(&tx, &task, false, private.as_deref())?;
         if let Err(error) = self.commit(tx, applied) {
             drop(store);
             self.abandon(job, work_dir);
             return Err(error);
         }
+        settled(private);
         // 先发定下了，再登记下载：它的进度都在这之后
         self.events.send(Event::Changed {
             task: Box::new(task.clone()),
@@ -2820,7 +3036,7 @@ impl Shared {
                     return Err(Error::InvalidInput(format!("{id}没有请求头")));
                 }
                 task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
-                return Ok(Entry::Fresh);
+                return Ok(Entry::Headers);
             }
             (Offer::AccountRequired(_), _) => {
                 return Err(Error::InvalidInput(
@@ -2857,7 +3073,8 @@ impl Shared {
                     origin: origin.clone(),
                 })));
             }
-            (Offer::Streams(_), Answer::OpenPage) => return Ok(Entry::Page),
+            (Offer::Streams(_) | Offer::WebQuality(_), Answer::OpenPage) => return Ok(Entry::Page),
+            (Offer::Streams(_), Answer::FindPlugin) => return Ok(Entry::FindPlugin),
             (Offer::Browsing(options), Answer::Found) => {
                 if options.iter().all(|option| option.probed.is_err()) {
                     return Err(Error::InvalidInput("还没有可用的视频流".to_owned()));

@@ -1657,7 +1657,67 @@ if __name__ == "__main__":
         }
         other => panic!("预期 Offer::Components：{other:?}"),
     }
-    service.choose(task_id, Answer::Install).unwrap();
+    // 浏览器有可用视频时，拒绝安装或完成安装都回到原任务，不能自动采用插件结果。
+    let page = Url::parse("https://suggest.test/watch/2").unwrap();
+    let browser_id = rt
+        .block_on(service.choose_browser_video(
+            solen_app::BrowserSubmission {
+                browser: solen_app::BrowserKind::Chrome,
+                url: page.clone(),
+                headers: Vec::new(),
+                folder: out_dir.clone(),
+                source_page: None,
+                filename: None,
+                incognito: true,
+                auto_categorize: false,
+            },
+            vec![solen_app::BrowserVideo {
+                url: Url::parse(&format!("{base}/v.mp4")).unwrap(),
+                headers: Vec::new(),
+                label: None,
+                frame_id: Some(0),
+            }],
+            2,
+        ))
+        .unwrap()
+        .unwrap()
+        .id;
+    let mut wait = |ask| {
+        assert_eq!(
+            rt.block_on(wait_ended(&mut events, browser_id)),
+            Status::Waiting(ask)
+        )
+    };
+    wait(Ask::Stream);
+    for answer in [Answer::SkipInstall, Answer::Install] {
+        service.choose(browser_id, Answer::FindPlugin).unwrap();
+        wait(Ask::Components);
+        service.choose(browser_id, answer).unwrap();
+        wait(Ask::Stream);
+    }
+    let Some(Stage::Asking(Offer::Streams(items))) = service.stage(browser_id).unwrap() else {
+        panic!("安装后应返回选片");
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].source, solen_app::StreamSource::Browser);
+    assert!(matches!(
+        items[1].probed,
+        Ok(solen_app::StreamMedia::Web(_))
+    ));
+    service.choose(browser_id, Answer::Stream(0)).unwrap();
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, browser_id)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(browser_id).unwrap().spec.source_page,
+        Some(page)
+    );
+    assert_eq!(std::fs::read(out_dir.join("v.mp4")).unwrap(), clip);
+
+    service
+        .choose(task_id, Answer::Headers(Vec::new()))
+        .unwrap();
     assert_eq!(rt.block_on(wait_ended(&mut events, task_id)), Status::Done);
     assert_eq!(
         std::fs::read(out_dir.join("SuggestedOk.mp4")).unwrap(),

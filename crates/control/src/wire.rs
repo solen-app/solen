@@ -15,7 +15,7 @@ use solen_app::{
     Action, Available, CloudPhase, CloudProgress, Event, Inspection, Kind, Offer, OfferState,
     PluginInfo, PluginRepo, PluginSource, PluginState, Recognized, RepoIndex, SeedEnd, Seeding,
     SettingValue, Settings, SiteChoice, Snapshot, Stage, Status, Step, StreamMedia, StreamOption,
-    Task, TaskId, Theme, TorrentInfo, TorrentPhase, TorrentProgress, WebProgress,
+    StreamSource, Task, TaskId, Theme, TorrentInfo, TorrentPhase, TorrentProgress, WebProgress,
 };
 
 fn millis(duration: Duration) -> u64 {
@@ -340,13 +340,31 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
     options
         .iter()
         .map(|option| {
+            let (source, plugin) = match &option.source {
+                StreamSource::Browser => ("browser", None),
+                StreamSource::Page => ("page", None),
+                StreamSource::Plugin(id) => ("plugin", Some(id)),
+                StreamSource::PluginSearch => ("plugin", None),
+            };
+            let display = |url: &hs_m3u8_core::Url| {
+                format!("{}{}", url.origin().ascii_serialization(), url.path())
+            };
+            let mut web = Value::Null;
             let (kind, hls, file, reason) = match &option.probed {
+                Ok(StreamMedia::Web(resolved)) => {
+                    web = json!({
+                        "title": resolved.media.title,
+                        "choices": resolved.choices.iter().map(choice).collect::<Vec<_>>(),
+                        "preferred": resolved.preferred,
+                    });
+                    (Some("web"), None, None, None)
+                }
                 Ok(StreamMedia::Hls(found)) => (Some("hls"), Some(probe(found)), None, None),
                 Ok(StreamMedia::File(info)) => (
                     Some("file"),
                     None,
                     Some(json!({
-                        "url": info.url.as_str(),
+                        "url": display(&info.url),
                         "name": info.file_name,
                         "length": info.length,
                         "acceptsRanges": info.accepts_ranges,
@@ -354,10 +372,13 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
                     })),
                     None,
                 ),
-                Err(reason) => (None, None, None, Some(reason)),
+                Err(_) => (None, None, None, Some("unavailable")),
             };
             json!({
-                "url": option.url.as_str(),
+                "url": display(&option.url),
+                "source": source,
+                "plugin": plugin,
+                "web": web,
                 "label": option.label,
                 "kind": kind,
                 "hls": hls,

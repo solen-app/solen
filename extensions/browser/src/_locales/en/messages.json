@@ -124,6 +124,9 @@
       "count": { "content": "$1" }
     }
   },
+  "btnChooseVideo": {
+    "message": "Choose in Solen"
+  },
   "btnDownloadSelected": {
     "message": "Download selected ($COUNT$)",
     "placeholders": {

@@ -121,6 +121,13 @@ impl Shell {
                 Kind::Text,
             )
             .on_click(answer(Answer::SkipLogin))
+        } else if usable.is_some() && self.tasks.read(cx).service().has_video_choices(id) {
+            Button::new(
+                "back-to-streams",
+                tr!("返回选片", "返回選片", "Back to videos"),
+                Kind::Text,
+            )
+            .on_click(answer(Answer::BackToStreams))
         } else {
             Button::new(
                 "discard",

@@ -144,6 +144,17 @@ fn forward_stdio_message(bridge_file: &Path, caller: &NativeCaller, mut payload:
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    if req_type == "choose_video"
+        && !match caller {
+            NativeCaller::Chromium { origin } => {
+                solen_app::browser::allowed_chromium_origins(&[]).contains(origin)
+            }
+            NativeCaller::Firefox { .. } => true,
+            NativeCaller::Explicit => false,
+        }
+    {
+        return json!({"id":req_id,"ok":false,"accepted":false,"code":"invalid-caller"});
+    }
     // 附上宿主识别的调用方类型供主实例补齐缺省浏览器字段
     if let Some(obj) = payload.as_object_mut() {
         let caller_hint = match caller {
@@ -299,6 +310,7 @@ pub enum BrowserUiAction {
     Activate,
     OpenBrowserSettings,
     SelectBatch(solen_app::BatchId),
+    SelectVideo(solen_app::TaskId),
 }
 
 async fn handle_bridge_request(
@@ -331,6 +343,7 @@ async fn handle_bridge_request(
                     "appRunning": true,
                     "hostVersion": env!("CARGO_PKG_VERSION"),
                     "minExtensionVersion": MIN_EXTENSION_VERSION,
+                    "chooseVideo": true,
                     "rules": rules_json(&settings.browser),
                 }),
                 None,
@@ -368,6 +381,9 @@ async fn handle_bridge_request(
             let reply =
                 handle_download_request(service, default_folder, browser, &payload, now, cx).await;
             (reply, None)
+        }
+        "choose_video" => {
+            handle_video_request(service, default_folder, browser, &payload, now, cx).await
         }
         "download_batch" => {
             handle_download_batch_request(service, default_folder, browser, &payload, now, cx).await
@@ -638,6 +654,102 @@ async fn handle_download_request(
                 "message": reason,
             })
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VideoItem {
+    url: String,
+    headers: Vec<(String, String)>,
+    label: Option<String>,
+    frame_id: Option<u64>,
+    drm: bool,
+    downloadable: bool,
+}
+
+async fn handle_video_request(
+    service: &Handle,
+    default_folder: &Path,
+    browser: Option<BrowserKind>,
+    payload: &Value,
+    now: i64,
+    cx: &gpui_kit::AsyncApp,
+) -> (Value, Option<BrowserUiAction>) {
+    let reject = |code: &str, message: String| {
+        (
+            json!({"ok":false,"appRunning":true,"accepted":false,"code":code,"message":message}),
+            None,
+        )
+    };
+    let invalid = || {
+        reject(
+            "invalid-video",
+            tr!("视频来源无效", "影片來源無效", "Invalid video source").to_owned(),
+        )
+    };
+    let Some(browser) = browser else {
+        return invalid();
+    };
+    let caller = if browser.is_chromium() {
+        "chromium"
+    } else {
+        "firefox"
+    };
+    if payload["_caller"] != caller {
+        return invalid();
+    }
+    let Some(url) = payload["pageUrl"]
+        .as_str()
+        .and_then(|s| hs_m3u8_core::Url::parse(s).ok())
+    else {
+        return invalid();
+    };
+    let Some(incognito) = payload["incognito"].as_bool() else {
+        return invalid();
+    };
+    let Ok(items) = serde_json::from_value::<Vec<VideoItem>>(payload["items"].clone()) else {
+        return invalid();
+    };
+    let mut videos = Vec::new();
+    for item in items {
+        let Ok(url) = hs_m3u8_core::Url::parse(&item.url) else {
+            return invalid();
+        };
+        if item.drm || !item.downloadable {
+            return invalid();
+        }
+        videos.push(solen_app::BrowserVideo {
+            url,
+            headers: item.headers,
+            label: item.label,
+            frame_id: item.frame_id,
+        });
+    }
+    let settings = match service.settings() {
+        Ok(settings) => settings,
+        Err(err) => return reject("settings-error", crate::i18n::error(&err)),
+    };
+    let page = BrowserSubmission {
+        browser,
+        url,
+        headers: Vec::new(),
+        folder: settings
+            .folder
+            .unwrap_or_else(|| default_folder.to_path_buf()),
+        source_page: None,
+        filename: None,
+        incognito,
+        auto_categorize: true,
+    };
+    let handle = service.choose_browser_video(page, videos, now);
+    match cx.background_executor().spawn(handle).await {
+        Ok(Ok(task)) => (
+            json!({"ok":true,"accepted":true,"appRunning":true,"taskId":task.id.0}),
+            Some(BrowserUiAction::SelectVideo(task.id)),
+        ),
+        Ok(Err(err)) => reject("create-failed", crate::i18n::error(&err)),
+        Err(err) => reject("create-failed", err.to_string()),
     }
 }
 

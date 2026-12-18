@@ -200,6 +200,8 @@ pub enum Answer {
         index: usize,
     },
     OpenPage {},
+    FindPlugin {},
+    BackToStreams {},
     Found {},
     Install {},
     SkipInstall {},

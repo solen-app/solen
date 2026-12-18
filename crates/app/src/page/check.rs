@@ -39,7 +39,21 @@ pub(crate) async fn check(
         }
     };
     let headers = overridden(made.headers, own);
-    let mut source = Source::new(stream.url.clone());
+    (
+        probe_video(engine, proxy, preference, &stream.url, headers).await,
+        made.skipped,
+    )
+}
+
+/// 每个候选只使用为该地址准备的请求头。
+pub(crate) async fn probe_video(
+    engine: &Engine,
+    proxy: Proxy,
+    preference: hs_m3u8_core::hls::Preference,
+    url: &Url,
+    headers: Vec<(String, String)>,
+) -> Check {
+    let mut source = Source::new(url.clone());
     source.preference = preference;
     source.http.headers.clone_from(&headers);
     source.http.proxy = proxy;
@@ -53,7 +67,7 @@ pub(crate) async fn check(
                 Ok((StreamMedia::Hls(probe), parts))
             }
             Resource::File(info) => {
-                check_video_file(&info, &stream.url)?;
+                check_video_file(&info, url)?;
                 Ok((StreamMedia::File(Box::new(info)), Vec::new()))
             }
             Resource::Page { content_type } => {
@@ -62,7 +76,7 @@ pub(crate) async fn check(
         }
     };
     // 超时即丢弃探测，在途的请求随之取消
-    let check = match tokio::time::timeout(PROBE_TIMEOUT, probing).await {
+    match tokio::time::timeout(PROBE_TIMEOUT, probing).await {
         Ok(Ok((media, parts))) => Check::Ready {
             media,
             headers,
@@ -76,8 +90,7 @@ pub(crate) async fn check(
             reason: format!("检测超过 {} 秒没有结果，已停止", PROBE_TIMEOUT.as_secs()),
             headers: Some(headers),
         },
-    };
-    (check, made.skipped)
+    }
 }
 
 /// 判断 `Engine::identify` 认出的文件 `info`（请求地址为 `original`）是不是可作为视频流处理的直链视频文件：

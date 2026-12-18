@@ -144,7 +144,11 @@
       }
       const urls = extractMediaElementUrls(el);
       for (const url of urls) {
-        items.push({ url, quality, width, height, durationSec });
+        const heading = el.previousElementSibling;
+        const title = (el.getAttribute("aria-label") || el.title ||
+          (heading?.matches("h1,h2,h3,h4,h5,h6") ? heading.textContent : "")).replace(/\s+/g, " ").trim().slice(0, 64);
+        const current = url === el.currentSrc;
+        items.push({ url, title, ...(current ? { quality, width, height, durationSec } : {}) });
       }
     }
     if (items.length > 0) {
@@ -569,6 +573,7 @@
 
     const downloadable = known
       .filter((item) => item && item.status === "supported" && !item.drm && item.downloadable !== false)
+      .filter((item) => directSet.has(item.url) || (!directSet.size && document.querySelectorAll("video").length === 1))
       .slice();
 
     // 仅对后台尚未收录且命中可下载白名单（排除 FLV / 切片 / 未知格式）的直链补充候选；

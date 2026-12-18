@@ -71,6 +71,13 @@ impl Shell {
             let input = cx.new(|cx| {
                 crate::i18n::input(window, cx, || tr!("文件名", "檔案名稱", "File name"))
             });
+            let name = self
+                .video_picks
+                .get(&id)
+                .and_then(|saved| saved.name.clone());
+            if let Some(name) = &name {
+                input.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
+            }
             let events = cx.subscribe_in(
                 &input,
                 window,
@@ -94,7 +101,7 @@ impl Shell {
                 Draft {
                     input,
                     picks,
-                    name: None,
+                    name,
                     initial: None,
                     suffix: String::new(),
                     result: None,

@@ -203,6 +203,7 @@ pub struct Shell {
     _reannounce_tick: Option<gpui_kit::Task<()>>,
     /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
     picks: HashMap<TaskId, stage::Picks>,
+    video_picks: HashMap<TaskId, choosing::VideoPicks>,
     /// 选中的任务停在网页上、用户收起了网页：任务、那个网页实例的编号（[`crate::pages::Tab::id`]）与收起时的 [`Row::since`]
     folded: Option<(TaskId, u64, u64)>,
     /// 当前选中批次的舞台局部交互状态（筛选、排序、行内编辑与虚拟列表滚动句柄）
@@ -363,6 +364,7 @@ impl Shell {
             reannounce_error: None,
             _reannounce_tick: None,
             picks: HashMap::new(),
+            video_picks: HashMap::new(),
             folded: None,
             batch_stage: None,
             return_to_batch: None,
@@ -690,6 +692,26 @@ impl Shell {
             )
     }
 
+    pub fn show_browser_video(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(
+            self.clipboard_suppression(window, cx),
+            crate::clipboard::ClipboardSuppression::None
+        ) {
+            self.tell(
+                tr!(
+                    "待选视频已加入任务列表",
+                    "待選影片已加入工作清單",
+                    "Video added to the task list"
+                )
+                .to_owned(),
+                cx,
+            );
+            return;
+        }
+        self.select(id, By::Paste, cx);
+        self.stage_focus.focus(window, cx);
+    }
+
     /// 浏览器提交与手动编辑同时发生时，保留当前草稿和键盘焦点。
     pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy_editing(window, cx) {
@@ -822,7 +844,30 @@ impl Shell {
             disk_access,
             cookies_denied_plugin,
         };
-        Some(stage::scene(row, &around, self.picks.get(&row.task.id)))
+        let mut scene = stage::scene(row, &around, self.picks.get(&row.task.id));
+        if tasks.service().has_video_choices(row.task.id) {
+            if matches!(
+                stage::offer(row),
+                Some(
+                    Offer::WebQuality(_)
+                        | Offer::Quality(_)
+                        | Offer::Confirm(_)
+                        | Offer::AccountRequired(_)
+                        | Offer::Browsing(_)
+                )
+            ) {
+                scene.acts.insert(0, stage::Act::BackToStreams);
+            }
+        } else if let Some(Offer::WebQuality(web)) = stage::offer(row)
+            && row.task.batch_id.is_none()
+            && web
+                .choices
+                .iter()
+                .any(|option| option.video.is_some() && !option.is_generic_asset())
+        {
+            scene.acts.insert(0, stage::Act::OpenPage);
+        }
+        Some(scene)
     }
 
     /// 清空搜索框并恢复完整列表。
