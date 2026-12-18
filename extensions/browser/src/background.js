@@ -71,8 +71,12 @@ const requests = new DownloadRequests();
 /** @type {Map<number, Map<string, number>>} Option/Alt 点击的目标和有效期 */
 const altBypassByTab = new Map();
 
-/** @type {Map<number, { pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
+/** @typedef {{tabId: number, origin: string}} SourceDocument */
+/** @type {Map<number, { document: SourceDocument, pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
 const tabMedia = new Map();
+
+/** @type {Map<number, SourceDocument | null>} 等待首次导航的空白窗口，null 表示正在查询打开关系。 */
+const pendingOpeners = new Map();
 
 /** @type {Map<number, ReturnType<typeof setTimeout>>} 按 tabId 防抖推送媒体更新给视频悬浮条 */
 const overlayPushTimers = new Map();
@@ -271,14 +275,18 @@ function consumeTabFeedback(tabId) {
 
 // 只给来源页顶层框架发送用户可见的结果。私密窗口不发送文件名，错误不回显请求参数。
 function reportHandoff(request, ctx, filename, text, ok = false) {
-  const { tabId, source } = request;
-  if (!ctx?.pageUrl || !source || source !== tabMedia.get(tabId)?.document) return;
-  const name = ctx.incognito ? "" : filename.split(/[\\/]/).pop()
+  const { source } = request;
+  const tabId = source?.tabId;
+  const owner = tabMedia.get(tabId);
+  if (!ctx || !owner || owner.document !== source) return;
+  const pageUrl = tabId === request.tabId ? ctx.pageUrl : owner.pageUrl;
+  if (!pageUrl) return;
+  const name = ctx.incognito || owner.incognito ? "" : filename.split(/[\\/]/).pop()
     .split(/[?#]/)[0].replace(/[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/gu, "").slice(0, 120);
   const summary = name ? text + " · " + name : text;
   recordTabFeedback(tabId, summary, ok);
   void sendTabMessage(tabId, {
-    type: "download_feedback", pageUrl: ctx.pageUrl, text: summary, ok,
+    type: "download_feedback", pageUrl, text: summary, ok,
   }, { frameId: 0 }).catch(() => {
     // 来源页关闭或不允许内容脚本时，结果仍可在扩展弹窗查看。
     console.debug("Solen feedback page unavailable", tabId);
@@ -323,7 +331,7 @@ function getTabMediaBucket(tabId, pageUrl = "", incognito = false) {
   let bucket = tabMedia.get(tabId);
   if (!bucket) {
     bucket = {
-      document: Symbol(),
+      document: { tabId, origin: "" },
       pageUrl,
       incognito,
       drmDetected: false,
@@ -335,7 +343,22 @@ function getTabMediaBucket(tabId, pageUrl = "", incognito = false) {
     if (pageUrl) bucket.pageUrl = pageUrl;
     if (incognito) bucket.incognito = true;
   }
+  if (pageUrl && extractHttpHost(pageUrl)) bucket.document.origin = new URL(pageUrl).origin;
   return bucket;
+}
+
+// 临时下载窗口可能在宿主应答前关闭。只将首次顶层导航的结果送回仍在原文档的发起页。
+function downloadSource(details) {
+  if (details.tabId < 0) return null;
+  if (details.type === "main_frame" && pendingOpeners.has(details.tabId)) {
+    const source = pendingOpeners.get(details.tabId);
+    pendingOpeners.delete(details.tabId);
+    const initiator = details.initiator || details.originUrl;
+    if (source?.origin && extractHttpHost(initiator) && new URL(initiator).origin === source.origin) {
+      return source;
+    }
+  }
+  return getTabMediaBucket(details.tabId).document;
 }
 
 function frameMedia(bucket, frameId) {
@@ -746,13 +769,15 @@ async function evaluateAndTakeoverDownload(item) {
     ]);
     // 站点规则需要知道来源，但不能用当前标签页重建被浏览器隐藏的 Referer。
     const referrer = item.referrer || "";
-    if (isHttpsDowngrade(ctx.pageUrl, downloadUrl) || isHttpsDowngrade(referrer, downloadUrl)) {
+    const sourceOrigin = request.source?.origin;
+    if (isHttpsDowngrade(ctx.pageUrl, downloadUrl) || isHttpsDowngrade(referrer, downloadUrl) ||
+        isHttpsDowngrade(sourceOrigin, downloadUrl)) {
       return;
     }
 
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
-      referrer: referrer || ctx.pageUrl,
+      referrer: referrer || sourceOrigin || ctx.pageUrl,
       filename,
       fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : request.sizeBytes,
       method: "GET",
@@ -809,8 +834,8 @@ async function evaluateAndTakeoverDownload(item) {
       }
     }
   } catch {
-    if (canceled && request.source === tabMedia.get(tabId)?.document) {
-      recordTabFeedback(tabId, i18nMsg("handoffHistory", "Added to Solen. Could not clear browser download history."));
+    if (canceled && request.source && request.source === tabMedia.get(request.source.tabId)?.document) {
+      recordTabFeedback(request.source.tabId, i18nMsg("handoffHistory", "Added to Solen. Could not clear browser download history."));
     } else {
       reportHandoff(request, ctx, filename, accepted
         ? i18nMsg("handoffBoth", "Added to Solen. Check the browser for a duplicate download.") : failure);
@@ -985,10 +1010,10 @@ if (api.webRequest) {
   api.webRequest.onBeforeRequest.addListener(
     (details) => {
       const now = Date.now();
-      const targets = altBypassByTab.get(details.tabId);
+      const source = downloadSource(details);
+      const targets = altBypassByTab.get(source?.tabId);
       const key = targets?.has(details.url) ? details.url : "";
       const bypass = now < (targets?.get(key) ?? 0);
-      const source = details.tabId >= 0 ? getTabMediaBucket(details.tabId).document : null;
       if (requests.observe({ ...details, source }, now, bypass) && bypass) targets.delete(key);
       // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
       for (const { item, requestId } of pendingDownloads.values()) {
@@ -1044,6 +1069,28 @@ if (api.webRequest) {
 }
 
 if (api.tabs) {
+  api.tabs.onCreated.addListener((tab) => {
+    if (tab.id == null || (tab.url && tab.url !== "about:blank")) return;
+    const { id, incognito } = tab;
+    pendingOpeners.set(id, null);
+    // Firefox 可能先关闭临时标签，再送达下载请求。只在请求匹配期限内保留打开关系。
+    setTimeout(() => pendingOpeners.delete(id), METHOD_CACHE_TTL_MS);
+    const rememberOpener = (current) => {
+      if (!pendingOpeners.has(id)) return;
+      const parent = tabMedia.get(current?.openerTabId);
+      if (parent && parent.incognito === Boolean(incognito)) {
+        pendingOpeners.set(id, parent.document);
+      } else {
+        pendingOpeners.delete(id);
+      }
+    };
+    // 独立窗口创建时浏览器可能尚未填入 openerTabId。
+    if (tab.openerTabId != null) {
+      rememberOpener(tab);
+    } else {
+      void promisify(api.tabs.get.bind(api.tabs), id).then(rememberOpener, () => pendingOpeners.delete(id));
+    }
+  });
   api.tabs.onRemoved.addListener((tabId) => {
     tabMedia.delete(tabId);
     altBypassByTab.delete(tabId);
@@ -1057,9 +1104,12 @@ if (api.tabs) {
   });
   api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === "loading" || changeInfo.url) {
+      const url = changeInfo.url || tab.url;
+      // 新标签的初始空白页可能先于目标地址加载。
+      if (url && url !== "about:blank") pendingOpeners.delete(tabId);
       tabMedia.delete(tabId);
       tabLastFeedback.delete(tabId);
-      getTabMediaBucket(tabId, changeInfo.url || tab.url, Boolean(tab?.incognito));
+      getTabMediaBucket(tabId, url, Boolean(tab?.incognito));
     }
   });
 }
@@ -1073,6 +1123,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "alt_bypass") {
     if (sender.tab && typeof sender.tab.id === "number") {
       const tabId = sender.tab.id;
+      getTabMediaBucket(tabId, sender.tab.url, Boolean(sender.tab.incognito));
       const targets = altBypassByTab.get(tabId) ?? new Map();
       if (!msg.enabled) {
         targets.delete("");
