@@ -1,4 +1,4 @@
-//! 同一任务的候选只在准备期间留在内存。补充来源不提交草稿，也不替换原候选的请求头。
+//! 探测结果只在准备期间留在内存。补充来源不提交草稿，也不替换原候选的请求头。
 use super::*;
 use crate::page::{Stream, drop_parts, probe_video};
 
@@ -39,6 +39,7 @@ impl super::super::Handle {
                         || name.eq_ignore_ascii_case("referer")
                             && value == &format!("{}/", page.url.origin().ascii_serialization())
                         || name.eq_ignore_ascii_case("cookie")
+                            && video.frame_id == Some(0)
                             && page.url.origin() == video.url.origin())
                     {
                         return Err(Error::InvalidInput("视频请求头不适用于此来源".to_owned()));
@@ -87,10 +88,17 @@ impl Shared {
         };
         let url = self.get(id).map_err(|error| Stop::of(&error))?.spec.url;
         if let Offer::Streams(options) = &mut previous.offer
-            && let Some(item) = options
-                .iter_mut()
-                .find(|item| item.source == source && item.url == url && item.probed.is_err())
+            && let Some(item) = options.iter_mut().find(|item| {
+                (item.source == source
+                    || matches!(
+                        (&item.source, &source),
+                        (StreamSource::PluginSearch(_), StreamSource::PluginSearch(_))
+                    ))
+                    && item.url == url
+                    && item.probed.is_err()
+            })
         {
+            item.source = source;
             item.probed = Err(failure.message);
         } else {
             previous.push_video(
@@ -99,6 +107,7 @@ impl Shared {
                     url,
                     headers: Vec::new(),
                     title: None,
+                    quality: None,
                 },
                 Err(failure.message),
                 None,
@@ -114,8 +123,24 @@ impl Shared {
         videos: Vec<BrowserVideo>,
     ) -> Result<Next, Stop> {
         let (task, _, settings) = self.unsettled(flow)?;
+        if videos.is_empty() {
+            return Asked::plain(Offer::Streams(Vec::new())).with_video(
+                StreamSource::PrivateExpired,
+                Origin {
+                    url: task.spec.url,
+                    quality: None,
+                    headers: Vec::new(),
+                    title: None,
+                },
+                Err("请从私密窗口重新选片".to_owned()),
+            );
+        }
+        let own = self.effective_headers(task.id, &task.spec.headers);
         let mut probes = tokio::task::JoinSet::new();
-        for (index, video) in videos.into_iter().enumerate() {
+        for (index, mut video) in videos.into_iter().enumerate() {
+            if video.frame_id == Some(0) && task.spec.url.origin() == video.url.origin() {
+                video.headers = crate::page::overridden(video.headers, &own);
+            }
             let mut found = Found::new(Stream {
                 url: video.url,
                 frame: None,
@@ -150,7 +175,7 @@ impl Shared {
             drop_parts(&mut group);
             found.extend(group);
         }
-        let mut asked = Asked::streams(found, None);
+        let mut asked = Asked::streams(found, None, &settings);
         if let Offer::Streams(options) = &mut asked.offer {
             for item in options {
                 item.source = StreamSource::Browser;
@@ -167,6 +192,7 @@ impl Shared {
         plugin: String,
         redirect: Redirect,
         previous: Asked,
+        effective: &[(String, String)],
     ) -> Result<Next, Stop> {
         let url = Url::parse(&redirect.url)
             .ok()
@@ -175,12 +201,7 @@ impl Shared {
         for (name, value) in &redirect.headers {
             check_option_header(name, value).map_err(|e| Stop::failed(FailureKind::Plugin, e))?;
         }
-        let headers = merge_redirect_headers(
-            &task.spec.url,
-            &url,
-            &self.effective_headers(task.id, &task.spec.headers),
-            &redirect.headers,
-        );
+        let headers = merge_redirect_headers(&task.spec.url, &url, effective, &redirect.headers);
         self.supplement_video(
             settings,
             previous,
@@ -189,6 +210,7 @@ impl Shared {
                 url,
                 headers,
                 title: None,
+                quality: Some((settings.web_preference, settings.max_height)),
             },
         )
         .await
@@ -227,6 +249,18 @@ impl Shared {
 }
 
 impl Asked {
+    pub(in crate::service) fn only_video(&self) -> Option<(&StreamMedia, &Origin)> {
+        let Offer::Streams(options) = &self.offer else {
+            unreachable!("候选列表必须为选片状态")
+        };
+        let mut usable = options
+            .iter()
+            .zip(&self.streams)
+            .filter_map(|(option, origin)| option.probed.as_ref().ok().zip(origin.as_ref()));
+        let first = usable.next()?;
+        usable.next().is_none().then_some(first)
+    }
+
     pub(super) fn with_video(
         mut self,
         source: StreamSource,
@@ -240,20 +274,33 @@ impl Asked {
         Ok(Next::ask(self))
     }
 
-    pub(super) fn into_videos(self, task: &Task) -> Option<Self> {
+    pub(super) fn into_videos(self, task: &Task, shared: &Shared) -> Option<Self> {
         match self.offer {
             Offer::Streams(_) => Some(self),
-            Offer::WebQuality(resolved) => Some(Self::web_video(task, resolved)),
+            Offer::WebQuality(resolved) => Some(Self::web_video(
+                task,
+                resolved,
+                self.origin.map_or_else(
+                    || shared.effective_headers(task.id, &task.spec.headers),
+                    |origin| origin.headers,
+                ),
+            )),
             _ => None,
         }
     }
 
-    pub(super) fn web_video(task: &Task, resolved: Box<Resolved>) -> Self {
+    pub(super) fn web_video(
+        task: &Task,
+        resolved: Box<Resolved>,
+        mut headers: Vec<(String, String)>,
+    ) -> Self {
         let mut asked = Self::plain(Offer::Streams(Vec::new()));
+        headers.retain(|(name, _)| name.eq_ignore_ascii_case("cookie"));
         let origin = Origin {
             url: task.spec.url.clone(),
-            headers: Vec::new(),
+            headers,
             title: None,
+            quality: None,
         };
         asked.push_video(
             StreamSource::Plugin(resolved.plugin.clone()),

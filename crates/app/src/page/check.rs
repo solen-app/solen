@@ -185,7 +185,10 @@ pub(crate) fn document_headers(
 }
 
 /// `made` 里与 `own` 同名（不分大小写）的换成 `own` 的，`own` 里其余的接在后面。
-fn overridden(made: Vec<(String, String)>, own: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn overridden(
+    made: Vec<(String, String)>,
+    own: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = made
         .into_iter()
         .filter(|(name, _)| !own.iter().any(|(mine, _)| mine.eq_ignore_ascii_case(name)))

@@ -133,9 +133,22 @@ impl Shell {
         };
         match answer {
             None => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
-            Some(Ok(answer)) => {
-                if matches!(answer, Answer::Stream(_)) {
+            Some(Ok(mut answer)) => {
+                if let Answer::Stream(index) = answer {
                     self.remember_video(id, cx);
+                    if let Some(saved) = self.video_picks.get(&id)
+                        && let Some((_, picks)) = &saved.output
+                    {
+                        let folder = (picks.folder_source == stage::FolderSource::Manual)
+                            .then(|| picks.folder.clone());
+                        if folder.is_some() || saved.name.is_some() {
+                            answer = Answer::StreamOutput {
+                                index,
+                                folder,
+                                name: saved.name.clone(),
+                            };
+                        }
+                    }
                 }
                 let draft = self.outputs.get(&id);
                 if draft.is_some_and(|d| !d.ready()) {
@@ -183,6 +196,7 @@ impl Shell {
         if self.tasks.update(cx, |tasks, cx| {
             tasks.choose(id, Answer::Headers(headers), cx)
         }) {
+            self.video_picks.remove(&id);
             self.editing_headers = None;
             self.sync_clipboard_baseline_if_enabled(cx);
         }

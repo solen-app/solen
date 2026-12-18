@@ -141,6 +141,7 @@ pub enum Offer {
 mod videos;
 
 /// 浏览器从同一个标签页中交来的候选。请求头只用于探测和下载这一条。
+#[derive(Clone)]
 pub struct BrowserVideo {
     pub url: Url,
     pub headers: Vec<(String, String)>,
@@ -153,7 +154,8 @@ pub enum StreamSource {
     Page,
     Browser,
     Plugin(String),
-    PluginSearch,
+    PluginSearch(FailureKind),
+    PrivateExpired,
 }
 
 /// 原任务中可供比较的视频。
@@ -215,6 +217,12 @@ pub enum Answer {
     File { folder: PathBuf },
     /// 网页里找到的流（[`Offer::Streams`]）：采用探测成功的第几条，接着按流的类型和设置决定是否等待选择
     Stream(usize),
+    /// 采用候选且沿用用户手工编辑的输出。自动开始时也必须使用这些值。
+    StreamOutput {
+        index: usize,
+        folder: Option<PathBuf>,
+        name: Option<String>,
+    },
     /// 查找支持来源页的插件。安装与授权各自单独确认。
     FindPlugin,
     /// 放弃补充来源，返回已有候选。
@@ -297,12 +305,16 @@ pub(super) struct Origin {
     pub headers: Vec<(String, String)>,
     /// 所在网页的标题，任务照它取名；None 时由地址得出
     pub title: Option<String>,
+    /// 主清单探测时的画质取向与上限。用户在选片期间可以修改设置。
+    pub quality: Option<(crate::web::Preference, Option<std::num::NonZeroU32>)>,
 }
 
 /// 网页里找到、要用的一条流：探测结果与来历。
 pub(super) struct Adopted {
     pub media: StreamMedia,
     pub origin: Origin,
+    folder: Option<PathBuf>,
+    name: Option<String>,
 }
 
 impl Asked {
@@ -336,8 +348,8 @@ impl Asked {
     }
 
     /// 同 [`Asked::streams`]，用户还在自己打开的网页里找。
-    pub fn browsing(found: Vec<Found>, title: Option<&str>) -> Asked {
-        let mut asked = Asked::streams(found, title);
+    pub fn browsing(found: Vec<Found>, title: Option<&str>, settings: &Settings) -> Asked {
+        let mut asked = Asked::streams(found, title, settings);
         if let Offer::Streams(options) = asked.offer {
             asked.offer = Offer::Browsing(options);
         }
@@ -345,7 +357,7 @@ impl Asked {
     }
 
     /// 网页里找到的几条流 `found`，所在网页的标题为 `title`。
-    pub fn streams(found: Vec<Found>, title: Option<&str>) -> Asked {
+    pub fn streams(found: Vec<Found>, title: Option<&str>, settings: &Settings) -> Asked {
         let mut frames = Vec::with_capacity(found.len());
         let mut options = Vec::with_capacity(found.len());
         let mut streams = Vec::with_capacity(found.len());
@@ -357,6 +369,7 @@ impl Asked {
                         url: found.url.clone(),
                         headers,
                         title: title.map(str::to_owned),
+                        quality: Some((settings.web_preference, settings.max_height)),
                     }),
                 ),
                 Check::Failed { reason, .. } => (Err(reason), None),
@@ -1139,6 +1152,12 @@ impl Shared {
         if expires_at.is_some_and(|deadline| std::time::SystemTime::now() >= deadline) {
             return Err(Error::HandoffExpired);
         }
+        if let Entry::Browser(videos) = &entry {
+            store::set_browser_videos(&tx, id, if incognito { &[] } else { videos })?;
+            if incognito {
+                lock(&self.private_videos).insert(id, videos.clone());
+            }
+        }
         if let Some(secret) = ephemeral_secret {
             lock(&self.ephemeral_headers).insert(id, secret);
         }
@@ -1175,6 +1194,16 @@ impl Shared {
         added: bool,
     ) -> Result<Task, Error> {
         let id = task.id;
+        let restore = if matches!(entry, Entry::Fresh | Entry::Headers)
+            && task.spec.source_browser.is_some()
+        {
+            store::browser_videos(&tx, id)?
+        } else {
+            None
+        };
+        if matches!(entry, Entry::FindPlugin) && task.plugin_account.take().is_some() {
+            store::set_task_plugin_account(&tx, id, None)?;
+        }
         task.status = Status::Preparing;
         store::set_status(&tx, id, &task.status)?;
         let refetch = matches!(
@@ -1186,10 +1215,21 @@ impl Shared {
             store::drop_fetched_torrent(&tx, id)?;
         }
         self.commit(tx, applied)?;
-        let previous = lock(&self.offers).remove(&id);
+        let mut previous = lock(&self.offers).remove(&id);
+        let restore = restore.map(|videos| {
+            if videos.is_empty() {
+                lock(&self.ephemeral_headers).entry(id).or_default();
+                lock(&self.private_videos)
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                videos
+            }
+        });
         let entry = if matches!(entry, Entry::Headers) {
             lock(&self.video_choices).remove(&id);
-            Entry::Fresh
+            restore.map_or(Entry::Fresh, Entry::Browser)
         } else if matches!(entry, Entry::Fresh)
             && let Some(wait) = previous
                 .as_ref()
@@ -1198,11 +1238,19 @@ impl Shared {
             && lock(&self.video_choices).contains_key(&id)
         {
             Entry::Authorized(wait.plugin.clone())
+        } else if matches!(entry, Entry::Fresh)
+            && previous
+                .as_ref()
+                .is_some_and(|a| matches!(&a.offer, Offer::Streams(_)))
+        {
+            Entry::Return(Box::new(previous.take().expect("原选片列表仍在")))
+        } else if matches!(entry, Entry::Fresh) && !lock(&self.video_choices).contains_key(&id) {
+            restore.map_or(Entry::Fresh, Entry::Browser)
         } else {
             entry
         };
         if matches!(entry, Entry::FindPlugin | Entry::Page | Entry::Stream(_))
-            && let Some(choices) = previous.and_then(|asked| asked.into_videos(&task))
+            && let Some(choices) = previous.and_then(|asked| asked.into_videos(&task, self))
         {
             lock(&self.video_choices).entry(id).or_insert(choices);
         }
@@ -1511,10 +1559,8 @@ impl Shared {
     /// 跑一轮准备到结束：定下并开始（登记换成下载的），或把停下的状态写进存储（见 [`Shared::finish_flow`]）。
     pub(super) async fn run_flow(self: Arc<Self>, flow: Flow, entry: Entry) {
         let supplemental = match &entry {
-            Entry::FindPlugin | Entry::Authorized(_) | Entry::Install(_) => {
-                Some(StreamSource::PluginSearch)
-            }
-            Entry::Page | Entry::Found(_) => Some(StreamSource::Page),
+            Entry::FindPlugin | Entry::Authorized(_) | Entry::Install(_) => Some(true),
+            Entry::Page | Entry::Found(_) => Some(false),
             _ => None,
         };
         let walked = flow
@@ -1523,7 +1569,7 @@ impl Shared {
             .await
             .unwrap_or(Err(Stop::Cancelled));
         let walked = match (walked, supplemental) {
-            (Err(Stop::Failed(failure)), Some(source))
+            (Err(Stop::Failed(failure)), Some(plugin))
                 if matches!(
                     failure.kind,
                     FailureKind::Plugin
@@ -1543,6 +1589,11 @@ impl Shared {
                         | FailureKind::Unsupported
                 ) =>
             {
+                let source = if plugin {
+                    StreamSource::PluginSearch(failure.kind)
+                } else {
+                    StreamSource::Page
+                };
                 self.video_failure(flow.id, source, failure)
             }
             (other, _) => other,
@@ -1803,8 +1854,42 @@ impl Shared {
             Entry::Settle(draft) => Ok(Next::Settle(draft)),
             Entry::Stream(adopted) => {
                 let (task, folder, settings) = self.unsettled(flow)?;
-                let Adopted { media, origin } = *adopted;
-                self.adopt_stream(flow, &task, media, origin, folder, &settings)
+                let Adopted {
+                    mut media,
+                    origin,
+                    folder: manual,
+                    name,
+                } = *adopted;
+                if let StreamMedia::Hls(probe) = &mut media
+                    && probe.master.is_some()
+                    && origin.quality != Some((settings.web_preference, settings.max_height))
+                {
+                    let mut source = Source::new(origin.url.clone());
+                    source.preference = crate::preference::probe_preference(&settings);
+                    source.http.headers.clone_from(&origin.headers);
+                    source.http.proxy = settings.proxy.clone();
+                    self.step(flow, Step::Probing);
+                    let _permit = self
+                        .prepare_permits
+                        .acquire()
+                        .await
+                        .map_err(|_| Stop::Cancelled)?;
+                    **probe = self
+                        .engine
+                        .probe(&source)
+                        .await
+                        .map_err(|error| Stop::Failed(Failure::of(&error)))?;
+                }
+                let mut next = self.adopt_stream(flow, &task, media, origin, folder, &settings)?;
+                if let Next::Settle(draft) = &mut next {
+                    if let Some(folder) = manual {
+                        draft.folder = folder;
+                    }
+                    if let Some(name) = name {
+                        output::set_name(draft, None, &name).map_err(|error| Stop::of(&error))?;
+                    }
+                }
+                Ok(next)
             }
             Entry::Page => {
                 let (task, folder, settings) = self.unsettled(flow)?;
@@ -1816,29 +1901,18 @@ impl Shared {
                     previous.append_videos(*asked)?;
                     return Ok(Next::ask(previous));
                 }
-                let Offer::Streams(options) = &asked.offer else {
-                    unreachable!("找好了的在交上回答时换成了选流")
-                };
-                let mut usable =
-                    options
-                        .iter()
-                        .zip(&asked.streams)
-                        .filter_map(|(option, origin)| {
-                            option.probed.as_ref().ok().zip(origin.as_ref())
-                        });
-                match (usable.next(), usable.next()) {
-                    (Some((media, origin)), None) => {
-                        let (task, folder, settings) = self.unsettled(flow)?;
-                        self.adopt_stream(
-                            flow,
-                            &task,
-                            media.clone(),
-                            origin.clone(),
-                            folder,
-                            &settings,
-                        )
-                    }
-                    _ => Ok(Next::Ask(asked)),
+                if let Some((media, origin)) = asked.only_video() {
+                    let (task, folder, settings) = self.unsettled(flow)?;
+                    self.adopt_stream(
+                        flow,
+                        &task,
+                        media.clone(),
+                        origin.clone(),
+                        folder,
+                        &settings,
+                    )
+                } else {
+                    Ok(Next::Ask(asked))
                 }
             }
             Entry::Install(offer) => {
@@ -1947,7 +2021,11 @@ impl Shared {
         }
         if self.saved_videos(flow.id).is_some() {
             return Err(Stop::failed(
-                FailureKind::Plugin,
+                if unasked.is_some() {
+                    FailureKind::Network
+                } else {
+                    FailureKind::Unsupported
+                },
                 unasked.unwrap_or_else(|| "没有支持此网页的插件".to_owned()),
             ));
         }
@@ -2110,7 +2188,16 @@ impl Shared {
         match media {
             StreamMedia::Web(resolved) => {
                 self.rename(flow, task, naming::clean_title(&resolved.media.title))?;
-                self.web_next(task, folder, settings, (*resolved).clone())
+                let mut resolved = (*resolved).clone();
+                resolved.choices = crate::web::choices(&resolved.media, settings.web_preference);
+                resolved.preferred =
+                    crate::web::pick_preferred(&resolved.choices, settings.max_height);
+                let mut next = self.web_next(task, folder, settings, resolved)?;
+                match &mut next {
+                    Next::Ask(asked) => asked.origin = Some(origin),
+                    Next::Settle(draft) => draft.headers = origin.headers,
+                }
+                Ok(next)
             }
             StreamMedia::Hls(probe) => {
                 Ok(self.hls_next(task, probe, Some(origin), folder, settings))
@@ -2169,6 +2256,7 @@ impl Shared {
         plugin: String,
     ) -> Result<Next, Stop> {
         let mut task = task.clone();
+        let mut effective = self.effective_headers(task.id, &task.spec.headers);
         let mut tried_accounts: BTreeSet<String> = BTreeSet::new();
         let mut rejected_accounts: Vec<String> = Vec::new();
         let mut tried_anonymous = false;
@@ -2288,7 +2376,6 @@ impl Shared {
                     plugin: plugin.clone(),
                 },
             );
-            let effective = self.effective_headers(task.id, &task.spec.headers);
             let resolving = self
                 .resolving_with(
                     runner,
@@ -2423,7 +2510,7 @@ impl Shared {
                 }
                 Err(error @ PluginError::Login(_)) => {
                     let failure = Failure::of_plugin(&error);
-                    task = self.login(flow, &task, settings, failure, &plugin).await?;
+                    (task, effective) = self.login(flow, &task, settings, failure, &plugin).await?;
                 }
                 Err(error) => {
                     return Err(Stop::Failed(Failure::of_plugin(&error)));
@@ -2447,7 +2534,7 @@ impl Shared {
             PluginResolved::Redirect(redirect) => {
                 if let Some(previous) = self.saved_videos(flow.id) {
                     return self
-                        .redirect_video(&task, settings, plugin, redirect, previous)
+                        .redirect_video(&task, settings, plugin, redirect, previous, &effective)
                         .await;
                 }
                 return self
@@ -2475,7 +2562,14 @@ impl Shared {
                 .await;
         }
         if let Some(mut previous) = self.saved_videos(flow.id) {
-            previous.append_videos(Asked::web_video(&task, Box::new(resolved)))?;
+            if !resolved
+                .choices
+                .iter()
+                .any(|choice| choice.video.is_some() && !choice.is_generic_asset())
+            {
+                return Err(Stop::failed(FailureKind::Unsupported, "插件未提供视频"));
+            }
+            previous.append_videos(Asked::web_video(&task, Box::new(resolved), effective))?;
             return Ok(Next::ask(previous));
         }
         self.rename(flow, &task, naming::clean_title(&resolved.media.title))?;
@@ -2701,6 +2795,7 @@ impl Shared {
             url,
             headers,
             title: (!title.is_empty()).then_some(title),
+            quality: Some((settings.web_preference, settings.max_height)),
         };
         if let Some(previous) = self.saved_videos(flow.id) {
             return previous.with_video(
@@ -2856,10 +2951,9 @@ impl Shared {
         let private = if self.is_ephemeral(id) {
             let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
             sanitized.headers = safe;
-            let direct = matches!(spec.kind, crate::Kind::Hls(_) | crate::Kind::File(_));
-            let changed = direct
-                && (lock(&self.video_choices).contains_key(&id)
-                    || store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
+            let changed = lock(&self.video_choices).contains_key(&id)
+                || (matches!(spec.kind, crate::Kind::Hls(_) | crate::Kind::File(_))
+                    && store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
             (changed || !secret.is_empty()).then_some(secret)
         } else {
             None
@@ -2869,6 +2963,7 @@ impl Shared {
                 lock(&self.ephemeral_headers).insert(id, secret);
             }
             lock(&self.video_choices).remove(&id);
+            lock(&self.private_videos).remove(&id);
         };
         store::settle_with(
             &tx,
@@ -2976,7 +3071,11 @@ impl Shared {
                         resolved.choices.len()
                     )));
                 }
-                web_draft(task, resolved, choice, folder)
+                let mut draft = web_draft(task, resolved, choice, folder);
+                if let Some(origin) = origin {
+                    draft.headers.clone_from(&origin.headers);
+                }
+                draft
             }
             (
                 Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)),
@@ -3047,7 +3146,27 @@ impl Shared {
                 return Ok(Entry::Install(Box::new(offer.clone())));
             }
             (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
-            (Offer::Streams(options), Answer::Stream(index)) => {
+            (
+                Offer::Streams(options),
+                answer @ (Answer::Stream(_) | Answer::StreamOutput { .. }),
+            ) => {
+                let (index, folder, name) = match answer {
+                    Answer::Stream(index) => (index, None, None),
+                    Answer::StreamOutput {
+                        index,
+                        folder,
+                        name,
+                    } => (index, folder, name),
+                    _ => unreachable!("只接受选片回答"),
+                };
+                if let Some(folder) = &folder {
+                    absolute(folder)?;
+                }
+                if let Some(name) = &name
+                    && (name.is_empty() || naming::clean_title(name) != *name)
+                {
+                    return Err(Error::InvalidInput("文件名无效".to_owned()));
+                }
                 let picked = options
                     .get(index)
                     .zip(asked.streams.get(index))
@@ -3071,6 +3190,8 @@ impl Shared {
                 return Ok(Entry::Stream(Box::new(Adopted {
                     media: media.clone(),
                     origin: origin.clone(),
+                    folder,
+                    name,
                 })));
             }
             (Offer::Streams(_) | Offer::WebQuality(_), Answer::OpenPage) => return Ok(Entry::Page),
@@ -3126,7 +3247,7 @@ impl Shared {
     }
 }
 
-/// 将插件重定向给出的请求头并入任务原有的请求头：原有的 `Authorization` 仅在同源时保留，原有的 `Cookie` 仅在同站时保留，
+/// 将插件重定向给出的请求头并入任务原有的请求头：原有的鉴权头仅在同源时保留，原有的 `Cookie` 仅在同站时保留，
 /// 同名项不区分大小写替换为插件显式给出的新值。
 pub(super) fn merge_redirect_headers(
     from: &Url,
@@ -3139,12 +3260,10 @@ pub(super) fn merge_redirect_headers(
     let mut merged: Vec<(String, String)> = base
         .iter()
         .filter(|(name, _)| {
-            if name.eq_ignore_ascii_case("authorization") {
-                same_origin
-            } else if name.eq_ignore_ascii_case("cookie") {
+            if name.eq_ignore_ascii_case("cookie") {
                 is_same_site
             } else {
-                true
+                same_origin || !crate::browser::is_sensitive_header_name(name)
             }
         })
         .cloned()

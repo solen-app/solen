@@ -673,6 +673,7 @@ struct Shared {
     offers: Mutex<HashMap<TaskId, prepare::Asked>>,
     /// 正在补充来源的任务保留原候选与各自的请求头，安装和登录期间不换源。
     video_choices: Mutex<HashMap<TaskId, prepare::Asked>>,
+    private_videos: Mutex<HashMap<TaskId, Vec<BrowserVideo>>>,
     /// 内置网页的宿主与名额
     pages: pages::Pages,
     /// 被顶掉的准备的一轮（按 [`Running::serial`]）占着的网页名额：它的网页要等它停下才关，名额留到那时
@@ -910,6 +911,7 @@ impl Service {
             )),
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             video_choices: Mutex::new(HashMap::new()),
+            private_videos: Mutex::new(HashMap::new()),
             browsing_pages: Mutex::new(HashSet::new()),
             unconfirmed_sources: Mutex::new(HashMap::new()),
             force_auto_number: Mutex::new(HashSet::new()),
@@ -1037,6 +1039,7 @@ impl Service {
         }
         let flushed = self.flush();
         lock(&self.shared.video_choices).clear();
+        lock(&self.shared.private_videos).clear();
         lock(&self.shared.ephemeral_headers).clear();
         lock(&self.shared.incognito_batches).clear();
         lock(&self.shared.ephemeral_batch_headers).clear();
@@ -2562,6 +2565,7 @@ impl Shared {
     /// 清理该任务仅存内存的私密请求头、建议文件名与换源临时状态。
     pub(super) fn clear_ephemeral(&self, id: TaskId) {
         lock(&self.video_choices).remove(&id);
+        lock(&self.private_videos).remove(&id);
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
         lock(&self.unconfirmed_sources).remove(&id);

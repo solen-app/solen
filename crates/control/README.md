@@ -113,7 +113,7 @@ solen --control-port 0    # 0 为由系统分配端口
 
 每个视频候选包含 `source`（`browser`、`page`、`plugin`）、`plugin`（插件编号或 null）、`url`（仅源站和路径）、`label`（标题或画质线索）和 `kind`。详情位于同名字段 `hls`、`file`（url、name、length、acceptsRanges、contentType）或 `web`（title、choices、preferred）。探测失败时 kind 为 null，reason 为 unavailable，不能选用。
 
-`find-plugin` 查询来源页的插件，安装与登录仍需单独回答。`web-quality` 也可回答 `open-page`。补充来源时 `found` 将结果追加到原任务，按列表下标明确选用。在浏览、账号授权、画质或下载确认阶段有原候选时可回答 `back-to-streams`。未定稿的候选仅在本次运行中有效。
+`find-plugin` 查询来源页的插件，安装与登录仍需单独回答。`web-quality` 也可回答 `open-page`。补充来源时 `found` 将结果追加到原任务，按列表下标明确选用。在浏览、账号授权、画质或下载确认阶段有原候选时可回答 `back-to-streams`。普通窗口交接的待选任务重启后重新探测勾选的视频。私密窗口的候选仅在本次运行中有效，重启后返回不可选项，`reason` 为 `private-expired`。
 
 `variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。
 

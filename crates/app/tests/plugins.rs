@@ -1704,7 +1704,20 @@ if __name__ == "__main__":
         items[1].probed,
         Ok(solen_app::StreamMedia::Web(_))
     ));
-    service.choose(browser_id, Answer::Stream(0)).unwrap();
+    // 此时插件已认领来源页，直接继续仍须保留原候选，不能改为下载插件的默认视频。
+    service.resume(browser_id).unwrap();
+    wait(Ask::Stream);
+    let manual = out_dir.join("manual");
+    service
+        .choose(
+            browser_id,
+            Answer::StreamOutput {
+                index: 0,
+                folder: Some(manual.clone()),
+                name: Some("chosen".to_owned()),
+            },
+        )
+        .unwrap();
     assert_eq!(
         rt.block_on(wait_ended(&mut events, browser_id)),
         Status::Done
@@ -1713,7 +1726,7 @@ if __name__ == "__main__":
         service.task(browser_id).unwrap().spec.source_page,
         Some(page)
     );
-    assert_eq!(std::fs::read(out_dir.join("v.mp4")).unwrap(), clip);
+    assert_eq!(std::fs::read(manual.join("chosen.mp4")).unwrap(), clip);
 
     service
         .choose(task_id, Answer::Headers(Vec::new()))

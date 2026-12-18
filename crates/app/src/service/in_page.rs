@@ -25,7 +25,7 @@ use hs_m3u8_core::{Resource, Source};
 use tokio::time::Instant;
 
 use super::pages::Place;
-use super::prepare::{Adopted, Asked, Flow, Next, Offer, Origin, Stage, Step, Stop};
+use super::prepare::{Asked, Flow, Next, Offer, Origin, Stage, Step, Stop};
 use super::{Event, Shared, lock};
 use crate::page::{
     COOKIE_TIMEOUT, Check, Cookie, Found, PageEvent, PagePace, PageSession, Stream, Verdict, check,
@@ -42,7 +42,7 @@ enum Left {
     /// 宿主关掉了网页；`asking` 为那时正停下等用户
     Away { asking: bool },
     /// 只有一条探测成功的流：用它
-    Adopted(Box<Adopted>),
+    Adopted(Vec<Found>, Option<String>),
     /// 几条探测成功的流要用户选，或找到的都没探测成；所在网页的标题
     Streams(Vec<Found>, Option<String>),
     /// 打开的地址不是网页
@@ -163,20 +163,21 @@ impl Shared {
         self.leave_page(flow, Step::Probing)?;
         match left {
             Left::Away { .. } => unreachable!("宿主关掉网页的在上面排回去了"),
-            Left::Adopted(adopted) => {
-                let Adopted { media, origin } = *adopted;
+            Left::Adopted(found, title) => {
+                let choices = Asked::streams(found, title.as_deref(), settings);
+                let (media, origin) = choices.only_video().expect("自动采用时恰有一个可用候选");
                 let next =
                     self.adopt_stream(flow, task, media.clone(), origin.clone(), folder, settings)?;
                 if matches!(next, Next::Ask(_)) {
-                    let mut choices = Asked::plain(Offer::Streams(Vec::new()));
-                    choices.push_video(super::StreamSource::Page, origin, Ok(media), None, None);
                     let _store = lock(&self.store);
                     self.live(flow)?;
                     lock(&self.video_choices).insert(flow.id, choices);
                 }
                 Ok(next)
             }
-            Left::Streams(found, title) => Ok(Next::ask(Asked::streams(found, title.as_deref()))),
+            Left::Streams(found, title) => {
+                Ok(Next::ask(Asked::streams(found, title.as_deref(), settings)))
+            }
             Left::Document(document) => {
                 self.refetch(flow, task, folder, settings, document, failure)
                     .await
@@ -397,6 +398,7 @@ impl Shared {
         let origin = Origin {
             url: task.spec.url.clone(),
             headers: headers.clone(),
+            quality: Some((settings.web_preference, settings.max_height)),
             // 取到的不是网页，没有网页的标题：任务由地址取名
             title: None,
         };
@@ -663,21 +665,7 @@ impl Watch<'_> {
             if ready > 1 {
                 return Ok(Some(Left::Streams(found, self.title.take())));
             }
-            let adopted = found
-                .into_iter()
-                .find_map(|found| match found.check {
-                    Check::Ready { media, headers, .. } => Some(Adopted {
-                        media,
-                        origin: Origin {
-                            url: found.url,
-                            headers,
-                            title: self.title.take(),
-                        },
-                    }),
-                    Check::Waiting | Check::Running | Check::Failed { .. } => None,
-                })
-                .expect("设了 adopt_at 说明至少有一条探测成功的流");
-            return Ok(Some(Left::Adopted(Box::new(adopted))));
+            return Ok(Some(Left::Adopted(found, self.title.take())));
         }
         if due(self.decide_by) {
             if pending {
@@ -729,7 +717,7 @@ impl Watch<'_> {
 
     /// 用户自己打开的网页里此刻找到的流，作可选项。
     fn browsed(&self) -> Asked {
-        Asked::browsing(self.found.clone(), self.title.as_deref())
+        Asked::browsing(self.found.clone(), self.title.as_deref(), self.settings)
     }
 
     /// 正停下等用户时：用户弄好了，状态回到准备中。

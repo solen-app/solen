@@ -17,6 +17,8 @@ actions!(
         Dismiss,
         Previous,
         Next,
+        FindVideoPlugin,
+        OpenVideoPage,
         Primary,
         TogglePause
     ]
@@ -30,7 +32,7 @@ pub(super) const LEAVING: &str = "Leaving";
 const TASKS: &str = "Tasks && !Input";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 11] {
+pub fn key_bindings() -> [KeyBinding; 13] {
     let (paste, settings, find, select_all) = if cfg!(target_os = "macos") {
         ("cmd-v", "cmd-,", "cmd-f", "cmd-a")
     } else {
@@ -46,6 +48,8 @@ pub fn key_bindings() -> [KeyBinding; 11] {
         KeyBinding::new("enter", Primary, Some(LEAVING)),
         KeyBinding::new("enter", Primary, Some(TASKS)),
         KeyBinding::new("up", Previous, Some(TASKS)),
+        KeyBinding::new("p", FindVideoPlugin, Some(TASKS)),
+        KeyBinding::new("o", OpenVideoPage, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),
         KeyBinding::new("space", TogglePause, Some(TASKS)),
     ]
@@ -134,6 +138,8 @@ impl Shell {
             self.list.update(cx, |list, cx| list.clear_multi(cx));
         } else if self.editing_headers.take().is_some() {
             self.sync_clipboard_baseline_if_enabled(cx);
+        } else if self.video_key(Act::BackToStreams, window, cx) {
+            self.stage_focus.focus(window, cx);
         } else if let Some(tid) = self.selected(cx)
             && let Some((bid, _)) = self.active_parent_batch(tid, cx)
         {
@@ -147,6 +153,45 @@ impl Shell {
             self.viewing = false;
         }
         cx.notify();
+    }
+
+    fn video_key(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.list.read(cx).is_multi() || (super::single_column(window) && !self.viewing) {
+            return false;
+        }
+        let Some(id) = self.selected(cx) else {
+            return false;
+        };
+        let Some(scene) = self.scene(std::time::Instant::now(), cx) else {
+            return false;
+        };
+        if !scene
+            .acts
+            .iter()
+            .any(|a| std::mem::discriminant(a) == std::mem::discriminant(&action))
+        {
+            return false;
+        }
+        self.run(id, action, window, cx);
+        true
+    }
+
+    pub(super) fn find_video_plugin(
+        &mut self,
+        _: &FindVideoPlugin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_key(Act::FindPlugin, window, cx);
+    }
+
+    pub(super) fn open_video_page(
+        &mut self,
+        _: &OpenVideoPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_key(Act::OpenPage, window, cx);
     }
 
     pub(super) fn previous(&mut self, _: &Previous, window: &mut Window, cx: &mut Context<Self>) {

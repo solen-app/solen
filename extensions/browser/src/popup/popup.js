@@ -45,7 +45,7 @@ const elFeedback = document.getElementById("feedback");
 const elShortcut = document.getElementById("shortcut-hint");
 
 /** @type {Set<string>} 当前弹窗勾选的可下载媒体 URL 集合 */
-const selectedUrls = new Set();
+const selectedKeys = new Set();
 /** @type {Record<string, any> | null} */
 let currentState = null;
 
@@ -93,14 +93,14 @@ function syncBatchBar() {
   }
   let count = 0;
   for (const item of downloadable) {
-    if (selectedUrls.has(item.url)) {
+    if (selectedKeys.has(item.key)) {
       count += 1;
     }
   }
   elBtnChooseVideo.classList.toggle("hidden", !currentState.host?.chooseVideo ||
     currentState.drmDetected || !downloadable.some(canChooseVideo));
   elBtnChooseVideo.disabled = !count || !currentState.host?.appRunning ||
-    downloadable.some((item) => selectedUrls.has(item.url) && !canChooseVideo(item));
+    downloadable.some((item) => selectedKeys.has(item.key) && !canChooseVideo(item));
   elChkSelectAll.checked = count > 0 && count === totalDownloadable;
   elChkSelectAll.indeterminate = count > 0 && count < totalDownloadable;
   elSelectedCount.textContent = msg("selectedCount", [String(count)]);
@@ -145,10 +145,10 @@ function renderStatus(state) {
 function renderMedia(state) {
   const items = Array.isArray(state.media) ? state.media : [];
   const downloadable = items.filter(isItemSelectable);
-  const validUrls = new Set(downloadable.map((i) => i.url));
-  for (const existing of Array.from(selectedUrls)) {
-    if (!validUrls.has(existing)) {
-      selectedUrls.delete(existing);
+  const validKeys = new Set(downloadable.map((i) => i.key));
+  for (const existing of Array.from(selectedKeys)) {
+    if (!validKeys.has(existing)) {
+      selectedKeys.delete(existing);
     }
   }
 
@@ -167,14 +167,14 @@ function renderMedia(state) {
     row.className = "media-item";
     if (!selectable) {
       row.classList.add("unselectable");
-    } else if (selectedUrls.has(item.url)) {
+    } else if (selectedKeys.has(item.key)) {
       row.classList.add("selected");
     }
 
     const chk = document.createElement("input");
     chk.type = "checkbox";
     chk.className = "media-checkbox";
-    chk.checked = selectable && selectedUrls.has(item.url);
+    chk.checked = selectable && selectedKeys.has(item.key);
     // DRM 与仅识别不可下载条目严禁勾选
     chk.disabled = !selectable;
     if (item.status === "drm" || item.drm) {
@@ -186,10 +186,10 @@ function renderMedia(state) {
         return;
       }
       if (chk.checked) {
-        selectedUrls.add(item.url);
+        selectedKeys.add(item.key);
         row.classList.add("selected");
       } else {
-        selectedUrls.delete(item.url);
+        selectedKeys.delete(item.key);
         row.classList.remove("selected");
       }
       syncBatchBar();
@@ -255,7 +255,7 @@ function renderMedia(state) {
       btn.disabled = true;
       showFeedback("");
       try {
-        const res = await sendBg({ type: "popup_download_media", url: item.url });
+        const res = await sendBg({ type: "popup_download_media", key: item.key });
         if (res && res.ok && res.accepted) {
           btn.textContent = msg("btnSent");
         } else {
@@ -295,10 +295,10 @@ async function refresh() {
 
 elChkSelectAll.addEventListener("change", () => {
   const downloadable = getDownloadableItems(currentState);
-  selectedUrls.clear();
+  selectedKeys.clear();
   if (elChkSelectAll.checked) {
     for (const item of downloadable) {
-      selectedUrls.add(item.url);
+      selectedKeys.add(item.key);
     }
   }
   if (currentState) {
@@ -311,12 +311,12 @@ elBtnChooseVideo.addEventListener("click", async () => {
   try {
     const res = await sendBg({
       type: "popup_choose_video",
-      urls: [...selectedUrls],
+      keys: [...selectedKeys],
       tabId: currentState.tab.id,
       pageUrl: currentState.tab.url,
     });
     if (!res?.ok || !res.accepted) throw new Error(res?.message || msg("errRequestFailed"));
-    selectedUrls.clear();
+    selectedKeys.clear();
     renderMedia(currentState);
     showFeedback(msg("overlaySent"), true);
   } catch (err) {
@@ -327,7 +327,7 @@ elBtnChooseVideo.addEventListener("click", async () => {
 
 elBtnDownloadSelected.addEventListener("click", async () => {
   const downloadable = getDownloadableItems(currentState);
-  const chosen = downloadable.filter((item) => selectedUrls.has(item.url)).map((item) => item.url);
+  const chosen = downloadable.filter((item) => selectedKeys.has(item.key)).map((item) => item.url);
   if (chosen.length === 0) {
     return;
   }
@@ -340,7 +340,7 @@ elBtnDownloadSelected.addEventListener("click", async () => {
         res.kind === "batch" || chosen.length >= 2 ? msg("btnBatchSent") : msg("btnSent"),
         true,
       );
-      selectedUrls.clear();
+      selectedKeys.clear();
       if (currentState) {
         renderMedia(currentState);
       }

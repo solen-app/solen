@@ -23,7 +23,10 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
                 at: index,
                 title: match &stream.probed {
                     Ok(StreamMedia::Web(web)) => web.media.title.clone(),
-                    _ => stream.label.clone().unwrap_or_else(|| short(&stream.url)),
+                    _ => match &stream.label {
+                        Some(label) => format!("{label} · {}", short(&stream.url)),
+                        None => short(&stream.url),
+                    },
                 },
                 detail: describe_stream(stream),
                 tag: stream_tag(stream),
@@ -79,9 +82,11 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
 fn describe_stream(stream: &StreamOption) -> String {
     let mut parts = vec![match &stream.source {
         StreamSource::Page => tr!("内置网页", "內建網頁", "In-app browser").to_owned(),
-        StreamSource::Browser => tr!("浏览器", "瀏覽器", "Browser").to_owned(),
+        StreamSource::Browser | StreamSource::PrivateExpired => {
+            tr!("浏览器", "瀏覽器", "Browser").to_owned()
+        }
         StreamSource::Plugin(id) => id.clone(),
-        StreamSource::PluginSearch => tr!("插件", "外掛", "Plugin").to_owned(),
+        StreamSource::PluginSearch(_) => tr!("插件", "外掛", "Plugin").to_owned(),
     }];
     match &stream.probed {
         Ok(StreamMedia::Web(web)) => {
@@ -102,10 +107,19 @@ fn describe_stream(stream: &StreamOption) -> String {
                 parts.push(tr!("不支持续传", "不支援續傳", "Cannot resume").to_owned());
             }
         }
-        Err(_) if stream.source == StreamSource::PluginSearch => {
-            parts.push(tr!("未找到可用视频", "未找到可用影片", "No video available").to_owned())
-        }
-        Err(reason) => parts.push(reason.clone()),
+        Err(reason) => parts.push(match stream.source {
+            StreamSource::PrivateExpired => tr!(
+                "请从私密窗口重新选片",
+                "請從私密視窗重新選片",
+                "Select videos again in the private window"
+            )
+            .to_owned(),
+            StreamSource::PluginSearch(solen_app::FailureKind::Unsupported) => {
+                tr!("未找到可用视频", "未找到可用影片", "No video available").to_owned()
+            }
+            StreamSource::PluginSearch(kind) => format::failure(kind).reason.to_owned(),
+            _ => reason.clone(),
+        }),
     }
     parts.join(" · ")
 }

@@ -1687,6 +1687,8 @@ impl Render for Shell {
             .on_action(cx.listener(Self::focus_search_key))
             .on_action(cx.listener(Self::select_all_key))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::find_video_plugin))
+            .on_action(cx.listener(Self::open_video_page))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::primary))

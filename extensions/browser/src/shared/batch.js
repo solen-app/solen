@@ -397,6 +397,7 @@ export function filterSelectableMediaItems(tabItems, selectedUrls) {
     if (item.drm || item.status !== "supported" || item.downloadable === false) {
       continue;
     }
+    wanted.delete(item.url);
     out.push(item);
   }
   return out;

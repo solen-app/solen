@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 23] = [
+const MIGRATIONS: [Migration; 24] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -54,7 +54,19 @@ const MIGRATIONS: [Migration; 23] = [
     add_clipboard_monitor,
     add_recording_log,
     add_segment_bytes,
+    add_browser_videos,
 ];
+
+/// 第 24 版：普通窗口在选片结束前保留勾选的输入，私密窗口只存空数组。NULL 表示普通任务。
+fn add_browser_videos(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN browser_videos TEXT CHECK (
+            browser_videos IS NULL OR (kind = 'pending' AND source_browser IS NOT NULL
+            AND json_valid(browser_videos) AND json_type(browser_videos) = 'array')
+         );",
+    )?;
+    Ok(())
+}
 
 /// 第 23 版：已有 HLS 结果按分片总量标记，保留原始字节数，不据此推算合并文件的大小。
 fn add_segment_bytes(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -2391,6 +2403,66 @@ pub fn insert_pending_with_batch(
     Ok(TaskId(tx.last_insert_rowid()))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredVideo {
+    url: String,
+    headers: Vec<(String, String)>,
+    label: Option<String>,
+    frame_id: Option<u64>,
+}
+
+pub(crate) fn set_browser_videos(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    videos: &[crate::BrowserVideo],
+) -> Result<(), Error> {
+    let items = videos
+        .iter()
+        .map(|video| StoredVideo {
+            url: video.url.to_string(),
+            headers: video.headers.clone(),
+            label: video.label.clone(),
+            frame_id: video.frame_id,
+        })
+        .collect::<Vec<_>>();
+    if tx.execute(
+        "UPDATE task SET browser_videos = ?2 WHERE id = ?1",
+        params![id.0, to_json(&items)],
+    )? != 1
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+pub(crate) fn browser_videos(
+    tx: &Transaction<'_>,
+    id: TaskId,
+) -> Result<Option<Vec<crate::BrowserVideo>>, Error> {
+    let json: Option<String> = tx.query_row(
+        "SELECT browser_videos FROM task WHERE id = ?1",
+        [id.0],
+        |row| row.get(0),
+    )?;
+    json.map(|value| {
+        let items: Vec<StoredVideo> = serde_json::from_str(&value)
+            .map_err(|error| Error::Corrupt(format!("浏览器选片记录无效：{error}")))?;
+        items
+            .into_iter()
+            .map(|item| {
+                Ok(crate::BrowserVideo {
+                    url: Url::parse(&item.url)
+                        .map_err(|error| Error::Corrupt(format!("浏览器视频地址无效：{error}")))?,
+                    headers: item.headers,
+                    label: item.label,
+                    frame_id: item.frame_id,
+                })
+            })
+            .collect()
+    })
+    .transpose()
+}
+
 /// 定下任务时的附加选项。
 #[derive(Default)]
 pub struct SettleOptions<'a> {
@@ -2470,7 +2542,7 @@ pub fn settle_with(
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
                          overwrite = ?40, renamed_from = ?41, audio_only = ?42,
                          source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44,
-                         plugin_account = CASE WHEN ?2 = 'web' THEN COALESCE(?45, plugin_account) ELSE NULL END
+                         plugin_account = ?45, browser_videos = NULL
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -7231,28 +7303,21 @@ mod tests {
             for migration in &MIGRATIONS[..21] {
                 migration(&tx).unwrap();
             }
-            let media = insert(
-                &tx,
-                &spec(OutputSpec::Mp4(m("a.mp4"))),
-                Some(&m("a.hsdl")),
-                None,
-                1,
-            )
-            .unwrap();
-            let file = insert(&tx, &file_spec(m("b.zip")), Some(&m("b.hsdl")), None, 2).unwrap();
-            let unfinished = insert(
-                &tx,
-                &spec(OutputSpec::Mp4(m("c.mp4"))),
-                Some(&m("c.hsdl")),
-                None,
-                3,
-            )
-            .unwrap();
+            // 直接写第 21 版能表示的记录，保持迁移输入与当前任务写入格式独立。
             tx.execute(
-                "UPDATE task SET status = 'done', bytes = 4096 WHERE id IN (?1, ?2)",
-                params![media.0, file.0],
-            )
-            .unwrap();
+                "INSERT INTO task (kind, title, url, headers, created_at, preference, output_kind, mp4_path, live, work_dir, status, bytes)
+                 VALUES ('hls', 'a', 'https://example.com/a', '[]', 1, ?1, 'mp4', ?2, 0, ?3, 'done', 4096),
+                        ('hls', 'c', 'https://example.com/c', '[]', 3, ?1, 'mp4', ?4, 0, ?5, 'running', NULL)",
+                params![r#"{"variant":"best","audio":"default"}"#,text("a.mp4"), text("a.hsdl"), text("c.mp4"), text("c.hsdl")],
+            ).unwrap();
+            let media = TaskId(1);
+            let unfinished = TaskId(2);
+            tx.execute(
+                "INSERT INTO task (kind, title, url, headers, created_at, file_path, file_accepts_ranges, work_dir, status, bytes)
+                 VALUES ('file', 'b', 'https://example.com/b', '[]', 2, ?1, 1, ?2, 'done', 4096)",
+                params![text("b.zip"),text("b.hsdl")],
+            ).unwrap();
+            let file = TaskId(3);
             tx.pragma_update(None, "user_version", 21).unwrap();
             tx.commit().unwrap();
             (media, file, unfinished)

@@ -341,10 +341,10 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
         .iter()
         .map(|option| {
             let (source, plugin) = match &option.source {
-                StreamSource::Browser => ("browser", None),
+                StreamSource::Browser | StreamSource::PrivateExpired => ("browser", None),
                 StreamSource::Page => ("page", None),
                 StreamSource::Plugin(id) => ("plugin", Some(id)),
-                StreamSource::PluginSearch => ("plugin", None),
+                StreamSource::PluginSearch(_) => ("plugin", None),
             };
             let display = |url: &hs_m3u8_core::Url| {
                 format!("{}{}", url.origin().ascii_serialization(), url.path())
@@ -372,6 +372,9 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
                     })),
                     None,
                 ),
+                Err(_) if option.source == StreamSource::PrivateExpired => {
+                    (None, None, None, Some("private-expired"))
+                }
                 Err(_) => (None, None, None, Some("unavailable")),
             };
             json!({

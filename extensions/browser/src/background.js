@@ -342,20 +342,31 @@ function scheduleOverlayMediaPush(tabId) {
   overlayPushTimers.set(tabId, timer);
 }
 
+// 同一地址在不同框架中的登录上下文不同。低延迟 HLS 刷新只更新地址，不占用新名额。
+function mediaKey(rawItem) {
+  const url = new URL(rawItem.url);
+  url.hash = "";
+  if (rawItem.format === "HLS") {
+    url.search = url.search.slice(1).split("&")
+      .filter((part) => !/^_HLS_(msn|part|skip)(=|$)/.test(part)).join("&");
+  }
+  return JSON.stringify([rawItem.frameId ?? null, url.href]);
+}
+
 function recordMediaItem(tabId, rawItem) {
   if (tabId < 0 || !rawItem || !rawItem.url) {
     return;
   }
   const bucket = getTabMediaBucket(tabId, rawItem.pageUrl || "", Boolean(rawItem.incognito));
-  const existing = bucket.items.get(rawItem.url);
+  const key = mediaKey(rawItem);
+  const existing = bucket.items.get(key);
   const drm = Boolean(rawItem.drm || existing?.drm || bucket.drmDetected);
   const drmSystem = rawItem.drmSystem || existing?.drmSystem || bucket.drmSystem || null;
   const downloadable = rawItem.downloadable ?? existing?.downloadable ?? true;
   const merged = {
     url: rawItem.url,
-    // 多个框架报告同址时不能据此折叠另一个框架的子清单。
-    frameId: existing && rawItem.frameId !== undefined && existing.frameId !== rawItem.frameId
-      ? null : (rawItem.frameId ?? existing?.frameId ?? null),
+    key,
+    frameId: rawItem.frameId ?? null,
     nonGet: Boolean(existing?.nonGet || rawItem.nonGet),
     format: rawItem.format || existing?.format || "MEDIA",
     filename: rawItem.filename || existing?.filename || deriveNameFromUrl(rawItem.url),
@@ -373,7 +384,7 @@ function recordMediaItem(tabId, rawItem) {
     status: resolveSupportStatus({ downloadable, drm }),
     seenAt: existing?.seenAt || Date.now(),
   };
-  bucket.items.set(rawItem.url, merged);
+  bucket.items.set(key, merged);
   if (bucket.items.size > MAX_MEDIA_PER_TAB) {
     const oldestKey = bucket.items.keys().next().value;
     if (oldestKey) bucket.items.delete(oldestKey);
@@ -771,11 +782,11 @@ async function chooseVideo(msg) {
   const bucket = tabMedia.get(msg.tabId);
   const invalid = () => new Error(i18nMsg("errNoDownloadableMedia", "No downloadable media items selected"));
   if (!tab || tab.id !== msg.tabId || tab.url !== msg.pageUrl || !bucket ||
-      bucket.pageUrl !== tab.url || bucket.drmDetected || !Array.isArray(msg.urls) || !msg.urls.length) {
+      bucket.pageUrl !== tab.url || bucket.drmDetected || !Array.isArray(msg.keys) || !msg.keys.length) {
     throw invalid();
   }
-  const selected = filterSelectableMediaItems([...bucket.items.values()], msg.urls);
-  if (selected.length !== msg.urls.length || !selected.every(canChooseVideo)) throw invalid();
+  const selected = [...new Set(msg.keys)].map((key) => bucket.items.get(key));
+  if (selected.length !== msg.keys.length || !selected.every((item) => item && canChooseVideo(item))) throw invalid();
   const incognito = Boolean(tab.incognito || bucket.incognito);
   const store = await resolveCookieStoreId(tab.id, incognito, tab.cookieStoreId);
   const origin = new URL(tab.url).origin;
@@ -791,7 +802,10 @@ async function chooseVideo(msg) {
   }));
   const current = await getActiveTabSafe();
   if (current?.id !== tab.id || current.url !== tab.url || tabMedia.get(tab.id) !== bucket ||
-      bucket.drmDetected || !selected.every((item) => canChooseVideo(bucket.items.get(item.url) ?? {}))) {
+      bucket.drmDetected || !selected.every((item) => {
+        const current = bucket.items.get(item.key);
+        return current?.url === item.url && canChooseVideo(current);
+      })) {
     throw invalid();
   }
   const payload = { pageUrl: tab.url, incognito, items };
@@ -801,7 +815,7 @@ async function chooseVideo(msg) {
   return bridge.request("choose_video", payload, 10_000);
 }
 
-async function inspectManifestForTab(tabId, url, format, incognito) {
+async function inspectManifestForTab(tabId, url, format, incognito, frameId) {
   // 私密窗口不额外发起持久化侧探测，仅使用已有响应/EME 信号
   if (incognito || (format !== "HLS" && format !== "DASH")) {
     return;
@@ -812,10 +826,11 @@ async function inspectManifestForTab(tabId, url, format, incognito) {
     if (!resp.ok) return;
     const text = await resp.text();
     if (text.length > 512 * 1024) return;
-    if (bucket !== tabMedia.get(tabId) || !bucket?.items.has(url)) return;
+    if (bucket !== tabMedia.get(tabId) || bucket?.items.get(mediaKey({url, format, frameId}))?.url !== url) return;
     const parsed = format === "HLS" ? inspectHlsManifest(text) : inspectDashManifest(text);
     recordMediaItem(tabId, {
       url,
+      frameId,
       format,
       quality: parsed.quality,
       width: parsed.width,
@@ -965,7 +980,7 @@ if (api.webRequest) {
           incognito: ctx.incognito,
         });
         if (classified.format === "HLS" || classified.format === "DASH") {
-          void inspectManifestForTab(details.tabId, details.url, classified.format, ctx.incognito);
+          void inspectManifestForTab(details.tabId, details.url, classified.format, ctx.incognito, details.frameId >= 0 ? details.frameId : null);
         }
       })();
     },
@@ -1147,7 +1162,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const ctx = await resolveTabContext(tabId, Boolean(sender.tab.incognito));
       const bucket = tabMedia.get(tabId);
       const targetUrl = String(msg.url || "");
-      const item = bucket?.items.get(targetUrl);
+      const item = bucket && [...bucket.items.values()].find((entry) =>
+        entry.url === targetUrl && entry.frameId === (sender.frameId ?? null));
       if (bucket?.drmDetected || item?.drm || item?.status === "drm") {
         sendResponse({
           ok: false,
@@ -1327,7 +1343,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tab = await getActiveTabSafe();
       const tabId = tab?.id ?? -1;
       const bucket = tabMedia.get(tabId);
-      const item = bucket?.items.get(msg.url);
+      const item = bucket?.items.get(msg.key);
       if (!item) {
         sendResponse({ ok: false, message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected") });
         return;
