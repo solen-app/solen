@@ -1198,12 +1198,18 @@ impl Shell {
     ) -> gpui_kit::Result<()> {
         if self.in_tray != hidden {
             solen_webview::set_window_visible(window, !hidden)?;
-            self.in_tray = hidden;
             if hidden {
+                // 两次轮询之间复制的编辑内容也属于当前输入，不能在关窗后自动建单。
+                if self.clipboard_suppression(window, cx)
+                    == crate::clipboard::ClipboardSuppression::ConsumedByInput
+                {
+                    self.sync_clipboard_baseline_if_enabled(cx);
+                }
                 // 隐藏后可能没有下一帧，必须立即收起网页并静音。
                 self.pages
                     .update(cx, |pages, cx| pages.put_on_screen(None, cx));
             }
+            self.in_tray = hidden;
             cx.notify();
         }
         Ok(())
