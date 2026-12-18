@@ -216,6 +216,43 @@ pub struct WebSpec {
     pub plugin: String,
 }
 
+impl WebSpec {
+    /// 以 @ 开头的来源标识不属于插件编号的取值域。
+    pub(crate) const PAGE_TRACKS: &'static str = "@page";
+    pub fn page_tracks(&self) -> bool {
+        self.plugin == Self::PAGE_TRACKS
+    }
+}
+
+impl Task {
+    pub fn can_reselect_video(&self) -> bool {
+        if self.spec.source_page.is_none()
+            || !matches!(self.status, Status::Done | Status::Failed(_))
+        {
+            return false;
+        }
+        match &self.spec.kind {
+            Kind::Hls(_) | Kind::Web(_) => true,
+            Kind::File(f) => {
+                f.expected.content_type.as_deref().is_some_and(|s| {
+                    let s = s.to_ascii_lowercase();
+                    s.starts_with("video/")
+                        || s.starts_with("audio/mp4")
+                        || s.starts_with("application/mp4")
+                        || s.starts_with("audio/x-m4a")
+                }) || f
+                    .path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| {
+                        crate::naming::is_video_extension(e) || e.eq_ignore_ascii_case("m4a")
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
 /// 提供云离线的网盘。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudProvider {

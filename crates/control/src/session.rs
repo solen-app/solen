@@ -378,14 +378,18 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 wire::replace_outcome(&outcome, lang)
             })
         }
-        Call::RedownloadUnconfirmed(call::Id { id }) => {
+        Call::ReselectVideo(call::Id { id }) | Call::RedownloadUnconfirmed(call::Id { id }) => {
             let at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .and_then(|since| i64::try_from(since.as_secs()).ok())
                 .ok_or_else(|| Fault::internal("系统时间不对"))?;
             later(
-                handle.redownload_unconfirmed(TaskId(id), at),
+                if matches!(call, Call::ReselectVideo(_)) {
+                    handle.reselect_video(TaskId(id), at)
+                } else {
+                    handle.redownload_unconfirmed(TaskId(id), at)
+                },
                 |new_task| json!({ "id": new_task.id.0 }),
             )
         }
@@ -1072,6 +1076,12 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
                 folder: place(folder, cat)?,
             }
         }
+        call::Answer::Tracks { index, audio } => Answer::Tracks {
+            index,
+            audio,
+            folder: None,
+            name: None,
+        },
         call::Answer::Stream { index } => Answer::Stream(index),
         call::Answer::OpenPage {} => Answer::OpenPage,
         call::Answer::FindPlugin {} => Answer::FindPlugin,

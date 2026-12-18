@@ -1,6 +1,7 @@
 //! 网页里找到的一条流与它在后台探测到哪一步。
 
-use hs_m3u8_core::{FileInfo, Probe, Url};
+use super::MediaFile;
+use hs_m3u8_core::{Probe, Url};
 
 use super::Stream;
 
@@ -13,7 +14,7 @@ pub enum StreamMedia {
     /// HLS 播放列表
     Hls(Box<Probe>),
     /// 视频直链文件
-    File(Box<FileInfo>),
+    File(Box<MediaFile>),
     /// 同一插件媒体的格式集合，保留解析时的来源与账号。
     Web(std::sync::Arc<crate::Resolved>),
 }
@@ -25,9 +26,16 @@ impl StreamMedia {
         match self {
             StreamMedia::Hls(_) => true,
             StreamMedia::Web(_) => false,
-            StreamMedia::File(info) => info
-                .length
-                .is_some_and(|length| length >= MIN_AUTO_ADOPT_FILE_BYTES),
+            StreamMedia::File(info) => {
+                !info.tracks.is_ok_and(|t| t.video.is_none() || !t.audio)
+                    && !info
+                        .content_type
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().starts_with("audio/"))
+                    && info
+                        .length
+                        .is_some_and(|length| length >= MIN_AUTO_ADOPT_FILE_BYTES)
+            }
         }
     }
 }
@@ -67,6 +75,8 @@ pub struct Found {
     /// 脚本采集到的清晰度或名称线索（如 `1080p`、`HD`）；没有时为 None
     pub label: Option<String>,
     pub check: Check,
+    pub(crate) companion: Option<Url>,
+    pub(crate) conflicting: bool,
     /// 配请求头时没带上的、放不进请求头的 Cookie 个数
     pub skipped: usize,
 }
@@ -91,6 +101,8 @@ impl Found {
             agent,
             label,
             check: Check::Waiting,
+            companion: None,
+            conflicting: false,
             skipped: 0,
         }
     }
@@ -223,6 +235,14 @@ fn key(url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hs_m3u8_core::FileInfo;
+
+    fn file(info: FileInfo) -> StreamMedia {
+        StreamMedia::File(Box::new(MediaFile {
+            info,
+            tracks: Err(crate::page::Inspection::Unknown),
+        }))
+    }
 
     fn found(text: &str) -> Found {
         Found::new(Stream {
@@ -325,7 +345,7 @@ mod tests {
                 label: label.map(str::to_owned),
             });
             item.check = Check::Ready {
-                media: StreamMedia::File(Box::new(FileInfo {
+                media: file(FileInfo {
                     url: Url::parse(final_url).unwrap(),
                     length,
                     accepts_ranges: true,
@@ -333,7 +353,7 @@ mod tests {
                     last_modified: None,
                     content_type: Some("video/mp4".to_owned()),
                     file_name: None,
-                })),
+                }),
                 headers: Vec::new(),
                 parts: Vec::new(),
             };
@@ -357,7 +377,7 @@ mod tests {
         assert_eq!(all[0].label.as_deref(), Some("1080p"));
 
         // 自动采用阈值边界
-        let small = StreamMedia::File(Box::new(FileInfo {
+        let small = file(FileInfo {
             url: Url::parse("https://cdn.example/ad.mp4").unwrap(),
             length: Some(MIN_AUTO_ADOPT_FILE_BYTES - 1),
             accepts_ranges: true,
@@ -365,8 +385,8 @@ mod tests {
             last_modified: None,
             content_type: Some("video/mp4".to_owned()),
             file_name: None,
-        }));
-        let unknown = StreamMedia::File(Box::new(FileInfo {
+        });
+        let unknown = file(FileInfo {
             url: Url::parse("https://cdn.example/unknown.mp4").unwrap(),
             length: None,
             accepts_ranges: false,
@@ -374,8 +394,8 @@ mod tests {
             last_modified: None,
             content_type: Some("video/mp4".to_owned()),
             file_name: None,
-        }));
-        let big = StreamMedia::File(Box::new(FileInfo {
+        });
+        let big = file(FileInfo {
             url: Url::parse("https://cdn.example/main.mp4").unwrap(),
             length: Some(MIN_AUTO_ADOPT_FILE_BYTES),
             accepts_ranges: true,
@@ -383,7 +403,7 @@ mod tests {
             last_modified: None,
             content_type: Some("video/mp4".to_owned()),
             file_name: None,
-        }));
+        });
         assert!(!small.auto_adoptable());
         assert!(!unknown.auto_adoptable());
         assert!(big.auto_adoptable());

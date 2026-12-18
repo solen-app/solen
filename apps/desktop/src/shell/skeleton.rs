@@ -259,7 +259,7 @@ impl Shell {
             }
         };
         // 单栏里选文件时没有放圆盘的地方
-        let disc = (at != DiscAt::Aside || !layout.single).then(|| {
+        let disc = (self.preview.is_none() && (at != DiscAt::Aside || !layout.single)).then(|| {
             stage::disc(
                 point(px(center.0), px(center.1)),
                 radius,
@@ -272,6 +272,22 @@ impl Shell {
         let mut reach = radius;
         let mut content: Vec<AnyElement> = Vec::new();
         let mut placed: Vec<AnyElement> = Vec::new();
+        if let Some(preview) = &self.preview {
+            let width = (radius * 3.56).min(layout.right - layout.left);
+            placed.push(
+                div()
+                    .absolute()
+                    .top(px(center.1 - radius))
+                    .left(px(center.0 - width * 0.5))
+                    .w(px(width))
+                    .h(px(2. * radius))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .child(preview.element(cx))
+                    .into_any_element(),
+            );
+        }
         let mut deferred_notes = notes;
         if let Some(Choosing {
             options,
@@ -327,6 +343,12 @@ impl Shell {
                     );
                 }
                 Options::Streams(items) => {
+                    if !groups.is_empty() {
+                        content.push(
+                            self.groups_row(id, std::mem::take(&mut groups), cx)
+                                .into_any_element(),
+                        );
+                    }
                     content.push(self.options_list(id, items, cx).into_any_element());
                 }
             }
@@ -356,6 +378,27 @@ impl Shell {
         }
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
+        }
+        if row.idle() && row.task.can_reselect_video() {
+            content.push(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        Button::new(
+                            "reselect-video",
+                            tr!(
+                                "重新选片并另存 · R",
+                                "重新選片並另存 · R",
+                                "Choose again & save a copy · R"
+                            ),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| this.reselect_video(id, cx))),
+                    )
+                    .into_any_element(),
+            );
         }
         if row.idle() && !row.logging_in() && row.task.can_set_proxy() {
             content.push(self.task_proxy_section(row, cx).into_any_element());

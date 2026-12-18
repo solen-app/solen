@@ -648,6 +648,77 @@ fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((start, end, total))
 }
 
+/// 预览与媒体信息探测复用直链的代理、请求头与重定向规则，只读指定范围。
+pub(crate) async fn media_bytes(
+    source: &Source,
+    info: &FileInfo,
+    start: u64,
+    limit: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let changed = || CoreError::NotExpected {
+        url: Box::new(source.url.clone()),
+    };
+    let end = start
+        .checked_add(limit as u64)
+        .ok_or_else(changed)?
+        .min(info.length.unwrap_or(u64::MAX));
+    if start >= end || (start != 0 && !info.accepts_ranges) {
+        return Err(changed());
+    }
+    let cancel = CancellationToken::new();
+    let response = send_controlled_get(
+        source,
+        info.accepts_ranges.then_some((start, end - 1)),
+        &cancel,
+    )
+    .await?;
+    let header = |key| response.headers().get(key).and_then(|v| v.to_str().ok());
+    if let Some(etag) = strong_etag(info.etag.as_deref())
+        && header(reqwest::header::ETAG).is_some_and(|current| current != etag)
+    {
+        return Err(changed());
+    }
+    let mut wanted = end - start;
+    match response.status().as_u16() {
+        200 if start == 0
+            && !response
+                .content_length()
+                .zip(info.length)
+                .is_some_and(|(a, b)| a != b) => {}
+        206 => {
+            let (first, last, total) = header(CONTENT_RANGE)
+                .and_then(parse_content_range)
+                .ok_or_else(changed)?;
+            if first != start || last >= end || total.zip(info.length).is_some_and(|(a, b)| a != b)
+            {
+                return Err(changed());
+            }
+            wanted = last - first + 1;
+        }
+        200 => return Err(changed()),
+        code => {
+            return Err(CoreError::Http {
+                url: Box::new(source.url.clone()),
+                kind: HttpErrorKind::Status(code),
+                retry_after: None,
+            });
+        }
+    }
+    let bytes = read_stream_prefix(
+        response,
+        &source.url,
+        wanted as usize,
+        source.http.timeouts.read_idle,
+        None,
+        &cancel,
+    )
+    .await?;
+    if bytes.is_empty() || (info.length.is_some() && bytes.len() as u64 != wanted) {
+        return Err(changed());
+    }
+    Ok(bytes)
+}
+
 /// 对缺失或泛化 MIME 的响应执行流式首部嗅探（至多读取前 `4 KiB` 即关闭连接，不限总响应长度），
 /// 拦截未声明 `text/html` 的任意大小或 `Transfer-Encoding: chunked` HTML 登录页/拦截页。
 pub(crate) async fn sniff_ambiguous_html(

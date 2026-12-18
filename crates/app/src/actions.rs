@@ -163,10 +163,11 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
     }
 }
 
-/// 任务有请求头可改：BT、云离线与来源是磁力链接或种子文件的没有。
+/// 只有共用一组 HTTP 请求头的任务可直接编辑。分轨各自的凭据不能跨来源复用。
 fn has_headers(task: &Task) -> bool {
     task.spec.torrent().is_none()
         && task.spec.cloud().is_none()
+        && !task.spec.web().is_some_and(crate::WebSpec::page_tracks)
         && !intake::torrent_source(&task.spec.url)
 }
 

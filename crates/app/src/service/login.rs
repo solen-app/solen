@@ -132,7 +132,7 @@ impl Shared {
                     Some(
                         PageEvent::Verdict(_)
                         | PageEvent::Challenge(_)
-                        | PageEvent::Stream(_)
+                        | PageEvent::Stream(_) | PageEvent::Pair(_)
                         | PageEvent::Download(_)
                         | PageEvent::Title(_)
                         | PageEvent::Navigated

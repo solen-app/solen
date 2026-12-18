@@ -111,6 +111,19 @@ async fn serve(headers: HeaderMap, uri: Uri) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     match name {
+        "video" | "audio" if member => {
+            let folder = fixtures.with_file_name("fmp4_a").join(name);
+            let mut bytes = std::fs::read(folder.join("init.mp4")).unwrap();
+            let audio = name == "audio";
+            for i in 0..if audio { 3 } else { 2 } {
+                bytes.extend(std::fs::read(folder.join(format!("seg{i}.m4s"))).unwrap());
+            }
+            ranged_bytes(
+                &headers,
+                if audio { "audio/mp4" } else { "video/mp4" },
+                bytes,
+            )
+        }
         "index.m3u8" | "tier.m3u8" => PLAYLIST.into_response(),
         "master.m3u8" => MASTER.into_response(),
         "seg0.ts" | "seg1.ts" => std::fs::read(fixtures.join(name)).unwrap().into_response(),
@@ -1348,4 +1361,120 @@ fn idle_waiting_pages_yield_to_auto_page_and_direct_file_then_resume_in_place() 
         "宿主同时打开网页峰值超出上限"
     );
     assert!(rig.model.peak <= 2, "事件模型同时开页峰值超出上限");
+}
+
+#[test]
+fn separate_tracks_require_an_unambiguous_player_or_an_explicit_choice() {
+    let mut rig = Rig::new("page-tracks", quick());
+    rig.service.set_confirm_before_start(true).unwrap();
+    for (case, partners) in [
+        ("other-frame", vec![("watch/2", "members/audio")]),
+        (
+            "conflict",
+            vec![
+                ("watch/1", "members/audio"),
+                ("watch/1", "members/audio?alt"),
+            ],
+        ),
+        ("one-player", vec![("watch/1", "members/audio")]),
+    ] {
+        let id = rig.paste("watch/1");
+        rig.page_loaded(id);
+        rig.host.send(id, PageEvent::Title(case.to_owned()));
+        rig.stream(id, "members/video");
+        rig.stream(id, "members/audio");
+        rig.stream(id, "members/audio?alt");
+        for (frame, audio) in partners {
+            rig.host.send(
+                id,
+                PageEvent::Pair(Box::new((
+                    rig.url(frame),
+                    rig.url("members/video"),
+                    rig.url(audio),
+                ))),
+            );
+        }
+        rig.wait("分轨候选", |rig| {
+            matches!(rig.model.offer(id), Some(Offer::Streams(_)))
+        });
+        let Some(Offer::Streams(options)) = rig.model.offer(id) else {
+            unreachable!()
+        };
+        assert_eq!(options.len(), 3);
+        assert!(options[0].tracks().unwrap().video_only());
+        assert!(options[1].tracks().unwrap().audio_only());
+        assert_eq!(
+            options[0].paired_audio(options),
+            (case == "one-player").then_some(1)
+        );
+        let choose = |index, audio| Answer::Tracks {
+            index,
+            audio,
+            folder: None,
+            name: None,
+        };
+        assert!(matches!(
+            rig.service.choose(id, choose(1, Some(2))),
+            Err(Error::InvalidInput(_))
+        ));
+        let answer = if case == "one-player" {
+            Answer::Stream(0)
+        } else {
+            choose(0, Some(2))
+        };
+        rig.service.choose(id, answer).unwrap();
+        rig.wait("合并确认", |rig| {
+            matches!(
+                rig.model.offer(id),
+                Some(Offer::Confirm(Recognized::Paired { .. }))
+            )
+        });
+        let output = rig.folder.join(case);
+        let save = Answer::File {
+            folder: output.clone(),
+        };
+        rig.service.choose(id, save.clone()).unwrap();
+        rig.status(id, &Status::Done);
+        let first = rig.service.task(id).unwrap();
+        let file = first.spec.outputs()[0].to_owned();
+        assert_eq!(file.parent().unwrap(), output);
+        let kept = std::fs::read(&file).unwrap();
+        let copy = rig
+            .rt
+            .block_on(rig.service.reselect_video(id, 2))
+            .unwrap()
+            .unwrap()
+            .id;
+        rig.wait("重选", |rig| {
+            matches!(rig.model.offer(copy), Some(Offer::Streams(_)))
+        });
+        assert!(rig.host.open().is_empty());
+        let Some(Offer::Streams(options)) = rig.model.offer(copy) else {
+            unreachable!()
+        };
+        assert!(options[0].previous);
+        assert_eq!(options[1].previous, case == "one-player");
+        assert_eq!(options[2].previous, case != "one-player");
+        assert_eq!(
+            rig.service
+                .task(copy)
+                .unwrap()
+                .spec
+                .pending()
+                .unwrap()
+                .folder,
+            output
+        );
+        rig.service.choose(copy, choose(0, None)).unwrap();
+        rig.wait("仅画面", |rig| {
+            matches!(
+                rig.model.offer(copy),
+                Some(Offer::Confirm(Recognized::File(_)))
+            )
+        });
+        rig.service.choose(copy, save).unwrap();
+        rig.status(copy, &Status::Done);
+        assert_ne!(rig.service.task(copy).unwrap().spec.outputs()[0], file);
+        assert_eq!(std::fs::read(file).unwrap(), kept);
+    }
 }

@@ -35,6 +35,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
 | `tasks.replaceSource` | `id`，`source`：`{ kind: "source-page" }` \| `{ kind: "plugin" }` \| `{ kind: "paste", text }` | `{ outcome: "resumed" \| "opening-page" \| "unconfirmed", unconfirmedSource? }` |
+| `tasks.reselectVideo` | id | 返回新任务的编号 { id }。本次会话的非私密候选可直接重选，缓存已清除时打开来源页。另存时自动编号。 |
 | `tasks.redownloadUnconfirmed` | `id` | `{ id }`：保持原任务已下数据不动，自动编号另存新建的任务编号 |
 | `tasks.dismissUnconfirmed` | `id` | 清除未确认换源状态，返回 `{}` |
 | `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |
@@ -112,6 +113,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `page`（其余） | 在应用的网页中操作，不用回答 |
 | `duplicate` | `{ kind: "duplicate", mode: "auto-number" \| "overwrite" \| "rename", name? }`（`offer` 含 `folder`、`name`、`suggested`、`canOverwrite`；`mode: "rename"` 时 `name` 必填） |
 | `account-required` | 在桌面应用的插件原生登录界面完成授权，不经 `tasks.choose` 提交认证输入（`offer` 仅含非敏感插件与等待目标摘要 `{ plugin, name, name_i18n, version, reason, target, message, notice }`，不广播 `login` 交互视图或二维码原文） |
+
+选片时 tracks 标明实测的 video（宽高或 null）、audio（是否含音轨）、duration（毫秒，可空）和 single（单轨）。无法识别时 tracks 为 null。previous 标记上次选择，pairedAudio 为播放器明确关联的默认音轨下标。stream 使用该默认值。用 `{ kind: "tracks", index, audio? }` 指定独立音轨，省略 audio 时只保存所选条目。合并确认以 file.paired 标明。
 
 每个视频候选包含 `source`（`browser`、`page`、`plugin`）、`plugin`（插件编号或 null）、`url`（仅源站和路径）、`label`（标题或画质线索）和 `kind`。详情位于同名字段 `hls`、`file`（url、name、length、acceptsRanges、contentType）或 `web`（title、choices、preferred）。探测失败时 kind 为 null，reason 为 unavailable，不能选用。
 

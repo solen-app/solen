@@ -18,6 +18,7 @@ mod output;
 mod paste;
 mod plugin_login;
 mod popovers;
+mod preview;
 mod quit;
 mod skeleton;
 mod standby;
@@ -207,6 +208,7 @@ pub struct Shell {
     /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
     picks: HashMap<TaskId, stage::Picks>,
     video_picks: HashMap<TaskId, choosing::VideoPicks>,
+    preview: Option<preview::Preview>,
     /// 选中的任务停在网页上、用户收起了网页：任务、那个网页实例的编号（[`crate::pages::Tab::id`]）与收起时的 [`Row::since`]
     folded: Option<(TaskId, u64, u64)>,
     /// 当前选中批次的舞台局部交互状态（筛选、排序、行内编辑与虚拟列表滚动句柄）
@@ -370,6 +372,7 @@ impl Shell {
             _reannounce_tick: None,
             picks: HashMap::new(),
             video_picks: HashMap::new(),
+            preview: None,
             folded: None,
             batch_stage: None,
             return_to_batch: None,
@@ -1680,6 +1683,7 @@ impl Render for Shell {
         } else {
             Layout::beside(COLUMN_LEFT + column, width, height)
         };
+        self.sync_preview(scene.is_some(), window, cx);
         let stage = if multi && !single {
             Some(self.render_multi_stage(layout, rate_at, cx))
         } else if let Some(bid) = selected_batch_id {
@@ -1741,6 +1745,8 @@ impl Render for Shell {
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::find_video_plugin))
             .on_action(cx.listener(Self::open_video_page))
+            .on_action(cx.listener(Self::next_sound))
+            .on_action(cx.listener(Self::reselect_key))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::primary))

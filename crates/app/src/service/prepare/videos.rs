@@ -1,8 +1,56 @@
-//! 探测结果只在准备期间留在内存。补充来源不提交草稿，也不替换原候选的请求头。
+//! 候选缓存在本次会话中，补充来源不提交草稿，也不替换原候选的请求头。
 use super::*;
 use crate::page::{Stream, drop_parts, probe_video};
 
 impl super::super::Handle {
+    /// 只读当前选片列表中已验证的 MP4。界面拿不到签名 URL 对应的凭据。
+    /// 限制单次预览的流量，选项切换时释放句柄即可中止请求。
+    pub fn preview_track(
+        &self,
+        id: TaskId,
+        index: usize,
+    ) -> tokio_util::task::AbortOnDropHandle<Result<String, Error>> {
+        use base64::Engine as _;
+        let shared = self.shared.clone();
+        tokio_util::task::AbortOnDropHandle::new(self.runtime().spawn(async move {
+            let (mut source, info, limit) = {
+                let offers = lock(&shared.offers);
+                let asked = offers.get(&id).ok_or(Error::NotFound(id))?;
+                let Offer::Streams(items) = &asked.offer else {
+                    return Err(Error::NotFound(id));
+                };
+                let item = items.get(index).ok_or(Error::NotFound(id))?;
+                let file = item.file().ok_or(Error::NotFound(id))?;
+                let tracks = item.tracks().ok_or(Error::NotFound(id))?;
+                let origin = asked.streams[index]
+                    .as_ref()
+                    .expect("已探测文件保留请求上下文");
+                let mut source = hs_m3u8_core::Source::new(origin.url.clone());
+                source.http.headers.clone_from(&origin.headers);
+                (
+                    source,
+                    file.info.clone(),
+                    if tracks.video.is_some() {
+                        2 << 20
+                    } else {
+                        256 << 10
+                    },
+                )
+            };
+            source.http.proxy = shared.get(id)?.proxy.effective(shared.settings()?.proxy);
+            let bytes = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                crate::file::media_bytes(&source, &info, 0, limit),
+            )
+            .await
+            .map_err(|_| Error::TimedOut {
+                action: crate::error::TimeoutAction::Network,
+                after: std::time::Duration::from_secs(8),
+            })??;
+            Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+        }))
+    }
+
     pub fn has_video_choices(&self, id: TaskId) -> bool {
         lock(&self.shared.video_choices).contains_key(&id)
     }
@@ -326,6 +374,8 @@ impl Asked {
         };
         let option = StreamOption {
             source,
+            companion: None,
+            previous: false,
             url: origin.url.clone(),
             label,
             probed,
@@ -348,6 +398,7 @@ impl Asked {
                 .zip(&self.frames)
                 .position(|((old, stored), context)| {
                     old.source == next.source
+                        && old.companion == next.companion
                         && old.url == next.url
                         && old.probed == next.probed
                         && context == &frame
@@ -369,5 +420,197 @@ impl Asked {
             self.frames.push(frame);
         }
         Ok(())
+    }
+}
+
+impl StreamOption {
+    pub fn file(&self) -> Option<&crate::page::MediaFile> {
+        if let Ok(StreamMedia::File(file)) = &self.probed {
+            Some(file)
+        } else {
+            None
+        }
+    }
+
+    pub fn tracks(&self) -> Option<crate::page::Tracks> {
+        self.file()?.tracks.ok()
+    }
+
+    /// 只有同一次探测中播放器明确关联且无冲突的两路才默认配对。
+    pub fn paired_audio(&self, options: &[Self]) -> Option<usize> {
+        let audio = self.companion.as_ref()?;
+        let video = self.tracks().filter(|t| t.video_only())?;
+        let mut matches = options.iter().enumerate().filter(|(_, o)| {
+            o.source == self.source && &o.url == audio && o.companion.as_ref() == Some(&self.url)
+        });
+        let (index, other) = matches.next()?;
+        let sound = other.tracks().filter(|t| t.audio_only())?;
+        if matches.next().is_some()
+            || (video.duration_ms.is_some()
+                && sound.duration_ms.is_some()
+                && !video.close_to(sound))
+        {
+            return None;
+        }
+        Some(index)
+    }
+}
+use crate::store::PageTrack;
+use solen_plugin::{FormatKey, Track};
+
+impl Asked {
+    pub(super) fn selected_tracks(&self) -> Result<[PageTrack; 2], Error> {
+        let Offer::Streams(options) = &self.offer else {
+            unreachable!("选片任务保留原候选")
+        };
+        let track = |audio: bool| {
+            let (file, origin) = options
+                .iter()
+                .zip(&self.streams)
+                .find_map(|(option, origin)| {
+                    let tracks = option.tracks()?;
+                    (option.previous
+                        && if audio {
+                            tracks.audio_only()
+                        } else {
+                            tracks.video_only()
+                        })
+                    .then_some(())?;
+                    Some((option.file()?, origin.as_ref()?))
+                })
+                .ok_or_else(|| Error::Corrupt("缺少选中的音视频轨道".into()))?;
+            Ok::<_, Error>(PageTrack {
+                url: origin.url.to_string(),
+                headers: origin.headers.clone(),
+                length: file.length,
+                accepts_ranges: file.accepts_ranges,
+                etag: file.etag.clone(),
+                last_modified: file.last_modified.clone(),
+            })
+        };
+        Ok([track(false)?, track(true)?])
+    }
+}
+
+pub(super) fn pair_draft(
+    task: &Task,
+    options: &[StreamOption],
+    title: Option<&str>,
+    index: usize,
+    audio: usize,
+    folder: PathBuf,
+) -> Result<Draft, Error> {
+    let video = options
+        .get(index)
+        .filter(|o| o.tracks().is_some_and(|t| t.video_only()));
+    let sound = options
+        .get(audio)
+        .filter(|o| o.tracks().is_some_and(|t| t.audio_only()));
+    let (Some(v), Some(a)) = (video, sound) else {
+        return Err(Error::InvalidInput("请选择独立的视频轨和音频轨".into()));
+    };
+    let key = |item: &StreamOption, audio: bool| FormatKey {
+        id: crate::file::sha256_hex(item.url.as_str()),
+        video: if audio { Track::Absent } else { Track::Unknown },
+        audio: if audio { Track::Unknown } else { Track::Absent },
+        height: item.tracks().and_then(|t| t.video.map(|s| s.1)),
+        size: item.file().and_then(|f| f.length),
+        language: None,
+        ext: Some(if audio { "m4a" } else { "mp4" }.into()),
+    };
+    let video = key(v, false);
+    let audio = key(a, true);
+    if video.id == audio.id
+        || video
+            .size
+            .zip(audio.size)
+            .is_some_and(|(v, a)| v.checked_add(a).is_none())
+    {
+        return Err(Error::InvalidInput("音视频地址或大小无效".into()));
+    }
+    Ok(Draft {
+        url: task.spec.url.clone(),
+        headers: vec![],
+        folder,
+        source_page: Some(task.spec.url.clone()),
+        source_browser: task.spec.source_browser,
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
+        plugin_account: None,
+        kind: DraftKind::Web(Box::new(WebDraft {
+            plugin: crate::WebSpec::PAGE_TRACKS.into(),
+            title: naming::task_title(&task.spec.url, title),
+            extractor: "MediaSource".into(),
+            video_id: crate::file::sha256_hex(&format!("{}{}", video.id, audio.id)),
+            video: Some(video),
+            audio: Some(audio),
+            container: crate::web::Container::Mp4,
+            ext: "mp4".into(),
+        })),
+    })
+}
+
+impl super::super::Handle {
+    /// 从原候选另存。重启或缓存淘汰后显式回到来源页，不会自动采用第一个视频。
+    pub fn reselect_video(
+        &self,
+        id: TaskId,
+        at: i64,
+    ) -> tokio::task::JoinHandle<Result<Task, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            let task = shared.get(id)?;
+            let page = task
+                .spec
+                .source_page
+                .clone()
+                .filter(|url| matches!(url.scheme(), "http" | "https"))
+                .filter(|_| task.can_reselect_video())
+                .ok_or_else(|| Error::InvalidInput("该任务没有可重选的视频来源".into()))?;
+            let folder = task
+                .spec
+                .outputs()
+                .first()
+                .and_then(|path| path.parent())
+                .ok_or(Error::NotFound(id))?
+                .to_owned();
+            let private = {
+                let mut store = lock(&shared.store);
+                let tx = store.transaction()?;
+                store::private_task(&tx, id)?
+            };
+            let choices = lock(&shared.video_history)
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, choices)| choices.clone());
+            if private {
+                return Err(Error::InvalidInput("请从私密窗口重新选片".into()));
+            }
+            let choices = choices.filter(|_| !crate::is_expired_download(&task));
+            shared
+                .add_starting(
+                    Intake {
+                        url: page.clone(),
+                        folder,
+                        headers: Vec::new(),
+                    },
+                    at,
+                    AddMeta {
+                        expires_at: None,
+                        auto_categorize: false,
+                        source_page: Some(page),
+                        source_browser: task.spec.source_browser,
+                        suggested_filename: None,
+                        incognito: false,
+                        proxy: task.proxy,
+                        force_auto_number: false,
+                        plugin_account: None,
+                        redownload_preset: None,
+                    },
+                    choices.map_or(Entry::Page, |choices| Entry::Return(Box::new(choices))),
+                )
+                .await
+        })
     }
 }

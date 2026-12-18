@@ -11,6 +11,7 @@ use crate::stage::{self, Pick, Picks};
 #[derive(Default)]
 pub(super) struct VideoPicks {
     stream: Option<usize>,
+    sound: Option<Option<usize>>,
     output: Option<(Offer, Picks)>,
     pub(super) name: Option<String>,
 }
@@ -30,7 +31,10 @@ impl Shell {
             .unwrap_or_else(|| stage::default_picks(row, offer, Some(tasks.settings())));
         let saved = self.video_picks.entry(id).or_default();
         match offer {
-            Offer::Streams(_) => saved.stream = Some(picks.tier),
+            Offer::Streams(_) => {
+                saved.stream = Some(picks.tier);
+                saved.sound = Some(picks.audio);
+            }
             Offer::WebQuality(_) | Offer::Confirm(_) | Offer::Quality(_) => {
                 saved.stream.get_or_insert(0);
                 saved.name = self.outputs.get(&id).and_then(|d| d.custom_stem());
@@ -134,7 +138,7 @@ impl Shell {
         match answer {
             None => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
             Some(Ok(mut answer)) => {
-                if let Answer::Stream(index) = answer {
+                if let Answer::Tracks { index, audio, .. } = answer {
                     self.remember_video(id, cx);
                     if let Some(saved) = self.video_picks.get(&id)
                         && let Some((_, picks)) = &saved.output
@@ -142,7 +146,8 @@ impl Shell {
                         let folder = (picks.folder_source == stage::FolderSource::Manual)
                             .then(|| picks.folder.clone());
                         if folder.is_some() || saved.name.is_some() {
-                            answer = Answer::StreamOutput {
+                            answer = Answer::Tracks {
+                                audio,
                                 index,
                                 folder,
                                 name: saved.name.clone(),
@@ -255,7 +260,10 @@ impl Shell {
                         .stream
                         .filter(|i| options.get(*i).is_some_and(|v| v.probed.is_ok()))
                     {
-                        picks.tier = index;
+                        picks.apply(Pick::Tier(index), offer);
+                        if let Some(sound) = saved.sound {
+                            picks.apply(Pick::Sound(sound), offer);
+                        }
                     }
                 }
                 Offer::WebQuality(_) | Offer::Confirm(_) | Offer::Quality(_) => {

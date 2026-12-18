@@ -23,6 +23,7 @@ pub enum Call {
     SetHeaders(SetHeaders),
     SetProxy(SetProxy),
     ReplaceSource(ReplaceSource),
+    ReselectVideo(Id),
     RedownloadUnconfirmed(Id),
     DismissUnconfirmed(Id),
     Reorder(Reorder),
@@ -81,6 +82,7 @@ impl Call {
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
             "tasks.setProxy" => Call::SetProxy(read(params)?),
             "tasks.replaceSource" => Call::ReplaceSource(read(params)?),
+            "tasks.reselectVideo" => Call::ReselectVideo(read(params)?),
             "tasks.redownloadUnconfirmed" => Call::RedownloadUnconfirmed(read(params)?),
             "tasks.dismissUnconfirmed" => Call::DismissUnconfirmed(read(params)?),
             "tasks.reorder" => Call::Reorder(read(params)?),
@@ -198,6 +200,10 @@ pub enum Answer {
     File {
         folder: Option<PathBuf>,
         name: Option<String>,
+    },
+    Tracks {
+        index: usize,
+        audio: Option<usize>,
     },
     Stream {
         index: usize,

@@ -606,6 +606,32 @@ impl Watch<'_> {
                 }
             }
             PageEvent::Stream(stream) => self.add(*stream),
+            PageEvent::Pair(pair) => {
+                let (frame, video, audio) = *pair;
+                let same = |url: &hs_m3u8_core::Url| {
+                    self.found
+                        .iter()
+                        .any(|f| f.frame.as_ref() == Some(&frame) && f.url == *url)
+                };
+                if video != audio && same(&video) && same(&audio) {
+                    for item in self
+                        .found
+                        .iter_mut()
+                        .filter(|f| f.frame.as_ref() == Some(&frame))
+                    {
+                        let partner = if item.url == video {
+                            &audio
+                        } else if item.url == audio {
+                            &video
+                        } else {
+                            continue;
+                        };
+                        item.conflicting |= item.companion.as_ref().is_some_and(|p| p != partner);
+                        item.companion = Some(partner.clone());
+                    }
+                    self.unlisted = self.browsing;
+                }
+            }
             PageEvent::Download(_) => {}
             PageEvent::Title(title) => {
                 let title = naming::clean_title(&title);

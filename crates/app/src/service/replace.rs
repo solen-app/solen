@@ -2384,7 +2384,8 @@ fn is_replaceable_spec(spec: &crate::TaskSpec, work_dir: Option<&Path>) -> bool 
         return false;
     }
     match &spec.kind {
-        Kind::File(_) | Kind::Web(_) => true,
+        Kind::File(_) => true,
+        Kind::Web(web) => !web.page_tracks(),
         Kind::Hls(hls) => !hls.live,
         Kind::Pending(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
     }
