@@ -1922,7 +1922,8 @@ impl Handle {
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
-        self.shared.change(|tx| {
+        let mut store = lock(&self.shared.store);
+        let task = self.shared.write_in(&mut store, |tx| {
             let mut task = self.shared.stopped(tx, id)?;
             let headerless = task.spec.torrent().is_some()
                 || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
@@ -1939,6 +1940,10 @@ impl Handle {
                 .persist_headers_respecting_ephemeral(tx, id, headers)?;
             Ok(task)
         })?;
+        self.shared.forget_video_history(id);
+        self.shared.events.send(Event::Changed {
+            task: Box::new(task),
+        });
         if lock(&self.shared.unconfirmed_sources).remove(&id).is_some() {
             self.shared.events.send(Event::SourceUnconfirmed {
                 id,
@@ -2502,9 +2507,13 @@ impl Shared {
         Ok(())
     }
 
+    fn forget_video_history(&self, id: TaskId) {
+        lock(&self.video_history).retain(|(key, _)| *key != id);
+    }
+
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.clear_ephemeral(id);
-        lock(&self.video_history).retain(|(key, _)| *key != id);
+        self.forget_video_history(id);
         lock(&self.browsing_pages).remove(&id);
         lock(&self.offers).remove(&id);
         self.events.send(Event::Removed { id });
@@ -4167,6 +4176,14 @@ impl Shared {
                 "只有排队中的任务可以立即开始".to_owned(),
             ));
         }
+        if run == Run::InstallPlugin {
+            if task.spec.web().is_none_or(crate::WebSpec::page_tracks) {
+                return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
+            }
+            if !self.plugins.available() {
+                return Err(Error::PluginUnavailable);
+            }
+        }
         let needs_slot = spec_occupies_slot(&task.spec, run);
         let max_concurrent = usize::from(store::settings(&tx)?.max_concurrent);
         let active = self.active_slots();
@@ -4206,15 +4223,7 @@ impl Shared {
             Run::WriteRecorded => {
                 Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
             }
-            Run::InstallPlugin => {
-                if task.spec.web().is_none_or(crate::WebSpec::page_tracks) {
-                    return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
-                }
-                if !self.plugins.available() {
-                    return Err(Error::PluginUnavailable);
-                }
-                self.launch(&tx, &task, true, None)?
-            }
+            Run::InstallPlugin => self.launch(&tx, &task, true, None)?,
         };
         task.status = Status::Running;
         task.write_only = run == Run::WriteRecorded;

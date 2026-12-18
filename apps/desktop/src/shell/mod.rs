@@ -1188,7 +1188,20 @@ impl Shell {
                 {
                     self.sync_clipboard_baseline_if_enabled(cx);
                 }
-                // 隐藏后可能没有下一帧，必须立即收起网页并静音。
+                // 隐藏后可能没有下一帧，必须立即终止预览、收起网页并静音。
+                if let Some(preview) = self.preview.take()
+                    && let Some(view) = preview.view
+                    && let Err(error) = view.read(cx).silence_media(true)
+                {
+                    self.tell(
+                        tr_format!(
+                            "预览静音失败：{error}",
+                            "預覽靜音失敗：{error}",
+                            "Could not mute the preview. {error}"
+                        ),
+                        cx,
+                    );
+                }
                 self.pages
                     .update(cx, |pages, cx| pages.put_on_screen(None, cx));
             }

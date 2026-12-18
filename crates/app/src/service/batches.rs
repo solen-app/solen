@@ -2860,6 +2860,7 @@ impl Shared {
             let discarding = lock(&self.discarding);
             for task in members {
                 if !matches!(&task.status, Status::Failed(f) if f.kind.headers_likely_missing())
+                    || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
                     || request.check_target(&task.spec.url).is_err()
                     || running.contains_key(&task.id)
                     || discarding.contains(&task.id)
@@ -2916,6 +2917,7 @@ impl Shared {
             self.commit(tx, applied)?;
         }
         for t in updated {
+            self.forget_video_history(t.id);
             self.events.send(Event::Changed { task: Box::new(t) });
         }
         let mut resumed = 0;

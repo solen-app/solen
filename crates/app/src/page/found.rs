@@ -28,10 +28,7 @@ impl StreamMedia {
             StreamMedia::Web(_) => false,
             StreamMedia::File(info) => {
                 !info.tracks.is_ok_and(|t| t.video.is_none() || !t.audio)
-                    && !info
-                        .content_type
-                        .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().starts_with("audio/"))
+                    && !info.audio_hint
                     && info
                         .length
                         .is_some_and(|length| length >= MIN_AUTO_ADOPT_FILE_BYTES)
@@ -75,8 +72,10 @@ pub struct Found {
     /// 脚本采集到的清晰度或名称线索（如 `1080p`、`HD`）；没有时为 None
     pub label: Option<String>,
     pub check: Check,
-    pub(crate) companion: Option<Url>,
-    pub(crate) conflicting: bool,
+    // 原请求与最终响应都被探测且同一框架、响应和请求头一致时，播放器可能上报后者。
+    reported_final: Option<Url>,
+    companion: Option<Url>,
+    conflicting: bool,
     /// 配请求头时没带上的、放不进请求头的 Cookie 个数
     pub skipped: usize,
 }
@@ -101,6 +100,7 @@ impl Found {
             agent,
             label,
             check: Check::Waiting,
+            reported_final: None,
             companion: None,
             conflicting: false,
             skipped: 0,
@@ -122,6 +122,44 @@ impl Found {
     /// 框架报的另算一条，不能顶替这一条。
     pub fn same(&self, other: &Found) -> bool {
         self.key == other.key && self.frame == other.frame && self.top == other.top
+    }
+
+    pub(crate) fn reported(&self, url: &Url) -> bool {
+        self.url == *url || self.reported_final.as_ref() == Some(url)
+    }
+
+    pub(crate) fn associate(&mut self, partner: &Url) {
+        self.conflicting |= self.companion.as_ref().is_some_and(|p| p != partner);
+        self.companion = Some(partner.clone());
+    }
+
+    /// 只在这一次探测的同一框架内确认双向关联。合并其他来源后不按 URL 重新匹配。
+    pub(crate) fn paired_audio(&self, found: &[Self]) -> Option<usize> {
+        let tracks = |item: &Self| match &item.check {
+            Check::Ready {
+                media: StreamMedia::File(file),
+                ..
+            } if !item.conflicting => file.tracks.ok(),
+            _ => None,
+        };
+        let video = tracks(self).filter(|t| t.video_only())?;
+        let url = self.companion.as_ref()?;
+        let mut matches = found.iter().enumerate().filter(|(_, o)| {
+            o.frame == self.frame
+                && o.top == self.top
+                && o.reported(url)
+                && o.companion.as_ref().is_some_and(|u| self.reported(u))
+        });
+        let (index, other) = matches.next()?;
+        let sound = tracks(other).filter(|t| t.audio_only())?;
+        if matches.next().is_some()
+            || (video.duration_ms.is_some()
+                && sound.duration_ms.is_some()
+                && !video.close_to(sound))
+        {
+            return None;
+        }
+        Some(index)
     }
 
     /// 同一文档、同一框架内，只有清单明确列出的地址才是它的一档。签名变化与内容编号变化无法区分。
@@ -205,6 +243,21 @@ pub(crate) fn drop_parts(found: &mut Vec<Found>) {
             if found[earlier].label.is_none() {
                 found[earlier].label = found[later].label.take();
             }
+            let (before, rest) = found.split_at_mut(later);
+            let kept = &mut before[earlier];
+            let removed = &rest[0];
+            if let Check::Ready {
+                media: StreamMedia::File(file),
+                ..
+            } = &removed.check
+                && file.url == removed.url
+            {
+                kept.reported_final = Some(removed.url.clone());
+            }
+            if let Some(url) = &removed.companion {
+                kept.associate(url);
+                kept.conflicting |= removed.conflicting;
+            }
             duplicate[later] = true;
         }
     }
@@ -240,6 +293,7 @@ mod tests {
     fn file(info: FileInfo) -> StreamMedia {
         StreamMedia::File(Box::new(MediaFile {
             info,
+            audio_hint: false,
             tracks: Err(crate::page::Inspection::Unknown),
         }))
     }

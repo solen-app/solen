@@ -374,7 +374,7 @@ impl Asked {
         };
         let option = StreamOption {
             source,
-            companion: None,
+            paired_audio: None,
             previous: false,
             url: origin.url.clone(),
             label,
@@ -391,31 +391,60 @@ impl Asked {
         else {
             unreachable!("补充来源两侧都是选片列表")
         };
-        for ((next, origin), frame) in incoming.into_iter().zip(more.streams).zip(more.frames) {
-            if let Some(index) = options
-                .iter()
-                .zip(&self.streams)
-                .zip(&self.frames)
-                .position(|((old, stored), context)| {
-                    old.source == next.source
-                        && old.companion == next.companion
-                        && old.url == next.url
-                        && old.probed == next.probed
-                        && context == &frame
-                        && stored.as_ref().map(|s| (&s.headers, &s.title))
-                            == origin.as_ref().map(|s| (&s.headers, &s.title))
-                })
-            {
-                self.streams[index] = origin;
+        // 先计算新下标，避免视频指向列表中后出现、又被去重的音轨。
+        let same = |a: usize, b: usize| {
+            let old = &options[a];
+            let new = &incoming[b];
+            fn context(origin: &Origin) -> (&[(String, String)], &Option<String>) {
+                (&origin.headers, &origin.title)
+            }
+            old.source == new.source
+                && old.url == new.url
+                && old.probed == new.probed
+                && self.frames[a] == more.frames[b]
+                && self.streams[a].as_ref().map(context) == more.streams[b].as_ref().map(context)
+        };
+        let mut next = options.len();
+        let indices: Vec<_> = incoming
+            .iter()
+            .enumerate()
+            .map(|(b, item)| {
+                options
+                    .iter()
+                    .enumerate()
+                    .position(|(a, old)| {
+                        same(a, b)
+                            && match (old.paired_audio, item.paired_audio) {
+                                (None, None) => true,
+                                (Some(x), Some(y)) => same(x, y),
+                                _ => false,
+                            }
+                    })
+                    .unwrap_or_else(|| {
+                        let i = next;
+                        next += 1;
+                        i
+                    })
+            })
+            .collect();
+        if next > 200 {
+            return Err(Stop::failed(
+                FailureKind::Unsupported,
+                "视频候选超过 200 条",
+            ));
+        }
+        for (i, ((mut item, origin), frame)) in incoming
+            .into_iter()
+            .zip(more.streams)
+            .zip(more.frames)
+            .enumerate()
+        {
+            if indices[i] < options.len() {
+                self.streams[indices[i]] = origin;
                 continue;
             }
-            if options.len() >= 200 {
-                return Err(Stop::failed(
-                    FailureKind::Unsupported,
-                    "视频候选超过 200 条",
-                ));
-            }
-            options.push(next);
+            item.paired_audio = item.paired_audio.map(|index| indices[index]);
+            options.push(item);
             self.streams.push(origin);
             self.frames.push(frame);
         }
@@ -434,25 +463,6 @@ impl StreamOption {
 
     pub fn tracks(&self) -> Option<crate::page::Tracks> {
         self.file()?.tracks.ok()
-    }
-
-    /// 只有同一次探测中播放器明确关联且无冲突的两路才默认配对。
-    pub fn paired_audio(&self, options: &[Self]) -> Option<usize> {
-        let audio = self.companion.as_ref()?;
-        let video = self.tracks().filter(|t| t.video_only())?;
-        let mut matches = options.iter().enumerate().filter(|(_, o)| {
-            o.source == self.source && &o.url == audio && o.companion.as_ref() == Some(&self.url)
-        });
-        let (index, other) = matches.next()?;
-        let sound = other.tracks().filter(|t| t.audio_only())?;
-        if matches.next().is_some()
-            || (video.duration_ms.is_some()
-                && sound.duration_ms.is_some()
-                && !video.close_to(sound))
-        {
-            return None;
-        }
-        Some(index)
     }
 }
 use crate::store::PageTrack;
@@ -585,7 +595,7 @@ impl super::super::Handle {
                 .find(|(key, _)| *key == id)
                 .map(|(_, choices)| choices.clone());
             if private {
-                return Err(Error::InvalidInput("请从私密窗口重新选片".into()));
+                return Err(Error::PrivateVideo);
             }
             let choices = choices.filter(|_| !crate::is_expired_download(&task));
             shared

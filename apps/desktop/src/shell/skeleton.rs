@@ -379,7 +379,11 @@ impl Shell {
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
         }
-        if row.idle() && row.task.can_reselect_video() {
+        if !editing_proxy
+            && self.editing_headers.is_none()
+            && row.idle()
+            && row.task.can_reselect_video()
+        {
             content.push(
                 div()
                     .flex()

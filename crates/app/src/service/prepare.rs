@@ -162,7 +162,8 @@ pub enum StreamSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamOption {
     pub source: StreamSource,
-    pub companion: Option<Url>,
+    /// 同次探测、同一框架确认的独立音轨在候选列表中的下标。
+    pub paired_audio: Option<usize>,
     pub previous: bool,
     pub url: Url,
     /// 脚本采集到的清晰度或名称线索（如 `1080p`、`HD`）；没有时为 None
@@ -375,7 +376,8 @@ impl Asked {
         let mut frames = Vec::with_capacity(found.len());
         let mut options = Vec::with_capacity(found.len());
         let mut streams = Vec::with_capacity(found.len());
-        for found in found {
+        let pairs: Vec<_> = found.iter().map(|item| item.paired_audio(&found)).collect();
+        for (found, paired_audio) in found.into_iter().zip(pairs) {
             let (probed, origin) = match found.check {
                 Check::Ready { media, headers, .. } => (
                     Ok(media),
@@ -400,7 +402,7 @@ impl Asked {
             options.push(StreamOption {
                 source: StreamSource::Page,
                 previous: false,
-                companion: found.companion.filter(|_| !found.conflicting),
+                paired_audio,
                 url: found.url,
                 label,
                 probed,
@@ -3306,7 +3308,7 @@ impl Shared {
                         index,
                         None,
                         None,
-                        options.get(index).and_then(|o| o.paired_audio(options)),
+                        options.get(index).and_then(|o| o.paired_audio),
                     ),
                     Answer::StreamOutput {
                         index,
@@ -3316,7 +3318,7 @@ impl Shared {
                         index,
                         folder,
                         name,
-                        options.get(index).and_then(|o| o.paired_audio(options)),
+                        options.get(index).and_then(|o| o.paired_audio),
                     ),
                     _ => unreachable!("只接受选片回答"),
                 };

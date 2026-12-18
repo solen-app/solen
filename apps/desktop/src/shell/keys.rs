@@ -236,7 +236,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.list.read(cx).is_multi()
+        if self.task_proxy.is_none()
+            && self.editing_headers.is_none()
+            && !self.list.read(cx).is_multi()
             && (!super::single_column(window) || self.viewing)
             && let Some(id) = self.selected(cx)
             && self

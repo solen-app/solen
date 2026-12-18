@@ -37,8 +37,9 @@ pub const SCRIPT: &str = r#"
   var channel = webkit || webview2 || window.ipc;
   var post = channel.postMessage.bind(channel);
   var stringify = JSON.stringify;
+  var prefix = "@channel@";
   var send = function (message) {
-    try { post(stringify(message)); } catch (e) {}
+    try { post(prefix + stringify(message)); } catch (e) {}
   };
   if (window === window.top) {
     var status = null;
@@ -155,8 +156,8 @@ pub const SCRIPT: &str = r#"
       if (!group) {
         group = [];
         sources.set(this, group);
-        this.addEventListener("sourceended", function () {
-          if (group.length !== 2 || this.activeSourceBuffers.length !== 2) return;
+        this.addEventListener("sourceended", function (event) {
+          if (!event.isTrusted || this.readyState !== "ended" || group.length !== 2 || this.activeSourceBuffers.length !== 2) return;
           var v = group.find(function (x) { return x.kind === "video"; });
           var a = group.find(function (x) { return x.kind === "audio"; });
           if (!v || !a || !v.url || !a.url || v.url === a.url) return;
@@ -180,7 +181,9 @@ pub const SCRIPT: &str = r#"
     SourceBuffer.prototype.appendBuffer = function (input) {
       var track = buffers.get(this);
       if (track) {
-        var url = origins.get(input.buffer || input);
+        var view = ArrayBuffer.isView(input);
+        var complete = !view || (input.byteOffset === 0 && input.byteLength === input.buffer.byteLength);
+        var url = complete && origins.get(view ? input.buffer : input);
         if (!url || this.timestampOffset !== 0 || this.mode !== "segments" ||
           (track.url !== undefined && track.url !== url)) track.url = null;
         else track.url = url;

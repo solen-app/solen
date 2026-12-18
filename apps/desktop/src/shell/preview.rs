@@ -20,7 +20,7 @@ struct Selection {
 
 pub(super) struct Preview {
     selection: Selection,
-    view: Option<Entity<WebView>>,
+    pub(super) view: Option<Entity<WebView>>,
     failed: bool,
     _loading: gpui_kit::Task<()>,
 }

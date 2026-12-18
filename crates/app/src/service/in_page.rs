@@ -611,7 +611,7 @@ impl Watch<'_> {
                 let same = |url: &hs_m3u8_core::Url| {
                     self.found
                         .iter()
-                        .any(|f| f.frame.as_ref() == Some(&frame) && f.url == *url)
+                        .any(|f| f.frame.as_ref() == Some(&frame) && f.reported(url))
                 };
                 if video != audio && same(&video) && same(&audio) {
                     for item in self
@@ -619,15 +619,14 @@ impl Watch<'_> {
                         .iter_mut()
                         .filter(|f| f.frame.as_ref() == Some(&frame))
                     {
-                        let partner = if item.url == video {
+                        let partner = if item.reported(&video) {
                             &audio
-                        } else if item.url == audio {
+                        } else if item.reported(&audio) {
                             &video
                         } else {
                             continue;
                         };
-                        item.conflicting |= item.companion.as_ref().is_some_and(|p| p != partner);
-                        item.companion = Some(partner.clone());
+                        item.associate(partner);
                     }
                     self.unlisted = self.browsing;
                 }

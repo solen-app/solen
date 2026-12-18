@@ -1376,6 +1376,7 @@ fn separate_tracks_require_an_unambiguous_player_or_an_explicit_choice() {
                 ("watch/1", "members/audio?alt"),
             ],
         ),
+        ("shared-url", vec![("watch/1", "members/audio")]),
         ("one-player", vec![("watch/1", "members/audio")]),
     ] {
         let id = rig.paste("watch/1");
@@ -1394,19 +1395,52 @@ fn separate_tracks_require_an_unambiguous_player_or_an_explicit_choice() {
                 ))),
             );
         }
+        if case == "shared-url" {
+            rig.stream(id, "members/video?alt");
+            rig.host.send(
+                id,
+                PageEvent::Pair(Box::new((
+                    rig.url("watch/1"),
+                    rig.url("members/video?alt"),
+                    rig.url("members/audio"),
+                ))),
+            );
+            for path in ["members/video", "members/audio"] {
+                rig.host.send(
+                    id,
+                    PageEvent::Stream(Box::new(Stream {
+                        url: rig.url(path),
+                        frame: Some(rig.url("watch/2")),
+                        top: Some(rig.url("watch/1")),
+                        agent: "FakeBrowser/1".to_owned(),
+                        label: None,
+                    })),
+                );
+            }
+            rig.host.send(
+                id,
+                PageEvent::Pair(Box::new((
+                    rig.url("watch/2"),
+                    rig.url("members/video"),
+                    rig.url("members/audio"),
+                ))),
+            );
+        }
         rig.wait("分轨候选", |rig| {
             matches!(rig.model.offer(id), Some(Offer::Streams(_)))
         });
         let Some(Offer::Streams(options)) = rig.model.offer(id) else {
             unreachable!()
         };
-        assert_eq!(options.len(), 3);
+        if case == "shared-url" {
+            assert_eq!(options.len(), 6);
+            assert_eq!(options[4].paired_audio, Some(5));
+        } else {
+            assert_eq!(options.len(), 3);
+        }
         assert!(options[0].tracks().unwrap().video_only());
         assert!(options[1].tracks().unwrap().audio_only());
-        assert_eq!(
-            options[0].paired_audio(options),
-            (case == "one-player").then_some(1)
-        );
+        assert_eq!(options[0].paired_audio, (case == "one-player").then_some(1));
         let choose = |index, audio| Answer::Tracks {
             index,
             audio,

@@ -333,6 +333,14 @@ pub fn error(err: &solen_app::Error) -> String {
                 id.0
             );
         }
+        E::PrivateVideo => {
+            return tr!(
+                "请从私密窗口重新选片",
+                "請從私密視窗重新選片",
+                "Select videos again in the private window"
+            )
+            .to_owned();
+        }
         E::HandoffExpired => {
             return tr!(
                 "交接超时，下载由浏览器继续",

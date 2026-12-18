@@ -21,7 +21,7 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
             usable: stream.probed.is_ok(),
         })
         .collect();
-    items.sort_by_key(|item| rank(&streams[item.at], streams));
+    items.sort_by_key(|item| rank(&streams[item.at]));
     let current = streams.get(picks.tier);
     let start_detail = current.and_then(picked_detail);
     let tracks = current.and_then(StreamOption::tracks);
@@ -77,15 +77,12 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
     )
 }
 
-pub(super) fn rank(
-    stream: &StreamOption,
-    streams: &[StreamOption],
-) -> (u8, std::cmp::Reverse<u64>) {
+pub(super) fn rank(stream: &StreamOption) -> (u8, std::cmp::Reverse<u64>) {
     let tracks = stream.tracks();
     let rank = match &stream.probed {
         Err(_) => 5,
         Ok(StreamMedia::Hls(_) | StreamMedia::Web(_)) => 1,
-        Ok(_) if stream.paired_audio(streams).is_some() => 0,
+        Ok(_) if stream.paired_audio.is_some() => 0,
         Ok(_) if tracks.is_some_and(|t| t.video.is_none()) => 4,
         Ok(_) if tracks.is_some() => 2,
         Ok(_) => 3,
@@ -108,7 +105,7 @@ fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> Strin
     if let Some(t) = stream.tracks() {
         parts.push(match (t.video, t.audio) {
             (Some(_), true) => tr!("有声视频", "有聲影片", "Video with audio").to_owned(),
-            (Some(_), false) if stream.paired_audio(streams).is_some() => tr!(
+            (Some(_), false) if stream.paired_audio.is_some() => tr!(
                 "视频 + 独立音轨",
                 "影片 + 獨立音軌",
                 "Video + separate audio"
@@ -152,7 +149,7 @@ fn audio_label(streams: &[StreamOption], index: usize) -> String {
 fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
     let selected = streams.get(picks.tier)?;
     let video = selected.tracks().filter(|t| t.video_only())?;
-    let paired = selected.paired_audio(streams);
+    let paired = selected.paired_audio;
     let mut chips = vec![Chip {
         label: tr!("不合并", "不合併", "None").to_owned(),
         selected: picks.audio.is_none(),
@@ -405,12 +402,13 @@ mod tests {
         };
         let option = StreamOption {
             source: StreamSource::Page,
-            companion: None,
+            paired_audio: None,
             previous: false,
             url: info.url.clone(),
             label: Some("1080p".to_owned()),
             probed: Ok(StreamMedia::File(Box::new(solen_app::page::MediaFile {
                 info,
+                audio_hint: false,
                 tracks: Err(solen_app::page::Inspection::Unknown),
             }))),
         };

@@ -6,6 +6,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaFile {
     pub info: FileInfo,
+    pub audio_hint: bool,
     pub tracks: Result<Tracks, Inspection>,
 }
 

@@ -73,7 +73,11 @@ pub(crate) async fn probe_video(
                     return Err("不支持受保护的媒体".to_owned());
                 }
                 Ok((
-                    StreamMedia::File(Box::new(super::MediaFile { info, tracks })),
+                    StreamMedia::File(Box::new(super::MediaFile {
+                        audio_hint: audio_hint(&info, url),
+                        info,
+                        tracks,
+                    })),
                     Vec::new(),
                 ))
             }
@@ -100,6 +104,22 @@ pub(crate) async fn probe_video(
     }
 }
 
+fn audio_hint(info: &FileInfo, original: &Url) -> bool {
+    let m4a = |ext: &str| ext.eq_ignore_ascii_case("m4a");
+    [original, &info.url]
+        .into_iter()
+        .any(|url| naming::url_extension(url).as_deref().is_some_and(m4a))
+        || info
+            .file_name
+            .as_deref()
+            .and_then(|n| naming::split_extension(n.trim()).1)
+            .is_some_and(m4a)
+        || info
+            .content_type
+            .as_deref()
+            .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("audio/"))
+}
+
 /// 判断 `Engine::identify` 认出的文件 `info`（请求地址为 `original`）是不是可作为视频流处理的直链视频文件：
 /// 拒绝空文件、媒体分片（`video/mp2t`、`video/iso.segment`）与图片/文本等非媒体响应；通用二进制流或未标类型时
 /// 要求文件名或地址路径带视频扩展名。
@@ -123,9 +143,7 @@ fn check_video_file(info: &FileInfo, original: &Url) -> Result<(), String> {
             Ok(())
         }
         None | Some("application/octet-stream" | "binary/octet-stream") => {
-            if has_video_extension(info, original)
-                || naming::url_extension(original).as_deref() == Some("m4a")
-            {
+            if has_video_extension(info, original) || audio_hint(info, original) {
                 Ok(())
             } else {
                 Err("返回的内容不是已知的视频格式".to_owned())

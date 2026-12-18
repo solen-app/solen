@@ -491,7 +491,7 @@ async fn send_controlled_get_once(
             {
                 continue;
             }
-            if name.eq_ignore_ascii_case("authorization") && !same_origin {
+            if !same_origin && crate::browser::is_sensitive_header_name(name) {
                 continue;
             }
             let h_name = HeaderName::from_bytes(name.as_bytes())

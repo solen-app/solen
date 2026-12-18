@@ -388,7 +388,7 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
             };
             json!({
                 "previous": option.previous,
-                "pairedAudio":option.paired_audio(options),
+                "pairedAudio":option.paired_audio,
                 "tracks":option.tracks().map(|t|json!({"video":t.video,"audio":t.audio,"duration":t.duration_ms,"single":t.single})),
                 "url": display(&option.url),
                 "source": source,

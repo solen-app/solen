@@ -71,7 +71,7 @@ impl Picks {
             Offer::Streams(streams) => streams
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, s)| super::choose_stream::rank(s, streams))
+                .min_by_key(|(_, s)| super::choose_stream::rank(s))
                 .map_or(0, |(i, _)| i),
             Offer::Files { .. }
             | Offer::Confirm(_)
@@ -91,7 +91,7 @@ impl Picks {
             since,
             tier,
             audio: match offer {
-                Offer::Streams(s) => s.get(tier).and_then(|v| v.paired_audio(s)),
+                Offer::Streams(s) => s.get(tier).and_then(|v| v.paired_audio),
                 _ => None,
             },
             output: OutputKind::Mp4,
@@ -110,7 +110,7 @@ impl Picks {
                 if let Offer::Streams(streams) = offer
                     && self.tier != tier
                 {
-                    self.audio = streams[tier].paired_audio(streams);
+                    self.audio = streams[tier].paired_audio;
                 }
                 self.tier = tier;
                 // 换了变体、音频组跟着换了时回到来源默认的音频

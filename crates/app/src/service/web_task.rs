@@ -734,7 +734,9 @@ impl Shared {
                 ));
             }
             let file = lane.file(dir);
-            if !exists(&file).await? {
+            let bytes = if let Some(size) = page_track_size(&file, item.length).await? {
+                size
+            } else {
                 let url = Url::parse(&item.url)
                     .map_err(|_| Stop::failed(FailureKind::Malformed, "分轨地址无效"))?;
                 let mut source = Source::new(url);
@@ -757,10 +759,11 @@ impl Shared {
                     saved_bytes: exec.saved_bytes.clone(),
                 };
                 at.received += self.fetch_file(request, exec, reporter).await?;
-            }
-            at.done += verify_track_file(&file, item.length)
-                .await
-                .map_err(|e| Stop::failed(FailureKind::Integrity, e))?;
+                page_track_size(&file, item.length).await?.ok_or_else(|| {
+                    Stop::failed(FailureKind::Integrity, "下载的音视频轨道长度不符")
+                })?
+            };
+            at.done += bytes;
             at.part += 1;
             exec.saved_bytes.store(at.done, Ordering::Relaxed);
             files.push(file);
@@ -1572,13 +1575,31 @@ async fn promote_and_verify_staged_track(
 }
 
 /// 在同一已打开文件句柄上校验 `verified/task-<id>/<name>` 为非符号链接普通文件、`nlink == 1` 且与 `expected_size`（若有）精确相等。
-async fn verify_track_file(path: &Path, expected_size: Option<u64>) -> Result<u64, String> {
+async fn verified_size(path: &Path) -> std::io::Result<u64> {
     let checked = path.to_path_buf();
-    let (_, actual_size) =
-        tokio::task::spawn_blocking(move || solen_plugin::open_verified_regular_file(&checked))
-            .await
-            .expect("句柄级核验阻塞任务不会 panic")
-            .map_err(|err| format!("下载核验未通过（{}）：{err}", path.display()))?;
+    tokio::task::spawn_blocking(move || solen_plugin::open_verified_regular_file(&checked))
+        .await
+        .expect("句柄级核验阻塞任务不会 panic")
+        .map(|(_, len)| len)
+}
+
+/// 只有独占普通文件且长度明确不符时才删除重下，不能把读写失败当成缓存未命中。
+async fn page_track_size(path: &Path, expected: Option<u64>) -> Result<Option<u64>, Stop> {
+    match verified_size(path).await {
+        Ok(size) if size == 0 || expected.is_some_and(|n| n != size) => {
+            remove(path).await?;
+            Ok(None)
+        }
+        Ok(size) => Ok(Some(size)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Stop::disk(path, &error)),
+    }
+}
+
+async fn verify_track_file(path: &Path, expected_size: Option<u64>) -> Result<u64, String> {
+    let actual_size = verified_size(path)
+        .await
+        .map_err(|err| format!("下载核验未通过（{}）：{err}", path.display()))?;
     if let Some(expected) = expected_size
         && actual_size != expected
     {
