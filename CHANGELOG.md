@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 修复 Windows 上部分可写文件夹被误判为只读，导致无法点击「开始下载」的问题（[#35](https://github.com/solen-app/solen/issues/35)）。
+
 ## [0.7.5] - 2026-12-19
 
 ### 托盘与浏览器接管
