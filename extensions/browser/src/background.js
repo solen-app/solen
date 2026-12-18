@@ -68,7 +68,7 @@ const tabLastFeedback = new Map();
 
 const requests = new DownloadRequests();
 
-/** @type {Map<number, Map<string, number>>} Option/Alt 点击的目标和有效期 */
+/** @type {Map<number, Map<string, { until: number, owner: Promise<string | null> }>>} Option/Alt 点击只放行首个匹配的请求 */
 const altBypassByTab = new Map();
 
 let documentSequence = 0;
@@ -348,40 +348,32 @@ function getTabMediaBucket(tabId, pageUrl = "", incognito = false) {
   return bucket;
 }
 
-// 仅首个请求消费一次放行。查询打开关系期间的其他点击不能改变已经发出的请求。
-function bypassClick(targets, url, now) {
-  const key = targets?.has(url) ? url : "";
-  const expiry = targets?.get(key);
-  if (!(now < expiry)) return null;
-  return () => {
-    if (targets.get(key) === expiry) targets.delete(key);
-  };
-}
-
 async function downloadSource(details, now) {
-  const { tabId, url } = details;
+  const { tabId, requestId, type, url } = details;
   if (tabId < 0) return null;
-  const opener = details.type === "main_frame" && pendingOpeners.get(tabId);
-  let source = tabMedia.get(tabId)?.document;
-  let bypass = bypassClick(altBypassByTab.get(tabId), url, now);
+  const opener = type === "main_frame" && pendingOpeners.get(tabId);
+  const document = opener ? tabMedia.get(tabId)?.document : getTabMediaBucket(tabId).document;
+  let origin = Promise.resolve(document);
   if (opener) {
     pendingOpeners.delete(tabId);
     const initiator = details.initiator || details.originUrl;
-    const bypasses = new Map();
-    for (const [id, targets] of altBypassByTab) {
-      const click = bypassClick(targets, url, now);
-      if (click) bypasses.set(id, click);
-    }
-    const parent = await opener;
-    if (parent && extractHttpHost(initiator) && new URL(initiator).origin === parent.origin) {
-      source = parent;
-      bypass = bypasses.get(source.tabId);
-    }
-  } else {
-    source ??= getTabMediaBucket(tabId).document;
+    const site = extractHttpHost(initiator) && new URL(initiator).origin;
+    origin = opener.then((parent) => site && parent?.origin === site ? parent : document);
   }
-  bypass?.();
-  return source ? { source, altBypass: Boolean(bypass) } : null;
+
+  // 先按请求到达顺序登记，再等待窗口来源。较晚的请求不能抢先或重复消费同一次点击。
+  const claims = new Map();
+  for (const [id, targets] of altBypassByTab) {
+    if (!opener && id !== tabId) continue;
+    const click = targets.get(url) ?? targets.get("");
+    if (!click || now >= click.until) continue;
+    click.owner = Promise.all([click.owner, origin]).then(([owner, source]) =>
+      owner ?? (source?.tabId === id ? requestId : null));
+    claims.set(id, click.owner);
+  }
+  const source = await origin;
+  if (!source) return null;
+  return { source, altBypass: (await claims.get(source.tabId)) === requestId };
 }
 
 function frameMedia(bucket, frameId) {
@@ -739,6 +731,17 @@ async function submitContextLinks(info, tab, ctx, source) {
   return submitBatchDownload({ pageUrl, pageTitle, incognito: ctx.incognito, items });
 }
 
+// 建单后回写失败时，宿主也可能返回 accepted: false，不能据此引导用户重复提交。
+function handoffOutcome(reply) {
+  if (reply?.ok === true && reply.accepted === true) return "accepted";
+  if (reply?.accepted === false && !["bridge-error", "create-failed"].includes(reply.code)) return "declined";
+  return "unknown";
+}
+
+function unknownHandoff() {
+  return i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again.");
+}
+
 async function handleContextDownload(info, tab) {
   const tabId = tab?.id ?? -1;
   const all = info.menuItemId === CONTEXT_MENU_DOWNLOAD_ALL_ID;
@@ -759,20 +762,23 @@ async function handleContextDownload(info, tab) {
           incognito: ctx.incognito,
           cookieStoreId: ctx.cookieStoreId,
         });
-    if (reply?.ok === true && reply.accepted === true) {
+    const outcome = handoffOutcome(reply);
+    if (outcome === "accepted") {
       report(reply.kind === "batch" ? i18nMsg("btnBatchSent", "Sent to batch preview")
         : i18nMsg("handoffAdded", "Added to Solen"), true);
     } else if (reply?.code === "no-links") {
       report(i18nMsg("batchNoLinks", "No downloadable links found on this page or selection"));
     } else if (reply?.code === "frame-too-large") {
       report(i18nMsg("errBatchTooLarge", "Select fewer links and retry."));
+    } else if (outcome === "unknown") {
+      report(unknownHandoff());
     } else if (reply?.appRunning === false) {
       report(i18nMsg("overlayErrorNotRunning", "Solen is not running"));
     } else {
       report(i18nMsg("errSolenRejected", "Solen rejected the download request"));
     }
   } catch {
-    report(i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again."));
+    report(unknownHandoff());
   }
 }
 
@@ -848,7 +854,7 @@ async function evaluateAndTakeoverDownload(item) {
     }
     try {
       if (pause && requests.candidate(item) !== request) return;
-      failure = i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again.");
+      failure = unknownHandoff();
       const reply = await sendSingleDownload({
         mode: "auto",
         url: downloadUrl,
@@ -857,11 +863,10 @@ async function evaluateAndTakeoverDownload(item) {
         incognito: ctx.incognito,
         method: "GET",
       }, headers);
-      accepted = reply?.ok === true && reply.accepted === true;
+      const outcome = handoffOutcome(reply);
+      accepted = outcome === "accepted";
       if (!accepted) {
-        if (reply?.accepted === false && !["bridge-error", "create-failed"].includes(reply.code)) {
-          failure = declined;
-        }
+        if (outcome === "declined") failure = declined;
         reportHandoff(handoff, ctx, filename, failure);
         return;
       }
@@ -1135,11 +1140,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true });
         return false;
       }
-      const until = Date.now() + ALT_BYPASS_WINDOW_MS;
-      targets.set(msg.url, until);
+      const click = { until: Date.now() + ALT_BYPASS_WINDOW_MS, owner: Promise.resolve(null) };
+      targets.set(msg.url, click);
       altBypassByTab.set(tabId, targets);
       setTimeout(() => {
-        if (targets.get(msg.url) === until) targets.delete(msg.url);
+        if (targets.get(msg.url) === click) targets.delete(msg.url);
         if (!targets.size && altBypassByTab.get(tabId) === targets) altBypassByTab.delete(tabId);
       }, ALT_BYPASS_WINDOW_MS);
     }

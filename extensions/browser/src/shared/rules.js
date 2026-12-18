@@ -118,7 +118,7 @@ export class DownloadRequests {
 
   // 仅新请求可以消费一次临时放行，重定向沿用发起时的决定。
   observe({ requestId, method, url, tabId, type, statusCode, timeStamp, sizeBytes, cookieStoreId }, now = Date.now(), identify) {
-    if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return false;
+    if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return;
     const prior = this.byId.get(requestId);
     const hosts = prior?.hosts ?? new Set();
     hosts.add(extractHttpHost(url));
