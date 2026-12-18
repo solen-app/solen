@@ -735,7 +735,8 @@ async function evaluateAndTakeoverDownload(item) {
   const filename = item.filename || "";
   let accepted = false;
   let canceled = false;
-  const unknown = i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again.");
+  const declined = i18nMsg("handoffRejected", "Solen did not take over. Check browser downloads.");
+  let failure = declined;
   let ctx;
   try {
     let host;
@@ -769,10 +770,18 @@ async function evaluateAndTakeoverDownload(item) {
     // Chromium 在 suggest 前不会完成下载。Firefox 不提供此事件，先暂停，拒绝或通信失败时恢复。
     const pause = !api.downloads.onDeterminingFilename;
     if (pause) {
-      await promisify(api.downloads.pause.bind(api.downloads), item.id);
+      try {
+        await promisify(api.downloads.pause.bind(api.downloads), item.id);
+      } catch (error) {
+        // 文件可能在读取规则和请求头期间已保存。此时未向宿主提交下载。
+        const [current] = await promisify(api.downloads.search.bind(api.downloads), { id: item.id });
+        if (current?.state === "complete") return;
+        throw error;
+      }
     }
     try {
       if (pause && requests.candidate(item) !== request) return;
+      failure = i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again.");
       const reply = await sendSingleDownload({
         mode: "auto",
         url: downloadUrl,
@@ -783,9 +792,10 @@ async function evaluateAndTakeoverDownload(item) {
       }, headers);
       accepted = reply?.ok === true && reply.accepted === true;
       if (!accepted) {
-        const declined = reply?.accepted === false && !["bridge-error", "create-failed"].includes(reply.code);
-        reportHandoff(request, ctx, filename, declined
-          ? i18nMsg("handoffRejected", "Solen declined. Check browser downloads.") : unknown);
+        if (reply?.accepted === false && !["bridge-error", "create-failed"].includes(reply.code)) {
+          failure = declined;
+        }
+        reportHandoff(request, ctx, filename, failure);
         return;
       }
       await promisify(api.downloads.cancel.bind(api.downloads), item.id);
@@ -803,7 +813,7 @@ async function evaluateAndTakeoverDownload(item) {
       recordTabFeedback(tabId, i18nMsg("handoffHistory", "Added to Solen. Could not clear browser download history."));
     } else {
       reportHandoff(request, ctx, filename, accepted
-        ? i18nMsg("handoffBoth", "Added to Solen. Check the browser for a duplicate download.") : unknown);
+        ? i18nMsg("handoffBoth", "Added to Solen. Check the browser for a duplicate download.") : failure);
     }
   }
 }

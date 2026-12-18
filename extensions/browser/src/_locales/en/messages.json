@@ -173,7 +173,7 @@
     "message": "Added to Solen"
   },
   "handoffRejected": {
-    "message": "Solen declined. Check browser downloads."
+    "message": "Solen did not take over. Check browser downloads."
   },
   "handoffBoth": {
     "message": "Added to Solen. Check the browser for a duplicate download."
