@@ -673,6 +673,9 @@ struct Shared {
     offers: Mutex<HashMap<TaskId, prepare::Asked>>,
     /// 正在补充来源的任务保留原候选与各自的请求头，安装和登录期间不换源。
     video_choices: Mutex<HashMap<TaskId, prepare::Asked>>,
+    /// 最近选过的非私密候选仅保留在本次运行，移除原任务时清除。
+    video_history: Mutex<std::collections::VecDeque<(TaskId, prepare::Asked)>>,
+    private_pairs: Mutex<HashMap<TaskId, [store::PageTrack; 2]>>,
     private_videos: Mutex<HashMap<TaskId, Vec<BrowserVideo>>>,
     /// 内置网页的宿主与名额
     pages: pages::Pages,
@@ -917,6 +920,8 @@ impl Service {
             )),
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             video_choices: Mutex::new(HashMap::new()),
+            video_history: Mutex::default(),
+            private_pairs: Mutex::default(),
             private_videos: Mutex::new(HashMap::new()),
             browsing_pages: Mutex::new(HashSet::new()),
             unconfirmed_sources: Mutex::new(HashMap::new()),
@@ -1046,6 +1051,8 @@ impl Service {
         let flushed = self.flush();
         lock(&self.shared.video_choices).clear();
         lock(&self.shared.private_videos).clear();
+        lock(&self.shared.video_history).clear();
+        lock(&self.shared.private_pairs).clear();
         lock(&self.shared.ephemeral_headers).clear();
         lock(&self.shared.incognito_batches).clear();
         lock(&self.shared.ephemeral_batch_headers).clear();
@@ -1918,6 +1925,7 @@ impl Handle {
         self.shared.change(|tx| {
             let mut task = self.shared.stopped(tx, id)?;
             let headerless = task.spec.torrent().is_some()
+                || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
                 || task.spec.cloud().is_some()
                 || intake::torrent_source(&task.spec.url);
             if headerless {
@@ -2494,8 +2502,13 @@ impl Shared {
         Ok(())
     }
 
+    fn forget_video_history(&self, id: TaskId) {
+        lock(&self.video_history).retain(|(key, _)| *key != id);
+    }
+
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.clear_ephemeral(id);
+        self.forget_video_history(id);
         lock(&self.browsing_pages).remove(&id);
         lock(&self.offers).remove(&id);
         self.events.send(Event::Removed { id });
@@ -2617,6 +2630,7 @@ impl Shared {
     pub(super) fn clear_ephemeral(&self, id: TaskId) {
         lock(&self.video_choices).remove(&id);
         lock(&self.private_videos).remove(&id);
+        lock(&self.private_pairs).remove(&id);
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
         lock(&self.unconfirmed_sources).remove(&id);
@@ -2639,6 +2653,8 @@ impl Shared {
             Ok(safe)
         } else {
             store::set_headers(tx, id, &headers)?;
+            // 候选持有独立的 Cookie。即使事务随后回滚，也不能在重新授权后复用旧凭据。
+            self.forget_video_history(id);
             Ok(headers)
         }
     }
@@ -4157,6 +4173,14 @@ impl Shared {
                 "只有排队中的任务可以立即开始".to_owned(),
             ));
         }
+        if run == Run::InstallPlugin {
+            if task.spec.web().is_none_or(crate::WebSpec::page_tracks) {
+                return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
+            }
+            if !self.plugins.available() {
+                return Err(Error::PluginUnavailable);
+            }
+        }
         let needs_slot = spec_occupies_slot(&task.spec, run);
         let max_concurrent = usize::from(store::settings(&tx)?.max_concurrent);
         let active = self.active_slots();
@@ -4196,15 +4220,7 @@ impl Shared {
             Run::WriteRecorded => {
                 Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
             }
-            Run::InstallPlugin => {
-                if task.spec.web().is_none() {
-                    return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
-                }
-                if !self.plugins.available() {
-                    return Err(Error::PluginUnavailable);
-                }
-                self.launch(&tx, &task, true, None)?
-            }
+            Run::InstallPlugin => self.launch(&tx, &task, true, None)?,
         };
         task.status = Status::Running;
         task.write_only = run == Run::WriteRecorded;
@@ -5251,6 +5267,9 @@ fn clear_mp4_failure(tx: &Transaction<'_>, mut task: Task) -> Result<Task, Error
 
 fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), Error> {
     store::set_status_with_wait(tx, id, &ending.status, ending.account_wait.as_ref())?;
+    if ending.status == Status::Done {
+        store::clear_page_tracks(tx, id)?;
+    }
     store::add_run(tx, id, ending.ran, ending.finished_at)?;
     if let Some(recording) = &ending.recording {
         store::set_recording(tx, id, recording)?;

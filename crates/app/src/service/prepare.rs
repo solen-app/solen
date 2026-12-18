@@ -162,6 +162,9 @@ pub enum StreamSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamOption {
     pub source: StreamSource,
+    /// 同次探测、同一框架确认的独立音轨在候选列表中的下标。
+    pub paired_audio: Option<usize>,
+    pub previous: bool,
     pub url: Url,
     /// 脚本采集到的清晰度或名称线索（如 `1080p`、`HD`）；没有时为 None
     pub label: Option<String>,
@@ -172,6 +175,9 @@ pub struct StreamOption {
 /// 没有要选的任务认出的是什么。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recognized {
+    Paired {
+        bytes: Option<u64>,
+    },
     /// 单个文件
     File(Box<FileInfo>),
     /// 只有一档的 HLS（含直播）
@@ -217,6 +223,13 @@ pub enum Answer {
     File { folder: PathBuf },
     /// 网页里找到的流（[`Offer::Streams`]）：采用探测成功的第几条，接着按流的类型和设置决定是否等待选择
     Stream(usize),
+    /// 只保存所选文件，或合并指定的独立音轨。None 明确表示不附加音轨。
+    Tracks {
+        index: usize,
+        audio: Option<usize>,
+        folder: Option<PathBuf>,
+        name: Option<String>,
+    },
     /// 采用候选且沿用用户手工编辑的输出。自动开始时也必须使用这些值。
     StreamOutput {
         index: usize,
@@ -311,6 +324,8 @@ pub(super) struct Origin {
 
 /// 网页里找到、要用的一条流：探测结果与来历。
 pub(super) struct Adopted {
+    index: usize,
+    pair: Option<(usize, Draft)>,
     pub media: StreamMedia,
     pub origin: Origin,
     folder: Option<PathBuf>,
@@ -361,7 +376,8 @@ impl Asked {
         let mut frames = Vec::with_capacity(found.len());
         let mut options = Vec::with_capacity(found.len());
         let mut streams = Vec::with_capacity(found.len());
-        for found in found {
+        let pairs: Vec<_> = found.iter().map(|item| item.paired_audio(&found)).collect();
+        for (found, paired_audio) in found.into_iter().zip(pairs) {
             let (probed, origin) = match found.check {
                 Check::Ready { media, headers, .. } => (
                     Ok(media),
@@ -385,6 +401,8 @@ impl Asked {
             frames.push(found.frame);
             options.push(StreamOption {
                 source: StreamSource::Page,
+                previous: false,
+                paired_audio,
                 url: found.url,
                 label,
                 probed,
@@ -1168,6 +1186,9 @@ impl Shared {
         if incognito {
             store::mark_private(&tx, id)?;
         }
+        if matches!(entry, Entry::Return(_) | Entry::Page) {
+            store::mark_video_copy(&tx, id)?;
+        }
         if let Entry::Browser(videos) = &entry {
             store::set_browser_videos(&tx, id, if incognito { &[] } else { videos })?;
             if incognito {
@@ -1281,8 +1302,16 @@ impl Shared {
             lock(&self.browsing_pages).remove(&id);
         }
         if matches!(entry, Entry::FindPlugin | Entry::Page | Entry::Stream(_))
-            && let Some(choices) = previous.and_then(|asked| asked.into_videos(&task, self))
+            && let Some(mut choices) = previous.and_then(|asked| asked.into_videos(&task, self))
         {
+            if let Entry::Stream(adopted) = &entry
+                && let Offer::Streams(options) = &mut choices.offer
+            {
+                for (i, option) in options.iter_mut().enumerate() {
+                    option.previous = i == adopted.index
+                        || adopted.pair.as_ref().is_some_and(|(audio, _)| *audio == i);
+                }
+            }
             lock(&self.video_choices).entry(id).or_insert(choices);
         }
         let step = match &entry {
@@ -1882,6 +1911,8 @@ impl Shared {
             Entry::Stream(adopted) => {
                 let (task, folder, settings) = self.unsettled(flow)?;
                 let Adopted {
+                    pair,
+                    index: _,
                     mut media,
                     origin,
                     folder: manual,
@@ -1907,7 +1938,31 @@ impl Shared {
                         .await
                         .map_err(|error| Stop::Failed(Failure::of(&error)))?;
                 }
-                let mut next = self.adopt_stream(flow, &task, media, origin, folder, &settings)?;
+                let mut next = if let Some((_, mut draft)) = pair {
+                    let title = output::draft_base(&draft, None, None).map_err(|e| Stop::of(&e))?;
+                    self.rename(flow, &task, title)?;
+                    if settings.confirm_before_start {
+                        let DraftKind::Web(web) = &draft.kind else {
+                            unreachable!("分轨合并为网页视频")
+                        };
+                        let bytes = web
+                            .video
+                            .as_ref()
+                            .and_then(|v| v.size)
+                            .zip(web.audio.as_ref().and_then(|a| a.size))
+                            .map(|(v, a)| v + a);
+                        Next::ask(Asked {
+                            pending_draft: Some(Box::new(draft)),
+                            ..Asked::plain(Offer::Confirm(Recognized::Paired { bytes }))
+                        })
+                    } else {
+                        draft.folder =
+                            categorized(&task, folder, &settings, crate::Category::Video);
+                        Next::Settle(Box::new(draft))
+                    }
+                } else {
+                    self.adopt_stream(flow, &task, media, origin, folder, &settings)?
+                };
                 if let Next::Settle(draft) = &mut next {
                     if let Some(folder) = manual {
                         draft.folder = folder;
@@ -2231,8 +2286,25 @@ impl Shared {
             StreamMedia::Hls(probe) => {
                 Ok(self.hls_next(task, probe, Some(origin), folder, settings))
             }
-            StreamMedia::File(info) => {
-                self.file_next(flow, task, *info, Some(origin), folder, settings)
+            StreamMedia::File(mut info) => {
+                let mut origin = origin;
+                if let Ok(tracks) = info.tracks {
+                    let name = resolved_file_name(&info.info, Some(&origin), None);
+                    let (stem, ext) = naming::split_extension(&name);
+                    if tracks.audio_only() || !ext.is_some_and(naming::is_video_extension) {
+                        let stem = if ext.is_some_and(|e| {
+                            naming::is_video_extension(e) || e.eq_ignore_ascii_case("m4a")
+                        }) {
+                            stem
+                        } else {
+                            &name
+                        };
+                        let extension = if tracks.audio_only() { "m4a" } else { "mp4" };
+                        info.info.file_name = Some(format!("{stem}.{extension}"));
+                        origin.title = None;
+                    }
+                }
+                self.file_next(flow, task, info.info, Some(origin), folder, settings)
             }
         }
     }
@@ -2919,7 +2991,12 @@ impl Shared {
         mut draft: Draft,
     ) -> Result<Option<Asked>, Stop> {
         self.step(flow, Step::Starting);
-        if lock(&self.force_auto_number).remove(&flow.id) {
+        let copy = {
+            let mut store = lock(&self.store);
+            let tx = store.transaction().map_err(|e| Stop::of(&e))?;
+            store::video_copy(&tx, flow.id).map_err(|e| Stop::of(&e))?
+        };
+        if lock(&self.force_auto_number).remove(&flow.id) || copy {
             draft.auto_number = true;
             draft.overwrite = false;
         }
@@ -2992,11 +3069,30 @@ impl Shared {
         } else {
             None
         };
-        let settled = |private| {
+        let pair = if spec.web().is_some_and(crate::WebSpec::page_tracks) {
+            Some(
+                self.saved_videos(id)
+                    .expect("合并前保留选片信息")
+                    .selected_tracks()?,
+            )
+        } else {
+            None
+        };
+        let incognito = self.is_ephemeral(id);
+        let settled = |private, pair| {
             if let Some(secret) = private {
                 lock(&self.ephemeral_headers).insert(id, secret);
             }
-            lock(&self.video_choices).remove(&id);
+            if let Some(choices) = lock(&self.video_choices).remove(&id)
+                && !incognito
+            {
+                let mut history = lock(&self.video_history);
+                history.push_front((id, choices));
+                history.truncate(12);
+            }
+            if incognito && let Some(pair) = pair {
+                lock(&self.private_pairs).insert(id, pair);
+            }
             lock(&self.private_videos).remove(&id);
         };
         store::settle_with(
@@ -3012,10 +3108,13 @@ impl Shared {
                 plugin_account,
             },
         )?;
+        if !incognito && let Some(tracks) = &pair {
+            store::set_page_tracks(&tx, id, tracks)?;
+        }
         let task = store::get(&tx, id)?.expect("同一事务里刚定下的行读得到");
         if queued {
             self.commit(tx, applied)?;
-            settled(private);
+            settled(private, pair);
             // 仍在 store 锁内摘除本轮 Prepare 登记并清空准备阶段，避免与并发的 drain_queue / pause / start_now 竞态
             let retired = {
                 let mut running = lock(&self.running);
@@ -3047,7 +3146,7 @@ impl Shared {
             self.abandon(job, work_dir);
             return Err(error);
         }
-        settled(private);
+        settled(private, pair);
         // 先发定下了，再登记下载：它的进度都在这之后
         self.events.send(Event::Changed {
             task: Box::new(task.clone()),
@@ -3131,6 +3230,16 @@ impl Shared {
                     .ok_or_else(|| Error::Corrupt(format!("{id}在等选文件却没有种子信息")))?;
                 torrent_draft(task, resume, wanted, folder)
             }
+            (Offer::Confirm(Recognized::Paired { .. }), Answer::File { folder }) => {
+                absolute(&folder)?;
+                let mut draft = asked
+                    .pending_draft
+                    .as_deref()
+                    .expect("合并确认保留分轨草稿")
+                    .clone();
+                draft.folder = folder;
+                draft
+            }
             (Offer::Confirm(Recognized::File(info)), Answer::File { folder }) => {
                 absolute(&folder)?;
                 let suggested = self.ephemeral_filename(id);
@@ -3142,6 +3251,10 @@ impl Shared {
         };
         if let Some(preset) = self.redownload_preset(id) {
             apply_preset(&mut draft, preset);
+        }
+        if store::video_copy(tx, id)? {
+            draft.auto_number = true;
+            draft.overwrite = false;
         }
         if let Some(name) = name {
             output::set_name(&mut draft, asked.offer.torrent_info(), name)?;
@@ -3182,15 +3295,31 @@ impl Shared {
             (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
             (
                 Offer::Streams(options),
-                answer @ (Answer::Stream(_) | Answer::StreamOutput { .. }),
+                answer @ (Answer::Stream(_) | Answer::StreamOutput { .. } | Answer::Tracks { .. }),
             ) => {
-                let (index, folder, name) = match answer {
-                    Answer::Stream(index) => (index, None, None),
+                let (index, folder, name, audio) = match answer {
+                    Answer::Tracks {
+                        index,
+                        audio,
+                        folder,
+                        name,
+                    } => (index, folder, name, audio),
+                    Answer::Stream(index) => (
+                        index,
+                        None,
+                        None,
+                        options.get(index).and_then(|o| o.paired_audio),
+                    ),
                     Answer::StreamOutput {
                         index,
                         folder,
                         name,
-                    } => (index, folder, name),
+                    } => (
+                        index,
+                        folder,
+                        name,
+                        options.get(index).and_then(|o| o.paired_audio),
+                    ),
                     _ => unreachable!("只接受选片回答"),
                 };
                 if let Some(folder) = &folder {
@@ -3221,7 +3350,22 @@ impl Shared {
                         "第 {index} 条流没探测成，不能用"
                     )));
                 };
+                let pair = audio
+                    .map(|a| {
+                        videos::pair_draft(
+                            task,
+                            options,
+                            origin.title.as_deref(),
+                            index,
+                            a,
+                            task.spec.pending().expect("正在选片").folder.clone(),
+                        )
+                        .map(|d| (a, d))
+                    })
+                    .transpose()?;
                 return Ok(Entry::Stream(Box::new(Adopted {
+                    index,
+                    pair,
                     media: media.clone(),
                     origin: origin.clone(),
                     folder,

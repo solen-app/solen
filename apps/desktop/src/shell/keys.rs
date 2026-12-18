@@ -19,6 +19,8 @@ actions!(
         Next,
         FindVideoPlugin,
         OpenVideoPage,
+        NextSound,
+        ReselectVideo,
         Primary,
         TogglePause
     ]
@@ -32,7 +34,7 @@ pub(super) const LEAVING: &str = "Leaving";
 const TASKS: &str = "Tasks && !Input && !TaskProxy";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 13] {
+pub fn key_bindings() -> [KeyBinding; 15] {
     let (paste, settings, find, select_all) = if cfg!(target_os = "macos") {
         ("cmd-v", "cmd-,", "cmd-f", "cmd-a")
     } else {
@@ -49,6 +51,8 @@ pub fn key_bindings() -> [KeyBinding; 13] {
         KeyBinding::new("enter", Primary, Some(TASKS)),
         KeyBinding::new("up", Previous, Some(TASKS)),
         KeyBinding::new("p", FindVideoPlugin, Some(TASKS)),
+        KeyBinding::new("a", NextSound, Some(TASKS)),
+        KeyBinding::new("r", ReselectVideo, Some(TASKS)),
         KeyBinding::new("o", OpenVideoPage, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),
         KeyBinding::new("space", TogglePause, Some(TASKS)),
@@ -193,6 +197,58 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.video_key(Act::OpenPage, window, cx);
+    }
+
+    pub(super) fn next_sound(
+        &mut self,
+        _: &NextSound,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.stage_focus.is_focused(window) {
+            return;
+        }
+        let Some(id) = self.selected(cx) else { return };
+        let Some(Choosing {
+            options: Options::Streams(_),
+            groups,
+        }) = self
+            .scene(std::time::Instant::now(), cx)
+            .and_then(|scene| scene.choosing)
+        else {
+            return;
+        };
+        for group in groups {
+            if let crate::stage::GroupBody::Chips(chips) = group.body
+                && let Some(at) = chips
+                    .iter()
+                    .position(|c| c.selected && matches!(c.pick, Pick::Sound(_)))
+            {
+                self.pick(id, chips[(at + 1) % chips.len()].pick.clone(), cx);
+                break;
+            }
+        }
+    }
+
+    pub(super) fn reselect_key(
+        &mut self,
+        _: &ReselectVideo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.task_proxy.is_none()
+            && self.editing_headers.is_none()
+            && !self.list.read(cx).is_multi()
+            && (!super::single_column(window) || self.viewing)
+            && let Some(id) = self.selected(cx)
+            && self
+                .tasks
+                .read(cx)
+                .row(id)
+                .is_some_and(|r| r.idle() && r.task.can_reselect_video())
+        {
+            self.reselect_video(id, cx);
+        }
     }
 
     pub(super) fn previous(&mut self, _: &Previous, window: &mut Window, cx: &mut Context<Self>) {

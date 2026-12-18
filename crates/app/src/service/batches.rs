@@ -2860,6 +2860,7 @@ impl Shared {
             let discarding = lock(&self.discarding);
             for task in members {
                 if !matches!(&task.status, Status::Failed(f) if f.kind.headers_likely_missing())
+                    || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
                     || request.check_target(&task.spec.url).is_err()
                     || running.contains_key(&task.id)
                     || discarding.contains(&task.id)

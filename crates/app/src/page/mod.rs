@@ -7,6 +7,8 @@
 
 mod check;
 mod found;
+mod mp4;
+pub use mp4::{Inspection, MediaFile, Tracks};
 mod request;
 
 use std::future::Future;
@@ -60,6 +62,8 @@ pub enum PageEvent {
     Challenge(bool),
     /// 找到一条流
     Stream(Box<Stream>),
+    /// 同一 MediaSource 中实际使用的分轨，依次为引擎确认的框架地址、视频地址、音频地址。
+    Pair(Box<(Url, Url, Url)>),
     /// 网页触发了文件下载（例如用户在来源页点击下载按钮产生了新签名直链）
     Download(Url),
     /// 当前顶层文档的标题（宿主已截短）

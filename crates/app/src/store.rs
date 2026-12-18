@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 27] = [
+const MIGRATIONS: [Migration; 28] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -58,7 +58,86 @@ const MIGRATIONS: [Migration; 27] = [
     add_task_proxy,
     add_video_reselection,
     add_private_headers,
+    add_page_tracks,
 ];
+
+/// 第 28 版：只有已选定的分轨需要在续传时重用。私密任务的分轨仅在内存中。
+fn add_page_tracks(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch("ALTER TABLE task ADD COLUMN page_tracks TEXT CHECK (
+        page_tracks IS NULL OR (kind='web' AND private_headers=0 AND json_valid(page_tracks) AND json_array_length(page_tracks)=2)
+    );
+    ALTER TABLE task ADD COLUMN video_copy INTEGER NOT NULL DEFAULT 0 CHECK (video_copy IN (0,1));")?;
+    Ok(())
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PageTrack {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub length: Option<u64>,
+    pub accepts_ranges: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+pub(crate) fn clear_page_tracks(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE task SET page_tracks=NULL WHERE id=?1 AND page_tracks IS NOT NULL",
+        [id.0],
+    )?;
+    Ok(())
+}
+pub(crate) fn set_page_tracks(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    tracks: &[PageTrack; 2],
+) -> Result<(), Error> {
+    if tx.execute(
+        "UPDATE task SET page_tracks=?2 WHERE id=?1",
+        params![id.0, to_json(tracks)],
+    )? != 1
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+pub(crate) fn page_tracks(
+    tx: &Transaction<'_>,
+    id: TaskId,
+) -> Result<Option<[PageTrack; 2]>, Error> {
+    let data: Option<String> =
+        tx.query_row("SELECT page_tracks FROM task WHERE id=?1", [id.0], |row| {
+            row.get(0)
+        })?;
+    data.map(|data| {
+        serde_json::from_str(&data).map_err(|_| Error::Corrupt("音视频分轨信息无效".into()))
+    })
+    .transpose()
+}
+pub(crate) fn private_task(tx: &Transaction<'_>, id: TaskId) -> Result<bool, Error> {
+    Ok(tx.query_row(
+        "SELECT private_headers FROM task WHERE id=?1",
+        [id.0],
+        |row| row.get(0),
+    )?)
+}
+pub(crate) fn mark_video_copy(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
+    if tx.execute(
+        "UPDATE task SET video_copy=1, reselect_video=1 WHERE id=?1",
+        [id.0],
+    )? != 1
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+pub(crate) fn video_copy(tx: &Transaction<'_>, id: TaskId) -> Result<bool, Error> {
+    Ok(
+        tx.query_row("SELECT video_copy FROM task WHERE id=?1", [id.0], |row| {
+            row.get(0)
+        })?,
+    )
+}
 
 /// 第 27 版：待选视频在定稿后不再保留，私密任务的请求头限制仍须跨重启生效。
 fn add_private_headers(tx: &Transaction<'_>) -> Result<(), Error> {

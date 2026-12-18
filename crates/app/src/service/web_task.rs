@@ -238,31 +238,27 @@ impl Shared {
         let (task, token) = (task.clone(), cancel.clone());
         let work = Box::pin(async move {
             let spec = task.spec.web().expect("只为网页视频任务开始");
-            let outcome = match shared
-                .prepare_web_runner(&spec.plugin, install_first, &token)
-                .await
-            {
-                Ok(runner) => {
-                    let leftovers = Mutex::new(Vec::new());
-                    let exec = WebExec {
-                        proxy: &proxy,
-                        speed_limit: &speed_rx,
-                        saved_bytes: &saved_for_run,
-                        cancel: &token,
-                        leftovers: &leftovers,
-                    };
-                    let outcome = match shared.run_web(&task, runner, exec).await {
-                        Ok(finished) => Outcome::Finished(finished),
-                        Err(Stop::Paused) => Outcome::Paused,
-                        Err(Stop::Failed(failure)) => Outcome::Failed(failure),
-                        Err(Stop::AccountRequired(wait)) => Outcome::AccountRequired(wait),
-                        Err(Stop::CollateralReset(reason)) => Outcome::Failed(Failure {
-                            kind: FailureKind::Plugin,
-                            message: reason,
-                        }),
-                    };
-                    return (outcome, lock(&leftovers).split_off(0));
+            let leftovers = Mutex::new(Vec::new());
+            let exec = WebExec {
+                proxy: &proxy,
+                speed_limit: &speed_rx,
+                saved_bytes: &saved_for_run,
+                cancel: &token,
+                leftovers: &leftovers,
+            };
+            let result = if spec.page_tracks() {
+                shared.run_web_once(&task, None, exec).await
+            } else {
+                match shared
+                    .prepare_web_runner(&spec.plugin, install_first, &token)
+                    .await
+                {
+                    Ok(runner) => shared.run_web(&task, runner, exec).await,
+                    Err(stop) => Err(stop),
                 }
+            };
+            let outcome = match result {
+                Ok(finished) => Outcome::Finished(finished),
                 Err(Stop::Paused) => Outcome::Paused,
                 Err(Stop::Failed(failure)) => Outcome::Failed(failure),
                 Err(Stop::AccountRequired(wait)) => Outcome::AccountRequired(wait),
@@ -271,7 +267,10 @@ impl Shared {
                     message: reason,
                 }),
             };
-            (outcome, Vec::new())
+            (
+                outcome,
+                leftovers.into_inner().expect("持锁期间仅追加文件路径"),
+            )
         });
         WebRun {
             cancel,
@@ -329,7 +328,7 @@ impl Shared {
     ) -> Result<Finished, Stop> {
         let mut collateral_resets = 0usize;
         loop {
-            match self.run_web_once(task, runner.clone(), exec).await {
+            match self.run_web_once(task, Some(runner.clone()), exec).await {
                 Err(Stop::CollateralReset(_))
                     if !exec.cancel.is_cancelled() && collateral_resets < 1 =>
                 {
@@ -339,7 +338,7 @@ impl Shared {
                         .runner(&task.spec.web().expect("网页任务").plugin)
                         .unwrap_or_else(|| runner.clone());
                     if !Arc::ptr_eq(&refreshed, &runner) {
-                        return self.run_web_once(task, refreshed, exec).await;
+                        return self.run_web_once(task, Some(refreshed), exec).await;
                     }
                 }
                 Err(Stop::CollateralReset(reason)) => {
@@ -353,7 +352,7 @@ impl Shared {
     async fn run_web_once(
         self: &Arc<Self>,
         task: &Task,
-        runner: Arc<Runner>,
+        runner: Option<Arc<Runner>>,
         exec: WebExec<'_>,
     ) -> Result<Finished, Stop> {
         let WebExec {
@@ -363,11 +362,15 @@ impl Shared {
             cancel,
             leftovers,
         } = exec;
-        let current_task = self.task(task.id).unwrap_or_else(|_| task.clone());
+        let current_task = self
+            .task(task.id)
+            .map_err(|e| Stop::failed(FailureKind::Disk, e.to_string()))?;
         // 若此前该任务因取消逾 10s 将常驻槽置入排干态，须等待旧进程上该任务的残余阻塞 I/O 落定后再访问暂存与核验目录
-        tokio::select! {
-            () = cancel.cancelled() => return Err(Stop::Paused),
-            () = runner.wait_task_settled(current_task.id.0) => {}
+        if let Some(runner) = &runner {
+            tokio::select! {
+                () = cancel.cancelled() => return Err(Stop::Paused),
+                () = runner.wait_task_settled(current_task.id.0) => {}
+            }
         }
         let spec = current_task.spec.web().expect("只为网页视频任务开始");
         let work_dir = current_task
@@ -413,48 +416,52 @@ impl Shared {
         tokio::fs::create_dir_all(&work_dir)
             .await
             .map_err(|error| Stop::disk(&work_dir, &error))?;
-        let account_id = current_task.plugin_account.clone();
-        if let Some(ref bound) = account_id {
-            let exists = {
-                let mut store = lock(&self.store);
-                let tx = store
-                    .transaction()
-                    .map_err(|error| Stop::failed(FailureKind::Disk, error.to_string()))?;
-                store::plugin_accounts(&tx, &spec.plugin)
-                    .map_err(|error| Stop::failed(FailureKind::Disk, error.to_string()))?
-                    .iter()
-                    .any(|a| &a.account_id == bound)
-            };
-            if !exists {
-                return Err(Stop::AccountRequired(AccountWait {
-                    plugin: spec.plugin.clone(),
-                    reason: AccountReason::Expired,
-                    target: AccountWaitTarget::Specific(bound.clone()),
-                    message: String::new(),
-                    prompt: Some(crate::AccountWaitPrompt::BoundAccountLoggedOut),
-                }));
-            }
-        }
-        let effective = self.effective_headers(current_task.id, &current_task.spec.headers);
-        let request = ResolveRequest {
-            url: current_task.spec.url.clone(),
-            cookies: cookies(&current_task.spec.url, &effective),
-            expected_id: Some(spec.video_id.clone()),
-            account_id: account_id.clone(),
-        };
-        // 启动时按网页地址选择出口。常驻插件会在每次解析时重新选路，签发的直链沿用该次出口。
-        let proxy = match proxy {
-            Proxy::System => hs_m3u8_core::system_proxy()
-                .map_err(|error| Stop::core(&error))?
-                .and_then(|system| system.proxy_for(&current_task.spec.url).cloned())
-                .map_or(Proxy::Direct, Proxy::Url),
-            Proxy::Direct | Proxy::Url(_) => proxy.clone(),
-        };
         let mut resolution = None;
         let mut duration = None;
-        let source = match &merged_target {
-            Some(merged) if exists(merged).await? => merged.clone(),
-            Some(merged) => {
+        let source = if let Some(merged) = &merged_target
+            && exists(merged).await?
+        {
+            merged.clone()
+        } else {
+            let mut files = if let Some(runner) = runner {
+                let account_id = current_task.plugin_account.clone();
+                if let Some(ref bound) = account_id {
+                    let exists = {
+                        let mut store = lock(&self.store);
+                        let tx = store
+                            .transaction()
+                            .map_err(|error| Stop::failed(FailureKind::Disk, error.to_string()))?;
+                        store::plugin_accounts(&tx, &spec.plugin)
+                            .map_err(|error| Stop::failed(FailureKind::Disk, error.to_string()))?
+                            .iter()
+                            .any(|a| &a.account_id == bound)
+                    };
+                    if !exists {
+                        return Err(Stop::AccountRequired(AccountWait {
+                            plugin: spec.plugin.clone(),
+                            reason: AccountReason::Expired,
+                            target: AccountWaitTarget::Specific(bound.clone()),
+                            message: String::new(),
+                            prompt: Some(crate::AccountWaitPrompt::BoundAccountLoggedOut),
+                        }));
+                    }
+                }
+                let effective = self.effective_headers(current_task.id, &current_task.spec.headers);
+                let request = ResolveRequest {
+                    url: current_task.spec.url.clone(),
+                    cookies: cookies(&current_task.spec.url, &effective),
+                    expected_id: Some(spec.video_id.clone()),
+                    account_id: account_id.clone(),
+                };
+                // 启动时按网页地址选择出口。常驻插件会在每次解析时重新选路，签发的直链沿用该次出口。
+                let proxy = match proxy {
+                    Proxy::System => hs_m3u8_core::system_proxy()
+                        .map_err(|error| Stop::core(&error))?
+                        .and_then(|system| system.proxy_for(&current_task.spec.url).cloned())
+                        .map_or(Proxy::Direct, Proxy::Url),
+                    Proxy::Direct | Proxy::Url(_) => proxy.clone(),
+                };
+
                 let initial = Ctx {
                     pinned: current_task.proxy.0.is_some(),
                     id: current_task.id,
@@ -470,35 +477,20 @@ impl Shared {
                     cancel,
                     leftovers,
                 };
-                let (runner, lane_files) = self.fetch_lanes(initial, &lanes).await?;
-                let ctx = Ctx {
-                    runner: &runner,
-                    ..initial
-                };
-                (resolution, duration) = self.merge(ctx, &lanes, &lane_files, merged).await?;
-                merged.clone()
-            }
-            None => {
-                let initial = Ctx {
-                    pinned: current_task.proxy.0.is_some(),
-                    id: current_task.id,
-                    spec,
-                    account_id: account_id.as_deref(),
-                    request: &request,
-                    work_dir: &work_dir,
-                    verified_dir: &verified_dir,
-                    runner: &runner,
-                    proxy: &proxy,
-                    speed_limit,
-                    saved_bytes,
-                    cancel,
-                    leftovers,
-                };
-                let (_runner, mut lane_files) = self.fetch_lanes(initial, &lanes).await?;
-                lane_files.remove(0)
+                self.fetch_lanes(initial, &lanes).await?.1
+            } else {
+                self.fetch_page_tracks(&current_task, &lanes, &work_dir, exec)
+                    .await?
+            };
+            if let Some(merged) = merged_target {
+                (resolution, duration) = self
+                    .merge(&current_task, cancel, &lanes, &files, &merged)
+                    .await?;
+                merged
+            } else {
+                files.remove(0)
             }
         };
-
         // 落盘前对齐第 6 批重名策略：若非覆盖模式下目标路径在下载期间被外部新文件占用，
         // 自动编号策略生成空闲路径并记录 renamed_from；询问策略报 OutputTaken 并完整保留 verified/ 与 work_dir。
         if !current_task.overwrite && exists(&target_output).await? {
@@ -697,6 +689,86 @@ impl Shared {
             }
             other => Stop::plugin(&other),
         }
+    }
+
+    /// 站点播放器分轨无需解析器，每个请求只继承该轨道探测时的请求头。
+    async fn fetch_page_tracks(
+        &self,
+        task: &Task,
+        lanes: &[Lane<'_>],
+        dir: &Path,
+        exec: WebExec<'_>,
+    ) -> Result<Vec<PathBuf>, Stop> {
+        let private = lock(&self.private_pairs).get(&task.id).cloned();
+        let tracks = if let Some(pair) = private {
+            pair
+        } else {
+            let mut store = lock(&self.store);
+            let tx = store
+                .transaction()
+                .map_err(|e| Stop::failed(FailureKind::Disk, e.to_string()))?;
+            store::page_tracks(&tx, task.id)
+                .map_err(|e| Stop::failed(FailureKind::Disk, e.to_string()))?
+                .ok_or_else(|| Stop::failed(FailureKind::WebGone, "请从私密窗口重新选片"))?
+        };
+        if lanes.len() != tracks.len() {
+            return Err(Stop::failed(FailureKind::Malformed, "音视频分轨记录不完整"));
+        }
+        let total = tracks[0]
+            .length
+            .zip(tracks[1].length)
+            .and_then(|(v, a)| v.checked_add(a));
+        let mut files = Vec::new();
+        let mut at = Position {
+            part: 0,
+            parts: tracks.len(),
+            done: 0,
+            total,
+            received: 0,
+        };
+        for (lane, item) in lanes.iter().zip(tracks) {
+            if crate::file::sha256_hex(&item.url) != lane.key.id || item.length != lane.key.size {
+                return Err(Stop::failed(
+                    FailureKind::Malformed,
+                    "音视频分轨与所选来源不符",
+                ));
+            }
+            let file = lane.file(dir);
+            let bytes = if let Some(size) = page_track_size(&file, item.length).await? {
+                size
+            } else {
+                let url = Url::parse(&item.url)
+                    .map_err(|_| Stop::failed(FailureKind::Malformed, "分轨地址无效"))?;
+                let mut source = Source::new(url);
+                source.http.proxy = exec.proxy.clone();
+                source.http.headers = item.headers;
+                let mut out = FileOutputOptions::new(file.clone());
+                out.work_dir = Some(dir.join(format!("{}.hsdl", lane.role)));
+                let mut request = FileRequest::new(source, out);
+                request.expected = Some(hs_m3u8_core::Expected {
+                    length: item.length,
+                    accepts_ranges: item.accepts_ranges,
+                    etag: item.etag,
+                    last_modified: item.last_modified,
+                    content_type: None,
+                });
+                let reporter = Reporter {
+                    events: self.events.clone(),
+                    id: task.id,
+                    at,
+                    saved_bytes: exec.saved_bytes.clone(),
+                };
+                at.received += self.fetch_file(request, exec, reporter).await?;
+                page_track_size(&file, item.length).await?.ok_or_else(|| {
+                    Stop::failed(FailureKind::Integrity, "下载的音视频轨道长度不符")
+                })?
+            };
+            at.done += bytes;
+            at.part += 1;
+            exec.saved_bytes.store(at.done, Ordering::Relaxed);
+            files.push(file);
+        }
+        Ok(files)
     }
 
     /// 下没下完的各路（优先复用 `verified/` 或 `work_dir` 中已核验完成的分轨）；都下完了时不解析网页。
@@ -1056,7 +1128,18 @@ impl Shared {
                     output.work_dir = Some(part_dir);
                     let mut request = FileRequest::new(source, output);
                     request.chunk_size = format.chunk_size.and_then(NonZeroU64::new);
-                    self.fetch_file(request, ctx, reporter).await?
+                    self.fetch_file(
+                        request,
+                        WebExec {
+                            proxy: ctx.proxy,
+                            speed_limit: ctx.speed_limit,
+                            saved_bytes: ctx.saved_bytes,
+                            cancel: ctx.cancel,
+                            leftovers: ctx.leftovers,
+                        },
+                        reporter,
+                    )
+                    .await?
                 };
                 let bytes = size_of(&work_file).await?;
                 Ok((work_file, bytes, net_read))
@@ -1068,7 +1151,7 @@ impl Shared {
     async fn fetch_file(
         &self,
         request: FileRequest,
-        ctx: Ctx<'_>,
+        ctx: WebExec<'_>,
         reporter: Reporter,
     ) -> Result<u64, Stop> {
         let part_dir = request
@@ -1127,12 +1210,7 @@ impl Shared {
                 lock(ctx.leftovers).extend(output.leftovers);
                 Ok(received)
             }
-            Err(error) => {
-                if let Some(PluginError::Broken(reason)) = super::hooks::plugin_hook_error(&error) {
-                    self.plugin_broken(&ctx.spec.plugin, ctx.runner, reason.clone());
-                }
-                Err(Stop::core(&error))
-            }
+            Err(error) => Err(Stop::core(&error)),
         }
     }
 
@@ -1201,7 +1279,8 @@ impl Shared {
     /// 与时长。合并进度至多每 [`PROGRESS_INTERVAL`] 报一次。
     async fn merge(
         &self,
-        ctx: Ctx<'_>,
+        task: &Task,
+        cancel: &CancellationToken,
         lanes: &[Lane<'_>],
         files: &[PathBuf],
         merged: &Path,
@@ -1210,7 +1289,7 @@ impl Shared {
         for file in files {
             total += size_of(file).await?;
         }
-        let (events, id) = (self.events.clone(), ctx.id);
+        let (events, id) = (self.events.clone(), task.id);
         let written = Mutex::new((0u64, None::<Instant>));
         let progress = WriteProgress::new(move |amount| {
             let mut written = lock(&written);
@@ -1241,9 +1320,9 @@ impl Shared {
         let report = match hs_m3u8_core::merge_files(
             inputs,
             merged.to_path_buf(),
-            ctx.spec.container.mux(),
+            task.spec.web().expect("合并网页视频").container.mux(),
             None,
-            ctx.cancel.child_token(),
+            cancel.child_token(),
             progress,
         )
         .await
@@ -1254,7 +1333,11 @@ impl Shared {
                     return Err(Stop::core(&error));
                 };
                 // 这一路下坏了（截断、内容损坏）：删掉，继续时只重下它；重下过一次仍读不出的是网站上的就坏了，再下也一样
-                let redone = ctx.work_dir.join(format!("{}.{REDONE}", lanes[index].role));
+                let redone = task
+                    .work_dir
+                    .as_ref()
+                    .expect("合并时已有任务目录")
+                    .join(format!("{}.{REDONE}", lanes[index].role));
                 if exists(&redone).await? {
                     return Err(Stop::failed(
                         FailureKind::Unrecoverable,
@@ -1313,6 +1396,9 @@ impl Shared {
         account_id: Option<&str>,
         id: TaskId,
     ) {
+        if plugin == WebSpec::PAGE_TRACKS {
+            return;
+        }
         let verified_dir = self.plugins.home().verified_task_dir(plugin, id.0);
         let _ = remove_work_dir(&verified_dir).await;
         if let Some(runner) = self.plugins.runner(plugin) {
@@ -1346,7 +1432,7 @@ impl Shared {
     /// 并对声明了 `cleanup` 的插件尽最大努力发起 5 秒缓存清理。删不掉时报 [`crate::Error::ContentLeft`]。
     pub(super) async fn discard_web(&self, task: &Task) -> Result<(), crate::Error> {
         let id = task.id;
-        if let Some(spec) = task.spec.web() {
+        if let Some(spec) = task.spec.web().filter(|spec| !spec.page_tracks()) {
             self.plugins
                 .home()
                 .slot_gates()
@@ -1489,13 +1575,31 @@ async fn promote_and_verify_staged_track(
 }
 
 /// 在同一已打开文件句柄上校验 `verified/task-<id>/<name>` 为非符号链接普通文件、`nlink == 1` 且与 `expected_size`（若有）精确相等。
-async fn verify_track_file(path: &Path, expected_size: Option<u64>) -> Result<u64, String> {
+async fn verified_size(path: &Path) -> std::io::Result<u64> {
     let checked = path.to_path_buf();
-    let (_, actual_size) =
-        tokio::task::spawn_blocking(move || solen_plugin::open_verified_regular_file(&checked))
-            .await
-            .expect("句柄级核验阻塞任务不会 panic")
-            .map_err(|err| format!("下载核验未通过（{}）：{err}", path.display()))?;
+    tokio::task::spawn_blocking(move || solen_plugin::open_verified_regular_file(&checked))
+        .await
+        .expect("句柄级核验阻塞任务不会 panic")
+        .map(|(_, len)| len)
+}
+
+/// 只有独占普通文件且长度明确不符时才删除重下，不能把读写失败当成缓存未命中。
+async fn page_track_size(path: &Path, expected: Option<u64>) -> Result<Option<u64>, Stop> {
+    match verified_size(path).await {
+        Ok(size) if size == 0 || expected.is_some_and(|n| n != size) => {
+            remove(path).await?;
+            Ok(None)
+        }
+        Ok(size) => Ok(Some(size)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Stop::disk(path, &error)),
+    }
+}
+
+async fn verify_track_file(path: &Path, expected_size: Option<u64>) -> Result<u64, String> {
+    let actual_size = verified_size(path)
+        .await
+        .map_err(|err| format!("下载核验未通过（{}）：{err}", path.display()))?;
     if let Some(expected) = expected_size
         && actual_size != expected
     {

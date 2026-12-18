@@ -6,7 +6,7 @@
 
 export function canChooseVideo(item) {
   return item.status === "supported" && item.downloadable && !item.drm && !item.nonGet &&
-    ["HLS", "DASH", "MP4", "MKV", "MOV", "WEBM"].includes(item.format) &&
+    ["HLS", "DASH", "MP4", "M4A", "MKV", "MOV", "WEBM"].includes(item.format) &&
     !item.contentType?.startsWith("audio/webm");
 }
 

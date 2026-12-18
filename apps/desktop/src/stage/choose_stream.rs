@@ -1,44 +1,39 @@
-//! 选一条视频流：网页里找到几条流（HLS 播放列表或直链视频文件）。各条写地址的主机与路径末段、清晰度线索、格式标签与
-//! 探测出的时长/清晰度或文件大小；可自动采用的排在最前，较小直链文件次之，没探测成的排在最后、写原因、不能选。
+//! 先显示轨道和时长。独立音轨只有播放器能确认归属时才预选。
 
 use hs_m3u8_core::{FileInfo, Url};
 use solen_app::{Ask, StreamMedia, StreamOption, StreamSource};
 
-use super::choose::{self, Choosing, Item, Options};
-use super::{Act, Big, DISCARD, Picks, Readout, Scene, steps, tone};
+use super::choose::{self, Chip, Choosing, Group, GroupBody, Item, Options};
+use super::{Act, Big, DISCARD, Pick, Picks, Readout, Scene, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
 pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene {
-    let mut ranked: Vec<(u8, Item)> = streams
+    let mut items: Vec<_> = streams
         .iter()
         .enumerate()
-        .map(|(index, stream)| {
-            let rank = match &stream.probed {
-                Ok(media) if media.auto_adoptable() => 0,
-                Ok(_) => 1,
-                Err(_) => 2,
-            };
-            let item = Item {
-                at: index,
-                title: match &stream.probed {
-                    Ok(StreamMedia::Web(web)) => web.media.title.clone(),
-                    _ => match &stream.label {
-                        Some(label) => format!("{label} · {}", short(&stream.url)),
-                        None => short(&stream.url),
-                    },
-                },
-                detail: describe_stream(stream),
-                tag: stream_tag(stream),
-                selected: index == picks.tier,
-                usable: stream.probed.is_ok(),
-            };
-            (rank, item)
+        .map(|(index, stream)| Item {
+            at: index,
+            title: title(stream, index, streams),
+            detail: describe_stream(stream),
+            tag: stream_tag(stream),
+            selected: index == picks.tier,
+            usable: stream.probed.is_ok(),
         })
         .collect();
-    ranked.sort_by_key(|(rank, _)| *rank);
-    let items: Vec<Item> = ranked.into_iter().map(|(_, item)| item).collect();
-    let start_detail = streams.get(picks.tier).and_then(picked_detail);
+    items.sort_by_key(|item| rank(&streams[item.at]));
+    let current = streams.get(picks.tier);
+    let start_detail = current.and_then(picked_detail);
+    let tracks = current.and_then(StreamOption::tracks);
+    let action = if picks.audio.is_some() {
+        tr!("合并音画", "合併影音", "Combine tracks")
+    } else if tracks.is_some_and(|t| t.video_only()) {
+        tr!("仅保存画面", "僅儲存畫面", "Video only")
+    } else if tracks.is_some_and(|t| t.audio_only()) {
+        tr!("仅保存音频", "僅儲存音訊", "Audio only")
+    } else {
+        tr!("选择此视频", "選擇此影片", "Use video")
+    };
     choose::waiting(
         Readout {
             state: tr!("选择视频", "選擇影片", "Choose video").into(),
@@ -59,7 +54,7 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
         steps::waiting(row, Ask::Stream, &[tr!("下载", "下載", "Download")]),
         Some(Choosing {
             options: Options::Streams(items),
-            groups: Vec::new(),
+            groups: sounds(streams, picks).into_iter().collect(),
         }),
         choose::headers(row)
             .filter(|_| streams.iter().all(|s| s.probed.is_err()))
@@ -69,13 +64,119 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
                 Act::OpenPage,
                 DISCARD,
                 Act::Start {
-                    label: tr!("选择此视频", "選擇此影片", "Use video").to_owned(),
-                    detail: start_detail,
+                    label: action.to_owned(),
+                    detail: if picks.audio.is_some() {
+                        None
+                    } else {
+                        start_detail
+                    },
                     ready: picks.stream_usable_in(streams),
                 },
             ])
             .collect(),
     )
+}
+
+pub(super) fn rank(stream: &StreamOption) -> (u8, std::cmp::Reverse<u64>) {
+    let tracks = stream.tracks();
+    let rank = match &stream.probed {
+        Err(_) => 5,
+        Ok(StreamMedia::Hls(_) | StreamMedia::Web(_)) => 1,
+        Ok(_) if stream.paired_audio.is_some() => 0,
+        Ok(_) if tracks.is_some_and(|t| t.video.is_none()) => 4,
+        Ok(_) if tracks.is_some() => 2,
+        Ok(_) => 3,
+    };
+    (
+        rank,
+        std::cmp::Reverse(tracks.and_then(|t| t.duration_ms).unwrap_or(0)),
+    )
+}
+
+fn time(ms: u64) -> String {
+    format::clock(std::time::Duration::from_secs(((ms + 500) / 1000).max(1)))
+}
+
+fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> String {
+    let mut parts = Vec::new();
+    if stream.previous {
+        parts.push(tr!("上次选择", "上次選擇", "Previous").to_owned());
+    }
+    if let Some(t) = stream.tracks() {
+        parts.push(match (t.video, t.audio) {
+            (Some(_), true) => tr!("有声视频", "有聲影片", "Video with audio").to_owned(),
+            (Some(_), false) if stream.paired_audio.is_some() => tr!(
+                "视频 + 独立音轨",
+                "影片 + 獨立音軌",
+                "Video + separate audio"
+            )
+            .to_owned(),
+            (Some(_), false) => tr!("仅画面", "僅畫面", "Video only").to_owned(),
+            (None, _) if t.single => audio_label(streams, index),
+            (None, _) => tr!("多音轨音频", "多音軌音訊", "Multiple audio tracks").to_owned(),
+        });
+        if let Some((w, h)) = t.video {
+            parts.push(format!("{w} × {h}"));
+        }
+        parts.extend(t.duration_ms.map(time));
+    } else {
+        parts.push(match &stream.probed {
+            Ok(StreamMedia::Web(web)) => web.media.title.clone(),
+            Ok(StreamMedia::File(f)) => match f.tracks {
+                Err(solen_app::page::Inspection::Protected) => {
+                    tr!("受保护的媒体", "受保護的媒體", "Protected media")
+                }
+                Err(solen_app::page::Inspection::Unavailable) => {
+                    tr!("无法读取轨道", "無法讀取軌道", "Tracks unavailable")
+                }
+                _ => tr!("轨道未知", "軌道未知", "Unknown tracks"),
+            }
+            .to_owned(),
+            _ => stream.label.clone().unwrap_or_else(|| short(&stream.url)),
+        });
+    }
+    parts.join(" · ")
+}
+
+fn audio_label(streams: &[StreamOption], index: usize) -> String {
+    let n = streams[..=index]
+        .iter()
+        .filter(|s| s.tracks().is_some_and(|t| t.audio_only()))
+        .count();
+    tr_format!("仅音频 {n}", "僅音訊 {n}", "Audio only {n}")
+}
+
+fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
+    let selected = streams.get(picks.tier)?;
+    let video = selected.tracks().filter(|t| t.video_only())?;
+    let paired = selected.paired_audio;
+    let mut chips = vec![Chip {
+        label: tr!("不合并", "不合併", "None").to_owned(),
+        selected: picks.audio.is_none(),
+        pick: Pick::Sound(None),
+    }];
+    for (i, s) in streams.iter().enumerate() {
+        let Some(audio) = s.tracks().filter(|t| t.audio_only()) else {
+            continue;
+        };
+        let n = chips.len();
+        let mut label = vec![tr_format!("音轨 {n}", "音軌 {n}", "Track {n}")];
+        label.extend(audio.duration_ms.map(time));
+        if paired == Some(i) {
+            label.push(tr!("播放器匹配", "播放器配對", "Player match").to_owned());
+        } else if paired.is_none() && video.close_to(audio) {
+            label.push(tr!("时长接近", "時長接近", "Similar duration").to_owned());
+        }
+        chips.push(Chip {
+            label: label.join(" · "),
+            selected: picks.audio == Some(i),
+            pick: Pick::Sound(Some(i)),
+        });
+    }
+    (chips.len() > 1).then_some(Group {
+        caption: tr!("搭配音轨 · A", "搭配音軌 · A", "Audio · A"),
+        body: GroupBody::Chips(chips),
+    })
 }
 
 /// 一条流的详情说明：清晰度线索 + HLS 档数/时长 或 直链视频大小/续传能力，失败时写原因。
@@ -99,6 +200,14 @@ fn describe_stream(stream: &StreamOption) -> String {
             parts.extend(format::describe(probe));
         }
         Ok(StreamMedia::File(info)) => {
+            if let Some(label) = &stream.label
+                && !label
+                    .strip_suffix(['p', 'P'])
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+                && !label.contains("://")
+            {
+                parts.push(label.clone());
+            }
             parts.push(info.length.map_or_else(
                 || tr!("大小未知", "大小未知", "Unknown size").to_owned(),
                 format::bytes,
@@ -121,6 +230,9 @@ fn describe_stream(stream: &StreamOption) -> String {
             _ => reason.clone(),
         }),
     }
+    if stream.file().is_some() {
+        parts.push(short(&stream.url));
+    }
     parts.join(" · ")
 }
 
@@ -137,7 +249,9 @@ fn picked_detail(stream: &StreamOption) -> Option<String> {
         }
         StreamMedia::File(info) => {
             let mut parts = Vec::new();
-            if let Some(label) = &stream.label {
+            if stream.tracks().is_none()
+                && let Some(label) = &stream.label
+            {
                 parts.push(label.clone());
             }
             if let Some(length) = info.length {
@@ -197,7 +311,7 @@ fn file_format_tag(info: &FileInfo) -> String {
         .and_then(|ct| ct.split(';').next())
         .map(|ct| ct.trim().to_ascii_lowercase());
     let from_mime = match mime.as_deref() {
-        Some("video/mp4" | "application/mp4") => Some("MP4"),
+        Some("audio/mp4" | "video/mp4" | "application/mp4") => Some("MP4"),
         Some("video/webm") => Some("WebM"),
         Some("video/quicktime") => Some("MOV"),
         Some("video/x-m4v" | "video/m4v") => Some("M4V"),
@@ -288,12 +402,21 @@ mod tests {
         };
         let option = StreamOption {
             source: StreamSource::Page,
+            paired_audio: None,
+            previous: false,
             url: info.url.clone(),
             label: Some("1080p".to_owned()),
-            probed: Ok(StreamMedia::File(Box::new(info))),
+            probed: Ok(StreamMedia::File(Box::new(solen_app::page::MediaFile {
+                info,
+                other_video: false,
+                tracks: Err(solen_app::page::Inspection::Unknown),
+            }))),
         };
         assert_eq!(stream_tag(&option).as_deref(), Some("WebM"));
-        assert_eq!(describe_stream(&option), "内置网页 · 12.5 MB");
+        assert_eq!(
+            describe_stream(&option),
+            "内置网页 · 12.5 MB · cdn.example.com/…/clip.webm"
+        );
         assert_eq!(picked_detail(&option).as_deref(), Some("1080p · 12.5 MB"));
     }
 }

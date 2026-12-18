@@ -166,6 +166,7 @@ impl Shell {
             }
         };
         let required = match offer {
+            Offer::Confirm(Recognized::Paired { bytes }) => *bytes,
             Offer::Confirm(Recognized::File(file)) => file.length,
             Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)) => Some(
                 info.files

@@ -197,6 +197,12 @@ impl Tab {
     fn on_report(&mut self, report: Report, frame: Option<&str>) {
         let from_top = script::from_top(frame, self.top.as_deref());
         match report {
+            Report::Pair { video, audio } => {
+                if let Some(frame) = frame.and_then(http_url) {
+                    self.reports
+                        .send(PageEvent::Pair(Box::new((frame, video, audio))));
+                }
+            }
             Report::Stream { url, agent, label } => {
                 self.reports.send(PageEvent::Stream(Box::new(Stream {
                     url,

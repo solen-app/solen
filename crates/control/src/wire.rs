@@ -269,6 +269,9 @@ fn offer(offer: &Offer) -> Value {
         Offer::Confirm(recognized) => {
             let mut value = json!({ "kind": "confirm" });
             match recognized {
+                Recognized::Paired { bytes } => {
+                    value["file"] = json!({"paired":true,"length":bytes,"contentType":"video/mp4"})
+                }
                 Recognized::File(file) => {
                     value["file"] = json!({
                         "name": file.file_name,
@@ -384,6 +387,9 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
                 Err(_) => (None, None, None, Some("unavailable")),
             };
             json!({
+                "previous": option.previous,
+                "pairedAudio":option.paired_audio,
+                "tracks":option.tracks().map(|t|json!({"video":t.video,"audio":t.audio,"duration":t.duration_ms,"single":t.single})),
                 "url": display(&option.url),
                 "source": source,
                 "plugin": plugin,

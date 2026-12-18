@@ -261,7 +261,7 @@ impl Shell {
         self.replace_error = None;
         let rx = match self
             .tasks
-            .update(cx, |tasks, cx| tasks.redownload_unconfirmed(id, cx))
+            .update(cx, |tasks, cx| tasks.download_copy(id, false, cx))
         {
             Ok(rx) => rx,
             Err(reason) => {
@@ -285,6 +285,26 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn reselect_video(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let rx = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.download_copy(id, true, cx))
+        {
+            Ok(rx) => rx,
+            Err(reason) => return self.tell(reason, cx),
+        };
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(new_id)) = rx.await {
+                let _closed = this.update(cx, |this, cx| {
+                    this.return_to_batch = None;
+                    this.select(new_id, super::By::Paste, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// 换源核对不符时点击「换一个地址」：清除未确认警告面板并聚焦换源输入框。
