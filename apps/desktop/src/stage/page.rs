@@ -122,6 +122,7 @@ pub(super) fn folded(row: &Row, offer: &Offer) -> Scene {
                 } else {
                     DISCARD
                 },
+                Act::Do(solen_app::Action::Pause, super::Rank::Secondary),
                 Act::ShowPage,
             ],
         )

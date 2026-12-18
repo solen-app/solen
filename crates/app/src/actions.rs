@@ -109,6 +109,9 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
         Status::Preparing => only(&[Action::Pause, Action::Discard]),
         Status::Waiting(ask) => {
             let mut actions = Vec::new();
+            if situation.offered && matches!(ask, crate::Ask::Page(_)) {
+                actions.push(Action::Pause);
+            }
             if !situation.offered || *ask == crate::Ask::AccountRequired {
                 actions.push(Action::Resume);
             }
@@ -287,7 +290,11 @@ fn stopped_plan(
         && (failure.is_none_or(FailureKind::retry_helps)
             || matches!(
                 failure,
-                Some(FailureKind::NothingToWrite | FailureKind::Status(403))
+                Some(
+                    FailureKind::NothingToWrite
+                        | FailureKind::Status(403)
+                        | FailureKind::Certificate
+                )
             ))
     {
         add(rerun);

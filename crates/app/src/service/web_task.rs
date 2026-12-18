@@ -1021,6 +1021,7 @@ impl Shared {
                     let hook_guard =
                         super::hooks::HlsHookGuard::build(super::hooks::HookBuildContext {
                             page_url: &ctx.request.url,
+                            proxy: ctx.proxy,
                             format,
                             runner: ctx.runner,
                             task_id: ctx.id,

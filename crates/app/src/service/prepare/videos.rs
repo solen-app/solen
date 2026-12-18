@@ -342,15 +342,20 @@ impl Asked {
             unreachable!("补充来源两侧都是选片列表")
         };
         for ((next, origin), frame) in incoming.into_iter().zip(more.streams).zip(more.frames) {
-            if options.iter().zip(&self.streams).zip(&self.frames).any(
-                |((old, stored), context)| {
+            if let Some(index) = options
+                .iter()
+                .zip(&self.streams)
+                .zip(&self.frames)
+                .position(|((old, stored), context)| {
                     old.source == next.source
                         && old.url == next.url
                         && old.probed == next.probed
                         && context == &frame
-                        && stored == &origin
-                },
-            ) {
+                        && stored.as_ref().map(|s| (&s.headers, &s.title))
+                            == origin.as_ref().map(|s| (&s.headers, &s.title))
+                })
+            {
+                self.streams[index] = origin;
                 continue;
             }
             if options.len() >= 200 {

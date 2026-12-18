@@ -90,11 +90,17 @@ fn describe_stream(stream: &StreamOption) -> String {
     }];
     match &stream.probed {
         Ok(StreamMedia::Web(web)) => {
-            parts.push(super::choose_quality::web_tier(&web.choices[web.preferred]))
+            if let [only] = web.choices.as_slice() {
+                parts.push(super::choose_quality::web_tier(only));
+            } else {
+                parts.push(quality_count(web.choices.len()));
+            }
         }
         Ok(StreamMedia::Hls(probe)) => {
-            if let Some(master) = &probe.master {
-                parts.push(format::variant(&master.selected.variant));
+            if let Some(master) = &probe.master
+                && let [only] = master.variants.as_slice()
+            {
+                parts.push(format::variant(only));
             }
             parts.extend(format::describe(probe));
         }
@@ -127,17 +133,13 @@ fn describe_stream(stream: &StreamOption) -> String {
 /// 选中流的按钮副标签：HLS 为清晰度档数，直链视频为清晰度线索与文件大小（或格式标签）。
 fn picked_detail(stream: &StreamOption) -> Option<String> {
     match stream.probed.as_ref().ok()? {
-        StreamMedia::Web(web) => Some(super::choose_quality::web_tier(&web.choices[web.preferred])),
+        StreamMedia::Web(web) => Some(quality_count(web.choices.len())),
         StreamMedia::Hls(probe) => {
             let tiers = probe
                 .master
                 .as_ref()
                 .map_or(1, |master| master.variants.len());
-            Some(tr_format!(
-                "{tiers} 档清晰度",
-                "{tiers} 檔解析度",
-                "Quality options · {tiers}"
-            ))
+            Some(quality_count(tiers))
         }
         StreamMedia::File(info) => {
             let mut parts = Vec::new();
@@ -156,10 +158,22 @@ fn picked_detail(stream: &StreamOption) -> Option<String> {
     }
 }
 
+fn quality_count(tiers: usize) -> String {
+    tr_format!(
+        "{tiers} 档清晰度",
+        "{tiers} 檔解析度",
+        "Quality options · {tiers}"
+    )
+}
+
 /// 一条流右侧的格式标签（如 `HLS`、`MP4`、`WebM`）。
 fn stream_tag(stream: &StreamOption) -> Option<String> {
     match &stream.probed {
-        Ok(StreamMedia::Web(web)) => Some(web.choices[web.preferred].ext.to_uppercase()),
+        Ok(StreamMedia::Web(web)) => web
+            .choices
+            .first()
+            .filter(|first| web.choices.iter().all(|c| c.ext == first.ext))
+            .map(|c| c.ext.to_uppercase()),
         Ok(StreamMedia::Hls(_)) => Some(format::stream_kind(&stream.url).label().to_owned()),
         Ok(StreamMedia::File(info)) => Some(file_format_tag(info)),
         Err(_) => guess_url_tag(&stream.url).map(str::to_owned),

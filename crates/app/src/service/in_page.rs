@@ -262,7 +262,8 @@ impl Shared {
     /// 内置网页因名额空闲让位（`Stop::Lapsed`）被关闭前，将非空会话 Cookie 合并写回任务请求头，防止重启网页会话丢失已输一半的会话状态。
     pub(super) fn stash_yielded_page_cookies(&self, flow: &Flow, cookies: &[Cookie]) {
         let mut store = lock(&self.store);
-        if self.live(flow).is_err() {
+        // 补充来源的会话只属于对应候选，不能改写原任务请求头。
+        if self.live(flow).is_err() || lock(&self.video_choices).contains_key(&flow.id) {
             return;
         }
         let id = flow.id;

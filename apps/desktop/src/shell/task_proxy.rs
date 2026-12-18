@@ -1,8 +1,8 @@
 //! 任务详情中的代理选择。自定义地址核对完成前不修改任务。
 
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, ParentElement as _, Styled as _, Subscription, Window,
-    div, px,
+    AppContext as _, Context, Div, Entity, InteractiveElement as _, ParentElement as _,
+    Styled as _, Subscription, Window, div, px,
 };
 use hs_m3u8_core::Proxy;
 use solen_app::{FailureKind, Status, TaskId};
@@ -62,6 +62,7 @@ impl Shell {
                 &fields,
                 move |this, editor, event: &ProxyEditorEvent, cx| {
                     if let ProxyEditorEvent::Identified(url) = event
+                        && this.selected(cx) == Some(id)
                         && this
                             .task_proxy
                             .as_ref()
@@ -104,6 +105,8 @@ impl Shell {
                     this.set_task_proxy(id, value.clone(), start, cx)
                 }),
             )
+            .tab_index(0)
+            .focus_visible(|style| style.border_color(crate::theme::accent()))
         };
         let custom = widgets::chip(
             "task-custom",
@@ -111,13 +114,17 @@ impl Shell {
             matches!(saved, Some(Proxy::Url(_))),
             Toward::Left,
             cx.listener(move |this, _, window, cx| this.edit_task_proxy(id, window, cx)),
-        );
+        )
+        .tab_index(0)
+        .focus_visible(|style| style.border_color(crate::theme::accent()));
         let direct = if retry {
             tr!("直连重试", "直接連線重試", "Retry directly")
         } else {
             tr!("直连", "直接連線", "Direct")
         };
         div()
+            .key_context("TaskProxy")
+            .tab_group()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -144,8 +151,13 @@ impl Shell {
                     ))
                     .child(custom),
             )
-            .children(self.task_proxy.as_ref().map(|edit| edit.fields.clone()))
-            .children(retry.then(|| {
+            .children(
+                self.task_proxy
+                    .as_ref()
+                    .filter(|edit| edit.id == id)
+                    .map(|edit| edit.fields.clone()),
+            )
+            .children((!matches!(current, Proxy::Direct)).then(|| {
                 widgets::caption(tr!(
                     "直连会向网站显示本机的公网 IP，仅对此任务生效",
                     "直接連線會向網站顯示本機的公用 IP，僅對此任務生效",

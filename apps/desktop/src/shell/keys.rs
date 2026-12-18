@@ -29,7 +29,7 @@ pub(super) const SHELL: &str = "Shell";
 pub(super) const SHELL_AND_TASKS: &str = "Shell Tasks";
 pub(super) const LEAVING: &str = "Leaving";
 /// 能对选中的任务操作，且焦点不在输入框里。
-const TASKS: &str = "Tasks && !Input";
+const TASKS: &str = "Tasks && !Input && !TaskProxy";
 
 /// 主窗口的按键。
 pub fn key_bindings() -> [KeyBinding; 13] {
@@ -255,6 +255,16 @@ impl Shell {
         if super::single_column(window) && !self.viewing {
             self.viewing = self.list.read(cx).selected_item().is_some();
             return cx.notify();
+        }
+        if let Some((id, heading)) = self.web_page(cx)
+            && let Some(usable) = heading.usable
+        {
+            if usable > 0 {
+                self.tasks.update(cx, |tasks, cx| {
+                    let _chosen = tasks.choose(id, solen_app::Answer::Found, cx);
+                });
+            }
+            return;
         }
         if self.batch_primary_action(window, cx) {
             return;

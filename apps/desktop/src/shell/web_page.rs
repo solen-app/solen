@@ -110,32 +110,33 @@ impl Shell {
             })
         };
         // 登录或换源取址用的网页不给放弃任务：定下的任务放弃即删掉已下载的内容，这里改为不登录/返回
-        let leave = if login {
-            Button::new(
-                "skip-login",
-                if can_continue_login {
-                    tr!("不登录", "不登入", "Skip sign-in")
-                } else {
-                    tr!("返回", "返回", "Back")
-                },
-                Kind::Text,
-            )
-            .on_click(answer(Answer::SkipLogin))
-        } else if usable.is_some() && self.tasks.read(cx).service().has_video_choices(id) {
-            Button::new(
-                "back-to-streams",
-                tr!("返回选片", "返回選片", "Back to videos"),
-                Kind::Text,
-            )
-            .on_click(answer(Answer::BackToStreams))
-        } else {
-            Button::new(
-                "discard",
-                tr!("放弃任务", "放棄任務", "Discard"),
-                Kind::Text,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
-        };
+        let leave =
+            if (login || usable.is_some()) && self.tasks.read(cx).service().has_video_choices(id) {
+                Button::new(
+                    "back-to-streams",
+                    tr!("返回选片", "返回選片", "Back to videos"),
+                    Kind::Text,
+                )
+                .on_click(answer(Answer::BackToStreams))
+            } else if login {
+                Button::new(
+                    "skip-login",
+                    if can_continue_login {
+                        tr!("不登录", "不登入", "Skip sign-in")
+                    } else {
+                        tr!("返回", "返回", "Back")
+                    },
+                    Kind::Text,
+                )
+                .on_click(answer(Answer::SkipLogin))
+            } else {
+                Button::new(
+                    "discard",
+                    tr!("放弃任务", "放棄任務", "Discard"),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
+            };
         let disc = stage::disc(
             point(px(left + DISC_LEFT), px(DISC_TOP + down)),
             DISC_RADIUS,

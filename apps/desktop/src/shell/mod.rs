@@ -849,7 +849,13 @@ impl Shell {
         };
         let mut scene = stage::scene(row, &around, self.picks.get(&row.task.id));
         if tasks.service().has_video_choices(row.task.id) {
-            if matches!(
+            if let Some(skip) = scene
+                .acts
+                .iter_mut()
+                .find(|act| matches!(act, stage::Act::SkipInstall | stage::Act::SkipLogin))
+            {
+                *skip = stage::Act::BackToStreams;
+            } else if matches!(
                 stage::offer(row),
                 Some(
                     Offer::WebQuality(_)
@@ -1084,7 +1090,8 @@ impl Shell {
     ) {
         let had_aux = self.editing_headers.is_some()
             || self.replace_input.is_some()
-            || self.task_proxy.take().is_some();
+            || self.task_proxy.is_some();
+        self.task_proxy = None;
         self.focus_output = None;
         self.confirm_discard = None;
         self.more = None;
@@ -1597,11 +1604,12 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.task_proxy.as_ref().is_some_and(|editor| {
-            !self
-                .tasks
-                .read(cx)
-                .row(editor.id)
-                .is_some_and(|row| row.idle() && row.task.can_set_proxy())
+            self.selected(cx) != Some(editor.id)
+                || !self
+                    .tasks
+                    .read(cx)
+                    .row(editor.id)
+                    .is_some_and(|row| row.idle() && row.task.can_set_proxy())
         }) {
             self.task_proxy = None;
         }

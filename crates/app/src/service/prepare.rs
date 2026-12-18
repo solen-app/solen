@@ -1214,6 +1214,9 @@ impl Shared {
         } else {
             None
         };
+        let reopen_page = matches!(entry, Entry::Fresh | Entry::Headers)
+            && restore.is_none()
+            && store::reselect_page(&tx, id)?;
         if matches!(entry, Entry::FindPlugin) && task.plugin_account.take().is_some() {
             store::set_task_plugin_account(&tx, id, None)?;
         }
@@ -1231,7 +1234,6 @@ impl Shared {
         let mut previous = lock(&self.offers).remove(&id);
         let restore = restore.map(|videos| {
             if videos.is_empty() {
-                lock(&self.ephemeral_headers).entry(id).or_default();
                 lock(&self.private_videos)
                     .get(&id)
                     .cloned()
@@ -1240,9 +1242,16 @@ impl Shared {
                 videos
             }
         });
+        let restart = || {
+            if reopen_page {
+                Entry::Page
+            } else {
+                restore.map_or(Entry::Fresh, Entry::Browser)
+            }
+        };
         let entry = if matches!(entry, Entry::Headers) {
             lock(&self.video_choices).remove(&id);
-            restore.map_or(Entry::Fresh, Entry::Browser)
+            restart()
         } else if matches!(entry, Entry::Fresh)
             && let Some(wait) = previous
                 .as_ref()
@@ -1258,10 +1267,15 @@ impl Shared {
         {
             Entry::Return(Box::new(previous.take().expect("原选片列表仍在")))
         } else if matches!(entry, Entry::Fresh) && !lock(&self.video_choices).contains_key(&id) {
-            restore.map_or(Entry::Fresh, Entry::Browser)
+            restart()
         } else {
             entry
         };
+        if matches!(entry, Entry::Page) {
+            lock(&self.browsing_pages).insert(id);
+        } else {
+            lock(&self.browsing_pages).remove(&id);
+        }
         if matches!(entry, Entry::FindPlugin | Entry::Page | Entry::Stream(_))
             && let Some(choices) = previous.and_then(|asked| asked.into_videos(&task, self))
         {
@@ -1392,11 +1406,13 @@ impl Shared {
                     }
                 }
             }
-            let entry = match (&asked.offer, answer, previous) {
+            match (&asked.offer, answer, previous) {
                 (Offer::Page(PageAsk::Login), Answer::SkipLogin, Some(previous))
                 | (Offer::Components(_), Answer::SkipInstall, Some(previous))
                 | (
                     Offer::AccountRequired(_)
+                    | Offer::Page(PageAsk::Login)
+                    | Offer::Components(_)
                     | Offer::Browsing(_)
                     | Offer::Quality(_)
                     | Offer::WebQuality(_)
@@ -1405,13 +1421,7 @@ impl Shared {
                     Some(previous),
                 ) => Entry::Return(Box::new(previous)),
                 (_, answer, _) => self.entry_for(&tx, &mut task, asked, answer, name)?,
-            };
-            if matches!(entry, Entry::Page) {
-                lock(&self.browsing_pages).insert(id);
-            } else {
-                lock(&self.browsing_pages).remove(&id);
             }
-            entry
         };
         self.begin_flow(tx, applied, task, entry, false)
     }
@@ -1687,7 +1697,7 @@ impl Shared {
         if matches!(
             &ended,
             Ok(Asked {
-                offer: Offer::Streams(_) | Offer::Duplicate(_),
+                offer: Offer::Streams(_),
                 ..
             })
         ) {
@@ -2156,6 +2166,7 @@ impl Shared {
         let Ok((resume, hash)) = parsed else {
             return self.file_next(flow, task, info, origin, folder, settings);
         };
+        check_torrent_route(&task.proxy)?;
         let id = flow.id;
         {
             let mut store = lock(&self.store);
@@ -2697,6 +2708,7 @@ impl Shared {
             })?;
         }
         if target.scheme() == "magnet" {
+            check_torrent_route(&task.proxy)?;
             let info_hash = solen_torrent::magnet_id(target.as_str()).map_err(|error| {
                 Stop::failed(
                     FailureKind::Plugin,
@@ -3263,6 +3275,17 @@ impl Shared {
         };
         Ok(Entry::Settle(Box::new(draft)))
     }
+}
+
+/// 切到 BT 会启动独立网络会话，必须在写入种子或磁力地址前核对。
+fn check_torrent_route(proxy: &crate::TaskProxy) -> Result<(), Stop> {
+    if proxy.0.is_some() {
+        return Err(Stop::failed(
+            FailureKind::Network,
+            "BT 使用独立的网络设置。如要继续，请将任务代理改为跟随全局",
+        ));
+    }
+    Ok(())
 }
 
 /// 将插件重定向给出的请求头并入任务原有的请求头：原有的鉴权头仅在同源时保留，原有的 `Cookie` 仅在同站时保留，

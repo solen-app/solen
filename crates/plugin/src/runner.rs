@@ -734,7 +734,7 @@ impl Runner {
     /// 独立启动一次插件进程完成 `hello` 握手与自检后立即优雅关闭（协议 2 以 `role: "quick"` 启动并严格核对 `shutdown` 以退出码 0 结束）。
     pub async fn hello_check(&self, cancel: &CancellationToken) -> Result<HelloAck, PluginError> {
         let (worker, ack) = self
-            .spawn_and_greet_role(&[], SessionRole::Quick, false, &self.dying, cancel)
+            .spawn_and_greet_role(&[], SessionRole::Quick, false, None, &self.dying, cancel)
             .await?;
         if self.config.plugin.manifest.protocol >= PROTOCOL_V2 {
             worker.stop_strict().await.map_err(PluginError::Broken)?;
@@ -989,7 +989,14 @@ impl Runner {
             (sess, reply)
         } else {
             let (mut worker, _) = self
-                .spawn_and_greet_role(&[], SessionRole::Worker, true, &self.dying, cancel)
+                .spawn_and_greet_role(
+                    &[],
+                    SessionRole::Worker,
+                    true,
+                    Some(&proxy_url),
+                    &self.dying,
+                    cancel,
+                )
                 .await?;
             let reply = self
                 .call_stateless_flow_step(&mut worker, req, FLOW_OPEN_TIMEOUT, true, cancel)
@@ -1088,9 +1095,16 @@ impl Runner {
             let mut worker = match alive {
                 Some(w) => w,
                 None => {
-                    self.spawn_and_greet_role(&[], SessionRole::Worker, false, &self.dying, cancel)
-                        .await?
-                        .0
+                    self.spawn_and_greet_role(
+                        &[],
+                        SessionRole::Worker,
+                        false,
+                        None,
+                        &self.dying,
+                        cancel,
+                    )
+                    .await?
+                    .0
                 }
             };
             let reply = self
@@ -1586,11 +1600,22 @@ impl Runner {
         work_dir: Option<&Path>,
         account_id: Option<&str>,
     ) -> HookSession {
+        self.hook_session_with_proxy(work_dir, account_id, None)
+    }
+
+    /// 无状态回调进程的握手使用本次解析所走的出口，空字符串代表直连。
+    pub fn hook_session_with_proxy(
+        self: &Arc<Self>,
+        work_dir: Option<&Path>,
+        account_id: Option<&str>,
+        proxy: Option<&str>,
+    ) -> HookSession {
         let work_dir =
             work_dir.map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
         let inner = Arc::new(HookSessionInner {
             runner: self.clone(),
             account_id: account_id.map(str::to_owned),
+            proxy: proxy.map(str::to_owned),
             work_dir,
             idle: Mutex::new(VecDeque::new()),
             slots: Semaphore::new(WORKERS),
@@ -1938,7 +1963,7 @@ impl Runner {
         let mut worker = match alive {
             Some(w) => w,
             None => {
-                self.spawn_and_greet_role(&[], SessionRole::Quick, false, &self.dying, cancel)
+                self.spawn_and_greet_role(&[], SessionRole::Quick, false, None, &self.dying, cancel)
                     .await?
                     .0
             }
@@ -2022,20 +2047,11 @@ impl Runner {
             extra_rw_dirs,
             SessionRole::Worker,
             false,
+            None,
             &self.dying,
             cancel,
         )
         .await
-    }
-
-    async fn spawn_and_greet_with_dying(
-        &self,
-        extra_rw_dirs: &[PathBuf],
-        dying: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-        cancel: &CancellationToken,
-    ) -> Result<(Worker, HelloAck), PluginError> {
-        self.spawn_and_greet_role(extra_rw_dirs, SessionRole::Worker, false, dying, cancel)
-            .await
     }
 
     async fn spawn_and_greet_role(
@@ -2043,6 +2059,7 @@ impl Runner {
         extra_rw_dirs: &[PathBuf],
         role: SessionRole,
         suppress_stderr: bool,
+        route: Option<&str>,
         dying: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
         cancel: &CancellationToken,
     ) -> Result<(Worker, HelloAck), PluginError> {
@@ -2225,7 +2242,10 @@ impl Runner {
         let hello = if protocol >= PROTOCOL_V2 {
             let (proxy, speed_limit) = {
                 let st = self.control_state.read().await;
-                (st.proxy.clone(), st.process_speed_limit)
+                (
+                    route.unwrap_or(&st.proxy).to_owned(),
+                    st.process_speed_limit,
+                )
             };
             build_v2_hello(&V2HelloParams {
                 session_mode: mode,
@@ -2955,6 +2975,7 @@ pub struct HookSession {
 }
 
 struct HookSessionInner {
+    proxy: Option<String>,
     runner: Arc<Runner>,
     account_id: Option<String>,
     work_dir: Option<PathBuf>,
@@ -3158,7 +3179,7 @@ impl HookSessionInner {
             None => {
                 let extra = self.work_dir.as_slice();
                 let spawned = tokio::select! {
-                    res = self.runner.spawn_and_greet_with_dying(extra, &self.dying, &merged) => res,
+                    res = self.runner.spawn_and_greet_role(extra, SessionRole::Worker, false, self.proxy.as_deref(), &self.dying, &merged) => res,
                     () = cancel.cancelled() => {
                         merged.cancel();
                         return Err(PluginError::Cancelled);

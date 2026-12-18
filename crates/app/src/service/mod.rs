@@ -792,6 +792,7 @@ impl Service {
     ) -> Result<(Service, Events), Error> {
         let tx = store.transaction()?;
         store::pause_interrupted(&tx)?;
+        let private_videos = store::restore_video_selection(&tx)?;
         let clean_legacy = crate::legacy::settle(&tx, plugins.legacy.as_deref())?;
         let settings = store::settings(&tx)?;
         let plugin_rows = store::plugins(&tx)?;
@@ -898,7 +899,12 @@ impl Service {
             speed: Arc::new(speed::SpeedManager::new()),
             speed_task: Mutex::new(None),
             checksums: Mutex::new(HashMap::new()),
-            ephemeral_headers: Mutex::new(HashMap::new()),
+            ephemeral_headers: Mutex::new(
+                private_videos
+                    .into_iter()
+                    .map(|id| (id, Vec::new()))
+                    .collect(),
+            ),
             incognito_batches: Mutex::new(HashSet::new()),
             ephemeral_batch_headers: Mutex::new(HashMap::new()),
             ephemeral_filenames: Mutex::new(HashMap::new()),
@@ -1873,15 +1879,32 @@ impl Handle {
         if let Some(value) = &proxy {
             Setting::Proxy(value.clone()).check()?;
         }
-        self.shared.change(|tx| {
-            let mut task = self.shared.stopped(tx, id)?;
-            if !task.can_set_proxy() {
-                return Err(Error::InvalidInput(format!("{id}当前无法单独设置代理")));
-            }
-            store::set_task_proxy(tx, id, proxy.as_ref())?;
-            task.proxy = crate::TaskProxy(proxy);
-            Ok(task)
-        })
+        let mut store = lock(&self.shared.store);
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let tx = store.transaction()?;
+        let applied = self.shared.apply_unsaved(&tx)?;
+        let mut task = self.shared.stopped(&tx, id)?;
+        if !task.can_set_proxy() {
+            return Err(Error::InvalidInput(format!("{id}当前无法单独设置代理")));
+        }
+        store::set_task_proxy(&tx, id, proxy.as_ref())?;
+        task.proxy = crate::TaskProxy(proxy);
+        // 全部探测失败时按原始输入重新探测。已有可选视频时保留选择，不重新发请求。
+        if task.status == Status::Waiting(crate::Ask::Stream)
+            && lock(&self.shared.offers).get(&id).is_some_and(|asked| {
+                matches!(&asked.offer, Offer::Streams(options) if options.iter().all(|item| item.probed.is_err()))
+            })
+        {
+            let _entered = self.runtime().enter();
+            return self.shared.begin_flow(tx, applied, task, prepare::Entry::Headers, false);
+        }
+        self.shared.commit(tx, applied)?;
+        self.shared.events.send(Event::Changed {
+            task: Box::new(task.clone()),
+        });
+        Ok(task)
     }
 
     /// 换掉停着的任务（暂停、失败，或还没定下、在等用户）的请求头，之后继续时照它请求。名与值不合要求（见

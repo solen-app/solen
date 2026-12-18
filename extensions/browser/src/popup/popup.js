@@ -104,7 +104,8 @@ function syncBatchBar() {
   elChkSelectAll.checked = count > 0 && count === totalDownloadable;
   elChkSelectAll.indeterminate = count > 0 && count < totalDownloadable;
   elSelectedCount.textContent = msg("selectedCount", [String(count)]);
-  elBtnDownloadSelected.textContent = msg("btnDownloadSelected", [String(count)]);
+  const urlCount = new Set(downloadable.filter((item) => selectedKeys.has(item.key)).map((item) => item.url)).size;
+  elBtnDownloadSelected.textContent = msg("btnDownloadSelected", [String(urlCount)]);
   elBtnDownloadSelected.disabled = count === 0 || !currentState?.host?.appRunning;
 }
 
@@ -255,7 +256,7 @@ function renderMedia(state) {
       btn.disabled = true;
       showFeedback("");
       try {
-        const res = await sendBg({ type: "popup_download_media", key: item.key });
+        const res = await sendBg({ type: "popup_download_media", key: item.key, tabId: state.tab.id, pageUrl: state.tab.url });
         if (res && res.ok && res.accepted) {
           btn.textContent = msg("btnSent");
         } else {
@@ -327,14 +328,16 @@ elBtnChooseVideo.addEventListener("click", async () => {
 
 elBtnDownloadSelected.addEventListener("click", async () => {
   const downloadable = getDownloadableItems(currentState);
-  const chosen = downloadable.filter((item) => selectedKeys.has(item.key)).map((item) => item.url);
+  // 普通下载按地址去重，保留用户实际选中的框架。选片则保留每个框架。
+  const chosen = [...new Map(downloadable.filter((item) => selectedKeys.has(item.key))
+    .map((item) => [item.url, item.key])).values()];
   if (chosen.length === 0) {
     return;
   }
   elBtnDownloadSelected.disabled = true;
   showFeedback("");
   try {
-    const res = await sendBg({ type: "popup_download_media_batch", urls: chosen });
+    const res = await sendBg({ type: "popup_download_media_batch", keys: chosen, tabId: currentState.tab.id, pageUrl: currentState.tab.url });
     if (res && res.ok && res.accepted) {
       showFeedback(
         res.kind === "batch" || chosen.length >= 2 ? msg("btnBatchSent") : msg("btnSent"),

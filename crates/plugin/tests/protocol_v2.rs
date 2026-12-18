@@ -1952,7 +1952,7 @@ fn stateless_protocol_v2_exclusive_flows_and_graceful_shutdown() {
             "name": "无状态协议 2 测试",
             "version": "1.0.0",
             "entry": "main.py",
-            "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+            "ops": ["resolve", "download", "login", "logout", "browse", "cleanup", "key"],
             "runtimes": ["python"],
             "claims": [{ "hosts": ["slv2.test"] }],
             "ui": {
@@ -1978,6 +1978,7 @@ _step_token: str | None = None
 @plugin.on("login")
 def on_login(ctx, req):
     global _step_token
+    assert not ctx.proxy
     ev = str(req["event"])
     if req["flow"] == "qr":
         data = Path(ctx.data_dir)
@@ -2033,6 +2034,12 @@ def on_browse(_ctx, req):
     fail("unsupported", ev)
 
 
+@plugin.on("key")
+def on_key(ctx, req):
+    assert ctx.proxy == "http://127.0.0.1:5678/"
+    return {"key": req["raw"]}
+
+
 @plugin.on("resolve")
 def on_resolve(_ctx, req):
     return {"redirect": {"url": str(req["url"]), "headers": {}}}
@@ -2068,6 +2075,22 @@ if __name__ == "__main__":
         Duration::from_secs(10),
     );
     assert!(!runner.is_multiplex());
+    let hooks = runner.hook_session_with_proxy(None, None, Some("http://127.0.0.1:5678/"));
+    let page = Url::parse("https://slv2.test/v/1").unwrap();
+    let raw = b"0123456789abcdef";
+    let key = rt
+        .block_on(hooks.key(
+            &KeyRequest {
+                url: &page,
+                key_url: &page.join("/key").unwrap(),
+                raw,
+                iv: None,
+            },
+            &cancel,
+        ))
+        .unwrap();
+    assert_eq!(&key, raw);
+    rt.block_on(hooks.close());
 
     rt.block_on(async {
         let data = dir.join("work/data");

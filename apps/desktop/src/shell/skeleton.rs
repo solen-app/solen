@@ -185,6 +185,13 @@ impl Shell {
             source_recovery,
             mut acts,
         } = scene;
+        let editing_proxy = self
+            .task_proxy
+            .as_ref()
+            .is_some_and(|editor| editor.id == row.task.id);
+        if editing_proxy {
+            acts.clear();
+        }
         let output = self.outputs.get(&row.task.id);
         let editing = output.is_some_and(|d| !d.picks.cloud);
         let compact_actions = layout.right - layout.left < 700. && acts.len() >= 4;
@@ -353,7 +360,7 @@ impl Shell {
         if row.idle() && !row.logging_in() && row.task.can_set_proxy() {
             content.push(self.task_proxy_section(row, cx).into_any_element());
         }
-        if source_recovery {
+        if source_recovery && !editing_proxy {
             content.push(self.source_recovery_section(row, cx).into_any_element());
         }
         if !stats.is_empty() {
@@ -529,7 +536,23 @@ impl Shell {
                             .when(compact_actions, |bar| {
                                 bar.max_w_full().flex_wrap().justify_end()
                             })
-                            .children(acts.into_iter().map(|act| self.act(row, act, cx))),
+                            .children(acts.into_iter().map(|act| self.act(row, act, cx)))
+                            .when(editing_proxy, |bar| {
+                                bar.child(
+                                    Button::new(
+                                        "cancel-task-proxy",
+                                        tr!("取消", "取消", "Cancel"),
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.task_proxy = None;
+                                            this.sync_clipboard_baseline_if_enabled(cx);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
                     ),
             );
         let headers = self

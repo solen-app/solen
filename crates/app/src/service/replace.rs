@@ -1760,6 +1760,7 @@ impl Shared {
                         let hook_guard =
                             super::hooks::HlsHookGuard::build(super::hooks::HookBuildContext {
                                 page_url: &candidate_page_url,
+                                proxy,
                                 format: fmt,
                                 runner,
                                 task_id: id,

@@ -251,6 +251,22 @@ impl Shell {
             } => self.open_plugins_at(plugin_id, settings, window, cx),
             Act::PluginLogin { plugin } => self.open_stage_plugin_login(plugin, window, cx),
             Act::OpenPage | Act::FindPlugin | Act::BackToStreams => {
+                if self
+                    .outputs
+                    .get(&id)
+                    .is_some_and(|d| d.name.is_some() && !d.ready())
+                {
+                    self.tell(
+                        tr!(
+                            "请先核对文件名和保存目录",
+                            "請先核對檔名和儲存目錄",
+                            "Check the file name and folder first."
+                        )
+                        .to_owned(),
+                        cx,
+                    );
+                    return;
+                }
                 self.remember_video(id, cx);
                 let answer = match act {
                     Act::OpenPage => Answer::OpenPage,

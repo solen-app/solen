@@ -582,8 +582,15 @@ impl Task {
     pub fn can_set_proxy(&self) -> bool {
         matches!(
             self.status,
-            Status::Paused | Status::Failed(_) | Status::Queued
+            Status::Paused
+                | Status::Failed(_)
+                | Status::Queued
+                | Status::Waiting(Ask::Stream | Ask::Quality | Ask::Confirm)
         ) && matches!(self.spec.url.scheme(), "http" | "https")
+            && self
+                .spec
+                .pending()
+                .is_none_or(|p| p.torrent_info_hash.is_none())
             && !matches!(self.spec.kind, Kind::Torrent(_) | Kind::Cloud(_))
             && (self.spec.pending().is_some() || self.work_dir.is_some())
     }

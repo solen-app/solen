@@ -48,7 +48,7 @@ impl Failure {
         };
         Failure {
             kind: FailureKind::of_plugin(error),
-            message,
+            message: crate::redact::redact_text(&message),
         }
     }
 
@@ -397,18 +397,18 @@ impl FailureKind {
                 ..
             } => FailureKind::WebCookiesDenied,
             PluginError::Cookies { reason, .. } => FailureKind::WebCookies(Some(*reason)),
-            PluginError::Network(_) | PluginError::Connection { .. } | PluginError::TimedOut(_) => {
-                FailureKind::Network
-            }
+            PluginError::Proxy(_)
+            | PluginError::Network(_)
+            | PluginError::Connection { .. }
+            | PluginError::TimedOut(_) => FailureKind::Network,
             PluginError::Broken(_) | PluginError::Crashed(_) | PluginError::CollateralReset(_) => {
                 FailureKind::Plugin
             }
             PluginError::Disk(_) => FailureKind::Disk,
             PluginError::Unsupported(_) | PluginError::Other(_) => FailureKind::WebExtract,
-            PluginError::Proxy(_)
-            | PluginError::System(_)
-            | PluginError::Replacing
-            | PluginError::Cancelled => FailureKind::Other,
+            PluginError::System(_) | PluginError::Replacing | PluginError::Cancelled => {
+                FailureKind::Other
+            }
         }
     }
 

@@ -91,6 +91,7 @@ pub(super) struct ActiveLoginFlow {
     flow_id: String,
     /// 固定记录创建该 `flow` 的最初发起入口（`true` 为插件详情页，`false` 为任务舞台）。
     from_plugin_detail: bool,
+    route: crate::TaskProxy,
     runner: Arc<Runner>,
     state_tx: watch::Sender<PluginFlowSnapshot>,
     session: tokio::sync::Mutex<Option<FlowSession>>,
@@ -229,12 +230,10 @@ impl Shared {
         self: &Arc<Self>,
         plugin_id: &str,
         from_plugin_detail: bool,
+        route: crate::TaskProxy,
     ) -> Result<watch::Receiver<PluginFlowSnapshot>, Error> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
-        }
-        if let Some(existing) = self.plugin_flows.active_login(plugin_id) {
-            return Ok(existing.subscribe());
         }
         let runner = self
             .plugins
@@ -245,7 +244,14 @@ impl Shared {
                 "插件 {plugin_id} 未声明原生登录能力"
             )));
         }
-        let proxy_url = self.plugin_proxy_url(plugin_id)?;
+        super::resolve::check_route(&runner, route.0.is_some())
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let proxy_url = if let Some(proxy) = &route.0 {
+            super::resolve::proxy_url_for(proxy, &self.plugins.probe_url_for_proxy(plugin_id))
+                .map_err(|e| Error::InvalidInput(e.to_string()))?
+        } else {
+            self.plugin_proxy_url(plugin_id)?
+        };
         let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
             self.plugins.source_summary(plugin_id);
 
@@ -254,6 +260,11 @@ impl Shared {
             if let Some(existing) = logins.get(plugin_id)
                 && !existing.is_terminal()
             {
+                if existing.route != route {
+                    return Err(Error::InvalidInput(
+                        "该插件正通过其他代理登录，请先完成或取消登录".to_owned(),
+                    ));
+                }
                 return Ok(existing.subscribe());
             }
             let flow_id = self.plugin_flows.next_flow_id('l');
@@ -273,6 +284,7 @@ impl Shared {
                 plugin_id: plugin_id.to_owned(),
                 flow_id,
                 from_plugin_detail,
+                route,
                 runner: runner.clone(),
                 state_tx,
                 session: tokio::sync::Mutex::new(None),
@@ -1953,10 +1965,38 @@ impl Handle {
         &self,
         plugin_id: &str,
     ) -> Option<watch::Receiver<PluginFlowSnapshot>> {
+        self.active_plugin_login_for(plugin_id, &crate::TaskProxy::default())
+    }
+
+    /// 只挂载使用相同代理设置的会话，防止跨任务提交登录凭据。
+    pub fn active_plugin_login_for(
+        &self,
+        plugin_id: &str,
+        route: &crate::TaskProxy,
+    ) -> Option<watch::Receiver<PluginFlowSnapshot>> {
         self.shared
             .plugin_flows
             .active_login(plugin_id)
-            .map(|f| f.subscribe())
+            .filter(|flow| &flow.route == route)
+            .map(|flow| flow.subscribe())
+    }
+
+    /// 任务舞台的原生登录沿用发起任务的连接方式。
+    pub fn open_task_plugin_login(
+        &self,
+        id: TaskId,
+        plugin_id: &str,
+    ) -> Result<watch::Receiver<PluginFlowSnapshot>, Error> {
+        let _entered = self.runtime().enter();
+        let task = self.shared.get(id)?;
+        if task
+            .account_wait
+            .as_ref()
+            .is_none_or(|wait| wait.plugin != plugin_id)
+        {
+            return Err(Error::InvalidInput("当前任务未等待此插件登录".to_owned()));
+        }
+        self.shared.open_plugin_login(plugin_id, false, task.proxy)
     }
 
     /// 打开或挂载插件 `plugin_id` 的单飞 `login` 会话（`from_plugin_detail` 仅在新建会话时决定默认账号规则）。
@@ -1966,7 +2006,8 @@ impl Handle {
         from_plugin_detail: bool,
     ) -> Result<watch::Receiver<PluginFlowSnapshot>, Error> {
         let _entered = self.runtime().enter();
-        self.shared.open_plugin_login(plugin_id, from_plugin_detail)
+        self.shared
+            .open_plugin_login(plugin_id, from_plugin_detail, Default::default())
     }
 
     /// 只提交用户所见 `rev` 上的登录动作。验证码与密码在构造请求后立即擦除。

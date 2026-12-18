@@ -321,6 +321,10 @@ function getTabMediaBucket(tabId, pageUrl = "", incognito = false) {
   return bucket;
 }
 
+function frameMedia(bucket, frameId) {
+  return bucket ? [...bucket.items.values()].filter((item) => item.frameId === frameId) : [];
+}
+
 function scheduleOverlayMediaPush(tabId) {
   if (typeof tabId !== "number" || tabId < 0) {
     return;
@@ -332,12 +336,19 @@ function scheduleOverlayMediaPush(tabId) {
     overlayPushTimers.delete(tabId);
     const bucket = tabMedia.get(tabId);
     if (!bucket) return;
-    void sendTabMessage(tabId, {
-      type: "overlay_media_updated",
-      drmDetected: Boolean(bucket.drmDetected),
-      drmSystem: bucket.drmSystem || null,
-      media: Array.from(bucket.items.values()),
-    });
+    // 媒体地址可能携带签名。跨框架只广播限制状态。
+    const frames = bucket.drmDetected ? [null] :
+      new Set([...bucket.items.values()].map((item) => item.frameId).filter(Number.isInteger));
+    for (const frameId of frames) {
+      void sendTabMessage(tabId, {
+        type: "overlay_media_updated",
+        drmDetected: Boolean(bucket.drmDetected),
+        drmSystem: bucket.drmSystem || null,
+        media: frameId === null ? [] : frameMedia(bucket, frameId),
+      }, frameId === null ? undefined : { frameId }).catch(() => {
+        console.debug("Solen overlay frame unavailable", tabId, frameId);
+      });
+    }
   }, 150);
   overlayPushTimers.set(tabId, timer);
 }
@@ -362,12 +373,13 @@ function recordMediaItem(tabId, rawItem) {
   const existing = bucket.items.get(key);
   const drm = Boolean(rawItem.drm || existing?.drm || bucket.drmDetected);
   const drmSystem = rawItem.drmSystem || existing?.drmSystem || bucket.drmSystem || null;
-  const downloadable = rawItem.downloadable ?? existing?.downloadable ?? true;
+  const nonGet = Boolean(existing?.nonGet || rawItem.nonGet);
+  const downloadable = !nonGet && (rawItem.downloadable ?? existing?.downloadable ?? true);
   const merged = {
     url: rawItem.url,
     key,
     frameId: rawItem.frameId ?? null,
-    nonGet: Boolean(existing?.nonGet || rawItem.nonGet),
+    nonGet,
     format: rawItem.format || existing?.format || "MEDIA",
     filename: rawItem.filename || existing?.filename || deriveNameFromUrl(rawItem.url),
     sizeBytes: rawItem.sizeBytes ?? existing?.sizeBytes ?? null,
@@ -1109,7 +1121,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         appRunning,
         drmDetected: Boolean(bucket?.drmDetected),
         drmSystem: bucket?.drmSystem || null,
-        media: bucket ? Array.from(bucket.items.values()) : [],
+        media: frameMedia(bucket, sender.frameId),
       });
     })();
     return true;
@@ -1173,7 +1185,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      if (item && item.status !== "supported") {
+      const differentFrame = !item && bucket && [...bucket.items.values()].some((entry) => entry.url === targetUrl);
+      if (differentFrame || (item && item.status !== "supported")) {
         sendResponse({
           ok: false,
           accepted: false,
@@ -1241,7 +1254,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      const allItems = bucket ? Array.from(bucket.items.values()) : [];
+      const allItems = frameMedia(bucket, sender.frameId);
       const selected = filterSelectableMediaItems(allItems, Array.isArray(msg.urls) ? msg.urls : []);
       if (selected.length === 0) {
         sendResponse({
@@ -1290,11 +1303,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (["popup_choose_video", "popup_download_media", "popup_download_media_batch", "popup_state"].includes(msg.type) &&
+      (sender.id !== api.runtime.id || sender.url !== api.runtime.getURL("popup/popup.html"))) {
+    sendResponse({ ok: false, accepted: false, code: "invalid-caller" });
+    return false;
+  }
   if (msg.type === "popup_choose_video") {
-    if (sender.id !== api.runtime.id || sender.url !== api.runtime.getURL("popup/popup.html")) {
-      sendResponse({ ok: false, accepted: false, code: "invalid-caller" });
-      return false;
-    }
     chooseVideo(msg).then(sendResponse, (err) => sendResponse({
       ok: false, accepted: false, message: err instanceof Error ? err.message : String(err),
     }));
@@ -1344,7 +1358,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tabId = tab?.id ?? -1;
       const bucket = tabMedia.get(tabId);
       const item = bucket?.items.get(msg.key);
-      if (!item) {
+      if (!item || bucket.drmDetected || tabId !== msg.tabId || tab?.url !== msg.pageUrl || item.pageUrl !== tab.url) {
         sendResponse({ ok: false, message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected") });
         return;
       }
@@ -1393,9 +1407,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tab = await getActiveTabSafe();
       const tabId = tab?.id ?? -1;
       const bucket = tabMedia.get(tabId);
-      const allItems = bucket ? Array.from(bucket.items.values()) : [];
-      const selected = filterSelectableMediaItems(allItems, Array.isArray(msg.urls) ? msg.urls : []);
-      if (selected.length === 0) {
+      const keys = Array.isArray(msg.keys) ? msg.keys : [];
+      const selected = keys.map((key) => bucket?.items.get(key));
+      if (!selected.length || bucket?.drmDetected || tabId !== msg.tabId || tab?.url !== msg.pageUrl ||
+          new Set(keys).size !== keys.length || selected.some((item) =>
+            !item || item.pageUrl !== tab.url || item.drm || !item.downloadable || item.status !== "supported")) {
         sendResponse({
           ok: false,
           accepted: false,
