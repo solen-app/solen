@@ -68,8 +68,9 @@ impl Shell {
             Quit::Waiting => single,
             Quit::Staying | Quit::Leaving => single && !tasks.notices().is_empty(),
         };
-        let page =
-            page.filter(|_| !covered && self.popover.is_none() && self.confirm_bulk.is_none());
+        let page = page.filter(|_| {
+            !self.in_tray && !covered && self.popover.is_none() && self.confirm_bulk.is_none()
+        });
         self.pages
             .update(cx, |pages, cx| pages.put_on_screen(page, cx));
         page.is_some()

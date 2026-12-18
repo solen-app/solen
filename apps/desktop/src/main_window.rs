@@ -267,9 +267,9 @@ pub fn show(
     if let Some((handle, shell)) = find(cx) {
         return Some(
             handle
-                .update(cx, |_, window, _| -> gpui_kit::Result<_> {
+                .update(cx, |_, window, _app| -> gpui_kit::Result<_> {
                     #[cfg(target_os = "windows")]
-                    solen_webview::set_window_visible(window, true)?;
+                    shell.update(_app, |shell, cx| shell.set_in_tray(false, window, cx))?;
                     window.activate_window();
                     Ok((handle, shell))
                 })
@@ -373,7 +373,7 @@ fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> 
         && tasks.read(cx).quit() == Quit::Staying
         && matches!(departure, Departure::Now | Departure::Busy { .. })
     {
-        if let Err(error) = solen_webview::set_window_visible(window, false) {
+        if let Err(error) = shell.update(cx, |shell, cx| shell.set_in_tray(true, window, cx)) {
             tell(
                 tr_format!(
                     "无法隐藏窗口：{error}",

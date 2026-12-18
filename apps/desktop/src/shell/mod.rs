@@ -141,6 +141,7 @@ pub struct Shell {
     tasks: Entity<Tasks>,
     /// 为任务开着的内置网页
     pages: Entity<Pages>,
+    in_tray: bool,
     /// 更新：顶栏有新版本时提示，设置页里装
     updates: Entity<Updates>,
     /// 分组的任务列表，持有选中的任务
@@ -327,6 +328,7 @@ impl Shell {
         let mut shell = Shell {
             tasks,
             pages,
+            in_tray: false,
             updates,
             list,
             paste,
@@ -1186,6 +1188,27 @@ impl Shell {
         cx.notify();
     }
 
+    /// 收到托盘恢复请求前，窗口仍保留草稿，但不参与输入与网页显示。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_in_tray(
+        &mut self,
+        hidden: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Result<()> {
+        if self.in_tray != hidden {
+            solen_webview::set_window_visible(window, !hidden)?;
+            self.in_tray = hidden;
+            if hidden {
+                // 隐藏后可能没有下一帧，必须立即收起网页并静音。
+                self.pages
+                    .update(cx, |pages, cx| pages.put_on_screen(None, cx));
+            }
+            cx.notify();
+        }
+        Ok(())
+    }
+
     pub(crate) fn clipboard_state(
         &mut self,
         current: Option<&str>,
@@ -1199,6 +1222,9 @@ impl Shell {
         {
             self.clipboard = None;
             cx.notify();
+        }
+        if self.in_tray {
+            return crate::clipboard::ClipboardSuppression::None;
         }
         self.clipboard_suppression(window, cx)
     }
