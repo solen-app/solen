@@ -157,7 +157,7 @@ function renderMedia(state) {
   elMediaList.replaceChildren();
   elMediaEmpty.classList.toggle("hidden", items.length > 0);
   if (state.lastFeedback) {
-    showFeedback(state.lastFeedback, false);
+    showFeedback(state.lastFeedback.text, state.lastFeedback.ok);
   } else {
     showFeedback("");
   }

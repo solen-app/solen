@@ -695,16 +695,16 @@ impl Shell {
             )
     }
 
-    pub fn show_browser_video(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_browser_task(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(
             self.clipboard_suppression(window, cx),
             crate::clipboard::ClipboardSuppression::None
         ) {
             self.tell(
                 tr!(
-                    "待选视频已加入任务列表",
-                    "待選影片已加入工作清單",
-                    "Video added to the task list"
+                    "浏览器发送的下载已加入任务列表",
+                    "瀏覽器傳送的下載已加入工作清單",
+                    "Browser download added to the task list"
                 )
                 .to_owned(),
                 cx,

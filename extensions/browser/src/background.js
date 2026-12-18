@@ -63,7 +63,7 @@ let overlayPrefsLoaded = false;
 /** 无痕/私密会话内按站点覆盖视频悬浮按钮开关（仅存内存，绝不写入 storage.local） */
 let sessionOverlayOverrides = {};
 
-/** @type {Map<number, { text: string, at: number }>} 纯内存记录标签页最近一次交接失败原因，供弹窗展示 */
+/** @type {Map<number, { text: string, ok: boolean, at: number }>} 标签页最近一次交接结果，不写入浏览器存储。 */
 const tabLastFeedback = new Map();
 
 const requests = new DownloadRequests();
@@ -250,11 +250,11 @@ async function maybeClearSessionOverlayOverrides(removedTabId = -1) {
   }
 }
 
-function recordTabFeedback(tabId, text) {
+function recordTabFeedback(tabId, text, ok = false) {
   if (typeof tabId !== "number" || tabId < 0 || !text) {
     return;
   }
-  tabLastFeedback.set(tabId, { text: String(text), at: Date.now() });
+  tabLastFeedback.set(tabId, { text: String(text), ok, at: Date.now() });
 }
 
 function consumeTabFeedback(tabId) {
@@ -266,7 +266,22 @@ function consumeTabFeedback(tabId) {
   if (Date.now() - entry.at > 120_000) {
     return null;
   }
-  return entry.text;
+  return { text: entry.text, ok: entry.ok };
+}
+
+// 只给来源页顶层框架发送用户可见的结果。私密窗口不发送文件名，错误不回显请求参数。
+function reportHandoff(tabId, ctx, filename, text, ok = false) {
+  if (!ctx?.pageUrl || tabId < 0) return;
+  const name = ctx.incognito ? "" : filename.split(/[\\/]/).pop()
+    .split(/[?#]/)[0].replace(/[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/gu, "").slice(0, 120);
+  const summary = name ? text + " · " + name : text;
+  recordTabFeedback(tabId, summary, ok);
+  void sendTabMessage(tabId, {
+    type: "download_feedback", pageUrl: ctx.pageUrl, text: summary, ok,
+  }, { frameId: 0 }).catch(() => {
+    // 来源页关闭或不允许内容脚本时，结果仍可在扩展弹窗查看。
+    console.debug("Solen feedback page unavailable", tabId);
+  });
 }
 
 async function syncHostAndRules() {
@@ -373,10 +388,11 @@ function recordMediaItem(tabId, rawItem) {
   const existing = bucket.items.get(key);
   const drm = Boolean(rawItem.drm || existing?.drm || bucket.drmDetected);
   const drmSystem = rawItem.drmSystem || existing?.drmSystem || bucket.drmSystem || null;
-  const nonGet = Boolean(existing?.nonGet || rawItem.nonGet);
+  // DOM 和清单元数据不表示请求方法。只有同一框架内实际成功的 GET 能解除方法限制。
+  const nonGet = existing?.nonGet === false ? false : rawItem.nonGet ?? existing?.nonGet;
   const downloadable = !nonGet && (rawItem.downloadable ?? existing?.downloadable ?? true);
   const merged = {
-    url: rawItem.url,
+    url: existing?.nonGet === false && rawItem.nonGet !== false ? existing.url : rawItem.url,
     key,
     frameId: rawItem.frameId ?? null,
     nonGet,
@@ -714,8 +730,13 @@ async function evaluateAndTakeoverDownload(item) {
   }
   markDownloadHandled(item.id);
   const { tabId, url: downloadUrl, hosts } = request;
+  const filename = item.filename || "";
+  let accepted = false;
+  let canceled = false;
+  let ctx;
   try {
-    const [host, ctx] = await Promise.all([
+    let host;
+    [host, ctx] = await Promise.all([
       syncHostAndRules(),
       resolveTabContext(tabId, Boolean(item.incognito)),
     ]);
@@ -724,12 +745,11 @@ async function evaluateAndTakeoverDownload(item) {
     if (isHttpsDowngrade(ctx.pageUrl, downloadUrl) || isHttpsDowngrade(referrer, downloadUrl)) {
       return;
     }
-    const resolvedFilename = item.filename || "";
 
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
       referrer: referrer || ctx.pageUrl,
-      filename: resolvedFilename,
+      filename,
       fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : request.sizeBytes,
       method: "GET",
       hosts,
@@ -748,23 +768,24 @@ async function evaluateAndTakeoverDownload(item) {
     if (pause) {
       await promisify(api.downloads.pause.bind(api.downloads), item.id);
     }
-    let accepted = false;
     try {
       if (pause && requests.candidate(item) !== request) return;
       const reply = await sendSingleDownload({
         mode: "auto",
         url: downloadUrl,
         pageUrl: referrer,
-        filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
+        filename: filename.split(/[\\/]/).pop(),
         incognito: ctx.incognito,
         method: "GET",
       }, headers);
       accepted = reply?.ok === true && reply.accepted === true;
       if (!accepted) {
-        recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
+        reportHandoff(tabId, ctx, filename, i18nMsg("handoffRejected", "Solen declined. Check browser downloads."));
         return;
       }
       await promisify(api.downloads.cancel.bind(api.downloads), item.id);
+      canceled = true;
+      reportHandoff(tabId, ctx, filename, i18nMsg("handoffAdded", "Added to Solen"), true);
       // cancel 也可能在下载已完成时成功返回，绝不删除已完成的历史。
       await promisify(api.downloads.erase.bind(api.downloads), { id: item.id, state: "interrupted", error: "USER_CANCELED" });
     } finally {
@@ -773,7 +794,15 @@ async function evaluateAndTakeoverDownload(item) {
       }
     }
   } catch (err) {
-    recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
+    if (canceled) {
+      recordTabFeedback(tabId, i18nMsg("handoffHistory", "Added to Solen. Could not clear browser download history."));
+    } else if (ctx) {
+      reportHandoff(tabId, ctx, filename, accepted
+        ? i18nMsg("handoffBoth", "Added to Solen. Check the browser for a duplicate download.")
+        : i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again."));
+    } else {
+      recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
+    }
   }
 }
 
@@ -991,7 +1020,7 @@ if (api.webRequest) {
           pageUrl: ctx.pageUrl,
           incognito: ctx.incognito,
         });
-        if (classified.format === "HLS" || classified.format === "DASH") {
+        if (details.method === "GET" && (classified.format === "HLS" || classified.format === "DASH")) {
           void inspectManifestForTab(details.tabId, details.url, classified.format, ctx.incognito, details.frameId >= 0 ? details.frameId : null);
         }
       })();

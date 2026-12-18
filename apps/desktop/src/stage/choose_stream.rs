@@ -89,13 +89,7 @@ fn describe_stream(stream: &StreamOption) -> String {
         StreamSource::PluginSearch(_) => tr!("插件", "外掛", "Plugin").to_owned(),
     }];
     match &stream.probed {
-        Ok(StreamMedia::Web(web)) => {
-            if let [only] = web.choices.as_slice() {
-                parts.push(super::choose_quality::web_tier(only));
-            } else {
-                parts.push(quality_count(web.choices.len()));
-            }
-        }
+        Ok(StreamMedia::Web(web)) => parts.extend(web_quality(web)),
         Ok(StreamMedia::Hls(probe)) => {
             if let Some(master) = &probe.master
                 && let [only] = master.variants.as_slice()
@@ -133,7 +127,7 @@ fn describe_stream(stream: &StreamOption) -> String {
 /// 选中流的按钮副标签：HLS 为清晰度档数，直链视频为清晰度线索与文件大小（或格式标签）。
 fn picked_detail(stream: &StreamOption) -> Option<String> {
     match stream.probed.as_ref().ok()? {
-        StreamMedia::Web(web) => Some(quality_count(web.choices.len())),
+        StreamMedia::Web(web) => web_quality(web),
         StreamMedia::Hls(probe) => {
             let tiers = probe
                 .master
@@ -155,6 +149,22 @@ fn picked_detail(stream: &StreamOption) -> Option<String> {
                 Some(parts.join(" · "))
             }
         }
+    }
+}
+
+fn web_quality(web: &solen_app::Resolved) -> Option<String> {
+    let mut videos = web
+        .choices
+        .iter()
+        .filter(|c| c.video.is_some() && !c.is_generic_asset());
+    let first = videos.next();
+    let more = videos.count();
+    if more != 0 {
+        Some(quality_count(more + 1))
+    } else {
+        first
+            .or_else(|| web.choices.get(web.preferred))
+            .map(super::choose_quality::web_tier)
     }
 }
 

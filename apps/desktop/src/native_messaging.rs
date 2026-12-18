@@ -310,7 +310,7 @@ pub enum BrowserUiAction {
     Activate,
     OpenBrowserSettings,
     SelectBatch(solen_app::BatchId),
-    SelectVideo(solen_app::TaskId),
+    SelectTask(solen_app::TaskId),
 }
 
 async fn handle_bridge_request(
@@ -378,9 +378,18 @@ async fn handle_bridge_request(
             ),
         },
         "download" => {
-            let reply =
-                handle_download_request(service, default_folder, browser, &payload, now, cx).await;
-            (reply, None)
+            let mut action = None;
+            let reply = handle_download_request(
+                service,
+                default_folder,
+                browser,
+                &payload,
+                now,
+                cx,
+                &mut action,
+            )
+            .await;
+            (reply, action)
         }
         "choose_video" => {
             handle_video_request(service, default_folder, browser, &payload, now, cx).await
@@ -430,6 +439,7 @@ async fn handle_download_request(
     payload: &Value,
     now: i64,
     cx: &gpui_kit::AsyncApp,
+    action: &mut Option<BrowserUiAction>,
 ) -> Value {
     let browser = browser.unwrap_or(BrowserKind::Chrome);
     let mode = payload
@@ -614,12 +624,17 @@ async fn handle_download_request(
     let handle = service.add_from_browser_until(submission, now, expires_at);
     let added = cx.background_executor().spawn(handle).await;
     match added {
-        Ok(Ok(task)) => json!({
-            "ok": true,
-            "accepted": true,
-            "appRunning": true,
-            "taskId": task.id.0,
-        }),
+        Ok(Ok(task)) => {
+            if settings.confirm_before_start {
+                *action = Some(BrowserUiAction::SelectTask(task.id));
+            }
+            json!({
+                "ok": true,
+                "accepted": true,
+                "appRunning": true,
+                "taskId": task.id.0,
+            })
+        }
         Ok(Err(error @ solen_app::Error::HandoffExpired)) => json!({
             "ok": false,
             "accepted": false,
@@ -746,7 +761,7 @@ async fn handle_video_request(
     match cx.background_executor().spawn(handle).await {
         Ok(Ok(task)) => (
             json!({"ok":true,"accepted":true,"appRunning":true,"taskId":task.id.0}),
-            Some(BrowserUiAction::SelectVideo(task.id)),
+            Some(BrowserUiAction::SelectTask(task.id)),
         ),
         Ok(Err(err)) => reject("create-failed", crate::i18n::error(&err)),
         Err(err) => reject("create-failed", err.to_string()),

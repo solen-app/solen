@@ -246,16 +246,19 @@ impl Shared {
         }
         super::resolve::check_route(&runner, route.0.is_some())
             .map_err(|e| Error::InvalidInput(e.to_string()))?;
-        let proxy_url = if let Some(proxy) = &route.0 {
-            super::resolve::proxy_url_for(proxy, &self.plugins.probe_url_for_proxy(plugin_id))
-                .map_err(|e| Error::InvalidInput(e.to_string()))?
-        } else {
-            self.plugin_proxy_url(plugin_id)?
-        };
+        let setting = route.effective(self.settings()?.proxy);
+        let proxy_url =
+            super::resolve::proxy_url_for(&setting, &self.plugins.probe_url_for_proxy(plugin_id))
+                .map_err(|e| Error::InvalidInput(e.to_string()))?;
         let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
             self.plugins.source_summary(plugin_id);
 
         let flow = {
+            // 代理读取可能阻塞。解析后再持存储锁核对，保证会话注册与切换代理串行。
+            let mut store = lock(&self.store);
+            if route.0.is_none() && store::settings(&store.transaction()?)?.proxy != setting {
+                return Err(Error::InvalidInput("代理设置已更改，请重新登录".to_owned()));
+            }
             let mut logins = lock(&self.plugin_flows.logins);
             if let Some(existing) = logins.get(plugin_id)
                 && !existing.is_terminal()
@@ -657,6 +660,18 @@ impl Shared {
         })
     }
 
+    /// 持存储锁调用。无状态登录的出口在握手时确定，不能交给切换代理后新打开的任务。
+    pub(super) fn cancel_inherited_logins(self: &Arc<Self>) {
+        let inherited: Vec<_> = lock(&self.plugin_flows.logins)
+            .values()
+            .filter(|flow| flow.route.0.is_none() && !flow.runner.is_multiplex())
+            .map(|flow| (flow.plugin_id.clone(), flow.flow_id.clone()))
+            .collect();
+        for (plugin, flow) in inherited {
+            drop(self.cancel_plugin_login(&plugin, Some(&flow)));
+        }
+    }
+
     /// 幂等取消插件 `login` 会话：立即关闭本地视图、擦除二维码与轮询并异步释放子进程会话与临时目录。
     pub(super) fn cancel_plugin_login(
         self: &Arc<Self>,
@@ -674,12 +689,14 @@ impl Shared {
                 None
             }
         };
+        if let Some(flow) = &flow {
+            flow.closed.store(true, Ordering::Release);
+        }
         let shared = self.clone();
         self.runtime.spawn(async move {
             let Some(flow) = flow else {
                 return;
             };
-            flow.closed.store(true, Ordering::Release);
             flow.stop_polling();
             if let Some(op) = lock(&flow.op_cancel).take() {
                 op.cancel();

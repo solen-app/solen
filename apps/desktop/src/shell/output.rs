@@ -28,6 +28,12 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    /// 切换来源后扩展名可能变化，只保留预览已核对的自定义主名。
+    pub fn custom_stem(&self) -> Option<String> {
+        self.name.as_ref()?;
+        Some(self.result.as_ref()?.as_ref().ok()?.stem.clone())
+    }
+
     pub fn ready(&self) -> bool {
         matches!(&self.result, Some(Ok(_))) && matches!(self.free, Some(Ok(_)))
     }

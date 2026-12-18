@@ -33,7 +33,7 @@ impl Shell {
             Offer::Streams(_) => saved.stream = Some(picks.tier),
             Offer::WebQuality(_) | Offer::Confirm(_) | Offer::Quality(_) => {
                 saved.stream.get_or_insert(0);
-                saved.name = self.outputs.get(&id).and_then(|d| d.name.clone());
+                saved.name = self.outputs.get(&id).and_then(|d| d.custom_stem());
                 saved.output = Some((offer.clone(), picks));
             }
             _ => {}

@@ -3908,6 +3908,36 @@ plugin.run()
     );
     let data = dir.join("plugins/installed/signin/data");
     rt.block_on(async {
+        let mut login = service.open_plugin_login("signin", false).unwrap();
+        let previous = login.borrow().flow_id.clone();
+        service.set_proxy(&Proxy::Direct).unwrap();
+        assert_eq!(
+            service
+                .active_plugin_login("signin")
+                .unwrap()
+                .borrow()
+                .flow_id,
+            previous
+        );
+        service
+            .set_proxy(&Proxy::Url(Url::parse("http://127.0.0.1:8090").unwrap()))
+            .unwrap();
+        assert!(service.active_plugin_login("signin").is_none());
+        assert!(
+            service
+                .submit_plugin_login("signin", &previous, 1, "next", BTreeMap::new())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            login.wait_for(|snap| matches!(snap.phase, PluginFlowPhase::Cancelled { .. })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        service.set_proxy(&Proxy::Direct).unwrap();
         for scanned in [false, true] {
             tokio::time::timeout(Duration::from_secs(12), async {
                 let mut rx = service.open_plugin_login("signin", true).unwrap();

@@ -169,6 +169,21 @@
     "message": "DRM · Unavailable",
     "description": "DRM badge inside floating video overlay"
   },
+  "handoffAdded": {
+    "message": "Added to Solen"
+  },
+  "handoffRejected": {
+    "message": "Solen declined. Check browser downloads."
+  },
+  "handoffBoth": {
+    "message": "Added to Solen. Check the browser for a duplicate download."
+  },
+  "handoffHistory": {
+    "message": "Added to Solen. Could not clear browser download history."
+  },
+  "handoffUnknown": {
+    "message": "Check Solen and browser downloads before trying again."
+  },
   "overlaySent": {
     "message": "Sent to Solen",
     "description": "Status text after sending from floating overlay"

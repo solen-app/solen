@@ -139,13 +139,24 @@ impl Shared {
         let mut proxy_runners = Vec::new();
         {
             let mut store = lock(&self.store);
-            self.write_in(&mut store, |tx| {
-                changes.iter().try_for_each(|change| change.save(tx))
+            let new_proxy = changes.iter().rev().find_map(|change| match change {
+                Setting::Proxy(proxy) => Some(proxy),
+                _ => None,
+            });
+            let changed = self.write_in(&mut store, |tx| {
+                let changed = if let Some(proxy) = new_proxy {
+                    store::settings(tx)?.proxy != *proxy
+                } else {
+                    false
+                };
+                changes.iter().try_for_each(|change| change.save(tx))?;
+                Ok(changed)
             })?;
             // 与存储提交和新 Runner 注册串行。系统代理解析、子进程通信都在锁外进行。
-            if let Some(Setting::Proxy(proxy)) =
-                changes.iter().rfind(|s| matches!(s, Setting::Proxy(_)))
-            {
+            if let Some(proxy) = new_proxy {
+                if changed {
+                    self.cancel_inherited_logins();
+                }
                 for (_, runner) in self.plugins.active_runners() {
                     if runner.is_multiplex() {
                         super::plugins::set_proxy_resolver(&runner, proxy);

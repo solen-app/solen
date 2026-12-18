@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 26] = [
+const MIGRATIONS: [Migration; 27] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -57,7 +57,24 @@ const MIGRATIONS: [Migration; 26] = [
     add_browser_videos,
     add_task_proxy,
     add_video_reselection,
+    add_private_headers,
 ];
+
+/// 第 27 版：待选视频在定稿后不再保留，私密任务的请求头限制仍须跨重启生效。
+fn add_private_headers(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN private_headers INTEGER NOT NULL DEFAULT 0 CHECK (private_headers IN (0, 1));
+         UPDATE task SET private_headers = 1 WHERE browser_videos = '[]';",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn mark_private(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
+    if tx.execute("UPDATE task SET private_headers = 1 WHERE id = ?1", [id.0])? != 1 {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
 
 /// 第 26 版：补充来源或等待授权时退出，仍需回到选片。网页探测结果不落盘。
 fn add_video_reselection(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -76,7 +93,9 @@ pub(crate) fn restore_video_selection(tx: &Transaction<'_>) -> Result<Vec<TaskId
          AND (reselect_video = 1 OR browser_videos IS NOT NULL)",
         [],
     )?;
-    let mut private = tx.prepare("SELECT id FROM task WHERE browser_videos = '[]'")?;
+    let mut private = tx.prepare(
+        "SELECT id FROM task WHERE private_headers = 1 AND status NOT IN ('done', 'discard-unfinished')",
+    )?;
     Ok(private
         .query_map([], |row| row.get(0).map(TaskId))?
         .collect::<Result<_, _>>()?)

@@ -2615,6 +2615,7 @@ impl Shared {
                 .cloned()
                 .unwrap_or_default();
             if is_incognito_batch || !item_secret.is_empty() {
+                store::mark_private(&tx, tid)?;
                 pending_task_secrets.push((tid, item_secret));
             }
             let task = store::get(&tx, tid)?.expect("刚插入的批次子任务一定存在");

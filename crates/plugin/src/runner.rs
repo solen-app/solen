@@ -85,6 +85,8 @@ pub struct RunnerConfig {
 /// 一个已通过 `hello` 握手的单请求插件子进程（无状态模式或 `hello_check` 使用）。
 struct Worker {
     protocol: u32,
+    /// 单请求进程当前收到的代理，用于在分发错误前移除插件回显的地址与凭据。
+    proxy: String,
     suppress_stderr: bool,
     child: Option<Child>,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -97,6 +99,14 @@ struct Worker {
 }
 
 impl Worker {
+    fn reply(&self, line: &str) -> Result<Envelope, serde_json::Error> {
+        let mut reply: Envelope = serde_json::from_str(line)?;
+        if let Some(error) = &mut reply.error {
+            error.redact_proxy(&self.proxy);
+        }
+        Ok(reply)
+    }
+
     /// 停止进程（协议 >= 2 先发 3 秒 `op: "shutdown"`，逾时再强杀进程组并等待至多 [`STOP_WAIT`]）。
     async fn stop(mut self) {
         let dir_guard = self.shared_dir_guard.take();
@@ -1256,7 +1266,7 @@ impl Runner {
         let mut deadline = tokio::time::Instant::now() + self.config.timeout;
         let mut waiting_cookies = false;
 
-        if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &payload).await {
             await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
@@ -1530,7 +1540,7 @@ impl Runner {
             .expect("JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
 
-        if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &payload).await {
             await_worker_stderr(&mut worker).await;
             let err = PluginError::Crashed(with_stderr(&reason, &worker));
             worker.stop().await;
@@ -1548,7 +1558,7 @@ impl Runner {
                 Waited::TimedOut => break Err(PluginError::TimedOut(STALL.as_secs())),
                 Waited::Cancelled => break Err(PluginError::Cancelled),
             };
-            let env: Envelope = match serde_json::from_str(&line) {
+            let env = match worker.reply(&line) {
                 Ok(env) => env,
                 Err(error) => {
                     break Err(PluginError::Crashed(with_stderr(
@@ -1842,7 +1852,12 @@ impl Runner {
 
         match (reply.ok, reply.error) {
             (Some(ok), None) => Ok((ok, selected)),
-            (None, Some(err)) => Err(self.sanitize_wire_error(err, selected.url.is_none())),
+            (None, Some(mut err)) => {
+                if let Some(proxy) = &selected.url {
+                    err.redact_proxy(proxy.as_str());
+                }
+                Err(self.sanitize_wire_error(err, selected.url.is_none()))
+            }
             _ => Err(PluginError::Crashed(
                 "响应须恰好包含 ok 或 error 之一".to_owned(),
             )),
@@ -1889,7 +1904,7 @@ impl Runner {
             .as_object_mut()
             .expect("JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
-        if let Err(reason) = send_line(worker, &req_obj.to_string()).await {
+        if let Err(reason) = send_line(worker, &req_obj).await {
             await_worker_stderr(worker).await;
             let detail = if suppress_stderr {
                 reason
@@ -1918,7 +1933,7 @@ impl Runner {
                 Waited::Cancelled => return Err(PluginError::Cancelled),
             };
             let raw_len = line.len();
-            let env: Envelope = serde_json::from_str(&line).map_err(|err| {
+            let env = worker.reply(&line).map_err(|err| {
                 let msg = format!("响应不是合法的协议 JSON：{err}");
                 PluginError::Crashed(if suppress_stderr {
                     msg
@@ -1975,7 +1990,7 @@ impl Runner {
             .expect("内部构造为 JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
 
-        if let Err(reason) = send_line(&mut worker, &req_obj.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &req_obj).await {
             await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
@@ -2212,6 +2227,7 @@ impl Runner {
 
         let mut worker = Worker {
             protocol,
+            proxy: String::new(),
             suppress_stderr,
             child: Some(child),
             dying: dying.clone(),
@@ -2271,7 +2287,7 @@ impl Runner {
             })
         };
 
-        if let Err(reason) = send_line(&mut worker, &hello.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &hello).await {
             await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
@@ -3201,7 +3217,7 @@ impl HookSessionInner {
             .expect("内部构造为 JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
 
-        if let Err(reason) = send_line(&mut worker, &req_obj.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &req_obj).await {
             await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
@@ -3412,13 +3428,21 @@ enum Waited {
     Cancelled,
 }
 
-async fn send_line(worker: &mut Worker, line: &str) -> Result<(), String> {
+async fn send_line(worker: &mut Worker, request: &serde_json::Value) -> Result<(), String> {
+    if let Some(proxy) = request.get("proxy").and_then(serde_json::Value::as_str) {
+        if worker.proxy != proxy {
+            worker.stderr.lock().expect("stderr 锁不会中毒").clear();
+            proxy.clone_into(&mut worker.proxy);
+        }
+        // 有凭据的请求不能拼接可能被截断的标准错误。
+        worker.suppress_stderr |= proxy.contains('@');
+    }
     let stdin = worker
         .stdin
         .as_mut()
         .ok_or_else(|| "子进程标准输入已关闭".to_owned())?;
     stdin
-        .write_all(format!("{line}\n").as_bytes())
+        .write_all(format!("{request}\n").as_bytes())
         .await
         .map_err(|error| format!("写入请求失败：{error}"))?;
     stdin
@@ -3509,7 +3533,7 @@ async fn parse_envelope(
             return Err(PluginError::Cancelled);
         }
     };
-    let parsed: Envelope = match serde_json::from_str(&line) {
+    let parsed = match worker.reply(&line) {
         Ok(env) => env,
         Err(error) => {
             let detail = with_stderr(&format!("响应不是合法的协议 JSON：{error}"), &worker);
@@ -3536,6 +3560,11 @@ fn with_stderr(reason: &str, worker: &Worker) -> String {
     if tail.is_empty() {
         reason.to_owned()
     } else {
-        format!("{reason}；{tail}")
+        let detail = format!("{reason}；{tail}");
+        if worker.proxy.is_empty() {
+            detail
+        } else {
+            detail.replace(&worker.proxy, "<redacted>")
+        }
     }
 }

@@ -792,7 +792,7 @@ impl Service {
     ) -> Result<(Service, Events), Error> {
         let tx = store.transaction()?;
         store::pause_interrupted(&tx)?;
-        let private_videos = store::restore_video_selection(&tx)?;
+        let private_tasks = store::restore_video_selection(&tx)?;
         let clean_legacy = crate::legacy::settle(&tx, plugins.legacy.as_deref())?;
         let settings = store::settings(&tx)?;
         let plugin_rows = store::plugins(&tx)?;
@@ -900,7 +900,7 @@ impl Service {
             speed_task: Mutex::new(None),
             checksums: Mutex::new(HashMap::new()),
             ephemeral_headers: Mutex::new(
-                private_videos
+                private_tasks
                     .into_iter()
                     .map(|id| (id, Vec::new()))
                     .collect(),

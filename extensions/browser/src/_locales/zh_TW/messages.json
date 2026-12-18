@@ -169,6 +169,21 @@
     "message": "DRM · 不可下載",
     "description": "DRM badge inside floating video overlay"
   },
+  "handoffAdded": {
+    "message": "已加入 Solen"
+  },
+  "handoffRejected": {
+    "message": "Solen 未接管，請查看瀏覽器下載清單"
+  },
+  "handoffBoth": {
+    "message": "已加入 Solen，瀏覽器可能仍在下載，請檢查是否重複"
+  },
+  "handoffHistory": {
+    "message": "已加入 Solen，無法清除瀏覽器下載記錄"
+  },
+  "handoffUnknown": {
+    "message": "交接結果未知，重試前請查看 Solen 與瀏覽器下載清單"
+  },
   "overlaySent": {
     "message": "已傳送至 Solen",
     "description": "Status text after sending from floating overlay"

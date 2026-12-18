@@ -1165,6 +1165,9 @@ impl Shared {
         if expires_at.is_some_and(|deadline| std::time::SystemTime::now() >= deadline) {
             return Err(Error::HandoffExpired);
         }
+        if incognito {
+            store::mark_private(&tx, id)?;
+        }
         if let Entry::Browser(videos) = &entry {
             store::set_browser_videos(&tx, id, if incognito { &[] } else { videos })?;
             if incognito {
@@ -1250,6 +1253,7 @@ impl Shared {
             }
         };
         let entry = if matches!(entry, Entry::Headers) {
+            previous = None;
             lock(&self.video_choices).remove(&id);
             restart()
         } else if matches!(entry, Entry::Fresh)

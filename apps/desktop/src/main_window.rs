@@ -74,9 +74,9 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
                             });
                         });
                     }
-                    crate::native_messaging::BrowserUiAction::SelectVideo(id) => {
+                    crate::native_messaging::BrowserUiAction::SelectTask(id) => {
                         let _ = window.update(cx, |_, window, cx| {
-                            shell.update(cx, |shell, cx| shell.show_browser_video(id, window, cx));
+                            shell.update(cx, |shell, cx| shell.show_browser_task(id, window, cx));
                         });
                     }
                     crate::native_messaging::BrowserUiAction::SelectBatch(batch_id) => {
@@ -357,13 +357,19 @@ fn tell(text: String, cx: &mut App) {
     }
 }
 
-/// 用户要关主窗口：要问时问（有路回到窗口时可以在后台继续，见 [`back`]）；没有要等的照办，关窗即退出（等窗口关掉之后
-/// 再发出，不在关窗的回调里退出）。视图已不在时照常关。
+/// Windows 托盘可用时，关闭主窗口保留后台服务。显式退出与保存失败仍走退出流程。
 fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> bool {
     let (Some(shell), Some(tasks)) = (view.upgrade(), tasks(cx)) else {
         return true;
     };
     let departure = tasks.read(cx).departure();
+    if cfg!(target_os = "windows")
+        && Tray::installed(cx)
+        && tasks.read(cx).quit() == Quit::Staying
+        && matches!(departure, Departure::Now | Departure::Busy { .. })
+    {
+        return true;
+    }
     let leave = Leave::Window;
     let close = shell.update(cx, |shell, cx| shell.leave(leave, departure, window, cx));
     if close {
