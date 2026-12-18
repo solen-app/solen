@@ -9,6 +9,3 @@ contact_links:
   - name: 插件问题 · Report a plugin issue
     url: https://github.com/solen-app/plugins/issues/new
     about: 默认仓库中单个插件的问题，请附插件版本。Include the affected plugin and its version.
-  - name: 私密报告安全漏洞 · Report a vulnerability privately
-    url: https://github.com/solen-app/solen/security/advisories/new
-    about: 请勿公开漏洞细节。Send security reports directly to the maintainers.
