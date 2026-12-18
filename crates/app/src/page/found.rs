@@ -27,8 +27,8 @@ impl StreamMedia {
             StreamMedia::Hls(_) => true,
             StreamMedia::Web(_) => false,
             StreamMedia::File(info) => {
-                !info.tracks.is_ok_and(|t| t.video.is_none() || !t.audio)
-                    && !info.audio_hint
+                info.tracks
+                    .map_or(info.other_video, |t| t.video.is_some() && t.audio)
                     && info
                         .length
                         .is_some_and(|length| length >= MIN_AUTO_ADOPT_FILE_BYTES)
@@ -293,8 +293,13 @@ mod tests {
     fn file(info: FileInfo) -> StreamMedia {
         StreamMedia::File(Box::new(MediaFile {
             info,
-            audio_hint: false,
-            tracks: Err(crate::page::Inspection::Unknown),
+            other_video: false,
+            tracks: Ok(crate::page::Tracks {
+                video: Some((1280, 720)),
+                audio: true,
+                duration_ms: Some(8000),
+                single: false,
+            }),
         }))
     }
 
@@ -461,5 +466,10 @@ mod tests {
         assert!(!small.auto_adoptable());
         assert!(!unknown.auto_adoptable());
         assert!(big.auto_adoptable());
+        let mut unreadable = big;
+        if let StreamMedia::File(file) = &mut unreadable {
+            file.tracks = Err(crate::page::Inspection::Unknown);
+        }
+        assert!(!unreadable.auto_adoptable());
     }
 }

@@ -1922,8 +1922,7 @@ impl Handle {
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
-        let mut store = lock(&self.shared.store);
-        let task = self.shared.write_in(&mut store, |tx| {
+        self.shared.change(|tx| {
             let mut task = self.shared.stopped(tx, id)?;
             let headerless = task.spec.torrent().is_some()
                 || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
@@ -1940,10 +1939,6 @@ impl Handle {
                 .persist_headers_respecting_ephemeral(tx, id, headers)?;
             Ok(task)
         })?;
-        self.shared.forget_video_history(id);
-        self.shared.events.send(Event::Changed {
-            task: Box::new(task),
-        });
         if lock(&self.shared.unconfirmed_sources).remove(&id).is_some() {
             self.shared.events.send(Event::SourceUnconfirmed {
                 id,
@@ -2658,6 +2653,8 @@ impl Shared {
             Ok(safe)
         } else {
             store::set_headers(tx, id, &headers)?;
+            // 候选持有独立的 Cookie。即使事务随后回滚，也不能在重新授权后复用旧凭据。
+            self.forget_video_history(id);
             Ok(headers)
         }
     }

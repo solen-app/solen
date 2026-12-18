@@ -408,7 +408,7 @@ mod tests {
             label: Some("1080p".to_owned()),
             probed: Ok(StreamMedia::File(Box::new(solen_app::page::MediaFile {
                 info,
-                audio_hint: false,
+                other_video: false,
                 tracks: Err(solen_app::page::Inspection::Unknown),
             }))),
         };

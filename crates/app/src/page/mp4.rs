@@ -6,7 +6,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaFile {
     pub info: FileInfo,
-    pub audio_hint: bool,
+    /// 可由响应类型识别、使用其他封装的直链视频。MP4 的音画信息只采信轨道表。
+    pub other_video: bool,
     pub tracks: Result<Tracks, Inspection>,
 }
 

@@ -128,7 +128,35 @@ async fn serve(headers: HeaderMap, uri: Uri) -> Response {
         "master.m3u8" => MASTER.into_response(),
         "seg0.ts" | "seg1.ts" => std::fs::read(fixtures.join(name)).unwrap().into_response(),
         "report.bin" if member => vec![7u8; FILE].into_response(),
-        "big.mp4" if member => ranged_bytes(&headers, "video/mp4", vec![0x42u8; LARGE_VIDEO]),
+        "big.mp4" if member => {
+            use hs_m3u8_core::remux::{Container, FileInput, Streams, WriteProgress};
+            static MOVIE: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
+            let movie = MOVIE
+                .get_or_init(|| async {
+                    let dir = tempfile::tempdir().unwrap();
+                    let out = dir.path().join("clip.mp4");
+                    hs_m3u8_core::merge_files(
+                        vec![FileInput {
+                            path: fixtures.join("seg0.ts"),
+                            streams: Streams::All,
+                        }],
+                        out.clone(),
+                        Container::Mp4,
+                        None,
+                        hs_m3u8_core::CancellationToken::new(),
+                        WriteProgress::new(|_| {}),
+                    )
+                    .await
+                    .unwrap();
+                    let mut data = std::fs::read(out).unwrap();
+                    data.extend(((LARGE_VIDEO - data.len()) as u32).to_be_bytes());
+                    data.extend(b"free");
+                    data.resize(LARGE_VIDEO, 0);
+                    data
+                })
+                .await;
+            ranged_bytes(&headers, "video/mp4", movie.clone())
+        }
         "ad.mp4" => ranged_bytes(&headers, "video/mp4", vec![0x11u8; SMALL_VIDEO]),
         "clip.webm" => ranged_bytes(&headers, "video/webm", vec![0x22u8; SMALL_VIDEO]),
         "poster.png" => ([(header::CONTENT_TYPE, "image/png")], vec![0x89u8; 256]).into_response(),

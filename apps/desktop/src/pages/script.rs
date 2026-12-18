@@ -37,9 +37,11 @@ pub const SCRIPT: &str = r#"
   var channel = webkit || webview2 || window.ipc;
   var post = channel.postMessage.bind(channel);
   var stringify = JSON.stringify;
+  var setPrototype = Object.setPrototypeOf;
   var prefix = "@channel@";
   var send = function (message) {
-    try { post(prefix + stringify(message)); } catch (e) {}
+    // 页面定义的 Object.prototype.toJSON 不能改写上报的消息类型与关联地址。
+    try { post(prefix + stringify(setPrototype(message, null))); } catch (e) {}
   };
   if (window === window.top) {
     var status = null;
@@ -160,7 +162,7 @@ pub const SCRIPT: &str = r#"
           if (!event.isTrusted || this.readyState !== "ended" || group.length !== 2 || this.activeSourceBuffers.length !== 2) return;
           var v = group.find(function (x) { return x.kind === "video"; });
           var a = group.find(function (x) { return x.kind === "audio"; });
-          if (!v || !a || !v.url || !a.url || v.url === a.url) return;
+          if (!v || !a || typeof v.url !== "string" || typeof a.url !== "string" || !v.url || !a.url || v.url === a.url) return;
           var span = function (track) {
             var ranges = track.buffer.buffered;
             if (ranges.length !== 1 || ranges.start(0) > 0.1) return 0;
@@ -172,7 +174,7 @@ pub const SCRIPT: &str = r#"
           send({kind:"pair", video:v.url, audio:a.url});
         }, { once:true });
       }
-      var track = { buffer:buffer, kind:String(type).split("/")[0].toLowerCase() };
+      var track = { buffer:buffer, kind:String(type).split("/")[0].toLowerCase(), url:undefined };
       group.push(track);
       buffers.set(buffer, track);
       return buffer;

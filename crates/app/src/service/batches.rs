@@ -2917,7 +2917,6 @@ impl Shared {
             self.commit(tx, applied)?;
         }
         for t in updated {
-            self.forget_video_history(t.id);
             self.events.send(Event::Changed { task: Box::new(t) });
         }
         let mut resumed = 0;
