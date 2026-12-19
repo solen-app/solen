@@ -97,14 +97,16 @@ pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
     });
     let stdout = io::stdout();
     let mut writer = io::BufWriter::new(stdout.lock());
+    // 主实例异常退出可能遗留握手文件。长连接空闲一分钟后释放，扩展有新请求时可重新连接。
+    let mut idle_since = std::time::Instant::now();
     loop {
         use std::sync::mpsc::RecvTimeoutError;
         let message = match frames.recv_timeout(std::time::Duration::from_secs(2)) {
             Ok(Ok(Some(msg))) => msg,
             Ok(Ok(None)) => return 0,
             Err(RecvTimeoutError::Timeout) => match bridge_file.try_exists() {
-                Ok(true) => continue,
-                Ok(false) => return 0,
+                Ok(true) if idle_since.elapsed() < std::time::Duration::from_secs(60) => continue,
+                Ok(_) => return 0,
                 Err(_) => return 1,
             },
             Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return 1,
@@ -113,6 +115,7 @@ pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
         if write_native_frame(&mut writer, &response).is_err() {
             return 1;
         }
+        idle_since = std::time::Instant::now();
     }
 }
 

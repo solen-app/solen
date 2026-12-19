@@ -119,7 +119,7 @@ english.CleanupFailed=Could not remove the following item. Check permissions and
 Name: "{app}\data"
 
 [Files]
-Source: "{#RepoRoot}\target\release\solen.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\target\release\solen.exe"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: ReleaseBrowserHosts
 Source: "{#CrtDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -436,15 +436,22 @@ begin
   Args := StringSplitEx(Command, [' ', #9], '"', stExcludeEmpty);
   if (GetArrayLength(Args) < 2) or (GetArrayLength(Args) > 3) then
     Exit;
-  Arg := RemoveQuotes(Args[1]);
+  { 仅接受完整参数外层的引号，转义引号不能按普通分隔符解释。 }
+  for I := 0 to GetArrayLength(Args) - 1 do
+  begin
+    Args[I] := RemoveQuotes(Args[I]);
+    if (Pos('"', Args[I]) <> 0) or (Args[I] = '') then
+      Exit;
+  end;
+  Arg := Args[1];
   if GetArrayLength(Args) = 3 then
   begin
-    if RemoveQuotes(Args[2]) = 'browser-extension@solenapp.org' then
+    if Args[2] = 'browser-extension@solenapp.org' then
     begin
-      Result := SameText(ExtractFileExt(Arg), '.json');
+      Result := ExtractFileName(Arg) = 'org.solenapp.solen.firefox.json';
       Exit;
     end;
-    if Pos('--parent-window=', RemoveQuotes(Args[2])) <> 1 then
+    if Pos('--parent-window=', Args[2]) <> 1 then
       Exit;
   end;
   if Pos(Origin, Arg) <> 1 then
@@ -462,7 +469,7 @@ end;
 
 function TargetsProgram(const Item: Variant; const Exe: String): Boolean;
 begin
-  Result := not VarIsNull(Item.ExecutablePath) and PathSame(Item.ExecutablePath, Exe);
+  Result := not VarIsNull(Item.ExecutablePath) and (String(Item.ExecutablePath) = Exe);
 end;
 
 function IsBrowserHost(const Item: Variant): Boolean;
@@ -495,7 +502,7 @@ begin
   Wmi := Locator.ConnectServer('.', 'root\cimv2');
   Query := 'SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name="solen.exe" AND SessionId=' + UIntToStr(Session);
   Items := Wmi.ExecQuery(Query);
-  { 同一程序仍在处理下载时，不能打断浏览器等待的交接回复。交给安装程序正常协调退出。 }
+  { 桌面进程仍在运行时，不能打断浏览器等待的交接回复。 }
   for I := 0 to Items.Count - 1 do
   begin
     Item := Items.ItemIndex(I);
@@ -539,6 +546,20 @@ begin
   end;
 end;
 
+{ 系统已协调关闭桌面程序，在替换可执行文件前检查仍在等待浏览器的宿主。 }
+procedure ReleaseBrowserHosts;
+begin
+  if (HasCommandLineSwitch('/NOCLOSEAPPLICATIONS') and not HasCommandLineSwitch('/CLOSEAPPLICATIONS')) or
+     (HasCommandLineSwitch('/NOFORCECLOSEAPPLICATIONS') and not HasCommandLineSwitch('/FORCECLOSEAPPLICATIONS')) then
+    Exit;
+  try
+    CloseBrowserHosts(ExpandConstant('{app}\solen.exe'));
+  except
+    Log('Browser host check failed: ' + GetExceptionMessage);
+    RaiseException(CustomMessage('BridgeBusy'));
+  end;
+end;
+
 { 安装向导、静默安装与应用内升级共用此检查。 }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -549,14 +570,7 @@ begin
   if FileExists(Managed) or DirExists(Managed) then
     Result := CustomMessage('ManagedDirectory')
   else if not CanUseDataDirectory(ExpandConstant('{app}\data')) then
-    Result := CustomMessage('SharedDirectory')
-  else
-    try
-      CloseBrowserHosts(ExpandConstant('{app}\solen.exe'));
-    except
-      Log('Browser host check failed: ' + GetExceptionMessage);
-      Result := CustomMessage('BridgeBusy');
-    end;
+    Result := CustomMessage('SharedDirectory');
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
