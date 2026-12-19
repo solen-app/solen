@@ -576,7 +576,25 @@ fn browser_download_and_video_selection_with_the_same_source_page() {
 #[test]
 fn the_only_stream_found_in_a_page_is_adopted() {
     let mut rig = Rig::new("adopt", quick());
-    let id = rig.paste("watch/1");
+    let page = rig.url("watch/1");
+    let id = rig
+        .rt
+        .block_on(rig.service.add_from_browser(
+            solen_app::BrowserSubmission {
+                browser: solen_app::BrowserKind::Chrome,
+                url: page.clone(),
+                headers: vec![],
+                folder: rig.folder.clone(),
+                source_page: Some(rig.url("watch/2")),
+                filename: None,
+                incognito: false,
+                auto_categorize: false,
+            },
+            1,
+        ))
+        .unwrap()
+        .unwrap()
+        .id;
     rig.page_loaded(id);
     rig.host
         .send(id, PageEvent::Title("公开课 / 第 1 讲".to_owned()));
@@ -595,6 +613,7 @@ fn the_only_stream_found_in_a_page_is_adopted() {
     assert_eq!(task.spec.url, rig.url("members/index.m3u8"));
     assert_eq!(task.spec.title, "公开课 _ 第 1 讲");
     assert!(task.can_reselect_video());
+    assert_eq!(task.spec.source_page, Some(page));
     let site = format!("{}/", rig.base.origin().ascii_serialization());
     let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
     assert_eq!(

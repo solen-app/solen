@@ -2681,8 +2681,10 @@ pub fn settle_with(
         }
         _ => None,
     };
+    // 选片时，定稿前的 url 是实际选片页。source_page 可能只是跳转或插件解析之前的引荐页。
     let settled = tx.execute(
-        "UPDATE task SET kind = ?2, title = ?3, url = ?4, headers = ?5, source_page = COALESCE(?6, source_page),
+        "UPDATE task SET kind = ?2, title = ?3, url = ?4, headers = ?5,
+                         source_page = CASE WHEN ?46 THEN url ELSE COALESCE(?6, source_page) END,
                          preference = ?7, output_kind = ?8,
                          mp4_path = ?9, hls_path = ?10, live = ?11, file_path = ?12, file_length = ?13,
                          file_etag = ?14, file_last_modified = ?15, file_content_type = ?16, chunk_size = ?17,

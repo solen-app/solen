@@ -315,9 +315,13 @@ impl Asked {
     }
 
     pub(super) fn selected_from_page(&self) -> bool {
-        matches!(&self.offer, Offer::Streams(options) if options.iter().any(|option|
-            option.previous && matches!(option.source, StreamSource::Page | StreamSource::Browser)
-        ))
+        let Offer::Streams(options) = &self.offer else {
+            return false;
+        };
+        let mut selected = options.iter().filter(|option| option.previous).peekable();
+        selected.peek().is_some()
+            && selected
+                .all(|option| matches!(option.source, StreamSource::Page | StreamSource::Browser))
     }
 
     pub(super) fn with_video(

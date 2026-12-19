@@ -227,7 +227,8 @@ impl WebSpec {
 impl Task {
     /// 仅网页或浏览器选出的候选可回到原页面。插件和直链也可能带有来源页。
     pub fn can_reselect_video(&self) -> bool {
-        !self.private_headers
+        self.selected_from_page
+            && !self.private_headers
             && matches!(self.status, Status::Done | Status::Failed(_))
             && self
                 .spec
@@ -236,7 +237,7 @@ impl Task {
                 .is_some_and(|page| matches!(page.scheme(), "http" | "https"))
             && match &self.spec.kind {
                 Kind::Web(web) => web.page_tracks(),
-                Kind::File(_) | Kind::Hls(_) => self.selected_from_page,
+                Kind::File(_) | Kind::Hls(_) => true,
                 _ => false,
             }
     }
@@ -670,7 +671,7 @@ pub struct Task {
     pub account_wait: Option<AccountWait>,
     /// 网页视频任务低频持久化的已下载字节数（暂停、失败、`account_required` 或关闭落盘时写入，退登时归零）
     pub web_saved_bytes: u64,
-    /// 定稿时选择了网页或浏览器候选。未记录来源的单文件和 HLS 任务为 false。
+    /// 定稿时选择了网页或浏览器候选。未记录来源或包含插件候选时为 false。
     pub selected_from_page: bool,
     /// 私密窗口任务不得在普通窗口恢复选片。
     pub private_headers: bool,
