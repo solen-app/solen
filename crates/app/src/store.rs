@@ -114,13 +114,6 @@ pub(crate) fn page_tracks(
     })
     .transpose()
 }
-pub(crate) fn private_task(tx: &Transaction<'_>, id: TaskId) -> Result<bool, Error> {
-    Ok(tx.query_row(
-        "SELECT private_headers FROM task WHERE id=?1",
-        [id.0],
-        |row| row.get(0),
-    )?)
-}
 pub(crate) fn mark_video_copy(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
     if tx.execute(
         "UPDATE task SET video_copy=1, reselect_video=1 WHERE id=?1",
@@ -1710,7 +1703,8 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
-                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy";
+                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
+                       reselect_video, private_headers";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2627,6 +2621,7 @@ pub(crate) fn browser_videos(
 pub struct SettleOptions<'a> {
     /// 定下后进入排队（`Status::Queued`）而非直接运行
     pub queued: bool,
+    pub selected_from_page: bool,
     /// 用户在重名询问中选择了覆盖已有磁盘输出（仅允许覆盖已完成旧任务或磁盘已有文件，不允许冲突未完成任务）
     pub overwrite: bool,
     /// 自动编号避开重名时的原始名称
@@ -2701,7 +2696,7 @@ pub fn settle_with(
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
                          overwrite = ?40, renamed_from = ?41, audio_only = ?42,
                          source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44,
-                         plugin_account = ?45, browser_videos = NULL, reselect_video = 0
+                         plugin_account = ?45, browser_videos = NULL, reselect_video = ?46
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -2749,6 +2744,7 @@ pub fn settle_with(
             spec.source_browser.map(BrowserKind::code),
             columns.file_etag_origin,
             plugin_account,
+            options.selected_from_page,
         ],
     )?;
     if settled == 0 {
@@ -3916,6 +3912,8 @@ struct Row {
     recording: Option<String>,
     segment_bytes: bool,
     proxy: Option<String>,
+    reselect_video: bool,
+    private_headers: bool,
 }
 
 impl Row {
@@ -3989,6 +3987,8 @@ impl Row {
             recording: row.get(65)?,
             segment_bytes: row.get(66)?,
             proxy: row.get(67)?,
+            reselect_video: row.get(68)?,
+            private_headers: row.get(69)?,
         })
     }
 
@@ -4272,6 +4272,8 @@ impl Row {
         };
         Ok(Task {
             id,
+            selected_from_page: self.reselect_video && !matches!(kind, Kind::Pending(_)),
+            private_headers: self.private_headers,
             spec: TaskSpec {
                 title: self.title,
                 url,

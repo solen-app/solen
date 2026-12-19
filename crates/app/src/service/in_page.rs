@@ -174,15 +174,7 @@ impl Shared {
             Left::Away { .. } => unreachable!("宿主关掉网页的在上面排回去了"),
             Left::Adopted(found, title) => {
                 let choices = Asked::streams(found, title.as_deref(), settings);
-                let (media, origin) = choices.only_video().expect("自动采用时恰有一个可用候选");
-                let next =
-                    self.adopt_stream(flow, task, media.clone(), origin.clone(), folder, settings)?;
-                if matches!(next, Next::Ask(_)) {
-                    let _store = lock(&self.store);
-                    self.live(flow)?;
-                    lock(&self.video_choices).insert(flow.id, choices);
-                }
-                Ok(next)
+                self.adopt_or_ask(flow, task, choices, folder, settings)
             }
             Left::Streams(found, title) => {
                 Ok(Next::ask(Asked::streams(found, title.as_deref(), settings)))

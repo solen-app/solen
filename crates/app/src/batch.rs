@@ -1633,6 +1633,8 @@ mod tests {
             account_wait: None,
             proxy: Default::default(),
             web_saved_bytes: 0,
+            selected_from_page: false,
+            private_headers: false,
             recording: Default::default(),
         };
         let existing_file = Task {
@@ -1676,6 +1678,8 @@ mod tests {
             account_wait: None,
             proxy: Default::default(),
             web_saved_bytes: 0,
+            selected_from_page: false,
+            private_headers: false,
             recording: Default::default(),
         };
         let existing_bt = Task {
@@ -1711,6 +1715,8 @@ mod tests {
             account_wait: None,
             proxy: Default::default(),
             web_saved_bytes: 0,
+            selected_from_page: false,
+            private_headers: false,
             recording: Default::default(),
         };
 
@@ -1951,6 +1957,8 @@ mod tests {
             account_wait: None,
             proxy: Default::default(),
             web_saved_bytes: 0,
+            selected_from_page: false,
+            private_headers: false,
             recording: Default::default(),
         };
 
@@ -2029,6 +2037,8 @@ mod tests {
             account_wait: None,
             proxy: Default::default(),
             web_saved_bytes: 0,
+            selected_from_page: false,
+            private_headers: false,
             recording: Default::default(),
         };
 

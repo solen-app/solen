@@ -508,6 +508,69 @@ impl Rig {
     }
 }
 
+#[test]
+fn browser_download_and_video_selection_with_the_same_source_page() {
+    let mut rig = Rig::new("browser-source", quick());
+    let page = rig.url("watch/1");
+    for path in ["ad.mp4", "index.m3u8"] {
+        let url = rig.url(path);
+        let submission = solen_app::BrowserSubmission {
+            browser: solen_app::BrowserKind::Chrome,
+            url: url.clone(),
+            headers: vec![],
+            folder: rig.folder.join("direct"),
+            source_page: Some(page.clone()),
+            filename: None,
+            incognito: false,
+            auto_categorize: false,
+        };
+        let direct = rig
+            .rt
+            .block_on(rig.service.add_from_browser(submission.clone(), 1))
+            .unwrap()
+            .unwrap()
+            .id;
+        rig.status(direct, &Status::Done);
+        let task = rig.service.task(direct).unwrap();
+        assert_eq!(task.spec.source_page.as_ref(), Some(&page));
+        assert!(!task.can_reselect_video());
+        assert!(matches!(
+            rig.rt
+                .block_on(rig.service.reselect_video(direct, 2))
+                .unwrap(),
+            Err(Error::InvalidInput(_))
+        ));
+
+        let picked = rig
+            .rt
+            .block_on(rig.service.choose_browser_video(
+                solen_app::BrowserSubmission {
+                    url: page.clone(),
+                    source_page: None,
+                    folder: rig.folder.join(path),
+                    ..submission
+                },
+                vec![solen_app::BrowserVideo {
+                    url,
+                    headers: vec![],
+                    label: None,
+                    frame_id: Some(0),
+                }],
+                3,
+            ))
+            .unwrap()
+            .unwrap()
+            .id;
+        rig.status(picked, &Status::Waiting(Ask::Stream));
+        rig.service.choose(picked, Answer::Stream(0)).unwrap();
+        rig.status(picked, &Status::Done);
+        let selected = rig.service.task(picked).unwrap();
+        assert_eq!(selected.spec.source_page, task.spec.source_page);
+        assert_eq!(selected.spec.url, task.spec.url);
+        assert!(selected.can_reselect_video());
+    }
+}
+
 /// 网页里只找到一条流：等一阵没有第二条即采用，任务定下为 HLS 任务（地址是流的，请求头是照网页配的：网站作
 /// Referer、网页的 User-Agent、同站的 Cookie；标题是网页的），网页随即关掉，照常下完。
 #[test]
@@ -531,6 +594,7 @@ fn the_only_stream_found_in_a_page_is_adopted() {
     assert!(matches!(task.spec.kind, Kind::Hls(_)));
     assert_eq!(task.spec.url, rig.url("members/index.m3u8"));
     assert_eq!(task.spec.title, "公开课 _ 第 1 讲");
+    assert!(task.can_reselect_video());
     let site = format!("{}/", rig.base.origin().ascii_serialization());
     let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
     assert_eq!(

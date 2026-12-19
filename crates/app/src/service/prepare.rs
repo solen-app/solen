@@ -1187,7 +1187,6 @@ impl Shared {
             super::Setting::Proxy(value.clone()).check()?;
             store::set_task_proxy(&tx, id, Some(value))?;
         }
-        let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
         // 写事务可能等待其他写入。此时退出会回滚新行，也不会发布任务或保留私密请求头。
         if expires_at.is_some_and(|deadline| std::time::SystemTime::now() >= deadline) {
             return Err(Error::HandoffExpired);
@@ -1198,6 +1197,7 @@ impl Shared {
         if matches!(entry, Entry::Return(_) | Entry::Page) {
             store::mark_video_copy(&tx, id)?;
         }
+        let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
         if let Entry::Browser(videos) = &entry {
             store::set_browser_videos(&tx, id, if incognito { &[] } else { videos })?;
             if incognito {
@@ -1992,19 +1992,8 @@ impl Shared {
                     previous.append_videos(*asked)?;
                     return Ok(Next::ask(previous));
                 }
-                if let Some((media, origin)) = asked.only_video() {
-                    let (task, folder, settings) = self.unsettled(flow)?;
-                    self.adopt_stream(
-                        flow,
-                        &task,
-                        media.clone(),
-                        origin.clone(),
-                        folder,
-                        &settings,
-                    )
-                } else {
-                    Ok(Next::Ask(asked))
-                }
+                let (task, folder, settings) = self.unsettled(flow)?;
+                self.adopt_or_ask(flow, &task, *asked, folder, &settings)
             }
             Entry::Install(offer) => {
                 if !self.plugins.available() {
@@ -2266,6 +2255,25 @@ impl Shared {
             settings.confirm_before_start = false;
         }
         Ok((task, folder, settings))
+    }
+
+    pub(super) fn adopt_or_ask(
+        &self,
+        flow: &Flow,
+        task: &Task,
+        mut choices: Asked,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Next, Stop> {
+        let Some((media, origin)) = choices.select_only_video() else {
+            return Ok(Next::ask(choices));
+        };
+        let next =
+            self.adopt_stream(flow, task, media.clone(), origin.clone(), folder, settings)?;
+        let _store = lock(&self.store);
+        self.live(flow)?;
+        lock(&self.video_choices).insert(flow.id, choices);
+        Ok(next)
     }
 
     /// 采用网页里找到的一条流：HLS 走 [`Shared::hls_next`]，直链视频文件走 [`Shared::file_next`] 并保留网页标题与请求头。
@@ -3088,12 +3096,16 @@ impl Shared {
             None
         };
         let incognito = self.is_ephemeral(id);
+        let selected_from_page = lock(&self.video_choices)
+            .get(&id)
+            .is_some_and(Asked::selected_from_page);
         let settled = |private, pair| {
             if let Some(secret) = private {
                 lock(&self.ephemeral_headers).insert(id, secret);
             }
             if let Some(choices) = lock(&self.video_choices).remove(&id)
                 && !incognito
+                && selected_from_page
             {
                 let mut history = lock(&self.video_history);
                 history.push_front((id, choices));
@@ -3112,6 +3124,7 @@ impl Shared {
             resume.as_deref(),
             store::SettleOptions {
                 queued,
+                selected_from_page,
                 overwrite,
                 renamed_from,
                 plugin_account,

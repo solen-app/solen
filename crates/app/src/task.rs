@@ -225,31 +225,20 @@ impl WebSpec {
 }
 
 impl Task {
+    /// 仅网页或浏览器选出的候选可回到原页面。插件和直链也可能带有来源页。
     pub fn can_reselect_video(&self) -> bool {
-        if self.spec.source_page.is_none()
-            || !matches!(self.status, Status::Done | Status::Failed(_))
-        {
-            return false;
-        }
-        match &self.spec.kind {
-            Kind::Hls(_) | Kind::Web(_) => true,
-            Kind::File(f) => {
-                f.expected.content_type.as_deref().is_some_and(|s| {
-                    let s = s.to_ascii_lowercase();
-                    s.starts_with("video/")
-                        || s.starts_with("audio/mp4")
-                        || s.starts_with("application/mp4")
-                        || s.starts_with("audio/x-m4a")
-                }) || f
-                    .path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| {
-                        crate::naming::is_video_extension(e) || e.eq_ignore_ascii_case("m4a")
-                    })
+        !self.private_headers
+            && matches!(self.status, Status::Done | Status::Failed(_))
+            && self
+                .spec
+                .source_page
+                .as_ref()
+                .is_some_and(|page| matches!(page.scheme(), "http" | "https"))
+            && match &self.spec.kind {
+                Kind::Web(web) => web.page_tracks(),
+                Kind::File(_) | Kind::Hls(_) => self.selected_from_page,
+                _ => false,
             }
-            _ => false,
-        }
     }
 }
 
@@ -681,6 +670,10 @@ pub struct Task {
     pub account_wait: Option<AccountWait>,
     /// 网页视频任务低频持久化的已下载字节数（暂停、失败、`account_required` 或关闭落盘时写入，退登时归零）
     pub web_saved_bytes: u64,
+    /// 定稿时选择了网页或浏览器候选。未记录来源的单文件和 HLS 任务为 false。
+    pub selected_from_page: bool,
+    /// 私密窗口任务不得在普通窗口恢复选片。
+    pub private_headers: bool,
     /// 直播在暂停、失败或完成时保存的录制记录。
     pub recording: crate::RecordingLog,
 }

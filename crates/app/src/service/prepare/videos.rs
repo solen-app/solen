@@ -298,16 +298,26 @@ impl Shared {
 }
 
 impl Asked {
-    pub(in crate::service) fn only_video(&self) -> Option<(&StreamMedia, &Origin)> {
-        let Offer::Streams(options) = &self.offer else {
+    pub(super) fn select_only_video(&mut self) -> Option<(&StreamMedia, &Origin)> {
+        let Offer::Streams(options) = &mut self.offer else {
             unreachable!("候选列表必须为选片状态")
         };
         let mut usable = options
-            .iter()
+            .iter_mut()
             .zip(&self.streams)
-            .filter_map(|(option, origin)| option.probed.as_ref().ok().zip(origin.as_ref()));
-        let first = usable.next()?;
-        usable.next().is_none().then_some(first)
+            .filter(|(option, origin)| option.probed.is_ok() && origin.is_some());
+        let (option, origin) = usable.next()?;
+        if usable.next().is_some() {
+            return None;
+        }
+        option.previous = true;
+        option.probed.as_ref().ok().zip(origin.as_ref())
+    }
+
+    pub(super) fn selected_from_page(&self) -> bool {
+        matches!(&self.offer, Offer::Streams(options) if options.iter().any(|option|
+            option.previous && matches!(option.source, StreamSource::Page | StreamSource::Browser)
+        ))
     }
 
     pub(super) fn with_video(
@@ -571,11 +581,13 @@ impl super::super::Handle {
         let shared = self.shared.clone();
         self.runtime().spawn(async move {
             let task = shared.get(id)?;
+            if task.private_headers {
+                return Err(Error::PrivateVideo);
+            }
             let page = task
                 .spec
                 .source_page
                 .clone()
-                .filter(|url| matches!(url.scheme(), "http" | "https"))
                 .filter(|_| task.can_reselect_video())
                 .ok_or_else(|| Error::InvalidInput("该任务没有可重选的视频来源".into()))?;
             let folder = task
@@ -585,18 +597,10 @@ impl super::super::Handle {
                 .and_then(|path| path.parent())
                 .ok_or(Error::NotFound(id))?
                 .to_owned();
-            let private = {
-                let mut store = lock(&shared.store);
-                let tx = store.transaction()?;
-                store::private_task(&tx, id)?
-            };
             let choices = lock(&shared.video_history)
                 .iter()
                 .find(|(key, _)| *key == id)
                 .map(|(_, choices)| choices.clone());
-            if private {
-                return Err(Error::PrivateVideo);
-            }
             let choices = choices.filter(|_| !crate::is_expired_download(&task));
             shared
                 .add_starting(
