@@ -212,10 +212,34 @@ jobs:
           $app = Join-Path $root 'installed'
           Test-SolenInstall $app 0
           $inputFile = New-Item -ItemType File -Path "$root\empty.bin"
-          $hostProcess = Start-Process -FilePath "$app\solen.exe" -ArgumentList '--native-messaging' -RedirectStandardInput $inputFile.FullName -Wait -PassThru
-          if ($hostProcess.ExitCode -ne 0 -or !(Test-Path "$app\data\.solen-data")) { throw '数据目录初始化失败' }
+          foreach ($dir in @($app, $portable)) {
+            $hostProcess = Start-Process -FilePath "$dir\solen.exe" -ArgumentList '--native-messaging' -RedirectStandardInput $inputFile.FullName -Wait -PassThru
+            if ($hostProcess.ExitCode -ne 0 -or !(Test-Path "$dir\data\.solen-data")) { throw '数据目录初始化失败' }
+          }
           Set-Content "$app\data\keep.txt" 'preserve'
-          Test-SolenInstall $app 0
+          # 模拟主程序异常关闭后仍占用可执行文件的旧版扩展宿主。便携副本不得随安装版一起退出。
+          function Start-BrowserHost([string]$Dir) {
+            Set-Content "$Dir\data\browser-bridge.json" '{}'
+            $start = [Diagnostics.ProcessStartInfo]::new("$Dir\solen.exe")
+            $start.UseShellExecute = $false
+            $start.RedirectStandardInput = $true
+            $start.Arguments = 'chrome-extension://pmollacndcnpihhfnhlmakahlehhinhg/ --parent-window=0'
+            return [Diagnostics.Process]::Start($start)
+          }
+          $hosts = @()
+          try {
+            $hosts += Start-BrowserHost $app
+            $hosts += Start-BrowserHost $portable
+            Test-SolenInstall $app 0
+            if (!$hosts[0].HasExited -or $hosts[0].ExitCode -ne 0 -or $hosts[1].HasExited) { throw '未按安装路径释放浏览器宿主' }
+          } finally {
+            foreach ($process in $hosts) {
+              if (!$process.HasExited) {
+                $process.StandardInput.Close()
+                if (!$process.WaitForExit(10000)) { throw '浏览器关闭管道后宿主未退出' }
+              }
+            }
+          }
           $uninstall = Start-Process -FilePath "$app\unins000.exe" -ArgumentList $silent -Wait -PassThru
           if ($uninstall.ExitCode -ne 0 -or (Get-Content "$app\data\keep.txt") -ne 'preserve') {
             throw '静默升级或卸载未保留数据'

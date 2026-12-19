@@ -75,22 +75,39 @@ fn is_chromium_origin(arg: &str) -> bool {
     solen_app::browser::is_valid_chromium_extension_id(id)
 }
 
-/// 以轻量无界面 Native Messaging stdio 桥接模式运行直至 `stdin` 结束。
+/// 浏览器关闭管道或主实例退出后，空闲的宿主也退出，释放安装目录中的程序文件。
 /// 严禁向 `stdout` 输出任何非协议帧字节。
 pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
     let Ok(data_dir) = crate::resolve_data_dir() else {
         return 1;
     };
     let bridge_file = data_dir.browser_bridge();
-    let stdin = io::stdin();
+    // 浏览器可长期不关闭标准输入。只有主线程转发和答复请求，等下一帧时才检查退出，
+    // 避免提交了下载却来不及把结果发回浏览器。返回后入口直接退出进程，无需等待阻塞的读线程。
+    let (sender, frames) = std::sync::mpsc::sync_channel(0);
+    let _input = std::thread::spawn(move || {
+        let mut reader = io::BufReader::new(io::stdin().lock());
+        loop {
+            let frame = read_native_frame(&mut reader);
+            let end = !matches!(frame, Ok(Some(_)));
+            if sender.send(frame).is_err() || end {
+                break;
+            }
+        }
+    });
     let stdout = io::stdout();
-    let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(stdout.lock());
     loop {
-        let message = match read_native_frame(&mut reader) {
-            Ok(Some(msg)) => msg,
-            Ok(None) => return 0,
-            Err(_) => return 1,
+        use std::sync::mpsc::RecvTimeoutError;
+        let message = match frames.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(Some(msg))) => msg,
+            Ok(Ok(None)) => return 0,
+            Err(RecvTimeoutError::Timeout) => match bridge_file.try_exists() {
+                Ok(true) => continue,
+                Ok(false) => return 0,
+                Err(_) => return 1,
+            },
+            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return 1,
         };
         let response = forward_stdio_message(&bridge_file, &caller, message);
         if write_native_frame(&mut writer, &response).is_err() {
