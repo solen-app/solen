@@ -390,6 +390,17 @@ impl Shell {
                     updated,
                     paged,
                 ];
+                // macOS 通过应用切换器取消隐藏时，不一定经过程序坞的重新打开回调。
+                #[cfg(target_os = "macos")]
+                subs.push(cx.observe_window_visibility(
+                    window,
+                    |this: &mut Self, visibility, _, cx| {
+                        if this.in_tray && visibility.is_visible() {
+                            this.in_tray = false;
+                            cx.notify();
+                        }
+                    },
+                ));
                 if let Some(guide) = crate::disk_access::DiskAccessGuide::try_get(cx) {
                     subs.push(cx.observe(&guide, |_, _, cx| cx.notify()));
                 }
@@ -1172,7 +1183,7 @@ impl Shell {
     }
 
     /// 收到托盘恢复请求前，窗口仍保留草稿，但不参与输入与网页显示。
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn set_in_tray(
         &mut self,
         hidden: bool,
@@ -1180,6 +1191,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Result<()> {
         if self.in_tray != hidden {
+            #[cfg(target_os = "windows")]
             solen_webview::set_window_visible(window, !hidden)?;
             if hidden {
                 // 两次轮询之间复制的编辑内容也属于当前输入，不能在关窗后自动建单。
@@ -1207,6 +1219,10 @@ impl Shell {
             }
             self.in_tray = hidden;
             cx.notify();
+        }
+        #[cfg(target_os = "macos")]
+        if hidden {
+            cx.hide();
         }
         Ok(())
     }
