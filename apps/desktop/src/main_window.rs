@@ -369,7 +369,8 @@ fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> 
     };
     let departure = tasks.read(cx).departure();
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    if (cfg!(target_os = "macos") || Tray::installed(cx))
+    if ((cfg!(target_os = "macos") && !window.is_fullscreen())
+        || (cfg!(target_os = "windows") && Tray::installed(cx)))
         && tasks.read(cx).quit() == Quit::Staying
         && matches!(departure, Departure::Now | Departure::Busy { .. })
     {

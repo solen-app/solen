@@ -448,7 +448,7 @@ begin
   begin
     if Args[2] = 'browser-extension@solenapp.org' then
     begin
-      Result := ExtractFileName(Arg) = 'org.solenapp.solen.firefox.json';
+      Result := CompareText(ExtractFileName(Arg), 'org.solenapp.solen.firefox.json') = 0;
       Exit;
     end;
     if Pos('--parent-window=', Args[2]) <> 1 then
@@ -469,7 +469,7 @@ end;
 
 function TargetsProgram(const Item: Variant; const Exe: String): Boolean;
 begin
-  Result := not VarIsNull(Item.ExecutablePath) and (String(Item.ExecutablePath) = Exe);
+  Result := not VarIsNull(Item.ExecutablePath) and (CompareText(String(Item.ExecutablePath), Exe) = 0);
 end;
 
 function IsBrowserHost(const Item: Variant): Boolean;

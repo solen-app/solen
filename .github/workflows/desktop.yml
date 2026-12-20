@@ -191,13 +191,34 @@ jobs:
           function Test-SolenInstall([string]$Dir, [int]$Expected, [Diagnostics.Process]$PortableHost = $null) {
             $options = $silent + @('/NS', ('/DIR="' + $Dir + '"'))
             $process = Start-Process -FilePath $setup -ArgumentList $options -PassThru
-            # 长时间安装期间保持便携版的浏览器连接，避免宿主因空闲自行退出。
+            # 长时间安装期间保持便携版的浏览器连接，并读出回应避免 stdout 管道写满阻塞。
             while (!$process.WaitForExit(15000)) {
-              if ($PortableHost) {
+              if ($PortableHost -and !$PortableHost.HasExited) {
                 $message = [Text.Encoding]::UTF8.GetBytes('{"type":"hello","id":1,"browser":"chrome","extensionVersion":"0.7.5"}')
                 $frame = [BitConverter]::GetBytes($message.Length) + $message
-                $PortableHost.StandardInput.BaseStream.Write($frame, 0, $frame.Length)
-                $PortableHost.StandardInput.BaseStream.Flush()
+                try {
+                  $PortableHost.StandardInput.BaseStream.Write($frame, 0, $frame.Length)
+                  $PortableHost.StandardInput.BaseStream.Flush()
+                  $lenBuf = New-Object byte[] 4
+                  $read = 0
+                  while ($read -lt 4) {
+                    $n = $PortableHost.StandardOutput.BaseStream.Read($lenBuf, $read, 4 - $read)
+                    if ($n -le 0) { break }
+                    $read += $n
+                  }
+                  if ($read -eq 4) {
+                    $respLen = [BitConverter]::ToInt32($lenBuf, 0)
+                    $respBuf = New-Object byte[] $respLen
+                    $got = 0
+                    while ($got -lt $respLen) {
+                      $n = $PortableHost.StandardOutput.BaseStream.Read($respBuf, $got, $respLen - $got)
+                      if ($n -le 0) { break }
+                      $got += $n
+                    }
+                  }
+                } catch [System.IO.IOException] {
+                  # 宿主已退出时继续等待安装器结束，交由后续断言检查退出状态。
+                }
               }
             }
             if ($process.ExitCode -ne $Expected) {
