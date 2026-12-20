@@ -2399,14 +2399,40 @@ impl futures_util::Stream for CountedRangeStream {
     }
 }
 
-/// 以每块 4 KiB 的流式响应返回指定 Range，并仅在每块实际被客户端接收时累加 `< saved_limit` 的真实重叠流量，
-/// 避免 `Engine::identify` 的开放区间 `Range: bytes=0-`（仅读首块即断开）虚记未发送字节。
+fn read_saved_ranges(work_dir: &Path) -> Vec<(u64, u64)> {
+    let raw = std::fs::read(work_dir.join("ranges.json")).expect("ranges.json 应已存在");
+    let val: serde_json::Value = serde_json::from_slice(&raw).expect("ranges.json 应为合法 JSON");
+    val["ranges"]
+        .as_array()
+        .expect("ranges 字段应为数组")
+        .iter()
+        .map(|pair| {
+            let arr = pair.as_array().expect("每个区间应为二元组");
+            (arr[0].as_u64().unwrap(), arr[1].as_u64().unwrap())
+        })
+        .collect()
+}
+
+fn overlap_with_ranges(ranges: &[(u64, u64)], start: u64, end_exclusive: u64) -> u64 {
+    let mut sum = 0u64;
+    for &(rs, re) in ranges {
+        let s = start.max(rs);
+        let e = end_exclusive.min(re);
+        if e > s {
+            sum += e - s;
+        }
+    }
+    sum
+}
+
+/// 以每块 4 KiB 的流式响应返回指定 Range，并仅在每块实际被客户端接收时累加与真实 `saved_ranges` 重叠的字节，
+/// 既避免 `Engine::identify` 开放区间 `Range: bytes=0-` 虚记未发送字节，也避免把多连接续传补稀疏空洞误算为复核流量。
 fn serve_counted_range_stream(
     method: &Method,
     headers: &HeaderMap,
     body: Arc<Vec<u8>>,
     content_type: &str,
-    saved_limit: u64,
+    saved_ranges: Vec<(u64, u64)>,
     counter: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
 ) -> Response {
     let total = body.len();
@@ -2455,14 +2481,14 @@ fn serve_counted_range_stream(
             if tx.send(Ok(chunk)).await.is_err() {
                 break;
             }
-            if let Some((ref closed_counter, ref stream_counter)) = counter
-                && (pos as u64) < saved_limit
-            {
-                let overlap_end = (chunk_end as u64).min(saved_limit.saturating_sub(1));
-                let overlap = overlap_end.saturating_sub(pos as u64) + 1;
-                stream_counter.fetch_add(overlap, Ordering::Relaxed);
-                if !open_ended {
-                    closed_counter.fetch_add(overlap, Ordering::Relaxed);
+            if let Some((ref closed_counter, ref stream_counter)) = counter {
+                let overlap =
+                    overlap_with_ranges(&saved_ranges, pos as u64, (chunk_end as u64) + 1);
+                if overlap > 0 {
+                    stream_counter.fetch_add(overlap, Ordering::Relaxed);
+                    if !open_ended {
+                        closed_counter.fetch_add(overlap, Ordering::Relaxed);
+                    }
                 }
             }
             if open_ended {
@@ -2522,9 +2548,9 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
     let tier2_stream_bytes = Arc::new(AtomicU64::new(0));
     let tier3_weak_recheck_bytes = Arc::new(AtomicU64::new(0));
     let tier3_stream_bytes = Arc::new(AtomicU64::new(0));
-    let tier1_saved_limit = Arc::new(AtomicU64::new(CUTOFF));
-    let tier2_saved_limit = Arc::new(AtomicU64::new(CUTOFF));
-    let tier3_saved_limit = Arc::new(AtomicU64::new(CUTOFF));
+    let tier1_saved_ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let tier2_saved_ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let tier3_saved_ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let tier2_old_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tier3_old_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -2539,9 +2565,9 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
         let tier2_stream_bytes = tier2_stream_bytes.clone();
         let tier3_weak_recheck_bytes = tier3_weak_recheck_bytes.clone();
         let tier3_stream_bytes = tier3_stream_bytes.clone();
-        let tier1_saved_limit = tier1_saved_limit.clone();
-        let tier2_saved_limit = tier2_saved_limit.clone();
-        let tier3_saved_limit = tier3_saved_limit.clone();
+        let tier1_saved_ranges = tier1_saved_ranges.clone();
+        let tier2_saved_ranges = tier2_saved_ranges.clone();
+        let tier3_saved_ranges = tier3_saved_ranges.clone();
         let tier2_old_expired = tier2_old_expired.clone();
         let tier3_old_expired = tier3_old_expired.clone();
         async move {
@@ -2557,9 +2583,9 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
                     let tier2_stream_bytes = tier2_stream_bytes.clone();
                     let tier3_weak_recheck_bytes = tier3_weak_recheck_bytes.clone();
                     let tier3_stream_bytes = tier3_stream_bytes.clone();
-                    let tier1_saved_limit = tier1_saved_limit.clone();
-                    let tier2_saved_limit = tier2_saved_limit.clone();
-                    let tier3_saved_limit = tier3_saved_limit.clone();
+                    let tier1_saved_ranges = tier1_saved_ranges.clone();
+                    let tier2_saved_ranges = tier2_saved_ranges.clone();
+                    let tier3_saved_ranges = tier3_saved_ranges.clone();
                     let tier2_old_expired = tier2_old_expired.clone();
                     let tier3_old_expired = tier3_old_expired.clone();
                     async move {
@@ -2580,7 +2606,7 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
                                         &headers,
                                         payload,
                                         "application/zip",
-                                        tier1_saved_limit.load(Ordering::Relaxed),
+                                        tier1_saved_ranges.lock().unwrap().clone(),
                                         Some((tier1_recheck_bytes, tier1_stream_bytes)),
                                     )
                                 };
@@ -2606,7 +2632,7 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
                                 &headers,
                                 payload,
                                 "application/zip",
-                                tier2_saved_limit.load(Ordering::Relaxed),
+                                tier2_saved_ranges.lock().unwrap().clone(),
                                 Some((tier2_recheck_bytes, tier2_stream_bytes)),
                             ),
                             "/tier3-old.bin" => {
@@ -2644,7 +2670,7 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
                                 &headers,
                                 payload,
                                 "application/zip",
-                                tier3_saved_limit.load(Ordering::Relaxed),
+                                tier3_saved_ranges.lock().unwrap().clone(),
                                 Some((tier3_weak_recheck_bytes, tier3_stream_bytes)),
                             ),
                             _ => StatusCode::NOT_FOUND.into_response(),
@@ -2678,7 +2704,8 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
             saved >= 2 * 1024 * 1024,
             "tier1 首次应落盘 >= 2 MiB，实测 {saved}"
         );
-        tier1_saved_limit.store(saved, Ordering::Relaxed);
+        let ranges = read_saved_ranges(service.task(id).unwrap().work_dir.as_deref().unwrap());
+        *tier1_saved_ranges.lock().unwrap() = ranges;
         tier1_reopen.store(true, Ordering::Relaxed);
         service.resume(id).unwrap();
         assert_eq!(
@@ -2723,7 +2750,8 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
             saved >= 2 * 1024 * 1024,
             "tier2 首次应落盘 >= 2 MiB，实测 {saved}"
         );
-        tier2_saved_limit.store(saved, Ordering::Relaxed);
+        let ranges = read_saved_ranges(service.task(id).unwrap().work_dir.as_deref().unwrap());
+        *tier2_saved_ranges.lock().unwrap() = ranges;
         tier2_old_expired.store(true, Ordering::Relaxed);
         service
             .set_expected_checksum(id, Some(expected_sha256.clone()))
@@ -2806,7 +2834,8 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
                 *b ^= 0x5A;
             }
         }
-        tier3_saved_limit.store(saved, Ordering::Relaxed);
+        let ranges = read_saved_ranges(service.task(id).unwrap().work_dir.as_deref().unwrap());
+        *tier3_saved_ranges.lock().unwrap() = ranges;
         tier3_old_expired.store(true, Ordering::Relaxed);
 
         // 中段抽样点篡改 -> PrefixMismatch 且本地进度保留
