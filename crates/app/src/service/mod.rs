@@ -4936,30 +4936,33 @@ impl Shared {
                 ..Ending::of(status)
             };
             guard.stamp(&mut ending);
-            // 若已完成，在落库与撤除 running 登记前先清理暂存目录；随后在单一 store 锁内原子完成落库、撤登记与广播，
-            // 彻底消除 Failed 落库后到 drop(guard) 之间的 Running(TaskId) 竞态窗口。
-            if ending.status == Status::Done {
-                shared
-                    .clean_web_plugin_artifacts(&plugin_id, plugin_account.as_deref(), id)
-                    .await;
-                if let Some(work_dir) = work_dir
-                    && let Err(error) = web_task::remove_work_dir(&work_dir).await
-                {
-                    // 输出已写好，留下的目录不影响结果
-                    shared.events.send(Event::Orphaned {
-                        paths: vec![work_dir],
-                        reason: error.to_string(),
-                    });
+            let done_task = if ending.status == Status::Done {
+                // 完成分支保持先写库再清理，仅在落库成功后删暂存与 work_dir，守住 PLACING 崩溃恢复契约。
+                let saved = shared.save_in(&mut lock(&shared.store), id, &ending);
+                if saved.is_ok() {
+                    shared
+                        .clean_web_plugin_artifacts(&plugin_id, plugin_account.as_deref(), id)
+                        .await;
+                    if let Some(work_dir) = work_dir
+                        && let Err(error) = web_task::remove_work_dir(&work_dir).await
+                    {
+                        // 输出已写好，留下的目录不影响结果
+                        shared.events.send(Event::Orphaned {
+                            paths: vec![work_dir],
+                            reason: error.to_string(),
+                        });
+                    }
                 }
-            }
-            let done_task = {
+                let mut store = lock(&shared.store);
+                let done_task = saved.as_ref().ok().cloned();
+                drop(guard);
+                shared.announce_in(&mut store, id, ending, None, leftovers, saved);
+                done_task
+            } else {
+                // 非 Done（Failed / Paused / Waiting）无需异步清理，在单一 store 锁内原子完成落库、撤登记与广播，
+                // 彻底消除 Failed 落库后到 drop(guard) 之间的 Running(TaskId) 竞态窗口。
                 let mut store = lock(&shared.store);
                 let saved = shared.save_in(&mut store, id, &ending);
-                let done_task = if ending.status == Status::Done {
-                    saved.as_ref().ok().cloned()
-                } else {
-                    None
-                };
                 let offer = account_wait.map(|wait| {
                     let offer =
                         prepare::Offer::AccountRequired(shared.build_account_offer(&wait, None));
@@ -4969,7 +4972,7 @@ impl Shared {
                 });
                 drop(guard);
                 shared.announce_in(&mut store, id, ending, offer, leftovers, saved);
-                done_task
+                None
             };
             shared.speed.notify();
             shared.drain_queue();

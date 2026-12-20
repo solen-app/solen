@@ -1482,18 +1482,18 @@ async fn run_multiplex_lifecycle(
 
     let mut partial = Vec::new();
     let decision = loop {
-        if !proc.is_idle_now() {
-            idle_since = None;
-        } else if idle_since.is_none() {
-            idle_since = Some(tokio::time::Instant::now());
-        }
-
-        // 先注册并启用通知等待，再检查终止条件，闭合条件检查与 select 之间的并发漏唤醒窗口。
+        // 先注册并启用通知等待，再检查空闲状态与终止条件，闭合状态检查与 select 之间的全部漏唤醒窗口。
         let state_notified = proc.state_notify.notified();
         let kill_notified = proc.force_kill_notify.notified();
         tokio::pin!(state_notified, kill_notified);
         state_notified.as_mut().enable();
         kill_notified.as_mut().enable();
+
+        if !proc.is_idle_now() {
+            idle_since = None;
+        } else if idle_since.is_none() {
+            idle_since = Some(tokio::time::Instant::now());
+        }
 
         if proc.force_kill_cause.lock().expect("锁不会中毒").is_some() {
             let (cause_id, reason) = proc
