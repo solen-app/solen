@@ -79,7 +79,7 @@ impl From<Error> for Fault {
             | Error::DhtBootstrap(_)
             | Error::InvalidInput(_) => (1, "invalid-input", None),
             Error::Store(_) => (2, "store", None),
-            Error::Corrupt(_) => (3, "corrupt", None),
+            Error::Corrupt(_) | Error::NewerSchema { .. } => (3, "corrupt", None),
             Error::NotFound(id) => (4, "not-found", Some(*id)),
             Error::Running(id) => (5, "running", Some(*id)),
             Error::Discarding(id) => (6, "discarding", Some(*id)),

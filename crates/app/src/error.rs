@@ -104,6 +104,14 @@ pub enum Error {
     /// 任务存储里的内容认不出：本应用写入的都能读回，读不回即文件被改动过或被别的程序写过
     #[error("任务存储中的内容无法识别：{0}")]
     Corrupt(String),
+    /// 任务库由更高版本的 Solen 升级过；若同目录保留了兼容旧版本的迁移前备份，附上恢复指引
+    #[error("{}", newer_schema_message(*.found, *.supported, .path.as_deref(), .restore_backup.as_deref()))]
+    NewerSchema {
+        found: usize,
+        supported: usize,
+        path: Option<std::path::PathBuf>,
+        restore_backup: Option<std::path::PathBuf>,
+    },
     #[error("没有{0}")]
     NotFound(TaskId),
     #[error("没有{0}")]
@@ -240,6 +248,31 @@ fn permissions(missing: &[solen_plugin::Permission]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("、")
+}
+
+fn newer_schema_message(
+    found: usize,
+    supported: usize,
+    path: Option<&std::path::Path>,
+    restore_backup: Option<&std::path::Path>,
+) -> String {
+    let base = format!(
+        "任务库结构版本为 v{found}，当前版本的 Solen 仅支持至 v{supported}，请升级到更新版本"
+    );
+    let Some(backup) = restore_backup else {
+        return base;
+    };
+    let backup_name = backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| backup.display().to_string(), str::to_owned);
+    let target_name = path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("tasks.sqlite");
+    format!(
+        "{base}；若确需回退当前版本，可退出 Solen 后在数据目录将自动备份 {backup_name} 覆盖恢复为 {target_name}"
+    )
 }
 
 fn join(leftovers: &[hs_m3u8_core::Leftover]) -> String {
