@@ -40,6 +40,7 @@ pub(super) struct Editor {
     choice: DraftChoice,
     fields: Entity<ProxyEditor>,
     _saving: Subscription,
+    _observing: Subscription,
 }
 
 fn proxy_summary(proxy: &Proxy) -> String {
@@ -144,11 +145,13 @@ impl Shell {
                 }
             },
         );
+        let observing = cx.observe(&fields, |_, _, cx| cx.notify());
         self.task_proxy = Some(Editor {
             id,
             choice,
             fields,
             _saving: saving,
+            _observing: observing,
         });
         cx.notify();
     }
