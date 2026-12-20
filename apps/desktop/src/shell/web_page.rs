@@ -198,6 +198,27 @@ impl Shell {
                 .disabled(usable == 0)
                 .on_click(answer(Answer::Found))
             }))
+            .children(
+                (login
+                    && can_continue_login
+                    && self.tasks.read(cx).has_site_cookie_extension()
+                    && !self.tasks.read(cx).service().is_ephemeral_task(id))
+                .then(|| {
+                    Button::new(
+                        "extension-cookies-login",
+                        tr!(
+                            "从浏览器扩展获取登录",
+                            "從瀏覽器擴充功能取得登入",
+                            "Sign in via extension"
+                        ),
+                        Kind::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tasks
+                            .update(cx, |tasks, cx| tasks.request_extension_cookies(id, cx));
+                    }))
+                }),
+            )
             .children((login && can_continue_login).then(|| {
                 Button::new(
                     "logged-in",

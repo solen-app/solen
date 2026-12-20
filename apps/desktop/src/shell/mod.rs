@@ -888,6 +888,9 @@ impl Shell {
             hs_m3u8_core::Proxy::Direct
         );
         let has_replace_input = !self.replace_submission(row.task.id, cx).trim().is_empty();
+        let site_cookie_extension = tasks.has_site_cookie_extension()
+            && !tasks.service().is_ephemeral_task(row.task.id)
+            && matches!(row.task.spec.url.scheme(), "http" | "https");
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
@@ -908,6 +911,7 @@ impl Shell {
             plugin_multiplex,
             effective_proxy_direct,
             has_replace_input,
+            site_cookie_extension,
         };
         let mut scene = stage::scene(row, &around, self.picks.get(&row.task.id));
         if tasks.service().has_video_choices(row.task.id) {

@@ -452,7 +452,11 @@ impl Shared {
                 let effective = self.effective_headers(current_task.id, &current_task.spec.headers);
                 let request = ResolveRequest {
                     url: current_task.spec.url.clone(),
-                    cookies: cookies(&current_task.spec.url, &effective),
+                    cookies: self.effective_plugin_cookies(
+                        Some(current_task.id),
+                        &current_task.spec.url,
+                        &effective,
+                    ),
                     expected_id: Some(spec.video_id.clone()),
                     account_id: account_id.clone(),
                 };

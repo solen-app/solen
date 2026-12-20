@@ -120,6 +120,9 @@ fn new_service_with_example_plugin(rt: &Runtime, dir: &Path) -> (Service, Events
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse("http://127.0.0.1:9/index.json").unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),

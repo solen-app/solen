@@ -893,6 +893,9 @@ fn plugin_repos_and_indexes_over_ws() {
             repository: "solen-app/plugins".to_owned(),
             index: hs_m3u8_core::Url::parse(&format!("{base}/index.json")).unwrap(),
             repo_index_base: Some(hs_m3u8_core::Url::parse(&format!("{base}/repos/")).unwrap()),
+            official_mirror: None,
+            index_timeouts: solen_app::PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: solen_app::GitHub {
                 api: hs_m3u8_core::Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: hs_m3u8_core::Url::parse("http://127.0.0.1:9/").unwrap(),

@@ -1522,9 +1522,14 @@ impl Shared {
                     runner,
                     url.clone(),
                     headers,
-                    probe_account,
                     cancel.clone(),
-                    (prefs.web_preference, effective_cap, Default::default()),
+                    super::resolve::ResolveOptions {
+                        task_id: None,
+                        account_id: probe_account,
+                        preference: prefs.web_preference,
+                        max_height: effective_cap,
+                        route: Default::default(),
+                    },
                 ) else {
                     return Some((
                         BatchMediaKind::WebVideo,

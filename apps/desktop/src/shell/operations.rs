@@ -18,6 +18,7 @@ pub(super) fn resumes_after_headers(row: &Row) -> bool {
             logging_in: row.logging_in(),
             pages: true,
             plugin_installable: false,
+            site_cookie_extension: false,
         },
     )
     .resume_after_headers

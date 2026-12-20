@@ -49,11 +49,18 @@ impl Shared {
         // 网页已关掉：让出名额，之后的解析不占它
         let id = flow.id;
         self.leave_page(flow, step)?;
-        let effective = self.effective_headers(id, &task.spec.headers);
-        let headers = merge_cookies(&effective, &cookies);
+        let base = if self.is_ephemeral(id) {
+            self.effective_headers(id, &task.spec.headers)
+        } else {
+            task.spec.headers.clone()
+        };
+        let headers = merge_cookies(&base, &cookies);
         // 补充来源的登录信息仅属于正在解析的候选。
         if self.saved_videos(id).is_some() {
             return Ok((task.clone(), headers));
+        }
+        if !cookies.is_empty() {
+            lock(&self.extension_cookies).remove(&id);
         }
         let mut store = lock(&self.store);
         self.live(flow)?;

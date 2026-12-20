@@ -2492,13 +2492,14 @@ impl Shared {
                     runner,
                     task.spec.url.clone(),
                     &effective,
-                    attempt_account.clone(),
                     flow.cancel.clone(),
-                    (
-                        settings.web_preference,
-                        settings.max_height,
-                        task.proxy.clone(),
-                    ),
+                    super::resolve::ResolveOptions {
+                        task_id: Some(task.id),
+                        account_id: attempt_account.clone(),
+                        preference: settings.web_preference,
+                        max_height: settings.max_height,
+                        route: task.proxy.clone(),
+                    },
                 )
                 .map_err(|error| Stop::of(&error))?;
             let outcome = {
@@ -2826,6 +2827,14 @@ impl Shared {
             let (safe, secret) = crate::browser::split_sensitive_headers(&merged);
             lock(&self.ephemeral_headers).insert(id, secret);
             (safe, merged)
+        } else if self.has_extension_cookies(id) {
+            let persistent_base = merge_redirect_headers(
+                &task.spec.url,
+                &target,
+                &task.spec.headers,
+                &redirect.headers,
+            );
+            (persistent_base, merged)
         } else {
             (merged.clone(), merged)
         };
@@ -3068,6 +3077,11 @@ impl Shared {
                     && store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
             (changed || !secret.is_empty()).then_some(secret)
         } else {
+            if self.has_extension_cookies(id) {
+                sanitized.headers.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+                });
+            }
             None
         };
         let pair = if spec.web().is_some_and(crate::WebSpec::page_tracks) {

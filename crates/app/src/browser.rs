@@ -375,6 +375,10 @@ pub struct BrowserConnection {
     pub version: String,
     /// 最近一次收到扩展消息的 Unix 时间戳（秒）
     pub last_seen: i64,
+    /// 扩展协商的 Native Messaging 协议版本（旧版扩展默认 1，v0.8.0+ 为 2）
+    pub protocol_version: u32,
+    /// 扩展是否声明支持按注册域授权读取普通窗口站点 Cookie（`site_cookies`）
+    pub site_cookies: bool,
 }
 
 /// 单个浏览器的完整状态（用于设置页 E2、待机页 A1 与控制协议）。
@@ -392,6 +396,300 @@ impl BrowserStatus {
     pub fn is_connected(&self) -> bool {
         self.connection.is_some() && !self.version_outdated
     }
+
+    /// 该浏览器是否已连接且支持按站点授权读取普通窗口 Cookie（`>= v0.8.0`）。
+    pub fn supports_site_cookies(&self) -> bool {
+        self.is_connected()
+            && self
+                .connection
+                .as_ref()
+                .is_some_and(|conn| conn.site_cookies)
+    }
+}
+
+/// 扩展按站点授权回传的单条普通窗口 Cookie（仅驻留内存，绝不落盘）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionCookieItem {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub session: bool,
+    #[serde(default)]
+    pub expiration_date: Option<f64>,
+}
+
+/// 宿主向已连接浏览器扩展发出的待授权站点 Cookie 查询。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionCookieQuery {
+    pub request_id: String,
+    pub task_id: crate::TaskId,
+    /// 向用户展示的授权范围（HTTPS 为可注册域 `eTLD+1`，IP/localhost/HTTP 为精确源）
+    pub site: String,
+    pub url: hs_m3u8_core::Url,
+    pub source_url: Option<hs_m3u8_core::Url>,
+}
+
+/// 浏览器扩展回传的站点 Cookie 授权与读取结果。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionCookieResult {
+    pub request_id: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub site: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub cookies: Vec<ExtensionCookieItem>,
+    #[serde(default)]
+    pub cookie_header: String,
+}
+
+/// 扩展按站点授权读取普通窗口 Cookie 的任务级状态变化（供界面提示与控制协议广播）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionCookieState {
+    /// 已在宿主登记请求，等待扩展同步或用户点击扩展图标确认
+    Requested { request_id: String, site: String },
+    /// 扩展已收到请求并点亮角标，等待用户在扩展弹窗点击允许或拒绝
+    AwaitingApproval { request_id: String, site: String },
+    /// 已将授权普通窗口 Cookie 注入内存并自动恢复任务
+    Applied { site: String, count: usize },
+    /// 扩展已授权但普通窗口当前没有该站点的登录 Cookie
+    Empty { site: String },
+    /// 用户拒绝、站点撤销授权或因安全边界被拦截
+    Denied { site: String, reason: String },
+}
+
+/// 计算面向用户的站点授权范围标签（与扩展 `parseCookieAuthTarget` 对齐）：
+/// - `https:` 且存在合法可注册域 `eTLD+1`：返回可注册域（如 `bilibili.com`）；
+/// - `https:` 下的 `localhost` / IP / 纯公共后缀，或 `http:`：返回精确同源 `origin`。
+pub fn cookie_auth_site_label(url: &hs_m3u8_core::Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let raw_host = url.host_str()?;
+    let host = raw_host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization().to_ascii_lowercase();
+    let exact_only =
+        host == "localhost" || host.contains(':') || host.parse::<std::net::Ipv4Addr>().is_ok();
+    if url.scheme() == "https"
+        && !exact_only
+        && let Some(domain) = psl::domain_str(&host)
+        && psl::suffix_str(&host) != Some(host.as_str())
+    {
+        return Some(domain.to_owned());
+    }
+    Some(origin)
+}
+
+fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    let req_path = if request_path.starts_with('/') {
+        request_path
+    } else {
+        "/"
+    };
+    let c_path = if cookie_path.starts_with('/') {
+        cookie_path
+    } else {
+        "/"
+    };
+    if req_path == c_path {
+        return true;
+    }
+    if let Some(rest) = req_path.strip_prefix(c_path) {
+        return c_path.ends_with('/') || rest.starts_with('/');
+    }
+    false
+}
+
+/// 宿主侧二次纵深校验扩展回传的普通窗口 Cookie，并转换为 `(展示站点, Cookie 请求头, 插件结构化 Cookie 列表)`。
+///
+/// 安全约束：
+/// - 拒绝 `https -> http` 协议降级；
+/// - 拒绝在 `http:` 目标上携带 `secure`、`__Secure-` 或 `__Host-` Cookie；
+/// - 拒绝跨域或公共后缀 Cookie 注入；
+/// - 拒绝任何控制字符或非法请求头字节。
+pub fn validate_and_convert_extension_cookies(
+    target_url: &hs_m3u8_core::Url,
+    source_url: Option<&hs_m3u8_core::Url>,
+    result: &ExtensionCookieResult,
+) -> Result<(String, String, Vec<solen_plugin::Cookie>), String> {
+    let site = cookie_auth_site_label(target_url)
+        .ok_or_else(|| "当前任务地址不支持读取站点 Cookie".to_owned())?;
+    let is_https = target_url.scheme() == "https";
+    if !is_https && source_url.is_some_and(|src| src.scheme() == "https") {
+        return Err("已拦截 HTTPS 到 HTTP 的明文降级 Cookie 传递".to_owned());
+    }
+    let target_host = target_url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let req_path = target_url.path();
+    let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
+
+    if result.cookies.is_empty() && result.cookie_header.trim().is_empty() {
+        return Ok((site, String::new(), Vec::new()));
+    }
+
+    let mut plugin_cookies = Vec::new();
+    let mut header_pairs = Vec::new();
+    let mut rejected_cross_domain = 0usize;
+    let mut rejected_insecure = 0usize;
+
+    for item in &result.cookies {
+        let name = item.name.trim();
+        let value = item.value.as_str();
+        if name.is_empty()
+            || has_ctl(name)
+            || has_ctl(value)
+            || name.contains(';')
+            || name.contains('=')
+        {
+            continue;
+        }
+        if !is_https
+            && (item.secure || name.starts_with("__Secure-") || name.starts_with("__Host-"))
+        {
+            rejected_insecure += 1;
+            continue;
+        }
+        let raw_domain_input = item.domain.trim();
+        let host_only = !raw_domain_input.starts_with('.');
+        let path_preview = if item.path.starts_with('/') {
+            item.path.as_str()
+        } else {
+            "/"
+        };
+        if name.starts_with("__Host-")
+            && (!is_https || !item.secure || !host_only || path_preview != "/")
+        {
+            rejected_insecure += 1;
+            continue;
+        }
+        let domain = raw_domain_input
+            .trim_start_matches('.')
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if domain.is_empty() {
+            rejected_cross_domain += 1;
+            continue;
+        }
+        let domain_ok = if host_only {
+            target_host == domain
+        } else {
+            let exact_only = domain == "localhost"
+                || domain.contains(':')
+                || domain.parse::<std::net::Ipv4Addr>().is_ok();
+            if exact_only || psl::suffix_str(&domain) == Some(domain.as_str()) {
+                target_host == domain
+            } else {
+                target_host == domain || target_host.ends_with(&format!(".{domain}"))
+            }
+        };
+        if !domain_ok {
+            rejected_cross_domain += 1;
+            continue;
+        }
+        let path = if item.path.starts_with('/') {
+            item.path.clone()
+        } else {
+            "/".to_owned()
+        };
+        if !cookie_path_matches(req_path, &path) {
+            continue;
+        }
+        let expires = if item.session {
+            None
+        } else {
+            item.expiration_date
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.trunc() as i64)
+        };
+        header_pairs.push(format!("{name}={value}"));
+        plugin_cookies.push(solen_plugin::Cookie {
+            domain,
+            include_subdomains: !host_only,
+            path,
+            secure: item.secure,
+            expires,
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+
+    if plugin_cookies.is_empty() && !result.cookies.is_empty() {
+        if rejected_insecure > 0 {
+            return Err("已拦截不安全的 HTTPS Cookie 明文传递".to_owned());
+        }
+        if rejected_cross_domain > 0 {
+            return Err("扩展返回的 Cookie 与当前站点域名不匹配".to_owned());
+        }
+        return Ok((site, String::new(), Vec::new()));
+    }
+
+    let cookie_header = if !header_pairs.is_empty() {
+        header_pairs.join("; ")
+    } else {
+        let trimmed = result.cookie_header.trim().to_owned();
+        if !trimmed.is_empty() {
+            let reg_domain = psl::domain_str(&target_host)
+                .unwrap_or(&target_host)
+                .to_owned();
+            for pair in trimmed.split(';') {
+                let Some((k, v)) = pair.trim().split_once('=') else {
+                    continue;
+                };
+                let name = k.trim();
+                let value = v.trim();
+                if name.is_empty() || has_ctl(name) || has_ctl(value) {
+                    continue;
+                }
+                if !is_https && (name.starts_with("__Secure-") || name.starts_with("__Host-")) {
+                    return Err("已拦截不安全的 HTTPS Cookie 明文传递".to_owned());
+                }
+                plugin_cookies.push(solen_plugin::Cookie {
+                    domain: reg_domain.clone(),
+                    include_subdomains: true,
+                    path: "/".to_owned(),
+                    secure: is_https,
+                    expires: None,
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                });
+            }
+        }
+        trimmed
+    };
+
+    if !cookie_header.is_empty() {
+        hs_m3u8_core::check_option_header("Cookie", &cookie_header)
+            .map_err(|err| format!("扩展返回的 Cookie 含非法字符：{err}"))?;
+    }
+    Ok((site, cookie_header, plugin_cookies))
 }
 
 /// 扩展提交单条下载的参数（由 Native Messaging 桥接传入 `Service::add_from_browser`）。

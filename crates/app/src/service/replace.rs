@@ -523,6 +523,14 @@ impl Shared {
         let (persistent, ephemeral) = if self.is_ephemeral(id) {
             let (safe, secret) = crate::browser::split_sensitive_headers(&headers);
             (safe, Some(secret))
+        } else if self.has_extension_cookies(id) {
+            let filtered = headers
+                .into_iter()
+                .filter(|(name, _)| {
+                    !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+                })
+                .collect();
+            (filtered, None)
         } else {
             (headers, None)
         };
@@ -728,7 +736,7 @@ impl Shared {
             proxy_url_for(proxy, page_url).map_err(|e| Error::InvalidInput(e.to_string()))?;
         let req = ResolveRequest {
             url: page_url.clone(),
-            cookies: web_task::cookies(page_url, cookie_headers),
+            cookies: self.effective_plugin_cookies(Some(task.id), page_url, cookie_headers),
             expected_id,
             account_id: attempt_account.clone(),
         };

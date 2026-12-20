@@ -92,6 +92,7 @@ fn action_code(action: Action) -> Option<&'static str> {
         Action::Seed => Some("seed"),
         Action::StopSeeding => Some("stop-seeding"),
         Action::OpenPage => Some("open-page"),
+        Action::RequestExtensionCookies => Some("request-extension-cookies"),
         Action::StartNow => Some("start-now"),
         Action::MoveToFront => Some("move-to-front"),
         Action::PasteCurl
@@ -562,9 +563,13 @@ pub fn settings(settings: &Settings) -> Value {
     })
 }
 
-pub fn browser_statuses(statuses: &[solen_app::BrowserStatus]) -> Value {
+pub fn browser_statuses(
+    statuses: &[solen_app::BrowserStatus],
+    authorized_memory_sites: &[String],
+) -> Value {
     json!({
         "minExtensionVersion": solen_app::MIN_EXTENSION_VERSION,
+        "authorizedMemorySites": authorized_memory_sites,
         "browsers": statuses.iter().map(|s| {
             let registration = match &s.registration {
                 solen_app::BrowserRegistration::Registered => json!({ "state": "registered" }),
@@ -583,11 +588,14 @@ pub fn browser_statuses(statuses: &[solen_app::BrowserStatus]) -> Value {
                 "name": s.browser.display_name(),
                 "installed": s.installed,
                 "connected": s.is_connected(),
+                "siteCookies": s.supports_site_cookies(),
                 "versionOutdated": s.version_outdated,
                 "registration": registration,
                 "connection": s.connection.as_ref().map(|c| json!({
                     "version": c.version,
                     "lastSeen": c.last_seen,
+                    "protocolVersion": c.protocol_version,
+                    "siteCookies": c.site_cookies,
                 })),
             })
         }).collect::<Vec<_>>(),
@@ -777,6 +785,40 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             None,
             format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),
         ),
+        Event::ExtensionCookieState { id, state } => {
+            let payload = match state {
+                solen_app::ExtensionCookieState::Requested { request_id, site } => json!({
+                    "id": id.0,
+                    "status": "requested",
+                    "requestId": request_id,
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::AwaitingApproval { request_id, site } => json!({
+                    "id": id.0,
+                    "status": "awaiting-approval",
+                    "requestId": request_id,
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::Applied { site, count } => json!({
+                    "id": id.0,
+                    "status": "applied",
+                    "site": site,
+                    "count": count,
+                }),
+                solen_app::ExtensionCookieState::Empty { site } => json!({
+                    "id": id.0,
+                    "status": "empty",
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::Denied { site, reason } => json!({
+                    "id": id.0,
+                    "status": "denied",
+                    "site": site,
+                    "reason": reason,
+                }),
+            };
+            plain(Some(*id), "browser.extensionCookies", payload)
+        }
         Event::BatchAdded { batch } => {
             plain(None, "batch.added", json!({ "batch": self::batch(batch) }))
         }

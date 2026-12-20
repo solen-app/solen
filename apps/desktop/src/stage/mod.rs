@@ -195,6 +195,8 @@ pub struct Around<'a> {
     pub effective_proxy_direct: bool,
     /// 换源输入框中是否已有非空待核对内容
     pub has_replace_input: bool,
+    /// 已连接支持 `site_cookies` 的浏览器扩展且当前任务为非无痕 HTTP(S) 任务
+    pub site_cookie_extension: bool,
 }
 
 /// 任务 `row` 此刻的舞台。`picks` 为它在等用户时舞台上的选择，没选过（或已作废，见
@@ -247,7 +249,11 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         scene.acts = if scene.source_recovery {
             source_acts(row, around)
         } else if macos_cookies_denied {
-            disk_access_acts(&around.disk_access, around.cookies_denied_plugin.clone())
+            disk_access_acts(
+                &around.disk_access,
+                around.cookies_denied_plugin.clone(),
+                around.site_cookie_extension,
+            )
         } else {
             planned(row, around)
         };
@@ -419,6 +425,7 @@ mod testing {
             plugin_multiplex: false,
             effective_proxy_direct: false,
             has_replace_input: false,
+            site_cookie_extension: false,
         }
     }
 

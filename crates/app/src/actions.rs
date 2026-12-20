@@ -54,6 +54,8 @@ pub enum Action {
     MoveToFront,
     /// 用系统浏览器打开来源网页
     OpenSourcePage,
+    /// 通过已连接的浏览器扩展（`>= v0.8.0`）按注册域授权读取普通窗口登录 Cookie（仅驻留内存）
+    RequestExtensionCookies,
 }
 
 /// 任务此刻的操作。
@@ -79,6 +81,8 @@ pub struct Situation {
     pub pages: bool,
     /// 定下的网页视频任务所需的插件此刻可安装或重装（本机带了插件运行时且该插件未被主动停用）
     pub plugin_installable: bool,
+    /// 已连接支持 `site_cookies` 的浏览器扩展且当前任务为非无痕 HTTP(S) 任务
+    pub site_cookie_extension: bool,
 }
 
 /// 任务 `task` 此刻的操作。
@@ -115,6 +119,9 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
             if !situation.offered || *ask == crate::Ask::AccountRequired {
                 actions.push(Action::Resume);
             }
+            if situation.site_cookie_extension && *ask == crate::Ask::Page(crate::PageAsk::Login) {
+                actions.push(Action::RequestExtensionCookies);
+            }
             if headers {
                 actions.push(Action::EditHeaders);
             }
@@ -137,7 +144,15 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
         ]),
         Status::Paused | Status::Failed(_) if unresumable(task) => only(&[Action::Forget]),
         Status::Paused | Status::Failed(_) if situation.logging_in => {
-            only(&[Action::Pause, Action::Discard])
+            if situation.site_cookie_extension {
+                only(&[
+                    Action::RequestExtensionCookies,
+                    Action::Pause,
+                    Action::Discard,
+                ])
+            } else {
+                only(&[Action::Pause, Action::Discard])
+            }
         }
         Status::Paused => stopped(task, None, situation, headers),
         Status::Failed(failure) => stopped(task, Some(failure.kind), situation, headers),
@@ -221,6 +236,31 @@ fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, head
         } else if !plan.actions.contains(&Action::OpenPage) {
             plan.actions.push(Action::OpenPage);
         }
+    }
+    if situation.site_cookie_extension
+        && matches!(
+            failure,
+            Some(
+                FailureKind::WebLogin
+                    | FailureKind::WebCookiesDenied
+                    | FailureKind::WebCookies(_)
+                    | FailureKind::WebDenied
+                    | FailureKind::Status(401 | 403)
+            )
+        )
+        && !plan.actions.contains(&Action::RequestExtensionCookies)
+    {
+        let pos = match failure {
+            Some(
+                FailureKind::WebLogin | FailureKind::WebCookiesDenied | FailureKind::WebCookies(_),
+            ) => 0,
+            _ => plan
+                .actions
+                .iter()
+                .position(|a| *a == Action::PasteCurl)
+                .map_or(0, |idx| idx + 1),
+        };
+        plan.actions.insert(pos, Action::RequestExtensionCookies);
     }
     let install_plugin = failure == Some(FailureKind::Plugin)
         && situation.plugin_installable
@@ -502,6 +542,7 @@ mod tests {
             logging_in: false,
             pages: true,
             plugin_installable: false,
+            site_cookie_extension: false,
         };
         plan(task, situation).actions
     }
@@ -627,10 +668,39 @@ mod tests {
             logging_in: false,
             pages: true,
             plugin_installable: true,
+            site_cookie_extension: false,
         };
         assert_eq!(
             plan(&web_failed, installable).actions,
             [InstallPlugin, Resume, EditHeaders, OpenSourcePage, Discard]
+        );
+        let with_ext = Situation {
+            recording: false,
+            offered: false,
+            logging_in: false,
+            pages: true,
+            plugin_installable: false,
+            site_cookie_extension: true,
+        };
+        assert_eq!(
+            plan(&failed(FailureKind::WebCookiesDenied), with_ext).actions,
+            [
+                RequestExtensionCookies,
+                Resume,
+                EditHeaders,
+                OpenPage,
+                Discard
+            ]
+        );
+        assert_eq!(
+            plan(&failed(FailureKind::Status(403)), with_ext).actions,
+            [
+                PasteCurl,
+                RequestExtensionCookies,
+                EditHeaders,
+                Resume,
+                Discard
+            ]
         );
     }
 }

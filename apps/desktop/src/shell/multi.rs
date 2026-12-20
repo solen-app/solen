@@ -70,6 +70,7 @@ pub(super) fn row_plan(row: &Row) -> solen_app::Plan {
             logging_in: row.logging_in(),
             pages: true,
             plugin_installable: false,
+            site_cookie_extension: false,
         },
     )
 }

@@ -568,7 +568,8 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 Ok(exe) => handle.refresh_browser_statuses(&exe, &context.data_dir),
                 Err(_) => handle.browser_statuses(),
             };
-            Done::Now(wire::browser_statuses(&statuses))
+            let sites = handle.active_extension_cookie_sites();
+            Done::Now(wire::browser_statuses(&statuses, &sites))
         }
         Call::BrowserRegister(call::BrowserRegister { browser }) => {
             let exe = std::env::current_exe()
@@ -583,7 +584,14 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 }
                 None => handle.register_browser_hosts(&exe, &context.data_dir),
             };
-            Done::Now(wire::browser_statuses(&statuses))
+            let sites = handle.active_extension_cookie_sites();
+            Done::Now(wire::browser_statuses(&statuses, &sites))
+        }
+        Call::BrowserClearCookies(call::BrowserClearCookies { site }) => {
+            handle.clear_extension_cookies(site.as_deref());
+            let statuses = handle.browser_statuses();
+            let sites = handle.active_extension_cookie_sites();
+            Done::Now(wire::browser_statuses(&statuses, &sites))
         }
         Call::Batches => {
             let (batches, before) = handle.batches_snapshot(events)?;
@@ -998,6 +1006,13 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
         call::Action::SwitchToMatroska => drop(handle.switch_web_to_matroska(id)?),
         call::Action::Offload => drop(handle.offload(id, CloudProvider::PikPak)?),
         call::Action::OpenPage => handle.open_page(id)?,
+        call::Action::RequestExtensionCookies => {
+            let query = handle.request_extension_cookies(id)?;
+            return Ok(Done::Now(json!({
+                "requestId": query.request_id,
+                "site": query.site,
+            })));
+        }
         call::Action::StartNow => drop(handle.start_now(id)?),
         call::Action::MoveToFront => handle.move_to_front(&[id])?,
         call::Action::Reannounce => handle.reannounce_torrent(id)?,
