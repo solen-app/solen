@@ -2396,14 +2396,22 @@ impl Shared {
         proxy: &Proxy,
         cancel: &CancellationToken,
     ) -> Option<Vec<(String, String)>> {
-        let mut src = Source::new(url.clone());
-        src.http.headers = if headers
+        let had_cookie = headers
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-        {
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+        let mut src = Source::new(url.clone());
+        src.http.headers = if had_cookie {
             headers.clone()
         } else {
             self.effective_headers(task.id, url, &headers)
+        };
+        let persistent_headers = |mut out: Vec<(String, String)>| {
+            if !had_cookie && self.has_extension_cookies(task.id) {
+                out.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+                });
+            }
+            out
         };
         src.http.proxy = proxy.clone();
         if let Kind::Hls(hls_spec) = &task.spec.kind {
@@ -2423,7 +2431,7 @@ impl Shared {
                 {
                     return None;
                 }
-                Some(src.http.headers)
+                Some(persistent_headers(src.http.headers))
             }
             (Kind::File(_), Resource::File(info)) => {
                 let (downloaded, known_len, expect_non_html) = local_file_meta?;
@@ -2449,7 +2457,7 @@ impl Shared {
                     }
                     _ => {}
                 }
-                Some(src.http.headers)
+                Some(persistent_headers(src.http.headers))
             }
             _ => None,
         }
