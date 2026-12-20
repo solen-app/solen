@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
-      published: ${{ steps.gate.outputs.go }}
+      published: ${{ steps.release.outputs.published }}
     permissions:
       contents: write
     env:
@@ -186,11 +186,13 @@ jobs:
 
       # 草稿按标签查不到（REST 的按标签查询只返回公开的），按列表找回它的 id
       - name: 公开
+        id: release
         if: steps.gate.outputs.go == 'true'
         run: |
           ids=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id")
           if [ "$(printf '%s\n' "$ids" | grep -c .)" -ne 1 ]; then echo "::error::$TAG 的草稿应为 1 个：$ids"; exit 1; fi
           gh api -X PATCH "repos/$GH_REPO/releases/$ids" -F draft=false --jq .html_url
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
   # 公开 Release 之后并行同步官网与三家包管理器：彼此故障隔离，任一未配置 Secret/Variable 时输出 ::warning:: 并汇入总表，不阻塞主发版
   sync-site:
@@ -270,8 +272,14 @@ jobs:
             exit 0
           fi
           if [ "${REQUIRE_WINGET_FORK:-false}" = "true" ]; then
-            if [[ ! "$WINGET_FORK" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "$WINGET_FORK" == *..* ]]; then
-              echo "::error::vars.WINGET_FORK 格式不合法（应为 <owner>/<repo>）：${WINGET_FORK}"
+            fork_owner_part="${WINGET_FORK%%/*}"
+            fork_repo_part="${WINGET_FORK#*/}"
+            if [[ ! "$WINGET_FORK" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+              || [[ "$WINGET_FORK" == *..* ]] \
+              || [ "$fork_owner_part" = "." ] \
+              || [ "$fork_repo_part" = "." ] \
+              || [[ "$fork_repo_part" == *.git ]]; then
+              echo "::error::vars.WINGET_FORK 格式不合法（应为不含 .git 后缀的 <owner>/<repo>）：${WINGET_FORK}"
               exit 1
             fi
           fi
@@ -297,7 +305,9 @@ jobs:
         id: sync
         if: steps.packages.outputs.ready == 'true'
         run: |
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')"
+          basic_cred=$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${basic_cred}"
+          auth_header="AUTHORIZATION: basic ${basic_cred}"
           repo_dir="$RUNNER_TEMP/homebrew-tap"
           git -c "http.https://github.com/.extraheader=${auth_header}" clone \
             "https://github.com/solen-app/homebrew-tap.git" "$repo_dir"
@@ -342,7 +352,9 @@ jobs:
         id: sync
         if: steps.packages.outputs.ready == 'true'
         run: |
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')"
+          basic_cred=$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${basic_cred}"
+          auth_header="AUTHORIZATION: basic ${basic_cred}"
           repo_dir="$RUNNER_TEMP/scoop-bucket"
           git -c "http.https://github.com/.extraheader=${auth_header}" clone \
             "https://github.com/solen-app/scoop-bucket.git" "$repo_dir"
@@ -391,7 +403,9 @@ jobs:
         id: sync
         if: steps.packages.outputs.ready == 'true'
         run: |
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')"
+          basic_cred=$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${basic_cred}"
+          auth_header="AUTHORIZATION: basic ${basic_cred}"
           fork_owner="${WINGET_FORK%%/*}"
           fork_repo="${WINGET_FORK#*/}"
           pkg_root="manifests/s/Solen/Solen"
@@ -419,10 +433,11 @@ jobs:
                 --limit 100 \
                 --json title,url,headRepositoryOwner \
               | jq -r --arg title "$title" --arg owner "$fork_owner" --arg ver "$VERSION" '
+                  ($owner | ascii_downcase) as $owner_lc |
                   map(select(
                     .title == $title
                     or (
-                      (.headRepositoryOwner.login? // "") == $owner
+                      ((.headRepositoryOwner.login? // "") | ascii_downcase) == $owner_lc
                       and (.title | test("Solen\\.Solen(\\s|$)"))
                       and (.title | endswith(" " + $ver))
                     )
@@ -471,9 +486,11 @@ jobs:
           )
           fork_prs=$(
             printf '%s\n' "$all_open" | jq -c --arg owner "$fork_owner" --arg repo "$fork_repo" '
+              ($owner | ascii_downcase) as $owner_lc |
+              ($repo | ascii_downcase) as $repo_lc |
               map(select(
-                (.headRepositoryOwner.login? // "") == $owner
-                and (.headRepository.name? // "") == $repo
+                ((.headRepositoryOwner.login? // "") | ascii_downcase) == $owner_lc
+                and ((.headRepository.name? // "") | ascii_downcase) == $repo_lc
                 and (.title | test("Solen\\.Solen(\\s|$)"))
               ))
             '
@@ -494,9 +511,12 @@ jobs:
               echo "::error::首包 PR #${pr_number} 的分支名不合法：${head_branch}"
               exit 1
             fi
-            git -c "http.https://github.com/.extraheader=${auth_header}" fetch --depth=1 \
-              "https://github.com/${WINGET_FORK}.git" "refs/heads/${head_branch}"
-            git checkout -B "$head_branch" FETCH_HEAD
+            fork_dir="$RUNNER_TEMP/winget-fork"
+            git -c "http.https://github.com/.extraheader=${auth_header}" clone \
+              --depth=1 --branch "$head_branch" --filter=blob:none --sparse \
+              "https://github.com/${WINGET_FORK}.git" "$fork_dir"
+            cd "$fork_dir"
+            git sparse-checkout set "$pkg_root"
             git rm -rf --ignore-unmatch "$pkg_root"
             mkdir -p "$dest"
             cp "$RUNNER_TEMP/packages/winget/$dest/"* "$dest/"
@@ -507,7 +527,7 @@ jobs:
               git config user.email "bot@solenapp.org"
               git commit -m "chore: update Solen.Solen to ${VERSION}"
               git -c "http.https://github.com/.extraheader=${auth_header}" push \
-                "https://github.com/${WINGET_FORK}.git" "HEAD:refs/heads/${head_branch}"
+                origin "HEAD:refs/heads/${head_branch}"
               branch_updated=true
             fi
             title_updated=false
@@ -565,7 +585,7 @@ jobs:
 
   sync-summary:
     needs: [plan, publish, sync-site, sync-homebrew, sync-scoop, sync-winget]
-    if: always() && needs.publish.outputs.published == 'true'
+    if: always() && needs.publish.result == 'success' && needs.publish.outputs.published == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
