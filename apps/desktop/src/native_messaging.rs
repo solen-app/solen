@@ -82,7 +82,8 @@ const NATIVE_PROTOCOL_VERSION: u32 = 2;
 const HOST_CAPABILITIES: &[&str] = &["choose_video", "site_cookies"];
 
 /// 单次 `hello`/`ping` 内联 `query_site_cookies` 反查等待扩展回传的超时上限（须小于扩展 3s 请求超时）。
-const INLINE_COOKIE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+const INLINE_COOKIE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(850);
+const INLINE_COOKIE_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1800);
 
 /// 浏览器关闭管道或主实例退出后，空闲的宿主也退出，释放安装目录中的程序文件。
 /// 严禁向 `stdout` 输出任何非协议帧字节。
@@ -165,7 +166,12 @@ fn process_bridge_exchange<W: io::Write>(
         .and_then(|val| val.as_array().cloned())
         .unwrap_or_default();
 
+    let deadline = std::time::Instant::now() + INLINE_COOKIE_TOTAL_BUDGET;
     for (idx, query) in inline_queries.into_iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining < std::time::Duration::from_millis(100) {
+            break;
+        }
         let Some(request_id) = query.get("requestId").and_then(Value::as_str) else {
             continue;
         };
@@ -183,7 +189,7 @@ fn process_bridge_exchange<W: io::Write>(
             "incognito": false,
         });
         write_native_frame(writer, &frame)?;
-        if let Some(reply) = recv_inline(INLINE_COOKIE_QUERY_TIMEOUT) {
+        if let Some(reply) = recv_inline(remaining.min(INLINE_COOKIE_QUERY_TIMEOUT)) {
             if reply.get("type").and_then(Value::as_str) == Some("site_cookies_result") {
                 let _ = forward(reply);
             } else {
@@ -454,15 +460,19 @@ async fn handle_bridge_request(
             })
         });
     let now = current_unix_secs();
-    if let (Some(kind), Some(version)) = (browser, ext_version.as_ref()) {
-        service.record_browser_connection_with_capabilities(
+    let recorded_site_cookies = if let (Some(kind), Some(version)) = (browser, ext_version.as_ref())
+    {
+        Some(service.record_browser_connection_with_capabilities(
             kind,
             version.clone(),
             protocol_version,
             ext_site_cookies,
             now,
-        );
-    }
+        ))
+    } else {
+        None
+    };
+    let peer_supports_site_cookies = recorded_site_cookies.or(ext_site_cookies).unwrap_or(false);
 
     let (mut response, ui_action) = match req_type {
         "hello" | "ping" => match service.settings() {
@@ -479,7 +489,7 @@ async fn handle_bridge_request(
                     "siteCookies": true,
                     "rules": rules_json(&settings.browser),
                 });
-                if trusted_extension && ext_site_cookies == Some(true) {
+                if trusted_extension && peer_supports_site_cookies {
                     let queries = service.take_inline_extension_cookie_queries();
                     if !queries.is_empty()
                         && let Some(obj) = reply.as_object_mut()

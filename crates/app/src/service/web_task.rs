@@ -449,7 +449,11 @@ impl Shared {
                         }));
                     }
                 }
-                let effective = self.effective_headers(current_task.id, &current_task.spec.headers);
+                let effective = self.effective_headers(
+                    current_task.id,
+                    &current_task.spec.url,
+                    &current_task.spec.headers,
+                );
                 let request = ResolveRequest {
                     url: current_task.spec.url.clone(),
                     cookies: self.effective_plugin_cookies(

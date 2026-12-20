@@ -539,3 +539,333 @@ for line in sys.stdin:
         }
     }
 }
+
+#[test]
+fn extension_cookie_validation_rejects_path_ctl_insecure_prefix_and_cross_site_redirect() {
+    let https_url = Url::parse("https://vip.example.test/watch?v=1").unwrap();
+
+    // 1. path 含换行/制表符控制字符的 Cookie 必须被拦截（防 Netscape cookies.txt 行注入）
+    let (_, header, cookies) = solen_app::validate_and_convert_extension_cookies(
+        &https_url,
+        None,
+        &ExtensionCookieResult {
+            request_id: "ctl-path".to_owned(),
+            ok: true,
+            status: "granted".to_owned(),
+            code: None,
+            site: Some("example.test".to_owned()),
+            url: None,
+            cookies: vec![ExtensionCookieItem {
+                name: "sid".to_owned(),
+                value: "ok".to_owned(),
+                domain: "vip.example.test".to_owned(),
+                path: "/\n.evil.example\tTRUE\t/\tFALSE\t0\tx\ty".to_owned(),
+                secure: true,
+                session: true,
+                expiration_date: None,
+            }],
+            cookie_header: String::new(),
+        },
+    )
+    .unwrap();
+    assert!(header.is_empty() && cookies.is_empty());
+
+    // 2. HTTPS 目标上未带 secure=true 的 __Secure- Cookie 必须被拒绝
+    let insecure_prefix = solen_app::validate_and_convert_extension_cookies(
+        &https_url,
+        None,
+        &ExtensionCookieResult {
+            request_id: "secure-prefix".to_owned(),
+            ok: true,
+            status: "granted".to_owned(),
+            code: None,
+            site: Some("example.test".to_owned()),
+            url: None,
+            cookies: vec![ExtensionCookieItem {
+                name: "__Secure-sid".to_owned(),
+                value: "leak".to_owned(),
+                domain: "vip.example.test".to_owned(),
+                path: "/".to_owned(),
+                secure: false,
+                session: true,
+                expiration_date: None,
+            }],
+            cookie_header: String::new(),
+        },
+    );
+    assert!(insecure_prefix.is_err());
+
+    // 3. cookie_header 回退分支对 http:// / localhost / IP 精确源必须锁死 host-only
+    for exact_url in [
+        "http://sub.example.test/file.mp4",
+        "https://localhost:8443/watch",
+        "http://127.0.0.1:9000/file.mp4",
+    ] {
+        let parsed_url = Url::parse(exact_url).unwrap();
+        let (_, _, fallback_cookies) = solen_app::validate_and_convert_extension_cookies(
+            &parsed_url,
+            None,
+            &ExtensionCookieResult {
+                request_id: "fallback".to_owned(),
+                ok: true,
+                status: "granted".to_owned(),
+                code: None,
+                site: None,
+                url: None,
+                cookies: Vec::new(),
+                cookie_header: "tok=abc".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_cookies.len(), 1);
+        assert!(
+            !fallback_cookies[0].include_subdomains,
+            "精确源回退分支不得扩大到子域：{exact_url}"
+        );
+        assert_eq!(
+            fallback_cookies[0].domain,
+            parsed_url.host_str().unwrap().to_ascii_lowercase()
+        );
+    }
+
+    // 4. 目标 URL 重定向/换源到跨站、兄弟子域（host-only）或 HTTP 降级时，实时过滤器必须阻断
+    let (_, _, valid_cookies) = solen_app::validate_and_convert_extension_cookies(
+        &https_url,
+        None,
+        &ExtensionCookieResult {
+            request_id: "filter".to_owned(),
+            ok: true,
+            status: "granted".to_owned(),
+            code: None,
+            site: Some("example.test".to_owned()),
+            url: None,
+            cookies: vec![
+                ExtensionCookieItem {
+                    name: "__Host-only".to_owned(),
+                    value: "h1".to_owned(),
+                    domain: "vip.example.test".to_owned(),
+                    path: "/".to_owned(),
+                    secure: true,
+                    session: true,
+                    expiration_date: None,
+                },
+                ExtensionCookieItem {
+                    name: "shared".to_owned(),
+                    value: "s1".to_owned(),
+                    domain: ".example.test".to_owned(),
+                    path: "/watch".to_owned(),
+                    secure: true,
+                    session: true,
+                    expiration_date: None,
+                },
+            ],
+            cookie_header: String::new(),
+        },
+    )
+    .unwrap();
+    let (h_cross, c_cross) = solen_app::filter_extension_cookies_for_url(
+        "example.test",
+        true,
+        &Url::parse("https://thirdparty-cdn.example/file.mp4").unwrap(),
+        &valid_cookies,
+    );
+    assert!(h_cross.is_empty() && c_cross.is_empty());
+
+    let (h_http, c_http) = solen_app::filter_extension_cookies_for_url(
+        "example.test",
+        true,
+        &Url::parse("http://vip.example.test/watch?v=1").unwrap(),
+        &valid_cookies,
+    );
+    assert!(h_http.is_empty() && c_http.is_empty());
+
+    let (h_sibling, c_sibling) = solen_app::filter_extension_cookies_for_url(
+        "example.test",
+        true,
+        &Url::parse("https://cdn.example.test/watch/seg.ts").unwrap(),
+        &valid_cookies,
+    );
+    assert_eq!(h_sibling, "shared=s1");
+    assert_eq!(c_sibling.len(), 1);
+    assert_eq!(c_sibling[0].name, "shared");
+}
+
+#[test]
+fn extension_cookies_never_persist_on_batch_curl_and_ping_inherits_capabilities() {
+    let dir = test_dir("zero-disk-batch-curl");
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let db_path = dir.join("tasks.sqlite");
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = Service::new(
+        Store::open(&db_path).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig::without_plugins(dir.join("plugins")),
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+    service.set_confirm_before_start(false).unwrap();
+
+    // 1. hello 声明 site_cookies 后，ping 省略 capabilities 仍继承能力
+    assert!(service.record_browser_connection_with_capabilities(
+        BrowserKind::Chrome,
+        "0.8.0".to_owned(),
+        Some(2),
+        Some(true),
+        100,
+    ));
+    assert!(service.record_browser_connection_with_capabilities(
+        BrowserKind::Chrome,
+        "0.8.0".to_owned(),
+        None,
+        None,
+        105,
+    ));
+
+    // 2. 起本地 403 服务并创建 3 条同源批量任务，验证单次内联派发上限为 2 条（防打爆扩展 3s 超时）
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let urls = format!(
+        "http://{addr}/protected-1.bin\nhttp://{addr}/protected-2.bin\nhttp://{addr}/protected-3.bin"
+    );
+    let solen_app::SubmitOutcome::Batch(batch) = rt
+        .block_on(service.submit_text(
+            &urls,
+            Some("扩展Cookie零落盘回归".to_owned()),
+            solen_app::BatchSource::Paste,
+            &downloads,
+            false,
+            1_700_000_000,
+        ))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("多条链接应创建批量任务");
+    };
+    let batch_id = batch.id;
+    rt.block_on(service.start_batch(batch_id, 1_700_000_010))
+        .unwrap()
+        .unwrap();
+    let ids: Vec<_> = service
+        .tasks()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.batch_id == Some(batch_id))
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let wait_all_failed = |events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>| {
+        let mut pending: std::collections::HashSet<_> = ids
+            .iter()
+            .copied()
+            .filter(|&id| !matches!(service.task(id).unwrap().status, Status::Failed(_)))
+            .collect();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !pending.is_empty() {
+                    if let Some(Event::Ended { id, status, .. }) = events.recv().await
+                        && matches!(status, Status::Failed(_))
+                    {
+                        pending.remove(&id);
+                    }
+                }
+            })
+            .await
+            .expect("等待批量 403 任务全部失败超时");
+        });
+    };
+    wait_all_failed(&mut events);
+
+    let mut queries = Vec::new();
+    for &id in &ids {
+        queries.push(service.request_extension_cookies(id).unwrap());
+    }
+    let batch1 = service.take_inline_extension_cookie_queries();
+    assert_eq!(
+        batch1.len(),
+        2,
+        "单次内联下发最多 2 条以守住扩展 3s 超时预算"
+    );
+    let batch2 = service.take_inline_extension_cookie_queries();
+    assert_eq!(batch2.len(), 1, "剩余 1 条由下一次 ping 派发");
+
+    // 3. 给第 1 条任务注入带金丝雀的扩展内存 Cookie，重新失败后仍在内存持有扩展 Cookie
+    service
+        .complete_extension_cookie_query(ExtensionCookieResult {
+            request_id: queries[0].request_id.clone(),
+            ok: true,
+            status: "granted".to_owned(),
+            code: None,
+            site: Some(queries[0].site.clone()),
+            url: Some(queries[0].url.to_string()),
+            cookies: vec![ExtensionCookieItem {
+                name: "canary_sid".to_owned(),
+                value: "EXT_CANARY_NEVER_DISK_99".to_owned(),
+                domain: "127.0.0.1".to_owned(),
+                path: "/".to_owned(),
+                secure: false,
+                session: true,
+                expiration_date: None,
+            }],
+            cookie_header: "canary_sid=EXT_CANARY_NEVER_DISK_99".to_owned(),
+        })
+        .unwrap();
+    assert!(matches!(
+        wait_ended(&rt, &mut events, ids[0]),
+        Status::Failed(_)
+    ));
+
+    // 4. 对同源批次粘贴不含 Cookie 的 cURL（仅更新 User-Agent），绝不得将内存扩展 Cookie 写入 SQLite
+    let updated_count = service
+        .apply_curl_to_batch_failed(
+            batch_id,
+            &format!("curl 'http://{addr}/protected-1.bin' -H 'User-Agent: CustomUA/1.0'"),
+        )
+        .unwrap();
+    assert!(
+        updated_count >= 1,
+        "应真实命中并持久化更新至少 1 条失败任务"
+    );
+    wait_all_failed(&mut events);
+
+    // 5. 手动 set_headers 提交新 Cookie 时，旧扩展 Cookie 应被移除
+    service
+        .set_headers(ids[0], vec![("Cookie".to_owned(), "manual=1".to_owned())])
+        .unwrap();
+    assert!(
+        !service
+            .active_extension_cookie_sites()
+            .contains(&queries[0].site)
+            || service.task(ids[0]).unwrap().spec.headers
+                == vec![("Cookie".to_owned(), "manual=1".to_owned())]
+    );
+
+    service.close().unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if p.is_file() {
+            let raw = std::fs::read(&p).unwrap();
+            let hay = String::from_utf8_lossy(&raw);
+            assert!(
+                !hay.contains("EXT_CANARY_NEVER_DISK_99") && !hay.contains("canary_sid"),
+                "扩展内存 Cookie 严禁经批量 cURL 或写库路径落盘：{}",
+                p.display()
+            );
+        }
+    }
+}

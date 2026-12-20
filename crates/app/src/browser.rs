@@ -565,13 +565,15 @@ pub fn validate_and_convert_extension_cookies(
         if name.is_empty()
             || has_ctl(name)
             || has_ctl(value)
+            || has_ctl(&item.path)
             || name.contains(';')
             || name.contains('=')
         {
             continue;
         }
-        if !is_https
-            && (item.secure || name.starts_with("__Secure-") || name.starts_with("__Host-"))
+        if (!is_https
+            && (item.secure || name.starts_with("__Secure-") || name.starts_with("__Host-")))
+            || (name.starts_with("__Secure-") && (!is_https || !item.secure))
         {
             rejected_insecure += 1;
             continue;
@@ -656,9 +658,19 @@ pub fn validate_and_convert_extension_cookies(
     } else {
         let trimmed = result.cookie_header.trim().to_owned();
         if !trimmed.is_empty() {
-            let reg_domain = psl::domain_str(&target_host)
-                .unwrap_or(&target_host)
-                .to_owned();
+            let exact_only = !is_https
+                || target_host == "localhost"
+                || target_host.contains(':')
+                || target_host.parse::<std::net::Ipv4Addr>().is_ok()
+                || psl::domain_str(&target_host).is_none()
+                || psl::suffix_str(&target_host) == Some(target_host.as_str());
+            let fallback_domain = if exact_only {
+                target_host.clone()
+            } else {
+                psl::domain_str(&target_host)
+                    .unwrap_or(&target_host)
+                    .to_owned()
+            };
             for pair in trimmed.split(';') {
                 let Some((k, v)) = pair.trim().split_once('=') else {
                     continue;
@@ -672,8 +684,8 @@ pub fn validate_and_convert_extension_cookies(
                     return Err("已拦截不安全的 HTTPS Cookie 明文传递".to_owned());
                 }
                 plugin_cookies.push(solen_plugin::Cookie {
-                    domain: reg_domain.clone(),
-                    include_subdomains: true,
+                    domain: fallback_domain.clone(),
+                    include_subdomains: !exact_only,
                     path: "/".to_owned(),
                     secure: is_https,
                     expires: None,
@@ -690,6 +702,64 @@ pub fn validate_and_convert_extension_cookies(
             .map_err(|err| format!("扩展返回的 Cookie 含非法字符：{err}"))?;
     }
     Ok((site, cookie_header, plugin_cookies))
+}
+
+/// 校验目标 URL 是否仍在扩展授权站点边界内且未发生 HTTPS 到 HTTP 的明文降级。
+pub fn extension_site_matches_url(
+    authorized_site: &str,
+    authorized_https: bool,
+    target_url: &hs_m3u8_core::Url,
+) -> bool {
+    if authorized_https && target_url.scheme() != "https" {
+        return false;
+    }
+    cookie_auth_site_label(target_url).as_deref() == Some(authorized_site)
+}
+
+/// 按当前请求目标 URL 实时过滤内存扩展 Cookie（防跨站重定向、防兄弟子域 host-only 越权、防 HTTPS 降级与路径不匹配）。
+pub fn filter_extension_cookies_for_url(
+    authorized_site: &str,
+    authorized_https: bool,
+    target_url: &hs_m3u8_core::Url,
+    cookies: &[solen_plugin::Cookie],
+) -> (String, Vec<solen_plugin::Cookie>) {
+    if cookies.is_empty()
+        || !extension_site_matches_url(authorized_site, authorized_https, target_url)
+    {
+        return (String::new(), Vec::new());
+    }
+    let Some(raw_host) = target_url.host_str() else {
+        return (String::new(), Vec::new());
+    };
+    let target_host = raw_host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_https = target_url.scheme() == "https";
+    let req_path = target_url.path();
+    let mut matched = Vec::new();
+    let mut pairs = Vec::new();
+    for cookie in cookies {
+        if cookie.secure && !is_https {
+            continue;
+        }
+        if (cookie.name.starts_with("__Secure-") || cookie.name.starts_with("__Host-"))
+            && (!is_https || !cookie.secure)
+        {
+            continue;
+        }
+        let domain_ok = if cookie.include_subdomains {
+            target_host == cookie.domain || target_host.ends_with(&format!(".{}", cookie.domain))
+        } else {
+            target_host == cookie.domain
+        };
+        if !domain_ok || !cookie_path_matches(req_path, &cookie.path) {
+            continue;
+        }
+        pairs.push(format!("{}={}", cookie.name, cookie.value));
+        matched.push(cookie.clone());
+    }
+    (pairs.join("; "), matched)
 }
 
 /// 扩展提交单条下载的参数（由 Native Messaging 桥接传入 `Service::add_from_browser`）。

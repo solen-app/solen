@@ -1311,13 +1311,29 @@ impl Shared {
         let (primary_url, fallback_url) = self.plugins.index_urls_of(repository)?;
         let proxy = self.settings()?.proxy;
         let timeouts = self.plugins.index_timeouts;
-        let fetch_pair = |v2: Url, v1: Option<Url>| {
+        let mirror_urls = if repository.eq_ignore_ascii_case(DEFAULT_REPOSITORY)
+            && self
+                .plugins
+                .repository
+                .eq_ignore_ascii_case(DEFAULT_REPOSITORY)
+            && let Some(mirror_base) = &self.plugins.official_mirror
+            && let Some(mirror_v2) =
+                official_plugin_mirror_url(&primary_url, &self.plugins.index_url, mirror_base)
+        {
+            let mirror_v1 = fallback_url
+                .as_ref()
+                .and_then(|u| official_plugin_mirror_url(u, &self.plugins.index_url, mirror_base));
+            Some((mirror_v2, mirror_v1))
+        } else {
+            None
+        };
+        let fetch_pair = |v2: Url, v1: Option<Url>, retry: RetryPolicy| {
             let engine = self.engine.clone();
             let proxy = proxy.clone();
             async move {
                 let mut source = Source::new(v2);
                 source.http.proxy = proxy.clone();
-                source.http.retry = INDEX_RETRY;
+                source.http.retry = retry;
                 source.http.timeouts = timeouts;
                 match engine.fetch(&source, INDEX_LIMIT).await {
                     Ok(fetched) => Ok(fetched),
@@ -1327,7 +1343,7 @@ impl Shared {
                     }) if v1.is_some() => {
                         let mut fallback = Source::new(v1.expect("已判 Some"));
                         fallback.http.proxy = proxy;
-                        fallback.http.retry = INDEX_RETRY;
+                        fallback.http.retry = retry;
                         fallback.http.timeouts = timeouts;
                         engine.fetch(&fallback, INDEX_LIMIT).await
                     }
@@ -1335,27 +1351,21 @@ impl Shared {
                 }
             }
         };
-        let fetched = match fetch_pair(primary_url.clone(), fallback_url.clone()).await {
+        let primary_retry = if mirror_urls.is_some() {
+            RetryPolicy {
+                attempts: std::num::NonZeroU32::MIN,
+                ..INDEX_RETRY
+            }
+        } else {
+            INDEX_RETRY
+        };
+        let fetched = match fetch_pair(primary_url, fallback_url, primary_retry).await {
             Ok(fetched) => fetched,
             Err(primary_err) => {
-                let can_mirror = repository.eq_ignore_ascii_case(DEFAULT_REPOSITORY)
-                    && self
-                        .plugins
-                        .repository
-                        .eq_ignore_ascii_case(DEFAULT_REPOSITORY)
-                    && should_fallback_to_mirror(&primary_err);
-                if can_mirror
-                    && let Some(mirror_base) = &self.plugins.official_mirror
-                    && let Some(mirror_v2) = official_plugin_mirror_url(
-                        &primary_url,
-                        &self.plugins.index_url,
-                        mirror_base,
-                    )
+                if let Some((mirror_v2, mirror_v1)) = mirror_urls
+                    && should_fallback_to_mirror(&primary_err)
                 {
-                    let mirror_v1 = fallback_url.as_ref().and_then(|u| {
-                        official_plugin_mirror_url(u, &self.plugins.index_url, mirror_base)
-                    });
-                    fetch_pair(mirror_v2, mirror_v1)
+                    fetch_pair(mirror_v2, mirror_v1, INDEX_RETRY)
                         .await
                         .map_err(|error| Error::PluginIndex(error.to_string()))?
                 } else {

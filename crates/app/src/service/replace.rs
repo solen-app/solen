@@ -523,17 +523,12 @@ impl Shared {
         let (persistent, ephemeral) = if self.is_ephemeral(id) {
             let (safe, secret) = crate::browser::split_sensitive_headers(&headers);
             (safe, Some(secret))
-        } else if self.has_extension_cookies(id) {
-            let filtered = headers
-                .into_iter()
-                .filter(|(name, _)| {
-                    !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
-                })
-                .collect();
-            (filtered, None)
         } else {
             (headers, None)
         };
+        let wrote_cookie = persistent
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
         let updated = self.write_in(store, |tx| {
             self.stopped(tx, id)?;
             apply(tx, &persistent)?;
@@ -541,6 +536,10 @@ impl Shared {
         })?;
         if let Some(secret) = ephemeral {
             lock(&self.ephemeral_headers).insert(id, secret);
+        } else if wrote_cookie {
+            self.remove_extension_cookies(id);
+        } else {
+            self.retain_extension_cookies_for_url(id, &updated.spec.url);
         }
         Ok(updated)
     }
@@ -577,7 +576,7 @@ impl Shared {
                 )));
             }
             let proxy = task.proxy.effective(store::settings(&tx)?.proxy);
-            let effective = self.effective_headers(id, &task.spec.headers);
+            let effective = self.persistent_base_headers(id, &task.spec.headers);
             let ephemeral = self.is_ephemeral(id);
             self.commit(tx, applied)?;
             let cancel = CancellationToken::new();
@@ -1158,12 +1157,24 @@ impl Shared {
         let expect_non_html =
             !file::is_html_expected(&file_spec.path, file_spec.expected.content_type.as_deref());
 
+        let candidate_had_cookie = candidate_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
         let mut source = Source::new(candidate_url.clone());
-        source.http.headers = candidate_headers;
+        source.http.headers = if candidate_had_cookie {
+            candidate_headers.clone()
+        } else {
+            self.effective_headers(id, &candidate_url, &candidate_headers)
+        };
         source.http.proxy = proxy.clone();
         let identified =
             file::identify_detecting_406(&self.engine, &mut source, &flow.cancel).await?;
-        let resolved_headers = source.http.headers.clone();
+        let mut resolved_headers = source.http.headers.clone();
+        if !candidate_had_cookie && self.has_extension_cookies(id) {
+            resolved_headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+            });
+        }
 
         let mut reasons = Vec::new();
         let mut matched_info: Option<FileInfo> = None;
@@ -1430,7 +1441,14 @@ impl Shared {
 
         let pref = Preference::from(&hls_spec.preference);
         let mut source = Source::new(candidate_url.clone());
-        source.http.headers = candidate_headers.clone();
+        source.http.headers = if candidate_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            candidate_headers.clone()
+        } else {
+            self.effective_headers(id, &candidate_url, &candidate_headers)
+        };
         source.http.proxy = proxy.clone();
         source.preference = pref.clone();
 
@@ -2136,7 +2154,7 @@ impl Shared {
 
         let id = flow.id;
         let is_ephemeral = self.is_ephemeral(id);
-        let existing_effective = self.effective_headers(id, &task.spec.headers);
+        let existing_effective = self.persistent_base_headers(id, &task.spec.headers);
 
         let candidate = {
             let mut store = lock(&self.store);
@@ -2278,7 +2296,7 @@ impl Shared {
                         let stream_headers = headers_for(&stream, &cookies)
                             .map(|h| h.headers)
                             .unwrap_or_default();
-                        let base = self.effective_headers(task.id, &task.spec.headers);
+                        let base = self.persistent_base_headers(task.id, &task.spec.headers);
                         let headers = merge_redirect_headers(
                             &task.spec.url,
                             &stream.url,
@@ -2324,7 +2342,7 @@ impl Shared {
                         let cookies = within_cookie_timeout(session.page.cookies(source_page))
                             .await
                             .unwrap_or_default();
-                        let base = self.effective_headers(task.id, &task.spec.headers);
+                        let base = self.persistent_base_headers(task.id, &task.spec.headers);
                         let headers = document_headers(&base, &cookies);
                         if let Some(matched_headers) = self
                             .probe_matching_page_stream(
@@ -2355,7 +2373,7 @@ impl Shared {
             .await
             .unwrap_or_default();
         drop(session);
-        let base = self.effective_headers(task.id, &task.spec.headers);
+        let base = self.persistent_base_headers(task.id, &task.spec.headers);
         let mut headers = document_headers(&base, &cookies);
         if !matches!(task.spec.kind, Kind::Web(_)) && &picked_url != source_page {
             upsert_header(&mut headers, "Referer", source_page.as_str());
@@ -2379,7 +2397,14 @@ impl Shared {
         cancel: &CancellationToken,
     ) -> Option<Vec<(String, String)>> {
         let mut src = Source::new(url.clone());
-        src.http.headers = headers;
+        src.http.headers = if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            headers.clone()
+        } else {
+            self.effective_headers(task.id, url, &headers)
+        };
         src.http.proxy = proxy.clone();
         if let Kind::Hls(hls_spec) = &task.spec.kind {
             src.preference = Preference::from(&hls_spec.preference);

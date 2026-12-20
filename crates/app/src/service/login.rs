@@ -49,18 +49,14 @@ impl Shared {
         // 网页已关掉：让出名额，之后的解析不占它
         let id = flow.id;
         self.leave_page(flow, step)?;
-        let base = if self.is_ephemeral(id) {
-            self.effective_headers(id, &task.spec.headers)
-        } else {
-            task.spec.headers.clone()
-        };
+        let base = self.persistent_base_headers(id, &task.spec.headers);
         let headers = merge_cookies(&base, &cookies);
         // 补充来源的登录信息仅属于正在解析的候选。
         if self.saved_videos(id).is_some() {
             return Ok((task.clone(), headers));
         }
         if !cookies.is_empty() {
-            lock(&self.extension_cookies).remove(&id);
+            self.remove_extension_cookies(id);
         }
         let mut store = lock(&self.store);
         self.live(flow)?;
@@ -281,8 +277,11 @@ impl Shared {
         self.events.send(Event::Stage { id, stage: None });
         let failed = match ended {
             Ok(cookies) => {
-                let effective = self.effective_headers(id, &task.spec.headers);
-                let headers = merge_cookies(&effective, &cookies);
+                let base = self.persistent_base_headers(id, &task.spec.headers);
+                let headers = merge_cookies(&base, &cookies);
+                if !cookies.is_empty() {
+                    self.remove_extension_cookies(id);
+                }
                 let saved = self.write_in(&mut store, |tx| {
                     self.persist_headers_respecting_ephemeral(tx, id, headers.clone())
                         .map(drop)
