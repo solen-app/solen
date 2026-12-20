@@ -14,9 +14,8 @@ use crate::tasks::{Refusal, Tasks};
 use crate::theme;
 use crate::widgets::{self, Button, Kind, Size};
 
-/// 列表一栏顶上的高；待机时在圆盘下面，高一档。
-const HEIGHT: f32 = 44.;
-const STANDBY_HEIGHT: f32 = 52.;
+/// 输入栏的高度。
+const BAR_HEIGHT: f32 = 52.;
 /// 栏下面最多写几行没建成的原因；多的合成一行。
 const SHOWN_REFUSALS: usize = 3;
 
@@ -37,8 +36,6 @@ pub struct PasteBar {
     submitting: bool,
     /// 提交或选择文件失败的原因，编辑输入框时清空。
     problems: Vec<String>,
-    /// 在待机页的圆盘下面（高一档）
-    standby: bool,
     /// 上一次观察到框内是否有非空白文字
     had_text: bool,
     _typed: Subscription,
@@ -88,7 +85,6 @@ impl PasteBar {
             command: None,
             submitting: false,
             problems: Vec::new(),
-            standby: false,
             had_text: false,
             _typed: typed,
         }
@@ -210,14 +206,6 @@ impl PasteBar {
         !self.input.read(cx).value().trim().is_empty()
     }
 
-    /// 在待机页的圆盘下面（高一档）还是在列表一栏顶上。
-    pub fn set_standby(&mut self, standby: bool, cx: &mut Context<Self>) {
-        if self.standby != standby {
-            self.standby = standby;
-            cx.notify();
-        }
-    }
-
     /// 选一个或多个种子文件（或 `.txt` 链接文本），多个有效项自动进入批量预览。
     fn open_torrent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -313,7 +301,7 @@ impl Render for PasteBar {
         let can_submit = !self.submitting && self.has_uncommitted_text(cx);
         let bar = div()
             .w_full()
-            .h(px(if self.standby { STANDBY_HEIGHT } else { HEIGHT }))
+            .h(px(BAR_HEIGHT))
             .flex()
             .flex_none()
             .items_center()
@@ -331,7 +319,7 @@ impl Render for PasteBar {
                     })
                     .cursor_text()
                     .on_click(cx.listener(|this, _, window, cx| this.focus(window, cx)))
-                    .text_size(px(if self.standby { 14. } else { 13. }))
+                    .text_size(px(14.))
                     .child(Input::new(&self.input).appearance(false).on_paste({
                         let bar = cx.entity().downgrade();
                         let input = self.input.clone();

@@ -740,8 +740,6 @@ struct Shared {
     browsing_pages: Mutex<HashSet<TaskId>>,
     /// 换源身份核对未通过时的待决定记录（仅存内存）
     unconfirmed_sources: Mutex<HashMap<TaskId, replace::UnconfirmedRecord>>,
-    /// 「重新下载 · 另存」新建任务时强制启用自动编号避让的标记集合
-    force_auto_number: Mutex<HashSet<TaskId>>,
     /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
     redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
 }
@@ -922,7 +920,6 @@ impl Service {
             private_videos: Mutex::new(HashMap::new()),
             browsing_pages: Mutex::new(HashSet::new()),
             unconfirmed_sources: Mutex::new(HashMap::new()),
-            force_auto_number: Mutex::new(HashSet::new()),
             redownload_presets: Mutex::new(HashMap::new()),
         });
         let service = Service {
@@ -1054,7 +1051,6 @@ impl Service {
         lock(&self.shared.ephemeral_batch_headers).clear();
         lock(&self.shared.ephemeral_filenames).clear();
         lock(&self.shared.unconfirmed_sources).clear();
-        lock(&self.shared.force_auto_number).clear();
         lock(&self.shared.redownload_presets).clear();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
@@ -2625,7 +2621,6 @@ impl Shared {
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
         lock(&self.unconfirmed_sources).remove(&id);
-        lock(&self.force_auto_number).remove(&id);
         lock(&self.redownload_presets).remove(&id);
     }
 

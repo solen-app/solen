@@ -1,8 +1,9 @@
-//! 待机：没有任务时。没有列表一栏；圆盘在窗口正中（日冕从它边上放出），粘贴栏在它下面居中，再下面是剪贴板提示，
-//! 窗口底部一行写新任务存到哪、经哪里走、PikPak 登录了没有。有了第一个任务，圆盘滑到右边，列表出现。
+//! 首页与新建舞台：无任务时全窗居中；有任务时可在右侧舞台或单栏新建页随时回到这里，
+//! 包含粘贴栏、剪贴板提示、已装插件快捷浏览入口，以及底部四大环境状态。
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 use hs_m3u8_core::Proxy;
@@ -10,30 +11,62 @@ use solen_scene::Mode;
 
 use super::Shell;
 use super::column::clipboard_hint;
+use super::skeleton::{BACK_TOP, Layout};
+use crate::settings::Section;
 use crate::stage::{self, Big, Readout};
+use crate::widgets::{Button, Kind, Size};
 use crate::{format, theme};
 
 /// 以 900 点高的窗口为准：圆盘的半径、圆心离顶、圆盘到粘贴栏的间距。窗口矮时按高度缩，半径不小于 [`MIN_RADIUS`]。
 const BASE_HEIGHT: f32 = 900.;
 const RADIUS: f32 = 168.;
 const MIN_RADIUS: f32 = 110.;
-const CENTER_TOP: f32 = 366.;
-const BAR_GAP: f32 = 130.;
+const CENTER_TOP: f32 = 348.;
+const BAR_GAP: f32 = 104.;
 /// 粘贴栏的宽；窗口窄时两边各留 [`SIDE`]。
 const BAR_WIDTH: f32 = 640.;
 const SIDE: f32 = 20.;
 /// 底部那一行离窗口底边多远。
-const FOOT_BOTTOM: f32 = 22.;
+const FOOT_BOTTOM: f32 = 20.;
 
 impl Shell {
-    pub(super) fn render_standby(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    /// 渲染新建 / 就绪首页：`stage_layout` 为 `Some(layout)` 时在双栏右侧舞台内居中，为 `None` 时占满窗口居中。
+    pub(super) fn render_home_stage(
+        &self,
+        stage_layout: Option<Layout>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
         let scale = height / BASE_HEIGHT;
-        let radius = (RADIUS * scale).clamp(MIN_RADIUS, RADIUS);
-        let center = (width / 2., CENTER_TOP * scale);
-        let bar_width = BAR_WIDTH.min(width - 2. * SIDE);
+        let (area_left, area_right, center, radius) = match stage_layout {
+            Some(layout) => (
+                layout.left,
+                layout.right,
+                layout.center,
+                layout.radius.min(156.),
+            ),
+            None => {
+                let radius = (RADIUS * scale).clamp(MIN_RADIUS, RADIUS);
+                (
+                    SIDE,
+                    width - SIDE,
+                    (
+                        width / 2.,
+                        (CENTER_TOP * scale).max(BACK_TOP + 48. + radius),
+                    ),
+                    radius,
+                )
+            }
+        };
+        let area_width = (area_right - area_left).max(240.);
+        let bar_width = BAR_WIDTH.min(area_width);
+        let bar_left = area_left + (area_width - bar_width) / 2.;
         let tasks = self.tasks.read(cx);
+        let has_tasks = !tasks.rows().is_empty() || !tasks.batches().is_empty();
+        let show_single_back = stage_layout.is_none() && has_tasks;
+
         let network = match self.configured.as_ref().map(|settings| &settings.proxy) {
             Ok(Proxy::System) => tr!("网络跟随系统", "網路跟隨系統", "System proxy").to_owned(),
             Ok(Proxy::Direct) => tr!("网络直连", "網路直接連線", "Direct connection").to_owned(),
@@ -73,17 +106,105 @@ impl Shell {
             ),
             cx,
         );
+
+        let browse_shortcuts: Vec<AnyElement> = tasks
+            .service()
+            .plugins()
+            .into_iter()
+            .filter(|info| info.enabled && !info.ui_entries.is_empty())
+            .flat_map(|info| {
+                let plugin_id = info.id.clone();
+                let plugin_name = crate::i18n::plugin(&info.name, &info.name_i18n).to_owned();
+                let multi_entries = info.ui_entries.len() > 1;
+                info.ui_entries.into_iter().map(move |entry| {
+                    let pid = plugin_id.clone();
+                    let ekey = entry.key.clone();
+                    let entry_label =
+                        crate::i18n::plugin(&entry.label, &entry.label_i18n).to_owned();
+                    let button_text = if multi_entries {
+                        format!("{plugin_name} · {entry_label}")
+                    } else {
+                        plugin_name.clone()
+                    };
+                    Button::new(
+                        gpui_kit::SharedString::from(format!("home-browse-{pid}-{ekey}")),
+                        button_text,
+                        Kind::Secondary,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_plugin_browse(
+                            pid.clone(),
+                            ekey.clone(),
+                            entry_label.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element()
+                })
+            })
+            .collect();
+
         let below = div()
             .absolute()
-            .left(px((width - bar_width) / 2.))
-            .top(px(center.1 + radius + (BAR_GAP * scale).max(32.)))
+            .left(px(bar_left))
+            .top(px(center.1 + radius + (BAR_GAP * scale).max(28.)))
             .w(px(bar_width))
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(12.))
             .child(self.paste.clone())
-            .children(self.clipboard.as_ref().map(|clip| clipboard_hint(clip, cx)));
+            .children(self.clipboard.as_ref().map(|clip| clipboard_hint(clip, cx)))
+            .when(!browse_shortcuts.is_empty(), |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::ink_3())
+                                .child(tr!("从插件浏览", "從外掛瀏覽", "Browse plugins")),
+                        )
+                        .children(browse_shortcuts),
+                )
+            });
+
         let browser_connected = tasks.any_browser_connected();
+        let folder_text = {
+            let base = format::path(tasks.folder(), self.home.as_deref());
+            if tasks.settings().categorize {
+                tr_format!(
+                    "保存到 {base} · 按类型",
+                    "儲存到 {base} · 依類型",
+                    "Save to {base} · By type"
+                )
+            } else {
+                tr_format!("保存到 {base}", "儲存到 {base}", "Save to {base}")
+            }
+        };
+        let folder_item = div()
+            .id("standby-folder-status")
+            .max_w(px(260.))
+            .truncate()
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::ink()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings_at(Section::Download, window, cx);
+            }))
+            .child(folder_text);
+        let network_item = div()
+            .id("standby-network-status")
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::ink()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings_at(Section::Download, window, cx);
+            }))
+            .child(network);
         let browser_item = div()
             .id("standby-browser-status")
             .flex()
@@ -113,37 +234,53 @@ impl Shell {
                     "· Not connected"
                 ))
             });
+        let pikpak_item = div()
+            .id("standby-pikpak-status")
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::ink()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings_at(Section::Cloud, window, cx);
+            }))
+            .child(pikpak);
         let foot = div()
             .absolute()
-            .left_0()
-            .right_0()
+            .left(px(area_left))
+            .right(px(width - area_right))
             .bottom(px(FOOT_BOTTOM))
+            .px(px(12.))
             .flex()
+            .flex_wrap()
             .justify_center()
             .items_center()
-            .gap(px(22.))
+            .gap_x(px(20.))
+            .gap_y(px(6.))
             .text_size(px(12.))
             .text_color(theme::ink_3())
-            .child({
-                let base = format::path(tasks.folder(), self.home.as_deref());
-                if tasks.settings().categorize {
-                    tr_format!(
-                        "保存到 {base} · 按类型",
-                        "儲存到 {base} · 依類型",
-                        "Save to {base} · By type"
-                    )
-                } else {
-                    tr_format!("保存到 {base}", "儲存到 {base}", "Save to {base}")
-                }
-            })
-            .child(network)
+            .child(folder_item)
+            .child(network_item)
             .child(browser_item)
-            .child(pikpak);
+            .child(pikpak_item);
         div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
+            .when(show_single_back, |el| {
+                el.child(
+                    div().absolute().left(px(SIDE)).top(px(BACK_TOP)).child(
+                        Button::new(
+                            "home-back-to-list",
+                            tr!("‹ 任务", "‹ 任務", "‹ Tasks"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.viewing = false;
+                            cx.notify();
+                        })),
+                    ),
+                )
+            })
             .child(disc)
             .child(below)
             .child(foot)

@@ -230,12 +230,6 @@ pub enum Answer {
         folder: Option<PathBuf>,
         name: Option<String>,
     },
-    /// 采用候选且沿用用户手工编辑的输出。自动开始时也必须使用这些值。
-    StreamOutput {
-        index: usize,
-        folder: Option<PathBuf>,
-        name: Option<String>,
-    },
     /// 查找支持来源页的插件。安装与授权各自单独确认。
     FindPlugin,
     /// 放弃补充来源，返回已有候选。
@@ -889,7 +883,6 @@ pub(super) struct AddMeta {
     pub source_browser: Option<crate::BrowserKind>,
     pub suggested_filename: Option<String>,
     pub incognito: bool,
-    pub force_auto_number: bool,
     pub plugin_account: Option<String>,
     pub proxy: crate::TaskProxy,
     pub redownload_preset: Option<super::replace::RedownloadPreset>,
@@ -1020,7 +1013,6 @@ impl Shared {
                 suggested_filename: None,
                 incognito: false,
                 proxy,
-                force_auto_number: false,
                 plugin_account: None,
                 redownload_preset: None,
             },
@@ -1057,7 +1049,6 @@ impl Shared {
                 suggested_filename,
                 incognito: submission.incognito,
                 proxy: Default::default(),
-                force_auto_number: false,
                 plugin_account: None,
                 redownload_preset: None,
             },
@@ -1094,7 +1085,6 @@ impl Shared {
             source_browser,
             suggested_filename,
             incognito,
-            force_auto_number,
             plugin_account,
             redownload_preset,
             proxy,
@@ -1215,9 +1205,6 @@ impl Shared {
         }
         if let Some(name) = suggested_filename {
             lock(&self.ephemeral_filenames).insert(id, name);
-        }
-        if force_auto_number {
-            lock(&self.force_auto_number).insert(id);
         }
         if let Some(preset) = redownload_preset {
             lock(&self.redownload_presets).insert(id, preset);
@@ -3014,10 +3001,6 @@ impl Shared {
         mut draft: Draft,
     ) -> Result<Option<Asked>, Stop> {
         self.step(flow, Step::Starting);
-        if lock(&self.force_auto_number).remove(&flow.id) {
-            draft.auto_number = true;
-            draft.overwrite = false;
-        }
         if let Some(preset) = lock(&self.redownload_presets).remove(&flow.id) {
             apply_preset(&mut draft, preset);
         }
@@ -3309,10 +3292,7 @@ impl Shared {
                 return Ok(Entry::Install(Box::new(offer.clone())));
             }
             (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
-            (
-                Offer::Streams(options),
-                answer @ (Answer::Stream(_) | Answer::StreamOutput { .. } | Answer::Tracks { .. }),
-            ) => {
+            (Offer::Streams(options), answer @ (Answer::Stream(_) | Answer::Tracks { .. })) => {
                 let (index, folder, name, audio) = match answer {
                     Answer::Tracks {
                         index,
@@ -3324,16 +3304,6 @@ impl Shared {
                         index,
                         None,
                         None,
-                        options.get(index).and_then(|o| o.paired_audio),
-                    ),
-                    Answer::StreamOutput {
-                        index,
-                        folder,
-                        name,
-                    } => (
-                        index,
-                        folder,
-                        name,
                         options.get(index).and_then(|o| o.paired_audio),
                     ),
                     _ => unreachable!("只接受选片回答"),

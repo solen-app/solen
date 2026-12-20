@@ -224,6 +224,8 @@ pub enum ListEvent {
     SelectionChanged,
     /// 点击「排队中」组标题右侧的「同时 N 个 ▾」
     OpenConcurrency,
+    /// 点击空筛选结果中的「清除筛选」
+    ClearFilters,
 }
 
 pub struct TaskList {
@@ -241,8 +243,8 @@ pub struct TaskList {
     /// 类型筛选
     kind_filter: KindFilter,
     compact: bool,
-    /// 新建的对象允许在筛选结果外查看，直到下次切换任务或筛选。
-    reviewing: Option<SelectedItem>,
+    /// 用户主动取消选中并停留在新建首页，后台任务变化时不自动抢回第一项。
+    unselected: bool,
     /// 要选中、还没加进列表的对象（粘贴的结果可能比事件先到）：加进来时选中它
     wanted: Option<(SelectedItem, By)>,
     /// 有准备中的行时让小弧转动的定时器；没有时为 None
@@ -269,7 +271,7 @@ impl TaskList {
             search: String::new(),
             kind_filter: KindFilter::All,
             compact: false,
-            reviewing: None,
+            unselected: false,
             wanted: None,
             spinning: None,
             spin_since: Instant::now(),
@@ -336,6 +338,7 @@ impl TaskList {
             })
             .collect();
         if all.len() >= 2 {
+            self.unselected = false;
             self.multi = all;
             if self.selected.is_none() {
                 self.selected = self.multi.first().copied().map(SelectedItem::Task);
@@ -381,7 +384,6 @@ impl TaskList {
 
     pub fn set_kind_filter(&mut self, filter: KindFilter, cx: &mut Context<Self>) {
         if self.kind_filter != filter {
-            self.reviewing = None;
             self.kind_filter = filter;
             self.sync(cx);
         }
@@ -389,10 +391,36 @@ impl TaskList {
 
     pub fn set_search(&mut self, query: String, cx: &mut Context<Self>) {
         if self.search != query {
-            self.reviewing = None;
             self.search = query;
             self.sync(cx);
         }
+    }
+
+    /// 清除搜索词与类型筛选（用于空筛选结果复位或新建任务被当前筛选隐藏时）。
+    pub fn reset_filters(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = self.kind_filter != KindFilter::All || !self.search.is_empty();
+        if changed {
+            self.kind_filter = KindFilter::All;
+            self.search.clear();
+            self.sync(cx);
+        }
+        changed
+    }
+
+    /// 主动取消选中，让右侧舞台回到新建首页。
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.clear_multi(cx);
+        self.anchor = None;
+        self.wanted = None;
+        self.unselected = true;
+        if self.selected.take().is_some() {
+            cx.emit(ListEvent::Selected {
+                item: None,
+                from_batch: None,
+                by: By::Click,
+            });
+        }
+        cx.notify();
     }
 
     pub fn search(&self) -> &str {
@@ -445,7 +473,7 @@ impl TaskList {
             });
         self.clear_multi(cx);
         self.wanted = None;
-        self.reviewing = matches!(by, By::Paste | By::Clipboard).then_some(target);
+        self.unselected = false;
         self.selected = Some(target);
         self.anchor = self.selected();
         if let Some((index, _)) =
@@ -533,6 +561,7 @@ impl TaskList {
                 let range: Vec<TaskId> = visible[lo..=hi].to_vec();
                 if range.len() >= 2 {
                     self.multi = range;
+                    self.unselected = false;
                     self.selected = Some(SelectedItem::Task(id));
                     cx.emit(ListEvent::SelectionChanged);
                     cx.notify();
@@ -545,20 +574,18 @@ impl TaskList {
         }
     }
 
-    /// 换到列表里的下一个可选行（`down` 为 false 时上一个）；已在头尾时不动。
+    /// 换到列表里的下一个可选行（`down` 为 false 时上一个）；未选中时按方向选首/末项，已在头尾时不动。
     pub fn step(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Some((at, _)) = self.selected.and_then(|item| self.index_of_item(item)) else {
-            return;
-        };
         let pick = |entry: &Entry| match *entry {
             Entry::Batch(id, _) => Some((SelectedItem::Batch(id), None)),
             Entry::Task { id, from_batch, .. } => Some((SelectedItem::Task(id), from_batch)),
             Entry::Group(..) | Entry::QueueTail => None,
         };
-        let next = if down {
-            self.entries[at + 1..].iter().find_map(pick)
-        } else {
-            self.entries[..at].iter().rev().find_map(pick)
+        let next = match self.selected.and_then(|item| self.index_of_item(item)) {
+            Some((at, _)) if down => self.entries[at + 1..].iter().find_map(pick),
+            Some((at, _)) => self.entries[..at].iter().rev().find_map(pick),
+            None if down => self.entries.iter().find_map(pick),
+            None => self.entries.iter().rev().find_map(pick),
         };
         if let Some((target, from_batch)) = next {
             self.select_with_origin(target, from_batch, By::Key, cx);
@@ -592,8 +619,9 @@ impl TaskList {
     /// 任务或批次变了：重排各行，只把变了的一段告诉虚拟列表（滚动位置不动）；选中的项不在了时换一个；有准备中或探测中的行时
     /// 让小弧转起来。
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (entries, spinning_needed, keep_folded_task) = {
+        let (entries, spinning_needed, keep_folded_task, empty_store) = {
             let tasks = self.tasks.read(cx);
+            let empty_store = tasks.rows().is_empty() && tasks.batches().is_empty();
             let q = self.search.trim().to_lowercase();
             let entries = arrange_all(tasks.rows(), tasks.batches(), self.kind_filter, &q);
             let preparing = tasks
@@ -612,8 +640,11 @@ impl TaskList {
                 }
                 _ => false,
             };
-            (entries, preparing, keep_folded)
+            (entries, preparing, keep_folded, empty_store)
         };
+        if empty_store {
+            self.unselected = false;
+        }
         let old = std::mem::replace(&mut self.entries, entries);
         // 清理已不在当前列表中的多选项
         let before_multi = self.multi.len();
@@ -652,7 +683,6 @@ impl TaskList {
         } else if let Some(current) = self.selected
             && self.index_of_item(current).is_none()
             && !keep_folded_task
-            && !(self.reviewing == Some(current) && self.exists(current, cx))
         {
             self.selected = successor_item(&old, &self.entries, current);
             let from_batch = self
@@ -664,7 +694,7 @@ impl TaskList {
                 from_batch,
                 by: By::List,
             });
-        } else if self.selected.is_none() {
+        } else if self.selected.is_none() && !self.unselected {
             self.selected = self.first_selectable();
             if self.selected.is_some() {
                 let from_batch = self
@@ -1030,6 +1060,36 @@ struct Shown {
 
 impl Render for TaskList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let filtered_empty = {
+            let tasks = self.tasks.read(cx);
+            self.entries.is_empty() && (!tasks.rows().is_empty() || !tasks.batches().is_empty())
+        };
+        if filtered_empty {
+            return div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .px(px(20.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(theme::ink_3())
+                        .child(tr!("没有匹配的任务", "沒有符合的任務", "No matching tasks")),
+                )
+                .child(
+                    Button::new(
+                        "clear-list-filters",
+                        tr!("清除筛选", "清除篩選", "Clear filters"),
+                        crate::widgets::Kind::Secondary,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::ClearFilters))),
+                );
+        }
         div()
             .relative()
             .size_full()

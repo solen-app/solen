@@ -41,7 +41,7 @@ use gpui_kit::{
     Subscription, UniformListScrollHandle, Window, div, px,
 };
 use hs_m3u8_core::Url;
-use solen_app::{BatchId, ChecksumMatch, ChecksumMode, Offer, Settings, Status, TaskId, curl};
+use solen_app::{BatchId, ChecksumMatch, ChecksumMode, Offer, Settings, Status, TaskId};
 use solen_instance::Handoff;
 
 use self::keys::PasteLink;
@@ -276,12 +276,14 @@ impl Shell {
                 ListEvent::OpenConcurrency => {
                     this.toggle_popover(Popover::Concurrency, cx);
                 }
+                ListEvent::ClearFilters => {
+                    this.clear_filters(window, cx);
+                }
             },
         );
         let changed = cx.observe(&tasks, |this: &mut Self, _, cx| {
             this.drop_used_clipboard(cx);
             this.drop_stale_picks(cx);
-            this.sync_standby(cx);
             cx.notify();
         });
         let reconfigured = cx.subscribe_in(
@@ -297,7 +299,7 @@ impl Shell {
                     if this.list.read(cx).selected_item().is_none()
                         && !this.busy_editing(window, cx)
                     {
-                        this.select_batch(*id, By::Paste, cx);
+                        this.reveal_batch(*id, By::Paste, window, cx);
                     }
                 }
                 TasksEvent::HandedOver(_)
@@ -411,7 +413,6 @@ impl Shell {
             let current = cx.read_from_clipboard().and_then(|item| item.text());
             shell.clipboard_baseline(current, cx);
         }
-        shell.sync_standby(cx);
         if let Some(link) = link {
             shell.submit(link, window, cx);
         }
@@ -574,7 +575,7 @@ impl Shell {
                     Submitted::Single(pasted) if background => {
                         let target = pasted_target(&pasted);
                         if let (true, Some(id)) = (reveal, target) {
-                            this.select(id, By::Clipboard, cx);
+                            this.reveal_task(id, By::Clipboard, window, cx);
                         } else if !pasted.created.is_empty() {
                             this.tell(
                                 tr_format!(
@@ -587,7 +588,9 @@ impl Shell {
                             );
                         }
                     }
-                    Submitted::Batch(id) if reveal => this.select_batch(id, By::Clipboard, cx),
+                    Submitted::Batch(id) if reveal => {
+                        this.reveal_batch(id, By::Clipboard, window, cx);
+                    }
                     Submitted::Batch(_) if background => this.tell(
                         tr!(
                             "批次已加入列表",
@@ -601,6 +604,7 @@ impl Shell {
                     Submitted::Batch(batch_id) => {
                         this.paste
                             .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
+                        this.ensure_list_unfiltered(window, cx);
                         this.viewing = true;
                         this.select_batch(batch_id, By::Paste, cx);
                     }
@@ -657,6 +661,7 @@ impl Shell {
                 Submitted::Batch(batch_id) => {
                     this.paste
                         .update(cx, |paste, cx| paste.finish(&label, &[], window, cx));
+                    this.ensure_list_unfiltered(window, cx);
                     this.viewing = true;
                     this.select_batch(batch_id, By::Paste, cx);
                 }
@@ -687,9 +692,58 @@ impl Shell {
             paste.finish(text, &pasted.refused, window, cx)
         });
         if let Some(id) = pasted_target(&pasted) {
+            self.ensure_list_unfiltered(window, cx);
             self.select(id, By::Paste, cx);
             self.focus_output = Some(id);
         }
+    }
+
+    /// 回到新建 / 就绪首页：取消当前任务选中，双栏在右侧舞台展示，单栏切到新建视图。
+    pub(super) fn show_home_stage(
+        &mut self,
+        focus_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        self.close_overlay(window, cx);
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
+        self.list.update(cx, |list, cx| list.clear_selection(cx));
+        self.viewing = single_column(window);
+        if focus_input {
+            self.paste.update(cx, |bar, cx| bar.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 若当前处于搜索或类型筛选状态，新建任务后清除筛选使新任务直接在左栏可见。
+    fn ensure_list_unfiltered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.list.update(cx, |list, cx| list.reset_filters(cx)) {
+            self.search_input
+                .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        }
+    }
+
+    /// 清除可能隐藏目标的搜索/筛选并选中任务 `id`。
+    pub fn reveal_task(&mut self, id: TaskId, by: By, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_list_unfiltered(window, cx);
+        self.select(id, by, cx);
+    }
+
+    /// 清除可能隐藏目标的搜索/筛选并选中批次 `id`。
+    pub fn reveal_batch(
+        &mut self,
+        id: BatchId,
+        by: By,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_list_unfiltered(window, cx);
+        self.select_batch(id, by, cx);
     }
 
     /// 选中任务 `id`。
@@ -717,14 +771,14 @@ impl Shell {
             self.input_suppression(window, cx),
             crate::clipboard::ClipboardSuppression::None
         ) {
-            self.select(id, By::Paste, cx);
+            self.reveal_task(id, By::Paste, window, cx);
             self.stage_focus.focus(window, cx);
         }
     }
 
     pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.busy_editing(window, cx) {
-            self.select_batch(id, By::Paste, cx);
+            self.reveal_batch(id, By::Paste, window, cx);
         }
     }
 
@@ -754,16 +808,17 @@ impl Shell {
         self.paste_clipboard(window, cx);
     }
 
-    /// 将系统粘贴操作交给输入栏，保留编辑机会。
+    /// 将系统粘贴操作交给输入栏，保留编辑机会。若开着设置/插件覆层先关闭再切到新建首页。
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
         let text = cx.read_from_clipboard().and_then(|item| item.text());
+        self.show_home_stage(false, window, cx);
         match text.filter(|text| !text.trim().is_empty()) {
             Some(text) => {
-                if self.question.is_none() && self.overlay.is_none() {
-                    self.viewing = false;
-                    self.paste.update(cx, |bar, cx| bar.fill(&text, window, cx));
-                    cx.notify();
-                }
+                self.paste.update(cx, |bar, cx| bar.fill(&text, window, cx));
+                cx.notify();
             }
             None => self.paste.update(cx, |paste, cx| {
                 paste.refuse(
@@ -881,6 +936,16 @@ impl Shell {
             .update(cx, |input, cx| input.set_value(String::new(), window, cx));
         self.list
             .update(cx, |list, cx| list.set_search(String::new(), cx));
+        cx.notify();
+    }
+
+    /// 清空搜索词与类型筛选。
+    fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.list.update(cx, |list, cx| {
+            list.reset_filters(cx);
+        });
         cx.notify();
     }
 
@@ -1167,7 +1232,7 @@ impl Shell {
     pub(crate) fn clipboard_baseline(&mut self, baseline: Option<String>, cx: &mut Context<Self>) {
         self.clipboard = baseline.and_then(|text| {
             let suggested = clipboard_monitor(cx).is_suggested_page(&text);
-            let url = clipboard_link(&text, |url| {
+            let url = crate::clipboard::hint_url_for_clipboard(&text, |url| {
                 suggested || self.tasks.read(cx).service().is_claimed(url)
             })?;
             Some(Clip { text, url })
@@ -1367,16 +1432,10 @@ impl Shell {
         }
     }
 
-    /// 待机（既没有单任务也没有任何批次，且覆层没开着）时粘贴栏在圆盘下面，高一档。
+    /// 待机（既没有单任务也没有任何批次，且覆层没开着）。
     fn standby(&self, cx: &gpui_kit::App) -> bool {
         let tasks = self.tasks.read(cx);
         tasks.rows().is_empty() && tasks.batches().is_empty() && self.overlay.is_none()
-    }
-
-    fn sync_standby(&mut self, cx: &mut Context<Self>) {
-        let standby = self.standby(cx);
-        self.paste
-            .update(cx, |paste, cx| paste.set_standby(standby, cx));
     }
 
     /// 设置页正开着。
@@ -1456,7 +1515,6 @@ impl Shell {
             Some(before) => before.focus(window, cx),
             None => self.focus.focus(window, cx),
         }
-        self.sync_standby(cx);
         cx.notify();
     }
 
@@ -1519,7 +1577,6 @@ impl Shell {
             _subscription: subscription,
         });
         self.focus.focus(window, cx);
-        self.sync_standby(cx);
         cx.notify();
     }
 
@@ -1569,7 +1626,6 @@ impl Shell {
             _subscription: subscription,
         });
         self.focus.focus(window, cx);
-        self.sync_standby(cx);
         cx.notify();
     }
 
@@ -1582,6 +1638,34 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open_plugins(Some(PluginTarget { id, settings }), window, cx);
+    }
+
+    /// 从首页插件快捷入口直达指定插件的浏览流。
+    pub(super) fn open_plugin_browse(
+        &mut self,
+        plugin_id: String,
+        entry_key: String,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_plugins(
+            Some(PluginTarget {
+                id: plugin_id.clone(),
+                settings: false,
+            }),
+            window,
+            cx,
+        );
+        if let Some(OpenOverlay {
+            kind: Overlay::Plugins(view),
+            ..
+        }) = &self.overlay
+        {
+            view.update(cx, |view, cx| {
+                view.start_plugin_browse(plugin_id, entry_key, label, window, cx);
+            });
+        }
     }
 
     /// 打开设置的「更新与关于」一组。
@@ -1610,7 +1694,7 @@ impl Shell {
         {
             Ok(batch_id) => {
                 self.viewing = true;
-                self.select_batch(batch_id, By::Paste, cx);
+                self.reveal_batch(batch_id, By::Paste, window, cx);
             }
             Err(reason) => {
                 self.tell(reason, cx);
@@ -1638,28 +1722,6 @@ fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, 
         .service()
         .settings()
         .map_err(|error| error.to_string())
-}
-
-/// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 HLS / DASH 链接（路径以 `.m3u8` 或
-/// `.mpd` 结尾的 http(s) 地址）、磁力链接（带 `xt` 参数）、以及插件认领或监听期间已提示的网页地址。
-/// 其余普通网址不提示。
-fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url> {
-    let text = text.trim();
-    if curl::is_command(text) {
-        return curl::parse(text).ok().map(|request| request.url);
-    }
-    if text.lines().count() != 1 {
-        return None;
-    }
-    let url = Url::parse(text).ok()?;
-    let taken = match url.scheme() {
-        "magnet" => url.query_pairs().any(|(name, _)| name == "xt"),
-        "http" | "https" => {
-            crate::format::stream_kind(&url) != crate::format::StreamKind::Generic || claimed(&url)
-        }
-        _ => false,
-    };
-    taken.then_some(url)
 }
 
 impl Render for Shell {
@@ -1715,28 +1777,27 @@ impl Render for Shell {
         self.sync_preview(scene.is_some(), window, cx);
         let stage = if multi && !single {
             Some(self.render_multi_stage(layout, rate_at, cx))
-        } else if let Some(bid) = selected_batch_id {
-            let batch_clone = self.tasks.read(cx).batch(bid).cloned();
-            batch_clone.map(|batch| self.render_batch_stage(&batch, layout, rate_at, cx))
-        } else {
-            self.selected_row(self.tasks.read(cx), cx).and_then(|row| {
+        } else if staged {
+            if let Some(bid) = selected_batch_id {
+                let batch_clone = self.tasks.read(cx).batch(bid).cloned();
+                batch_clone.map(|batch| self.render_batch_stage(&batch, layout, rate_at, cx))
+            } else if let Some(row) = self.selected_row(self.tasks.read(cx), cx) {
                 if let Some(offer) = self.active_stage_account_offer(row) {
-                    return Some(self.render_stage_plugin_login(
-                        row,
-                        offer,
-                        layout,
-                        Instant::now(),
-                        cx,
-                    ));
-                }
-                match (web, scene) {
-                    (Some((_, heading)), _) => {
-                        Some(self.render_web_page(row, heading, placed, layout, cx))
+                    Some(self.render_stage_plugin_login(row, offer, layout, Instant::now(), cx))
+                } else {
+                    match (web, scene) {
+                        (Some((_, heading)), _) => {
+                            Some(self.render_web_page(row, heading, placed, layout, cx))
+                        }
+                        (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
+                        (None, None) => None,
                     }
-                    (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
-                    (None, None) => None,
                 }
-            })
+            } else {
+                Some(self.render_home_stage((!single).then_some(layout), window, cx))
+            }
+        } else {
+            None
         };
         let body = if let Some(open) = &self.overlay {
             let content = match &open.kind {
@@ -1750,7 +1811,7 @@ impl Render for Shell {
                 .child(content)
                 .into_any_element()
         } else if standby {
-            self.render_standby(window, cx).into_any_element()
+            self.render_home_stage(None, window, cx).into_any_element()
         } else if single && staged {
             div().into_any_element()
         } else {
@@ -1768,6 +1829,7 @@ impl Render for Shell {
             .key_context(self.key_context())
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste_link))
+            .on_action(cx.listener(Self::new_task_key))
             .on_action(cx.listener(Self::open_settings_key))
             .on_action(cx.listener(Self::focus_search_key))
             .on_action(cx.listener(Self::select_all_key))
@@ -1807,32 +1869,32 @@ mod tests {
     #[test]
     fn clipboard_baseline_only_offers_streams_magnets_known_pages_and_curl_commands() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
-        let none = |_: &Url| false;
-        let only_video = |url: &Url| url.host_str() == Some("video.example");
-        assert!(clipboard_link(" https://a.example/v/index.m3u8?t=1 \n", none).is_some());
-        assert!(clipboard_link("https://a.example/v/manifest.mpd?t=1", none).is_some());
+        let none: fn(&Url) -> bool = |_| false;
+        let only_video: fn(&Url) -> bool = |url| url.host_str() == Some("video.example");
+        let hint = crate::clipboard::hint_url_for_clipboard;
+        assert!(hint(" https://a.example/v/index.m3u8?t=1 \n", none).is_some());
+        assert!(hint("https://a.example/v/manifest.mpd?t=1", none).is_some());
         assert!(
-            clipboard_link(
+            hint(
                 "https://a.example/video.ism/manifest(format=mpd-time-csf)",
                 none
             )
             .is_some()
         );
-        assert!(clipboard_link("https://a.example/v/STREAM.MPD", none).is_some());
-        assert!(clipboard_link(&format!("magnet:?xt=urn:btih:{hash}"), none).is_some());
+        assert!(hint("https://a.example/v/STREAM.MPD", none).is_some());
+        assert!(hint("https://a.example/releases/app.dmg", none).is_some());
+        assert!(hint(&format!("magnet:?xt=urn:btih:{hash}"), none).is_some());
         assert!(
-            clipboard_link(
+            hint(
                 "curl 'https://a.example/v.mp4' -H 'Referer: https://a.example/'",
                 none
             )
             .is_some()
         );
-        assert!(clipboard_link("https://a.example/watch?v=1", only_video).is_none());
-        assert!(clipboard_link("https://video.example/watch?v=1", only_video).is_some());
-        assert!(clipboard_link("magnet:?dn=a", none).is_none());
-        assert!(
-            clipboard_link("https://a.example/a.m3u8\nhttps://a.example/b.m3u8", none).is_none()
-        );
+        assert!(hint("https://a.example/watch?v=1", only_video).is_none());
+        assert!(hint("https://video.example/watch?v=1", only_video).is_some());
+        assert!(hint("magnet:?dn=a", none).is_none());
+        assert!(hint("https://a.example/a.m3u8\nhttps://a.example/b.m3u8", none).is_none());
     }
 
     #[test]

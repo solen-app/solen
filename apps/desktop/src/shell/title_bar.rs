@@ -66,7 +66,7 @@ impl Shell {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_global_speed_popover(window, cx);
             }))
-            .child(tr!("下载设置", "下載設定", "Download settings"))
+            .child(tr!("队列与限速", "佇列與限速", "Queue & limits"))
             .child(if open { "▴" } else { "▾" });
         // 可用空间：不足或读不出时标警告色，只标这一段
         let space = tasks.free_space().map(|free| match free {
@@ -86,10 +86,20 @@ impl Shell {
             .border_color(gpui_kit::transparent_black())
             .child(
                 div()
+                    .id("brand-home")
+                    .occlude()
                     .flex()
                     .items_center()
                     .gap(px(LOGO_GAP))
                     .ml(px(LOGO_MARGIN))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::wash()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_home_stage(false, window, cx);
+                    }))
                     .child(
                         canvas(
                             |_, _, _| {},

@@ -1714,8 +1714,9 @@ if __name__ == "__main__":
     service
         .choose(
             browser_id,
-            Answer::StreamOutput {
+            Answer::Tracks {
                 index: 0,
+                audio: None,
                 folder: Some(manual.clone()),
                 name: Some("chosen".to_owned()),
             },
