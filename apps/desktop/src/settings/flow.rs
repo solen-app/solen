@@ -66,10 +66,14 @@ impl SettingsView {
         let chips = [
             (
                 "confirm-off",
-                tr!("直接开始", "直接開始", "Start immediately"),
+                tr!("无歧义直接开始", "無歧義直接開始", "Auto-start unambiguous"),
                 false,
             ),
-            ("confirm-on", tr!("先确认", "先確認", "Ask first"), true),
+            (
+                "confirm-on",
+                tr!("全部先确认", "全部先確認", "Always confirm first"),
+                true,
+            ),
         ]
         .map(|(id, label, value)| {
             widgets::chip(
@@ -90,9 +94,9 @@ impl SettingsView {
         row(
             tr!("开始下载", "開始下載", "Start download"),
             Some(tr!(
-                "先确认可修改文件名和保存目录。直接开始会自动采用可用的画质偏好。",
-                "先確認可修改檔名和儲存目錄。直接開始會自動採用可用的畫質偏好。",
-                "Ask first to edit the file name and folder. Start immediately applies available quality preferences."
+                "直接开始时，单文件与命中偏好的单个视频立即下载，多候选、多文件与重名时仍停下确认；选择全部先确认则所有任务下载前均先确认。",
+                "直接開始時，單一檔案與命中偏好的單部影片立即下載，多候選、多檔案與重名時仍停下確認；選擇全部先確認則所有任務下載前均先確認。",
+                "Auto-start begins single files and single videos matching preferences immediately, while multi-item or duplicate conflicts still pause. Always confirm pauses every task before downloading."
             )),
             self.flow_choices(Line::Confirm, chips.into()),
         )

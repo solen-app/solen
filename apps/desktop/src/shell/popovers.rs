@@ -560,14 +560,14 @@ impl Shell {
                     .gap(px(8.))
                     .child(widgets::caption(tr!("新建任务", "新建任務", "New tasks")))
                     .child(mode(
-                        true,
-                        "queue-confirm",
-                        tr!("先确认", "先確認", "Ask first"),
-                    ))
-                    .child(mode(
                         false,
                         "queue-quick",
                         tr!("直接开始", "直接開始", "Start now"),
+                    ))
+                    .child(mode(
+                        true,
+                        "queue-confirm",
+                        tr!("全部先确认", "全部先確認", "Always confirm"),
                     )),
             )
             .child(self.concurrency_controls(cx))

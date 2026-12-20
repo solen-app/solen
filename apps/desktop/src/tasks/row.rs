@@ -137,6 +137,8 @@ pub struct Row {
     /// 进入现在这个状态（等用户的含要做什么）的先后（[`crate::tasks::Tasks`] 里递增的序号，大的晚）：等用户处理的一组按
     /// 它排
     pub since: u64,
+    /// 任务是否曾停在等待用户确认/选择阶段（用于区分无歧义自动开始与手动确认后开始）
+    pub ever_waited: bool,
 }
 
 impl Row {
@@ -170,6 +172,7 @@ impl Row {
                 signals::Message::DuplicateRenamed(file_name.clone()),
             );
         }
+        let ever_waited = matches!(task.status, Status::Waiting(_));
         Row {
             task,
             progress: None,
@@ -194,12 +197,16 @@ impl Row {
             recorded_before_writing: Duration::ZERO,
             preparation: None,
             trail: Vec::new(),
+            ever_waited,
             since,
         }
     }
 
     /// 换上服务报来的准备进展（[`solen_app::Event::Stage`]），走到的一步记进 [`Row::trail`]。
     pub fn set_preparation(&mut self, stage: Option<Preparation>) {
+        if matches!(stage, Some(Preparation::Asking(_))) {
+            self.ever_waited = true;
+        }
         if let Some(walked) = stage.as_ref().and_then(Walked::of) {
             // 用户在网页里弄好了、接着找流：找流排到它后面
             if let Some(Preparation::Asking(Offer::Page(_))) = self.preparation {

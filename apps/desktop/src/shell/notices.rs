@@ -4,7 +4,8 @@
 use gpui_kit::{Context, IntoElement, ParentElement as _, SharedString, Styled as _, div, px};
 
 use super::{COLUMN_LEFT, Shell};
-use crate::tasks::{Quit, Tasks};
+use crate::settings::Section;
+use crate::tasks::{NoticeAction, Quit, Tasks};
 use crate::theme;
 use crate::ui::{self, PAD};
 use crate::widgets::{Button, Kind};
@@ -69,23 +70,69 @@ impl Shell {
             .rev()
             .map(|notice| {
                 let id = notice.id;
-                ui::card(theme::alpha(theme::warn(), 0.35))
-                    .flex()
-                    .items_start()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(SharedString::from(notice.text.clone())),
-                    )
-                    .child(
-                        Button::new(("dismiss", id), tr!("关闭", "關閉", "Close"), Kind::Text)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.tasks
-                                    .update(cx, |tasks, cx| tasks.dismiss_notice(id, cx))
-                            })),
-                    )
+                let border = if notice.action.is_some() {
+                    theme::outline()
+                } else {
+                    theme::alpha(theme::warn(), 0.35)
+                };
+                match notice.action {
+                    Some(NoticeAction::OpenDownloadSettings) => ui::card(border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(SharedString::from(notice.text.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new(
+                                        ("notice-folder", id),
+                                        tr!("更改目录", "更改目錄", "Change folder"),
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.tasks.update(cx, |tasks, cx| {
+                                                tasks.dismiss_notice(id, cx);
+                                            });
+                                            this.open_settings_at(Section::Download, window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new(
+                                        ("dismiss", id),
+                                        tr!("知道了", "知道了", "Got it"),
+                                        Kind::Text,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.tasks.update(cx, |tasks, cx| {
+                                                tasks.dismiss_notice(id, cx);
+                                            });
+                                        },
+                                    )),
+                                ),
+                        ),
+                    None => ui::card(border)
+                        .flex()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(SharedString::from(notice.text.clone())),
+                        )
+                        .child(
+                            Button::new(("dismiss", id), tr!("关闭", "關閉", "Close"), Kind::Text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.tasks
+                                        .update(cx, |tasks, cx| tasks.dismiss_notice(id, cx));
+                                })),
+                        ),
+                }
             })
             .collect();
         div()
