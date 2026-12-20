@@ -1744,6 +1744,7 @@ impl Render for Shell {
                     .is_some_and(|row| row.idle() && row.task.can_set_proxy())
         }) {
             self.task_proxy = None;
+            self.sync_clipboard_baseline_if_enabled(cx);
         }
         self.sync_stage_inputs(window, cx);
         self.sync_output(window, cx);

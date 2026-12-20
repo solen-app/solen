@@ -264,7 +264,10 @@ impl Shell {
             scene.acts.into_iter().find(|act| match act {
                 Act::Do(action, Rank::Primary) => !irreversible(*action),
                 Act::Start { ready, .. } => {
-                    *ready && self.output_for_selected(cx).is_none_or(|d| d.ready())
+                    *ready
+                        && self
+                            .output_for_selected(cx)
+                            .is_none_or(|d| d.picks.cloud || d.ready())
                 }
                 Act::ShowPage
                 | Act::PluginLogin { .. }

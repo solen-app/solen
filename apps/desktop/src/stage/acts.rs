@@ -115,10 +115,10 @@ pub(super) fn push_more(acts: &mut Vec<Act>, item: MoreItem) {
         }
         return;
     }
-    let insert_at = usize::from(matches!(
-        acts.first(),
-        Some(Act::Do(Action::Discard | Action::Forget, _))
-    ));
+    let insert_at = acts
+        .iter()
+        .position(|a| matches!(a, Act::Do(Action::Discard | Action::Forget, _)))
+        .map_or(0, |pos| pos + 1);
     acts.insert(insert_at, Act::More(vec![item]));
 }
 

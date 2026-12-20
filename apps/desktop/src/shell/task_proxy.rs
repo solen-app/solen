@@ -107,13 +107,24 @@ impl Shell {
         if !row.idle() || !row.task.can_set_proxy() {
             return;
         }
-        let choice = DraftChoice::from_saved(row.task.proxy.0.as_ref());
+        let multiplex = self
+            .tasks
+            .read(cx)
+            .service()
+            .task_uses_multiplex_plugin(&row.task);
+        let choice = if multiplex {
+            DraftChoice::Inherit
+        } else {
+            DraftChoice::from_saved(row.task.proxy.0.as_ref())
+        };
         let saved = match &row.task.proxy.0 {
             Some(Proxy::Url(url)) => Some(url.clone()),
             _ => None,
         };
-        let fields =
-            cx.new(|cx| ProxyEditor::new(self.tasks.clone(), false, saved.as_ref(), window, cx));
+        let fields = cx.new(|cx| {
+            ProxyEditor::new(self.tasks.clone(), false, saved.as_ref(), window, cx)
+                .without_save_button()
+        });
         let saving = cx.subscribe(
             &fields,
             move |this, editor, event: &ProxyEditorEvent, cx| {
@@ -148,17 +159,28 @@ impl Shell {
         };
         let choice = editor.choice;
         let fields = editor.fields.clone();
-        let retry = self
-            .tasks
-            .read(cx)
-            .row(id)
-            .is_some_and(should_retry_after_proxy);
+        let (multiplex, retry) = {
+            let tasks = self.tasks.read(cx);
+            let Some(row) = tasks.row(id) else {
+                return;
+            };
+            (
+                tasks.service().task_uses_multiplex_plugin(&row.task),
+                should_retry_after_proxy(row),
+            )
+        };
+        if multiplex {
+            self.set_task_proxy(id, None, retry, cx);
+            return;
+        }
         match choice {
             DraftChoice::Inherit => self.set_task_proxy(id, None, retry, cx),
             DraftChoice::Direct => self.set_task_proxy(id, Some(Proxy::Direct), retry, cx),
             DraftChoice::System => self.set_task_proxy(id, Some(Proxy::System), retry, cx),
             DraftChoice::Custom => {
-                fields.update(cx, |editor, cx| editor.save(window, cx));
+                if !fields.read(cx).is_identifying() {
+                    fields.update(cx, |editor, cx| editor.save(window, cx));
+                }
             }
         }
     }
@@ -218,7 +240,12 @@ impl Shell {
             .read(cx)
             .service()
             .task_uses_multiplex_plugin(&row.task);
-        let save_text = if should_retry_after_proxy(row) {
+        let identifying = editor.choice == DraftChoice::Custom
+            && !multiplex
+            && editor.fields.read(cx).is_identifying();
+        let save_text = if identifying {
+            tr!("正在检测…", "正在檢測…", "Checking…")
+        } else if should_retry_after_proxy(row) {
             tr!("保存并重试", "儲存並重試", "Save & retry")
         } else {
             tr!("保存", "儲存", "Save")
@@ -346,6 +373,7 @@ impl Shell {
                         )
                         .child(
                             Button::new("proxy-save", save_text, Kind::Primary)
+                                .disabled(identifying)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_task_proxy_panel(id, window, cx)
                                 })),

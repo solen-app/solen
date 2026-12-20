@@ -3320,6 +3320,13 @@ impl Handle {
                 .is_some_and(|runner| runner.is_multiplex());
         }
         if task.spec.pending().is_some() {
+            if let Ok(ClaimDecision::Plugin(id)) = registry.claims.lookup_sync(&task.spec.url) {
+                return registry
+                    .entries
+                    .get(&id)
+                    .and_then(|entry| entry.runner.as_ref())
+                    .is_some_and(|runner| runner.is_multiplex());
+            }
             let (installed, _) = registry.claims.matching_plugins_sync(&task.spec.url);
             return !installed.is_empty()
                 && installed.iter().all(|id| {
