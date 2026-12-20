@@ -160,7 +160,6 @@ impl Shared {
                 },
                 Err(failure.message),
                 None,
-                None,
             );
         }
         Ok(Next::ask(previous))
@@ -314,14 +313,25 @@ impl Asked {
         option.probed.as_ref().ok().zip(origin.as_ref())
     }
 
-    pub(super) fn selected_from_page(&self) -> bool {
+    /// 同一窗口可以换页，定稿时记下全部所选轨道共享的顶层来源页。
+    pub(super) fn selected_page(&self) -> Option<&Url> {
         let Offer::Streams(options) = &self.offer else {
-            return false;
+            return None;
         };
-        let mut selected = options.iter().filter(|option| option.previous).peekable();
-        selected.peek().is_some()
-            && selected
-                .all(|option| matches!(option.source, StreamSource::Page | StreamSource::Browser))
+        let mut selected = options
+            .iter()
+            .zip(&self.frames)
+            .filter(|(option, _)| option.previous)
+            .map(|(option, frame)| match option.source {
+                StreamSource::Page | StreamSource::Browser => frame.top.as_ref(),
+                _ => None,
+            });
+        let top = selected.next()??;
+        (matches!(top.scheme(), "http" | "https")
+            && top.username().is_empty()
+            && top.password().is_none()
+            && selected.all(|page| page == Some(top)))
+        .then_some(top)
     }
 
     pub(super) fn with_video(
@@ -332,7 +342,7 @@ impl Asked {
     ) -> Result<Next, Stop> {
         let mut more = Self::plain(Offer::Streams(Vec::new()));
         let label = origin.title.clone();
-        more.push_video(source, origin, probed, label, None);
+        more.push_video(source, origin, probed, label);
         self.append_videos(more)?;
         Ok(Next::ask(self))
     }
@@ -370,18 +380,16 @@ impl Asked {
             origin,
             Ok(StreamMedia::Web(resolved.into())),
             None,
-            None,
         );
         asked
     }
 
-    pub(in crate::service) fn push_video(
+    fn push_video(
         &mut self,
         source: StreamSource,
         origin: Origin,
         probed: Result<StreamMedia, String>,
         label: Option<String>,
-        frame: Option<Url>,
     ) {
         let Offer::Streams(options) = &mut self.offer else {
             unreachable!("只向选片列表补充候选")
@@ -395,7 +403,7 @@ impl Asked {
             probed,
         };
         self.streams.push(option.probed.is_ok().then_some(origin));
-        self.frames.push(frame);
+        self.frames.push(StreamFrame::default());
         options.push(option);
     }
 
@@ -573,62 +581,4 @@ pub(super) fn pair_draft(
             ext: "mp4".into(),
         })),
     })
-}
-
-impl super::super::Handle {
-    /// 从原候选另存。重启或缓存淘汰后显式回到来源页，不会自动采用第一个视频。
-    pub fn reselect_video(
-        &self,
-        id: TaskId,
-        at: i64,
-    ) -> tokio::task::JoinHandle<Result<Task, Error>> {
-        let shared = self.shared.clone();
-        self.runtime().spawn(async move {
-            let task = shared.get(id)?;
-            if task.private_headers {
-                return Err(Error::PrivateVideo);
-            }
-            let page = task
-                .spec
-                .source_page
-                .clone()
-                .filter(|_| task.can_reselect_video())
-                .ok_or_else(|| Error::InvalidInput("该任务没有可重选的视频来源".into()))?;
-            let folder = task
-                .spec
-                .outputs()
-                .first()
-                .and_then(|path| path.parent())
-                .ok_or(Error::NotFound(id))?
-                .to_owned();
-            let choices = lock(&shared.video_history)
-                .iter()
-                .find(|(key, _)| *key == id)
-                .map(|(_, choices)| choices.clone());
-            let choices = choices.filter(|_| !crate::is_expired_download(&task));
-            shared
-                .add_starting(
-                    Intake {
-                        url: page.clone(),
-                        folder,
-                        headers: Vec::new(),
-                    },
-                    at,
-                    AddMeta {
-                        expires_at: None,
-                        auto_categorize: false,
-                        source_page: Some(page),
-                        source_browser: task.spec.source_browser,
-                        suggested_filename: None,
-                        incognito: false,
-                        proxy: task.proxy,
-                        force_auto_number: false,
-                        plugin_account: None,
-                        redownload_preset: None,
-                    },
-                    choices.map_or(Entry::Page, |choices| Entry::Return(Box::new(choices))),
-                )
-                .await
-        })
-    }
 }

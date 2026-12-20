@@ -20,7 +20,6 @@ actions!(
         FindVideoPlugin,
         OpenVideoPage,
         NextSound,
-        ReselectVideo,
         Primary,
         TogglePause
     ]
@@ -34,7 +33,7 @@ pub(super) const LEAVING: &str = "Leaving";
 const TASKS: &str = "Tasks && !Input && !TaskProxy";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 15] {
+pub fn key_bindings() -> [KeyBinding; 14] {
     let (paste, settings, find, select_all) = if cfg!(target_os = "macos") {
         ("cmd-v", "cmd-,", "cmd-f", "cmd-a")
     } else {
@@ -52,7 +51,6 @@ pub fn key_bindings() -> [KeyBinding; 15] {
         KeyBinding::new("up", Previous, Some(TASKS)),
         KeyBinding::new("p", FindVideoPlugin, Some(TASKS)),
         KeyBinding::new("a", NextSound, Some(TASKS)),
-        KeyBinding::new("r", ReselectVideo, Some(TASKS)),
         KeyBinding::new("o", OpenVideoPage, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),
         KeyBinding::new("space", TogglePause, Some(TASKS)),
@@ -227,27 +225,6 @@ impl Shell {
                 self.pick(id, chips[(at + 1) % chips.len()].pick.clone(), cx);
                 break;
             }
-        }
-    }
-
-    pub(super) fn reselect_key(
-        &mut self,
-        _: &ReselectVideo,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.task_proxy.is_none()
-            && self.editing_headers.is_none()
-            && !self.list.read(cx).is_multi()
-            && (!super::single_column(window) || self.viewing)
-            && let Some(id) = self.selected(cx)
-            && self
-                .tasks
-                .read(cx)
-                .row(id)
-                .is_some_and(|r| r.idle() && r.task.can_reselect_video())
-        {
-            self.reselect_video(id, cx);
         }
     }
 

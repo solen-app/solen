@@ -269,11 +269,6 @@ fn example_plugin_end_to_end_resolve_download_ask_and_redirect() {
     assert!(matches!(task_jump.spec.kind, Kind::File(_)));
     for task in [&task_own, &task_plug, &task_jump] {
         assert!(task.spec.source_page.is_some());
-        assert!(!task.can_reselect_video());
-        assert!(matches!(
-            rt.block_on(service.reselect_video(task.id, 2)).unwrap(),
-            Err(solen_app::Error::InvalidInput(_))
-        ));
     }
     assert_eq!(
         std::fs::read(out_dir.join("protected.mp4")).unwrap(),
@@ -1735,11 +1730,6 @@ if __name__ == "__main__":
         Some(page)
     );
     assert_eq!(std::fs::read(manual.join("chosen.mp4")).unwrap(), clip);
-    assert!(!service.task(browser_id).unwrap().can_reselect_video());
-    assert!(matches!(
-        rt.block_on(service.reselect_video(browser_id, 3)).unwrap(),
-        Err(solen_app::Error::PrivateVideo)
-    ));
 
     service
         .choose(task_id, Answer::Headers(Vec::new()))

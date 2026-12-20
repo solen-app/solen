@@ -379,31 +379,6 @@ impl Shell {
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
         }
-        if !editing_proxy
-            && self.editing_headers.is_none()
-            && row.idle()
-            && row.task.can_reselect_video()
-        {
-            content.push(
-                div()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        Button::new(
-                            "reselect-video",
-                            tr!(
-                                "重新选片并另存 · R",
-                                "重新選片並另存 · R",
-                                "Choose again & save a copy · R"
-                            ),
-                            Kind::Secondary,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(move |this, _, _, cx| this.reselect_video(id, cx))),
-                    )
-                    .into_any_element(),
-            );
-        }
         if row.idle() && !row.logging_in() && row.task.can_set_proxy() {
             content.push(self.task_proxy_section(row, cx).into_any_element());
         }
@@ -411,7 +386,11 @@ impl Shell {
             content.push(self.source_recovery_section(row, cx).into_any_element());
         }
         if !stats.is_empty() {
-            let columns = if layout.single { 2 } else { stats.len() };
+            let columns = if layout.single {
+                stats.len().min(2)
+            } else {
+                stats.len()
+            };
             content.push(
                 widgets::stats_with_limit(
                     stats,
@@ -426,14 +405,14 @@ impl Shell {
         if row.task.status == Status::Done
             && let Some(at) = &row.present
             && let Some(path) = at.shown.as_deref()
+            && Some(path) != crate::tasks::main_output(&row.task.spec)
         {
             let fallback = !at.playable
                 && row
                     .task
                     .spec
                     .hls()
-                    .is_some_and(|h| h.output.options().target.file().is_some())
-                && Some(path) != crate::tasks::main_output(&row.task.spec);
+                    .is_some_and(|h| h.output.options().target.file().is_some());
             content.push(
                 div()
                     .flex()
@@ -1760,6 +1739,24 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
         solen_app::Kind::Web(_) => Some(tr!("网页视频", "網頁影片", "Web video")),
     };
     let source = format::task_source(spec);
+    let subtitle = if row.task.status == Status::Done {
+        let label = tr!("来源", "來源", "Source");
+        match spec.web().filter(|web| !web.page_tracks()) {
+            Some(web) => {
+                let plugin = &web.plugin;
+                tr_format!(
+                    "{label}  {source} · 插件 {plugin}",
+                    "{label}  {source} · 外掛 {plugin}",
+                    "{label}  {source} · {plugin} plugin"
+                )
+            }
+            None => format!("{label}  {source}"),
+        }
+    } else if let Some(kind) = kind {
+        format!("{source} · {kind}")
+    } else {
+        source
+    };
     let (top, width, lines) = if layout.single {
         (SINGLE_TITLE_TOP, layout.right - layout.left, 1)
     } else if shifted_for_batch_back {
@@ -1786,10 +1783,7 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
                 .text_size(px(12.))
                 .text_color(theme::ink_2())
                 .truncate()
-                .child(match kind {
-                    Some(kind) => format!("{source} · {kind}"),
-                    None => source,
-                }),
+                .child(subtitle),
         )
 }
 

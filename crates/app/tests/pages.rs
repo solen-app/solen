@@ -533,13 +533,6 @@ fn browser_download_and_video_selection_with_the_same_source_page() {
         rig.status(direct, &Status::Done);
         let task = rig.service.task(direct).unwrap();
         assert_eq!(task.spec.source_page.as_ref(), Some(&page));
-        assert!(!task.can_reselect_video());
-        assert!(matches!(
-            rig.rt
-                .block_on(rig.service.reselect_video(direct, 2))
-                .unwrap(),
-            Err(Error::InvalidInput(_))
-        ));
 
         let picked = rig
             .rt
@@ -567,7 +560,6 @@ fn browser_download_and_video_selection_with_the_same_source_page() {
         let selected = rig.service.task(picked).unwrap();
         assert_eq!(selected.spec.source_page, task.spec.source_page);
         assert_eq!(selected.spec.url, task.spec.url);
-        assert!(selected.can_reselect_video());
     }
 }
 
@@ -612,7 +604,6 @@ fn the_only_stream_found_in_a_page_is_adopted() {
     assert!(matches!(task.spec.kind, Kind::Hls(_)));
     assert_eq!(task.spec.url, rig.url("members/index.m3u8"));
     assert_eq!(task.spec.title, "公开课 _ 第 1 讲");
-    assert!(task.can_reselect_video());
     assert_eq!(task.spec.source_page, Some(page));
     let site = format!("{}/", rig.base.origin().ascii_serialization());
     let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
@@ -632,8 +623,9 @@ fn the_only_stream_found_in_a_page_is_adopted() {
 #[test]
 fn several_streams_stop_for_a_choice() {
     let mut rig = Rig::new("choose", quick());
-    let id = rig.paste("watch/1");
+    let id = rig.paste("watch/catalog");
     rig.page_loaded(id);
+    rig.host.send(id, PageEvent::Navigated);
     rig.stream(id, "index.m3u8");
     rig.stream(id, "missing.m3u8");
     rig.stream(id, "master.m3u8");
@@ -680,6 +672,7 @@ fn several_streams_stop_for_a_choice() {
     rig.status(id, &Status::Done);
     let task = rig.service.task(id).unwrap();
     assert_eq!(task.spec.url, rig.url("master.m3u8"));
+    assert_eq!(task.spec.source_page, Some(rig.url("watch/1")));
     assert!(
         task.spec
             .headers
@@ -1583,43 +1576,6 @@ fn separate_tracks_require_an_unambiguous_player_or_an_explicit_choice() {
         let first = rig.service.task(id).unwrap();
         let file = first.spec.outputs()[0].to_owned();
         assert_eq!(file.parent().unwrap(), output);
-        let kept = std::fs::read(&file).unwrap();
-        let copy = rig
-            .rt
-            .block_on(rig.service.reselect_video(id, 2))
-            .unwrap()
-            .unwrap()
-            .id;
-        rig.wait("重选", |rig| {
-            matches!(rig.model.offer(copy), Some(Offer::Streams(_)))
-        });
-        assert!(rig.host.open().is_empty());
-        let Some(Offer::Streams(options)) = rig.model.offer(copy) else {
-            unreachable!()
-        };
-        assert!(options[0].previous);
-        assert_eq!(options[1].previous, case == "one-player");
-        assert_eq!(options[2].previous, case != "one-player");
-        assert_eq!(
-            rig.service
-                .task(copy)
-                .unwrap()
-                .spec
-                .pending()
-                .unwrap()
-                .folder,
-            output
-        );
-        rig.service.choose(copy, choose(0, None)).unwrap();
-        rig.wait("仅画面", |rig| {
-            matches!(
-                rig.model.offer(copy),
-                Some(Offer::Confirm(Recognized::File(_)))
-            )
-        });
-        rig.service.choose(copy, save).unwrap();
-        rig.status(copy, &Status::Done);
-        assert_ne!(rig.service.task(copy).unwrap().spec.outputs()[0], file);
-        assert_eq!(std::fs::read(file).unwrap(), kept);
+        assert!(!std::fs::read(&file).unwrap().is_empty());
     }
 }

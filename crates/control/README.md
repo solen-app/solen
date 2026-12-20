@@ -35,7 +35,6 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
 | `tasks.replaceSource` | `id`，`source`：`{ kind: "source-page" }` \| `{ kind: "plugin" }` \| `{ kind: "paste", text }` | `{ outcome: "resumed" \| "opening-page" \| "unconfirmed", unconfirmedSource? }` |
-| `tasks.reselectVideo` | id | 仅已完成或失败的非私密网页、浏览器选片任务可重选。插件解析、直链下载及来源不明的任务拒绝重选。返回新任务的编号 { id }。候选缓存已清除时打开来源页。另存时自动编号。 |
 | `tasks.redownloadUnconfirmed` | `id` | `{ id }`：保持原任务已下数据不动，自动编号另存新建的任务编号 |
 | `tasks.dismissUnconfirmed` | `id` | 清除未确认换源状态，返回 `{}` |
 | `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |

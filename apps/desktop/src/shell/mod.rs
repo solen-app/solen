@@ -1775,7 +1775,6 @@ impl Render for Shell {
             .on_action(cx.listener(Self::find_video_plugin))
             .on_action(cx.listener(Self::open_video_page))
             .on_action(cx.listener(Self::next_sound))
-            .on_action(cx.listener(Self::reselect_key))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::primary))

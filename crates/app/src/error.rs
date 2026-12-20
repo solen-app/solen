@@ -151,8 +151,6 @@ pub enum Error {
     Closed,
     #[error("交接超时，下载由浏览器继续")]
     HandoffExpired,
-    #[error("请从私密窗口重新选片")]
-    PrivateVideo,
     /// 新任务的输出或任务目录与存储里已有任务的输出或任务目录相同
     #[error("路径已被另一个任务使用：{}", .0.display())]
     PathTaken(std::path::PathBuf),

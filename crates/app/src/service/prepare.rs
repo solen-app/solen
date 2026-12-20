@@ -291,14 +291,20 @@ pub(super) struct Asked {
     origin: Option<Origin>,
     /// [`Offer::Streams`]、[`Offer::Browsing`] 各条流的来历，与可选项一一对应；没探测成的为 None
     streams: Vec<Option<Origin>>,
-    /// 与候选一一对应，用于再次打开同一网页时识别同一框架。
-    frames: Vec<Option<Url>>,
+    /// 与候选一一对应，区分不同页面上的同一嵌入播放器。
+    frames: Vec<StreamFrame>,
     /// 登录用的网页开着（[`PageAsk::Login`]）时：用户的回答经它交给开着网页的那一轮
     pub login: Option<mpsc::UnboundedSender<LoginAnswer>>,
     /// [`Offer::Duplicate`] 时保留已准备好的草稿，用户决定后直接按该草稿定下
     pending_draft: Option<Box<Draft>>,
     /// [`Offer::AccountRequired`] 时随状态落盘持久化的等待插件与目标条件
     pub account_wait: Option<AccountWait>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct StreamFrame {
+    top: Option<Url>,
+    frame: Option<Url>,
 }
 
 /// 用户对登录用的网页的回答。
@@ -398,7 +404,10 @@ impl Asked {
                         .strip_suffix(['p', 'P'])
                         .is_some_and(|height| height.parse::<u32>().is_ok())
             });
-            frames.push(found.frame);
+            frames.push(StreamFrame {
+                top: found.top,
+                frame: found.frame,
+            });
             options.push(StreamOption {
                 source: StreamSource::Page,
                 previous: false,
@@ -1193,9 +1202,6 @@ impl Shared {
         }
         if incognito {
             store::mark_private(&tx, id)?;
-        }
-        if matches!(entry, Entry::Return(_) | Entry::Page) {
-            store::mark_video_copy(&tx, id)?;
         }
         let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
         if let Entry::Browser(videos) = &entry {
@@ -3008,12 +3014,7 @@ impl Shared {
         mut draft: Draft,
     ) -> Result<Option<Asked>, Stop> {
         self.step(flow, Step::Starting);
-        let copy = {
-            let mut store = lock(&self.store);
-            let tx = store.transaction().map_err(|e| Stop::of(&e))?;
-            store::video_copy(&tx, flow.id).map_err(|e| Stop::of(&e))?
-        };
-        if lock(&self.force_auto_number).remove(&flow.id) || copy {
+        if lock(&self.force_auto_number).remove(&flow.id) {
             draft.auto_number = true;
             draft.overwrite = false;
         }
@@ -3096,21 +3097,19 @@ impl Shared {
             None
         };
         let incognito = self.is_ephemeral(id);
-        let selected_from_page = lock(&self.video_choices)
+        if let Some(page) = lock(&self.video_choices)
             .get(&id)
-            .is_some_and(Asked::selected_from_page);
+            .and_then(Asked::selected_page)
+            .filter(|_| !incognito)
+            .cloned()
+        {
+            sanitized.source_page = Some(page);
+        }
         let settled = |private, pair| {
             if let Some(secret) = private {
                 lock(&self.ephemeral_headers).insert(id, secret);
             }
-            if let Some(choices) = lock(&self.video_choices).remove(&id)
-                && !incognito
-                && selected_from_page
-            {
-                let mut history = lock(&self.video_history);
-                history.push_front((id, choices));
-                history.truncate(12);
-            }
+            lock(&self.video_choices).remove(&id);
             if incognito && let Some(pair) = pair {
                 lock(&self.private_pairs).insert(id, pair);
             }
@@ -3124,7 +3123,6 @@ impl Shared {
             resume.as_deref(),
             store::SettleOptions {
                 queued,
-                selected_from_page,
                 overwrite,
                 renamed_from,
                 plugin_account,
@@ -3273,10 +3271,6 @@ impl Shared {
         };
         if let Some(preset) = self.redownload_preset(id) {
             apply_preset(&mut draft, preset);
-        }
-        if store::video_copy(tx, id)? {
-            draft.auto_number = true;
-            draft.overwrite = false;
         }
         if let Some(name) = name {
             output::set_name(&mut draft, asked.offer.torrent_info(), name)?;

@@ -518,7 +518,6 @@ impl Shared {
             apply(tx, &persistent)?;
             store::get(tx, id)?.ok_or(Error::NotFound(id))
         })?;
-        self.forget_video_history(id);
         if let Some(secret) = ephemeral {
             lock(&self.ephemeral_headers).insert(id, secret);
         }

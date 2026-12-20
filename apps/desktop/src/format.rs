@@ -57,7 +57,7 @@ pub fn source(url: &hs_m3u8_core::Url) -> String {
     }
 }
 
-/// 面向界面的任务来源说明：来自浏览器扩展的任务显示「Chrome · 〈来源页主机〉」（无来源页时用下载主机），其余同 [`source`]。
+/// 优先显示来源页的主机，避免将媒体 CDN 当作来源网站。扩展交接的任务另标明浏览器。
 pub fn task_source(spec: &solen_app::TaskSpec) -> String {
     let host = spec
         .source_page
@@ -69,7 +69,7 @@ pub fn task_source(spec: &solen_app::TaskSpec) -> String {
     match spec.source_browser {
         Some(browser) if !host.is_empty() => format!("{} · {host}", browser.display_name()),
         Some(browser) => browser.display_name().to_owned(),
-        None => source(&spec.url),
+        None => host,
     }
 }
 

@@ -243,6 +243,15 @@ impl Row {
         !self.resuming && !self.replacing_source && !self.discarding && !self.forgetting
     }
 
+    /// 圆盘大字已给出大小时，说明行只需标明输出类型、分辨率和大小的统计范围。
+    pub fn finished_caption(&self, result: &Finished) -> String {
+        summary(
+            output_label(&self.task.spec),
+            result,
+            result.duration.is_some(),
+        )
+    }
+
     /// 已录（直播）或已下（点播）的第 0 条轨时长：运行中按进度，停下的按任务目录里读到的；都没有时为 0。
     pub fn recorded(&self) -> Duration {
         Amount::of(self).map_or(Duration::ZERO, |a| a.duration)
@@ -566,7 +575,11 @@ pub fn folder(spec: &TaskSpec) -> PathBuf {
 }
 
 pub(crate) fn hls_summary(output: &OutputSpec, result: &Finished) -> String {
-    let label = match output {
+    summary(hls_label(output), result, true)
+}
+
+fn hls_label(output: &OutputSpec) -> &'static str {
+    match output {
         OutputSpec::Mp4(path)
             if path
                 .extension()
@@ -577,34 +590,40 @@ pub(crate) fn hls_summary(output: &OutputSpec, result: &Finished) -> String {
         OutputSpec::Mp4(_) => "MP4",
         OutputSpec::Hls(_) => tr!("本地 HLS", "本地 HLS", "Local HLS"),
         OutputSpec::Both { .. } => tr!("MP4 与本地 HLS", "MP4 與本地 HLS", "MP4 and local HLS"),
-    };
-    summary(label, result)
+    }
 }
 
 /// 完成时的说明：存成了什么、视频的宽高与大小（`MP4 · 1920×1080 · 1.4 GB`）。
 pub fn finished_text(spec: &TaskSpec, result: &Finished) -> String {
-    let label = match &spec.kind {
-        Kind::Hls(hls) => return hls_summary(&hls.output, result),
+    summary(output_label(spec), result, true)
+}
+
+fn output_label(spec: &TaskSpec) -> &'static str {
+    match &spec.kind {
+        Kind::Hls(hls) => hls_label(&hls.output),
         Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
         Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
         Kind::Cloud(_) => tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download"),
         Kind::Web(_) => tr!("网页视频", "網頁影片", "Web video"),
-    };
-    summary(label, result)
+    }
 }
 
-fn summary(label: &str, result: &Finished) -> String {
+fn summary(label: &str, result: &Finished, include_size: bool) -> String {
     let mut parts = vec![label.to_owned()];
     if let Some((width, height)) = result.resolution {
         parts.push(format!("{width}×{height}"));
     }
-    let bytes = format::bytes(result.bytes);
-    parts.push(if result.segment_bytes {
-        tr_format!("分片合计 {bytes}", "片段合計 {bytes}", "Segments · {bytes}")
-    } else {
-        bytes
-    });
+    if include_size {
+        let bytes = format::bytes(result.bytes);
+        parts.push(if result.segment_bytes {
+            tr_format!("分片合计 {bytes}", "片段合計 {bytes}", "Segments · {bytes}")
+        } else {
+            bytes
+        });
+    } else if result.segment_bytes {
+        parts.push(tr!("分片合计", "片段合計", "Segments").to_owned());
+    }
     parts.join(" · ")
 }
 
@@ -654,8 +673,6 @@ pub mod sample {
             account_wait: None,
             proxy: Default::default(),
             web_saved_bytes: 0,
-            selected_from_page: false,
-            private_headers: false,
             recording: Default::default(),
         };
         Row::new(task, Instant::now(), 0)
