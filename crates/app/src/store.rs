@@ -6346,6 +6346,7 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(ver, 1);
+        drop(conn);
         assert!(backup_file_path(&path, 1).is_file());
         assert!(older_a.is_file());
         assert!(older_b.is_file());
