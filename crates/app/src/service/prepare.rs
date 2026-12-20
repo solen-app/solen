@@ -1240,6 +1240,9 @@ impl Shared {
         } else {
             None
         };
+        let reopen_page = matches!(entry, Entry::Fresh | Entry::Headers)
+            && restore.is_none()
+            && store::reselect_page(&tx, id)?;
         if matches!(entry, Entry::FindPlugin) && task.plugin_account.take().is_some() {
             store::set_task_plugin_account(&tx, id, None)?;
         }
@@ -1265,7 +1268,13 @@ impl Shared {
                 videos
             }
         });
-        let restart = || restore.map_or(Entry::Fresh, Entry::Browser);
+        let restart = || {
+            if reopen_page {
+                Entry::Page
+            } else {
+                restore.map_or(Entry::Fresh, Entry::Browser)
+            }
+        };
         let entry = if matches!(entry, Entry::Headers) {
             previous = None;
             lock(&self.video_choices).remove(&id);

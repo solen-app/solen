@@ -299,7 +299,7 @@ impl Shell {
                     if this.list.read(cx).selected_item().is_none()
                         && !this.busy_editing(window, cx)
                     {
-                        this.select_batch(*id, By::Paste, cx);
+                        this.reveal_batch(*id, By::Paste, window, cx);
                     }
                 }
                 TasksEvent::HandedOver(_)
@@ -575,7 +575,7 @@ impl Shell {
                     Submitted::Single(pasted) if background => {
                         let target = pasted_target(&pasted);
                         if let (true, Some(id)) = (reveal, target) {
-                            this.select(id, By::Clipboard, cx);
+                            this.reveal_task(id, By::Clipboard, window, cx);
                         } else if !pasted.created.is_empty() {
                             this.tell(
                                 tr_format!(
@@ -588,7 +588,9 @@ impl Shell {
                             );
                         }
                     }
-                    Submitted::Batch(id) if reveal => this.select_batch(id, By::Clipboard, cx),
+                    Submitted::Batch(id) if reveal => {
+                        this.reveal_batch(id, By::Clipboard, window, cx);
+                    }
                     Submitted::Batch(_) if background => this.tell(
                         tr!(
                             "批次已加入列表",
@@ -726,6 +728,24 @@ impl Shell {
         }
     }
 
+    /// 清除可能隐藏目标的搜索/筛选并选中任务 `id`。
+    pub fn reveal_task(&mut self, id: TaskId, by: By, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_list_unfiltered(window, cx);
+        self.select(id, by, cx);
+    }
+
+    /// 清除可能隐藏目标的搜索/筛选并选中批次 `id`。
+    pub fn reveal_batch(
+        &mut self,
+        id: BatchId,
+        by: By,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_list_unfiltered(window, cx);
+        self.select_batch(id, by, cx);
+    }
+
     /// 选中任务 `id`。
     pub fn select(&mut self, id: TaskId, by: By, cx: &mut Context<Self>) {
         self.list.update(cx, |list, cx| list.select(id, by, cx));
@@ -751,14 +771,14 @@ impl Shell {
             self.input_suppression(window, cx),
             crate::clipboard::ClipboardSuppression::None
         ) {
-            self.select(id, By::Paste, cx);
+            self.reveal_task(id, By::Paste, window, cx);
             self.stage_focus.focus(window, cx);
         }
     }
 
     pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.busy_editing(window, cx) {
-            self.select_batch(id, By::Paste, cx);
+            self.reveal_batch(id, By::Paste, window, cx);
         }
     }
 
@@ -1674,7 +1694,7 @@ impl Shell {
         {
             Ok(batch_id) => {
                 self.viewing = true;
-                self.select_batch(batch_id, By::Paste, cx);
+                self.reveal_batch(batch_id, By::Paste, window, cx);
             }
             Err(reason) => {
                 self.tell(reason, cx);

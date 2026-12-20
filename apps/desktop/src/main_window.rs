@@ -322,10 +322,12 @@ fn hand_over(handoff: Handoff, cx: &mut App) {
 pub fn from_tray(action: Action, cx: &mut App) {
     match action {
         Action::Open => reopen(cx),
-        Action::View(id) => with_shell(cx, |shell, _, cx| shell.select(id, By::Click, cx)),
-        Action::ViewBatch(id) => {
-            with_shell(cx, |shell, _, cx| shell.select_batch(id, By::Click, cx))
-        }
+        Action::View(id) => with_shell(cx, |shell, window, cx| {
+            shell.reveal_task(id, By::Click, window, cx)
+        }),
+        Action::ViewBatch(id) => with_shell(cx, |shell, window, cx| {
+            shell.reveal_batch(id, By::Click, window, cx)
+        }),
         Action::Paste => with_shell(cx, |shell, window, cx| shell.paste_clipboard(window, cx)),
         Action::Pause => {
             if let Some(tasks) = tasks(cx) {

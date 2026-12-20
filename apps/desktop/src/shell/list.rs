@@ -410,6 +410,7 @@ impl TaskList {
     /// 主动取消选中，让右侧舞台回到新建首页。
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.clear_multi(cx);
+        self.anchor = None;
         self.wanted = None;
         self.unselected = true;
         if self.selected.take().is_some() {
@@ -560,6 +561,7 @@ impl TaskList {
                 let range: Vec<TaskId> = visible[lo..=hi].to_vec();
                 if range.len() >= 2 {
                     self.multi = range;
+                    self.unselected = false;
                     self.selected = Some(SelectedItem::Task(id));
                     cx.emit(ListEvent::SelectionChanged);
                     cx.notify();
@@ -572,20 +574,18 @@ impl TaskList {
         }
     }
 
-    /// 换到列表里的下一个可选行（`down` 为 false 时上一个）；已在头尾时不动。
+    /// 换到列表里的下一个可选行（`down` 为 false 时上一个）；未选中时按方向选首/末项，已在头尾时不动。
     pub fn step(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Some((at, _)) = self.selected.and_then(|item| self.index_of_item(item)) else {
-            return;
-        };
         let pick = |entry: &Entry| match *entry {
             Entry::Batch(id, _) => Some((SelectedItem::Batch(id), None)),
             Entry::Task { id, from_batch, .. } => Some((SelectedItem::Task(id), from_batch)),
             Entry::Group(..) | Entry::QueueTail => None,
         };
-        let next = if down {
-            self.entries[at + 1..].iter().find_map(pick)
-        } else {
-            self.entries[..at].iter().rev().find_map(pick)
+        let next = match self.selected.and_then(|item| self.index_of_item(item)) {
+            Some((at, _)) if down => self.entries[at + 1..].iter().find_map(pick),
+            Some((at, _)) => self.entries[..at].iter().rev().find_map(pick),
+            None if down => self.entries.iter().find_map(pick),
+            None => self.entries.iter().rev().find_map(pick),
         };
         if let Some((target, from_batch)) = next {
             self.select_with_origin(target, from_batch, By::Key, cx);
@@ -619,8 +619,9 @@ impl TaskList {
     /// 任务或批次变了：重排各行，只把变了的一段告诉虚拟列表（滚动位置不动）；选中的项不在了时换一个；有准备中或探测中的行时
     /// 让小弧转起来。
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (entries, spinning_needed, keep_folded_task) = {
+        let (entries, spinning_needed, keep_folded_task, empty_store) = {
             let tasks = self.tasks.read(cx);
+            let empty_store = tasks.rows().is_empty() && tasks.batches().is_empty();
             let q = self.search.trim().to_lowercase();
             let entries = arrange_all(tasks.rows(), tasks.batches(), self.kind_filter, &q);
             let preparing = tasks
@@ -639,8 +640,11 @@ impl TaskList {
                 }
                 _ => false,
             };
-            (entries, preparing, keep_folded)
+            (entries, preparing, keep_folded, empty_store)
         };
+        if empty_store {
+            self.unselected = false;
+        }
         let old = std::mem::replace(&mut self.entries, entries);
         // 清理已不在当前列表中的多选项
         let before_multi = self.multi.len();
