@@ -136,9 +136,9 @@ pub struct Row {
     pub trail: Vec<Walked>,
     /// 进入现在这个状态（等用户的含要做什么）的先后（[`crate::tasks::Tasks`] 里递增的序号，大的晚）：等用户处理的一组按
     /// 它排
+    pub since: u64,
     /// 任务是否曾停在等待用户确认/选择阶段（用于区分无歧义自动开始与手动确认后开始）
     pub ever_waited: bool,
-    pub since: u64,
 }
 
 impl Row {

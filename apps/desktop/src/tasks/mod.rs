@@ -416,6 +416,9 @@ impl Tasks {
             Event::Added { task } => self.added(*task),
             Event::Changed { task } => self.changed(*task, cx),
             Event::Stage { id, stage } => {
+                if matches!(stage.as_deref(), Some(solen_app::Stage::Asking(_))) {
+                    self.first_auto_start_hint_armed = false;
+                }
                 if let Some(row) = self.row_mut(id) {
                     row.set_preparation(stage.map(|stage| *stage));
                 }
@@ -575,6 +578,7 @@ impl Tasks {
                 ));
             }
             Event::BatchAdded { batch } => {
+                self.first_auto_start_hint_armed = false;
                 let id = batch.id;
                 let previewing = batch.phase == solen_app::BatchPhase::Previewing;
                 if !self.batches.iter().any(|b| b.id == id) {
@@ -650,6 +654,11 @@ impl Tasks {
             return;
         }
         let id = task.id;
+        let is_first_task = self.rows.is_empty();
+        let in_batch = task.batch_id.is_some();
+        if !is_first_task || in_batch {
+            self.first_auto_start_hint_armed = false;
+        }
         let started = matches!(
             task.status,
             Status::Running | Status::Preparing | Status::Queued
@@ -657,9 +666,12 @@ impl Tasks {
         let auto_started = matches!(task.status, Status::Running | Status::Queued);
         let row = Row::new(task, Instant::now(), self.next_since);
         let ever_waited = row.ever_waited;
+        if ever_waited {
+            self.first_auto_start_hint_armed = false;
+        }
         self.next_since += 1;
         self.rows.push(row);
-        if auto_started && !ever_waited {
+        if auto_started && !ever_waited && is_first_task && !in_batch {
             self.maybe_show_first_auto_start_hint();
         }
         if started && self.quitting() {
@@ -697,7 +709,9 @@ impl Tasks {
         if !task.checksums.is_empty() {
             row.checksum_progress = None;
         }
-        if matches!(task.status, Status::Waiting(_)) {
+        let in_batch = task.batch_id.is_some();
+        let entered_waiting = matches!(task.status, Status::Waiting(_));
+        if entered_waiting {
             row.ever_waited = true;
         }
         let ever_waited = row.ever_waited;
@@ -732,13 +746,16 @@ impl Tasks {
         }
         let now_state = state(&row.task.status);
         let now_queued = row.task.status == Status::Queued;
-        let auto_started =
-            !ever_waited && matches!(row.task.status, Status::Running | Status::Queued);
+        let auto_started = !ever_waited
+            && !in_batch
+            && matches!(row.task.status, Status::Running | Status::Queued);
         let started = matches!(
             row.task.status,
             Status::Running | Status::Preparing | Status::Queued
         );
-        if auto_started {
+        if entered_waiting || in_batch {
+            self.first_auto_start_hint_armed = false;
+        } else if auto_started {
             self.maybe_show_first_auto_start_hint();
         }
         if !was_queued && now_queued {
