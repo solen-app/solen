@@ -267,6 +267,9 @@ fn example_plugin_end_to_end_resolve_download_ask_and_redirect() {
     let task_jump = service.task(id_jump).unwrap();
     assert_eq!(task_jump.spec.url.as_str(), format!("{base}/protected.mp4"));
     assert!(matches!(task_jump.spec.kind, Kind::File(_)));
+    for task in [&task_own, &task_plug, &task_jump] {
+        assert!(task.spec.source_page.is_some());
+    }
     assert_eq!(
         std::fs::read(out_dir.join("protected.mp4")).unwrap(),
         sample_bytes

@@ -114,30 +114,6 @@ pub(crate) fn page_tracks(
     })
     .transpose()
 }
-pub(crate) fn private_task(tx: &Transaction<'_>, id: TaskId) -> Result<bool, Error> {
-    Ok(tx.query_row(
-        "SELECT private_headers FROM task WHERE id=?1",
-        [id.0],
-        |row| row.get(0),
-    )?)
-}
-pub(crate) fn mark_video_copy(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
-    if tx.execute(
-        "UPDATE task SET video_copy=1, reselect_video=1 WHERE id=?1",
-        [id.0],
-    )? != 1
-    {
-        return Err(Error::NotFound(id));
-    }
-    Ok(())
-}
-pub(crate) fn video_copy(tx: &Transaction<'_>, id: TaskId) -> Result<bool, Error> {
-    Ok(
-        tx.query_row("SELECT video_copy FROM task WHERE id=?1", [id.0], |row| {
-            row.get(0)
-        })?,
-    )
-}
 
 /// 第 27 版：待选视频在定稿后不再保留，私密任务的请求头限制仍须跨重启生效。
 fn add_private_headers(tx: &Transaction<'_>) -> Result<(), Error> {

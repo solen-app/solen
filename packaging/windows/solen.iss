@@ -83,6 +83,7 @@ chinesesimplified.LaunchSolen=运行 Solen
 chinesesimplified.ManagedDirectory=此目录已用于便携版或包管理器安装的 Solen。请选择其他目录，原有任务库会保留。
 chinesesimplified.SharedDirectory=此目录下的 data 文件夹已有其他数据。请将 Solen 安装到单独的空文件夹。
 chinesesimplified.DataPreserved=无法确认 data 文件夹中的所有数据都属于 Solen。卸载后将保留此文件夹。
+chinesesimplified.BridgeBusy=无法释放 Solen 程序文件。请退出 Solen 和使用 Solen 扩展的浏览器后重试。
 chinesesimplified.CleanupFailed=无法清理以下项目，请检查权限或文件占用情况。%n%1
 
 chinesetraditional.SelectDirSubtitle=任務庫、外掛與內建網頁資料將儲存在安裝目錄的 data 資料夾中。
@@ -96,6 +97,7 @@ chinesetraditional.LaunchSolen=執行 Solen
 chinesetraditional.ManagedDirectory=此目錄已用於可攜版或套件管理員安裝的 Solen。請選擇其他目錄，原有任務庫會保留。
 chinesetraditional.SharedDirectory=此目錄下的 data 資料夾已有其他資料。請將 Solen 安裝到獨立的空資料夾。
 chinesetraditional.DataPreserved=無法確認 data 資料夾中的所有資料都屬於 Solen。解除安裝後將保留此資料夾。
+chinesetraditional.BridgeBusy=無法釋放 Solen 程式檔案。請結束 Solen 和使用 Solen 擴充功能的瀏覽器後重試。
 chinesetraditional.CleanupFailed=無法清理下列項目，請檢查權限或檔案是否正在使用。%n%1
 
 english.SelectDirSubtitle=Task database, plugins, and web data are stored in the data folder inside the install directory.
@@ -109,6 +111,7 @@ english.LaunchSolen=Launch Solen
 english.ManagedDirectory=This folder contains a portable or package-managed copy of Solen. Choose a different folder to keep its task database intact.
 english.SharedDirectory=The data folder here already contains other files. Install Solen in a separate empty folder.
 english.DataPreserved=Solen cannot verify that all files in the data folder belong to this installation. The folder will be kept.
+english.BridgeBusy=Could not release the Solen program file. Exit Solen and browsers using the Solen extension, then try again.
 english.CleanupFailed=Could not remove the following item. Check permissions and close any application using it.%n%1
 
 [Dirs]
@@ -116,7 +119,7 @@ english.CleanupFailed=Could not remove the following item. Check permissions and
 Name: "{app}\data"
 
 [Files]
-Source: "{#RepoRoot}\target\release\solen.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\target\release\solen.exe"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: ReleaseBrowserHosts
 Source: "{#CrtDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -402,6 +405,159 @@ begin
     (FileExists(AddBackslash(Dir) + 'tasks.sqlite') and
       (FileExists(AddBackslash(Dir) + 'tasks.sqlite.lock') or
        FileExists(ExpandConstant('{app}\solen.exe'))));
+end;
+
+{ 浏览器可在桌面程序退出后继续保持标准输入打开。只关闭目标目录、当前会话的浏览器宿主。 }
+function CurrentProcessId: Cardinal;
+  external 'GetCurrentProcessId@kernel32.dll stdcall setuponly';
+function ProcessIdToSessionId(Pid: Cardinal; var Session: Cardinal): BOOL;
+  external 'ProcessIdToSessionId@kernel32.dll stdcall setuponly';
+function OpenProcess(Access: Cardinal; Inherit: BOOL; Pid: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall setuponly';
+function TerminateProcess(Process: THandle; Code: Cardinal): BOOL;
+  external 'TerminateProcess@kernel32.dll stdcall setuponly';
+function WaitForSingleObject(Obj: THandle; Timeout: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall setuponly';
+function CloseHandle(Obj: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall setuponly';
+
+const
+  Origin = 'chrome-extension://';
+  SynchronizeAndTerminate = $00100001;
+  WaitTimeout = 258;
+
+function BrowserCommand(const Command: String): Boolean;
+var
+  Args: TArrayOfString;
+  Arg: String;
+  I: Integer;
+begin
+  Result := False;
+  Args := StringSplitEx(Command, [' ', #9], '"', stExcludeEmpty);
+  if (GetArrayLength(Args) < 2) or (GetArrayLength(Args) > 3) then
+    Exit;
+  { 仅接受完整参数外层的引号，转义引号不能按普通分隔符解释。 }
+  for I := 0 to GetArrayLength(Args) - 1 do
+  begin
+    Args[I] := RemoveQuotes(Args[I]);
+    if (Pos('"', Args[I]) <> 0) or (Args[I] = '') then
+      Exit;
+  end;
+  Arg := Args[1];
+  if GetArrayLength(Args) = 3 then
+  begin
+    if Args[2] = 'browser-extension@solenapp.org' then
+    begin
+      Result := CompareText(ExtractFileName(Arg), 'org.solenapp.solen.firefox.json') = 0;
+      Exit;
+    end;
+    if Pos('--parent-window=', Args[2]) <> 1 then
+      Exit;
+  end;
+  if Pos(Origin, Arg) <> 1 then
+    Exit;
+  Delete(Arg, 1, Length(Origin));
+  if Copy(Arg, 33, 1) = '/' then
+    Delete(Arg, 33, 1);
+  if Length(Arg) <> 32 then
+    Exit;
+  for I := 1 to 32 do
+    if (Arg[I] < 'a') or (Arg[I] > 'p') then
+      Exit;
+  Result := True;
+end;
+
+function TargetsProgram(const Item: Variant; const Exe: String): Boolean;
+begin
+  Result := not VarIsNull(Item.ExecutablePath) and (CompareText(String(Item.ExecutablePath), Exe) = 0);
+end;
+
+function IsBrowserHost(const Item: Variant): Boolean;
+begin
+  Result := not VarIsNull(Item.CommandLine) and BrowserCommand(Item.CommandLine);
+end;
+
+procedure CloseBrowserHosts(const Exe: String);
+var
+  Session, Pid: Cardinal;
+  Locator, Wmi, Items, Item, Current: Variant;
+  Query: String;
+  I: Integer;
+  Process: THandle;
+  Probe: TFileStream;
+begin
+  if not FileExists(Exe) then
+    Exit;
+  { 可写时无需查询进程，也不依赖 WMI。 }
+  try
+    Probe := TFileStream.Create(Exe, fmOpenWrite or fmShareDenyNone);
+    Probe.Free;
+    Exit;
+  except
+    Log('Checking browser hosts before replacing solen.exe: ' + GetExceptionMessage);
+  end;
+  if not ProcessIdToSessionId(CurrentProcessId, Session) then
+    RaiseException(SysErrorMessage(DLLGetLastError));
+  Locator := CreateOleObject('WbemScripting.SWbemLocator');
+  Wmi := Locator.ConnectServer('.', 'root\cimv2');
+  Query := 'SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name="solen.exe" AND SessionId=' + UIntToStr(Session);
+  Items := Wmi.ExecQuery(Query);
+  { 桌面进程仍在运行时，不能打断浏览器等待的交接回复。 }
+  for I := 0 to Items.Count - 1 do
+  begin
+    Item := Items.ItemIndex(I);
+    if TargetsProgram(Item, Exe) and not IsBrowserHost(Item) then
+      Exit;
+  end;
+  for I := 0 to Items.Count - 1 do
+  begin
+    Item := Items.ItemIndex(I);
+    if not TargetsProgram(Item, Exe) then
+      Continue;
+    Pid := Item.ProcessId;
+    Process := OpenProcess(SynchronizeAndTerminate, False, Pid);
+    if Process = 0 then
+    begin
+      { 短连接宿主可在枚举后自行退出。 }
+      if DLLGetLastError = 87 then
+        Continue;
+      RaiseException(SysErrorMessage(DLLGetLastError));
+    end;
+    try
+      { 取得句柄后重新核对，避免枚举与打开之间 PID 被复用。 }
+      Current := Wmi.ExecQuery(Query + ' AND ProcessId=' + UIntToStr(Pid));
+      if Current.Count <> 1 then
+        Continue;
+      Item := Current.ItemIndex(0);
+      if TargetsProgram(Item, Exe) and IsBrowserHost(Item) then
+      begin
+        if WaitForSingleObject(Process, 250) = WaitTimeout then
+          if not TerminateProcess(Process, 0) then
+            if WaitForSingleObject(Process, 0) <> 0 then
+              RaiseException(CustomMessage('BridgeBusy'));
+        if WaitForSingleObject(Process, 3000) <> 0 then
+          RaiseException(CustomMessage('BridgeBusy'));
+        Log('Browser host exited: ' + UIntToStr(Pid));
+      end;
+    finally
+      if not CloseHandle(Process) then
+        RaiseException(SysErrorMessage(DLLGetLastError));
+    end;
+  end;
+end;
+
+{ 系统已协调关闭桌面程序，在替换可执行文件前检查仍在等待浏览器的宿主。 }
+procedure ReleaseBrowserHosts;
+begin
+  if (HasCommandLineSwitch('/NOCLOSEAPPLICATIONS') and not HasCommandLineSwitch('/CLOSEAPPLICATIONS')) or
+     (HasCommandLineSwitch('/NOFORCECLOSEAPPLICATIONS') and not HasCommandLineSwitch('/FORCECLOSEAPPLICATIONS')) then
+    Exit;
+  try
+    CloseBrowserHosts(ExpandConstant('{app}\solen.exe'));
+  except
+    Log('Browser host check failed: ' + GetExceptionMessage);
+    RaiseException(CustomMessage('BridgeBusy'));
+  end;
 end;
 
 { 安装向导、静默安装与应用内升级共用此检查。 }

@@ -673,8 +673,6 @@ struct Shared {
     offers: Mutex<HashMap<TaskId, prepare::Asked>>,
     /// 正在补充来源的任务保留原候选与各自的请求头，安装和登录期间不换源。
     video_choices: Mutex<HashMap<TaskId, prepare::Asked>>,
-    /// 最近选过的非私密候选仅保留在本次运行，移除原任务时清除。
-    video_history: Mutex<std::collections::VecDeque<(TaskId, prepare::Asked)>>,
     private_pairs: Mutex<HashMap<TaskId, [store::PageTrack; 2]>>,
     private_videos: Mutex<HashMap<TaskId, Vec<BrowserVideo>>>,
     /// 内置网页的宿主与名额
@@ -920,7 +918,6 @@ impl Service {
             )),
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             video_choices: Mutex::new(HashMap::new()),
-            video_history: Mutex::default(),
             private_pairs: Mutex::default(),
             private_videos: Mutex::new(HashMap::new()),
             browsing_pages: Mutex::new(HashSet::new()),
@@ -1051,7 +1048,6 @@ impl Service {
         let flushed = self.flush();
         lock(&self.shared.video_choices).clear();
         lock(&self.shared.private_videos).clear();
-        lock(&self.shared.video_history).clear();
         lock(&self.shared.private_pairs).clear();
         lock(&self.shared.ephemeral_headers).clear();
         lock(&self.shared.incognito_batches).clear();
@@ -2502,13 +2498,8 @@ impl Shared {
         Ok(())
     }
 
-    fn forget_video_history(&self, id: TaskId) {
-        lock(&self.video_history).retain(|(key, _)| *key != id);
-    }
-
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.clear_ephemeral(id);
-        self.forget_video_history(id);
         lock(&self.browsing_pages).remove(&id);
         lock(&self.offers).remove(&id);
         self.events.send(Event::Removed { id });
@@ -2653,8 +2644,6 @@ impl Shared {
             Ok(safe)
         } else {
             store::set_headers(tx, id, &headers)?;
-            // 候选持有独立的 Cookie。即使事务随后回滚，也不能在重新授权后复用旧凭据。
-            self.forget_video_history(id);
             Ok(headers)
         }
     }

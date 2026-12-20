@@ -188,9 +188,39 @@ jobs:
           $setup = (Get-Item 'target/release/solen_*_x64-setup.exe').FullName
           $zip = (Get-Item 'target/release/solen_*_x64.zip').FullName
           $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-          function Test-SolenInstall([string]$Dir, [int]$Expected) {
+          function Test-SolenInstall([string]$Dir, [int]$Expected, [Diagnostics.Process]$PortableHost = $null) {
             $options = $silent + @('/NS', ('/DIR="' + $Dir + '"'))
-            $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
+            $process = Start-Process -FilePath $setup -ArgumentList $options -PassThru
+            # 长时间安装期间保持便携版的浏览器连接，并读出回应避免 stdout 管道写满阻塞。
+            while (!$process.WaitForExit(15000)) {
+              if ($PortableHost -and !$PortableHost.HasExited) {
+                $message = [Text.Encoding]::UTF8.GetBytes('{"type":"hello","id":1,"browser":"chrome","extensionVersion":"0.7.5"}')
+                $frame = [BitConverter]::GetBytes($message.Length) + $message
+                try {
+                  $PortableHost.StandardInput.BaseStream.Write($frame, 0, $frame.Length)
+                  $PortableHost.StandardInput.BaseStream.Flush()
+                  $lenBuf = New-Object byte[] 4
+                  $read = 0
+                  while ($read -lt 4) {
+                    $n = $PortableHost.StandardOutput.BaseStream.Read($lenBuf, $read, 4 - $read)
+                    if ($n -le 0) { break }
+                    $read += $n
+                  }
+                  if ($read -eq 4) {
+                    $respLen = [BitConverter]::ToInt32($lenBuf, 0)
+                    $respBuf = New-Object byte[] $respLen
+                    $got = 0
+                    while ($got -lt $respLen) {
+                      $n = $PortableHost.StandardOutput.BaseStream.Read($respBuf, $got, $respLen - $got)
+                      if ($n -le 0) { break }
+                      $got += $n
+                    }
+                  }
+                } catch [System.IO.IOException] {
+                  # 宿主已退出时继续等待安装器结束，交由后续断言检查退出状态。
+                }
+              }
+            }
             if ($process.ExitCode -ne $Expected) {
               throw "安装到 $Dir 的退出码为 $($process.ExitCode)，预期为 $Expected"
             }
@@ -212,10 +242,35 @@ jobs:
           $app = Join-Path $root 'installed'
           Test-SolenInstall $app 0
           $inputFile = New-Item -ItemType File -Path "$root\empty.bin"
-          $hostProcess = Start-Process -FilePath "$app\solen.exe" -ArgumentList '--native-messaging' -RedirectStandardInput $inputFile.FullName -Wait -PassThru
-          if ($hostProcess.ExitCode -ne 0 -or !(Test-Path "$app\data\.solen-data")) { throw '数据目录初始化失败' }
+          foreach ($dir in @($app, $portable)) {
+            $hostProcess = Start-Process -FilePath "$dir\solen.exe" -ArgumentList '--native-messaging' -RedirectStandardInput $inputFile.FullName -Wait -PassThru
+            if ($hostProcess.ExitCode -ne 0 -or !(Test-Path "$dir\data\.solen-data")) { throw '数据目录初始化失败' }
+          }
           Set-Content "$app\data\keep.txt" 'preserve'
-          Test-SolenInstall $app 0
+          # 模拟主程序异常关闭后仍占用可执行文件的旧版扩展宿主。便携副本不得随安装版一起退出。
+          function Start-BrowserHost([string]$Dir) {
+            Set-Content "$Dir\data\browser-bridge.json" '{}'
+            $start = [Diagnostics.ProcessStartInfo]::new("$Dir\solen.exe")
+            $start.UseShellExecute = $false
+            $start.RedirectStandardInput = $true
+            $start.RedirectStandardOutput = $true
+            $start.Arguments = 'chrome-extension://pmollacndcnpihhfnhlmakahlehhinhg/ --parent-window=0'
+            return [Diagnostics.Process]::Start($start)
+          }
+          $hosts = @()
+          try {
+            $hosts += Start-BrowserHost $app
+            $hosts += Start-BrowserHost $portable
+            Test-SolenInstall $app 0 $hosts[1]
+            if (!$hosts[0].HasExited -or $hosts[0].ExitCode -ne 0 -or $hosts[1].HasExited) { throw '未按安装路径释放浏览器宿主' }
+          } finally {
+            foreach ($process in $hosts) {
+              if (!$process.HasExited) {
+                $process.StandardInput.Close()
+                if (!$process.WaitForExit(10000)) { throw '浏览器关闭管道后宿主未退出' }
+              }
+            }
+          }
           $uninstall = Start-Process -FilePath "$app\unins000.exe" -ArgumentList $silent -Wait -PassThru
           if ($uninstall.ExitCode -ne 0 -or (Get-Content "$app\data\keep.txt") -ne 'preserve') {
             throw '静默升级或卸载未保留数据'

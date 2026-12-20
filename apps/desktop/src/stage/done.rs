@@ -7,43 +7,26 @@ use solen_app::{RecordingMark, Seeding, Status, TorrentPhase};
 use solen_scene::Mode;
 
 use super::{Around, Big, Note, Readout, Scene, stats, steps, stopped};
-use crate::tasks::{Disk, Row, Tasks, finished_text, main_output};
+use crate::tasks::{Disk, Row, Tasks, main_output};
 use crate::widgets::{self, Button, Kind, Size, Stat, Step};
 use crate::{clock, format, theme};
 
 pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let result = row.task.result.as_ref();
-    let mut cells = Vec::new();
-    if let Some(result) = result {
-        cells.extend(
-            result.duration.map(|duration| {
-                Stat::new(tr!("时长", "時長", "Duration"), format::clock(duration))
-            }),
-        );
-        let size_label = if result.segment_bytes {
-            tr!("分片合计", "片段合計", "Segments")
-        } else {
-            tr!("大小", "大小", "Size")
-        };
-        cells.push(stats::bytes(size_label, result.bytes));
-        cells.extend(result.resolution.map(|(width, height)| {
-            Stat::new(
-                tr!("画面", "畫面", "Resolution"),
-                format!("{width}×{height}"),
-            )
-        }));
-    }
     let output = row
         .present
         .as_ref()
         .and_then(|p| p.shown.clone())
         .or_else(|| main_output(&row.task.spec).map(Path::to_path_buf));
-    cells.extend(output.map(|output| {
-        Stat::text(
-            tr!("保存为", "儲存為", "Saved as"),
-            format::path(&output, around.home),
-        )
-    }));
+    let cells = output
+        .into_iter()
+        .map(|output| {
+            Stat::text(
+                tr!("保存为", "儲存為", "Saved as"),
+                format::path(&output, around.home),
+            )
+        })
+        .collect();
     let mut notes = Vec::new();
     // 存储里没有完成时刻的（0.6.0 之前完成的）不写
     if let Some(at) = row.task.finished_at.and_then(clock::day) {
@@ -109,7 +92,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 big,
                 line: result.map_or_else(
                     || row.file_name.clone(),
-                    |result| finished_text(&row.task.spec, result),
+                    |result| row.finished_caption(result),
                 ),
             },
             Mode::Done,
@@ -382,6 +365,11 @@ mod tests {
         let seen = scene(&done, &around());
         assert_eq!(number(&seen), "48:12");
         assert_eq!(seen.readout.line, "MP4 · 1920×1080 · 1.4 GB");
+
+        done.task.result.as_mut().unwrap().duration = None;
+        let seen = scene(&done, &around());
+        assert_eq!(number(&seen), "1.4");
+        assert_eq!(seen.readout.line, "MP4 · 1920×1080");
     }
 
     #[test]
