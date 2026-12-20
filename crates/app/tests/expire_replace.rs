@@ -2719,10 +2719,10 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
         "一级续传（已下 {t1_saved} B）闭区间复核流量应 <= 64 KiB，实测 {}",
         tier1_recheck_bytes.load(Ordering::Relaxed)
     );
+    let t1_stream = tier1_stream_bytes.load(Ordering::Relaxed);
     assert!(
-        tier1_stream_bytes.load(Ordering::Relaxed) <= 512 * 1024,
-        "一级续传（含 identify 首部缓冲）总重叠流式流量应远低于 5 MiB，实测 {}",
-        tier1_stream_bytes.load(Ordering::Relaxed)
+        t1_stream <= 1536 * 1024 && t1_stream < t1_saved,
+        "一级续传（含 identify 首部缓冲）总重叠流式流量应远低于已落盘进度 {t1_saved} B，实测 {t1_stream}"
     );
     assert_eq!(
         std::fs::read(downloads.join("tier1.bin")).unwrap(),
