@@ -126,7 +126,8 @@ impl Connection {
 /// `Malformed` 保留原始错误说明，不归入地址过期。
 pub fn is_expired_download(task: &crate::Task) -> bool {
     let replaceable_kind = match &task.spec.kind {
-        crate::Kind::File(_) | crate::Kind::Web(_) => true,
+        crate::Kind::File(_) => true,
+        crate::Kind::Web(web) => !web.page_tracks(),
         crate::Kind::Hls(hls) => !hls.live,
         crate::Kind::Pending(_) | crate::Kind::Torrent(_) | crate::Kind::Cloud(_) => false,
     };

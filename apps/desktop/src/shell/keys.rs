@@ -18,9 +18,6 @@ actions!(
         Dismiss,
         Previous,
         Next,
-        FindVideoPlugin,
-        OpenVideoPage,
-        NextSound,
         Primary,
         TogglePause
     ]
@@ -34,7 +31,7 @@ pub(super) const LEAVING: &str = "Leaving";
 const TASKS: &str = "Tasks && !Input && !TaskProxy";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 15] {
+pub fn key_bindings() -> [KeyBinding; 12] {
     let (paste, new_task, settings, find, select_all) = if cfg!(target_os = "macos") {
         ("cmd-v", "cmd-n", "cmd-,", "cmd-f", "cmd-a")
     } else {
@@ -51,9 +48,6 @@ pub fn key_bindings() -> [KeyBinding; 15] {
         KeyBinding::new("enter", Primary, Some(LEAVING)),
         KeyBinding::new("enter", Primary, Some(TASKS)),
         KeyBinding::new("up", Previous, Some(TASKS)),
-        KeyBinding::new("p", FindVideoPlugin, Some(TASKS)),
-        KeyBinding::new("a", NextSound, Some(TASKS)),
-        KeyBinding::new("o", OpenVideoPage, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),
         KeyBinding::new("space", TogglePause, Some(TASKS)),
     ]
@@ -192,55 +186,6 @@ impl Shell {
         true
     }
 
-    pub(super) fn find_video_plugin(
-        &mut self,
-        _: &FindVideoPlugin,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.video_key(Act::FindPlugin, window, cx);
-    }
-
-    pub(super) fn open_video_page(
-        &mut self,
-        _: &OpenVideoPage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.video_key(Act::OpenPage, window, cx);
-    }
-
-    pub(super) fn next_sound(
-        &mut self,
-        _: &NextSound,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.stage_focus.is_focused(window) {
-            return;
-        }
-        let Some(id) = self.selected(cx) else { return };
-        let Some(Choosing {
-            options: Options::Streams(_),
-            groups,
-        }) = self
-            .scene(std::time::Instant::now(), cx)
-            .and_then(|scene| scene.choosing)
-        else {
-            return;
-        };
-        for group in groups {
-            if let crate::stage::GroupBody::Chips(chips) = group.body
-                && let Some(at) = chips
-                    .iter()
-                    .position(|c| c.selected && matches!(c.pick, Pick::Sound(_)))
-            {
-                self.pick(id, chips[(at + 1) % chips.len()].pick.clone(), cx);
-                break;
-            }
-        }
-    }
-
     pub(super) fn previous(&mut self, _: &Previous, window: &mut Window, cx: &mut Context<Self>) {
         self.step(false, window, cx);
     }
@@ -318,11 +263,17 @@ impl Shell {
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {
             scene.acts.into_iter().find(|act| match act {
                 Act::Do(action, Rank::Primary) => !irreversible(*action),
-                Act::Start { ready, .. } => *ready && self.output_for_selected(cx).is_none(),
+                Act::Start { ready, .. } => {
+                    *ready
+                        && self
+                            .output_for_selected(cx)
+                            .is_none_or(|d| d.picks.cloud || d.ready())
+                }
                 Act::ShowPage
                 | Act::PluginLogin { .. }
                 | Act::OpenDiskAccessSettings { primary: true }
-                | Act::RecheckDiskAccess => true,
+                | Act::RecheckDiskAccess { primary: true }
+                | Act::RelaunchForDiskAccess { primary: true } => true,
                 _ => false,
             })
         });

@@ -586,6 +586,14 @@ impl TaskProxy {
 }
 
 impl Task {
+    /// 只有共用一组 HTTP 请求头的任务可直接编辑。分轨各自的凭据不能跨来源复用。
+    pub fn can_edit_headers(&self) -> bool {
+        self.spec.torrent().is_none()
+            && self.spec.cloud().is_none()
+            && !self.spec.web().is_some_and(crate::WebSpec::page_tracks)
+            && !crate::intake::torrent_source(&self.spec.url)
+    }
+
     /// 连接方式在下一次准备或传输开始时生效。BT 使用独立会话。
     pub fn can_set_proxy(&self) -> bool {
         matches!(

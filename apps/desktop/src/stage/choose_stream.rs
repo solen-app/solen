@@ -174,7 +174,7 @@ fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
         });
     }
     (chips.len() > 1).then_some(Group {
-        caption: tr!("搭配音轨 · A", "搭配音軌 · A", "Audio · A"),
+        caption: tr!("搭配音轨", "搭配音軌", "Audio"),
         body: GroupBody::Chips(chips),
     })
 }

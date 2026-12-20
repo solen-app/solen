@@ -880,6 +880,12 @@ impl Shell {
         let disk_access = crate::disk_access::DiskAccessGuide::task_state(row.task.id, cx);
         let cookies_denied_plugin =
             crate::disk_access::DiskAccessGuide::denied_plugin_id(tasks, row.task.id);
+        let plugin_multiplex = tasks.service().task_uses_multiplex_plugin(&row.task);
+        let effective_proxy_direct = matches!(
+            row.task.proxy.effective(tasks.settings().proxy.clone()),
+            hs_m3u8_core::Proxy::Direct
+        );
+        let has_replace_input = !self.replace_submission(row.task.id, cx).trim().is_empty();
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
@@ -897,6 +903,9 @@ impl Shell {
             other_waiting_for_account,
             disk_access,
             cookies_denied_plugin,
+            plugin_multiplex,
+            effective_proxy_direct,
+            has_replace_input,
         };
         let mut scene = stage::scene(row, &around, self.picks.get(&row.task.id));
         if tasks.service().has_video_choices(row.task.id) {
@@ -1735,6 +1744,7 @@ impl Render for Shell {
                     .is_some_and(|row| row.idle() && row.task.can_set_proxy())
         }) {
             self.task_proxy = None;
+            self.sync_clipboard_baseline_if_enabled(cx);
         }
         self.sync_stage_inputs(window, cx);
         self.sync_output(window, cx);
@@ -1834,9 +1844,6 @@ impl Render for Shell {
             .on_action(cx.listener(Self::focus_search_key))
             .on_action(cx.listener(Self::select_all_key))
             .on_action(cx.listener(Self::dismiss))
-            .on_action(cx.listener(Self::find_video_plugin))
-            .on_action(cx.listener(Self::open_video_page))
-            .on_action(cx.listener(Self::next_sound))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::primary))

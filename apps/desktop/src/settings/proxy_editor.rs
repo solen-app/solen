@@ -4,6 +4,7 @@
 //! `主机:端口` 时拆成两框（IPv6 地址除外）。存着的地址是 HTTP 或 SOCKS5 时协议显示为自动判断，换端口后重新认。
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Task, Window, div, px,
@@ -168,6 +169,8 @@ pub struct ProxyEditor {
     tasks: Entity<Tasks>,
     /// BT 用：只认 SOCKS5，不给选协议
     socks_only: bool,
+    /// 嵌入外层已有统一保存按钮的盖层面板时隐藏自身内嵌的保存按钮
+    show_save: bool,
     host: Entity<InputState>,
     port: Entity<InputState>,
     username: Entity<InputState>,
@@ -219,6 +222,7 @@ impl ProxyEditor {
         let mut editor = ProxyEditor {
             tasks,
             socks_only,
+            show_save: true,
             host,
             port,
             username,
@@ -272,6 +276,17 @@ impl ProxyEditor {
         self.edited = false;
         self.error = None;
         cx.notify();
+    }
+
+    /// 隐藏内嵌保存按钮（由外层盖层面板统一提供取消与保存按钮）。
+    pub fn without_save_button(mut self) -> Self {
+        self.show_save = false;
+        self
+    }
+
+    /// 正在联网检测代理地址。
+    pub fn is_identifying(&self) -> bool {
+        self.identifying.is_some()
     }
 
     /// 改过、还没保存。
@@ -449,22 +464,24 @@ impl Render for ProxyEditor {
             .gap(px(8.))
             .child(field(&self.host).flex_1())
             .child(field(&self.port).w(px(96.)))
-            .child(
-                Button::new(
-                    "save-proxy",
-                    if busy {
-                        tr!("正在检测…", "正在檢測…", "Checking…")
-                    } else {
-                        tr!("保存", "儲存", "Save")
-                    },
-                    Kind::Primary,
+            .when(self.show_save, |line| {
+                line.child(
+                    Button::new(
+                        "save-proxy",
+                        if busy {
+                            tr!("正在检测…", "正在檢測…", "Checking…")
+                        } else {
+                            tr!("保存", "儲存", "Save")
+                        },
+                        Kind::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.identifying.is_none() {
+                            this.save(window, cx);
+                        }
+                    })),
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.identifying.is_none() {
-                        this.save(window, cx);
-                    }
-                })),
-            );
+            });
         let chip = |id: &'static str, label: String, choice: Choice, cx: &mut Context<Self>| {
             let selected = self.choice == choice;
             widgets::chip(

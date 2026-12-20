@@ -1888,6 +1888,11 @@ impl Handle {
         if !task.can_set_proxy() {
             return Err(Error::InvalidInput(format!("{id}当前无法单独设置代理")));
         }
+        if proxy.is_some() && self.task_uses_multiplex_plugin(&task) {
+            return Err(Error::InvalidInput(
+                "该插件共享连接，不支持单独设置任务代理".to_owned(),
+            ));
+        }
         store::set_task_proxy(&tx, id, proxy.as_ref())?;
         task.proxy = crate::TaskProxy(proxy);
         // 全部探测失败时按原始输入重新探测。已有可选视频时保留选择，不重新发请求。
@@ -1916,11 +1921,7 @@ impl Handle {
         }
         self.shared.change(|tx| {
             let mut task = self.shared.stopped(tx, id)?;
-            let headerless = task.spec.torrent().is_some()
-                || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
-                || task.spec.cloud().is_some()
-                || intake::torrent_source(&task.spec.url);
-            if headerless {
+            if !task.can_edit_headers() {
                 return Err(Error::InvalidInput(format!("{id}没有请求头")));
             }
             if task.spec.web().is_some() {

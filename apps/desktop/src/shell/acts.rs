@@ -8,7 +8,7 @@ use gpui_kit::{
 use solen_app::{Action, Answer, PluginState, Status, TaskId};
 
 use super::Shell;
-use crate::stage::{Act, Rank};
+use crate::stage::{Act, MoreItem, Rank};
 use crate::tasks::{Amount, Row, folder, main_output, resume_label};
 use crate::widgets::{Button, CONTAINER_RADIUS, Kind, Size};
 use crate::{format, theme};
@@ -32,10 +32,12 @@ impl Shell {
             Act::Do(action, rank) => {
                 return self.action(row, *action, *rank, cx).into_any_element();
             }
-            Act::More(actions) => return self.more(row, actions.clone(), cx),
-            Act::DiskAccessMore { plugin, relaunch } => {
-                return self.disk_access_more(row, plugin.clone(), *relaunch, cx);
-            }
+            Act::More(items) => return self.more(row, items.clone(), cx),
+            Act::RetryDirectProxy => Button::new(
+                "retry-direct-proxy",
+                tr!("改用直连重试", "改用直接連線重試", "Retry directly"),
+                Kind::Secondary,
+            ),
             Act::LocateOutput => Button::new(
                 "locate-output",
                 tr!("定位文件…", "定位檔案…", "Locate file…"),
@@ -188,17 +190,26 @@ impl Shell {
                 },
             )
             .when(*primary, |button| button.size(Size::Large)),
-            Act::RecheckDiskAccess => Button::new(
+            Act::RecheckDiskAccess { primary } => Button::new(
                 "recheck-disk-access",
                 tr!("重新检查并继续", "重新檢查並繼續", "Check again & continue"),
-                Kind::Primary,
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
             )
-            .size(Size::Large),
-            Act::RelaunchForDiskAccess => Button::new(
+            .when(*primary, |button| button.size(Size::Large)),
+            Act::RelaunchForDiskAccess { primary } => Button::new(
                 "relaunch-disk-access",
                 tr!("重新打开 Solen", "重新開啟 Solen", "Reopen Solen"),
-                Kind::Secondary,
-            ),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .when(*primary, |button| button.size(Size::Large)),
             Act::SwitchToBuiltinLogin { rank } => Button::new(
                 "switch-builtin-login",
                 tr!(
@@ -234,6 +245,10 @@ impl Shell {
                 } else {
                     Some(id)
                 }
+            }
+            Act::RetryDirectProxy => {
+                self.more = None;
+                self.retry_direct_proxy(id, cx);
             }
             Act::RecheckOutput => self
                 .tasks
@@ -319,11 +334,11 @@ impl Shell {
                 self.more = None;
                 crate::disk_access::DiskAccessGuide::open_for_task(id, cx);
             }
-            Act::RecheckDiskAccess => {
+            Act::RecheckDiskAccess { .. } => {
                 self.more = None;
                 crate::disk_access::DiskAccessGuide::recheck_task(id, cx);
             }
-            Act::RelaunchForDiskAccess => {
+            Act::RelaunchForDiskAccess { .. } => {
                 self.more = None;
                 crate::disk_access::DiskAccessGuide::relaunch_for_task(id, cx);
             }
@@ -331,22 +346,102 @@ impl Shell {
                 self.more = None;
                 crate::disk_access::DiskAccessGuide::switch_task_to_login(id, cx);
             }
-            Act::DiskAccessMore { .. } => {
-                self.more = if self.more == Some(id) {
-                    None
-                } else {
-                    Some(id)
-                }
-            }
         }
         cx.notify();
     }
 
     /// 「更多」，点开时其余操作列在它上方。
-    fn more(&self, row: &Row, actions: Vec<Action>, cx: &Context<Self>) -> AnyElement {
+    fn more(&self, row: &Row, items: Vec<MoreItem>, cx: &Context<Self>) -> AnyElement {
         let id = row.task.id;
         let open = self.more == Some(id);
-        let toggle = Act::More(actions.clone());
+        let toggle = Act::More(items.clone());
+        let menu_items = items.into_iter().map(|item| match item {
+            MoreItem::Action(action) => {
+                self.action(row, action, Rank::Minor, cx).into_any_element()
+            }
+            MoreItem::EditTaskProxy => Button::new(
+                "more-task-proxy",
+                tr!("任务代理…", "任務代理…", "Task proxy…"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_task_proxy_panel(id, window, cx);
+            }))
+            .into_any_element(),
+            MoreItem::LocateOutput => Button::new(
+                "more-locate-output",
+                tr!("定位文件…", "定位檔案…", "Locate file…"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.more = None;
+                this.run(id, Act::LocateOutput, window, cx);
+            }))
+            .into_any_element(),
+            MoreItem::RecheckOutput => Button::new(
+                "more-recheck-output",
+                tr!(
+                    "重新检查原位置",
+                    "重新檢查原位置",
+                    "Check original location"
+                ),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.more = None;
+                this.run(id, Act::RecheckOutput, window, cx);
+            }))
+            .into_any_element(),
+            MoreItem::ViewPlugin {
+                id: plugin_id,
+                settings,
+            } => Button::new(
+                "more-plugin-settings",
+                if settings {
+                    tr!("打开插件设置", "開啟外掛設定", "Plugin settings")
+                } else {
+                    tr!("查看插件详情", "查看外掛詳情", "Plugin details")
+                },
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.more = None;
+                this.open_plugins_at(plugin_id.clone(), settings, window, cx);
+            }))
+            .into_any_element(),
+            MoreItem::OpenDiskAccessSettings => Button::new(
+                "more-open-disk-access",
+                tr!("打开系统设置", "開啟系統設定", "Open System Settings"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.run(
+                    id,
+                    Act::OpenDiskAccessSettings { primary: false },
+                    window,
+                    cx,
+                );
+            }))
+            .into_any_element(),
+            MoreItem::SwitchToBuiltinLogin => Button::new(
+                "more-builtin-login",
+                tr!(
+                    "改用内置网页登录",
+                    "改用內建網頁登入",
+                    "Sign in with built-in browser"
+                ),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.run(
+                    id,
+                    Act::SwitchToBuiltinLogin { rank: Rank::Minor },
+                    window,
+                    cx,
+                );
+            }))
+            .into_any_element(),
+        });
         div()
             .relative()
             .child(
@@ -372,104 +467,7 @@ impl Shell {
                         .bg(theme::bg())
                         .border_1()
                         .border_color(theme::outline())
-                        .children(
-                            actions
-                                .into_iter()
-                                .map(|action| self.action(row, action, Rank::Minor, cx)),
-                        ),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// macOS「完全磁盘访问权限」失败页（稿 D3）的「更多 ▾」弹出菜单：
-    /// 收纳「改用内置网页登录」、「打开插件设置」（如有）及需重开时的「重新打开 Solen」。
-    fn disk_access_more(
-        &self,
-        row: &Row,
-        plugin: Option<String>,
-        relaunch: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let id = row.task.id;
-        let open = self.more == Some(id);
-        let toggle = Act::DiskAccessMore {
-            plugin: plugin.clone(),
-            relaunch,
-        };
-        let mut items: Vec<AnyElement> = vec![
-            Button::new(
-                "more-builtin-login",
-                tr!(
-                    "改用内置网页登录",
-                    "改用內建網頁登入",
-                    "Sign in with built-in browser"
-                ),
-                Kind::Text,
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.run(
-                    id,
-                    Act::SwitchToBuiltinLogin { rank: Rank::Minor },
-                    window,
-                    cx,
-                );
-            }))
-            .into_any_element(),
-        ];
-        if let Some(plugin_id) = plugin {
-            items.push(
-                Button::new(
-                    "more-plugin-settings",
-                    tr!("打开插件设置", "開啟外掛設定", "Plugin settings"),
-                    Kind::Text,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.more = None;
-                    this.open_plugins_at(plugin_id.clone(), true, window, cx);
-                }))
-                .into_any_element(),
-            );
-        }
-        if relaunch {
-            items.push(
-                Button::new(
-                    "more-relaunch-solen",
-                    tr!("重新打开 Solen", "重新開啟 Solen", "Reopen Solen"),
-                    Kind::Text,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.run(id, Act::RelaunchForDiskAccess, window, cx);
-                }))
-                .into_any_element(),
-            );
-        }
-        div()
-            .relative()
-            .child(
-                Button::new("more", tr!("更多 ▾", "更多 ▾", "More ▾"), Kind::Text).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.run(id, toggle.clone(), window, cx)
-                    }),
-                ),
-            )
-            .when(open, |more| {
-                more.child(
-                    div()
-                        .id("more-actions")
-                        .occlude()
-                        .absolute()
-                        .right_0()
-                        .bottom(px(44.))
-                        .p(px(8.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .rounded(px(CONTAINER_RADIUS))
-                        .bg(theme::bg())
-                        .border_1()
-                        .border_color(theme::outline())
-                        .children(items),
+                        .children(menu_items),
                 )
             })
             .into_any_element()

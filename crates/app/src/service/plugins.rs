@@ -3308,6 +3308,38 @@ impl Handle {
         self.shared.plugins.can_install_for_task(id)
     }
 
+    /// 任务所关联的插件此刻是否以 `multiplex` 常驻共享进程运行（共享全局代理，不支持单任务指定出口）。
+    pub fn task_uses_multiplex_plugin(&self, task: &crate::Task) -> bool {
+        let plugins = &self.shared.plugins;
+        let registry = lock(&plugins.registry);
+        if let Some(web) = task.spec.web() {
+            return registry
+                .entries
+                .get(&web.plugin)
+                .and_then(|entry| entry.runner.as_ref())
+                .is_some_and(|runner| runner.is_multiplex());
+        }
+        if task.spec.pending().is_some() {
+            if let Ok(ClaimDecision::Plugin(id)) = registry.claims.lookup_sync(&task.spec.url) {
+                return registry
+                    .entries
+                    .get(&id)
+                    .and_then(|entry| entry.runner.as_ref())
+                    .is_some_and(|runner| runner.is_multiplex());
+            }
+            let (installed, _) = registry.claims.matching_plugins_sync(&task.spec.url);
+            return !installed.is_empty()
+                && installed.iter().all(|id| {
+                    registry
+                        .entries
+                        .get(id)
+                        .and_then(|entry| entry.runner.as_ref())
+                        .is_some_and(|runner| runner.is_multiplex())
+                });
+        }
+        false
+    }
+
     /// 网址 `url` 有插件认领、不是 DRM（不起进程）：已启用的插件的认领，或手里已有的各仓库索引里没装的插件的（不为它去
     /// 取索引）。给剪贴板的提示用。
     pub fn is_claimed(&self, url: &Url) -> bool {

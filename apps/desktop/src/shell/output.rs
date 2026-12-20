@@ -134,19 +134,24 @@ impl Shell {
             let events = cx.subscribe_in(
                 &input,
                 window,
-                move |this: &mut Self, input, event: &InputEvent, window, cx| {
-                    if !matches!(event, InputEvent::Change) {
-                        return;
+                move |this: &mut Self, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        if this.outputs.get(&id).is_some_and(|d| d.ready()) {
+                            this.request_start(id, window, cx);
+                        }
                     }
-                    let Some(draft) = this.outputs.get_mut(&id) else {
-                        return;
-                    };
-                    let value = input.read(cx).value().to_string();
-                    let name = (draft.initial.as_ref() != Some(&value)).then_some(value);
-                    if draft.name != name {
-                        draft.name = name;
-                        this.check_output(id, false, window, cx);
+                    InputEvent::Change => {
+                        let Some(draft) = this.outputs.get_mut(&id) else {
+                            return;
+                        };
+                        let value = input.read(cx).value().to_string();
+                        let name = (draft.initial.as_ref() != Some(&value)).then_some(value);
+                        if draft.name != name {
+                            draft.name = name;
+                            this.check_output(id, false, window, cx);
+                        }
                     }
+                    InputEvent::Focus | InputEvent::Blur => {}
                 },
             );
             self.outputs.insert(
@@ -441,13 +446,6 @@ impl Shell {
                 col.child(widgets::note(warning, true))
             })
             .child(div().pl(px(92.)).child(info))
-            .when(matches!(d.result, Some(Err(_))) || matches!(d.free, Some(Err(_))), |col| {
-                col.child(
-                    Button::new("retry-preview", tr!("重新检查", "重新檢查", "Check again"), Kind::Text)
-                        .size(Size::Small)
-                        .on_click(cx.listener(move |this, _, window, cx| this.check_output(id, false, window, cx)))
-                )
-            })
             .when_some(d.free.as_ref(), |col, free| {
                 let note = match free {
                     Ok(n) => {
@@ -465,5 +463,23 @@ impl Shell {
                 };
                 col.child(div().pl(px(92.)).child(note))
             })
+            .when(
+                matches!(d.result, Some(Err(_))) || matches!(d.free, Some(Err(_))),
+                |col| {
+                    col.child(
+                        div().pl(px(92.)).child(
+                            Button::new(
+                                "retry-preview",
+                                tr!("重新检查", "重新檢查", "Check again"),
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.check_output(id, false, window, cx)
+                            })),
+                        ),
+                    )
+                },
+            )
     }
 }
