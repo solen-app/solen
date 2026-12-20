@@ -1751,8 +1751,8 @@ impl Shared {
             lock(&self.offers).insert(id, asked);
             offer
         });
-        self.announce_in(&mut store, id, ending, offer, Vec::new(), saved);
         drop(guard);
+        self.announce_in(&mut store, id, ending, offer, Vec::new(), saved);
     }
 
     /// 任务 `id` 在运行表里的登记还是 `guard` 的那一次（没被另一轮或下载顶掉）。

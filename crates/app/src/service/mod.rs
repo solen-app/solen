@@ -92,6 +92,86 @@ const DHT_FIRST_SAVE: Duration = Duration::from_secs(60);
 const DHT_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// 手动「检测网络」遇公共 tracker 列表尚未拉取时，本次按需拉取最多等待多久（留足时间给后续 UDP 探测）。
 const NETWORK_PUBLIC_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// BT 任务持续 `0 peers` 或极低速（低于此阈值）超过 [`TORRENT_STALL_YIELD_AFTER`] 后自动让出并发槽位，
+/// 转入后台低占探测态，避免冷门磁力/种子堵死排队中的 HTTP 与视频下载。
+const TORRENT_STALL_RATE_BPS: u64 = 10 * 1024;
+const TORRENT_STALL_YIELD_AFTER: Duration = Duration::from_secs(20);
+/// 后台让槽中的 BT 任务连续多少次进度采样恢复有效传输后，尝试重新纳管并发槽位。
+const TORRENT_RECOVER_TICKS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TorrentSlotAction {
+    None,
+    Yield,
+    Reclaim,
+}
+
+/// 运行中 BT 任务的停滞让槽与恢复纳管状态机。
+#[derive(Debug)]
+struct TorrentSlotTracker {
+    yield_after: Duration,
+    stalled_since: Option<Instant>,
+    recover_ticks: u32,
+}
+
+impl TorrentSlotTracker {
+    fn new(yield_after: Duration) -> Self {
+        Self {
+            yield_after,
+            stalled_since: None,
+            recover_ticks: 0,
+        }
+    }
+
+    fn update(
+        &mut self,
+        progress: &TorrentProgress,
+        occupies_slot: bool,
+        now: Instant,
+    ) -> TorrentSlotAction {
+        match progress.phase {
+            crate::TorrentPhase::Seeding | crate::TorrentPhase::Finishing => {
+                self.stalled_since = None;
+                self.recover_ticks = 0;
+                if occupies_slot {
+                    TorrentSlotAction::Yield
+                } else {
+                    TorrentSlotAction::None
+                }
+            }
+            crate::TorrentPhase::Checking { .. } => {
+                self.stalled_since = None;
+                self.recover_ticks = 0;
+                TorrentSlotAction::None
+            }
+            crate::TorrentPhase::Downloading => {
+                let stalled =
+                    progress.peers == 0 || progress.download_rate < TORRENT_STALL_RATE_BPS;
+                if stalled {
+                    self.recover_ticks = 0;
+                    if occupies_slot {
+                        let since = *self.stalled_since.get_or_insert(now);
+                        if now.saturating_duration_since(since) >= self.yield_after {
+                            self.stalled_since = None;
+                            return TorrentSlotAction::Yield;
+                        }
+                    }
+                    TorrentSlotAction::None
+                } else {
+                    self.stalled_since = None;
+                    if !occupies_slot {
+                        self.recover_ticks += 1;
+                        if self.recover_ticks >= TORRENT_RECOVER_TICKS {
+                            self.recover_ticks = 0;
+                            return TorrentSlotAction::Reclaim;
+                        }
+                    }
+                    TorrentSlotAction::None
+                }
+            }
+        }
+    }
+}
 
 /// 正在下载的更新（[`Handle::download_update`]）。
 pub struct UpdateDownload {
@@ -3985,8 +4065,10 @@ impl Shared {
         let (speed_tx, speed_rx) = watch::channel(initial_limit);
         let events = self.events.clone();
         let speed = self.speed.clone();
+        let shared = self.clone();
         let (info_hash, folder) = (spec.info_hash.clone(), torrent_folder(spec));
         let seeding = self.seeding.subscribe();
+        let mut slot_tracker = TorrentSlotTracker::new(TORRENT_STALL_YIELD_AFTER);
         let work = Box::pin({
             let cancel = cancel.clone();
             async move {
@@ -4002,6 +4084,18 @@ impl Shared {
                     },
                     |progress| {
                         speed.set_bt_rate(id, progress.download_rate);
+                        let occupies = lock(&shared.running)
+                            .get(&id)
+                            .is_some_and(|r| r.occupies_slot);
+                        match slot_tracker.update(&progress, occupies, Instant::now()) {
+                            TorrentSlotAction::None => {}
+                            TorrentSlotAction::Yield => {
+                                shared.yield_torrent_slot(id);
+                            }
+                            TorrentSlotAction::Reclaim => {
+                                shared.reclaim_torrent_slot(id);
+                            }
+                        }
                         events.send(Event::TorrentProgress {
                             id,
                             progress: Box::new(progress),
@@ -4026,6 +4120,47 @@ impl Shared {
             .values()
             .filter(|running| running.occupies_slot)
             .count()
+    }
+
+    /// 停滞或进入做种的 BT 任务主动让出并发槽位，保留其后台低占运行并立即唤醒排队中的其他任务。
+    fn yield_torrent_slot(self: &Arc<Self>, id: TaskId) {
+        let yielded = {
+            let mut running = lock(&self.running);
+            if let Some(entry) = running.get_mut(&id)
+                && entry.occupies_slot
+            {
+                entry.occupies_slot = false;
+                true
+            } else {
+                false
+            }
+        };
+        if yielded {
+            let shared = self.clone();
+            self.tracker.spawn(async move {
+                shared.drain_queue();
+            });
+        }
+    }
+
+    /// 后台让槽中的 BT 任务恢复有效传输后，若当前仍有空闲并发槽位则平滑重新纳管。
+    fn reclaim_torrent_slot(&self, id: TaskId) {
+        let mut store = lock(&self.store);
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let max = match store.transaction().and_then(|tx| store::settings(&tx)) {
+            Ok(settings) => usize::from(settings.max_concurrent),
+            Err(_) => return,
+        };
+        let mut running = lock(&self.running);
+        let active = running.values().filter(|r| r.occupies_slot).count();
+        if active < max
+            && let Some(entry) = running.get_mut(&id)
+            && !entry.occupies_slot
+        {
+            entry.occupies_slot = true;
+        }
     }
 
     /// 云离线任务结束网盘轮询、进入本地取回前申请一个「同时下载数」并发名额。
@@ -4361,8 +4496,9 @@ impl Shared {
             } else {
                 None
             };
-            self.announce_in(&mut store, id, ending, None, leftovers, saved);
+            // 先在 store 锁内撤除 running 登记再广播结束事件，确保收到 Ended 或读到终态后立即 resume 绝不撞 Running(id)
             drop(guard);
+            self.announce_in(&mut store, id, ending, None, leftovers, saved);
             done_task
         };
         self.speed.notify();
@@ -4800,29 +4936,33 @@ impl Shared {
                 ..Ending::of(status)
             };
             guard.stamp(&mut ending);
-            let saved = shared.save_in(&mut lock(&shared.store), id, &ending);
-            // 登记还在：删目录的这一段里任务不能继续、放弃要等、移除不收
-            if saved.is_ok() && ending.status == Status::Done {
-                shared
-                    .clean_web_plugin_artifacts(&plugin_id, plugin_account.as_deref(), id)
-                    .await;
-                if let Some(work_dir) = work_dir
-                    && let Err(error) = web_task::remove_work_dir(&work_dir).await
-                {
-                    // 输出已写好，留下的目录不影响结果
-                    shared.events.send(Event::Orphaned {
-                        paths: vec![work_dir],
-                        reason: error.to_string(),
-                    });
+            let done_task = if ending.status == Status::Done {
+                // 完成分支保持先写库再清理，仅在落库成功后删暂存与 work_dir，守住 PLACING 崩溃恢复契约。
+                let saved = shared.save_in(&mut lock(&shared.store), id, &ending);
+                if saved.is_ok() {
+                    shared
+                        .clean_web_plugin_artifacts(&plugin_id, plugin_account.as_deref(), id)
+                        .await;
+                    if let Some(work_dir) = work_dir
+                        && let Err(error) = web_task::remove_work_dir(&work_dir).await
+                    {
+                        // 输出已写好，留下的目录不影响结果
+                        shared.events.send(Event::Orphaned {
+                            paths: vec![work_dir],
+                            reason: error.to_string(),
+                        });
+                    }
                 }
-            }
-            let done_task = {
                 let mut store = lock(&shared.store);
-                let done_task = if ending.status == Status::Done {
-                    saved.as_ref().ok().cloned()
-                } else {
-                    None
-                };
+                let done_task = saved.as_ref().ok().cloned();
+                drop(guard);
+                shared.announce_in(&mut store, id, ending, None, leftovers, saved);
+                done_task
+            } else {
+                // 非 Done（Failed / Paused / Waiting）无需异步清理，在单一 store 锁内原子完成落库、撤登记与广播，
+                // 彻底消除 Failed 落库后到 drop(guard) 之间的 Running(TaskId) 竞态窗口。
+                let mut store = lock(&shared.store);
+                let saved = shared.save_in(&mut store, id, &ending);
                 let offer = account_wait.map(|wait| {
                     let offer =
                         prepare::Offer::AccountRequired(shared.build_account_offer(&wait, None));
@@ -4830,9 +4970,9 @@ impl Shared {
                         .insert(id, prepare::Asked::account_required(offer.clone(), wait));
                     offer
                 });
-                shared.announce_in(&mut store, id, ending, offer, leftovers, saved);
                 drop(guard);
-                done_task
+                shared.announce_in(&mut store, id, ending, offer, leftovers, saved);
+                None
             };
             shared.speed.notify();
             shared.drain_queue();
@@ -5426,7 +5566,86 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_ascii_suffix_ignore_case;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        TORRENT_STALL_RATE_BPS, TorrentSlotAction, TorrentSlotTracker,
+        strip_ascii_suffix_ignore_case,
+    };
+    use crate::{TorrentPhase, TorrentProgress};
+
+    fn sample_progress(phase: TorrentPhase, peers: u32, download_rate: u64) -> TorrentProgress {
+        TorrentProgress {
+            phase,
+            wanted: 1000,
+            done: 0,
+            received: 0,
+            uploaded: 0,
+            seeding_seconds: 0,
+            download_rate,
+            upload_rate: 0,
+            peers,
+            seeds: 0,
+            pieces: 10,
+            reachable: 10,
+            scarce: false,
+            tracker_error: None,
+            proxy_problem: None,
+        }
+    }
+
+    #[test]
+    fn torrent_slot_tracker_yields_when_stalled_or_seeding_and_reclaims_on_recovery() {
+        let mut tracker = TorrentSlotTracker::new(Duration::from_secs(20));
+        let t0 = Instant::now();
+        let zero_peers = sample_progress(TorrentPhase::Downloading, 0, 0);
+        let slow = sample_progress(TorrentPhase::Downloading, 2, TORRENT_STALL_RATE_BPS - 1);
+        let fast = sample_progress(TorrentPhase::Downloading, 2, TORRENT_STALL_RATE_BPS);
+        let checking = sample_progress(TorrentPhase::Checking { progress: 0.5 }, 0, 0);
+        let seeding = sample_progress(TorrentPhase::Seeding, 3, 0);
+
+        // 刚开始 0 peers 不立即让槽；未满 20s 时继续等待
+        assert_eq!(
+            tracker.update(&zero_peers, true, t0),
+            TorrentSlotAction::None
+        );
+        assert_eq!(
+            tracker.update(&slow, true, t0 + Duration::from_secs(19)),
+            TorrentSlotAction::None
+        );
+        // 校验本地文件期间重置停滞计时
+        assert_eq!(
+            tracker.update(&checking, true, t0 + Duration::from_secs(20)),
+            TorrentSlotAction::None
+        );
+        assert_eq!(
+            tracker.update(&zero_peers, true, t0 + Duration::from_secs(21)),
+            TorrentSlotAction::None
+        );
+        // 连续停滞达到 20s 后自动让槽
+        assert_eq!(
+            tracker.update(&zero_peers, true, t0 + Duration::from_secs(41)),
+            TorrentSlotAction::Yield
+        );
+        // 恢复有效下载速率连续 2 次 tick 后重新纳管槽位
+        assert_eq!(
+            tracker.update(&fast, false, t0 + Duration::from_secs(42)),
+            TorrentSlotAction::None
+        );
+        assert_eq!(
+            tracker.update(&fast, false, t0 + Duration::from_secs(43)),
+            TorrentSlotAction::Reclaim
+        );
+        // 进入做种立即让槽
+        assert_eq!(
+            tracker.update(&seeding, true, t0 + Duration::from_secs(44)),
+            TorrentSlotAction::Yield
+        );
+        assert_eq!(
+            tracker.update(&seeding, false, t0 + Duration::from_secs(45)),
+            TorrentSlotAction::None
+        );
+    }
 
     #[test]
     fn strip_ascii_suffix_handles_multibyte_utf8_without_panicking() {
