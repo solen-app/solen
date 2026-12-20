@@ -1578,6 +1578,89 @@ pub struct Store {
     _lock: Option<LockFile>,
 }
 
+/// 跨版本写迁移前在同目录最多滚动保留多少个旧结构版本备份（`tasks.sqlite.bak-v<旧版>`）。
+const MAX_MIGRATION_BACKUPS: usize = 2;
+
+/// 构造 `db_path` 对应旧结构版本 `version` 的备份路径（`<文件名>.bak-v<version>`）。
+fn backup_file_path(db_path: &Path, version: usize) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(format!(".bak-v{version}"));
+    PathBuf::from(name)
+}
+
+/// 扫描 `db_path` 同目录下所有符合 `<文件名>.bak-v<正整数>` 的迁移备份，按版本号降序返回。
+fn list_migration_backups(db_path: &Path) -> Vec<(usize, PathBuf)> {
+    let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let Some(base) = db_path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{base}.bak-v");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(usize, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            let rest = text.strip_prefix(&prefix)?;
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let ver = rest.parse::<usize>().ok().filter(|&v| v > 0)?;
+            Some((ver, entry.path()))
+        })
+        .collect();
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found
+}
+
+/// 在开启任何写迁移事务之前，使用 SQLite 原生 `VACUUM INTO` 将当前库原子备份到 `<db_path>.bak-v<version>`。
+/// 备份文件收紧为仅当前用户可读写并 `sync_all` 后再原子落位；任何失败均清理半成品 `.tmp` 并中止迁移。
+fn backup_before_migration(
+    conn: &Connection,
+    db_path: &Path,
+    version: usize,
+) -> Result<PathBuf, Error> {
+    let bak_path = backup_file_path(db_path, version);
+    let mut tmp_name = bak_path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_name);
+    if tmp_path.exists() {
+        std::fs::remove_file(&tmp_path).map_err(io(crate::IoAction::Delete, &tmp_path))?;
+    }
+    let tmp_str = tmp_path.to_str().ok_or_else(|| {
+        Error::InvalidInput(format!("备份路径不是有效 UTF-8：{}", tmp_path.display()))
+    })?;
+    let write_res: Result<(), Error> = (|| {
+        conn.execute("VACUUM INTO ?1", [tmp_str])?;
+        restrict_to_owner(&tmp_path)?;
+        File::open(&tmp_path)
+            .and_then(|f| f.sync_all())
+            .map_err(io(crate::IoAction::Create, &tmp_path))?;
+        #[cfg(windows)]
+        if bak_path.exists() {
+            std::fs::remove_file(&bak_path).map_err(io(crate::IoAction::Delete, &bak_path))?;
+        }
+        std::fs::rename(&tmp_path, &bak_path).map_err(io(crate::IoAction::Create, &bak_path))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(bak_path)
+}
+
+/// 迁移提交成功后，滚动清理超出 `keep` 个槽位的更旧 `.bak-v*` 备份文件。
+fn prune_old_backups(db_path: &Path, keep: usize) {
+    for (_, old_path) in list_migration_backups(db_path).into_iter().skip(keep) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
 impl Store {
     /// 打开（不存在时新建）`path` 处的存储并迁移到当前版本；所在目录不存在时创建。Unix 上文件只有本人可读写：
     /// 里面明文存着请求头。版本比本应用认识的新时报 [`Error::Corrupt`]（用新版本的应用打开过）。同一份存储同时只能
@@ -1652,17 +1735,41 @@ impl Store {
     }
 
     fn migrate(&mut self, confirm: bool) -> Result<(), Error> {
+        self.migrate_with(&MIGRATIONS, confirm)
+    }
+
+    fn migrate_with(&mut self, migrations: &[Migration], confirm: bool) -> Result<(), Error> {
+        let raw_version: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let version = usize::try_from(raw_version)
+            .map_err(|_| Error::Corrupt(format!("表结构版本 {raw_version} 不是非负数")))?;
+        if version > migrations.len() {
+            let restore_backup = self.path.as_deref().and_then(|db_path| {
+                list_migration_backups(db_path)
+                    .into_iter()
+                    .find(|(v, _)| *v <= migrations.len())
+                    .map(|(_, path)| path)
+            });
+            return Err(Error::NewerSchema {
+                found: version,
+                supported: migrations.len(),
+                path: self.path.clone(),
+                restore_backup,
+            });
+        }
+        let upgrading_existing = version > 0 && version < migrations.len();
+        if upgrading_existing && let Some(db_path) = self.path.as_deref() {
+            backup_before_migration(&self.conn, db_path, version)?;
+        }
         let tx = self.conn.transaction()?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let version = usize::try_from(version)
-            .map_err(|_| Error::Corrupt(format!("表结构版本 {version} 不是非负数")))?;
-        if version > MIGRATIONS.len() {
+        let tx_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if tx_version != raw_version {
             return Err(Error::Corrupt(format!(
-                "表结构版本 {version} 比本应用认识的 {} 新",
-                MIGRATIONS.len()
+                "表结构版本在迁移前发生变化：{raw_version} -> {tx_version}"
             )));
         }
-        for migration in &MIGRATIONS[version..] {
+        for migration in &migrations[version..] {
             migration(&tx)?;
         }
         if version == 0 {
@@ -1671,8 +1778,11 @@ impl Store {
         if version == 0 && confirm {
             set_confirm_before_start(&tx, true)?;
         }
-        tx.pragma_update(None, "user_version", schema_version(MIGRATIONS.len()))?;
+        tx.pragma_update(None, "user_version", schema_version(migrations.len()))?;
         tx.commit()?;
+        if upgrading_existing && let Some(db_path) = self.path.as_deref() {
+            prune_old_backups(db_path, MAX_MIGRATION_BACKUPS);
+        }
         Ok(())
     }
 }
@@ -6099,7 +6209,145 @@ mod tests {
             .unwrap()
             .pragma_update(None, "user_version", schema_version(MIGRATIONS.len() + 1))
             .unwrap();
-        assert!(matches!(Store::open(&path), Err(Error::Corrupt(_))));
+        let Err(err) = Store::open(&path) else {
+            panic!("预期更高版本库被拒绝");
+        };
+        assert!(
+            matches!(
+                err,
+                Error::NewerSchema {
+                    found,
+                    supported,
+                    restore_backup: None,
+                    ..
+                } if found == MIGRATIONS.len() + 1 && supported == MIGRATIONS.len()
+            ),
+            "{err:?}"
+        );
+        // 若同目录存在兼容的迁移前备份，错误中应附带准确备份路径与恢复指引
+        let compat_bak = backup_file_path(&path, MIGRATIONS.len());
+        std::fs::write(&compat_bak, b"dummy").unwrap();
+        let Err(err_with_bak) = Store::open(&path) else {
+            panic!("预期更高版本库被拒绝");
+        };
+        assert!(
+            matches!(
+                &err_with_bak,
+                Error::NewerSchema {
+                    restore_backup: Some(bak),
+                    ..
+                } if bak == &compat_bak
+            ),
+            "{err_with_bak:?}"
+        );
+        assert!(err_with_bak.to_string().contains("tasks.sqlite.bak-v"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cross_version_migration_creates_owner_only_backup_and_rolls_latest_two() {
+        let dir = scratch("migration-backup-roll");
+        let path = dir.join("tasks.sqlite");
+        // 用户手工命名的备份文件不应被滚动清理误删
+        let manual_bak = dir.join("tasks.sqlite.bak-manual");
+        std::fs::write(&manual_bak, b"keep-me").unwrap();
+
+        // 先建立 v1 旧库并写入一条任务
+        version_1(&path, &[("老视频", "paused", "/tmp/old.mp4")]);
+
+        // 分段升级：v1 -> v5（生成 bak-v1）
+        {
+            let mut store = Store {
+                conn: Connection::open(&path).unwrap(),
+                path: Some(path.clone()),
+                _lock: None,
+            };
+            store.migrate_with(&MIGRATIONS[..5], false).unwrap();
+        }
+        let bak_v1 = backup_file_path(&path, 1);
+        assert!(bak_v1.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&bak_v1).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // 验证 bak-v1 是完整的 v1 SQLite 快照且保留原任务数据
+        {
+            let bak_conn = Connection::open(&bak_v1).unwrap();
+            let ver: i64 = bak_conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(ver, 1);
+            let title: String = bak_conn
+                .query_row("SELECT title FROM task LIMIT 1", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(title, "老视频");
+        }
+
+        // 继续升级：v5 -> v10（生成 bak-v5，保留 bak-v1 和 bak-v5）
+        {
+            let mut store = Store {
+                conn: Connection::open(&path).unwrap(),
+                path: Some(path.clone()),
+                _lock: None,
+            };
+            store.migrate_with(&MIGRATIONS[..10], false).unwrap();
+        }
+        let bak_v5 = backup_file_path(&path, 5);
+        assert!(bak_v1.is_file());
+        assert!(bak_v5.is_file());
+
+        // 再升级到当前最新版本（生成 bak-v10，自动淘汰最老的 bak-v1，仅保留 bak-v5 与 bak-v10）
+        drop(Store::open(&path).unwrap());
+        let bak_v10 = backup_file_path(&path, 10);
+        assert!(!bak_v1.exists(), "应只保留最近 2 个旧版本备份");
+        assert!(bak_v5.is_file());
+        assert!(bak_v10.is_file());
+        assert!(manual_bak.is_file(), "非自动命名备份不得被误删");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_and_preserves_backup_and_older_slots() {
+        let dir = scratch("migration-backup-fail");
+        let path = dir.join("tasks.sqlite");
+        version_1(&path, &[("回滚测试", "paused", "/tmp/rb.mp4")]);
+
+        // 预先准备两份旧版占位备份（如模拟已满 2 个槽位，本次失败绝不提前淘汰旧槽位）
+        let older_a = backup_file_path(&path, 2);
+        let older_b = backup_file_path(&path, 3);
+        std::fs::write(&older_a, b"a").unwrap();
+        std::fs::write(&older_b, b"b").unwrap();
+
+        fn failing_step(_tx: &Transaction<'_>) -> Result<(), Error> {
+            Err(Error::Corrupt("模拟迁移失败".to_owned()))
+        }
+        let mut migrations: Vec<Migration> = MIGRATIONS[..2].to_vec();
+        migrations.push(failing_step);
+
+        {
+            let mut store = Store {
+                conn: Connection::open(&path).unwrap(),
+                path: Some(path.clone()),
+                _lock: None,
+            };
+            let err = store.migrate_with(&migrations, false).unwrap_err();
+            assert!(matches!(err, Error::Corrupt(_)));
+        }
+        // 原库 user_version 仍为 1（事务已完整回滚），新备份 bak-v1 与原有备份均完好
+        let conn = Connection::open(&path).unwrap();
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+        assert!(backup_file_path(&path, 1).is_file());
+        assert!(older_a.is_file());
+        assert!(older_b.is_file());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
