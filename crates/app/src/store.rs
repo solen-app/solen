@@ -1603,10 +1603,14 @@ fn list_migration_backups(db_path: &Path) -> Vec<(usize, PathBuf)> {
     let mut found: Vec<(usize, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
+            if !entry.file_type().ok().is_some_and(|ft| ft.is_file()) {
+                return None;
+            }
             let name = entry.file_name();
             let text = name.to_str()?;
             let rest = text.strip_prefix(&prefix)?;
-            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             let ver = rest.parse::<usize>().ok().filter(|&v| v > 0)?;
@@ -1637,13 +1641,11 @@ fn backup_before_migration(
     let write_res: Result<(), Error> = (|| {
         conn.execute("VACUUM INTO ?1", [tmp_str])?;
         restrict_to_owner(&tmp_path)?;
-        File::open(&tmp_path)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)
             .and_then(|f| f.sync_all())
             .map_err(io(crate::IoAction::Create, &tmp_path))?;
-        #[cfg(windows)]
-        if bak_path.exists() {
-            std::fs::remove_file(&bak_path).map_err(io(crate::IoAction::Delete, &bak_path))?;
-        }
         std::fs::rename(&tmp_path, &bak_path).map_err(io(crate::IoAction::Create, &bak_path))?;
         Ok(())
     })();
@@ -1663,7 +1665,7 @@ fn prune_old_backups(db_path: &Path, keep: usize) {
 
 impl Store {
     /// 打开（不存在时新建）`path` 处的存储并迁移到当前版本；所在目录不存在时创建。Unix 上文件只有本人可读写：
-    /// 里面明文存着请求头。版本比本应用认识的新时报 [`Error::Corrupt`]（用新版本的应用打开过）。同一份存储同时只能
+    /// 里面明文存着请求头。版本比本应用认识的新时报 [`Error::NewerSchema`]（用新版本的应用打开过）。同一份存储同时只能
     /// 被一个进程打开：先对同目录的 `<文件名>.lock` 加排他锁，已被别的进程锁着时报 [`Error::InUse`]；锁随存储释放，
     /// 进程退出时由系统释放。
     pub fn open(path: &Path) -> Result<Store, Error> {
