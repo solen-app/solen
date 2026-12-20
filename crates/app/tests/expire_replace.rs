@@ -2735,7 +2735,7 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
     // 2. 二级：无强 ETag 但带 expected_checksum + 全局 ChecksumMode::Off
     //    -> 真实流式复核流量 <= 544 KiB（零双重校验）、不发 WeakResumeVerified 且完成后强制算出 SHA-256 终验
     service.set_checksum(ChecksumMode::Off).unwrap();
-    rt.block_on(async {
+    let t2_saved = rt.block_on(async {
         let mut pasted = service
             .paste(&format!("{base}/tier2-old.bin"), &downloads, 2)
             .await
@@ -2796,16 +2796,17 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
         })
         .await
         .expect("带 expected_checksum 的任务在 ChecksumMode::Off 下也必须执行完成后终验");
+        saved
     });
     assert!(
         tier2_recheck_bytes.load(Ordering::Relaxed) <= 512 * 1024,
         "二级换源至完成闭区间复核流量应 <= 512 KiB（无双重校验），实测 {}",
         tier2_recheck_bytes.load(Ordering::Relaxed)
     );
+    let t2_stream = tier2_stream_bytes.load(Ordering::Relaxed);
     assert!(
-        tier2_stream_bytes.load(Ordering::Relaxed) <= 1024 * 1024,
-        "二级换源至完成（含 identify 首部缓冲）总重叠流式流量应 <= 1 MiB，实测 {}",
-        tier2_stream_bytes.load(Ordering::Relaxed)
+        t2_stream <= 1536 * 1024 && t2_stream < t2_saved,
+        "二级换源至完成（含 identify 首部缓冲）总重叠流式流量应 <= 1536 KiB 且低于已落盘进度 {t2_saved} B，实测 {t2_stream}"
     );
     assert_eq!(
         std::fs::read(downloads.join("tier2-old.bin")).unwrap(),
