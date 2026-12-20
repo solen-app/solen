@@ -491,7 +491,6 @@ impl Shared {
                 suggested_filename,
                 incognito: record.is_ephemeral,
                 proxy: task.proxy,
-                force_auto_number: true,
                 plugin_account: inherited_account,
                 redownload_preset: Some(preset),
             },

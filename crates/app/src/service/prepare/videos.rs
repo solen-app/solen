@@ -110,7 +110,6 @@ impl super::super::Handle {
                         suggested_filename: None,
                         incognito: page.incognito,
                         proxy: Default::default(),
-                        force_auto_number: false,
                         plugin_account: None,
                         redownload_preset: None,
                     },

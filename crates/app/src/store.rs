@@ -156,14 +156,6 @@ pub(crate) fn restore_video_selection(tx: &Transaction<'_>) -> Result<Vec<TaskId
         .collect::<Result<_, _>>()?)
 }
 
-pub(crate) fn reselect_page(tx: &Transaction<'_>, id: TaskId) -> Result<bool, Error> {
-    Ok(tx.query_row(
-        "SELECT reselect_video AND browser_videos IS NULL FROM task WHERE id = ?1",
-        [id.0],
-        |row| row.get(0),
-    )?)
-}
-
 /// 第 25 版：NULL 时任务每次开始都读取应用代理。保留升级用户的应用设置。
 fn add_task_proxy(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(

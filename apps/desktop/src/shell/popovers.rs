@@ -745,23 +745,6 @@ impl Shell {
                             .when(selected, |el| el.child("✓"))
                     }),
             )
-            .child(div().h(px(1.)).bg(theme::rule()))
-            .child(
-                Button::new(
-                    "row-density",
-                    if self.list.read(cx).compact() {
-                        tr!("标准行距", "標準行距", "Roomy rows")
-                    } else {
-                        tr!("紧凑行距", "緊湊行距", "Compact rows")
-                    },
-                    Kind::Text,
-                )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.list.update(cx, |list, cx| list.toggle_compact(cx));
-                    this.close_popover(cx);
-                })),
-            )
     }
 
     fn render_multi_more_card(&self, cx: &Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {

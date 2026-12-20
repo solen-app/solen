@@ -285,6 +285,14 @@ impl PluginsView {
                 drop(service.cancel_plugin_login(&pid, None));
             }
         });
+        let default_tab = if target.is_none() && !installed.is_empty() {
+            ViewTab::Installed
+        } else {
+            ViewTab::Repo
+        };
+        let default_selected = (target.is_none() && default_tab == ViewTab::Installed)
+            .then(|| installed.first().map(|p| p.id.clone()))
+            .flatten();
         let mut view = PluginsView {
             tasks,
             host_compat,
@@ -292,7 +300,7 @@ impl PluginsView {
             sites,
             repos,
             index: IndexState::Loading,
-            tab: ViewTab::Repo,
+            tab: default_tab,
             repo_filter: None,
             category: Category::All,
             search,
@@ -325,6 +333,8 @@ impl PluginsView {
         };
         if let Some(target) = target {
             view.select_plugin(target, window, cx);
+        } else if let Some(first_id) = default_selected {
+            view.pick_selected(first_id, None, window, cx);
         }
         view.load_index(false, window, cx);
         view
@@ -346,6 +356,22 @@ impl PluginsView {
         self.focus_settings_for = target.settings.then(|| target.id.clone());
         self.single_viewing = true;
         self.pick_selected(target.id, None, window, cx);
+    }
+
+    /// 直接定位到已安装插件并启动其浏览流（供首页新建舞台的插件快捷入口直达）。
+    pub fn start_plugin_browse(
+        &mut self,
+        plugin_id: String,
+        entry_key: String,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab = ViewTab::Installed;
+        self.focus_settings_for = None;
+        self.single_viewing = true;
+        self.pick_selected(plugin_id.clone(), None, window, cx);
+        self.start_browse_flow(plugin_id, entry_key, label, window, cx);
     }
 
     /// 如果插件页上盖着确认面板、外部安装面板或正在进行详情内交互流，则先关闭/取消它并返回 true；否则返回 false 交由主窗口关闭插件页。

@@ -81,6 +81,8 @@ pub struct ClipboardMonitor {
     last_auto_submitted: Option<(String, Instant)>,
     /// 最近一次自动提交后未手动确认的摘要。超过 3 秒后首次手动提交相同内容仍去重。
     unacknowledged_auto_digest: Option<String>,
+    /// 上次轮询是否处于输入态：退出输入态时推进基线，避免关闭任意输入框的瞬间误建单。
+    was_consumed_by_input: bool,
 }
 
 impl ClipboardMonitor {
@@ -98,6 +100,7 @@ impl ClipboardMonitor {
         self.last_seen_digest = current_text.and_then(text_digest);
         self.suggested_page = false;
         self.unacknowledged_auto_digest = None;
+        self.was_consumed_by_input = false;
     }
 
     /// 关闭剪贴板监听并清空基线。
@@ -107,6 +110,7 @@ impl ClipboardMonitor {
         self.suggested_page = false;
         self.last_auto_submitted = None;
         self.unacknowledged_auto_digest = None;
+        self.was_consumed_by_input = false;
     }
 
     /// 结束编辑时只登记系统剪贴板的现值，用户改写的草稿不能代替粘贴原文。
@@ -172,6 +176,9 @@ impl ClipboardMonitor {
         if !self.enabled {
             return ClipboardPollOutcome::Ignore;
         }
+        let leaving_input =
+            self.was_consumed_by_input && suppression != ClipboardSuppression::ConsumedByInput;
+        self.was_consumed_by_input = suppression == ClipboardSuppression::ConsumedByInput;
         let Some(raw) = current_text else {
             return ClipboardPollOutcome::Ignore;
         };
@@ -182,7 +189,8 @@ impl ClipboardMonitor {
             return ClipboardPollOutcome::Ignore;
         }
         let consumed = own_clipboard_digest == Some(digest.as_str())
-            || suppression == ClipboardSuppression::ConsumedByInput;
+            || suppression == ClipboardSuppression::ConsumedByInput
+            || leaving_input;
         if !consumed && suppression == ClipboardSuppression::DeferredByCover {
             return ClipboardPollOutcome::Ignore;
         }
@@ -196,6 +204,33 @@ impl ClipboardMonitor {
         self.suggested_page = matches!(outcome, ClipboardPollOutcome::Suggest(_));
         outcome
     }
+}
+
+/// 统一判定剪贴板文本是否应展示单条下载提示条，并返回可供展示主机名的 URL。
+/// 复用 [`classify_clipboard_text`]，保证开启剪贴板监听前后的识别口径一致。
+pub fn hint_url_for_clipboard(text: &str, is_claimed: impl Fn(&Url) -> bool) -> Option<Url> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !matches!(
+        classify_clipboard_text(trimmed, &is_claimed),
+        ClipboardPollOutcome::Submit(_)
+    ) {
+        return None;
+    }
+    if solen_app::curl::is_command(trimmed) {
+        return solen_app::curl::parse(trimmed).ok().map(|req| req.url);
+    }
+    if trimmed.lines().count() != 1 {
+        return None;
+    }
+    let unwrapped = match solen_app::special_link::unwrap(trimmed) {
+        Some(Ok(inner)) => inner,
+        Some(Err(_)) => return None,
+        None => trimmed.to_owned(),
+    };
+    Url::parse(unwrapped.trim()).ok()
 }
 
 /// 判定剪贴板文本是否为可自动新建任务的下载输入（普通聊天文字、未认领普通网页及无协议前缀的裸哈希/密钥静默返回 `None`）：
@@ -805,6 +840,34 @@ mod tests {
         assert!(
             extract_downloadable_clipboard("请下载这个：\nhttps://a.example/file.zip", only_video)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn consumed_by_input_advances_baseline_on_exit() {
+        let mut mon = ClipboardMonitor::new();
+        mon.enable_with_baseline(None);
+        let url = "https://a.example/file.zip";
+        // 输入框聚焦期间复制：被抑制，不提交
+        assert_eq!(
+            mon.poll(
+                Some(url),
+                None,
+                ClipboardSuppression::ConsumedByInput,
+                |_| { false }
+            ),
+            ClipboardPollOutcome::Ignore
+        );
+        // 失焦恢复后：同一剪贴板内容自动作为新基线，不再重复自动提交
+        assert_eq!(
+            mon.poll(Some(url), None, ClipboardSuppression::None, |_| false),
+            ClipboardPollOutcome::Ignore
+        );
+        // 之后用户复制新的下载链接：正常提交
+        let next = "https://a.example/next.zip";
+        assert_eq!(
+            mon.poll(Some(next), None, ClipboardSuppression::None, |_| false),
+            ClipboardPollOutcome::Submit(next.to_owned())
         );
     }
 }

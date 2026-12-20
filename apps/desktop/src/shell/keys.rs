@@ -11,6 +11,7 @@ actions!(
     shell,
     [
         PasteLink,
+        NewTask,
         OpenSettings,
         FocusSearch,
         SelectAll,
@@ -33,14 +34,15 @@ pub(super) const LEAVING: &str = "Leaving";
 const TASKS: &str = "Tasks && !Input && !TaskProxy";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 14] {
-    let (paste, settings, find, select_all) = if cfg!(target_os = "macos") {
-        ("cmd-v", "cmd-,", "cmd-f", "cmd-a")
+pub fn key_bindings() -> [KeyBinding; 15] {
+    let (paste, new_task, settings, find, select_all) = if cfg!(target_os = "macos") {
+        ("cmd-v", "cmd-n", "cmd-,", "cmd-f", "cmd-a")
     } else {
-        ("ctrl-v", "ctrl-,", "ctrl-f", "ctrl-a")
+        ("ctrl-v", "ctrl-n", "ctrl-,", "ctrl-f", "ctrl-a")
     };
     [
         KeyBinding::new(paste, PasteLink, Some(SHELL)),
+        KeyBinding::new(new_task, NewTask, Some(SHELL)),
         KeyBinding::new(settings, OpenSettings, Some(SHELL)),
         KeyBinding::new(find, FocusSearch, Some(SHELL)),
         KeyBinding::new(select_all, SelectAll, Some(TASKS)),
@@ -72,6 +74,15 @@ impl Shell {
         } else {
             SHELL_AND_TASKS
         }
+    }
+
+    pub(super) fn new_task_key(
+        &mut self,
+        _: &NewTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_home_stage(true, window, cx);
     }
 
     pub(super) fn open_settings_key(
@@ -152,6 +163,8 @@ impl Shell {
             self.viewing = false;
         } else if !self.list.read(cx).search().is_empty() {
             self.clear_search(window, cx);
+        } else if !super::single_column(window) && self.list.read(cx).selected_item().is_some() {
+            self.show_home_stage(false, window, cx);
         } else {
             self.viewing = false;
         }
