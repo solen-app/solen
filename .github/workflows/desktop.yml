@@ -188,9 +188,18 @@ jobs:
           $setup = (Get-Item 'target/release/solen_*_x64-setup.exe').FullName
           $zip = (Get-Item 'target/release/solen_*_x64.zip').FullName
           $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-          function Test-SolenInstall([string]$Dir, [int]$Expected) {
+          function Test-SolenInstall([string]$Dir, [int]$Expected, [Diagnostics.Process]$PortableHost = $null) {
             $options = $silent + @('/NS', ('/DIR="' + $Dir + '"'))
-            $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
+            $process = Start-Process -FilePath $setup -ArgumentList $options -PassThru
+            # 长时间安装期间保持便携版的浏览器连接，避免宿主因空闲自行退出。
+            while (!$process.WaitForExit(15000)) {
+              if ($PortableHost) {
+                $message = [Text.Encoding]::UTF8.GetBytes('{"type":"hello","id":1,"browser":"chrome","extensionVersion":"0.7.5"}')
+                $frame = [BitConverter]::GetBytes($message.Length) + $message
+                $PortableHost.StandardInput.BaseStream.Write($frame, 0, $frame.Length)
+                $PortableHost.StandardInput.BaseStream.Flush()
+              }
+            }
             if ($process.ExitCode -ne $Expected) {
               throw "安装到 $Dir 的退出码为 $($process.ExitCode)，预期为 $Expected"
             }
@@ -223,6 +232,7 @@ jobs:
             $start = [Diagnostics.ProcessStartInfo]::new("$Dir\solen.exe")
             $start.UseShellExecute = $false
             $start.RedirectStandardInput = $true
+            $start.RedirectStandardOutput = $true
             $start.Arguments = 'chrome-extension://pmollacndcnpihhfnhlmakahlehhinhg/ --parent-window=0'
             return [Diagnostics.Process]::Start($start)
           }
@@ -230,7 +240,7 @@ jobs:
           try {
             $hosts += Start-BrowserHost $app
             $hosts += Start-BrowserHost $portable
-            Test-SolenInstall $app 0
+            Test-SolenInstall $app 0 $hosts[1]
             if (!$hosts[0].HasExited -or $hosts[0].ExitCode -ne 0 -or $hosts[1].HasExited) { throw '未按安装路径释放浏览器宿主' }
           } finally {
             foreach ($process in $hosts) {
