@@ -553,7 +553,7 @@ async fn send_controlled_get_once(
                 HeaderValue::from_str(&range_val).expect("ASCII 字节范围请求头构造不会失败");
             req = req.header(RANGE, h_val);
             if let Some(validator) = if_range
-                && let Ok(if_range_val) = HeaderValue::from_str(validator)
+                && let Ok(if_range_val) = HeaderValue::from_bytes(validator.as_bytes())
             {
                 req = req.header(IF_RANGE, if_range_val);
             }
@@ -906,7 +906,7 @@ fn build_sample_windows(
         for r in ranges {
             let mut pos = r.start;
             while pos < r.end {
-                let end = (pos + window_bytes).min(r.end);
+                let end = pos.saturating_add(window_bytes).min(r.end);
                 out.push(pos..end);
                 pos = end;
             }
@@ -922,9 +922,9 @@ fn build_sample_windows(
         } else if i + 1 == slots {
             max_start
         } else {
-            max_start * i / (slots - 1)
+            ((u128::from(max_start) * u128::from(i)) / u128::from(slots - 1)) as u64
         };
-        let logical_end = (logical_start + window_bytes).min(total_saved);
+        let logical_end = logical_start.saturating_add(window_bytes).min(total_saved);
         map_logical_window(ranges, logical_start, logical_end, &mut out);
     }
     out

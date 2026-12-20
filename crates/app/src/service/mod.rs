@@ -796,8 +796,8 @@ struct Shared {
     speed: Arc<speed::SpeedManager>,
     /// 跨引擎全局限速分配协程；关闭时取消
     speed_task: Mutex<Option<AbortOnDropHandle<()>>>,
-    /// 正在后台进行完成后校验的任务的取消令牌；移除任务或关闭服务时取消
-    checksums: Mutex<HashMap<TaskId, CancellationToken>>,
+    /// 正在后台进行完成后校验的任务的代号与取消令牌；重入时先取消旧代，移除任务或关闭服务时取消
+    checksums: Mutex<HashMap<TaskId, (u64, CancellationToken)>>,
     /// 私密/无痕窗口交接任务的敏感请求头（仅存内存，严禁写入 SQLite、日志或事件）；键存在即标记该任务为私密来源
     ephemeral_headers: Mutex<HashMap<TaskId, Vec<(String, String)>>>,
     /// 私密/无痕窗口提交的预览批次集合（仅存内存；开始下载建子任务时把无痕标记与敏感头迁入 `ephemeral_headers`）
@@ -1094,7 +1094,7 @@ impl Service {
             for seeder in lock(&self.shared.seeders).values() {
                 seeder.cancel.cancel();
             }
-            for cancel in lock(&self.shared.checksums).values() {
+            for (_, cancel) in lock(&self.shared.checksums).values() {
                 cancel.cancel();
             }
         }
@@ -3468,7 +3468,7 @@ impl Shared {
                 self.delete_task_with_batch_cleanup_in_tx(tx, id, &discarding_snapshot)?;
             Ok((part, effects))
         })?;
-        if let Some(cancel) = lock(&self.checksums).remove(&id) {
+        if let Some((_, cancel)) = lock(&self.checksums).remove(&id) {
             cancel.cancel();
         }
         self.emit_task_deleted(id, effects);
@@ -4584,7 +4584,7 @@ impl Shared {
             return;
         };
         let id = task.id;
-        let (mode, cancel) = {
+        let (mode, generation, cancel) = {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
                 return;
@@ -4639,9 +4639,13 @@ impl Shared {
                 ) => crate::ChecksumMode::Sha256AndMd5,
                 (mode, _) => mode,
             };
+            let generation = self.serials.fetch_add(1, Ordering::Relaxed);
             let cancel = CancellationToken::new();
-            lock(&self.checksums).insert(id, cancel.clone());
-            (mode, cancel)
+            if let Some((_, prev)) = lock(&self.checksums).insert(id, (generation, cancel.clone()))
+            {
+                prev.cancel();
+            }
+            (mode, generation, cancel)
         };
         let shared = self.clone();
         self.tracker.spawn(async move {
@@ -4664,39 +4668,57 @@ impl Shared {
             })
             .await
             .expect("文件校验阻塞任务不会 panic");
-            lock(&shared.checksums).remove(&id);
+            let remove_if_current = || {
+                let mut map = lock(&shared.checksums);
+                if map.get(&id).is_some_and(|(g, _)| *g == generation) {
+                    map.remove(&id);
+                    true
+                } else {
+                    false
+                }
+            };
             if cancel.is_cancelled() {
-                shared.events.send(Event::ChecksumProgress {
-                    id,
-                    done: 0,
-                    total: 0,
-                });
+                if remove_if_current() {
+                    shared.events.send(Event::ChecksumProgress {
+                        id,
+                        done: 0,
+                        total: 0,
+                    });
+                }
                 return;
             }
             let checksums = match computed {
                 Ok(Some(checksums)) if !checksums.is_empty() => checksums,
                 Ok(_) => {
-                    shared.events.send(Event::ChecksumProgress {
-                        id,
-                        done: 0,
-                        total: 0,
-                    });
+                    if remove_if_current() {
+                        shared.events.send(Event::ChecksumProgress {
+                            id,
+                            done: 0,
+                            total: 0,
+                        });
+                    }
                     return;
                 }
                 Err(err) => {
-                    shared.events.send(Event::ChecksumProgress {
-                        id,
-                        done: 0,
-                        total: 0,
-                    });
-                    shared.events.send(Event::ChecksumFailed {
-                        id,
-                        reason: err.to_string(),
-                    });
+                    if remove_if_current() {
+                        shared.events.send(Event::ChecksumProgress {
+                            id,
+                            done: 0,
+                            total: 0,
+                        });
+                        shared.events.send(Event::ChecksumFailed {
+                            id,
+                            reason: err.to_string(),
+                        });
+                    }
                     return;
                 }
             };
             let mut store = lock(&shared.store);
+            // 在 store 锁内核对并摘除当前代号，彻底杜绝旧校验覆盖新校验（如追加 MD5）的竞态窗口。
+            if cancel.is_cancelled() || !remove_if_current() {
+                return;
+            }
             let saved = shared.write_in(&mut store, |tx| {
                 store::set_checksums(tx, id, &checksums)?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
