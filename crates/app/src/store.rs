@@ -3518,6 +3518,22 @@ pub fn set_checksums(tx: &Transaction<'_>, id: TaskId, checksums: &Checksums) ->
     Ok(())
 }
 
+/// 记下或清除任务的期望文件哈希值（供二级续传复核与完成后哈希终验使用）。
+pub fn set_expected_checksum(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    expected: Option<&str>,
+) -> Result<Task, Error> {
+    if tx.execute(
+        "UPDATE task SET expected_checksum = ?2 WHERE id = ?1",
+        params![id.0, expected],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(get(tx, id)?.expect("刚更新的任务仍在"))
+}
+
 /// 停下等用户、等的是 `ask` 的任务，按新建先后。
 pub fn waiting_for(tx: &Transaction<'_>, ask: crate::Ask) -> Result<Vec<TaskId>, Error> {
     let mut statement =

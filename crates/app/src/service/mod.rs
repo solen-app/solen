@@ -303,6 +303,8 @@ pub enum Event {
         id: TaskId,
         unconfirmed: Option<UnconfirmedSource>,
     },
+    /// 上游缺少强校验器且任务无预设哈希，本次续传/换源经多点抽样核对通过，建议完成后核对文件哈希
+    WeakResumeVerified { id: TaskId },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -820,6 +822,8 @@ struct Shared {
     browsing_pages: Mutex<HashSet<TaskId>>,
     /// 换源身份核对未通过时的待决定记录（仅存内存）
     unconfirmed_sources: Mutex<HashMap<TaskId, replace::UnconfirmedRecord>>,
+    /// 换源提交时已通过复核的一次性票据（按 `(TaskId, work_dir/part_dir)` 索引，60s 内免除启动预检重复校验）
+    verified_file_resumes: Mutex<HashMap<(TaskId, PathBuf), crate::file::VerifiedResumeTicket>>,
     /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
     redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
 }
@@ -1000,6 +1004,7 @@ impl Service {
             private_videos: Mutex::new(HashMap::new()),
             browsing_pages: Mutex::new(HashSet::new()),
             unconfirmed_sources: Mutex::new(HashMap::new()),
+            verified_file_resumes: Mutex::new(HashMap::new()),
             redownload_presets: Mutex::new(HashMap::new()),
         });
         let service = Service {
@@ -1131,6 +1136,7 @@ impl Service {
         lock(&self.shared.ephemeral_batch_headers).clear();
         lock(&self.shared.ephemeral_filenames).clear();
         lock(&self.shared.unconfirmed_sources).clear();
+        lock(&self.shared.verified_file_resumes).clear();
         lock(&self.shared.redownload_presets).clear();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
@@ -1991,6 +1997,49 @@ impl Handle {
         Ok(task)
     }
 
+    /// 为任务记下或清除期望的文件哈希（支持 32 位 MD5 或 64 位 SHA-256 十六进制串，空白串视为清除）。
+    /// 带期望哈希的任务在跨地址换源时可走二级抽样复核，且下载完成后无论全局校验模式是否关闭都会强制执行全文件哈希终验。
+    pub fn set_expected_checksum(
+        &self,
+        id: TaskId,
+        expected: Option<String>,
+    ) -> Result<Task, Error> {
+        let normalized = match expected {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let (_, hex) = crate::checksum::parse_expected(trimmed).ok_or_else(|| {
+                        Error::InvalidInput(
+                            "期望哈希值必须是有效的 32 位 MD5 或 64 位 SHA-256 十六进制串"
+                                .to_owned(),
+                        )
+                    })?;
+                    Some(hex)
+                }
+            }
+        };
+        let updated = {
+            let mut store = lock(&self.shared.store);
+            if self.shared.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            let updated = self.shared.write_in(&mut store, |tx| {
+                store::set_expected_checksum(tx, id, normalized.as_deref())
+            })?;
+            self.shared.events.send(Event::Changed {
+                task: Box::new(updated.clone()),
+            });
+            updated
+        };
+        if updated.status == Status::Done && normalized.is_some() {
+            self.shared.maybe_start_checksum(&updated);
+        }
+        Ok(updated)
+    }
+
     /// 换掉停着的任务（暂停、失败，或还没定下、在等用户）的请求头，之后继续时照它请求。名与值不合要求（见
     /// [`check_option_header`]）、或任务没有请求头（BT、云离线，来源是磁力链接或种子文件的）的报
     /// [`Error::InvalidInput`]；任务在运行（含准备中、停在网页上等用户：后者换请求头经 [`Answer::Headers`]）或正在放弃时报 [`Error::Running`]、[`Error::Discarding`]，已完成、
@@ -2702,6 +2751,7 @@ impl Shared {
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
         lock(&self.unconfirmed_sources).remove(&id);
+        lock(&self.verified_file_resumes).retain(|(tid, _), _| *tid != id);
         lock(&self.redownload_presets).remove(&id);
     }
 
@@ -3976,6 +4026,13 @@ impl Shared {
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?;
         let expect_non_html =
             !crate::file::is_html_expected(&file.path, file.expected.content_type.as_deref());
+        let expected_etag = file.expected.etag.clone();
+        let has_expected_checksum = task
+            .expected_checksum
+            .as_deref()
+            .and_then(crate::checksum::parse_expected)
+            .is_some();
+        let ticket = lock(&self.verified_file_resumes).remove(&(task.id, work_dir.clone()));
         let cancel = CancellationToken::new();
         let (speed_tx, mut speed_rx) = watch::channel(task.speed_limit);
         let id = task.id;
@@ -3986,16 +4043,27 @@ impl Shared {
             let cancel = cancel.clone();
             async move {
                 let source_for_recheck = request.source.clone();
-                let job = crate::file::preflight_and_start_file(
+                let (job, verified_tier) = crate::file::preflight_and_start_file(
                     &engine,
                     request,
                     &work_dir,
-                    expect_non_html,
+                    crate::file::PreflightOptions {
+                        expect_non_html,
+                        verify_ctx: crate::file::VerifyContext {
+                            expected_etag: expected_etag.as_deref(),
+                            has_expected_checksum,
+                            strict_full: false,
+                        },
+                        ticket: ticket.as_ref(),
+                    },
                     || speed.enter_relay(),
                     &speed_rx,
                     &cancel,
                 )
                 .await?;
+                if verified_tier == Some(crate::file::VerifyTier::SampledWeak) {
+                    events.send(Event::WeakResumeVerified { id });
+                }
                 let control = job.control();
                 control.set_speed_limit(*speed_rx.borrow_and_update());
                 let done = CancellationToken::new();
@@ -4541,9 +4609,6 @@ impl Shared {
                     return;
                 }
             };
-            if settings.checksum == crate::ChecksumMode::Off {
-                return;
-            }
             let current = match store::get(&tx, id) {
                 Ok(Some(current)) => current,
                 Ok(None) => return,
@@ -4558,9 +4623,25 @@ impl Shared {
             if current.status != Status::Done {
                 return;
             }
+            let expected_algo = current
+                .expected_checksum
+                .as_deref()
+                .and_then(crate::checksum::parse_expected)
+                .map(|(algo, _)| algo);
+            let mode = match (settings.checksum, expected_algo) {
+                (crate::ChecksumMode::Off, None) => return,
+                (crate::ChecksumMode::Off, Some(crate::ChecksumAlgorithm::Sha256)) => {
+                    crate::ChecksumMode::Sha256
+                }
+                (
+                    crate::ChecksumMode::Off | crate::ChecksumMode::Sha256,
+                    Some(crate::ChecksumAlgorithm::Md5),
+                ) => crate::ChecksumMode::Sha256AndMd5,
+                (mode, _) => mode,
+            };
             let cancel = CancellationToken::new();
             lock(&self.checksums).insert(id, cancel.clone());
-            (settings.checksum, cancel)
+            (mode, cancel)
         };
         let shared = self.clone();
         self.tracker.spawn(async move {

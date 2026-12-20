@@ -797,6 +797,9 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
                 "unconfirmedSource": unconfirmed.as_ref().map(|u| unconfirmed_source(u, lang)),
             }),
         ),
+        Event::WeakResumeVerified { id } => {
+            plain(Some(*id), "task.weakResumeVerified", json!({ "id": id.0 }))
+        }
     }
 }
 

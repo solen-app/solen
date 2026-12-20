@@ -367,16 +367,28 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             }
             Done::Now(json!({}))
         }
-        Call::ReplaceSource(call::ReplaceSource { id, source }) => {
+        Call::SetExpectedChecksum(call::SetExpectedChecksum {
+            id,
+            expected_checksum,
+        }) => {
+            handle.set_expected_checksum(TaskId(id), expected_checksum)?;
+            Done::Now(json!({}))
+        }
+        Call::ReplaceSource(call::ReplaceSource {
+            id,
+            source,
+            strict_full,
+        }) => {
             let lang = effective_language(handle);
             let input = match source {
                 call::ReplaceSourceParam::SourcePage {} => solen_app::ReplaceInput::FromSourcePage,
                 call::ReplaceSourceParam::Plugin {} => solen_app::ReplaceInput::ReResolvePlugin,
                 call::ReplaceSourceParam::Paste { text } => solen_app::ReplaceInput::Pasted(text),
             };
-            later(handle.replace_source(TaskId(id), input), move |outcome| {
-                wire::replace_outcome(&outcome, lang)
-            })
+            later(
+                handle.replace_source_with_options(TaskId(id), input, strict_full),
+                move |outcome| wire::replace_outcome(&outcome, lang),
+            )
         }
         Call::RedownloadUnconfirmed(call::Id { id }) => {
             let at = SystemTime::now()

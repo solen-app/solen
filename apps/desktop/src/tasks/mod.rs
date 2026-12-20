@@ -604,6 +604,11 @@ impl Tasks {
                     row.unconfirmed_source = unconfirmed;
                 }
             }
+            Event::WeakResumeVerified { id } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.signal(Level::Warn, Message::WeakResumeVerified);
+                }
+            }
         }
         self.rate_at = Instant::now();
         cx.notify();

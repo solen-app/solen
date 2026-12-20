@@ -17,7 +17,8 @@ use hs_m3u8_core::{
 };
 use reqwest::cookie::CookieStore as _;
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, HeaderName, HeaderValue, LOCATION, RANGE, SET_COOKIE,
+    ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, HeaderName, HeaderValue, IF_RANGE, LOCATION, RANGE,
+    SET_COOKIE,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -25,8 +26,17 @@ use solen_relay::SpeedLimit;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::sync::watch;
 
-/// 限制单次比对占用的内存。连续的大区间拆成多个请求，所有区间均须匹配。
-const VERIFY_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+/// 严格全量复核时的单次比对窗口上限（4 MiB）。
+const FULL_VERIFY_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 单次抽样或尾块比对窗口大小（64 KiB）。
+const SAMPLE_WINDOW_BYTES: u64 = 64 * 1024;
+
+/// 二/三级续传抽样比对的最大窗口数（8 × 64 KiB = 512 KiB，<= 512 KiB 已下载数据全覆盖）。
+const MAX_SAMPLE_WINDOWS: usize = 8;
+
+/// 换源核对通过后免于紧随启动时重复校验的有效期。
+pub(crate) const VERIFIED_RESUME_TTL: Duration = Duration::from_secs(60);
 
 /// 嗅探无明确 MIME 的响应是否为 HTML 错误页/登录页的流式首部读取上限（4 KiB）。
 const HTML_SNIFF_STREAM_BYTES: usize = 4 * 1024;
@@ -321,9 +331,41 @@ fn write_job_json_atomic(work_dir: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// 断点续传与换源复核所采用的校验器强度分级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyTier {
+    /// 一级：同 URL + 强 ETag 一致，RFC 9110 `If-Range` 仅校验末尾 `<= 64 KiB` 尾块。
+    StrongSameUrl,
+    /// 二级：跨地址强 ETag 一致或任务带有预设哈希，轻量抽样（`<= 512 KiB`）并在完成后哈希终验。
+    SampledStrong,
+    /// 三级：无强校验器且无预设哈希，多点抽样核对（`<= 512 KiB`）并在界面提示核对文件哈希。
+    SampledWeak,
+    /// 用户显式请求的严格全量复核：逐字节核对全部已落盘区间。
+    StrictFull,
+}
+
+/// 调用 `verify_saved_ranges` 时的上游校验器上下文。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VerifyContext<'a> {
+    pub expected_etag: Option<&'a str>,
+    pub has_expected_checksum: bool,
+    pub strict_full: bool,
+}
+
+/// 换源提交时已通过复核的一次性票据，避免紧随其后的启动预检重复拉取网络数据。
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedResumeTicket {
+    pub url_digest: String,
+    pub etag: Option<String>,
+    pub length: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub tier: VerifyTier,
+    pub verified_at: std::time::Instant,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RangeCheck {
-    Verified,
+    Verified(VerifyTier),
     Changed,
     Html,
     NoRanges,
@@ -444,6 +486,7 @@ fn map_reqwest_error(url: &Url, err: reqwest::Error) -> CoreError {
 async fn send_controlled_get_once(
     source: &Source,
     range: Option<(u64, u64)>,
+    if_range: Option<&str>,
     navigate: bool,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, CoreError> {
@@ -488,6 +531,7 @@ async fn send_controlled_get_once(
             if name.eq_ignore_ascii_case("cookie")
                 || name.eq_ignore_ascii_case("accept-encoding")
                 || name.eq_ignore_ascii_case("range")
+                || name.eq_ignore_ascii_case("if-range")
             {
                 continue;
             }
@@ -508,6 +552,11 @@ async fn send_controlled_get_once(
             let h_val =
                 HeaderValue::from_str(&range_val).expect("ASCII 字节范围请求头构造不会失败");
             req = req.header(RANGE, h_val);
+            if let Some(validator) = if_range
+                && let Ok(if_range_val) = HeaderValue::from_str(validator)
+            {
+                req = req.header(IF_RANGE, if_range_val);
+            }
         }
 
         let send_fut = tokio::time::timeout(source.http.timeouts.request, req.send());
@@ -573,11 +622,20 @@ async fn send_controlled_get(
     range: Option<(u64, u64)>,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, CoreError> {
+    send_controlled_get_with_if_range(source, range, None, cancel).await
+}
+
+async fn send_controlled_get_with_if_range(
+    source: &Source,
+    range: Option<(u64, u64)>,
+    if_range: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, CoreError> {
     let can_retry_406 = !has_accept_header(&source.http.headers);
-    let resp = send_controlled_get_once(source, range, false, cancel).await?;
+    let resp = send_controlled_get_once(source, range, if_range, false, cancel).await?;
     if resp.status().as_u16() == 406 && can_retry_406 {
         drop(resp);
-        return send_controlled_get_once(source, range, true, cancel).await;
+        return send_controlled_get_once(source, range, if_range, true, cancel).await;
     }
     Ok(resp)
 }
@@ -764,18 +822,143 @@ pub(crate) async fn sniff_ambiguous_html(
     Ok(looks_like_html_bytes(&prefix))
 }
 
-/// 按已写入区间核对数据，不读取稀疏文件中未下载的空洞。同名 ETag 仅在同一资源内可比较。
-pub(crate) async fn verify_saved_ranges(
-    work_dir: &Path,
+/// 按校验器强度决定本次续传/换源复核所采用的级别。
+fn determine_verify_tier(
     local: &LocalFileState,
     source: &Source,
     info: &FileInfo,
-    chunk_size: Option<NonZeroU64>,
-    limits: (&SpeedLimit, &SpeedLimit),
-    cancel: &CancellationToken,
-) -> Result<RangeCheck, CoreError> {
+    ctx: VerifyContext<'_>,
+) -> VerifyTier {
+    if ctx.strict_full {
+        return VerifyTier::StrictFull;
+    }
+    let same_url = local
+        .url_digest
+        .as_deref()
+        .is_some_and(|recorded| recorded == sha256_hex(source.url.as_str()));
+    let expected_strong = strong_etag(local.recorded_etag.as_deref().or(ctx.expected_etag));
+    let actual_strong = strong_etag(info.etag.as_deref());
+    let strong_etag_matched = matches!(
+        (expected_strong, actual_strong),
+        (Some(exp), Some(act)) if exp == act
+    );
+    if same_url && strong_etag_matched {
+        VerifyTier::StrongSameUrl
+    } else if strong_etag_matched || ctx.has_expected_checksum {
+        VerifyTier::SampledStrong
+    } else {
+        VerifyTier::SampledWeak
+    }
+}
+
+/// 将逻辑坐标 `[logical_start, logical_end)` 映射到 `ranges` 中的真实文件区间并追加到 `out`。
+fn map_logical_window(
+    ranges: &[Range<u64>],
+    mut logical_start: u64,
+    mut logical_end: u64,
+    out: &mut Vec<Range<u64>>,
+) {
+    let mut cursor = 0u64;
+    for r in ranges {
+        let len = r.end.saturating_sub(r.start);
+        let seg_end = cursor + len;
+        if logical_start < seg_end && logical_end > cursor {
+            let take_start = logical_start.max(cursor) - cursor;
+            let take_end = logical_end.min(seg_end) - cursor;
+            let real = (r.start + take_start)..(r.start + take_end);
+            if !real.is_empty() {
+                if let Some(prev) = out.last_mut()
+                    && prev.end >= real.start
+                {
+                    prev.end = prev.end.max(real.end);
+                } else {
+                    out.push(real);
+                }
+            }
+            logical_start = seg_end;
+            if logical_start >= logical_end {
+                break;
+            }
+        }
+        cursor = seg_end;
+    }
+    let _ = &mut logical_end;
+}
+
+/// 在已落盘的 `ranges` 中构造最多 `max_windows` 个、每窗不超过 `window_bytes` 的抽样核对区间：
+/// - 已下载总字节不超过 `max_windows * window_bytes` 时全覆盖；
+/// - 超出上限时在逻辑已下字节空间均匀布点（必含首窗与尾窗），不触碰稀疏空洞。
+fn build_sample_windows(
+    ranges: &[Range<u64>],
+    window_bytes: u64,
+    max_windows: usize,
+) -> Vec<Range<u64>> {
+    if ranges.is_empty() || window_bytes == 0 || max_windows == 0 {
+        return Vec::new();
+    }
+    let total_saved: u64 = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+    if total_saved == 0 {
+        return Vec::new();
+    }
+    let budget = window_bytes.saturating_mul(max_windows as u64);
+    if total_saved <= budget {
+        let mut out = Vec::new();
+        for r in ranges {
+            let mut pos = r.start;
+            while pos < r.end {
+                let end = (pos + window_bytes).min(r.end);
+                out.push(pos..end);
+                pos = end;
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    let max_start = total_saved.saturating_sub(window_bytes);
+    let slots = max_windows as u64;
+    for i in 0..slots {
+        let logical_start = if slots <= 1 {
+            0
+        } else if i + 1 == slots {
+            max_start
+        } else {
+            max_start * i / (slots - 1)
+        };
+        let logical_end = (logical_start + window_bytes).min(total_saved);
+        map_logical_window(ranges, logical_start, logical_end, &mut out);
+    }
+    out
+}
+
+/// `verify_saved_ranges` 的调用选项，避免长参数列表并保持校验器上下文与限速通道语义清晰。
+pub(crate) struct VerifyRequest<'a> {
+    pub work_dir: &'a Path,
+    pub local: &'a LocalFileState,
+    pub source: &'a Source,
+    pub info: &'a FileInfo,
+    pub ctx: VerifyContext<'a>,
+    pub chunk_size: Option<NonZeroU64>,
+    pub limits: (&'a SpeedLimit, &'a SpeedLimit),
+    pub cancel: &'a CancellationToken,
+}
+
+/// 按校验器强度分级核对已落盘数据，不读取稀疏文件中未下载的空洞：
+/// - 一级（同 URL + 强 ETag 一致）：校验本地各区间尾块可读，并对末区间尾部 `<= 64 KiB` 发 1 次 `If-Range` 请求；
+/// - 二级（跨地址强 ETag 一致或有预设哈希）：首/中/尾及内部锚点轻量抽样（`<= 512 KiB`）；
+/// - 三级（无强校验器且无预设哈希）：多点抽样核对（`<= 512 KiB`），由调用方提示用户完成后核对哈希。
+pub(crate) async fn verify_saved_ranges(req: VerifyRequest<'_>) -> Result<RangeCheck, CoreError> {
+    let VerifyRequest {
+        work_dir,
+        local,
+        source,
+        info,
+        ctx,
+        chunk_size,
+        limits,
+        cancel,
+    } = req;
     let Some(last) = local.ranges.last() else {
-        return Ok(RangeCheck::Verified);
+        return Ok(RangeCheck::Verified(VerifyTier::StrongSameUrl));
     };
     let Some(total) = info.length.filter(|&len| len >= last.end) else {
         return Ok(RangeCheck::SizeChanged {
@@ -783,6 +966,7 @@ pub(crate) async fn verify_saved_ranges(
             actual: info.length,
         });
     };
+    let tier = determine_verify_tier(local, source, info, ctx);
     let path = work_dir.join("data");
     let input = path.clone();
     let disk = |cause| CoreError::Io {
@@ -803,15 +987,44 @@ pub(crate) async fn verify_saved_ranges(
     let mut data = tokio::fs::File::from_std(handle);
     let mut saved = Vec::new();
     let etag = strong_etag(info.etag.as_deref());
-    let window = chunk_size.map_or(VERIFY_WINDOW_BYTES, |size| {
-        size.get().min(VERIFY_WINDOW_BYTES)
-    });
-    for range in &local.ranges {
+    let window = if tier == VerifyTier::StrictFull {
+        chunk_size.map_or(FULL_VERIFY_WINDOW_BYTES, |size| {
+            size.get().min(FULL_VERIFY_WINDOW_BYTES)
+        })
+    } else {
+        chunk_size.map_or(SAMPLE_WINDOW_BYTES, |size| {
+            size.get().min(SAMPLE_WINDOW_BYTES)
+        })
+    };
+
+    let windows: Vec<Range<u64>> = if tier == VerifyTier::StrictFull {
+        local.ranges.clone()
+    } else if tier == VerifyTier::StrongSameUrl {
+        // 一级：先确认所有已写连续区间的本地尾块完整可读，再仅对最后一个区间的末尾 <= 64 KiB 发起 1 次 If-Range 校验。
+        for r in &local.ranges {
+            let tail_len = (r.end - r.start).min(window);
+            let tail_start = r.end - tail_len;
+            data.seek(SeekFrom::Start(tail_start)).await.map_err(disk)?;
+            saved.resize(tail_len as usize, 0);
+            data.read_exact(&mut saved).await.map_err(disk)?;
+        }
+        let tail_len = (last.end - last.start).min(window);
+        std::iter::once((last.end - tail_len)..last.end).collect()
+    } else {
+        build_sample_windows(&local.ranges, window, MAX_SAMPLE_WINDOWS)
+    };
+    let if_range = (tier == VerifyTier::StrongSameUrl)
+        .then_some(etag)
+        .flatten();
+
+    for range in windows {
         let mut start = range.start;
         data.seek(SeekFrom::Start(start)).await.map_err(disk)?;
         while start < range.end {
             let end = start + (range.end - start).min(window) - 1;
-            let resp = send_controlled_get(source, Some((start, end)), cancel).await?;
+            let resp =
+                send_controlled_get_with_if_range(source, Some((start, end)), if_range, cancel)
+                    .await?;
             let status = resp.status().as_u16();
             if !matches!(status, 200 | 206) {
                 return Err(CoreError::Http {
@@ -838,6 +1051,9 @@ pub(crate) async fn verify_saved_ranges(
                 .await?;
                 return Ok(if looks_like_html_bytes(&head) {
                     RangeCheck::Html
+                } else if if_range.is_some() {
+                    // RFC 9110 §13.1.5: If-Range 条件未满足时服务器回 200 整文件，表明资源已变化。
+                    RangeCheck::Changed
                 } else {
                     RangeCheck::NoRanges
                 });
@@ -888,7 +1104,7 @@ pub(crate) async fn verify_saved_ranges(
             start += len;
         }
     }
-    Ok(RangeCheck::Verified)
+    Ok(RangeCheck::Verified(tier))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1096,18 +1312,30 @@ pub(crate) fn add_navigating_headers(url: &Url, headers: &mut Vec<(String, Strin
     }
 }
 
+/// `preflight_and_start_file` 的校验选项。
+pub(crate) struct PreflightOptions<'a> {
+    pub expect_non_html: bool,
+    pub verify_ctx: VerifyContext<'a>,
+    pub ticket: Option<&'a VerifiedResumeTicket>,
+}
+
 /// 在文件下载或续传正式启动前执行防 HTML 登录页/错误页伪装预检（同时支持 `406` 网页导航请求头自动回退）。
 /// - 若上游已变成 HTML 页面、播放列表或不再支持断点续传（`downloaded_bytes > 0 && !accepts_ranges`），立即返回 `CoreError::NotExpected`；
-/// - 下载记录只含入口地址，无法确认重定向后的资源。续传前逐字节核对已下载区间。
+/// - 续传前按校验器强度分级核对已下载区间；若刚在换源流程中通过复核且票据在有效期内且状态一致，免去重复校验。
 pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
     engine: &Engine,
     mut request: FileRequest,
     work_dir: &Path,
-    expect_non_html: bool,
+    options: PreflightOptions<'_>,
     enter_relay: impl FnOnce() -> G,
     speed: &watch::Receiver<Option<NonZeroU64>>,
     cancel: &CancellationToken,
-) -> Result<Job<FileOutput, FileProgress>, CoreError> {
+) -> Result<(Job<FileOutput, FileProgress>, Option<VerifyTier>), CoreError> {
+    let PreflightOptions {
+        expect_non_html,
+        verify_ctx,
+        ticket,
+    } = options;
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
@@ -1125,6 +1353,7 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
     let not_expected = || CoreError::NotExpected {
         url: Box::new(request.source.url.clone()),
     };
+    let mut verified_tier: Option<VerifyTier> = None;
 
     match identified {
         Resource::Page { .. } if expect_non_html => return Err(not_expected()),
@@ -1149,12 +1378,12 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
             {
                 return Err(not_expected());
             }
+            let current_url_digest = sha256_hex(request.source.url.as_str());
             // 网页解析器的格式编号只标识选档，核对通过后才能将记录交给新地址。
             let adopt = request.expected.is_none()
                 && local.has_record
                 && (local.has_identity
-                    || local.url_digest.as_deref()
-                        != Some(&sha256_hex(request.source.url.as_str())));
+                    || local.url_digest.as_deref() != Some(current_url_digest.as_str()));
             if adopt || local.downloaded_bytes > 0 {
                 let changed = || CoreError::WorkDir {
                     path: work_dir.to_owned(),
@@ -1166,29 +1395,45 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
                 {
                     return Err(changed());
                 }
-                let matching = {
-                    let relay = enter_relay();
-                    let mut speed = speed.clone();
-                    let task = SpeedLimit::new(*speed.borrow_and_update());
-                    let checking = verify_saved_ranges(
-                        work_dir,
-                        &local,
-                        &request.source,
-                        &info,
-                        request.chunk_size,
-                        (relay.as_ref(), &task),
-                        cancel,
-                    );
-                    tokio::pin!(checking);
-                    loop {
-                        tokio::select! {
-                            result = &mut checking => break result?,
-                            Ok(()) = speed.changed() => task.set(*speed.borrow_and_update()),
+                let ticket_matches = !adopt
+                    && ticket.is_some_and(|t| {
+                        t.verified_at.elapsed() <= VERIFIED_RESUME_TTL
+                            && t.url_digest == current_url_digest
+                            && t.length == info.length
+                            && t.etag == info.etag
+                            && t.downloaded_bytes == local.downloaded_bytes
+                    });
+                if !ticket_matches {
+                    let matching = {
+                        let relay = enter_relay();
+                        let mut speed = speed.clone();
+                        let task = SpeedLimit::new(*speed.borrow_and_update());
+                        let checking = verify_saved_ranges(VerifyRequest {
+                            work_dir,
+                            local: &local,
+                            source: &request.source,
+                            info: &info,
+                            ctx: verify_ctx,
+                            chunk_size: request.chunk_size,
+                            limits: (relay.as_ref(), &task),
+                            cancel,
+                        });
+                        tokio::pin!(checking);
+                        loop {
+                            tokio::select! {
+                                result = &mut checking => break result?,
+                                Ok(()) = speed.changed() => task.set(*speed.borrow_and_update()),
+                            }
                         }
+                    };
+                    match matching {
+                        RangeCheck::Verified(tier) => {
+                            if local.downloaded_bytes > 0 {
+                                verified_tier = Some(tier);
+                            }
+                        }
+                        _ => return Err(changed()),
                     }
-                };
-                if matching != RangeCheck::Verified {
-                    return Err(changed());
                 }
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
@@ -1222,7 +1467,7 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
         return Err(CoreError::Cancelled);
     }
     request.speed_limit = *speed.borrow();
-    engine.start_file(request)
+    engine.start_file(request).map(|job| (job, verified_tier))
 }
 
 /// 探测来源并识别是否需要补上 406 网页导航 `Accept` 头：若普通请求返回 406 而导航头成功，则将导航头保留到 `source.http.headers`。
@@ -1385,5 +1630,32 @@ mod tests {
             restored["url_digest"].as_str(),
             Some(sha256_hex(old_url.as_str()).as_str())
         );
+    }
+
+    #[test]
+    fn sample_windows_cover_small_files_completely_and_bound_large_sparse_files() {
+        let small = [0..100_000, 120_000..200_000];
+        let small_windows = build_sample_windows(&small, SAMPLE_WINDOW_BYTES, MAX_SAMPLE_WINDOWS);
+        let small_total: u64 = small_windows.iter().map(|r| r.end - r.start).sum();
+        assert_eq!(small_total, 180_000);
+        assert!(small_windows.iter().all(|w| {
+            small
+                .iter()
+                .any(|orig| w.start >= orig.start && w.end <= orig.end)
+        }));
+
+        // 含稀疏空洞的大文件（约 5 MiB 已落盘）
+        let large = [0..(2 * 1024 * 1024), (3 * 1024 * 1024)..(6 * 1024 * 1024)];
+        let large_windows = build_sample_windows(&large, SAMPLE_WINDOW_BYTES, MAX_SAMPLE_WINDOWS);
+        let large_total: u64 = large_windows.iter().map(|r| r.end - r.start).sum();
+        assert!(large_total <= SAMPLE_WINDOW_BYTES * MAX_SAMPLE_WINDOWS as u64);
+        assert_eq!(large_windows.first().unwrap().start, 0);
+        assert_eq!(large_windows.last().unwrap().end, 6 * 1024 * 1024);
+        // 严禁落入 2 MiB..3 MiB 稀疏空洞
+        assert!(large_windows.iter().all(|w| {
+            large
+                .iter()
+                .any(|orig| w.start >= orig.start && w.end <= orig.end)
+        }));
     }
 }

@@ -210,10 +210,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.replace_error = None;
-        let rx = match self
-            .tasks
-            .update(cx, |tasks, cx| tasks.replace_source(id, input, cx))
-        {
+        let strict_full = self.replace_strict_full;
+        let rx = match self.tasks.update(cx, |tasks, cx| {
+            tasks.replace_source(id, input, strict_full, cx)
+        }) {
             Ok(rx) => rx,
             Err(reason) => {
                 self.replace_error = Some((id, reason));
@@ -229,6 +229,7 @@ impl Shell {
                 match outcome {
                     Ok(ReplaceOutcome::Resumed(_)) => {
                         this.replace_error = None;
+                        this.replace_strict_full = false;
                         this.clear_replace_input(id, false, window, cx);
                     }
                     Ok(ReplaceOutcome::Unconfirmed(_)) => {
