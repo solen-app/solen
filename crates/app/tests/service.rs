@@ -1996,3 +1996,28 @@ fn audio_only_task_resumes_across_restart_and_rejects_switch_to_hls() {
     );
     assert!(folder.join("index.mp4").is_file());
 }
+
+#[test]
+fn failed_task_immediate_resume_never_hits_running_race() {
+    let rt = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let server = rt.block_on(Server::start(true));
+    let (service, mut events) = service(&dir.path().join("tasks.sqlite"));
+    let url = server.base.join("missing.bin").unwrap();
+    let folder = dir.path().join("out");
+    let id = paste(&rt, &service, url.as_str(), &folder).id;
+
+    for round in 0..25 {
+        let status = rt.block_on(ended(&mut events, id, |_| {}));
+        assert!(
+            matches!(status, Status::Failed(_)),
+            "round {round}: expected Failed, got {status:?}"
+        );
+        // 收到 Failed 结束事件瞬间立即 resume，不得命中 Error::Running(id)
+        service
+            .resume(id)
+            .unwrap_or_else(|err| panic!("round {round}: immediate resume failed: {err:?}"));
+    }
+    let final_status = rt.block_on(ended(&mut events, id, |_| {}));
+    assert!(matches!(final_status, Status::Failed(_)));
+}

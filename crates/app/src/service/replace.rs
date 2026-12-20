@@ -812,9 +812,9 @@ impl Shared {
         }
         let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
         lock(&self.offers).insert(id, Asked::account_required(offer.clone(), wait));
+        drop(guard);
         self.announce_in(&mut store, id, ending, Some(offer), Vec::new(), saved);
         self.emit_batch_changed_in(&mut store, waiting_task.batch_id);
-        drop(guard);
         Ok(ReplaceOutcome::Resumed(Box::new(waiting_task)))
     }
 
@@ -2054,9 +2054,9 @@ impl Shared {
                 Err(Stop::Failed(failure)) => {
                     let ending = Ending::of(Status::Failed(failure));
                     let saved = self.save_in(&mut store, id, &ending);
+                    drop(flow);
                     self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
                     self.emit_batch_changed_in(&mut store, task.batch_id);
-                    drop(flow);
                     return;
                 }
                 Err(Stop::Cancelled | Stop::Lapsed) => {

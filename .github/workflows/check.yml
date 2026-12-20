@@ -120,3 +120,8 @@ jobs:
       - name: 测试（Windows）
         if: runner.os == 'Windows'
         run: cargo test --workspace
+
+      - name: 清理测试临时目录（避免 rust-cache 归档 target/tmp）
+        if: always()
+        shell: bash
+        run: rm -rf target/tmp

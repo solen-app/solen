@@ -899,6 +899,8 @@ impl MultiplexProc {
     pub async fn wait_task_settled(&self, task_id: i64) {
         loop {
             let notified = self.settled_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.has_unsettled_task(task_id) {
                 return;
             }
@@ -1486,6 +1488,13 @@ async fn run_multiplex_lifecycle(
             idle_since = Some(tokio::time::Instant::now());
         }
 
+        // 先注册并启用通知等待，再检查终止条件，闭合条件检查与 select 之间的并发漏唤醒窗口。
+        let state_notified = proc.state_notify.notified();
+        let kill_notified = proc.force_kill_notify.notified();
+        tokio::pin!(state_notified, kill_notified);
+        state_notified.as_mut().enable();
+        kill_notified.as_mut().enable();
+
         if proc.force_kill_cause.lock().expect("锁不会中毒").is_some() {
             let (cause_id, reason) = proc
                 .force_kill_cause
@@ -1507,12 +1516,10 @@ async fn run_multiplex_lifecycle(
         }
 
         let idle_deadline = idle_since.map(|since| since + MULTIPLEX_IDLE_TIMEOUT);
-        let state_notified = proc.state_notify.notified();
-        let kill_notified = proc.force_kill_notify.notified();
 
         tokio::select! {
             biased;
-            () = kill_notified => {
+            () = &mut kill_notified => {
                 continue;
             }
             read_res = read_bounded_line(&mut stdout, &mut partial) => {
@@ -1539,7 +1546,7 @@ async fn run_multiplex_lifecycle(
                     }
                 }
             }
-            () = state_notified => {
+            () = &mut state_notified => {
                 continue;
             }
             () = evict_token.cancelled(), if !evict_token.is_cancelled() => {
