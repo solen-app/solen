@@ -2488,11 +2488,14 @@ fn serve_counted_range_stream(
                     stream_counter.fetch_add(overlap, Ordering::Relaxed);
                     if !open_ended {
                         closed_counter.fetch_add(overlap, Ordering::Relaxed);
+                    } else if chunk_end + 1 >= start + 32 * 1024
+                        && (chunk_end + 1 - start).is_multiple_of(32 * 1024)
+                    {
+                        // 给回环对端（如 Linux lo 大发送窗）留出 FIN/RST 投递时间，
+                        // 避免 identify/start_file 元数据探测断连前服务端向内核缓冲区多塞入数 MiB。
+                        tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                 }
-            }
-            if open_ended {
-                tokio::task::yield_now().await;
             }
             pos = chunk_end + 1;
         }
@@ -2721,8 +2724,8 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
     );
     let t1_stream = tier1_stream_bytes.load(Ordering::Relaxed);
     assert!(
-        t1_stream <= 1536 * 1024 && t1_stream < t1_saved,
-        "一级续传（含 identify 首部缓冲）总重叠流式流量应远低于已落盘进度 {t1_saved} B，实测 {t1_stream}"
+        t1_stream <= 512 * 1024 && t1_stream < t1_saved,
+        "一级续传（含 identify 首部缓冲）总重叠流式流量应 <= 512 KiB 且低于已落盘进度 {t1_saved} B，实测 {t1_stream}"
     );
     assert_eq!(
         std::fs::read(downloads.join("tier1.bin")).unwrap(),
@@ -2800,8 +2803,8 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
         tier2_recheck_bytes.load(Ordering::Relaxed)
     );
     assert!(
-        tier2_stream_bytes.load(Ordering::Relaxed) <= 2 * 1024 * 1024,
-        "二级换源至完成（含 identify 首部缓冲）总重叠流式流量应 <= 2 MiB，实测 {}",
+        tier2_stream_bytes.load(Ordering::Relaxed) <= 1024 * 1024,
+        "二级换源至完成（含 identify 首部缓冲）总重叠流式流量应 <= 1 MiB，实测 {}",
         tier2_stream_bytes.load(Ordering::Relaxed)
     );
     assert_eq!(
