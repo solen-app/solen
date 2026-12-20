@@ -1669,15 +1669,17 @@ impl Store {
     /// 被一个进程打开：先对同目录的 `<文件名>.lock` 加排他锁，已被别的进程锁着时报 [`Error::InUse`]；锁随存储释放，
     /// 进程退出时由系统释放。
     pub fn open(path: &Path) -> Result<Store, Error> {
-        Self::open_with_confirmation(path, false)
+        Self::open_with_desktop_defaults(path, false)
     }
 
-    /// 与 [`Store::open`] 相同，首次建库时默认开启开始前确认。已保存的设置保持不变。
+    /// 与 [`Store::open`] 相同，首次建库时初始化桌面端默认策略：无歧义任务默认直接开始（`confirm_before_start = false`）、
+    /// 默认画质上限 `1080p`（单正片多档位视频唯一命中上限自动开下，全超限时回退最低档）以及重名询问（`DuplicatePolicy::Ask`）。
+    /// 已保存的旧库设置保持不变。
     pub fn open_for_desktop(path: &Path) -> Result<Store, Error> {
-        Self::open_with_confirmation(path, true)
+        Self::open_with_desktop_defaults(path, true)
     }
 
-    fn open_with_confirmation(path: &Path, confirm: bool) -> Result<Store, Error> {
+    fn open_with_desktop_defaults(path: &Path, desktop_defaults: bool) -> Result<Store, Error> {
         let parent_dir = path.parent().filter(|d| !d.as_os_str().is_empty());
         if let Some(dir) = parent_dir {
             std::fs::create_dir_all(dir).map_err(io(crate::IoAction::Create, dir))?;
@@ -1710,7 +1712,7 @@ impl Store {
             path: Some(path.to_path_buf()),
             _lock: Some(lock),
         };
-        store.migrate(confirm)?;
+        store.migrate(desktop_defaults)?;
         Ok(store)
     }
 
@@ -1736,11 +1738,15 @@ impl Store {
         Ok(self.conn.transaction()?)
     }
 
-    fn migrate(&mut self, confirm: bool) -> Result<(), Error> {
-        self.migrate_with(&MIGRATIONS, confirm)
+    fn migrate(&mut self, desktop_defaults: bool) -> Result<(), Error> {
+        self.migrate_with(&MIGRATIONS, desktop_defaults)
     }
 
-    fn migrate_with(&mut self, migrations: &[Migration], confirm: bool) -> Result<(), Error> {
+    fn migrate_with(
+        &mut self,
+        migrations: &[Migration],
+        desktop_defaults: bool,
+    ) -> Result<(), Error> {
         let raw_version: i64 = self
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1777,8 +1783,9 @@ impl Store {
         if version == 0 {
             set_proxy(&tx, &Settings::default().proxy)?;
         }
-        if version == 0 && confirm {
-            set_confirm_before_start(&tx, true)?;
+        if version == 0 && desktop_defaults {
+            set_max_height(&tx, std::num::NonZeroU32::new(1080))?;
+            set_on_duplicate(&tx, crate::DuplicatePolicy::Ask)?;
         }
         tx.pragma_update(None, "user_version", schema_version(migrations.len()))?;
         tx.commit()?;
@@ -6180,16 +6187,32 @@ mod tests {
         {
             let mut store = Store::open_for_desktop(&path).unwrap();
             let tx = store.transaction().unwrap();
-            assert!(settings(&tx).unwrap().confirm_before_start);
-            set_confirm_before_start(&tx, false).unwrap();
+            let initial = settings(&tx).unwrap();
+            assert!(!initial.confirm_before_start);
+            assert_eq!(initial.max_height, std::num::NonZeroU32::new(1080));
+            assert_eq!(initial.on_duplicate, crate::DuplicatePolicy::Ask);
+            set_confirm_before_start(&tx, true).unwrap();
+            set_max_height(&tx, None).unwrap();
+            set_on_duplicate(&tx, crate::DuplicatePolicy::AutoNumber).unwrap();
             tx.commit().unwrap();
+        }
+        {
+            let mut store = Store::open_for_desktop(&path).unwrap();
+            let tx = store.transaction().unwrap();
+            let reopened = settings(&tx).unwrap();
+            assert!(reopened.confirm_before_start);
+            assert_eq!(reopened.max_height, None);
+            assert_eq!(reopened.on_duplicate, crate::DuplicatePolicy::AutoNumber);
         }
         let library = dir.join("library.sqlite");
         drop(Store::open(&library).unwrap());
-        for existing in [path, library] {
-            let mut store = Store::open_for_desktop(&existing).unwrap();
+        {
+            let mut store = Store::open_for_desktop(&library).unwrap();
             let tx = store.transaction().unwrap();
-            assert!(!settings(&tx).unwrap().confirm_before_start);
+            let existing = settings(&tx).unwrap();
+            assert!(!existing.confirm_before_start);
+            assert_eq!(existing.max_height, None);
+            assert_eq!(existing.on_duplicate, crate::DuplicatePolicy::AutoNumber);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

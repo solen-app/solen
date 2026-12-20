@@ -89,10 +89,18 @@ pub struct Activity {
     pub live_rate: f64,
 }
 
-/// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西）。
+/// 提示卡片附带的快捷操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeAction {
+    /// 打开「设置 · 下载」以修改默认保存目录
+    OpenDownloadSettings,
+}
+
+/// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西，或首单默认目录非阻塞提示）。
 pub struct Notice {
     pub id: u64,
     pub text: String,
+    pub action: Option<NoticeAction>,
 }
 
 pub struct Tasks {
@@ -115,6 +123,8 @@ pub struct Tasks {
     portable: bool,
     notices: Vec<Notice>,
     next_notice: u64,
+    /// 全新空库首次有任务无歧义自动开始下载时，展示一次非阻塞默认保存目录提示
+    first_auto_start_hint_armed: bool,
     quit: Quit,
     /// 撤回过几次退出（见 [`Tasks::stays`]）
     stays: u64,
@@ -246,6 +256,8 @@ impl Tasks {
             });
         let plugin_updates = count_plugin_updates(&service);
         let browser_statuses = service.browser_statuses();
+        let first_auto_start_hint_armed =
+            rows.is_empty() && batches.is_empty() && settings.folder.is_none();
         let mut tasks = Tasks {
             service,
             next_since: rows.len() as u64,
@@ -258,6 +270,7 @@ impl Tasks {
             portable: data_dir.portable,
             notices: Vec::new(),
             next_notice: 0,
+            first_auto_start_hint_armed,
             quit: Quit::Staying,
             stays: 0,
             free_space: None,
@@ -613,11 +626,12 @@ impl Tasks {
     fn configured(&mut self, cx: &mut Context<Self>) {
         match self.service.settings() {
             Ok(settings) => {
-                if let Some(folder) = &settings.folder
-                    && *folder != self.folder
-                {
-                    self.folder = folder.clone();
-                    self.watch_free_space(cx);
+                if let Some(folder) = &settings.folder {
+                    self.first_auto_start_hint_armed = false;
+                    if *folder != self.folder {
+                        self.folder = folder.clone();
+                        self.watch_free_space(cx);
+                    }
                 }
                 self.settings = settings.clone();
                 cx.emit(TasksEvent::Configured(Box::new(settings)));
@@ -640,9 +654,14 @@ impl Tasks {
             task.status,
             Status::Running | Status::Preparing | Status::Queued
         );
+        let auto_started = matches!(task.status, Status::Running | Status::Queued);
         let row = Row::new(task, Instant::now(), self.next_since);
+        let ever_waited = row.ever_waited;
         self.next_since += 1;
         self.rows.push(row);
+        if auto_started && !ever_waited {
+            self.maybe_show_first_auto_start_hint();
+        }
         if started && self.quitting() {
             self.service.pause(id);
         }
@@ -678,6 +697,10 @@ impl Tasks {
         if !task.checksums.is_empty() {
             row.checksum_progress = None;
         }
+        if matches!(task.status, Status::Waiting(_)) {
+            row.ever_waited = true;
+        }
+        let ever_waited = row.ever_waited;
         row.set_task(task);
         if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) {
             row.preparation = None;
@@ -709,10 +732,15 @@ impl Tasks {
         }
         let now_state = state(&row.task.status);
         let now_queued = row.task.status == Status::Queued;
+        let auto_started =
+            !ever_waited && matches!(row.task.status, Status::Running | Status::Queued);
         let started = matches!(
             row.task.status,
             Status::Running | Status::Preparing | Status::Queued
         );
+        if auto_started {
+            self.maybe_show_first_auto_start_hint();
+        }
         if !was_queued && now_queued {
             let rank = self.queue_rank(id).unwrap_or(1);
             if let Some(row) = self.row_mut(id) {
@@ -1218,11 +1246,32 @@ impl Tasks {
 
     /// 加一条提示；调用方随后通知窗口重画。
     fn add_notice(&mut self, text: String) {
+        self.add_notice_with_action(text, None);
+    }
+
+    fn add_notice_with_action(&mut self, text: String, action: Option<NoticeAction>) {
         self.notices.push(Notice {
             id: self.next_notice,
             text,
+            action,
         });
         self.next_notice += 1;
+    }
+
+    /// 全库首单无歧义自动开始时发出一条非阻塞保存目录提示（仅触发一次）。
+    fn maybe_show_first_auto_start_hint(&mut self) {
+        if !self.first_auto_start_hint_armed {
+            return;
+        }
+        self.first_auto_start_hint_armed = false;
+        let home = dirs::home_dir();
+        let folder = crate::format::path(&self.folder, home.as_deref());
+        let text = tr_format!(
+            "首个任务已开始下载，默认保存至 {folder}",
+            "首個任務已開始下載，預設儲存至 {folder}",
+            "First download started · Saving to {folder}"
+        );
+        self.add_notice_with_action(text, Some(NoticeAction::OpenDownloadSettings));
     }
 
     pub fn dismiss_notice(&mut self, id: u64, cx: &mut Context<Self>) {
