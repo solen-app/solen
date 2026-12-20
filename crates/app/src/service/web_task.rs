@@ -185,6 +185,7 @@ impl Container {
 
 #[derive(Clone, Copy)]
 struct WebExec<'a> {
+    id: TaskId,
     proxy: &'a Proxy,
     speed_limit: &'a tokio::sync::watch::Receiver<Option<NonZeroU64>>,
     saved_bytes: &'a Arc<AtomicU64>,
@@ -240,6 +241,7 @@ impl Shared {
             let spec = task.spec.web().expect("只为网页视频任务开始");
             let leftovers = Mutex::new(Vec::new());
             let exec = WebExec {
+                id: task.id,
                 proxy: &proxy,
                 speed_limit: &speed_rx,
                 saved_bytes: &saved_for_run,
@@ -356,6 +358,7 @@ impl Shared {
         exec: WebExec<'_>,
     ) -> Result<Finished, Stop> {
         let WebExec {
+            id: _,
             proxy,
             speed_limit,
             saved_bytes,
@@ -1131,6 +1134,7 @@ impl Shared {
                     self.fetch_file(
                         request,
                         WebExec {
+                            id: ctx.id,
                             proxy: ctx.proxy,
                             speed_limit: ctx.speed_limit,
                             saved_bytes: ctx.saved_bytes,
@@ -1159,17 +1163,25 @@ impl Shared {
             .work_dir
             .clone()
             .expect("网页视频分轨总有独立任务目录");
-        let job = crate::file::preflight_and_start_file(
+        let ticket = lock(&self.verified_file_resumes).remove(&(ctx.id, part_dir.clone()));
+        let (job, verified_tier) = crate::file::preflight_and_start_file(
             &self.engine,
             request,
             &part_dir,
-            true,
+            crate::file::PreflightOptions {
+                expect_non_html: true,
+                verify_ctx: crate::file::VerifyContext::default(),
+                ticket: ticket.as_ref(),
+            },
             || self.speed.enter_relay(),
             ctx.speed_limit,
             ctx.cancel,
         )
         .await
         .map_err(|error| Stop::core(&error))?;
+        if verified_tier == Some(crate::file::VerifyTier::SampledWeak) {
+            self.events.send(Event::WeakResumeVerified { id: ctx.id });
+        }
         let _core_web = self.speed.enter_core_web();
         let control = job.control();
         let finished = CancellationToken::new();

@@ -1144,6 +1144,33 @@ impl Shell {
                             ),
                         )),
                 );
+            let has_saved_bytes = row
+                .unconfirmed_source
+                .as_ref()
+                .is_some_and(|u| u.downloaded_bytes > 0)
+                || match &row.disk {
+                    crate::tasks::Disk::Read(Some(hs_m3u8_core::Saved::File(f))) => f.bytes > 0,
+                    crate::tasks::Disk::Web(b) => *b > 0,
+                    _ => false,
+                };
+            if has_saved_bytes {
+                let strict = self.replace_strict_full;
+                section =
+                    section.child(div().flex().items_center().gap(px(8.)).child(widgets::chip(
+                        "replace-strict-full",
+                        tr!(
+                            "全量核对已下数据",
+                            "全量核對已下資料",
+                            "Verify all saved bytes"
+                        ),
+                        strict,
+                        Toward::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.replace_strict_full = !this.replace_strict_full;
+                            cx.notify();
+                        }),
+                    )));
+            }
         }
 
         if let Some((_, reason)) = self.replace_error.as_ref().filter(|(tid, _)| *tid == id) {

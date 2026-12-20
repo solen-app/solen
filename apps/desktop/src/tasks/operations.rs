@@ -1238,11 +1238,12 @@ impl Tasks {
         saved
     }
 
-    /// 为过期或停着的任务核对并替换下载来源（[`solen_app::Handle::replace_source`]）。
+    /// 为过期或停着的任务核对并替换下载来源（[`solen_app::Handle::replace_source_with_options`]）。
     pub fn replace_source(
         &mut self,
         id: TaskId,
         input: solen_app::ReplaceInput,
+        strict_full: bool,
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Result<solen_app::ReplaceOutcome, String>>, String> {
         if self.quitting() {
@@ -1265,7 +1266,9 @@ impl Tasks {
             .to_owned());
         }
         row.replacing_source = true;
-        let handle = self.service.replace_source(id, input);
+        let handle = self
+            .service
+            .replace_source_with_options(id, input, strict_full);
         let (reply, rx) = oneshot::channel();
         cx.spawn(async move |this, cx| {
             let outcome = match handle.await {

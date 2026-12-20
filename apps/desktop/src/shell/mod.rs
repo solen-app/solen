@@ -171,6 +171,7 @@ pub struct Shell {
     replace_input_sub: Option<Subscription>,
     replace_command: Option<(TaskId, SharedString, String)>,
     replace_error: Option<(TaskId, String)>,
+    replace_strict_full: bool,
     /// 焦点没落在别处时在主窗口上：按键经它处理（见 keys）
     focus: FocusHandle,
     /// 舞台的：在它上面时上下键换一档
@@ -352,6 +353,7 @@ impl Shell {
             replace_input_sub: None,
             replace_command: None,
             replace_error: None,
+            replace_strict_full: false,
             focus,
             stage_focus: cx.focus_handle().tab_stop(true),
             overlay: None,
@@ -970,6 +972,7 @@ impl Shell {
             self.replace_input_sub = None;
             self.replace_command = None;
             self.replace_error = None;
+            self.replace_strict_full = false;
             return;
         };
         let (done_with_checksum, expected_prefill, dup_offer, replace_idle) = {
@@ -1093,12 +1096,14 @@ impl Shell {
                 self.replace_input_sub = Some(sub);
                 self.replace_command = None;
                 self.replace_error = None;
+                self.replace_strict_full = false;
             }
         } else {
             self.replace_input = None;
             self.replace_input_sub = None;
             self.replace_command = None;
             self.replace_error = None;
+            self.replace_strict_full = false;
         }
     }
 

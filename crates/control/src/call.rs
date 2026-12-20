@@ -22,6 +22,7 @@ pub enum Call {
     Act(Act),
     SetHeaders(SetHeaders),
     SetProxy(SetProxy),
+    SetExpectedChecksum(SetExpectedChecksum),
     ReplaceSource(ReplaceSource),
     RedownloadUnconfirmed(Id),
     DismissUnconfirmed(Id),
@@ -80,6 +81,7 @@ impl Call {
             "tasks.act" => Call::Act(read(params)?),
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
             "tasks.setProxy" => Call::SetProxy(read(params)?),
+            "tasks.setExpectedChecksum" => Call::SetExpectedChecksum(read(params)?),
             "tasks.replaceSource" => Call::ReplaceSource(read(params)?),
             "tasks.redownloadUnconfirmed" => Call::RedownloadUnconfirmed(read(params)?),
             "tasks.dismissUnconfirmed" => Call::DismissUnconfirmed(read(params)?),
@@ -316,10 +318,19 @@ pub struct SetHeaders {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExpectedChecksum {
+    pub id: i64,
+    pub expected_checksum: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceSource {
     pub id: i64,
     pub source: ReplaceSourceParam,
+    #[serde(default, rename = "strictFull")]
+    pub strict_full: bool,
 }
 
 #[derive(Debug, Deserialize)]

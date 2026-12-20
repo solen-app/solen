@@ -427,7 +427,7 @@ async fn handle_file_matrix(
             if headers
                 .get(header::RANGE)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|r| r == "bytes=0-98303")
+                .is_some_and(|r| matches!(r, "bytes=0-65535" | "bytes=65536-98303"))
             {
                 st.prefix_range_probes.fetch_add(1, Ordering::Relaxed);
             }
@@ -647,9 +647,10 @@ fn direct_file_expiration_rejects_html_verifies_range_prefix_and_redownloads_sav
         .unwrap()
         .unwrap();
     assert!(matches!(out_resumed, ReplaceOutcome::Resumed(_)));
-    assert!(
-        state.prefix_range_probes.load(Ordering::Relaxed) >= 1,
-        "应当向新签名直链发起已下载的 96 KiB Range 校验请求"
+    assert_eq!(
+        state.prefix_range_probes.load(Ordering::Relaxed),
+        2,
+        "应当向新签名直链发起覆盖已下载 96 KiB 的 2 次 64 KiB 窗口校验且启动时不重复校验"
     );
     assert_eq!(rt.block_on(wait_ended(&mut events, id)), Status::Done);
     assert_eq!(
@@ -2380,5 +2381,539 @@ fn local_hls_output_target_replace_source_verifies_segments_without_mp4_merge_ch
     let ended = rt.block_on(wait_ended(&mut events, id));
     assert_eq!(ended, Status::Done);
     assert!(downloads.join("local").join("index.m3u8").is_file());
+    service.close().unwrap();
+}
+
+struct CountedRangeStream {
+    rx: mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+}
+
+impl futures_util::Stream for CountedRangeStream {
+    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn read_saved_ranges(work_dir: &Path) -> Vec<(u64, u64)> {
+    let raw = std::fs::read(work_dir.join("ranges.json")).expect("ranges.json 应已存在");
+    let val: serde_json::Value = serde_json::from_slice(&raw).expect("ranges.json 应为合法 JSON");
+    val["ranges"]
+        .as_array()
+        .expect("ranges 字段应为数组")
+        .iter()
+        .map(|pair| {
+            let arr = pair.as_array().expect("每个区间应为二元组");
+            (arr[0].as_u64().unwrap(), arr[1].as_u64().unwrap())
+        })
+        .collect()
+}
+
+fn overlap_with_ranges(ranges: &[(u64, u64)], start: u64, end_exclusive: u64) -> u64 {
+    let mut sum = 0u64;
+    for &(rs, re) in ranges {
+        let s = start.max(rs);
+        let e = end_exclusive.min(re);
+        if e > s {
+            sum += e - s;
+        }
+    }
+    sum
+}
+
+/// 以每块 4 KiB 的流式响应返回指定 Range，并仅在每块实际被客户端接收时累加与真实 `saved_ranges` 重叠的字节，
+/// 既避免 `Engine::identify` 开放区间 `Range: bytes=0-` 虚记未发送字节，也避免把多连接续传补稀疏空洞误算为复核流量。
+fn serve_counted_range_stream(
+    method: &Method,
+    headers: &HeaderMap,
+    body: Arc<Vec<u8>>,
+    content_type: &str,
+    saved_ranges: Vec<(u64, u64)>,
+    counter: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+) -> Response {
+    let total = body.len();
+    if *method == Method::HEAD {
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type.to_owned()),
+                (header::ACCEPT_RANGES, "bytes".to_owned()),
+                (header::CONTENT_LENGTH, total.to_string()),
+            ],
+            Vec::<u8>::new(),
+        )
+            .into_response();
+    }
+    let (start, end, status, open_ended) = if let Some(raw_range) =
+        headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(spec) = raw_range.strip_prefix("bytes=")
+        && let Some((start_s, end_s)) = spec.split_once('-')
+        && let Ok(start) = start_s.trim().parse::<usize>()
+    {
+        if start >= total {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        }
+        let open_ended = end_s.trim().is_empty();
+        let end = if open_ended {
+            total - 1
+        } else {
+            end_s
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(total - 1)
+                .min(total - 1)
+        };
+        (start, end, StatusCode::PARTIAL_CONTENT, open_ended)
+    } else {
+        (0, total - 1, StatusCode::OK, true)
+    };
+    let len = end - start + 1;
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let mut pos = start;
+        while pos <= end {
+            let chunk_end = (pos + 4096 - 1).min(end);
+            let chunk = axum::body::Bytes::copy_from_slice(&body[pos..=chunk_end]);
+            if tx.send(Ok(chunk)).await.is_err() {
+                break;
+            }
+            if let Some((ref closed_counter, ref stream_counter)) = counter {
+                let overlap =
+                    overlap_with_ranges(&saved_ranges, pos as u64, (chunk_end as u64) + 1);
+                if overlap > 0 {
+                    stream_counter.fetch_add(overlap, Ordering::Relaxed);
+                    if !open_ended {
+                        closed_counter.fetch_add(overlap, Ordering::Relaxed);
+                    } else if chunk_end + 1 >= start + 32 * 1024
+                        && (chunk_end + 1 - start).is_multiple_of(32 * 1024)
+                    {
+                        // 给回环对端（如 Linux lo 大发送窗）留出 FIN/RST 投递时间，
+                        // 避免 identify/start_file 元数据探测断连前服务端向内核缓冲区多塞入数 MiB。
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            }
+            pos = chunk_end + 1;
+        }
+    });
+    let mut builder = axum::http::Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string());
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}"),
+        );
+    }
+    builder
+        .body(axum::body::Body::from_stream(CountedRangeStream { rx }))
+        .unwrap()
+}
+
+/// 场景 B：大文件（6 MiB）按校验器强度三级续传与换源复核，消除全量双重重读：
+/// - 一级（同 URL + 强 ETag）：恢复续传时对已落盘区间的真实流式复核流量 <= 96 KiB（64 KiB 尾块 If-Range + identify 首块）；
+/// - 二级（跨签名 URL + expected_checksum 且全局 ChecksumMode::Off）：
+///   换源到完成期间真实流式复核流量 <= 544 KiB（零双重校验），不发 WeakResumeVerified，且完成后强制执行全文件哈希终验；
+/// - 三级（无强 ETag 且无预设摘要）：触发 `Event::WeakResumeVerified`，同前缀中段篡改被 100% 拦截且原进度不动，
+///   开启 `strict_full` 可拦截落在抽样窗间隙内的单字节篡改。
+#[test]
+fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
+    let dir = CleanupDir(scratch_dir("tiered-resume-b"));
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    const TOTAL: usize = 6 * 1024 * 1024;
+    const CUTOFF: u64 = 5 * 1024 * 1024; // >83% 已落盘
+    let payload = Arc::new(deterministic_bytes(TOTAL, 77));
+    let expected_sha256 = solen_app::sha256_hex(&payload);
+
+    // 篡改 1：按 tier3 实际落盘进度动态构造尾窗篡改（无论并发取消落在哪一字节，尾窗必在抽样窗内）
+    let mid_tampered = Arc::new(Mutex::new((*payload).clone()));
+
+    // 篡改 2：落在首窗 [0, 64 KiB) 与第二窗之间（256 KiB 处，抽样窗间隙内），用于验证 strict_full
+    let mut gap_tampered = (*payload).clone();
+    gap_tampered[256 * 1024] ^= 0xA5;
+    let gap_tampered = Arc::new(gap_tampered);
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = new_service(&dir);
+
+    let tier1_reopen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tier1_recheck_bytes = Arc::new(AtomicU64::new(0));
+    let tier1_stream_bytes = Arc::new(AtomicU64::new(0));
+    let tier2_recheck_bytes = Arc::new(AtomicU64::new(0));
+    let tier2_stream_bytes = Arc::new(AtomicU64::new(0));
+    let tier3_weak_recheck_bytes = Arc::new(AtomicU64::new(0));
+    let tier3_stream_bytes = Arc::new(AtomicU64::new(0));
+    let tier1_saved_ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let tier2_saved_ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let tier3_saved_ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let tier2_old_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tier3_old_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let base = rt.block_on({
+        let payload = payload.clone();
+        let mid_tampered = mid_tampered.clone();
+        let gap_tampered = gap_tampered.clone();
+        let tier1_reopen = tier1_reopen.clone();
+        let tier1_recheck_bytes = tier1_recheck_bytes.clone();
+        let tier1_stream_bytes = tier1_stream_bytes.clone();
+        let tier2_recheck_bytes = tier2_recheck_bytes.clone();
+        let tier2_stream_bytes = tier2_stream_bytes.clone();
+        let tier3_weak_recheck_bytes = tier3_weak_recheck_bytes.clone();
+        let tier3_stream_bytes = tier3_stream_bytes.clone();
+        let tier1_saved_ranges = tier1_saved_ranges.clone();
+        let tier2_saved_ranges = tier2_saved_ranges.clone();
+        let tier3_saved_ranges = tier3_saved_ranges.clone();
+        let tier2_old_expired = tier2_old_expired.clone();
+        let tier3_old_expired = tier3_old_expired.clone();
+        async move {
+            let app = axum::Router::new().fallback(
+                move |method: Method, headers: HeaderMap, uri: Uri| {
+                    let payload = payload.clone();
+                    let mid_tampered = mid_tampered.clone();
+                    let gap_tampered = gap_tampered.clone();
+                    let tier1_reopen = tier1_reopen.clone();
+                    let tier1_recheck_bytes = tier1_recheck_bytes.clone();
+                    let tier1_stream_bytes = tier1_stream_bytes.clone();
+                    let tier2_recheck_bytes = tier2_recheck_bytes.clone();
+                    let tier2_stream_bytes = tier2_stream_bytes.clone();
+                    let tier3_weak_recheck_bytes = tier3_weak_recheck_bytes.clone();
+                    let tier3_stream_bytes = tier3_stream_bytes.clone();
+                    let tier1_saved_ranges = tier1_saved_ranges.clone();
+                    let tier2_saved_ranges = tier2_saved_ranges.clone();
+                    let tier3_saved_ranges = tier3_saved_ranges.clone();
+                    let tier2_old_expired = tier2_old_expired.clone();
+                    let tier3_old_expired = tier3_old_expired.clone();
+                    async move {
+                        match uri.path() {
+                            "/tier1.bin" => {
+                                let mut resp = if !tier1_reopen.load(Ordering::Relaxed) {
+                                    serve_expiring_at_offset(
+                                        &method,
+                                        &headers,
+                                        &payload,
+                                        "application/zip",
+                                        CUTOFF as usize,
+                                        StatusCode::GONE,
+                                    )
+                                } else {
+                                    serve_counted_range_stream(
+                                        &method,
+                                        &headers,
+                                        payload,
+                                        "application/zip",
+                                        tier1_saved_ranges.lock().unwrap().clone(),
+                                        Some((tier1_recheck_bytes, tier1_stream_bytes)),
+                                    )
+                                };
+                                resp.headers_mut()
+                                    .insert(header::ETAG, "\"tier1-strong\"".parse().unwrap());
+                                resp
+                            }
+                            "/tier2-old.bin" => {
+                                if tier2_old_expired.load(Ordering::Relaxed) {
+                                    return (StatusCode::GONE, "expired").into_response();
+                                }
+                                serve_expiring_at_offset(
+                                    &method,
+                                    &headers,
+                                    &payload,
+                                    "application/zip",
+                                    CUTOFF as usize,
+                                    StatusCode::GONE,
+                                )
+                            }
+                            "/tier2-fresh.bin" => serve_counted_range_stream(
+                                &method,
+                                &headers,
+                                payload,
+                                "application/zip",
+                                tier2_saved_ranges.lock().unwrap().clone(),
+                                Some((tier2_recheck_bytes, tier2_stream_bytes)),
+                            ),
+                            "/tier3-old.bin" => {
+                                if tier3_old_expired.load(Ordering::Relaxed) {
+                                    return (StatusCode::GONE, "expired").into_response();
+                                }
+                                serve_expiring_at_offset(
+                                    &method,
+                                    &headers,
+                                    &payload,
+                                    "application/zip",
+                                    CUTOFF as usize,
+                                    StatusCode::GONE,
+                                )
+                            }
+                            "/tier3-mid-tampered.bin" => {
+                                let data = mid_tampered.lock().unwrap().clone();
+                                serve_bytes_with_range(
+                                    &method,
+                                    &headers,
+                                    &data,
+                                    "application/zip",
+                                    true,
+                                )
+                            }
+                            "/tier3-gap-tampered.bin" => serve_bytes_with_range(
+                                &method,
+                                &headers,
+                                &gap_tampered,
+                                "application/zip",
+                                true,
+                            ),
+                            "/tier3-fresh.bin" => serve_counted_range_stream(
+                                &method,
+                                &headers,
+                                payload,
+                                "application/zip",
+                                tier3_saved_ranges.lock().unwrap().clone(),
+                                Some((tier3_weak_recheck_bytes, tier3_stream_bytes)),
+                            ),
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                },
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            format!("http://{addr}")
+        }
+    });
+
+    // 1. 一级：同 URL + 强 ETag 断流续传 -> 真实流式重读已落盘区间流量 <= 96 KiB
+    let t1_saved = rt.block_on(async {
+        let mut pasted = service
+            .paste(&format!("{base}/tier1.bin"), &downloads, 1)
+            .await
+            .unwrap();
+        let id = pasted.remove(0).unwrap().id;
+        assert!(matches!(
+            wait_ended_at(&mut events, id, "tier1-break").await,
+            Status::Failed(_)
+        ));
+        let saved = match service.inspect(id).await.unwrap().unwrap() {
+            Some(Saved::File(s)) => s.bytes,
+            other => panic!("tier1 应已有落盘进度：{other:?}"),
+        };
+        assert!(
+            saved >= 2 * 1024 * 1024,
+            "tier1 首次应落盘 >= 2 MiB，实测 {saved}"
+        );
+        let ranges = read_saved_ranges(service.task(id).unwrap().work_dir.as_deref().unwrap());
+        *tier1_saved_ranges.lock().unwrap() = ranges;
+        tier1_reopen.store(true, Ordering::Relaxed);
+        service.resume(id).unwrap();
+        assert_eq!(
+            wait_ended_at(&mut events, id, "tier1-done").await,
+            Status::Done
+        );
+        saved
+    });
+    assert!(
+        tier1_recheck_bytes.load(Ordering::Relaxed) <= 64 * 1024,
+        "一级续传（已下 {t1_saved} B）闭区间复核流量应 <= 64 KiB，实测 {}",
+        tier1_recheck_bytes.load(Ordering::Relaxed)
+    );
+    let t1_stream = tier1_stream_bytes.load(Ordering::Relaxed);
+    assert!(
+        t1_stream <= 512 * 1024 && t1_stream < t1_saved,
+        "一级续传（含 identify 首部缓冲）总重叠流式流量应 <= 512 KiB 且低于已落盘进度 {t1_saved} B，实测 {t1_stream}"
+    );
+    assert_eq!(
+        std::fs::read(downloads.join("tier1.bin")).unwrap(),
+        *payload
+    );
+
+    // 2. 二级：无强 ETag 但带 expected_checksum + 全局 ChecksumMode::Off
+    //    -> 真实流式复核流量 <= 544 KiB（零双重校验）、不发 WeakResumeVerified 且完成后强制算出 SHA-256 终验
+    service.set_checksum(ChecksumMode::Off).unwrap();
+    let t2_saved = rt.block_on(async {
+        let mut pasted = service
+            .paste(&format!("{base}/tier2-old.bin"), &downloads, 2)
+            .await
+            .unwrap();
+        let id = pasted.remove(0).unwrap().id;
+        assert!(matches!(
+            wait_ended_at(&mut events, id, "tier2-expire").await,
+            Status::Failed(_)
+        ));
+        let saved = match service.inspect(id).await.unwrap().unwrap() {
+            Some(Saved::File(s)) => s.bytes,
+            other => panic!("tier2 应已有落盘进度：{other:?}"),
+        };
+        assert!(
+            saved >= 2 * 1024 * 1024,
+            "tier2 首次应落盘 >= 2 MiB，实测 {saved}"
+        );
+        let ranges = read_saved_ranges(service.task(id).unwrap().work_dir.as_deref().unwrap());
+        *tier2_saved_ranges.lock().unwrap() = ranges;
+        tier2_old_expired.store(true, Ordering::Relaxed);
+        service
+            .set_expected_checksum(id, Some(expected_sha256.clone()))
+            .unwrap();
+        let out = service
+            .replace_source(id, ReplaceInput::Pasted(format!("{base}/tier2-fresh.bin")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out, ReplaceOutcome::Resumed(_)));
+        let mut saw_weak = false;
+        let ended = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("事件通道不应关闭") {
+                    Event::WeakResumeVerified { id: wid } if wid == id => saw_weak = true,
+                    Event::Ended {
+                        id: eid, status, ..
+                    } if eid == id => return status,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("tier2-done 超时");
+        assert_eq!(ended, Status::Done);
+        assert!(
+            !saw_weak,
+            "带 expected_checksum 的二级换源不应触发 WeakResumeVerified"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if service.task(id).unwrap().checksums.sha256.as_deref()
+                    == Some(expected_sha256.as_str())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("带 expected_checksum 的任务在 ChecksumMode::Off 下也必须执行完成后终验");
+        saved
+    });
+    assert!(
+        tier2_recheck_bytes.load(Ordering::Relaxed) <= 512 * 1024,
+        "二级换源至完成闭区间复核流量应 <= 512 KiB（无双重校验），实测 {}",
+        tier2_recheck_bytes.load(Ordering::Relaxed)
+    );
+    let t2_stream = tier2_stream_bytes.load(Ordering::Relaxed);
+    assert!(
+        t2_stream <= 1536 * 1024 && t2_stream < t2_saved,
+        "二级换源至完成（含 identify 首部缓冲）总重叠流式流量应 <= 1536 KiB 且低于已落盘进度 {t2_saved} B，实测 {t2_stream}"
+    );
+    assert_eq!(
+        std::fs::read(downloads.join("tier2-old.bin")).unwrap(),
+        *payload
+    );
+
+    // 3. 三级：无强 ETag 且无预设摘要 -> 拦截中段篡改 + strict_full 拦截间隙单字节篡改 + 通过时发 WeakResumeVerified
+    rt.block_on(async {
+        let mut pasted = service
+            .paste(&format!("{base}/tier3-old.bin"), &downloads, 3)
+            .await
+            .unwrap();
+        let id = pasted.remove(0).unwrap().id;
+        assert!(matches!(
+            wait_ended_at(&mut events, id, "tier3-expire").await,
+            Status::Failed(_)
+        ));
+        let saved = match service.inspect(id).await.unwrap().unwrap() {
+            Some(Saved::File(s)) => s.bytes,
+            other => panic!("tier3 应已有落盘进度：{other:?}"),
+        };
+        assert!(
+            saved >= 2 * 1024 * 1024,
+            "tier3 首次应落盘 >= 2 MiB，实测 {saved}"
+        );
+        {
+            let mut tampered = mid_tampered.lock().unwrap();
+            for b in &mut tampered[64 * 1024..] {
+                *b ^= 0x5A;
+            }
+        }
+        let ranges = read_saved_ranges(service.task(id).unwrap().work_dir.as_deref().unwrap());
+        *tier3_saved_ranges.lock().unwrap() = ranges;
+        tier3_old_expired.store(true, Ordering::Relaxed);
+
+        // 中段抽样点篡改 -> PrefixMismatch 且本地进度保留
+        let mid_out = service
+            .replace_source(
+                id,
+                ReplaceInput::Pasted(format!("{base}/tier3-mid-tampered.bin")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            mid_out,
+            ReplaceOutcome::Unconfirmed(ref u)
+                if u.reasons == vec![MismatchItem::PrefixMismatch]
+                    && u.downloaded_bytes == saved
+        ));
+
+        // 抽样窗间隙内单字节篡改，开启 strict_full 必被拦截
+        let strict_out = service
+            .replace_source_with_options(
+                id,
+                ReplaceInput::Pasted(format!("{base}/tier3-gap-tampered.bin")),
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            strict_out,
+            ReplaceOutcome::Unconfirmed(ref u)
+                if u.reasons == vec![MismatchItem::PrefixMismatch]
+                    && u.downloaded_bytes == saved
+        ));
+
+        // 换到同内容新地址 -> 通过抽样核对、发出 WeakResumeVerified、无双重校验并续传完成
+        let ok_out = service
+            .replace_source(id, ReplaceInput::Pasted(format!("{base}/tier3-fresh.bin")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ok_out, ReplaceOutcome::Resumed(_)));
+
+        let mut saw_weak = false;
+        let ended = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("事件通道不应关闭") {
+                    Event::WeakResumeVerified { id: wid } if wid == id => saw_weak = true,
+                    Event::Ended {
+                        id: eid, status, ..
+                    } if eid == id => return status,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("tier3-done 超时");
+        assert_eq!(ended, Status::Done);
+        assert!(saw_weak, "三级弱校验续传必须发出 WeakResumeVerified 事件");
+    });
+    assert!(
+        tier3_weak_recheck_bytes.load(Ordering::Relaxed) <= 512 * 1024,
+        "三级换源闭区间复核流量应 <= 512 KiB，实测 {}",
+        tier3_weak_recheck_bytes.load(Ordering::Relaxed)
+    );
+    assert!(
+        tier3_stream_bytes.load(Ordering::Relaxed) <= 2 * 1024 * 1024,
+        "三级换源（含 identify 首部缓冲）总重叠流式流量应 <= 2 MiB，实测 {}",
+        tier3_stream_bytes.load(Ordering::Relaxed)
+    );
+    assert_eq!(
+        std::fs::read(downloads.join("tier3-old.bin")).unwrap(),
+        *payload
+    );
+
     service.close().unwrap();
 }

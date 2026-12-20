@@ -79,7 +79,7 @@ pub enum MismatchItem {
 impl MismatchItem {
     fn from_ranges(check: RangeCheck) -> Option<Self> {
         match check {
-            RangeCheck::Verified => None,
+            RangeCheck::Verified(_) => None,
             RangeCheck::Changed => Some(Self::PrefixMismatch),
             RangeCheck::NoRanges => Some(Self::NoRanges),
             RangeCheck::Html => Some(Self::HtmlPage {
@@ -264,6 +264,8 @@ struct Candidate {
     headers: Vec<(String, String)>,
     /// 请求头是否已完整指定（例如来自 cURL 命令或内置网页捕获），不再叠加旧请求头
     headers_complete: bool,
+    /// 用户是否显式要求全量逐字节复核已落盘区间
+    strict_full: bool,
 }
 
 struct DirectVerify {
@@ -271,6 +273,7 @@ struct DirectVerify {
     url: Url,
     headers: Vec<(String, String)>,
     is_ephemeral: bool,
+    strict_full: bool,
 }
 
 struct WebVerifyInput<'a> {
@@ -283,6 +286,7 @@ struct WebVerifyInput<'a> {
     candidate_page_url: Url,
     cookie_headers: Vec<(String, String)>,
     is_ephemeral: bool,
+    strict_full: bool,
     proxy: &'a Proxy,
 }
 
@@ -302,9 +306,19 @@ impl Handle {
         id: TaskId,
         input: ReplaceInput,
     ) -> JoinHandle<Result<ReplaceOutcome, Error>> {
+        self.replace_source_with_options(id, input, false)
+    }
+
+    /// 同 [`Handle::replace_source`]，当 `strict_full` 为 `true` 时对已下载区间执行全量逐字节核对而非抽样。
+    pub fn replace_source_with_options(
+        &self,
+        id: TaskId,
+        input: ReplaceInput,
+        strict_full: bool,
+    ) -> JoinHandle<Result<ReplaceOutcome, Error>> {
         let shared = self.shared.clone();
         self.runtime()
-            .spawn(async move { shared.replace_source(id, input).await })
+            .spawn(async move { shared.replace_source(id, input, strict_full).await })
     }
 
     /// 对换源核对未通过（[`UnconfirmedSource`]）的任务选择「重新下载 · 另存」：
@@ -539,6 +553,7 @@ impl Shared {
         self: &Arc<Self>,
         id: TaskId,
         input: ReplaceInput,
+        strict_full: bool,
     ) -> Result<ReplaceOutcome, Error> {
         let (flow, task, proxy, effective_headers, is_ephemeral) = {
             let mut store = lock(&self.store);
@@ -577,7 +592,8 @@ impl Shared {
 
         match input {
             ReplaceInput::Pasted(raw) => {
-                let candidate = parse_pasted_candidate(&raw)?;
+                let mut candidate = parse_pasted_candidate(&raw)?;
+                candidate.strict_full = strict_full;
                 self.verify_and_apply_candidate(
                     flow,
                     &task,
@@ -606,6 +622,7 @@ impl Shared {
                         url: target_url,
                         headers: effective_headers,
                         is_ephemeral,
+                        strict_full,
                     },
                     &proxy,
                 )
@@ -628,6 +645,7 @@ impl Shared {
                                 url: source_page,
                                 headers: effective_headers,
                                 is_ephemeral,
+                                strict_full,
                             },
                             &proxy,
                         )
@@ -830,6 +848,7 @@ impl Shared {
             url: page_url,
             headers: effective_headers,
             is_ephemeral,
+            strict_full,
             ..
         } = direct;
         let cookie_headers = filter_cookie_headers(&effective_headers)?;
@@ -870,6 +889,7 @@ impl Shared {
                     candidate_page_url: page_url,
                     cookie_headers,
                     is_ephemeral,
+                    strict_full,
                     proxy,
                 })
                 .await
@@ -891,6 +911,7 @@ impl Shared {
                         url: target,
                         headers: merged,
                         is_ephemeral,
+                        strict_full,
                     },
                     proxy,
                 )
@@ -930,6 +951,7 @@ impl Shared {
                         url: target,
                         headers,
                         is_ephemeral,
+                        strict_full,
                     },
                     proxy,
                 )
@@ -1005,6 +1027,7 @@ impl Shared {
                         candidate_page_url: candidate.url,
                         cookie_headers,
                         is_ephemeral,
+                        strict_full: candidate.strict_full,
                         proxy,
                     })
                     .await
@@ -1052,6 +1075,7 @@ impl Shared {
                         url: target,
                         headers: redirected_headers,
                         is_ephemeral,
+                        strict_full: candidate.strict_full,
                     },
                     proxy,
                 )
@@ -1066,6 +1090,7 @@ impl Shared {
                 url: candidate.url,
                 headers: merged_headers,
                 is_ephemeral,
+                strict_full: candidate.strict_full,
             },
             proxy,
         )
@@ -1108,6 +1133,7 @@ impl Shared {
             headers: candidate_headers,
             is_ephemeral,
             chunk_size,
+            strict_full,
         } = direct;
         let chunk_size = chunk_size.or(file_spec.chunk_size);
         let id = task.id;
@@ -1133,6 +1159,7 @@ impl Shared {
 
         let mut reasons = Vec::new();
         let mut matched_info: Option<FileInfo> = None;
+        let mut verified_tier_out: Option<file::VerifyTier> = None;
 
         match identified {
             Resource::Page { .. } if expect_non_html => {
@@ -1223,24 +1250,39 @@ impl Shared {
                 }
             }
 
-            if reasons.is_empty()
-                && let Some(reason) = MismatchItem::from_ranges(
-                    file::verify_saved_ranges(
-                        &work_dir,
-                        &local,
-                        &source,
-                        info,
-                        chunk_size,
-                        (
-                            self.speed.enter_relay().as_ref(),
-                            self.replacement_limit(&flow)?.as_ref(),
-                        ),
-                        &flow.cancel,
-                    )
-                    .await?,
-                )
-            {
-                reasons.push(reason);
+            let mut verified_tier: Option<file::VerifyTier> = None;
+            if reasons.is_empty() {
+                let verify_ctx = file::VerifyContext {
+                    expected_etag: file_spec.expected.etag.as_deref(),
+                    has_expected_checksum: task
+                        .expected_checksum
+                        .as_deref()
+                        .and_then(crate::checksum::parse_expected)
+                        .is_some(),
+                    strict_full,
+                };
+                let range_check = file::verify_saved_ranges(file::VerifyRequest {
+                    work_dir: &work_dir,
+                    local: &local,
+                    source: &source,
+                    info,
+                    ctx: verify_ctx,
+                    chunk_size,
+                    limits: (
+                        self.speed.enter_relay().as_ref(),
+                        self.replacement_limit(&flow)?.as_ref(),
+                    ),
+                    cancel: &flow.cancel,
+                })
+                .await?;
+                if let RangeCheck::Verified(tier) = range_check {
+                    verified_tier = Some(tier);
+                } else if let Some(reason) = MismatchItem::from_ranges(range_check) {
+                    reasons.push(reason);
+                }
+            }
+            if reasons.is_empty() {
+                verified_tier_out = verified_tier;
             }
         }
 
@@ -1328,6 +1370,24 @@ impl Shared {
             });
         }
         self.events.send(Event::SourceReplaced { id });
+        if local.downloaded_bytes > 0
+            && let Some(tier) = verified_tier_out
+        {
+            if tier == file::VerifyTier::SampledWeak {
+                self.events.send(Event::WeakResumeVerified { id });
+            }
+            lock(&self.verified_file_resumes).insert(
+                (id, work_dir),
+                file::VerifiedResumeTicket {
+                    url_digest: file::sha256_hex(candidate_url.as_str()),
+                    etag: info.etag.clone(),
+                    length: info.length,
+                    downloaded_bytes: local.downloaded_bytes,
+                    tier,
+                    verified_at: std::time::Instant::now(),
+                },
+            );
+        }
         let batch_id = updated.batch_id;
         self.events.send(Event::Changed {
             task: Box::new(updated),
@@ -1613,6 +1673,7 @@ impl Shared {
             candidate_page_url,
             cookie_headers,
             is_ephemeral,
+            strict_full,
             proxy,
         } = input;
         let id = task.id;
@@ -1633,6 +1694,7 @@ impl Shared {
         }
 
         let mut lane_rewrites: Vec<(PathBuf, Url, Option<String>, Option<String>)> = Vec::new();
+        let mut lane_tickets: Vec<(PathBuf, file::VerifiedResumeTicket)> = Vec::new();
         if reasons.is_empty() {
             for lane in lanes(web) {
                 let verified_file = lane.file(&verified_dir);
@@ -1707,24 +1769,44 @@ impl Shared {
                                     });
                                     break;
                                 }
-                                if let Some(reason) = MismatchItem::from_ranges(
-                                    file::verify_saved_ranges(
-                                        &part_dir,
-                                        &local,
-                                        &src,
-                                        &info,
-                                        fmt.chunk_size.and_then(NonZeroU64::new),
-                                        (
-                                            self.speed.enter_relay().as_ref(),
-                                            self.replacement_limit(&flow)?.as_ref(),
-                                        ),
-                                        &flow.cancel,
-                                    )
-                                    .await?,
-                                ) {
-                                    reasons.push(reason);
-                                    break;
-                                }
+                                let range_check = file::verify_saved_ranges(file::VerifyRequest {
+                                    work_dir: &part_dir,
+                                    local: &local,
+                                    source: &src,
+                                    info: &info,
+                                    ctx: file::VerifyContext {
+                                        expected_etag: None,
+                                        has_expected_checksum: false,
+                                        strict_full,
+                                    },
+                                    chunk_size: fmt.chunk_size.and_then(NonZeroU64::new),
+                                    limits: (
+                                        self.speed.enter_relay().as_ref(),
+                                        self.replacement_limit(&flow)?.as_ref(),
+                                    ),
+                                    cancel: &flow.cancel,
+                                })
+                                .await?;
+                                let lane_tier = match range_check {
+                                    RangeCheck::Verified(tier) => tier,
+                                    other => {
+                                        if let Some(reason) = MismatchItem::from_ranges(other) {
+                                            reasons.push(reason);
+                                        }
+                                        break;
+                                    }
+                                };
+                                lane_tickets.push((
+                                    part_dir.clone(),
+                                    file::VerifiedResumeTicket {
+                                        url_digest: file::sha256_hex(fmt_url.as_str()),
+                                        etag: info.etag.clone(),
+                                        length: info.length,
+                                        downloaded_bytes: local.downloaded_bytes,
+                                        tier: lane_tier,
+                                        verified_at: std::time::Instant::now(),
+                                    },
+                                ));
                                 lane_rewrites.push((
                                     part_dir,
                                     fmt_url,
@@ -1866,6 +1948,18 @@ impl Shared {
             });
         }
         self.events.send(Event::SourceReplaced { id });
+        if !lane_tickets.is_empty() {
+            let any_weak = lane_tickets
+                .iter()
+                .any(|(_, t)| t.tier == file::VerifyTier::SampledWeak && t.downloaded_bytes > 0);
+            if any_weak {
+                self.events.send(Event::WeakResumeVerified { id });
+            }
+            let mut tickets = lock(&self.verified_file_resumes);
+            for (part_dir, ticket) in lane_tickets {
+                tickets.insert((id, part_dir), ticket);
+            }
+        }
         let batch_id = updated.batch_id;
         self.events.send(Event::Changed {
             task: Box::new(updated),
@@ -2200,6 +2294,7 @@ impl Shared {
                                 url: stream.url,
                                 headers: matched_headers,
                                 headers_complete: true,
+                                strict_full: false,
                             });
                         }
                     }
@@ -2239,6 +2334,7 @@ impl Shared {
                                 url: source_page.clone(),
                                 headers: matched_headers,
                                 headers_complete: true,
+                                strict_full: false,
                             });
                         }
                     }
@@ -2260,6 +2356,7 @@ impl Shared {
             url: picked_url,
             headers,
             headers_complete: true,
+            strict_full: false,
         })
     }
 
@@ -2403,6 +2500,7 @@ fn parse_pasted_candidate(text: &str) -> Result<Candidate, Error> {
             url: req.url,
             headers: req.headers,
             headers_complete: true,
+            strict_full: false,
         });
     }
     let lines: Vec<&str> = trimmed
@@ -2431,6 +2529,7 @@ fn parse_pasted_candidate(text: &str) -> Result<Candidate, Error> {
         url,
         headers: Vec::new(),
         headers_complete: false,
+        strict_full: false,
     })
 }
 
