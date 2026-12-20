@@ -2,7 +2,7 @@
 //! 给出操作（[`crate::Handle::actions`]）。
 
 use crate::web::Container;
-use crate::{FailureKind, Kind, OutputSpec, Status, Task, intake};
+use crate::{FailureKind, Kind, OutputSpec, Status, Task};
 
 /// 对任务能做的一件事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +104,7 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
         actions: actions.to_vec(),
         resume_after_headers: false,
     };
-    let headers = has_headers(task);
+    let headers = task.can_edit_headers();
     match &task.status {
         Status::Preparing => only(&[Action::Pause, Action::Discard]),
         Status::Waiting(ask) => {
@@ -161,14 +161,6 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
         }
         Status::DiscardUnfinished => only(&[Action::Discard]),
     }
-}
-
-/// 只有共用一组 HTTP 请求头的任务可直接编辑。分轨各自的凭据不能跨来源复用。
-fn has_headers(task: &Task) -> bool {
-    task.spec.torrent().is_none()
-        && task.spec.cloud().is_none()
-        && !task.spec.web().is_some_and(crate::WebSpec::page_tracks)
-        && !intake::torrent_source(&task.spec.url)
 }
 
 /// 定下了的任务没有自己的任务目录（见 [`Task::work_dir`]；BT 本就没有，云离线列出文件之前也没有，不算）：不能继续，
