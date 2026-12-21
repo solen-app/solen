@@ -646,6 +646,7 @@ mod tests {
             warnings: Vec::new(),
             incomplete: false,
             cookies: Vec::new(),
+            expected_checksum: None,
         }
     }
 

@@ -75,9 +75,13 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batches.rename` | `id`，`title` | `{ batch }` |
 | `batches.setPreferences` | `id`，`maxHeight?`，`webPreference?`，`audioOnly?`，`folder?`，`autoCategorize?`，`namingTemplate?` | `{ batch }`（仅限 `"previewing"` 阶段） |
 | `batches.setChecked` | `id`，`itemIds`，`checked` | `{ batch }`（仅限 `"previewing"` 阶段） |
-| `batches.setItemOverride` | `id`，`itemId`，`maxHeight?`（正整数、`null` 或 `"inherit"`），`audioOnly?`，`customName?` | `{ batch }`（仅限 `"previewing"` 阶段） |
-| `batches.start` | `id` | `{ batch }`（仅限 `"previewing"` 阶段）：按预览顺序将已勾选项连续排入队列并套用批次偏好与命名模板 |
+| `batches.setItemOverride` | `id`，`itemId`，`maxHeight?`（正整数、`null` 或 `"inherit"`），`audioOnly?`，`customName?`，`subfolder?` | `{ batch }`（仅限 `"previewing"` 阶段） |
+| `batches.previewPlan` | `id` | `{ preview }`：提交前预览汇总（命中数、排除数、冲突数及每条目的排除原因、命中规则、最终落盘路径与同名冲突） |
+| `batches.start` | `id` | `{ batch }`（仅限 `"previewing"` 阶段）：按预览顺序将已勾选项连续排入队列并套用单条覆盖、批次偏好与已保存规则 |
 | `batches.act` | `id`，`action`，`failureKind?`（同 `status.reason`，如 `"network"` 或 `"status:403"`），`curl?` | `discard` 为 `{ leftovers }`，其余（`pause` / `resume` / `move-to-front` / `retry-failed` / `install-plugin` / `apply-curl` / `discard-failed-group`）为 `{ count }` |
+| `batchRules.list` | | `{ rules }`：全部已保存的按站点/文件类型/扩展名批量规则 |
+| `batchRules.save` | `id?`，`name`，`host?`，`mediaKind?`，`extension?`，`maxHeight?`，`webPreference?`，`audioOnly?`，`subfolder?`，`autoCategorize?`，`namingTemplate?` | `{ rule }`：新建或更新批量规则（`host` / `mediaKind` / `extension` 至少填一项） |
+| `batchRules.delete` | `id` | 删除指定批量规则 |
 | `diagnostics.export` | `path?`（输出 `.zip` 的绝对路径；省略时写入默认保存目录下的 `solen-diagnostics-<UTC时间戳>.zip`） | `{ path, bytes, entries, crashLogs, failedTasks }`：脱敏后的诊断包归档摘要（绝不包含插件会话数据、原始数据库、凭据或令牌） |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |

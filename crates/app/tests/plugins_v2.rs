@@ -1143,6 +1143,7 @@ if __name__ == "__main__":
             title: Some("OrphanBound".to_owned()),
             duration: None,
             size: None,
+            expected_checksum: None,
             inherited_account_id: Some("acc-1".to_owned()),
         }],
     };
@@ -3015,6 +3016,7 @@ if __name__ == "__main__":
                 max_height: None,
                 audio_only: None,
                 custom_name: Some("自定义雪线第1集".to_owned()),
+                subfolder: None,
             },
         )
         .unwrap();

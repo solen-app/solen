@@ -3,6 +3,7 @@
 
 mod actions;
 pub mod batch;
+pub mod batch_rules;
 mod batch_store;
 pub mod browser;
 mod category;
@@ -44,6 +45,12 @@ pub use batch::{
     BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule, BatchUnusable, EffectiveTrack,
     MergedBasis, RawContentId, SuspectedBasis, apply_naming_template, magnet_info_hash,
     preview_first_file_name, strong_origin_etag,
+};
+pub use batch_rules::{
+    BatchExcludeReason, BatchPathConflict, BatchPreferenceMask, BatchPreviewEntry, BatchRule,
+    BatchRuleId, BatchSubmissionPreview, EffectiveItemConfig, item_effective_extension,
+    match_best_rule, preview_batch_submission, resolve_item_effective, scan_existing_disk_keys,
+    validate_relative_subfolder,
 };
 pub use browser::{
     BrowserConnection, BrowserKind, BrowserRegistration, BrowserSettings, BrowserStatus,

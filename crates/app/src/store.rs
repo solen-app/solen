@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 29] = [
+const MIGRATIONS: [Migration; 30] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -60,6 +60,7 @@ const MIGRATIONS: [Migration; 29] = [
     add_private_headers,
     add_page_tracks,
     add_hls_mkv_subtitles_and_media_summary,
+    crate::batch_store::migrate_v30,
 ];
 
 /// 第 29 版：支持 HLS / DASH 输出 MKV 容器、单条基础字幕交付方式与完成详情页媒体轨道明细（含关联外挂字幕路径）。

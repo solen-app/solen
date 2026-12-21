@@ -104,18 +104,39 @@ pub(crate) fn split_text(
     }
     let hide_input = (batch.is_some() && lines.len() > 1)
         || lines.iter().any(|(_, line)| curl::is_command(line));
-    Ok(lines
-        .into_iter()
-        .map(|(number, line)| {
-            parse_line(line, folder).map_err(|err| {
-                if hide_input {
-                    err.at(format!("#{number}"))
-                } else {
-                    err
+    let mut out = Vec::with_capacity(lines.len());
+    for (number, line) in lines {
+        let remaining = MAX_LINES.saturating_sub(out.len());
+        match expand_url_template(line, remaining) {
+            Ok(Some(expanded)) => {
+                for expanded_url in expanded {
+                    out.push(parse_line(&expanded_url, folder).map_err(|err| {
+                        if hide_input {
+                            err.at(format!("#{number}"))
+                        } else {
+                            err
+                        }
+                    }));
                 }
-            })
-        })
-        .collect())
+            }
+            Ok(None) => {
+                if out.len() + 1 > MAX_LINES {
+                    return Err(InputError::TooMany(out.len() + 1).into());
+                }
+                out.push(parse_line(line, folder).map_err(|err| {
+                    if hide_input {
+                        err.at(format!("#{number}"))
+                    } else {
+                        err
+                    }
+                }));
+            }
+            Err(overflow) => {
+                return Err(InputError::TooMany(out.len().saturating_add(overflow)).into());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 把选定或拖入的一组本机文件路径 `paths` 拆成要建的任务，都存到 `folder`：
@@ -154,9 +175,31 @@ pub fn split_paths(
                     return Err(InputError::TooMany(items.len() + text_lines.len()).into());
                 }
                 for (number, line) in text_lines {
-                    items.push(
-                        parse_line(line, folder).map_err(|err| err.at(position(Some(number)))),
-                    );
+                    let remaining = MAX_LINES.saturating_sub(items.len());
+                    match expand_url_template(line, remaining) {
+                        Ok(Some(expanded)) => {
+                            for expanded_url in expanded {
+                                items.push(
+                                    parse_line(&expanded_url, folder)
+                                        .map_err(|err| err.at(position(Some(number)))),
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            if items.len() + 1 > MAX_LINES {
+                                return Err(InputError::TooMany(items.len() + 1).into());
+                            }
+                            items.push(
+                                parse_line(line, folder)
+                                    .map_err(|err| err.at(position(Some(number)))),
+                            );
+                        }
+                        Err(overflow) => {
+                            return Err(
+                                InputError::TooMany(items.len().saturating_add(overflow)).into()
+                            );
+                        }
+                    }
                 }
             }
             Some("torrent") => {
@@ -329,6 +372,271 @@ pub(crate) fn torrent_source(url: &Url) -> bool {
     }
 }
 
+/// 解析单个地址模板区间：`[001-100]`、`[10-1:2]`、`[a-z]`、`[Z-A:2]`。
+enum TemplateRange {
+    Number {
+        start: u64,
+        end: u64,
+        step: u64,
+        width: usize,
+    },
+    Alpha {
+        start: u8,
+        end: u8,
+        step: u8,
+    },
+}
+
+impl TemplateRange {
+    fn parse(spec: &str) -> Option<Self> {
+        let (range_part, step_part) = match spec.split_once(':') {
+            Some((r, s)) => (r, Some(s)),
+            None => (spec, None),
+        };
+        let (start_s, end_s) = range_part.split_once('-')?;
+        if start_s.is_empty() || end_s.is_empty() {
+            return None;
+        }
+        if start_s.bytes().all(|b| b.is_ascii_digit()) && end_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            // 限制数字区间字面长度（u64 最多 20 位），防止恶意超长前导零触发内存放大
+            if start_s.len() > 20 || end_s.len() > 20 {
+                return None;
+            }
+            let start: u64 = start_s.parse().ok()?;
+            let end: u64 = end_s.parse().ok()?;
+            let step: u64 = match step_part {
+                Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                    s.parse().ok()?
+                }
+                Some(_) => return None,
+                None => 1,
+            };
+            if step == 0 {
+                return None;
+            }
+            let padded = (start_s.len() > 1 && start_s.starts_with('0'))
+                || (end_s.len() > 1 && end_s.starts_with('0'));
+            let width = if padded {
+                start_s.len().max(end_s.len())
+            } else {
+                0
+            };
+            return Some(Self::Number {
+                start,
+                end,
+                step,
+                width,
+            });
+        }
+        if start_s.len() == 1 && end_s.len() == 1 {
+            let start = start_s.as_bytes()[0];
+            let end = end_s.as_bytes()[0];
+            let same_case = (start.is_ascii_lowercase() && end.is_ascii_lowercase())
+                || (start.is_ascii_uppercase() && end.is_ascii_uppercase());
+            if !same_case {
+                return None;
+            }
+            let step: u8 = match step_part {
+                Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                    s.parse().ok()?
+                }
+                Some(_) => return None,
+                None => 1,
+            };
+            if step == 0 {
+                return None;
+            }
+            return Some(Self::Alpha { start, end, step });
+        }
+        None
+    }
+
+    fn count(&self) -> usize {
+        match *self {
+            Self::Number {
+                start, end, step, ..
+            } => {
+                let diff = start.abs_diff(end);
+                usize::try_from(diff / step)
+                    .ok()
+                    .and_then(|n| n.checked_add(1))
+                    .unwrap_or(usize::MAX)
+            }
+            Self::Alpha { start, end, step } => {
+                let diff = start.abs_diff(end);
+                usize::from(diff / step) + 1
+            }
+        }
+    }
+
+    fn values(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.count().min(MAX_LINES));
+        match *self {
+            Self::Number {
+                start,
+                end,
+                step,
+                width,
+            } => {
+                let mut cur = start;
+                loop {
+                    if width > 0 {
+                        out.push(format!("{cur:0width$}"));
+                    } else {
+                        out.push(cur.to_string());
+                    }
+                    if start <= end {
+                        let Some(next) = cur.checked_add(step) else {
+                            break;
+                        };
+                        if next > end {
+                            break;
+                        }
+                        cur = next;
+                    } else {
+                        let Some(next) = cur.checked_sub(step) else {
+                            break;
+                        };
+                        if next < end {
+                            break;
+                        }
+                        cur = next;
+                    }
+                }
+            }
+            Self::Alpha { start, end, step } => {
+                let mut cur = start;
+                loop {
+                    out.push((cur as char).to_string());
+                    if start <= end {
+                        let Some(next) = cur.checked_add(step) else {
+                            break;
+                        };
+                        if next > end {
+                            break;
+                        }
+                        cur = next;
+                    } else {
+                        let Some(next) = cur.checked_sub(step) else {
+                            break;
+                        };
+                        if next < end {
+                            break;
+                        }
+                        cur = next;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 展开 `http://` 或 `https://` 行中的 `[001-100]` / `[a-z]` 地址模板。
+/// - 跳过 `scheme://[ipv6]` 主机方括号，不误伤 IPv6 地址；
+/// - 未包含合法模板时返回 `Ok(None)`；
+/// - 展开结果超过 `budget` 时立即返回 `Err(总展开条数)` 防止组合爆炸。
+fn expand_url_template(line: &str, budget: usize) -> Result<Option<Vec<String>>, usize> {
+    let trimmed = line.trim();
+    let lower_prefix = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+    let after_scheme = if lower_prefix.starts_with("https://") {
+        8
+    } else if lower_prefix.starts_with("http://") {
+        7
+    } else {
+        return Ok(None);
+    };
+    if !trimmed[after_scheme..].contains('[') {
+        return Ok(None);
+    }
+
+    // 跳过 IPv6 字面量主机（例如 `http://[::1]:8080/...` 或 `http://user@[::1]/...`）
+    let authority_end = trimmed[after_scheme..]
+        .find(['/', '?', '#'])
+        .map_or(trimmed.len(), |offset| after_scheme + offset);
+    let mut scan_start = after_scheme;
+    let host_start = trimmed[after_scheme..authority_end]
+        .rfind('@')
+        .map_or(after_scheme, |at| after_scheme + at + 1);
+    if trimmed.as_bytes().get(host_start) == Some(&b'[')
+        && let Some(close) = trimmed[host_start..authority_end].find(']')
+    {
+        scan_start = host_start + close + 1;
+    }
+
+    enum Part<'a> {
+        Literal(&'a str),
+        Range(TemplateRange),
+    }
+
+    const MAX_TEMPLATE_SEGMENTS: usize = 8;
+    let mut parts: Vec<Part<'_>> = Vec::new();
+    let mut literal_start = 0usize;
+    let mut cursor = scan_start;
+    let mut range_count = 0usize;
+    let mut total: usize = 1;
+
+    while let Some(rel_open) = trimmed[cursor..].find('[') {
+        let open = cursor + rel_open;
+        let Some(rel_close) = trimmed[open + 1..].find(']') else {
+            break;
+        };
+        let close = open + 1 + rel_close;
+        let inner = &trimmed[open + 1..close];
+        if let Some(range) = TemplateRange::parse(inner) {
+            range_count += 1;
+            if range_count > MAX_TEMPLATE_SEGMENTS {
+                return Ok(None);
+            }
+            total = total.saturating_mul(range.count());
+            if total > budget {
+                return Err(total);
+            }
+            if open > literal_start {
+                parts.push(Part::Literal(&trimmed[literal_start..open]));
+            }
+            parts.push(Part::Range(range));
+            literal_start = close + 1;
+            cursor = close + 1;
+        } else {
+            cursor = open + 1;
+        }
+    }
+
+    if range_count == 0 {
+        return Ok(None);
+    }
+    if literal_start < trimmed.len() {
+        parts.push(Part::Literal(&trimmed[literal_start..]));
+    }
+
+    let mut expanded = vec![String::new()];
+    for part in parts {
+        match part {
+            Part::Literal(lit) => {
+                for item in &mut expanded {
+                    item.push_str(lit);
+                }
+            }
+            Part::Range(range) => {
+                let vals = range.values();
+                let mut next = Vec::with_capacity(expanded.len().saturating_mul(vals.len()));
+                for prefix in &expanded {
+                    for val in &vals {
+                        let mut combined = String::with_capacity(prefix.len() + val.len());
+                        combined.push_str(prefix);
+                        combined.push_str(val);
+                        next.push(combined);
+                    }
+                }
+                expanded = next;
+            }
+        }
+    }
+    Ok(Some(expanded))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +803,44 @@ mod tests {
         assert!(parsed[3].is_ok());
         assert!(parsed[4].is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[001-100]`、`[a-z]` 与多段笛卡尔积模板展开，跳过 IPv6 主机且受 MAX_LINES 硬上限保护。
+    #[test]
+    fn url_templates_expand_numeric_alpha_and_protect_ipv6_and_limits() {
+        assert_eq!(
+            urls("https://cdn.example/ep-[001-003].mp4"),
+            [
+                Ok("https://cdn.example/ep-001.mp4".to_owned()),
+                Ok("https://cdn.example/ep-002.mp4".to_owned()),
+                Ok("https://cdn.example/ep-003.mp4".to_owned()),
+            ]
+        );
+        assert_eq!(
+            urls("https://cdn.example/[a-b]/[3-1:2].jpg"),
+            [
+                Ok("https://cdn.example/a/3.jpg".to_owned()),
+                Ok("https://cdn.example/a/1.jpg".to_owned()),
+                Ok("https://cdn.example/b/3.jpg".to_owned()),
+                Ok("https://cdn.example/b/1.jpg".to_owned()),
+            ]
+        );
+        // IPv6 主机字面量不会被误拆，路径里的模板仍可正常展开
+        assert_eq!(
+            urls("http://[::1]:8080/part-[01-02].bin"),
+            [
+                Ok("http://[::1]:8080/part-01.bin".to_owned()),
+                Ok("http://[::1]:8080/part-02.bin".to_owned()),
+            ]
+        );
+        assert_eq!(
+            urls("http://[2001:db8::1]/plain.bin"),
+            [Ok("http://[2001:db8::1]/plain.bin".to_owned())]
+        );
+        // 超出 MAX_LINES 组合爆炸立即拒收
+        assert!(matches!(
+            split("https://cdn.example/[0001-5000].bin", &folder()),
+            Err(Error::Intake(InputError::TooMany(n))) if n == 5000
+        ));
     }
 }
