@@ -573,6 +573,15 @@ impl Shell {
                 "open-source-page",
                 tr!("打开来源页", "開啟來源頁", "Open source page").into(),
             ),
+            Action::RequestExtensionCookies => (
+                "request-extension-cookies",
+                tr!(
+                    "从浏览器扩展获取登录",
+                    "從瀏覽器擴充功能取得登入",
+                    "Sign in via browser extension"
+                )
+                .into(),
+            ),
             Action::Stop => {
                 detail = recorded();
                 (
@@ -646,6 +655,10 @@ impl Shell {
                 if let Some(url) = spec.openable_source_page() {
                     cx.open_url(url.as_str());
                 }
+            }
+            Action::RequestExtensionCookies => {
+                self.tasks
+                    .update(cx, |tasks, cx| tasks.request_extension_cookies(id, cx));
             }
             Action::Stop => self.tasks.read(cx).stop(id),
             Action::Discard => {

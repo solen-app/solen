@@ -192,6 +192,9 @@ fn plugin_config(plugins_root: PathBuf, index_url: Url) -> PluginConfig {
         repository: "solen-app/plugins".to_owned(),
         index: index_url,
         repo_index_base: None,
+        official_mirror: None,
+        index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+        package_timeouts: None,
         github: GitHub {
             api: Url::parse("http://127.0.0.1:9/").unwrap(),
             archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -259,9 +262,14 @@ fn plugins_that_cannot_start_are_marked_broken() {
             runner,
             page,
             &[],
-            None,
             hs_m3u8_core::CancellationToken::new(),
-            (crate::web::Preference::Compatible, None, Default::default()),
+            super::resolve::ResolveOptions {
+                task_id: None,
+                account_id: None,
+                preference: crate::web::Preference::Compatible,
+                max_height: None,
+                route: Default::default(),
+            },
         )
         .unwrap();
     let result = service.handle.shared.runtime.block_on(resolving);

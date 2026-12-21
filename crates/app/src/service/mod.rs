@@ -4,7 +4,7 @@
 //! 服务在运行时里起的任务 panic 即不变量被破坏，服务不兜：由应用决定（桌面应用直接中止进程），存储里还标着运行中的
 //! 任务下次打开时按暂停处理。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -289,6 +289,11 @@ pub enum Event {
     BrowserHandoffFailed {
         browser: crate::BrowserKind,
         reason: String,
+    },
+    /// 扩展按站点授权读取普通窗口 Cookie 的任务级进度与结果通知
+    ExtensionCookieState {
+        id: TaskId,
+        state: crate::ExtensionCookieState,
     },
     /// 新建了批量预览批次
     BatchAdded { batch: Box<crate::Batch> },
@@ -810,6 +815,12 @@ struct Shared {
     browser_connections: Mutex<HashMap<crate::BrowserKind, crate::BrowserConnection>>,
     /// 已探测的本机浏览器及其 Native Messaging 注册状态缓存
     browser_registrations: Mutex<Option<Vec<(crate::BrowserKind, crate::BrowserRegistration)>>>,
+    /// 通过已连接浏览器扩展按站点授权获取的普通窗口任务 Cookie（仅驻留内存，严禁写入 SQLite 或日志）
+    extension_cookies: Mutex<HashMap<TaskId, ExtensionTaskCookies>>,
+    /// 待通过 Native Messaging 投递给扩展的站点 Cookie 查询队列（仅驻留内存，最多 64 条）
+    pending_cookie_queries: Mutex<BTreeMap<String, PendingCookieQuery>>,
+    /// 站点 Cookie 查询请求序号
+    cookie_query_seq: AtomicU64,
     /// 预览态批次后台限并发探测的取消令牌与退出完成通知
     batch_probers: Mutex<HashMap<crate::BatchId, batches::BatchProberHandle>>,
     /// 正在执行退登流程中的 `(plugin_id, account_id)` 集合，用于立即阻断在途或新起的预览探测复活账号目录
@@ -827,6 +838,30 @@ struct Shared {
     /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
     redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
 }
+
+/// 任务通过已连接浏览器扩展获取的纯内存普通窗口 Cookie。
+#[derive(Debug, Clone)]
+struct ExtensionTaskCookies {
+    site: String,
+    authorized_https: bool,
+    cookies: Vec<solen_plugin::Cookie>,
+}
+
+/// 待通过已连接浏览器扩展查询/授权的站点 Cookie 请求。
+#[derive(Debug, Clone)]
+struct PendingCookieQuery {
+    query: crate::ExtensionCookieQuery,
+    dispatched_at: Option<Instant>,
+}
+
+/// 内存中最多保留的待授权扩展 Cookie 查询数量。
+const MAX_PENDING_COOKIE_QUERIES: usize = 64;
+
+/// 单次 `hello`/`ping` 交换中最多内联下发的站点 Cookie 查询条数（确保总耗时远低于扩展 3s 超时）。
+const MAX_INLINE_COOKIE_BATCH: usize = 2;
+
+/// 同一条待查询请求在未收到回传前的最小内联重派间隔。
+const INLINE_COOKIE_REDISPATCH: Duration = Duration::from_secs(5);
 
 /// 一个在做种的任务的控制。
 struct SeedControl {
@@ -993,6 +1028,9 @@ impl Service {
             ephemeral_filenames: Mutex::new(HashMap::new()),
             browser_connections: Mutex::new(HashMap::new()),
             browser_registrations: Mutex::new(None),
+            extension_cookies: Mutex::new(HashMap::new()),
+            pending_cookie_queries: Mutex::new(BTreeMap::new()),
+            cookie_query_seq: AtomicU64::new(1),
             batch_probers: Mutex::new(HashMap::new()),
             logging_out_accounts: Mutex::new(HashSet::new()),
             batch_probe_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -1135,6 +1173,8 @@ impl Service {
         lock(&self.shared.incognito_batches).clear();
         lock(&self.shared.ephemeral_batch_headers).clear();
         lock(&self.shared.ephemeral_filenames).clear();
+        lock(&self.shared.extension_cookies).clear();
+        lock(&self.shared.pending_cookie_queries).clear();
         lock(&self.shared.unconfirmed_sources).clear();
         lock(&self.shared.verified_file_resumes).clear();
         lock(&self.shared.redownload_presets).clear();
@@ -1263,9 +1303,354 @@ impl Handle {
         version: String,
         last_seen: i64,
     ) {
-        {
+        self.record_browser_connection_with_capabilities(browser, version, None, None, last_seen);
+    }
+
+    /// 记录某浏览器扩展的一次活跃连接及其协议能力协商结果（`protocol_version` / `site_cookies` 为 `None` 且版本未变时沿用上次握手结果）。
+    /// 返回该浏览器当前是否满足最低版本且支持 `site_cookies` 能力。
+    pub fn record_browser_connection_with_capabilities(
+        &self,
+        browser: crate::BrowserKind,
+        version: String,
+        protocol_version: Option<u32>,
+        site_cookies: Option<bool>,
+        last_seen: i64,
+    ) -> bool {
+        let effective_site_cookies = {
             let mut conns = lock(&self.shared.browser_connections);
-            conns.insert(browser, crate::BrowserConnection { version, last_seen });
+            let prev = conns.get(&browser).filter(|c| c.version == version);
+            let proto = protocol_version.unwrap_or_else(|| prev.map_or(1, |c| c.protocol_version));
+            let cookies_cap = site_cookies.unwrap_or_else(|| prev.is_some_and(|c| c.site_cookies));
+            let usable = cookies_cap
+                && !crate::browser::is_extension_version_outdated(
+                    &version,
+                    crate::MIN_EXTENSION_VERSION,
+                );
+            conns.insert(
+                browser,
+                crate::BrowserConnection {
+                    version,
+                    last_seen,
+                    protocol_version: proto,
+                    site_cookies: cookies_cap,
+                },
+            );
+            usable
+        };
+        self.shared.events.send(Event::BrowserChanged);
+        effective_site_cookies
+    }
+
+    /// 当前是否已连接至少一个支持按站点授权读取普通窗口 Cookie 的浏览器扩展（`>= v0.8.0`）。
+    pub fn has_site_cookie_extension(&self) -> bool {
+        self.shared.has_site_cookie_extension()
+    }
+
+    /// 该任务是否为私密/无痕窗口来源任务（禁止读取或共享浏览器登录信息）。
+    pub fn is_ephemeral_task(&self, id: TaskId) -> bool {
+        self.shared.is_ephemeral(id)
+    }
+
+    /// 为非无痕 HTTP(S) 任务 `id` 发起一次普通窗口站点 Cookie 授权读取请求（仅驻留内存，绝不落盘）。
+    pub fn request_extension_cookies(
+        &self,
+        id: TaskId,
+    ) -> Result<crate::ExtensionCookieQuery, Error> {
+        if self.shared.is_ephemeral(id) {
+            return Err(Error::InvalidInput(
+                "私密窗口的任务不读取或共享浏览器登录信息".to_owned(),
+            ));
+        }
+        if !self.shared.has_site_cookie_extension() {
+            return Err(Error::InvalidInput(
+                "未连接支持站点登录授权的浏览器扩展（需 v0.8.0 及以上）".to_owned(),
+            ));
+        }
+        let task = self.task(id)?;
+        if matches!(task.status, Status::Done | Status::DiscardUnfinished) {
+            return Err(Error::InvalidInput(format!("{id}当前状态不需要登录信息")));
+        }
+        let site = crate::browser::cookie_auth_site_label(&task.spec.url).ok_or_else(|| {
+            Error::InvalidInput("仅支持为 HTTP(S) 网址获取站点登录信息".to_owned())
+        })?;
+        let seq = self.shared.cookie_query_seq.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("solen-cookie-{seq}");
+        let query = crate::ExtensionCookieQuery {
+            request_id: request_id.clone(),
+            task_id: id,
+            site: site.clone(),
+            url: task.spec.url.clone(),
+            source_url: task.spec.source_page.clone(),
+        };
+        {
+            let mut pending = lock(&self.shared.pending_cookie_queries);
+            pending.retain(|_, entry| entry.query.task_id != id);
+            while pending.len() >= MAX_PENDING_COOKIE_QUERIES {
+                let Some(oldest_key) = pending.keys().next().cloned() else {
+                    break;
+                };
+                pending.remove(&oldest_key);
+            }
+            pending.insert(
+                request_id.clone(),
+                PendingCookieQuery {
+                    query: query.clone(),
+                    dispatched_at: None,
+                },
+            );
+        }
+        self.shared.events.send(Event::ExtensionCookieState {
+            id,
+            state: crate::ExtensionCookieState::Requested { request_id, site },
+        });
+        self.shared.events.send(Event::BrowserChanged);
+        Ok(query)
+    }
+
+    /// 取出当前需要随 `hello` / `ping` 内联下发给扩展的待查站点 Cookie 请求（每次最多 `MAX_INLINE_COOKIE_BATCH` 条，避免单次交换超时）。
+    pub fn take_inline_extension_cookie_queries(&self) -> Vec<crate::ExtensionCookieQuery> {
+        let now = Instant::now();
+        let mut pending = lock(&self.shared.pending_cookie_queries);
+        let mut out = Vec::new();
+        for entry in pending.values_mut() {
+            if out.len() >= MAX_INLINE_COOKIE_BATCH {
+                break;
+            }
+            let ready = entry
+                .dispatched_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= INLINE_COOKIE_REDISPATCH);
+            if ready {
+                entry.dispatched_at = Some(now);
+                out.push(entry.query.clone());
+            }
+        }
+        out
+    }
+
+    /// 处理扩展回传的站点 Cookie 授权或读取结果（仅驻留内存，严禁落盘，成功获取有效 Cookie 后自动恢复任务）。
+    pub fn complete_extension_cookie_query(
+        &self,
+        result: crate::ExtensionCookieResult,
+    ) -> Result<(), Error> {
+        if result.code.as_deref() == Some("site-revoked") {
+            let revoked_site = result
+                .site
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(site) = revoked_site {
+                self.clear_extension_cookies(Some(site));
+            }
+        }
+        if result.status == "authorization-required" {
+            let found = lock(&self.shared.pending_cookie_queries)
+                .get(&result.request_id)
+                .map(|entry| (entry.query.task_id, entry.query.site.clone()));
+            if let Some((task_id, site)) = found {
+                self.shared.events.send(Event::ExtensionCookieState {
+                    id: task_id,
+                    state: crate::ExtensionCookieState::AwaitingApproval {
+                        request_id: result.request_id,
+                        site,
+                    },
+                });
+            }
+            return Ok(());
+        }
+        let Some(entry) = lock(&self.shared.pending_cookie_queries).remove(&result.request_id)
+        else {
+            return Ok(());
+        };
+        let query = entry.query;
+        let task_id = query.task_id;
+        if self.shared.is_ephemeral(task_id) {
+            self.shared.events.send(Event::ExtensionCookieState {
+                id: task_id,
+                state: crate::ExtensionCookieState::Denied {
+                    site: query.site,
+                    reason: "私密窗口的任务不接收浏览器登录信息".to_owned(),
+                },
+            });
+            self.shared.events.send(Event::BrowserChanged);
+            return Ok(());
+        }
+        if !result.ok || result.status != "granted" {
+            let reason = match result.code.as_deref() {
+                Some("user-denied") => "已在浏览器扩展中拒绝本次登录授权".to_owned(),
+                Some("site-revoked") => "已撤销该网站的浏览器登录授权".to_owned(),
+                Some("incognito-forbidden") => "无痕/私密窗口禁止共享站点登录信息".to_owned(),
+                Some("https-downgrade") => "已拦截 HTTPS 到 HTTP 的明文降级传递".to_owned(),
+                _ => "未能从浏览器扩展获取该网站的登录信息".to_owned(),
+            };
+            self.shared.events.send(Event::ExtensionCookieState {
+                id: task_id,
+                state: crate::ExtensionCookieState::Denied {
+                    site: query.site,
+                    reason,
+                },
+            });
+            self.shared.events.send(Event::BrowserChanged);
+            return Ok(());
+        }
+        let (site, cookie_header, cookies) =
+            match crate::browser::validate_and_convert_extension_cookies(
+                &query.url,
+                query.source_url.as_ref(),
+                &result,
+            ) {
+                Ok(parsed) => parsed,
+                Err(reason) => {
+                    self.shared.events.send(Event::ExtensionCookieState {
+                        id: task_id,
+                        state: crate::ExtensionCookieState::Denied {
+                            site: query.site,
+                            reason,
+                        },
+                    });
+                    self.shared.events.send(Event::BrowserChanged);
+                    return Ok(());
+                }
+            };
+        if cookies.is_empty() && cookie_header.is_empty() {
+            self.shared.events.send(Event::ExtensionCookieState {
+                id: task_id,
+                state: crate::ExtensionCookieState::Empty { site },
+            });
+            self.shared.events.send(Event::BrowserChanged);
+            return Ok(());
+        }
+        let count = cookies.len().max(1);
+        lock(&self.shared.extension_cookies).insert(
+            task_id,
+            ExtensionTaskCookies {
+                site: site.clone(),
+                authorized_https: query.url.scheme() == "https",
+                cookies,
+            },
+        );
+        self.shared.events.send(Event::ExtensionCookieState {
+            id: task_id,
+            state: crate::ExtensionCookieState::Applied { site, count },
+        });
+        self.shared.events.send(Event::BrowserChanged);
+
+        // 自动推进/恢复任务：不修改任务库中的持久化请求头，仅靠内存 extension_cookies 生效
+        self.resume_with_extension_cookies(task_id);
+        Ok(())
+    }
+
+    fn resume_with_extension_cookies(&self, task_id: TaskId) {
+        let Ok(task) = self.task(task_id) else {
+            return;
+        };
+        match task.status {
+            Status::Waiting(_) => {
+                let mut store = lock(&self.shared.store);
+                if self.shared.closed.load(Ordering::Relaxed)
+                    || lock(&self.shared.discarding).contains(&task_id)
+                {
+                    return;
+                }
+                let Ok(tx) = store.transaction() else {
+                    return;
+                };
+                let Ok(applied) = self.shared.apply_unsaved(&tx) else {
+                    return;
+                };
+                let Ok(Some(current)) = store::get(&tx, task_id) else {
+                    return;
+                };
+                if !matches!(current.status, Status::Waiting(_)) {
+                    return;
+                }
+                if current.spec.pending().is_some()
+                    && lock(&self.shared.offers).contains_key(&task_id)
+                {
+                    let _entered = self.runtime().enter();
+                    let _ = self.shared.begin_flow(
+                        tx,
+                        applied,
+                        current,
+                        prepare::Entry::Headers,
+                        false,
+                    );
+                } else {
+                    drop(tx);
+                    if lock(&self.shared.offers).remove(&task_id).is_some() {
+                        self.shared.events.send(Event::Stage {
+                            id: task_id,
+                            stage: None,
+                        });
+                    }
+                    let _entered = self.runtime().enter();
+                    let _ = self
+                        .shared
+                        .resume_in(&mut store, task_id, Run::Resume, false);
+                }
+            }
+            Status::Failed(_) | Status::Paused => {
+                let logging_in = matches!(
+                    lock(&self.shared.running).get(&task_id).map(|r| &r.control),
+                    Some(Control::Prepare(_) | Control::Replace { .. })
+                );
+                if logging_in {
+                    self.pause(task_id);
+                }
+                let _ = self.resume(task_id);
+            }
+            Status::Preparing
+            | Status::Queued
+            | Status::Running
+            | Status::Done
+            | Status::DiscardUnfinished => {}
+        }
+    }
+
+    /// 返回当前会话在内存中持有扩展授权 Cookie 或待授权请求的去重站点列表。
+    pub fn active_extension_cookie_sites(&self) -> Vec<String> {
+        let mut sites = BTreeSet::new();
+        for entry in lock(&self.shared.extension_cookies).values() {
+            sites.insert(entry.site.clone());
+        }
+        for entry in lock(&self.shared.pending_cookie_queries).values() {
+            sites.insert(entry.query.site.clone());
+        }
+        sites.into_iter().collect()
+    }
+
+    /// 清除本会话内存中缓存的扩展授权 Cookie 与待授权请求（`site` 为 `None` 时清除全部站点）。
+    pub fn clear_extension_cookies(&self, site: Option<&str>) {
+        let target = site.map(|s| s.trim().to_ascii_lowercase());
+        {
+            let mut map = lock(&self.shared.extension_cookies);
+            match &target {
+                Some(t) => map.retain(|_, entry| entry.site.to_ascii_lowercase() != *t),
+                None => map.clear(),
+            }
+        }
+        let cancelled: Vec<(TaskId, String)> = {
+            let mut pending = lock(&self.shared.pending_cookie_queries);
+            let mut removed = Vec::new();
+            pending.retain(|_, entry| {
+                let drop_it = match &target {
+                    Some(t) => entry.query.site.to_ascii_lowercase() == *t,
+                    None => true,
+                };
+                if drop_it {
+                    removed.push((entry.query.task_id, entry.query.site.clone()));
+                }
+                !drop_it
+            });
+            removed
+        };
+        for (id, removed_site) in cancelled {
+            self.shared.events.send(Event::ExtensionCookieState {
+                id,
+                state: crate::ExtensionCookieState::Denied {
+                    site: removed_site,
+                    reason: "已清除本会话的浏览器登录信息".to_owned(),
+                },
+            });
         }
         self.shared.events.send(Event::BrowserChanged);
     }
@@ -2056,6 +2441,12 @@ impl Handle {
             if task.spec.web().is_some() {
                 web_task::check_headers(&headers)?;
             }
+            if headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            {
+                self.shared.remove_extension_cookies(id);
+            }
             task.spec.headers = self
                 .shared
                 .persist_headers_respecting_ephemeral(tx, id, headers)?;
@@ -2637,8 +3028,8 @@ impl Shared {
         }
     }
 
-    /// 合并任务的持久化请求头与私密窗口的仅内存敏感头（同名时以内存敏感头为准）。
-    pub(super) fn effective_headers(
+    /// 合并任务的持久化请求头与私密窗口的仅内存敏感头（严禁混入扩展授权 Cookie，专供写回任务库前的基底合并）。
+    pub(super) fn persistent_base_headers(
         &self,
         id: TaskId,
         base: &[(String, String)],
@@ -2648,6 +3039,95 @@ impl Shared {
             Some(secret) => crate::browser::merge_ephemeral_headers(base, secret),
             None => base.to_vec(),
         }
+    }
+
+    /// 合并任务的持久化请求头、私密窗口的仅内存敏感头以及与 `target_url` 匹配的扩展授权普通窗口 Cookie（仅内存，不落盘）。
+    pub(super) fn effective_headers(
+        &self,
+        id: TaskId,
+        target_url: &Url,
+        base: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let mut merged = self.persistent_base_headers(id, base);
+        let ext_header = lock(&self.extension_cookies).get(&id).map(|ext| {
+            crate::browser::filter_extension_cookies_for_url(
+                &ext.site,
+                ext.authorized_https,
+                target_url,
+                &ext.cookies,
+            )
+            .0
+        });
+        if let Some(cookie_header) = ext_header
+            && !cookie_header.is_empty()
+        {
+            merged = crate::browser::merge_ephemeral_headers(
+                &merged,
+                &[("Cookie".to_owned(), cookie_header)],
+            );
+        }
+        merged
+    }
+
+    /// 构造传给沙盒内插件标准输入的结构化 Cookie 列表：仅融合与 `url` 站点、协议、子域与路径匹配的扩展授权 Cookie。
+    pub(super) fn effective_plugin_cookies(
+        &self,
+        id: Option<TaskId>,
+        url: &Url,
+        effective_headers: &[(String, String)],
+    ) -> Vec<solen_plugin::Cookie> {
+        let mut cookies = web_task::cookies(url, effective_headers);
+        let matched = id.and_then(|task_id| {
+            lock(&self.extension_cookies).get(&task_id).map(|ext| {
+                crate::browser::filter_extension_cookies_for_url(
+                    &ext.site,
+                    ext.authorized_https,
+                    url,
+                    &ext.cookies,
+                )
+                .1
+            })
+        });
+        if let Some(ext_cookies) = matched
+            && !ext_cookies.is_empty()
+        {
+            cookies.retain(|existing| !ext_cookies.iter().any(|c| c.name == existing.name));
+            cookies.extend(ext_cookies);
+        }
+        cookies
+    }
+
+    /// 该任务是否在内存中持有扩展授权 Cookie（定稿落盘前作额外零落盘防护）。
+    pub(super) fn has_extension_cookies(&self, id: TaskId) -> bool {
+        lock(&self.extension_cookies).contains_key(&id)
+    }
+
+    /// 移除指定任务的内存扩展 Cookie（若有）并通知浏览器状态变化。
+    pub(super) fn remove_extension_cookies(&self, id: TaskId) {
+        if lock(&self.extension_cookies).remove(&id).is_some() {
+            self.events.send(Event::BrowserChanged);
+        }
+    }
+
+    /// 任务主 URL 变更后校验内存扩展 Cookie 是否仍与新 URL 同站且未降级；不匹配时立即清除。
+    pub(super) fn retain_extension_cookies_for_url(&self, id: TaskId, target_url: &Url) {
+        let mismatch = lock(&self.extension_cookies).get(&id).is_some_and(|ext| {
+            !crate::browser::extension_site_matches_url(&ext.site, ext.authorized_https, target_url)
+        });
+        if mismatch {
+            self.remove_extension_cookies(id);
+        }
+    }
+
+    /// 当前是否已连接至少一个支持 `site_cookies` 的有效扩展。
+    pub(super) fn has_site_cookie_extension(&self) -> bool {
+        lock(&self.browser_connections).values().any(|conn| {
+            conn.site_cookies
+                && !crate::browser::is_extension_version_outdated(
+                    &conn.version,
+                    crate::MIN_EXTENSION_VERSION,
+                )
+        })
     }
 
     /// 该任务是否为私密窗口来源（需要严禁将敏感请求头写入持久化存储）。
@@ -2750,6 +3230,8 @@ impl Shared {
         lock(&self.private_pairs).remove(&id);
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
+        lock(&self.extension_cookies).remove(&id);
+        lock(&self.pending_cookie_queries).retain(|_, entry| entry.query.task_id != id);
         lock(&self.unconfirmed_sources).remove(&id);
         lock(&self.verified_file_resumes).retain(|(tid, _), _| *tid != id);
         lock(&self.redownload_presets).remove(&id);
@@ -2900,6 +3382,9 @@ impl Shared {
             logging_in,
             pages: self.pages.host().is_some(),
             plugin_installable,
+            site_cookie_extension: !self.is_ephemeral(task.id)
+                && self.has_site_cookie_extension()
+                && matches!(task.spec.url.scheme(), "http" | "https"),
         };
         crate::plan(task, situation)
     }
@@ -3991,7 +4476,7 @@ impl Shared {
         let proxy = || store::settings(tx).map(|s| task.proxy.effective(s.proxy));
         let headers = || {
             private.map_or_else(
-                || self.effective_headers(task.id, &task.spec.headers),
+                || self.effective_headers(task.id, &task.spec.url, &task.spec.headers),
                 |secret| crate::browser::merge_ephemeral_headers(&task.spec.headers, secret),
             )
         };

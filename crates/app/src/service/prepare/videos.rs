@@ -182,7 +182,7 @@ impl Shared {
                 Err("请从私密窗口重新选片".to_owned()),
             );
         }
-        let own = self.effective_headers(task.id, &task.spec.headers);
+        let own = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
         let mut probes = tokio::task::JoinSet::new();
         for (index, mut video) in videos.into_iter().enumerate() {
             if video.frame_id == Some(0) && task.spec.url.origin() == video.url.origin() {
@@ -353,7 +353,7 @@ impl Asked {
                 task,
                 resolved,
                 self.origin.map_or_else(
-                    || shared.effective_headers(task.id, &task.spec.headers),
+                    || shared.effective_headers(task.id, &task.spec.url, &task.spec.headers),
                     |origin| origin.headers,
                 ),
             )),

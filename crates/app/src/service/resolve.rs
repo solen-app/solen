@@ -63,6 +63,15 @@ pub(super) fn outdated(error: &PluginError) -> bool {
     matches!(error, PluginError::Other(_) | PluginError::Crashed(_))
 }
 
+/// 调用 [`Shared::resolving_with`] 时的可选上下文与画质/路由偏好。
+pub(super) struct ResolveOptions {
+    pub(super) task_id: Option<crate::TaskId>,
+    pub(super) account_id: Option<String>,
+    pub(super) preference: Preference,
+    pub(super) max_height: Option<NonZeroU32>,
+    pub(super) route: crate::TaskProxy,
+}
+
 impl Shared {
     /// 经插件进程管理器 `runner` 解析网页地址 `url`（带上请求头 `headers` 里的 Cookie，发往网页所在的可
     /// 注册域名），返回媒体格式选项、重定向目标或播放列表条目。Cookie 的请求头不合要求时报 [`Error::InvalidInput`]。
@@ -71,11 +80,17 @@ impl Shared {
         runner: Arc<Runner>,
         url: Url,
         headers: &[(String, String)],
-        account_id: Option<String>,
         cancel: CancellationToken,
-        (preference, max_height, route): (Preference, Option<NonZeroU32>, crate::TaskProxy),
+        options: ResolveOptions,
     ) -> Result<impl Future<Output = Result<PluginResolved, PluginError>> + Send + use<>, Error>
     {
+        let ResolveOptions {
+            task_id,
+            account_id,
+            preference,
+            max_height,
+            route,
+        } = options;
         let cookies: Vec<(String, String)> = headers
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
@@ -88,7 +103,7 @@ impl Shared {
         let pinned = route.0.is_some();
         let proxy = route.effective(self.settings()?.proxy);
         let request = ResolveRequest {
-            cookies: super::web_task::cookies(&url, &cookies),
+            cookies: self.effective_plugin_cookies(task_id, &url, &cookies),
             url,
             expected_id: None,
             account_id: account_id.clone(),

@@ -17,8 +17,8 @@ use gpui_kit::{App, AppContext as _, Entity, Global, Subscription, Task};
 use serde_json::{Value, json};
 use solen_app::{
     BatchDraft, BatchEntryInput, BatchMediaKind, BatchParsedInput, BatchSource, BatchUnusable,
-    BrowserKind, BrowserSettings, BrowserSubmission, FIREFOX_EXTENSION_ID, Handle,
-    MIN_EXTENSION_VERSION,
+    BrowserKind, BrowserSettings, BrowserSubmission, ExtensionCookieResult, FIREFOX_EXTENSION_ID,
+    Handle, MIN_EXTENSION_VERSION,
 };
 use solen_instance::{BridgeError, BridgeListener, BridgeRequest, MAX_BRIDGE_MESSAGE};
 
@@ -75,6 +75,16 @@ fn is_chromium_origin(arg: &str) -> bool {
     solen_app::browser::is_valid_chromium_extension_id(id)
 }
 
+/// 宿主支持的 Native Messaging 协议版本（v2 支持 `site_cookies` 按站点授权查询）。
+const NATIVE_PROTOCOL_VERSION: u32 = 2;
+
+/// 宿主对外宣告的稳定能力集合（暂不宣告 `stream_manifest`，由后续版本按需开启）。
+const HOST_CAPABILITIES: &[&str] = &["choose_video", "site_cookies"];
+
+/// 单次 `hello`/`ping` 内联 `query_site_cookies` 反查等待扩展回传的超时上限（须小于扩展 3s 请求超时）。
+const INLINE_COOKIE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(850);
+const INLINE_COOKIE_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1800);
+
 /// 浏览器关闭管道或主实例退出后，空闲的宿主也退出，释放安装目录中的程序文件。
 /// 严禁向 `stdout` 输出任何非协议帧字节。
 pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
@@ -97,26 +107,100 @@ pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
     });
     let stdout = io::stdout();
     let mut writer = io::BufWriter::new(stdout.lock());
+    let mut deferred = std::collections::VecDeque::new();
     // 主实例异常退出可能遗留握手文件。长连接空闲一分钟后释放，扩展有新请求时可重新连接。
     let mut idle_since = std::time::Instant::now();
     loop {
         use std::sync::mpsc::RecvTimeoutError;
-        let message = match frames.recv_timeout(std::time::Duration::from_secs(2)) {
-            Ok(Ok(Some(msg))) => msg,
-            Ok(Ok(None)) => return 0,
-            Err(RecvTimeoutError::Timeout) => match bridge_file.try_exists() {
-                Ok(true) if idle_since.elapsed() < std::time::Duration::from_secs(60) => continue,
-                Ok(_) => return 0,
-                Err(_) => return 1,
-            },
-            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return 1,
+        let message = if let Some(msg) = deferred.pop_front() {
+            msg
+        } else {
+            match frames.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(Ok(Some(msg))) => msg,
+                Ok(Ok(None)) => return 0,
+                Err(RecvTimeoutError::Timeout) => match bridge_file.try_exists() {
+                    Ok(true) if idle_since.elapsed() < std::time::Duration::from_secs(60) => {
+                        continue;
+                    }
+                    Ok(_) => return 0,
+                    Err(_) => return 1,
+                },
+                Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return 1,
+            }
         };
-        let response = forward_stdio_message(&bridge_file, &caller, message);
-        if write_native_frame(&mut writer, &response).is_err() {
+        let mut forward = |msg: Value| forward_stdio_message(&bridge_file, &caller, msg);
+        let mut recv_inline = |timeout: std::time::Duration| -> Option<Value> {
+            match frames.recv_timeout(timeout) {
+                Ok(Ok(Some(msg))) => Some(msg),
+                _ => None,
+            }
+        };
+        if process_bridge_exchange(
+            message,
+            &mut writer,
+            &mut forward,
+            &mut recv_inline,
+            &mut deferred,
+        )
+        .is_err()
+        {
             return 1;
         }
         idle_since = std::time::Instant::now();
     }
+}
+
+/// 处理单条来自扩展的 Native Messaging 请求帧：若主实例在 `hello`/`ping` 应答中附带 `_inlineCookieQueries`，
+/// 先通过同一管道向扩展发出 `query_site_cookies` 并转发回传的 `site_cookies_result`，最后写出主应答帧。
+fn process_bridge_exchange<W: io::Write>(
+    message: Value,
+    writer: &mut W,
+    forward: &mut dyn FnMut(Value) -> Value,
+    recv_inline: &mut dyn FnMut(std::time::Duration) -> Option<Value>,
+    deferred: &mut std::collections::VecDeque<Value>,
+) -> io::Result<()> {
+    let mut response = forward(message);
+    let inline_queries = response
+        .as_object_mut()
+        .and_then(|obj| obj.remove("_inlineCookieQueries"))
+        .and_then(|val| val.as_array().cloned())
+        .unwrap_or_default();
+
+    let deadline = std::time::Instant::now() + INLINE_COOKIE_TOTAL_BUDGET;
+    for (idx, query) in inline_queries.into_iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining < std::time::Duration::from_millis(100) {
+            break;
+        }
+        let Some(request_id) = query.get("requestId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(url) = query.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let source_url = query.get("sourceUrl").and_then(Value::as_str).unwrap_or("");
+        let query_id = format!("host-cookie-{idx}");
+        let frame = json!({
+            "id": query_id,
+            "type": "query_site_cookies",
+            "requestId": request_id,
+            "url": url,
+            "sourceUrl": source_url,
+            "incognito": false,
+        });
+        write_native_frame(writer, &frame)?;
+        if let Some(reply) = recv_inline(remaining.min(INLINE_COOKIE_QUERY_TIMEOUT)) {
+            if reply.get("type").and_then(Value::as_str) == Some("site_cookies_result") {
+                let _ = forward(reply);
+            } else {
+                deferred.push_back(reply);
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    write_native_frame(writer, &response)
 }
 
 /// 读取一条 Native Messaging 帧（4 字节本机字节序长度 + UTF-8 JSON）；EOF 时返回 `Ok(None)`。
@@ -157,6 +241,16 @@ pub fn write_native_frame<W: io::Write>(writer: &mut W, value: &Value) -> io::Re
     writer.flush()
 }
 
+fn is_trusted_extension_caller(caller: &NativeCaller) -> bool {
+    match caller {
+        NativeCaller::Chromium { origin } => {
+            solen_app::browser::allowed_chromium_origins(&[]).contains(origin)
+        }
+        NativeCaller::Firefox { .. } => true,
+        NativeCaller::Explicit => false,
+    }
+}
+
 fn forward_stdio_message(bridge_file: &Path, caller: &NativeCaller, mut payload: Value) -> Value {
     let req_id = payload.get("id").cloned();
     let req_type = payload
@@ -164,18 +258,11 @@ fn forward_stdio_message(bridge_file: &Path, caller: &NativeCaller, mut payload:
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    if req_type == "choose_video"
-        && !match caller {
-            NativeCaller::Chromium { origin } => {
-                solen_app::browser::allowed_chromium_origins(&[]).contains(origin)
-            }
-            NativeCaller::Firefox { .. } => true,
-            NativeCaller::Explicit => false,
-        }
-    {
+    let trusted = is_trusted_extension_caller(caller);
+    if matches!(req_type.as_str(), "choose_video" | "site_cookies_result") && !trusted {
         return json!({"id":req_id,"ok":false,"accepted":false,"code":"invalid-caller"});
     }
-    // 附上宿主识别的调用方类型供主实例补齐缺省浏览器字段
+    // 附上宿主识别的调用方类型与来源可信标记供主实例核对
     if let Some(obj) = payload.as_object_mut() {
         let caller_hint = match caller {
             NativeCaller::Firefox { .. } => "firefox",
@@ -183,6 +270,7 @@ fn forward_stdio_message(bridge_file: &Path, caller: &NativeCaller, mut payload:
             NativeCaller::Explicit => "explicit",
         };
         obj.insert("_caller".to_owned(), Value::String(caller_hint.to_owned()));
+        obj.insert("_trustedExtension".to_owned(), Value::Bool(trusted));
     }
     let mut reply = match solen_instance::call_bridge(bridge_file, payload) {
         Ok(value) => value,
@@ -210,6 +298,10 @@ fn offline_reply(req_type: &str) -> Value {
             "appRunning": false,
             "hostVersion": env!("CARGO_PKG_VERSION"),
             "minExtensionVersion": MIN_EXTENSION_VERSION,
+            "protocolVersion": NATIVE_PROTOCOL_VERSION,
+            "capabilities": HOST_CAPABILITIES,
+            "chooseVideo": true,
+            "siteCookies": true,
         }),
         "get_rules" => json!({
             "ok": true,
@@ -349,25 +441,75 @@ async fn handle_bridge_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let trusted_extension = payload
+        .get("_trustedExtension")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let protocol_version = payload
+        .get("protocolVersion")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1);
+    let ext_site_cookies = payload
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter().any(|item| {
+                item.as_str()
+                    .is_some_and(|cap| cap.trim().eq_ignore_ascii_case("site_cookies"))
+            })
+        });
     let now = current_unix_secs();
-    if let (Some(kind), Some(version)) = (browser, ext_version.as_ref()) {
-        service.record_browser_connection(kind, version.clone(), now);
-    }
+    let recorded_site_cookies = if let (Some(kind), Some(version)) = (browser, ext_version.as_ref())
+    {
+        Some(service.record_browser_connection_with_capabilities(
+            kind,
+            version.clone(),
+            protocol_version,
+            ext_site_cookies,
+            now,
+        ))
+    } else {
+        None
+    };
+    let peer_supports_site_cookies = recorded_site_cookies.or(ext_site_cookies).unwrap_or(false);
 
     let (mut response, ui_action) = match req_type {
         "hello" | "ping" => match service.settings() {
-            Ok(settings) => (
-                json!({
+            Ok(settings) => {
+                let mut reply = json!({
                     "ok": true,
                     "connected": true,
                     "appRunning": true,
                     "hostVersion": env!("CARGO_PKG_VERSION"),
                     "minExtensionVersion": MIN_EXTENSION_VERSION,
+                    "protocolVersion": NATIVE_PROTOCOL_VERSION,
+                    "capabilities": HOST_CAPABILITIES,
                     "chooseVideo": true,
+                    "siteCookies": true,
                     "rules": rules_json(&settings.browser),
-                }),
-                None,
-            ),
+                });
+                if trusted_extension && peer_supports_site_cookies {
+                    let queries = service.take_inline_extension_cookie_queries();
+                    if !queries.is_empty()
+                        && let Some(obj) = reply.as_object_mut()
+                    {
+                        let list: Vec<Value> = queries
+                            .into_iter()
+                            .map(|q| {
+                                json!({
+                                    "requestId": q.request_id,
+                                    "url": q.url.as_str(),
+                                    "sourceUrl": q.source_url.as_ref().map_or("", |u| u.as_str()),
+                                    "incognito": false,
+                                })
+                            })
+                            .collect();
+                        obj.insert("_inlineCookieQueries".to_owned(), Value::Array(list));
+                    }
+                }
+                (reply, None)
+            }
             Err(error) => (
                 json!({
                     "ok": false,
@@ -378,6 +520,49 @@ async fn handle_bridge_request(
                 None,
             ),
         },
+        "site_cookies_result" => {
+            if !trusted_extension {
+                (
+                    json!({
+                        "ok": false,
+                        "accepted": false,
+                        "appRunning": true,
+                        "code": "invalid-caller",
+                    }),
+                    None,
+                )
+            } else {
+                match serde_json::from_value::<ExtensionCookieResult>(payload.clone()) {
+                    Ok(result) => match service.complete_extension_cookie_query(result) {
+                        Ok(()) => (
+                            json!({
+                                "ok": true,
+                                "appRunning": true,
+                            }),
+                            None,
+                        ),
+                        Err(error) => (
+                            json!({
+                                "ok": false,
+                                "appRunning": true,
+                                "code": "cookie-result-error",
+                                "message": error.to_string(),
+                            }),
+                            None,
+                        ),
+                    },
+                    Err(error) => (
+                        json!({
+                            "ok": false,
+                            "appRunning": true,
+                            "code": "invalid-cookie-result",
+                            "message": error.to_string(),
+                        }),
+                        None,
+                    ),
+                }
+            }
+        }
         "get_rules" => match service.settings() {
             Ok(settings) => (
                 json!({
@@ -701,6 +886,8 @@ struct VideoItem {
     frame_id: Option<u64>,
     drm: bool,
     downloadable: bool,
+    #[serde(default)]
+    stream_manifest: Option<Value>,
 }
 
 async fn handle_video_request(
@@ -754,6 +941,7 @@ async fn handle_video_request(
         if item.drm || !item.downloadable {
             return invalid();
         }
+        let _ = item.stream_manifest;
         videos.push(solen_app::BrowserVideo {
             url,
             headers: item.headers,
@@ -1232,5 +1420,98 @@ mod tests {
         let decoded = read_native_frame(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, payload);
         assert_eq!(read_native_frame(&mut cursor).unwrap(), None);
+    }
+
+    #[test]
+    fn explicit_caller_is_rejected_for_site_cookies_result() {
+        let missing = PathBuf::from("/nonexistent/solen-bridge.json");
+        let reply = forward_stdio_message(
+            &missing,
+            &NativeCaller::Explicit,
+            json!({
+                "id": 9,
+                "type": "site_cookies_result",
+                "requestId": "solen-cookie-1",
+                "ok": true,
+                "status": "granted",
+            }),
+        );
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(reply["code"], json!("invalid-caller"));
+        assert_eq!(reply["id"], json!(9));
+    }
+
+    #[test]
+    fn process_bridge_exchange_dispatches_inline_cookie_query_before_hello_reply() {
+        let mut out = Vec::new();
+        let mut forwarded = Vec::new();
+        let mut forward = |msg: Value| -> Value {
+            let ty = msg
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            forwarded.push(msg);
+            if ty == "hello" {
+                json!({
+                    "id": 1,
+                    "ok": true,
+                    "connected": true,
+                    "appRunning": true,
+                    "protocolVersion": NATIVE_PROTOCOL_VERSION,
+                    "capabilities": HOST_CAPABILITIES,
+                    "siteCookies": true,
+                    "_inlineCookieQueries": [{
+                        "requestId": "solen-cookie-1",
+                        "url": "https://video.example.com/watch",
+                        "sourceUrl": "https://video.example.com/",
+                        "incognito": false,
+                    }],
+                })
+            } else {
+                json!({ "ok": true, "appRunning": true })
+            }
+        };
+        let mut inline_replies = std::collections::VecDeque::from([json!({
+            "id": "host-cookie-0",
+            "requestId": "solen-cookie-1",
+            "type": "site_cookies_result",
+            "ok": true,
+            "status": "granted",
+            "site": "example.com",
+            "url": "https://video.example.com/watch",
+            "cookies": [],
+            "cookieHeader": "sid=ok",
+        })]);
+        let mut recv_inline = |_| inline_replies.pop_front();
+        let mut deferred = std::collections::VecDeque::new();
+
+        process_bridge_exchange(
+            json!({ "id": 1, "type": "hello", "protocolVersion": 2, "capabilities": ["site_cookies"] }),
+            &mut out,
+            &mut forward,
+            &mut recv_inline,
+            &mut deferred,
+        )
+        .unwrap();
+
+        let mut cursor = io::Cursor::new(out);
+        let first = read_native_frame(&mut cursor).unwrap().unwrap();
+        let second = read_native_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(read_native_frame(&mut cursor).unwrap(), None);
+
+        assert_eq!(first["type"], json!("query_site_cookies"));
+        assert_eq!(first["requestId"], json!("solen-cookie-1"));
+        assert_eq!(first["incognito"], json!(false));
+
+        assert_eq!(second["id"], json!(1));
+        assert_eq!(second["protocolVersion"], json!(2));
+        assert_eq!(second["siteCookies"], json!(true));
+        assert!(second.get("_inlineCookieQueries").is_none());
+
+        assert_eq!(forwarded.len(), 2);
+        assert_eq!(forwarded[1]["type"], json!("site_cookies_result"));
+        assert_eq!(forwarded[1]["requestId"], json!("solen-cookie-1"));
+        assert!(deferred.is_empty());
     }
 }

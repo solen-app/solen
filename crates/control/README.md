@@ -64,8 +64,9 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugins.setSite` | `host`，`plugin` | |
 | `plugins.setDefaultAccount` | `id`，`accountId` | 将已登录账号设为该插件的默认账号（仅作用于此后新打开的 `browse` 与新建未绑定任务） |
 | `plugins.logout` | `id`，`accountId` | 退出登录并清除该账号的本地会话目录（正在使用该账号的任务停入 `account-required` 并清零未核验暂存进度） |
-| `browser.status` | | `{ minExtensionVersion, browsers }`：已安装浏览器的 Native Messaging 注册与扩展连接状态 |
-| `browser.register` | `browser?`（`chrome` \| `edge` \| `firefox`，省略则全部重新注册） | `{ minExtensionVersion, browsers }` |
+| `browser.status` | | `{ minExtensionVersion, authorizedMemorySites, browsers }`：已安装浏览器的 Native Messaging 注册与扩展连接状态（含 `protocolVersion` / `siteCookies`）及当前会话内存登录站点 |
+| `browser.register` | `browser?`（`chrome` \| `edge` \| `firefox`，省略则全部重新注册） | `{ minExtensionVersion, authorizedMemorySites, browsers }` |
+| `browser.clearCookies` | `site?`（省略则清除全部会话内存扩展 Cookie） | `{ minExtensionVersion, authorizedMemorySites, browsers }` |
 | `batches.list` | | `{ batches }`：全部批次（预览中与已开始） |
 | `batches.get` | `id` | `{ batch }` |
 | `batches.paste` | `text`，`title?`，`folder?`，`previewMixed?` | 默认按有效链接数分流，≤ 1 条时为 `{ kind: "single", lines }`，≥ 2 条时进入批量预览 `{ kind: "batch", batch }` |
@@ -139,7 +140,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `settings.changed` | 用 `settings.get` 取新的 |
 | `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
 | `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
-| `browser.changed` | 浏览器扩展注册状态或最近连接状态变了，用 `browser.status` 取新的 |
+| `browser.changed` | 浏览器扩展注册状态、最近连接状态或会话内存站点 Cookie 变了，用 `browser.status` 取新的 |
+| `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |
 | `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
 | `batch.removed` | `id`：批次被放弃或其全部子任务均已移除 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |

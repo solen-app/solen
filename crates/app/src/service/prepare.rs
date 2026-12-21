@@ -1423,6 +1423,12 @@ impl Shared {
                         if task.spec.web().is_some() {
                             super::web_task::check_headers(&headers)?;
                         }
+                        if headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                        {
+                            self.remove_extension_cookies(id);
+                        }
                         let _ = self.persist_headers_respecting_ephemeral(&tx, id, headers)?;
                         self.commit(tx, applied)?;
                         drop(offers);
@@ -2111,7 +2117,7 @@ impl Shared {
         };
         let mut source = Source::new(task.spec.url.clone());
         source.preference = crate::preference::probe_preference(&settings);
-        source.http.headers = self.effective_headers(task.id, &task.spec.headers);
+        source.http.headers = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
         source.http.proxy = settings.proxy.clone();
         let identified = {
             let Some(Ok(_permit)) = flow
@@ -2194,8 +2200,8 @@ impl Shared {
                 .map_or_else(|| task.spec.url.clone(), |o| o.url.clone()),
         );
         source.http.headers = match origin.as_ref() {
-            Some(o) => self.effective_headers(task.id, &o.headers),
-            None => self.effective_headers(task.id, &task.spec.headers),
+            Some(o) => self.effective_headers(task.id, &source.url, &o.headers),
+            None => self.effective_headers(task.id, &source.url, &task.spec.headers),
         };
         source.http.proxy = settings.proxy.clone();
         let fetched = match self.engine.fetch(&source, TORRENT_LIMIT).await {
@@ -2367,7 +2373,7 @@ impl Shared {
         plugin: String,
     ) -> Result<Next, Stop> {
         let mut task = task.clone();
-        let mut effective = self.effective_headers(task.id, &task.spec.headers);
+        let mut effective = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
         let mut tried_accounts: BTreeSet<String> = BTreeSet::new();
         let mut rejected_accounts: Vec<String> = Vec::new();
         let mut tried_anonymous = false;
@@ -2492,13 +2498,14 @@ impl Shared {
                     runner,
                     task.spec.url.clone(),
                     &effective,
-                    attempt_account.clone(),
                     flow.cancel.clone(),
-                    (
-                        settings.web_preference,
-                        settings.max_height,
-                        task.proxy.clone(),
-                    ),
+                    super::resolve::ResolveOptions {
+                        task_id: Some(task.id),
+                        account_id: attempt_account.clone(),
+                        preference: settings.web_preference,
+                        max_height: settings.max_height,
+                        route: task.proxy.clone(),
+                    },
                 )
                 .map_err(|error| Stop::of(&error))?;
             let outcome = {
@@ -2802,6 +2809,7 @@ impl Shared {
                 )
             })?;
             let id = flow.id;
+            self.remove_extension_cookies(id);
             let updated = {
                 let mut store = lock(&self.store);
                 self.live(flow)?;
@@ -2817,18 +2825,28 @@ impl Shared {
             return self.torrent(flow, &updated, folder, settings).await;
         }
 
-        let effective_base = self.effective_headers(task.id, &task.spec.headers);
-        let merged =
-            merge_redirect_headers(&task.spec.url, &target, &effective_base, &redirect.headers);
         let id = flow.id;
+        let persistent_base = self.persistent_base_headers(id, &task.spec.headers);
+        let persistent_merged =
+            merge_redirect_headers(&task.spec.url, &target, &persistent_base, &redirect.headers);
         let is_ephemeral = self.is_ephemeral(id);
-        let (stored_merged, request_merged) = if is_ephemeral {
-            let (safe, secret) = crate::browser::split_sensitive_headers(&merged);
+        let stored_merged = if is_ephemeral {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&persistent_merged);
             lock(&self.ephemeral_headers).insert(id, secret);
-            (safe, merged)
+            safe
         } else {
-            (merged.clone(), merged)
+            persistent_merged.clone()
         };
+        if redirect
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            self.remove_extension_cookies(id);
+        } else {
+            self.retain_extension_cookies_for_url(id, &target);
+        }
+        let request_merged = self.effective_headers(id, &target, &stored_merged);
         let updated = {
             let mut store = lock(&self.store);
             self.live(flow)?;
@@ -3068,6 +3086,12 @@ impl Shared {
                     && store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
             (changed || !secret.is_empty()).then_some(secret)
         } else {
+            if self.has_extension_cookies(id) {
+                sanitized.headers.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+                });
+                self.retain_extension_cookies_for_url(id, &sanitized.url);
+            }
             None
         };
         let pair = if spec.web().is_some_and(crate::WebSpec::page_tracks) {
@@ -3280,6 +3304,12 @@ impl Shared {
                 if intake::torrent_source(&task.spec.url) {
                     return Err(Error::InvalidInput(format!("{id}没有请求头")));
                 }
+                if headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                {
+                    self.remove_extension_cookies(id);
+                }
                 task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
                 return Ok(Entry::Headers);
             }
@@ -3432,11 +3462,12 @@ pub(super) fn merge_redirect_headers(
 ) -> Vec<(String, String)> {
     let same_origin = from.origin() == to.origin();
     let is_same_site = crate::page::same_site(from, to);
+    let https_downgrade = from.scheme() == "https" && to.scheme() != "https";
     let mut merged: Vec<(String, String)> = base
         .iter()
         .filter(|(name, _)| {
             if name.eq_ignore_ascii_case("cookie") {
-                is_same_site
+                is_same_site && !https_downgrade
             } else {
                 same_origin || !crate::browser::is_sensitive_header_name(name)
             }

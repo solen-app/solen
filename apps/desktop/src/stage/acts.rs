@@ -133,6 +133,7 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
             // 应用启动时即注册了网页宿主
             pages: true,
             plugin_installable: around.plugin_installable,
+            site_cookie_extension: around.site_cookie_extension,
         },
     )
     .actions;
@@ -243,12 +244,16 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
 pub(super) fn disk_access_acts(
     state: &crate::disk_access::TaskGuideState,
     plugin: Option<String>,
+    site_cookie_extension: bool,
 ) -> Vec<Act> {
     let mut acts = vec![DISCARD];
     if state.opened {
         let mut more = Vec::new();
         if state.needs_relaunch {
             more.push(MoreItem::OpenDiskAccessSettings);
+        }
+        if site_cookie_extension {
+            more.push(MoreItem::Action(Action::RequestExtensionCookies));
         }
         more.push(MoreItem::SwitchToBuiltinLogin);
         if let Some(id) = plugin {
@@ -265,6 +270,9 @@ pub(super) fn disk_access_acts(
     } else {
         if let Some(id) = plugin {
             acts.push(Act::ViewPlugin { id, settings: true });
+        }
+        if site_cookie_extension {
+            acts.push(Act::Do(Action::RequestExtensionCookies, Rank::Secondary));
         }
         acts.push(Act::SwitchToBuiltinLogin {
             rank: Rank::Secondary,
@@ -295,6 +303,9 @@ pub(super) fn source_acts(row: &Row, around: &Around<'_>) -> Vec<Act> {
         && matches!(&row.task.status, Status::Failed(f) if f.kind == FailureKind::Status(403));
 
     let mut more = vec![MoreItem::Action(Action::Resume)];
+    if around.site_cookie_extension {
+        more.push(MoreItem::Action(Action::RequestExtensionCookies));
+    }
     if has_source_page {
         more.push(MoreItem::Action(Action::OpenSourcePage));
     }
@@ -471,7 +482,7 @@ mod tests {
     fn disk_access_acts_promote_recheck_and_relaunch_after_opening_system_settings() {
         let initial = crate::disk_access::TaskGuideState::default();
         assert_eq!(
-            disk_access_acts(&initial, Some("demo".into())),
+            disk_access_acts(&initial, Some("demo".into()), false),
             [
                 DISCARD,
                 Act::ViewPlugin {
@@ -484,13 +495,28 @@ mod tests {
                 Act::OpenDiskAccessSettings { primary: true },
             ]
         );
+        assert_eq!(
+            disk_access_acts(&initial, Some("demo".into()), true),
+            [
+                DISCARD,
+                Act::ViewPlugin {
+                    id: "demo".into(),
+                    settings: true,
+                },
+                Act::Do(Action::RequestExtensionCookies, Rank::Secondary),
+                Act::SwitchToBuiltinLogin {
+                    rank: Rank::Secondary,
+                },
+                Act::OpenDiskAccessSettings { primary: true },
+            ]
+        );
         let opened_only = crate::disk_access::TaskGuideState {
             opened: true,
             recheck_denied: None,
             needs_relaunch: false,
         };
         assert_eq!(
-            disk_access_acts(&opened_only, Some("demo".into())),
+            disk_access_acts(&opened_only, Some("demo".into()), false),
             [
                 DISCARD,
                 Act::More(vec![
@@ -510,7 +536,7 @@ mod tests {
             needs_relaunch: true,
         };
         assert_eq!(
-            disk_access_acts(&opened_relaunch, Some("demo".into())),
+            disk_access_acts(&opened_relaunch, Some("demo".into()), false),
             [
                 DISCARD,
                 Act::More(vec![

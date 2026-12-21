@@ -54,6 +54,7 @@ pub enum Call {
     LogoutPluginAccount(PluginAccountParam),
     BrowserStatus,
     BrowserRegister(BrowserRegister),
+    BrowserClearCookies(BrowserClearCookies),
     Batches,
     GetBatch(Id),
     BatchPaste(BatchPaste),
@@ -113,6 +114,7 @@ impl Call {
             "plugins.logout" => Call::LogoutPluginAccount(read(params)?),
             "browser.status" => read::<Nothing>(params).map(|_| Call::BrowserStatus)?,
             "browser.register" => Call::BrowserRegister(read(params)?),
+            "browser.clearCookies" => Call::BrowserClearCookies(read(params)?),
             "batches.list" => read::<Nothing>(params).map(|_| Call::Batches)?,
             "batches.get" => Call::GetBatch(read(params)?),
             "batches.paste" => Call::BatchPaste(read(params)?),
@@ -270,6 +272,7 @@ pub enum Action {
     WriteRecorded,
     SwitchToHls,
     SwitchToMatroska,
+    RequestExtensionCookies,
     Offload,
     OpenPage,
     StartNow,
@@ -397,6 +400,14 @@ pub struct BrowserRegister {
     /// 指定浏览器（`chrome` / `edge` / `firefox`）；省略或为 null 时为全部已安装浏览器重新注册
     #[serde(default)]
     pub browser: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserClearCookies {
+    /// 指定站点（注册域或精确源）；省略或为 null 时清除当前会话全部内存扩展 Cookie
+    #[serde(default)]
+    pub site: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

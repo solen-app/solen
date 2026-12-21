@@ -577,6 +577,36 @@ impl Tasks {
                     "Could not create a task from {name}. {reason}"
                 ));
             }
+            Event::ExtensionCookieState { state, .. } => {
+                let text = match state {
+                    solen_app::ExtensionCookieState::Requested { site, .. } => tr_format!(
+                        "已请求读取 {site} 的普通窗口登录信息，请点击浏览器工具栏上的 Solen 扩展图标确认",
+                        "已請求讀取 {site} 的一般視窗登入資訊，請點擊瀏覽器工具列上的 Solen 擴充功能圖示確認",
+                        "Requested normal-window sign-in for {site}. Click the Solen extension icon in your browser to authorize."
+                    ),
+                    solen_app::ExtensionCookieState::AwaitingApproval { site, .. } => tr_format!(
+                        "请在浏览器工具栏点击 Solen 扩展图标，授权读取 {site} 的普通窗口登录信息",
+                        "請在瀏覽器工具列點擊 Solen 擴充功能圖示，授權讀取 {site} 的一般視窗登入資訊",
+                        "Click the Solen extension icon in your browser toolbar to approve sign-in access for {site}."
+                    ),
+                    solen_app::ExtensionCookieState::Applied { site, .. } => tr_format!(
+                        "已从浏览器扩展获取 {site} 的登录信息（仅驻留内存），正在继续",
+                        "已從瀏覽器擴充功能取得 {site} 的登入資訊（僅駐留記憶體），正在繼續",
+                        "Loaded sign-in cookies for {site} into memory. Resuming."
+                    ),
+                    solen_app::ExtensionCookieState::Empty { site } => tr_format!(
+                        "浏览器普通窗口中未找到 {site} 的登录信息，请先在普通窗口登录该网站",
+                        "瀏覽器一般視窗中找不到 {site} 的登入資訊，請先在一般視窗登入該網站",
+                        "No sign-in cookies found for {site} in normal browser windows. Sign in there first."
+                    ),
+                    solen_app::ExtensionCookieState::Denied { site, reason } => tr_format!(
+                        "未能获取 {site} 的扩展登录信息：{reason}",
+                        "未能取得 {site} 的擴充功能登入資訊：{reason}",
+                        "Could not load extension sign-in for {site}. {reason}"
+                    ),
+                };
+                self.add_notice(text);
+            }
             Event::BatchAdded { batch } => {
                 self.first_auto_start_hint_armed = false;
                 let id = batch.id;
@@ -1140,6 +1170,31 @@ impl Tasks {
         self.browser_statuses
             .iter()
             .any(solen_app::BrowserStatus::is_connected)
+    }
+
+    /// 是否已连接支持按站点授权读取普通窗口 Cookie 的浏览器扩展（`>= v0.8.0`）。
+    pub fn has_site_cookie_extension(&self) -> bool {
+        self.service.has_site_cookie_extension()
+    }
+
+    /// 为非无痕 HTTP(S) 任务发起浏览器扩展站点 Cookie 授权读取请求（仅驻留内存）。
+    pub fn request_extension_cookies(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.request_extension_cookies(id) {
+            self.tell(crate::i18n::error(&error), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 返回本会话在内存中持有扩展授权 Cookie 或待授权请求的站点列表。
+    pub fn active_extension_cookie_sites(&self) -> Vec<String> {
+        self.service.active_extension_cookie_sites()
+    }
+
+    /// 清除本会话内存中缓存的扩展授权 Cookie（`site` 为 `None` 时清除全部站点）。
+    pub fn clear_extension_cookies(&mut self, site: Option<&str>, cx: &mut Context<Self>) {
+        self.service.clear_extension_cookies(site);
+        cx.notify();
     }
 
     /// 刷新本机浏览器安装与 Native Messaging 注册状态。
