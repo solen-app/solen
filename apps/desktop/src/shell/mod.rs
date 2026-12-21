@@ -398,9 +398,15 @@ impl Shell {
                 #[cfg(target_os = "macos")]
                 subs.push(cx.observe_window_visibility(
                     window,
-                    |this: &mut Self, visibility, _, cx| {
+                    |this: &mut Self, visibility, window, cx| {
                         if this.in_tray && visibility.is_visible() {
                             this.in_tray = false;
+                            this.backdrop.set_suspended(false, cx);
+                            this.list
+                                .update(cx, |list, cx| list.set_suspended(false, cx));
+                            if !this.backdrop.stopped() {
+                                cx.on_next_frame(window, Self::advance_backdrop);
+                            }
                             cx.notify();
                         }
                     },
@@ -421,8 +427,11 @@ impl Shell {
         shell
     }
 
-    /// 每次只安排一次唤醒，渲染线程停用或窗口关闭后结束。
+    /// 每次只安排一次唤醒，渲染线程停用、窗口隐藏进托盘或窗口关闭后结束。
     fn advance_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_tray || self.backdrop.stopped() {
+            return;
+        }
         match self.backdrop.tick(cx) {
             Ok(true) => cx.notify(),
             Ok(false) => {}
@@ -1265,12 +1274,12 @@ impl Shell {
         cx.notify();
     }
 
-    /// 收到托盘恢复请求前，窗口仍保留草稿，但不参与输入与网页显示。
+    /// 收到托盘恢复请求前，窗口仍保留草稿，但不参与输入、背景渲染与网页显示。
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn set_in_tray(
         &mut self,
         hidden: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Result<()> {
         if self.in_tray != hidden {
@@ -1301,6 +1310,12 @@ impl Shell {
                     .update(cx, |pages, cx| pages.put_on_screen(None, cx));
             }
             self.in_tray = hidden;
+            self.backdrop.set_suspended(hidden, cx);
+            self.list
+                .update(cx, |list, cx| list.set_suspended(hidden, cx));
+            if !hidden && !self.backdrop.stopped() {
+                cx.on_next_frame(window, Self::advance_backdrop);
+            }
             cx.notify();
         }
         #[cfg(target_os = "macos")]

@@ -41,6 +41,8 @@ pub const PYTHON_SDK: &str = include_str!("solen_plugin.py");
 
 /// 单个无状态插件同时运行的最大常驻 `resolve` 进程数。
 pub const WORKERS: usize = 2;
+/// 无状态插件常驻子进程（`idle` 与 `quick`）空闲超过此时长后自动优雅退出，释放后台 Python 进程内存。
+const STATELESS_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// 标准错误输出保留的末尾字节数。
 pub(crate) const STDERR_TAIL: usize = 8192;
 /// 单行协议消息的最大字节数（64 MiB）。
@@ -223,15 +225,25 @@ impl RunnerControlState {
     }
 }
 
+/// 空闲池中等待复用的无状态子进程及其归还时刻。
+struct IdleWorker {
+    worker: Worker,
+    parked_at: std::time::Instant,
+}
+
 /// 单个插件的进程管理器。
 pub struct Runner {
     config: RunnerConfig,
     effective_settings: BTreeMap<String, serde_json::Value>,
-    idle: Mutex<VecDeque<Worker>>,
+    idle: Arc<Mutex<VecDeque<IdleWorker>>>,
     slots: Semaphore,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// 无状态模式专供 `claim`、`options` 使用的快速槽。
-    quick: tokio::sync::Mutex<Option<Worker>>,
+    quick: Arc<tokio::sync::Mutex<Option<IdleWorker>>>,
+    /// 按需拉起的无状态空闲子进程回收协程（池空时自动退出）。
+    idle_reaper: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 无状态空闲子进程回收超时（默认 [`STATELESS_IDLE_TIMEOUT`]）。
+    stateless_idle_timeout: Duration,
     /// 协议 2 `multiplex` 模式下按槽复用的常驻进程表。
     multiplex_slots: tokio::sync::Mutex<HashMap<SlotKey, Arc<MultiplexProc>>>,
     /// 记录本 `Runner` 曾拉起的全部 `MultiplexProc`（含排干中尚未退出的实例），供 `wait_task_settled` 与 `stop_workers` 追踪。
@@ -276,10 +288,12 @@ impl Runner {
         Runner {
             config,
             effective_settings,
-            idle: Mutex::new(VecDeque::new()),
+            idle: Arc::new(Mutex::new(VecDeque::new())),
             slots: Semaphore::new(WORKERS),
             dying: Arc::new(Mutex::new(Vec::new())),
-            quick: tokio::sync::Mutex::new(None),
+            quick: Arc::new(tokio::sync::Mutex::new(None)),
+            idle_reaper: Mutex::new(None),
+            stateless_idle_timeout: STATELESS_IDLE_TIMEOUT,
             multiplex_slots: tokio::sync::Mutex::new(HashMap::new()),
             tracked_multiplex: Mutex::new(Vec::new()),
             control_state: RwLock::new(control_state),
@@ -292,6 +306,12 @@ impl Runner {
 
     pub fn plugin(&self) -> &LoadedPlugin {
         &self.config.plugin
+    }
+
+    /// 覆盖无状态空闲子进程的自动回收时限（默认 180 秒）。
+    pub fn with_stateless_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stateless_idle_timeout = timeout;
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -702,14 +722,23 @@ impl Runner {
     }
 
     async fn drain_idle_pools(&self) {
-        if let Some(worker) = self.quick.lock().await.take() {
-            worker.stop().await;
+        if let Some(reaper) = self
+            .idle_reaper
+            .lock()
+            .expect("idle_reaper 锁不会中毒")
+            .take()
+        {
+            reaper.abort();
+        }
+        if let Some(entry) = self.quick.lock().await.take() {
+            entry.worker.stop().await;
         }
         let idle: Vec<Worker> = self
             .idle
             .lock()
             .expect("idle 锁不会中毒")
             .drain(..)
+            .map(|entry| entry.worker)
             .collect();
         let mut set = tokio::task::JoinSet::new();
         for worker in idle {
@@ -728,6 +757,94 @@ impl Runner {
         for task in dying {
             let _joined = task.await;
         }
+    }
+
+    /// 归还一个可复用的无状态 `Worker` 到 `idle` 池：若已退役、正在关闭或超出 [`WORKERS`] 上限则立即停止。
+    async fn park_idle_worker(&self, worker: Worker) {
+        if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
+            worker.stop().await;
+            return;
+        }
+        let overflow = {
+            let mut guard = self.idle.lock().expect("idle 锁不会中毒");
+            if guard.len() >= WORKERS {
+                Some(worker)
+            } else {
+                guard.push_back(IdleWorker {
+                    worker,
+                    parked_at: std::time::Instant::now(),
+                });
+                None
+            }
+        };
+        if let Some(worker) = overflow {
+            worker.stop().await;
+        } else {
+            self.ensure_idle_reaper();
+        }
+    }
+
+    /// 池非空时确保有一个回收协程按最早过期时刻清理超时空闲的无状态子进程，池空时自动退出。
+    fn ensure_idle_reaper(&self) {
+        let mut slot = self.idle_reaper.lock().expect("idle_reaper 锁不会中毒");
+        if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let idle = self.idle.clone();
+        let quick = self.quick.clone();
+        let closing = self.closing.clone();
+        let timeout = self.stateless_idle_timeout;
+        *slot = Some(tokio::spawn(async move {
+            loop {
+                let now = std::time::Instant::now();
+                let mut expired = Vec::new();
+                let mut next_deadline: Option<std::time::Instant> = None;
+                {
+                    let mut guard = idle.lock().expect("idle 锁不会中毒");
+                    let mut remaining = VecDeque::with_capacity(guard.len());
+                    while let Some(entry) = guard.pop_front() {
+                        let deadline = entry.parked_at + timeout;
+                        if deadline <= now {
+                            expired.push(entry.worker);
+                        } else {
+                            next_deadline = Some(match next_deadline {
+                                Some(cur) => cur.min(deadline),
+                                None => deadline,
+                            });
+                            remaining.push_back(entry);
+                        }
+                    }
+                    *guard = remaining;
+                }
+                {
+                    let mut q = quick.lock().await;
+                    if let Some(entry) = q.as_ref() {
+                        let deadline = entry.parked_at + timeout;
+                        if deadline <= now {
+                            if let Some(taken) = q.take() {
+                                expired.push(taken.worker);
+                            }
+                        } else {
+                            next_deadline = Some(match next_deadline {
+                                Some(cur) => cur.min(deadline),
+                                None => deadline,
+                            });
+                        }
+                    }
+                }
+                for worker in expired {
+                    worker.stop().await;
+                }
+                let Some(deadline) = next_deadline else {
+                    break;
+                };
+                let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                tokio::select! {
+                    () = closing.cancelled() => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+        }));
     }
 
     async fn close_active_hooks(&self) {
@@ -1100,7 +1217,12 @@ impl Runner {
             };
             (sess, reply)
         } else {
-            let idle = self.idle.lock().expect("idle 锁不会中毒").pop_front();
+            let idle = self
+                .idle
+                .lock()
+                .expect("idle 锁不会中毒")
+                .pop_front()
+                .map(|entry| entry.worker);
             let alive = idle.and_then(|mut w| w.alive().then_some(w));
             let mut worker = match alive {
                 Some(w) => w,
@@ -1249,7 +1371,12 @@ impl Runner {
             slot = self.slots.acquire() => slot.map_err(|_| PluginError::Replacing)?,
             () = cancel.cancelled() => return Err(PluginError::Cancelled),
         };
-        let idle = self.idle.lock().expect("idle 锁不会中毒").pop_front();
+        let idle = self
+            .idle
+            .lock()
+            .expect("idle 锁不会中毒")
+            .pop_front()
+            .map(|entry| entry.worker);
         let alive = idle.and_then(|mut w| w.alive().then_some(w));
         let mut worker = match alive {
             Some(w) => w,
@@ -1314,11 +1441,7 @@ impl Runner {
                 ))
             }
             (None, Some(err)) => {
-                if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
-                    worker.stop().await;
-                } else {
-                    self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
-                }
+                self.park_idle_worker(worker).await;
                 Err(self.sanitize_wire_error(err, direct))
             }
             _ => {
@@ -1406,11 +1529,7 @@ impl Runner {
             }
         }
         if let Some(worker) = worker {
-            if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
-                worker.stop().await;
-            } else {
-                self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
-            }
+            self.park_idle_worker(worker).await;
         }
         if let ResolveOutput::Media(media) = &output
             && media.incomplete
@@ -1974,7 +2093,10 @@ impl Runner {
         if self.slots.is_closed() {
             return Err(PluginError::Replacing);
         }
-        let alive = slot.take().and_then(|mut w| w.alive().then_some(w));
+        let alive = slot
+            .take()
+            .map(|entry| entry.worker)
+            .and_then(|mut w| w.alive().then_some(w));
         let mut worker = match alive {
             Some(w) => w,
             None => {
@@ -2006,7 +2128,12 @@ impl Runner {
                 if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
                     worker.stop().await;
                 } else {
-                    *slot = Some(worker);
+                    *slot = Some(IdleWorker {
+                        worker,
+                        parked_at: std::time::Instant::now(),
+                    });
+                    drop(slot);
+                    self.ensure_idle_reaper();
                 }
                 Ok(ok)
             }
@@ -2014,7 +2141,12 @@ impl Runner {
                 if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
                     worker.stop().await;
                 } else {
-                    *slot = Some(worker);
+                    *slot = Some(IdleWorker {
+                        worker,
+                        parked_at: std::time::Instant::now(),
+                    });
+                    drop(slot);
+                    self.ensure_idle_reaper();
                 }
                 Err(self.sanitize_wire_error(err, true))
             }
@@ -2749,18 +2881,10 @@ impl FlowSession {
                     )
                     .await
                     .and_then(|reply| self.runner.check_flow_cancel(reply, self.direct));
-                if self.op == Op::Login
-                    || step.is_err()
-                    || self.runner.retired.load(Ordering::Acquire)
-                    || self.runner.closing.is_cancelled()
-                {
+                if self.op == Op::Login || step.is_err() {
                     (*worker).stop().await;
                 } else {
-                    self.runner
-                        .idle
-                        .lock()
-                        .expect("idle 锁不会中毒")
-                        .push_back(*worker);
+                    self.runner.park_idle_worker(*worker).await;
                 }
                 step
             }
@@ -2886,17 +3010,10 @@ impl FlowSession {
             }
             FlowBackend::Stateless(worker_opt) => {
                 if let Some(worker) = worker_opt.take() {
-                    if self.op == Op::Login
-                        || self.runner.retired.load(Ordering::Acquire)
-                        || self.runner.closing.is_cancelled()
-                    {
+                    if self.op == Op::Login {
                         (*worker).stop().await;
                     } else {
-                        self.runner
-                            .idle
-                            .lock()
-                            .expect("idle 锁不会中毒")
-                            .push_back(*worker);
+                        self.runner.park_idle_worker(*worker).await;
                     }
                 }
             }
