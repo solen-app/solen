@@ -39,13 +39,13 @@ https://solenapp.org/watch/second-contact/
 2. Open the task under **Needs attention**. Select the **HLS** stream named `master.m3u8` and click **Use stream**.
 3. Choose **720p** and **MP4**, check the destination and click **Start download**. Open the file to watch all eight seconds offline.
 
-> Starting with 0.7.2, new installations use **Ask first**. Upgrades keep your existing preference. Choose **Download settings → Ask first** in the title bar to review the file name and folder for each download.
+> Starting with 0.7.6, new installations automatically start unambiguous downloads (with a 1080p quality cap and duplicate prompts), while multi-choice or ambiguous tasks pause for confirmation. Upgrades keep your existing preference. Choose **Download settings → Ask first** in the title bar to review every download before it starts.
 
 <a id="下载安装"></a>
 
 ## Installation
 
-**Upgrading from 0.7.1 or earlier?** Quit Solen and back up its data folder if you may need to go back. Older versions cannot open the task database after 0.7.2 upgrades it.
+**Task database backups:** Before upgrading the SQLite task database to a newer schema, Solen automatically saves a rolling backup (`tasks.sqlite.bak-v*`, keeping the 2 most recent schema versions) in your data folder. Older versions of Solen cannot open an upgraded database directly.
 
 - **[macOS · DMG](https://solenapp.org/dl/macos)** — Apple Silicon, macOS 11 or later. Drag Solen to Applications. Signed with Developer ID and notarized by Apple.
 - **[Windows · Installer](https://solenapp.org/dl/windows)** — Windows 10 or 11, x64. Installs for your user account. For a fresh install, choose an empty folder dedicated to Solen.
