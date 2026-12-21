@@ -82,6 +82,18 @@ impl Shell {
         self.tasks.read(cx).discard(id);
     }
 
+    /// 连同本地受管文件一起删除已完成任务：第一次点要求确认，第二次点执行删除。
+    pub(super) fn delete_files(&mut self, id: TaskId, confirmed: bool, cx: &mut Context<Self>) {
+        if !confirmed {
+            self.confirm_discard = Some(id);
+            cx.notify();
+            return;
+        }
+        self.confirm_discard = None;
+        self.tasks
+            .update(cx, |tasks, cx| tasks.delete_files(id, cx));
+    }
+
     /// 重新登录 PikPak：打开设置页的「网盘」一组（登录的进展在那里），在系统浏览器里打开确认页。
     pub(super) fn log_in_pikpak(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_at(crate::settings::Section::Cloud, window, cx);

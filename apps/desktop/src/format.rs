@@ -704,7 +704,14 @@ pub fn probe_duration(probe: &Probe) -> Duration {
 pub fn output(kind: solen_app::OutputKind) -> &'static str {
     match kind {
         solen_app::OutputKind::Mp4 => "MP4",
-        solen_app::OutputKind::Hls => tr!("本地 HLS", "本地 HLS", "Local HLS"),
+        solen_app::OutputKind::Matroska => "MKV",
+        solen_app::OutputKind::Hls => {
+            tr!(
+                "原格式 (本地 HLS)",
+                "原格式 (本地 HLS)",
+                "Original (Local HLS)"
+            )
+        }
         solen_app::OutputKind::Both => tr!("两者", "兩者", "Both"),
     }
 }

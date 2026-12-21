@@ -77,3 +77,21 @@ pub fn chip(
             .hover(|s| s.bg(theme::wash()))
     }
 }
+
+/// 不可选的占位选项（如格式不兼容或暂不支持的字幕轨）：弱化展示、不可点击。
+pub fn chip_disabled(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(12.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme::outline())
+        .text_size(px(12.5))
+        .text_color(theme::ink_3())
+        .opacity(0.65)
+        .child(label.into())
+}

@@ -181,9 +181,14 @@ pub enum Answer {
         variant: Option<usize>,
         /// 可选项里音轨的 `index`；不写时为默认的
         audio: Option<usize>,
+        /// 可选项里字幕轨的 `index`；不写时不下载字幕
+        subtitle: Option<usize>,
+        /// 字幕输出方式：`embed`（内封，默认）、`srt`（外挂 `.srt`）或 `both`（内封 + 外挂 `.srt`）
+        #[serde(default, rename = "subtitleDelivery")]
+        subtitle_delivery: SubtitleDeliveryParam,
         #[serde(default)]
         output: Output,
-        /// 只要音频（原音轨无损提取为 `.m4a`）；不能与 `hls` / `both` 同用
+        /// 只要音频（原音轨无损提取为 `.m4a` 或 `.mka`）；不能与 `hls` / `both` 同用
         #[serde(default, rename = "audioOnly")]
         audio_only: bool,
         folder: Option<PathBuf>,
@@ -191,6 +196,14 @@ pub enum Answer {
     },
     Web {
         choice: usize,
+        /// 可选封装格式覆盖：`original`、`mp4` 或 `mkv`
+        container: Option<WebContainer>,
+        folder: Option<PathBuf>,
+        name: Option<String>,
+    },
+    Paired {
+        #[serde(default)]
+        container: WebContainer,
         folder: Option<PathBuf>,
         name: Option<String>,
     },
@@ -237,6 +250,8 @@ pub enum DuplicateMode {
 pub enum Output {
     #[default]
     Mp4,
+    #[serde(alias = "matroska")]
+    Mkv,
     Hls,
     Both,
 }
@@ -245,8 +260,48 @@ impl From<Output> for OutputKind {
     fn from(output: Output) -> OutputKind {
         match output {
             Output::Mp4 => OutputKind::Mp4,
+            Output::Mkv => OutputKind::Matroska,
             Output::Hls => OutputKind::Hls,
             Output::Both => OutputKind::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleDeliveryParam {
+    #[default]
+    Embed,
+    Srt,
+    Both,
+}
+
+impl From<SubtitleDeliveryParam> for solen_app::SubtitleDelivery {
+    fn from(value: SubtitleDeliveryParam) -> Self {
+        match value {
+            SubtitleDeliveryParam::Embed => Self::Embed,
+            SubtitleDeliveryParam::Srt => Self::SidecarSrt,
+            SubtitleDeliveryParam::Both => Self::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebContainer {
+    Original,
+    #[default]
+    Mp4,
+    #[serde(alias = "matroska")]
+    Mkv,
+}
+
+impl From<WebContainer> for solen_app::web::Container {
+    fn from(value: WebContainer) -> Self {
+        match value {
+            WebContainer::Original => Self::Original,
+            WebContainer::Mp4 => Self::Mp4,
+            WebContainer::Mkv => Self::Matroska,
         }
     }
 }
@@ -267,6 +322,7 @@ pub enum Action {
     Stop,
     Discard,
     Forget,
+    DeleteFiles,
     Seed,
     StopSeeding,
     WriteRecorded,

@@ -907,7 +907,7 @@ impl Tasks {
         started
     }
 
-    /// 网页视频合并时内容放不进 MP4，改用 MKV 再跑；退出中不改。改了并发起了再跑时为 true，没成的原因写进提示。
+    /// 合并时内容放不进 MP4，无损改存 MKV（零网络重下）再跑：直播写出已录的，其余续传；退出中不改。
     pub fn switch_to_matroska(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
         let title = self.title(id);
         if self.quitting() {
@@ -921,10 +921,10 @@ impl Tasks {
             );
             return false;
         }
-        if !self.row(id).is_some_and(Row::idle) {
+        let Some(live) = self.row(id).filter(|row| row.idle()).map(Row::recording) else {
             return false;
-        }
-        match self.service.switch_web_to_matroska(id) {
+        };
+        match self.service.switch_to_matroska(id) {
             Ok(_) => {}
             Err(error) => {
                 self.tell(
@@ -939,7 +939,11 @@ impl Tasks {
                 return false;
             }
         }
-        self.resume(id, cx)
+        if live {
+            self.write_recorded(id, cx)
+        } else {
+            self.resume(id, cx)
+        }
     }
 
     /// 内容放不进 MP4 时改存本地 HLS 再跑：直播只写出已录的，点播接着下；退出中不改。改了并发起了再跑时为 true，没成的
@@ -1193,6 +1197,58 @@ impl Tasks {
                                 "移除失败，已取消退出",
                                 "移除失敗，已取消結束",
                                 "Quit canceled. Removal failed."
+                            )
+                            .to_owned(),
+                        );
+                    }
+                    this.add_notice(text);
+                }
+                this.quit_if_idle(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 连同本地受管成品文件（主输出、关联外挂字幕等）一起删除已完成任务记录。
+    pub fn delete_files(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let title = self.title(id);
+        let Some(row) = self.row_mut(id) else {
+            return;
+        };
+        if !row.idle() {
+            return;
+        }
+        row.forgetting = true;
+        let handle = self.service.delete_with_files(id);
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _gone = this.update(cx, |this, cx| {
+                let problem = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(tr_format!(
+                        "删除「{title}」及文件失败：{}",
+                        "刪除「{title}」及檔案失敗：{}",
+                        "Could not delete “{title}” and its files. {}",
+                        crate::i18n::error(&error)
+                    )),
+                    Err(join) => Some(tr_format!(
+                        "删除「{title}」及文件时出错：{join}",
+                        "刪除「{title}」及檔案時出錯：{join}",
+                        "Error deleting “{title}” and its files. {join}"
+                    )),
+                };
+                if let Some(row) = this.row_mut(id) {
+                    row.forgetting = false;
+                }
+                if let Some(text) = problem {
+                    if this.quitting() {
+                        this.cancel_quit(
+                            tr!(
+                                "删除失败，已取消退出",
+                                "刪除失敗，已取消結束",
+                                "Quit canceled. Deletion failed."
                             )
                             .to_owned(),
                         );

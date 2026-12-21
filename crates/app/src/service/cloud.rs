@@ -1035,7 +1035,7 @@ async fn walk(
 }
 
 /// 文件在内容的根 `root` 下的位置：`path` 为空时就是根。
-fn output_of(root: &Path, path: &str) -> PathBuf {
+pub(super) fn output_of(root: &Path, path: &str) -> PathBuf {
     if path.is_empty() {
         root.to_path_buf()
     } else {

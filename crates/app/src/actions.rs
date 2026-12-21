@@ -40,6 +40,8 @@ pub enum Action {
     Discard,
     /// 从列表移除，输出不动
     Forget,
+    /// 连同成品文件与关联外挂字幕一起删除
+    DeleteFiles,
     /// 让下完的 BT 任务做种
     Seed,
     /// 停止做种
@@ -172,6 +174,7 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
                 actions.push(Action::OpenSourcePage);
             }
             actions.push(Action::Forget);
+            actions.push(Action::DeleteFiles);
             only(&actions)
         }
         Status::DiscardUnfinished => only(&[Action::Discard]),
@@ -187,10 +190,13 @@ fn unresumable(task: &Task) -> bool {
     }
 }
 
-/// 输出里有能播放的音视频：HLS 任务写出的 MP4、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
+/// 输出里有能播放的音视频：HLS 任务写出的 MP4 / MKV、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
 fn playable(task: &Task) -> bool {
     match &task.spec.kind {
-        Kind::Hls(hls) => matches!(hls.output, OutputSpec::Mp4(_) | OutputSpec::Both { .. }),
+        Kind::Hls(hls) => matches!(
+            hls.output,
+            OutputSpec::Mp4(_) | OutputSpec::Matroska(_) | OutputSpec::Both { .. }
+        ),
         Kind::Web(web) => {
             web.video
                 .as_ref()
@@ -204,11 +210,11 @@ fn playable(task: &Task) -> bool {
 /// 内容放不进 MP4 时能改成什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Instead {
-    /// HLS 任务：改存本地 HLS
-    Hls,
-    /// 合并或转封装成 MP4 的网页视频任务：改用 MKV
+    /// HLS 任务：优先改存 MKV（零重下复用分片），次选改存本地 HLS
+    MatroskaAndHls,
+    /// 合并或转封装成 MP4 的网页视频任务或仅音频 HLS：改用 MKV
     Matroska,
-    /// 别的任务（保持原样的网页视频是自己的 HLS 引擎写的 MP4，换不了）：没有
+    /// 别的任务（保持原样的网页视频或已是 MKV / 本地 HLS）：没有
     Nothing,
 }
 
@@ -216,7 +222,13 @@ enum Instead {
 fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, headers: bool) -> Plan {
     let live = situation.recording;
     let instead = match &task.spec.kind {
-        Kind::Hls(hls) if !hls.audio_only => Instead::Hls,
+        Kind::Hls(hls) if matches!(hls.output, OutputSpec::Mp4(_) | OutputSpec::Both { .. }) => {
+            if hls.audio_only {
+                Instead::Matroska
+            } else {
+                Instead::MatroskaAndHls
+            }
+        }
         Kind::Web(web) if web.container == Container::Mp4 => Instead::Matroska,
         Kind::Pending(_)
         | Kind::Hls(_)
@@ -311,7 +323,10 @@ fn stopped_plan(
     }
     if mp4 {
         match instead {
-            Instead::Hls => add(Action::SwitchToHls),
+            Instead::MatroskaAndHls => {
+                add(Action::SwitchToMatroska);
+                add(Action::SwitchToHls);
+            }
             Instead::Matroska => add(Action::SwitchToMatroska),
             Instead::Nothing => {}
         }
@@ -371,13 +386,14 @@ mod tests {
 
     use super::Action::*;
     use super::*;
+    use crate::SubtitleDelivery;
     use crate::{
         Ask, CloudProvider, CloudSpec, Failure, HlsSpec, PendingSpec, StoredPreference, TaskId,
         TaskSpec, TorrentSpec,
     };
 
     fn actions(failure: Option<FailureKind>, live: bool, write_only: bool) -> Vec<Action> {
-        stopped_plan(failure, live, write_only, true, Instead::Hls).actions
+        stopped_plan(failure, live, write_only, true, Instead::MatroskaAndHls).actions
     }
 
     #[test]
@@ -390,19 +406,19 @@ mod tests {
             false,
             false,
             true,
-            Instead::Hls,
+            Instead::MatroskaAndHls,
         );
         assert_eq!(forbidden.actions, [PasteCurl, EditHeaders, Resume]);
         assert!(forbidden.resume_after_headers);
-        // 放不进 MP4：先改存本地 HLS，此前写出、重试都会同样失败
+        // 放不进 MP4：先改存 MKV，次选本地 HLS，此前写出、重试都会同样失败
         let mp4 = stopped_plan(
             Some(FailureKind::Mp4Unsupported),
             true,
             false,
             true,
-            Instead::Hls,
+            Instead::MatroskaAndHls,
         );
-        assert_eq!(mp4.actions, [SwitchToHls, EditHeaders]);
+        assert_eq!(mp4.actions, [SwitchToMatroska, SwitchToHls, EditHeaders]);
         assert!(!mp4.resume_after_headers);
         // 网页视频合并放不进 MP4：改用 MKV；只有一路的没有可改的
         let web = |instead| {
@@ -433,7 +449,7 @@ mod tests {
             false,
             false,
             true,
-            Instead::Hls,
+            Instead::MatroskaAndHls,
         );
         assert_eq!(stuck.actions, [EditHeaders]);
         assert!(!stuck.resume_after_headers);
@@ -456,7 +472,13 @@ mod tests {
     #[test]
     fn writing_only_reruns_as_writing_until_there_is_nothing_to_write() {
         // 只写出时盘满：腾出空间后再跑也只写出，也能改回续录；改了请求头只保存
-        let disk = stopped_plan(Some(FailureKind::Disk), true, true, true, Instead::Hls);
+        let disk = stopped_plan(
+            Some(FailureKind::Disk),
+            true,
+            true,
+            true,
+            Instead::MatroskaAndHls,
+        );
         assert_eq!(disk.actions, [WriteRecorded, Resume, EditHeaders]);
         assert!(!disk.resume_after_headers);
         // 证书不受信任：改请求头也没用，只保存
@@ -465,7 +487,7 @@ mod tests {
             false,
             false,
             true,
-            Instead::Hls,
+            Instead::MatroskaAndHls,
         );
         assert!(!certificate.resume_after_headers);
         // 没有可写出的：改为续录，不再给写出
@@ -474,7 +496,7 @@ mod tests {
             true,
             true,
             true,
-            Instead::Hls,
+            Instead::MatroskaAndHls,
         );
         assert_eq!(nothing.actions, [Resume, EditHeaders]);
         assert!(nothing.resume_after_headers);
@@ -522,6 +544,7 @@ mod tests {
             output: OutputSpec::Mp4("/m/talk.mp4".into()),
             live: true,
             audio_only: false,
+            subtitles: SubtitleDelivery::default(),
         });
         task(kind, "https://a.example/talk.m3u8", status)
     }
@@ -565,7 +588,10 @@ mod tests {
         bare.work_dir = None;
         assert_eq!(of(&bare, false, false), [Forget]);
         // 完成：有视频的先播放
-        assert_eq!(of(&hls(Status::Done), false, false), [Play, Reveal, Forget]);
+        assert_eq!(
+            of(&hls(Status::Done), false, false),
+            [Play, Reveal, Forget, DeleteFiles]
+        );
         assert_eq!(of(&hls(Status::DiscardUnfinished), false, false), [Discard]);
         // BT 下完：做种或停止做种
         let torrent = |seeding| {
@@ -578,10 +604,13 @@ mod tests {
             task.seeding = seeding;
             task
         };
-        assert_eq!(of(&torrent(false), false, false), [Reveal, Seed, Forget]);
+        assert_eq!(
+            of(&torrent(false), false, false),
+            [Reveal, Seed, Forget, DeleteFiles]
+        );
         assert_eq!(
             of(&torrent(true), false, false),
-            [StopSeeding, Reveal, Forget]
+            [StopSeeding, Reveal, Forget, DeleteFiles]
         );
         // 云离线还没定下内容的根时没有任务目录，照样能继续
         let cloud = Kind::Cloud(CloudSpec {

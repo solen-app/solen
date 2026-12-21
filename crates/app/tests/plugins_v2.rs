@@ -908,6 +908,7 @@ if __name__ == "__main__":
                 tid,
                 solen_app::Answer::Web {
                     choice: 0,
+                    container: None,
                     folder: out_dir.clone(),
                 },
             )
@@ -992,6 +993,7 @@ if __name__ == "__main__":
             t_size_bad,
             solen_app::Answer::Web {
                 choice: 0,
+                container: None,
                 folder: out_dir.clone(),
             },
         )
@@ -1756,6 +1758,7 @@ if __name__ == "__main__":
     });
     let answer = solen_app::Answer::Web {
         choice,
+        container: None,
         folder: out_dir.clone(),
     };
     let original = service.preview_output(tid_ov, &answer, None).unwrap();

@@ -352,6 +352,7 @@ impl Handle {
 fn output_kind_of(spec: &OutputSpec) -> OutputKind {
     match spec {
         OutputSpec::Mp4(_) => OutputKind::Mp4,
+        OutputSpec::Matroska(_) => OutputKind::Matroska,
         OutputSpec::Hls(_) => OutputKind::Hls,
         OutputSpec::Both { .. } => OutputKind::Both,
     }
@@ -1495,12 +1496,13 @@ impl Shared {
 
         // 本地已存在已落盘分片时，必须在写库前先按新清单复核已落盘分片的字节与计划一致性，严禁先改库后回滚
         if reasons.is_empty() && downloaded_bytes > 0 {
-            let verify_target =
-                if matches!(hls_spec.output, OutputSpec::Hls(_)) && !hls_spec.audio_only {
-                    file::HlsVerifyTarget::LocalHls
-                } else {
-                    file::HlsVerifyTarget::Merged(hs_m3u8_core::remux::Container::Mp4)
-                };
+            let verify_target = match &hls_spec.output {
+                OutputSpec::Hls(_) if !hls_spec.audio_only => file::HlsVerifyTarget::LocalHls,
+                OutputSpec::Matroska(_) => {
+                    file::HlsVerifyTarget::Merged(hs_m3u8_core::remux::Container::Matroska)
+                }
+                _ => file::HlsVerifyTarget::Merged(hs_m3u8_core::remux::Container::Mp4),
+            };
             match file::verify_hls_workdir_segments(
                 &self.engine,
                 &work_dir,
@@ -2085,9 +2087,16 @@ impl Shared {
             if let Some((output_kind, audio_only)) = hls_mode {
                 let (stem, _) =
                     naming::output_for(&folder, &title, output_kind, audio_only, &taken)?;
-                let ext = if audio_only { "m4a" } else { "mp4" };
+                let ext = match (output_kind, audio_only) {
+                    (OutputKind::Matroska, true) => "mka",
+                    (OutputKind::Matroska, false) => "mkv",
+                    (_, true) => "m4a",
+                    (_, false) => "mp4",
+                };
                 Ok(match output_kind {
-                    OutputKind::Mp4 | OutputKind::Both => format!("{stem}.{ext}"),
+                    OutputKind::Mp4 | OutputKind::Matroska | OutputKind::Both => {
+                        format!("{stem}.{ext}")
+                    }
                     OutputKind::Hls => stem,
                 })
             } else {

@@ -365,15 +365,17 @@ pub(crate) fn hls_names(stem: &str) -> Vec<String> {
     vec![
         format!("{stem}.mp4"),
         format!("{stem}.m4a"),
+        format!("{stem}.mkv"),
+        format!("{stem}.mka"),
         stem.to_owned(),
         format!("{stem}.hsdl"),
     ]
 }
 
 /// 在 `folder` 里给标题 `title` 选主名并拼出输出，返回主名与输出：主名为 `title`，被占用时依次加 ` 2`、` 3`……。
-/// 主名下的 MP4 / M4A、本地 HLS 目录与任务目录（`<主名>.hsdl`）在磁盘上已存在、或键（[`path_key`]）在 `taken`（存储
+/// 主名下的 MP4 / MKV / M4A / MKA、本地 HLS 目录与任务目录（`<主名>.hsdl`）在磁盘上已存在、或键（[`path_key`]）在 `taken`（存储
 /// 里已有任务的输出与任务目录）里，都算占用；这样新任务不会与已有任务共用任务目录，即使那个任务还没在磁盘上留下任何东西。
-/// `audio_only` 为真时只输出无损提取的 `.m4a` 文件（`OutputKind` 须为 `OutputKind::Mp4`）。
+/// `audio_only` 为真时只输出无损提取的 `.m4a` 或 `.mka` 文件（`OutputKind` 须为 `OutputKind::Mp4` 或 `OutputKind::Matroska`）。
 pub fn output_for(
     folder: &Path,
     title: &str,
@@ -385,13 +387,18 @@ pub fn output_for(
     if audio_only {
         return Ok((
             stem.clone(),
-            OutputSpec::Mp4(folder.join(format!("{stem}.m4a"))),
+            match kind {
+                OutputKind::Matroska => OutputSpec::Matroska(folder.join(format!("{stem}.mka"))),
+                _ => OutputSpec::Mp4(folder.join(format!("{stem}.m4a"))),
+            },
         ));
     }
     let mp4 = folder.join(format!("{stem}.mp4"));
+    let mkv = folder.join(format!("{stem}.mkv"));
     let hls = folder.join(&stem);
     let output = match kind {
         OutputKind::Mp4 => OutputSpec::Mp4(mp4),
+        OutputKind::Matroska => OutputSpec::Matroska(mkv),
         OutputKind::Hls => OutputSpec::Hls(hls),
         OutputKind::Both => OutputSpec::Both { mp4, hls },
     };

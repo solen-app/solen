@@ -48,17 +48,16 @@ pub(super) fn scene(
         groups.push(Group {
             caption: tr!("下载方式", "下載方式", "Method"),
             body: GroupBody::Chips(vec![
-                Chip {
-                    label: tr!("本机 BT", "本機 BT", "Local BT").to_owned(),
-                    selected: !cloud,
-                    pick: Pick::Cloud(false),
-                },
-                Chip {
-                    label: tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download")
-                        .to_owned(),
-                    selected: cloud,
-                    pick: Pick::Cloud(true),
-                },
+                Chip::new(
+                    tr!("本机 BT", "本機 BT", "Local BT").to_owned(),
+                    !cloud,
+                    Pick::Cloud(false),
+                ),
+                Chip::new(
+                    tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download").to_owned(),
+                    cloud,
+                    Pick::Cloud(true),
+                ),
             ]),
         });
     }

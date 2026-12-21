@@ -160,6 +160,16 @@ fn parts<'a>(kind: &DraftKind, base: &'a str, single: bool) -> (&'a str, &'a str
             ..
         } => (base, ""),
         DraftKind::Hls {
+            output: OutputKind::Matroska,
+            audio_only: true,
+            ..
+        } => (base, ".mka"),
+        DraftKind::Hls {
+            output: OutputKind::Matroska,
+            audio_only: false,
+            ..
+        } => (base, ".mkv"),
+        DraftKind::Hls {
             audio_only: true, ..
         } => (base, ".m4a"),
         DraftKind::Hls { .. } => (base, ".mp4"),
@@ -216,7 +226,9 @@ pub(super) fn preview(
         } => {
             let (title, spec) = naming::output_for(&folder, base, *output, *audio_only, taken)?;
             match spec {
-                OutputSpec::Mp4(path) => (title, path, None, OutputEntries::Both),
+                OutputSpec::Mp4(path) | OutputSpec::Matroska(path) => {
+                    (title, path, None, OutputEntries::Both)
+                }
                 OutputSpec::Hls(path) => (title, path, None, OutputEntries::Directory),
                 OutputSpec::Both { mp4, hls } => (title, mp4, Some(hls), OutputEntries::Both),
             }

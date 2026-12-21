@@ -17,6 +17,7 @@ use crate::signals::{self, Level, Signal};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Output {
     Mp4,
+    Matroska,
     Hls,
 }
 
@@ -312,9 +313,19 @@ impl Row {
     /// 进度里报的写出计数：写的是哪种输出与写了几个文件；同时写 MP4 与本地 HLS 时为 MP4 的。还没报时为 None。
     pub fn writing(&self) -> Option<(Output, FileCount)> {
         let writing = self.progress.as_ref()?.writing?;
+        let merged_output = if self
+            .task
+            .spec
+            .hls()
+            .is_some_and(|hls| matches!(hls.output, OutputSpec::Matroska(_)))
+        {
+            Output::Matroska
+        } else {
+            Output::Mp4
+        };
         writing
             .merged
-            .map(|count| (Output::Mp4, count))
+            .map(|count| (merged_output, count))
             .or(writing.hls.map(|count| (Output::Hls, count)))
     }
 
@@ -595,6 +606,14 @@ fn hls_label(output: &OutputSpec) -> &'static str {
             "M4A"
         }
         OutputSpec::Mp4(_) => "MP4",
+        OutputSpec::Matroska(path)
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mka")) =>
+        {
+            "MKA"
+        }
+        OutputSpec::Matroska(_) => "MKV",
         OutputSpec::Hls(_) => tr!("本地 HLS", "本地 HLS", "Local HLS"),
         OutputSpec::Both { .. } => tr!("MP4 与本地 HLS", "MP4 與本地 HLS", "MP4 and local HLS"),
     }
@@ -656,6 +675,7 @@ pub mod sample {
                 kind: Kind::Hls(HlsSpec {
                     preference: StoredPreference::try_from(&Preference::default()).unwrap(),
                     output: OutputSpec::Mp4("/m/talk.mp4".into()),
+                    subtitles: solen_app::SubtitleDelivery::default(),
                     live,
                     audio_only: false,
                 }),

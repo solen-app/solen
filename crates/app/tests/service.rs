@@ -1085,6 +1085,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
             Answer::Hls {
                 preference: Preference::default(),
                 output: OutputKind::Mp4,
+                subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: false,
                 folder: PathBuf::from("out"),
             },
@@ -1109,6 +1110,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
     let stale = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Mp4,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: folder.clone(),
     };
@@ -1139,6 +1141,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
             ..Preference::default()
         },
         output: OutputKind::Hls,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: folder.clone(),
     };
@@ -1257,6 +1260,7 @@ fn single_resolution_still_offers_independent_audio_tracks() {
         let answer = Answer::Hls {
             preference: solen_app::track_preference(&probe, None, Some(track.index)).unwrap(),
             output: OutputKind::Mp4,
+            subtitles: solen_app::SubtitleDelivery::default(),
             audio_only: false,
             folder: dir.join("out"),
         };
@@ -1368,6 +1372,7 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
     let answer = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Both,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: elsewhere.clone(),
     };
@@ -1382,6 +1387,7 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
     let local = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Hls,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: elsewhere.clone(),
     };
@@ -1457,6 +1463,7 @@ fn hls_duplicate_prompt_matches_preview_for_related_outputs() {
         let answer = Answer::Hls {
             preference: Preference::default(),
             output: OutputKind::Mp4,
+            subtitles: solen_app::SubtitleDelivery::default(),
             audio_only,
             folder: folder.clone(),
         };
@@ -1731,6 +1738,7 @@ fn dash_vod_and_live_download_and_finish() {
                     ..Preference::default()
                 },
                 output: OutputKind::Mp4,
+                subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: false,
                 folder: folder.clone(),
             },
@@ -1868,6 +1876,7 @@ fn quality_limit_auto_picks_within_limit_and_falls_back_to_lowest_when_exceeded(
                 Answer::Hls {
                     preference: Preference::default(),
                     output: bad,
+                    subtitles: solen_app::SubtitleDelivery::default(),
                     audio_only: true,
                     folder: folder.clone(),
                 },
@@ -1883,6 +1892,7 @@ fn quality_limit_auto_picks_within_limit_and_falls_back_to_lowest_when_exceeded(
             Answer::Hls {
                 preference: Preference::default(),
                 output: OutputKind::Mp4,
+                subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: true,
                 folder: folder.clone(),
             },
@@ -1932,6 +1942,7 @@ fn audio_only_task_resumes_across_restart_and_rejects_switch_to_hls() {
                 Answer::Hls {
                     preference: Preference::default(),
                     output: OutputKind::Mp4,
+                    subtitles: solen_app::SubtitleDelivery::default(),
                     audio_only: true,
                     folder: folder.clone(),
                 },

@@ -526,7 +526,8 @@ impl Shell {
                 tr!("改存本地 HLS", "改存本地 HLS", "Use local HLS").into(),
             ),
             Action::SwitchToMatroska => {
-                let audio_only = row.task.spec.web().is_some_and(|web| web.video.is_none());
+                let audio_only = row.task.spec.web().is_some_and(|web| web.video.is_none())
+                    || row.task.spec.hls().is_some_and(|hls| hls.audio_only);
                 if audio_only {
                     ("switch-mkv", tr!("改用 MKA", "改用 MKA", "Use MKA").into())
                 } else {
@@ -610,6 +611,22 @@ impl Shell {
                 "forget",
                 tr!("从列表移除", "從清單移除", "Remove from list").into(),
             ),
+            Action::DeleteFiles if self.confirm_discard == Some(id) => {
+                kind = Kind::Warn;
+                (
+                    "delete-files",
+                    tr!(
+                        "再次点击以删除文件与记录",
+                        "再次按一下以刪除檔案與紀錄",
+                        "Click again to delete files and record"
+                    )
+                    .into(),
+                )
+            }
+            Action::DeleteFiles => (
+                "delete-files",
+                tr!("连同文件一起删除", "連同檔案一起刪除", "Delete with files").into(),
+            ),
             Action::Seed => ("seed", tr!("做种", "做種", "Seed").into()),
             Action::StopSeeding => (
                 "stop-seeding",
@@ -666,6 +683,10 @@ impl Shell {
                 self.discard(id, confirmed, cx);
             }
             Action::Forget => self.tasks.update(cx, |tasks, cx| tasks.forget(id, cx)),
+            Action::DeleteFiles => {
+                let confirmed = self.confirm_discard == Some(id);
+                self.delete_files(id, confirmed, cx);
+            }
             Action::Seed => self.tasks.update(cx, |tasks, cx| tasks.seed(id, cx)),
             Action::StopSeeding => self
                 .tasks

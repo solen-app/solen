@@ -354,7 +354,14 @@ fn youtube_downloads_pauses_resumes_and_plays() {
     );
     let folder = rig.out();
     rig.service
-        .choose(id, Answer::Web { choice, folder })
+        .choose(
+            id,
+            Answer::Web {
+                choice,
+                container: None,
+                folder,
+            },
+        )
         .unwrap();
     let paused = rig.ended(id, |event| {
         matches!(event, Event::WebProgress { progress, .. }
@@ -394,7 +401,14 @@ fn bilibili_downloads_over_a_direct_connection() {
     );
     let folder = rig.out();
     rig.service
-        .choose(id, Answer::Web { choice, folder })
+        .choose(
+            id,
+            Answer::Web {
+                choice,
+                container: None,
+                folder,
+            },
+        )
         .unwrap();
     assert_eq!(rig.ended(id, |_| false), Status::Done);
     plays(
@@ -449,6 +463,7 @@ fn an_hls_stream_downloads_and_plays() {
             ..TrackPreference::default()
         },
         output: OutputKind::Mp4,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: rig.out(),
     };
