@@ -12,6 +12,7 @@ use crate::batch::{
     BatchPhase, BatchPreferences, BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule,
     MergedBasis,
 };
+use crate::batch_rules::{BatchPreferenceMask, BatchRule, BatchRuleId};
 use crate::web::Preference as WebPreference;
 use crate::{Error, Task, TaskId};
 
@@ -62,6 +63,34 @@ pub(crate) fn migrate_v19(tx: &Transaction<'_>) -> Result<(), Error> {
         ALTER TABLE task ADD COLUMN batch_id INTEGER;
         CREATE INDEX idx_task_batch ON task(batch_id) WHERE batch_id IS NOT NULL;
         ALTER TABLE task ADD COLUMN file_etag_origin TEXT;",
+    )?;
+    Ok(())
+}
+
+/// 第 30 版迁移：新增 `batch_rule` 持久化规则表，并为 `batch` 增加 `explicit_prefs`、为 `batch_item` 增加 `effective_rule` 快照列。
+pub(crate) fn migrate_v30(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "CREATE TABLE batch_rule (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL CHECK (name != ''),
+            host TEXT,
+            media_kind TEXT CHECK (media_kind IS NULL OR media_kind IN ('unknown', 'file', 'hls', 'dash', 'web_video', 'web_page', 'torrent', 'cloud')),
+            extension TEXT,
+            max_height_set INTEGER NOT NULL DEFAULT 0 CHECK (max_height_set IN (0, 1)),
+            max_height INTEGER CHECK (max_height IS NULL OR max_height > 0),
+            web_preference TEXT CHECK (web_preference IS NULL OR web_preference IN ('compatible', 'quality')),
+            audio_only INTEGER CHECK (audio_only IS NULL OR audio_only IN (0, 1)),
+            subfolder TEXT,
+            auto_categorize INTEGER CHECK (auto_categorize IS NULL OR auto_categorize IN (0, 1)),
+            naming_template TEXT,
+            CHECK (host IS NOT NULL OR media_kind IS NOT NULL OR extension IS NOT NULL)
+        ) STRICT;
+
+        ALTER TABLE batch ADD COLUMN explicit_prefs TEXT NOT NULL DEFAULT '{}'
+            CHECK (json_valid(explicit_prefs) AND json_type(explicit_prefs) = 'object');
+
+        ALTER TABLE batch_item ADD COLUMN effective_rule TEXT
+            CHECK (effective_rule IS NULL OR (json_valid(effective_rule) AND json_type(effective_rule) = 'object'));",
     )?;
     Ok(())
 }
@@ -167,8 +196,8 @@ pub(crate) fn insert_batch(tx: &Transaction<'_>, batch: &mut Batch) -> Result<Ba
     tx.execute(
         "INSERT INTO batch (
             title, source, phase, max_height, web_preference, audio_only,
-            folder, auto_categorize, naming_template, original_count, created_at, started_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            folder, auto_categorize, naming_template, original_count, created_at, started_at, explicit_prefs
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             title,
             to_json(&batch.source),
@@ -182,6 +211,7 @@ pub(crate) fn insert_batch(tx: &Transaction<'_>, batch: &mut Batch) -> Result<Ba
             original_count,
             batch.created_at,
             batch.started_at,
+            to_json(&batch.explicit_prefs),
         ],
     )?;
     let batch_id = BatchId(tx.last_insert_rowid());
@@ -247,6 +277,9 @@ fn read_batch_header(row: &rusqlite::Row<'_>) -> Result<Batch, Error> {
     let original_count = usize::try_from(original_count_raw).map_err(|_| corrupt("原始条数"))?;
     let created_at: i64 = row.get(11)?;
     let started_at: Option<i64> = row.get(12)?;
+    let explicit_json: String = row.get(13)?;
+    let explicit_prefs: BatchPreferenceMask =
+        serde_json::from_str(&explicit_json).map_err(|_| corrupt("显式偏好标记"))?;
 
     Ok(Batch {
         id: BatchId(id),
@@ -261,6 +294,7 @@ fn read_batch_header(row: &rusqlite::Row<'_>) -> Result<Batch, Error> {
             auto_categorize,
             naming_template,
         },
+        explicit_prefs,
         original_count,
         created_at,
         started_at,
@@ -325,7 +359,7 @@ fn read_batch_item(row: &rusqlite::Row<'_>) -> Result<BatchItem, Error> {
 }
 
 const SELECT_BATCH: &str = "SELECT id, title, source, phase, max_height, web_preference, audio_only, \
-                            folder, auto_categorize, naming_template, original_count, created_at, started_at \
+                            folder, auto_categorize, naming_template, original_count, created_at, started_at, explicit_prefs \
                             FROM batch";
 
 const SELECT_ITEM: &str = "SELECT id, batch_id, ordinal, raw_text, merged_lines, merged_basis, url, headers, \
@@ -396,30 +430,25 @@ pub(crate) fn rename_batch(tx: &Transaction<'_>, id: BatchId, title: &str) -> Re
     Ok(())
 }
 
-/// 更新预览态批次的统一下载偏好；批次已开始时报 [`Error::InvalidInput`]，不存在时报 [`Error::BatchNotFound`]。
+/// 更新预览态批次的统一下载偏好并记录本次显式改动字段；批次已开始时报 [`Error::InvalidInput`]，不存在时报 [`Error::BatchNotFound`]。
 pub(crate) fn set_batch_preferences(
     tx: &Transaction<'_>,
     id: BatchId,
     prefs: &BatchPreferences,
 ) -> Result<(), Error> {
     let folder = utf8_folder(&prefs.folder)?;
-    let phase: Option<String> = tx
-        .query_row("SELECT phase FROM batch WHERE id = ?1", [id.0], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    match phase.as_deref() {
-        None => return Err(Error::BatchNotFound(id)),
-        Some("active") => {
-            return Err(Error::InvalidInput(format!(
-                "{id}已开始下载，不能再改批量预览偏好"
-            )));
-        }
-        Some(_) => {}
+    let current = get_batch(tx, id)?.ok_or(Error::BatchNotFound(id))?;
+    if current.phase != BatchPhase::Previewing {
+        return Err(Error::InvalidInput(format!(
+            "{id}已开始下载，不能再改批量预览偏好"
+        )));
     }
+    let mut explicit = current.explicit_prefs;
+    explicit.record_diff(&current.preferences, prefs);
     tx.execute(
         "UPDATE batch SET max_height = ?2, web_preference = ?3, audio_only = ?4,
-                          folder = ?5, auto_categorize = ?6, naming_template = ?7
+                          folder = ?5, auto_categorize = ?6, naming_template = ?7,
+                          explicit_prefs = ?8
          WHERE id = ?1",
         params![
             id.0,
@@ -429,6 +458,7 @@ pub(crate) fn set_batch_preferences(
             folder,
             i64::from(prefs.auto_categorize),
             prefs.naming_template,
+            to_json(&explicit),
         ],
     )?;
     Ok(())
@@ -476,12 +506,12 @@ pub(crate) fn save_reconciled_preview(
     Ok(())
 }
 
-/// 将预览批次切换为已开始（`Active`），并记录每个已建任务的关联与 `{序号}` 位次。
+/// 将预览批次切换为已开始（`Active`），并记录每个已建任务的关联、`{序号}` 位次与条目级生效规则快照。
 pub(crate) fn activate_batch(
     tx: &Transaction<'_>,
     id: BatchId,
     started_at: i64,
-    started_items: &[(BatchItemId, TaskId, usize, usize)],
+    started_items: &[(BatchItemId, TaskId, usize, usize, BatchTaskRule)],
 ) -> Result<(), Error> {
     if tx.execute(
         "UPDATE batch SET phase = 'active', started_at = ?2 WHERE id = ?1 AND phase = 'previewing'",
@@ -491,15 +521,22 @@ pub(crate) fn activate_batch(
         return Err(Error::BatchNotFound(id));
     }
     let mut stmt = tx.prepare(
-        "UPDATE batch_item SET task_id = ?3, sequence_index = ?4, sequence_total = ?5
+        "UPDATE batch_item SET task_id = ?3, sequence_index = ?4, sequence_total = ?5, effective_rule = ?6
          WHERE id = ?1 AND batch_id = ?2",
     )?;
-    for &(item_id, task_id, seq_idx, seq_total) in started_items {
-        let seq_idx = i64::try_from(seq_idx.max(1))
+    for (item_id, task_id, seq_idx, seq_total, rule) in started_items {
+        let seq_idx = i64::try_from((*seq_idx).max(1))
             .map_err(|_| Error::InvalidInput("序号超出范围".to_owned()))?;
-        let seq_total = i64::try_from(seq_total.max(1))
+        let seq_total = i64::try_from((*seq_total).max(1))
             .map_err(|_| Error::InvalidInput("总数超出范围".to_owned()))?;
-        stmt.execute(params![item_id.0, id.0, task_id.0, seq_idx, seq_total])?;
+        stmt.execute(params![
+            item_id.0,
+            id.0,
+            task_id.0,
+            seq_idx,
+            seq_total,
+            to_json(rule),
+        ])?;
     }
     Ok(())
 }
@@ -512,7 +549,8 @@ pub(crate) fn task_rule(
     let row = tx
         .query_row(
             "SELECT b.id, b.max_height, b.web_preference, b.audio_only, b.folder, b.auto_categorize,
-                    b.naming_template, bi.overrides, bi.sequence_index, bi.sequence_total, bi.ordinal
+                    b.naming_template, bi.overrides, bi.sequence_index, bi.sequence_total, bi.ordinal,
+                    bi.effective_rule
              FROM batch_item bi
              JOIN batch b ON b.id = bi.batch_id
              WHERE bi.task_id = ?1",
@@ -530,6 +568,7 @@ pub(crate) fn task_rule(
                     row.get::<_, Option<i64>>(8)?,
                     row.get::<_, Option<i64>>(9)?,
                     row.get::<_, i64>(10)?,
+                    row.get::<_, Option<String>>(11)?,
                 ))
             },
         )
@@ -546,11 +585,20 @@ pub(crate) fn task_rule(
         seq_idx_raw,
         seq_total_raw,
         ordinal_raw,
+        effective_rule_json,
     )) = row
     else {
         return Ok(None);
     };
     let corrupt = |what: &str| Error::Corrupt(format!("任务 {} 的批次{what}", task_id.0));
+    if let Some(json) = effective_rule_json {
+        let rule: BatchTaskRule =
+            serde_json::from_str(&json).map_err(|_| corrupt("条目生效规则"))?;
+        if !rule.folder.is_absolute() {
+            return Err(corrupt("保存目录"));
+        }
+        return Ok(Some(rule));
+    }
     let batch_max_height = max_height_raw
         .map(|v| u32::try_from(v).ok().and_then(NonZeroU32::new))
         .map(|opt| opt.ok_or_else(|| corrupt("画质上限")))
@@ -709,6 +757,141 @@ pub(crate) fn delete_batch(tx: &Transaction<'_>, id: BatchId) -> Result<(), Erro
     Ok(())
 }
 
+fn read_batch_rule(row: &rusqlite::Row<'_>) -> Result<BatchRule, Error> {
+    let id: i64 = row.get(0)?;
+    let corrupt = |what: &str| Error::Corrupt(format!("批量规则 {id} 的{what}"));
+    let name: String = row.get(1)?;
+    let host: Option<String> = row.get(2)?;
+    let kind_str: Option<String> = row.get(3)?;
+    let media_kind = kind_str
+        .as_deref()
+        .map(|k| parse_media_kind(k, id))
+        .transpose()?;
+    let extension: Option<String> = row.get(4)?;
+    let max_height_set: bool = row.get(5)?;
+    let max_height_raw: Option<i64> = row.get(6)?;
+    let max_height = if max_height_set {
+        let cap = max_height_raw
+            .map(|v| u32::try_from(v).ok().and_then(NonZeroU32::new))
+            .map(|opt| opt.ok_or_else(|| corrupt("画质上限")))
+            .transpose()?;
+        Some(cap)
+    } else {
+        None
+    };
+    let web_pref_str: Option<String> = row.get(7)?;
+    let web_preference = web_pref_str
+        .as_deref()
+        .map(|p| parse_web_pref(p, id))
+        .transpose()?;
+    let audio_only: Option<bool> = row.get(8)?;
+    let subfolder: Option<String> = row.get(9)?;
+    let auto_categorize: Option<bool> = row.get(10)?;
+    let naming_template: Option<String> = row.get(11)?;
+    Ok(BatchRule {
+        id: BatchRuleId(id),
+        name,
+        host,
+        media_kind,
+        extension,
+        max_height,
+        web_preference,
+        audio_only,
+        subfolder,
+        auto_categorize,
+        naming_template,
+    })
+}
+
+/// 列出全部已保存的批量规则（按规则编号升序）。
+pub(crate) fn list_batch_rules(tx: &Transaction<'_>) -> Result<Vec<BatchRule>, Error> {
+    let mut stmt = tx.prepare(
+        "SELECT id, name, host, media_kind, extension, max_height_set, max_height,
+                web_preference, audio_only, subfolder, auto_categorize, naming_template
+         FROM batch_rule
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |row| Ok(read_batch_rule(row)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+/// 保存批量规则（`id == BatchRuleId(0)` 新建，否则按编号更新）；返回规范化并落库后的规则。
+pub(crate) fn save_batch_rule(tx: &Transaction<'_>, rule: BatchRule) -> Result<BatchRule, Error> {
+    let mut clean = rule.normalized()?;
+    let (max_height_set, max_height_val) = match clean.max_height {
+        None => (0i64, None),
+        Some(None) => (1i64, None),
+        Some(Some(h)) => (1i64, Some(i64::from(h.get()))),
+    };
+    let kind_code = clean.media_kind.map(media_kind_code);
+    let pref_code = clean.web_preference.map(web_pref_code);
+    let audio_i64 = clean.audio_only.map(i64::from);
+    let cat_i64 = clean.auto_categorize.map(i64::from);
+    if clean.id.0 <= 0 {
+        tx.execute(
+            "INSERT INTO batch_rule (
+                name, host, media_kind, extension, max_height_set, max_height,
+                web_preference, audio_only, subfolder, auto_categorize, naming_template
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                clean.name,
+                clean.host,
+                kind_code,
+                clean.extension,
+                max_height_set,
+                max_height_val,
+                pref_code,
+                audio_i64,
+                clean.subfolder,
+                cat_i64,
+                clean.naming_template,
+            ],
+        )?;
+        clean.id = BatchRuleId(tx.last_insert_rowid());
+    } else {
+        let updated = tx.execute(
+            "UPDATE batch_rule SET
+                name = ?2, host = ?3, media_kind = ?4, extension = ?5,
+                max_height_set = ?6, max_height = ?7, web_preference = ?8,
+                audio_only = ?9, subfolder = ?10, auto_categorize = ?11, naming_template = ?12
+             WHERE id = ?1",
+            params![
+                clean.id.0,
+                clean.name,
+                clean.host,
+                kind_code,
+                clean.extension,
+                max_height_set,
+                max_height_val,
+                pref_code,
+                audio_i64,
+                clean.subfolder,
+                cat_i64,
+                clean.naming_template,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(Error::InvalidInput(format!(
+                "批量规则 {} 不存在",
+                clean.id.0
+            )));
+        }
+    }
+    Ok(clean)
+}
+
+/// 删除指定的批量规则；不存在时报 [`Error::InvalidInput`]。
+pub(crate) fn delete_batch_rule(tx: &Transaction<'_>, id: BatchRuleId) -> Result<(), Error> {
+    if tx.execute("DELETE FROM batch_rule WHERE id = ?1", [id.0])? == 0 {
+        return Err(Error::InvalidInput(format!("批量规则 {} 不存在", id.0)));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,6 +923,7 @@ mod tests {
                 auto_categorize: true,
                 naming_template: "{序号} {标题}".to_owned(),
             },
+            explicit_prefs: BatchPreferenceMask::default(),
             original_count: 2,
             created_at: 100,
             started_at: None,
@@ -789,6 +973,7 @@ mod tests {
                         max_height: Some(NonZeroU32::new(720)),
                         audio_only: Some(true),
                         custom_name: Some("单独音频".to_owned()),
+                        subfolder: None,
                     },
                     task_id: None,
                 },
@@ -835,11 +1020,38 @@ mod tests {
         )
         .unwrap();
 
+        let r1 = BatchTaskRule {
+            batch_id: bid,
+            sequence_index: 1,
+            sequence_total: 2,
+            max_height: NonZeroU32::new(1080),
+            web_preference: WebPreference::Quality,
+            audio_only: false,
+            folder: folder(),
+            auto_categorize: true,
+            naming_template: "{序号} {标题}".to_owned(),
+            custom_name: None,
+        };
+        let r2 = BatchTaskRule {
+            batch_id: bid,
+            sequence_index: 2,
+            sequence_total: 2,
+            max_height: NonZeroU32::new(720),
+            web_preference: WebPreference::Quality,
+            audio_only: true,
+            folder: folder(),
+            auto_categorize: true,
+            naming_template: "{序号} {标题}".to_owned(),
+            custom_name: Some("单独音频".to_owned()),
+        };
         activate_batch(
             &tx,
             bid,
             102,
-            &[(batch.items[0].id, t1, 1, 2), (batch.items[1].id, t2, 2, 2)],
+            &[
+                (batch.items[0].id, t1, 1, 2, r1),
+                (batch.items[1].id, t2, 2, 2, r2),
+            ],
         )
         .unwrap();
 

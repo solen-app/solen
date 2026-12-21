@@ -2771,6 +2771,29 @@ impl Shared {
             return Ok(Next::ask(previous));
         }
         self.rename(flow, &task, naming::clean_title(&resolved.media.title))?;
+        let task = if task.expected_checksum.is_none()
+            && let Some(expected) = resolved
+                .media
+                .expected_checksum
+                .as_deref()
+                .and_then(solen_plugin::protocol::normalize_expected_checksum)
+        {
+            let updated = {
+                let mut store = lock(&self.store);
+                self.live(flow)?;
+                self.write_in(&mut store, |tx| {
+                    store::set_expected_checksum(tx, flow.id, Some(&expected))?;
+                    store::get(tx, flow.id)?.ok_or(Error::NotFound(flow.id))
+                })
+                .map_err(|error| Stop::of(&error))?
+            };
+            self.events.send(Event::Changed {
+                task: Box::new(updated.clone()),
+            });
+            updated
+        } else {
+            task
+        };
         self.web_next(&task, folder, settings, resolved)
     }
 
@@ -2928,6 +2951,14 @@ impl Shared {
             self.live(flow)?;
             self.write_in(&mut store, |tx| {
                 store::set_redirected_url(tx, id, &target, &stored_merged)?;
+                if task.expected_checksum.is_none()
+                    && let Some(expected) = redirect
+                        .expected_checksum
+                        .as_deref()
+                        .and_then(solen_plugin::protocol::normalize_expected_checksum)
+                {
+                    store::set_expected_checksum(tx, id, Some(&expected))?;
+                }
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             })
             .map_err(|error| Stop::of(&error))?

@@ -1778,6 +1778,10 @@ impl Shared {
                 title: raw.title,
                 duration: raw.duration,
                 size: raw.size,
+                expected_checksum: raw
+                    .expected_checksum
+                    .as_deref()
+                    .and_then(solen_plugin::protocol::normalize_expected_checksum),
                 inherited_account_id,
             });
         }

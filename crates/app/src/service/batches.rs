@@ -384,6 +384,64 @@ impl Handle {
             .runtime
             .spawn(async move { shared.discard_batch(id).await })
     }
+
+    /// 列出全部已保存的批量规则（按规则编号升序）。
+    pub fn batch_rules(&self) -> Result<Vec<crate::BatchRule>, Error> {
+        let mut store = lock(&self.shared.store);
+        let tx = store.transaction()?;
+        batch_store::list_batch_rules(&tx)
+    }
+
+    /// 新建或更新一条按站点/文件类型/扩展名保存的批量规则。
+    pub fn save_batch_rule(&self, rule: crate::BatchRule) -> Result<crate::BatchRule, Error> {
+        let mut store = lock(&self.shared.store);
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let tx = store.transaction()?;
+        let applied = self.shared.apply_unsaved(&tx)?;
+        let saved = batch_store::save_batch_rule(&tx, rule)?;
+        self.shared.commit(tx, applied)?;
+        Ok(saved)
+    }
+
+    /// 删除指定的批量规则。
+    pub fn delete_batch_rule(&self, id: crate::BatchRuleId) -> Result<(), Error> {
+        let mut store = lock(&self.shared.store);
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let tx = store.transaction()?;
+        let applied = self.shared.apply_unsaved(&tx)?;
+        batch_store::delete_batch_rule(&tx, id)?;
+        self.shared.commit(tx, applied)?;
+        Ok(())
+    }
+
+    /// 计算预览批次提交前的命中条目、排除原因、最终落盘路径与同名冲突预览。
+    pub fn preview_batch_submission(
+        &self,
+        id: BatchId,
+    ) -> Result<crate::BatchSubmissionPreview, Error> {
+        let (batch, rules, settings) = {
+            let mut store = lock(&self.shared.store);
+            let tx = store.transaction()?;
+            let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+            let rules = batch_store::list_batch_rules(&tx)?;
+            let settings = store::settings(&tx)?;
+            (batch, rules, settings)
+        };
+        let initial = crate::preview_batch_submission(&batch, &rules, &settings, &HashSet::new());
+        let dirs: Vec<PathBuf> = initial
+            .items
+            .iter()
+            .filter_map(|entry| entry.final_path.as_ref()?.parent().map(Path::to_path_buf))
+            .collect();
+        let disk_keys = crate::scan_existing_disk_keys(dirs);
+        Ok(crate::preview_batch_submission(
+            &batch, &rules, &settings, &disk_keys,
+        ))
+    }
 }
 
 fn parsed_preview_item(
@@ -454,6 +512,7 @@ fn parsed_preview_item(
             content_id,
             selected_video_key: None,
             has_video: media_kind.uses_video_preferences(),
+            expected_checksum: parsed.prefilled_expected_checksum,
         },
         duplicate: BatchDuplicate::None,
         overrides: BatchItemOverride::default(),
@@ -740,6 +799,7 @@ impl Shared {
                         prefilled_resolution: None,
                         prefilled_media: None,
                         prefilled_kind: None,
+                        prefilled_expected_checksum: item.expected_checksum,
                     }),
                 }
             })
@@ -1063,6 +1123,7 @@ impl Shared {
                     auto_categorize: draft.auto_categorize,
                     naming_template: String::new(),
                 },
+                explicit_prefs: crate::BatchPreferenceMask::default(),
                 original_count,
                 created_at: draft.created_at,
                 started_at: None,
@@ -1369,6 +1430,7 @@ impl Shared {
                         }),
                         selected_video_key: None,
                         has_video: false,
+                        expected_checksum: None,
                     },
                 ),
                 Err(detail) => (
@@ -1614,6 +1676,7 @@ impl Shared {
                                 content_id,
                                 selected_video_key: choice.video.as_ref().map(|k| k.id.clone()),
                                 has_video,
+                                expected_checksum: resolved.media.expected_checksum.clone(),
                             },
                         ));
                     }
@@ -1668,15 +1731,22 @@ impl Shared {
                                     headers,
                                     &redirect.headers,
                                 );
-                                self.probe_http_resource(
-                                    &target,
-                                    &merged,
-                                    effective_cap,
-                                    effective_audio,
-                                    prefs.web_preference,
-                                    cancel,
-                                )
-                                .await
+                                let mut probed = self
+                                    .probe_http_resource(
+                                        &target,
+                                        &merged,
+                                        effective_cap,
+                                        effective_audio,
+                                        prefs.web_preference,
+                                        cancel,
+                                    )
+                                    .await;
+                                if let Some((_, _, ref mut meta)) = probed
+                                    && meta.expected_checksum.is_none()
+                                {
+                                    meta.expected_checksum = redirect.expected_checksum.clone();
+                                }
+                                probed
                             }
                             other => Some((
                                 BatchMediaKind::WebVideo,
@@ -1881,6 +1951,7 @@ impl Shared {
                             ),
                         ),
                         has_video: true,
+                        expected_checksum: None,
                     },
                 )
             }
@@ -2022,9 +2093,13 @@ impl Shared {
         let prev_duration = item.meta.duration_secs;
         let prev_resolution = item.meta.resolution;
         let prev_has_video = item.meta.has_video;
+        let prev_expected_checksum = item.meta.expected_checksum.take();
         let effective_audio = item.overrides.effective_audio_only(&batch.preferences);
         let effective_cap = item.overrides.effective_max_height(&batch.preferences);
         item.meta.clone_from(meta);
+        if item.meta.expected_checksum.is_none() {
+            item.meta.expected_checksum = prev_expected_checksum;
+        }
         if matches!(item.probe_state, BatchProbeState::NeedsAttention { .. }) {
             item.meta.has_video |= prev_has_video;
         }
@@ -2529,8 +2604,9 @@ impl Shared {
             return Err(crate::BatchError::NothingChecked.into());
         }
 
+        let saved_rules = batch_store::list_batch_rules(&tx)?;
         let seq_total = selected_ids.len();
-        let mut started_links: Vec<(BatchItemId, TaskId, usize, usize)> =
+        let mut started_links: Vec<(BatchItemId, TaskId, usize, usize, BatchTaskRule)> =
             Vec::with_capacity(seq_total);
         let mut created_tasks: Vec<Task> = Vec::with_capacity(seq_total);
         let mut all_batch_item_ids: Vec<BatchItemId> = batch.items.iter().map(|i| i.id).collect();
@@ -2579,17 +2655,23 @@ impl Shared {
                 None
             };
 
+            let eff = crate::resolve_item_effective(
+                item,
+                &batch.preferences,
+                &batch.explicit_prefs,
+                &saved_rules,
+            );
             let rule = BatchTaskRule {
                 batch_id: id,
                 sequence_index: seq_idx,
                 sequence_total: seq_total,
-                max_height: item.overrides.effective_max_height(&batch.preferences),
-                web_preference: batch.preferences.web_preference,
-                audio_only: item.overrides.effective_audio_only(&batch.preferences),
-                folder: batch.preferences.folder.clone(),
-                auto_categorize: batch.preferences.auto_categorize,
-                naming_template: batch.preferences.naming_template.clone(),
-                custom_name: item.overrides.custom_name.clone(),
+                max_height: eff.max_height,
+                web_preference: eff.web_preference,
+                audio_only: eff.audio_only,
+                folder: eff.folder.clone(),
+                auto_categorize: eff.auto_categorize,
+                naming_template: eff.naming_template.clone(),
+                custom_name: eff.custom_name.clone(),
             };
             let base_display = item.display_title();
             let initial_title = if item.media_kind == BatchMediaKind::File {
@@ -2605,8 +2687,8 @@ impl Shared {
                     title: &initial_title,
                     url,
                     headers: &item.headers,
-                    folder: &batch.preferences.folder,
-                    auto_categorize: batch.preferences.auto_categorize,
+                    folder: &rule.folder,
+                    auto_categorize: rule.auto_categorize,
                     source_page: source_page.as_ref(),
                     source_browser,
                     torrent: torrent_pair.as_ref().map(|(h, r)| (h.as_str(), *r)),
@@ -2623,8 +2705,16 @@ impl Shared {
                 store::mark_private(&tx, tid)?;
                 pending_task_secrets.push((tid, item_secret));
             }
+            if let Some(expected) = item
+                .meta
+                .expected_checksum
+                .as_deref()
+                .and_then(solen_plugin::protocol::normalize_expected_checksum)
+            {
+                store::set_expected_checksum(&tx, tid, Some(&expected))?;
+            }
             let task = store::get(&tx, tid)?.expect("刚插入的批次子任务一定存在");
-            started_links.push((item.id, tid, seq_idx, seq_total));
+            started_links.push((item.id, tid, seq_idx, seq_total, rule));
             created_tasks.push(task);
         }
 

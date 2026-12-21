@@ -94,6 +94,9 @@ pub struct BatchItemOverride {
     pub audio_only: Option<bool>,
     /// `None` 跟随批次命名模板；`Some(name)` 单独指定输出文件主名（不含目录）
     pub custom_name: Option<String>,
+    /// `None` 跟随批次或已保存规则；`Some(sub)` 单独指定位于批次保存目录下的相对子目录
+    #[serde(default)]
+    pub subfolder: Option<String>,
 }
 
 fn unlimited_height() -> Option<Option<NonZeroU32>> {
@@ -113,6 +116,10 @@ impl BatchItemOverride {
                 .custom_name
                 .as_deref()
                 .is_none_or(|name| name.trim().is_empty())
+            && self
+                .subfolder
+                .as_deref()
+                .is_none_or(|sub| sub.trim().is_empty())
     }
 
     /// 结合批次偏好计算该条目生效的画质短边上限。
@@ -305,6 +312,9 @@ pub struct BatchProbeMeta {
     pub selected_video_key: Option<String>,
     /// 媒体是否提供视频轨（用于批次是否显示视频/音频偏好组）
     pub has_video: bool,
+    /// 插件或上游附带的期望文件校验值（`sha256:<hex>` 或 `md5:<hex>`）
+    #[serde(default)]
+    pub expected_checksum: Option<String>,
 }
 
 /// 批次内的一条项目（批内确定重复已在导入或探测发现时合并进代表项的 `merged_lines`）。
@@ -445,6 +455,8 @@ pub struct Batch {
     pub source: BatchSource,
     pub phase: BatchPhase,
     pub preferences: BatchPreferences,
+    /// 记录当前批次在预览期被用户显式修改过的偏好字段（用于「本批次选择 > 已保存规则」优先级判定）
+    pub explicit_prefs: crate::BatchPreferenceMask,
     /// 导入时的原始总条数（含已被合并进 `merged_lines` 的批内重复行）
     pub original_count: usize,
     pub created_at: i64,
@@ -509,6 +521,8 @@ pub struct BatchParsedInput {
     /// 预填的稳定媒体标识 `(extractor, video_id)`
     pub prefilled_media: Option<(String, String)>,
     pub prefilled_kind: Option<BatchMediaKind>,
+    /// 预填的期望文件校验值（规范化为 `sha256:<hex>` 或 `md5:<hex>`）
+    pub prefilled_expected_checksum: Option<String>,
 }
 
 impl BatchParsedInput {
@@ -528,12 +542,13 @@ impl BatchParsedInput {
             prefilled_resolution: None,
             prefilled_media: None,
             prefilled_kind,
+            prefilled_expected_checksum: None,
         }
     }
 }
 
 /// 已开始批次的子任务在 `prepare` 定稿时读取的生效规则（由 `batch` 偏好叠加 `batch_item` 单条覆盖与批内序号得出）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchTaskRule {
     pub batch_id: BatchId,
     /// 在本次开始下载的已勾选序列中的 1-based 序号与总勾选数（供 `{序号}` 零填充计算）
@@ -1567,6 +1582,7 @@ mod tests {
             source: BatchSource::Paste,
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
+            explicit_prefs: crate::BatchPreferenceMask::default(),
             original_count: 2,
             created_at: 1,
             started_at: None,
@@ -1746,6 +1762,7 @@ mod tests {
             source: BatchSource::Paste,
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
+            explicit_prefs: crate::BatchPreferenceMask::default(),
             original_count: 3,
             created_at: 1,
             started_at: None,
@@ -1829,6 +1846,7 @@ mod tests {
             source: BatchSource::Paste,
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
+            explicit_prefs: crate::BatchPreferenceMask::default(),
             original_count: 1,
             created_at: 1,
             started_at: None,
@@ -1885,6 +1903,7 @@ mod tests {
             source: BatchSource::Paste,
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
+            explicit_prefs: crate::BatchPreferenceMask::default(),
             original_count: 2,
             created_at: 1,
             started_at: None,
@@ -1967,6 +1986,7 @@ mod tests {
             source: BatchSource::Paste,
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
+            explicit_prefs: crate::BatchPreferenceMask::default(),
             original_count: 1,
             created_at: 1,
             started_at: None,
@@ -2055,6 +2075,7 @@ mod tests {
             },
             phase: BatchPhase::Previewing,
             preferences: prefs,
+            explicit_prefs: crate::BatchPreferenceMask::default(),
             original_count: 2,
             created_at: 10,
             started_at: None,
@@ -2137,6 +2158,7 @@ mod tests {
             },
             phase: BatchPhase::Previewing,
             preferences: batch_other_acc.preferences.clone(),
+            explicit_prefs: crate::BatchPreferenceMask::default(),
             original_count: 1,
             created_at: 11,
             started_at: None,

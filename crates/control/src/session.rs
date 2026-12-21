@@ -640,6 +640,10 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             let batch = set_batch_item_override(handle, patch)?;
             Done::Now(json!({ "batch": wire::batch(&batch) }))
         }
+        Call::PreviewBatchPlan(call::Id { id }) => {
+            let preview = handle.preview_batch_submission(BatchId(id))?;
+            Done::Now(json!({ "preview": wire::batch_submission_preview(&preview) }))
+        }
         Call::StartBatch(call::Id { id }) => {
             let at = unix_seconds()?;
             later(
@@ -648,6 +652,40 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             )
         }
         Call::BatchAct(act) => batch_act(handle, act)?,
+        Call::BatchRules => {
+            let rules = handle.batch_rules()?;
+            Done::Now(json!({ "rules": rules.iter().map(wire::batch_rule).collect::<Vec<_>>() }))
+        }
+        Call::SaveBatchRule(req) => {
+            let max_height = match req.max_height {
+                None | Some(call::ItemMaxHeightPatch::Inherit) => None,
+                Some(call::ItemMaxHeightPatch::Unlimited) => Some(None),
+                Some(call::ItemMaxHeightPatch::Cap(h)) => Some(Some(h)),
+            };
+            let web_preference = req.web_preference.map(|pref| match pref {
+                call::Preference::Compatible => Preference::Compatible,
+                call::Preference::Quality => Preference::Quality,
+            });
+            let rule = solen_app::BatchRule {
+                id: solen_app::BatchRuleId(req.id.unwrap_or(0)),
+                name: req.name,
+                host: req.host,
+                media_kind: req.media_kind,
+                extension: req.extension,
+                max_height,
+                web_preference,
+                audio_only: req.audio_only,
+                subfolder: req.subfolder,
+                auto_categorize: req.auto_categorize,
+                naming_template: req.naming_template,
+            };
+            let saved = handle.save_batch_rule(rule)?;
+            Done::Now(json!({ "rule": wire::batch_rule(&saved) }))
+        }
+        Call::DeleteBatchRule(call::Id { id }) => {
+            handle.delete_batch_rule(solen_app::BatchRuleId(id))?;
+            Done::Now(json!({}))
+        }
         Call::ExportDiagnostics(call::ExportDiagnostics { path }) => {
             let dest = match path {
                 Some(path) => path,
@@ -931,6 +969,9 @@ fn set_batch_item_override(
         }
         if let Some(custom_name) = patch.custom_name {
             ov.custom_name = custom_name;
+        }
+        if let Some(subfolder) = patch.subfolder {
+            ov.subfolder = subfolder;
         }
     })?)
 }

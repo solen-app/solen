@@ -1111,6 +1111,71 @@ fn batch_overrides(ov: &solen_app::BatchItemOverride) -> Value {
         "maxHeight": max_height,
         "audioOnly": ov.audio_only,
         "customName": ov.custom_name,
+        "subfolder": ov.subfolder,
+    })
+}
+
+pub fn batch_rule(rule: &solen_app::BatchRule) -> Value {
+    let max_height = match rule.max_height {
+        None => json!("inherit"),
+        Some(None) => Value::Null,
+        Some(Some(h)) => json!(h.get()),
+    };
+    json!({
+        "id": rule.id.0,
+        "name": rule.name,
+        "host": rule.host,
+        "mediaKind": rule.media_kind.map(batch_media_kind),
+        "extension": rule.extension,
+        "maxHeight": max_height,
+        "webPreference": rule.web_preference.map(|pref| match pref {
+            Preference::Compatible => "compatible",
+            Preference::Quality => "quality",
+        }),
+        "audioOnly": rule.audio_only,
+        "subfolder": rule.subfolder,
+        "autoCategorize": rule.auto_categorize,
+        "namingTemplate": rule.naming_template,
+    })
+}
+
+pub fn batch_submission_preview(preview: &solen_app::BatchSubmissionPreview) -> Value {
+    let items: Vec<Value> = preview
+        .items
+        .iter()
+        .map(|entry| {
+            let excluded_reason = entry.excluded_reason.as_ref().map(|r| match r {
+                solen_app::BatchExcludeReason::Unusable => json!({ "kind": "unusable" }),
+                solen_app::BatchExcludeReason::TorrentLocked { task_id } => {
+                    json!({ "kind": "torrent-locked", "taskId": task_id.0 })
+                }
+                solen_app::BatchExcludeReason::DuplicateExisting { task_id } => {
+                    json!({ "kind": "duplicate-existing", "taskId": task_id.0 })
+                }
+                solen_app::BatchExcludeReason::Unchecked => json!({ "kind": "unchecked" }),
+            });
+            let conflict = entry.conflict.as_ref().map(|c| match c {
+                solen_app::BatchPathConflict::InBatch { first_item_id } => {
+                    json!({ "kind": "in-batch", "firstItemId": first_item_id.0 })
+                }
+                solen_app::BatchPathConflict::OnDisk => json!({ "kind": "on-disk" }),
+            });
+            json!({
+                "itemId": entry.item_id.0,
+                "included": entry.included,
+                "excludedReason": excluded_reason,
+                "matchedRuleId": entry.matched_rule_id.map(|id| id.0),
+                "matchedRuleName": entry.matched_rule_name,
+                "finalPath": entry.final_path,
+                "conflict": conflict,
+            })
+        })
+        .collect();
+    json!({
+        "includedCount": preview.included_count,
+        "excludedCount": preview.excluded_count,
+        "conflictCount": preview.conflict_count,
+        "items": items,
     })
 }
 
@@ -1630,6 +1695,7 @@ mod tests {
                 auto_categorize: true,
                 naming_template: String::new(),
             },
+            explicit_prefs: solen_app::BatchPreferenceMask::default(),
             original_count: 1,
             created_at: 100,
             started_at: None,
@@ -1657,6 +1723,7 @@ mod tests {
                     content_id: None,
                     selected_video_key: None,
                     has_video: true,
+                    expected_checksum: None,
                 },
                 duplicate: solen_app::BatchDuplicate::None,
                 overrides: solen_app::BatchItemOverride::default(),

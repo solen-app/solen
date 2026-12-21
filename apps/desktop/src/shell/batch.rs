@@ -1435,6 +1435,49 @@ impl Shell {
             });
         }
 
+        if let Some(plan) = self.tasks.read(cx).preview_batch_submission(batch_id) {
+            let mut matched_names: Vec<String> = Vec::new();
+            for entry in &plan.items {
+                if let Some(name) = &entry.matched_rule_name
+                    && !matched_names.contains(name)
+                {
+                    matched_names.push(name.clone());
+                }
+            }
+            if !matched_names.is_empty() {
+                let joined = matched_names.join("、");
+                rec_lines.push(Line {
+                    at: clock::local(batch.created_at, "%H:%M:%S")
+                        .unwrap_or_else(|| "—".to_owned())
+                        .into(),
+                    text: tr_format!(
+                        "已套用规则：{joined}",
+                        "已套用規則：{joined}",
+                        "Rules applied: {joined}"
+                    )
+                    .into(),
+                    repeat: 1,
+                    warn: false,
+                });
+            }
+            if plan.conflict_count > 0 {
+                let conflicts = plan.conflict_count;
+                rec_lines.push(Line {
+                    at: clock::local(batch.created_at, "%H:%M:%S")
+                        .unwrap_or_else(|| "—".to_owned())
+                        .into(),
+                    text: tr_format!(
+                        "发现 {conflicts} 处同名冲突，将按设置处理",
+                        "發現 {conflicts} 處同名衝突，將依設定處理",
+                        "{conflicts} name conflicts detected"
+                    )
+                    .into(),
+                    repeat: 1,
+                    warn: true,
+                });
+            }
+        }
+
         let start_label = if checked_cnt > 0 {
             tr_format!(
                 "开始下载 · {checked_cnt} 项",
@@ -2379,7 +2422,74 @@ impl Shell {
                                                 .text_color(theme::ink_3())
                                                 .child(format!("→ {name}")),
                                         )
-                                    }),
+                                    })
+                                    .when_some(
+                                        batch.items.iter().find_map(|i| {
+                                            i.url
+                                                .as_ref()
+                                                .and_then(|u| u.host_str())
+                                                .map(str::to_ascii_lowercase)
+                                        }),
+                                        |line, primary_host| {
+                                            line.child(
+                                                Button::new(
+                                                    "batch-save-rule",
+                                                    tr!(
+                                                        "存为站点规则",
+                                                        "存為站點規則",
+                                                        "Save site rule"
+                                                    ),
+                                                    ButtonKind::Text,
+                                                )
+                                                .size(Size::Small)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.commit_naming_template_if_dirty(
+                                                        batch_id, cx,
+                                                    );
+                                                    let Some(current) =
+                                                        this.tasks.read(cx).batch(batch_id)
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let p = current.preferences.clone();
+                                                    let existing_id = this
+                                                        .tasks
+                                                        .read(cx)
+                                                        .batch_rules()
+                                                        .into_iter()
+                                                        .find(|r| {
+                                                            r.host.as_deref()
+                                                                == Some(primary_host.as_str())
+                                                                && r.media_kind.is_none()
+                                                                && r.extension.is_none()
+                                                        })
+                                                        .map_or(solen_app::BatchRuleId(0), |r| {
+                                                            r.id
+                                                        });
+                                                    let rule = solen_app::BatchRule {
+                                                        id: existing_id,
+                                                        name: primary_host.clone(),
+                                                        host: Some(primary_host.clone()),
+                                                        media_kind: None,
+                                                        extension: None,
+                                                        max_height: Some(p.max_height),
+                                                        web_preference: Some(p.web_preference),
+                                                        audio_only: Some(p.audio_only),
+                                                        subfolder: None,
+                                                        auto_categorize: Some(p.auto_categorize),
+                                                        naming_template: (!p
+                                                            .naming_template
+                                                            .trim()
+                                                            .is_empty())
+                                                        .then_some(p.naming_template),
+                                                    };
+                                                    this.tasks.update(cx, |tasks, cx| {
+                                                        tasks.save_batch_rule(rule, cx);
+                                                    });
+                                                })),
+                                            )
+                                        },
+                                    ),
                             ),
                     ),
             )
