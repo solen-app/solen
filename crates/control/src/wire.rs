@@ -596,6 +596,7 @@ pub fn settings(settings: &Settings) -> Value {
         "onDuplicate": settings.on_duplicate.code(),
         "checksum": settings.checksum.code(),
         "clipboardMonitor": settings.clipboard_monitor,
+        "systemNotifications": settings.system_notifications,
         "browser": json!({
             "autoTakeover": settings.browser.auto_takeover,
             "minSizeBytes": settings.browser.min_size_bytes,

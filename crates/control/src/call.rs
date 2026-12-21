@@ -446,6 +446,7 @@ pub struct Patch {
     pub on_duplicate: Option<DuplicatePolicy>,
     pub checksum: Option<ChecksumMode>,
     pub clipboard_monitor: Option<bool>,
+    pub system_notifications: Option<bool>,
     pub browser: Option<BrowserPatch>,
 }
 

@@ -22,12 +22,14 @@ pub(super) struct FileSettings {
     pub on_duplicate: DuplicatePolicy,
     pub checksum: ChecksumMode,
     pub clipboard_monitor: bool,
+    pub system_notifications: bool,
     /// 正在编辑扩展名的类型与输入框
     editing_ext: Option<(Category, Entity<InputState>, Subscription)>,
     pub categorize_error: Option<String>,
     pub duplicate_error: Option<String>,
     pub checksum_error: Option<String>,
     pub clipboard_error: Option<String>,
+    pub notifications_error: Option<String>,
 }
 
 impl FileSettings {
@@ -38,11 +40,13 @@ impl FileSettings {
             on_duplicate: settings.on_duplicate,
             checksum: settings.checksum,
             clipboard_monitor: settings.clipboard_monitor,
+            system_notifications: settings.system_notifications,
             editing_ext: None,
             categorize_error: None,
             duplicate_error: None,
             checksum_error: None,
             clipboard_error: None,
+            notifications_error: None,
         }
     }
 
@@ -52,6 +56,7 @@ impl FileSettings {
         self.on_duplicate = settings.on_duplicate;
         self.checksum = settings.checksum;
         self.clipboard_monitor = settings.clipboard_monitor;
+        self.system_notifications = settings.system_notifications;
     }
 }
 
@@ -227,6 +232,20 @@ impl SettingsView {
                 self.files.clipboard_error = None;
             }
             Err(error) => self.files.clipboard_error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn set_system_notifications(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.set_system_notifications(enabled, cx))
+        {
+            Ok(()) => {
+                self.files.system_notifications = enabled;
+                self.files.notifications_error = None;
+            }
+            Err(error) => self.files.notifications_error = Some(error),
         }
         cx.notify();
     }
@@ -534,6 +553,43 @@ impl SettingsView {
                 .gap(px(12.))
                 .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
                 .children(self.files.clipboard_error.clone().map(widgets::error_text)),
+        )
+    }
+
+    /// 「后台系统通知」一行。
+    pub(super) fn render_system_notifications(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.files.system_notifications;
+        let chips = [
+            ("notif-off", tr!("关闭", "關閉", "Off"), false),
+            ("notif-on", tr!("开启", "開啟", "On"), true),
+        ]
+        .map(|(id, label, value)| {
+            widgets::chip(
+                id,
+                label,
+                on == value,
+                Toward::Right,
+                cx.listener(move |this, _, _, cx| this.set_system_notifications(value, cx)),
+            )
+        });
+        row(
+            tr!("后台系统通知", "背景系統通知", "Background notifications"),
+            Some(tr!(
+                "窗口最小化或关闭至后台时，仅在整批/长时任务完成、需要登录或确认、磁盘不足或失败时提醒",
+                "視窗最小化或關閉至背景時，僅於整批/長時任務完成、需要登入或確認、磁碟不足或失敗時提醒",
+                "When minimized or in the background, notify only on batch/long finishes, needed action, or disk/download failures."
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
+                .children(
+                    self.files
+                        .notifications_error
+                        .clone()
+                        .map(widgets::error_text),
+                ),
         )
     }
 }

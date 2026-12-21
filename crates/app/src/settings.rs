@@ -86,6 +86,8 @@ pub struct Settings {
     pub checksum: ChecksumMode,
     /// 是否监听系统剪贴板中的下载链接、磁力链接与 curl 命令（默认关闭，关闭时不读取系统剪贴板）
     pub clipboard_monitor: bool,
+    /// 应用退居后台或最小化时，是否在关键节点发送系统原生通知（默认开启）
+    pub system_notifications: bool,
     /// 浏览器扩展的自动接管与过滤规则
     pub browser: BrowserSettings,
 }
@@ -141,6 +143,7 @@ impl Default for Settings {
             on_duplicate: DuplicatePolicy::AutoNumber,
             checksum: ChecksumMode::Sha256,
             clipboard_monitor: false,
+            system_notifications: true,
             browser: BrowserSettings::default(),
         }
     }

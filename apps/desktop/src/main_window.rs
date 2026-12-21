@@ -1,18 +1,22 @@
 //! 主窗口与它背后的任务状态。[`Tasks`] 由这里持有到应用退出，主窗口关掉后任务照常进行；点托盘、程序坞或再次打开
 //! 应用时重新打开窗口（或带到前面）。退出应用的请求（托盘、macOS 的程序坞与菜单、注销、关机）也从这里进来。
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Context, Entity, Global,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, point, px,
+    size,
 };
 use solen_app::Settings;
 use solen_instance::Handoff;
+use tokio::sync::mpsc;
 
 use crate::clipboard::{ClipboardMonitor, ClipboardPollOutcome, ClipboardSuppression};
+use crate::notifications::{NotificationTarget, NotificationTracker, dispatch_native};
 use crate::pages::Host;
 use crate::shell::{By, Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
 use crate::tasks::{Departure, Quit, Tasks, TasksEvent};
@@ -29,7 +33,41 @@ struct MainWindow {
     updates: Entity<Updates>,
     clipboard: ClipboardMonitor,
     clipboard_poll: Option<gpui_kit::Task<()>>,
+    notify_tx: mpsc::UnboundedSender<NotificationTarget>,
+    _notify_rx: gpui_kit::Task<()>,
+    _notify_observe: Subscription,
+    _external_urls_rx: gpui_kit::Task<()>,
     open: Option<(AnyWindowHandle, WeakEntity<Shell>)>,
+}
+
+/// 独立的后台通知状态，避免在高频刷新时克隆任务列表。
+struct NotificationState(NotificationTracker);
+
+impl Global for NotificationState {}
+
+struct ExternalUrlQueue {
+    tx: Option<mpsc::UnboundedSender<Vec<String>>>,
+    pending: Vec<Vec<String>>,
+}
+
+static EXTERNAL_URL_QUEUE: Mutex<ExternalUrlQueue> = Mutex::new(ExternalUrlQueue {
+    tx: None,
+    pending: Vec::new(),
+});
+
+/// 接收操作系统（如 macOS Dock 拖入 `.torrent` / `.webloc` / 链接或协议唤起）转交来的 URL 列表。
+/// 若主窗口尚未安装（冷启动阶段），暂存到待处理队列，待 `install` 就绪后立即转发。
+pub fn queue_external_urls(urls: Vec<String>) {
+    if urls.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = EXTERNAL_URL_QUEUE.lock() {
+        if let Some(tx) = guard.tx.as_ref() {
+            let _ = tx.send(urls);
+        } else {
+            guard.pending.push(urls);
+        }
+    }
 }
 
 impl Global for MainWindow {}
@@ -96,15 +134,122 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
     })
     .detach();
     let monitor = tasks.read(cx).settings().clipboard_monitor;
+    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+    let notify_task = cx.spawn(async move |cx| {
+        while let Some(target) = notify_rx.recv().await {
+            cx.update(|cx| focus_notification_target(target, cx));
+        }
+    });
+    let (ext_tx, mut ext_rx) = mpsc::unbounded_channel::<Vec<String>>();
+    if let Ok(mut guard) = EXTERNAL_URL_QUEUE.lock() {
+        for urls in std::mem::take(&mut guard.pending) {
+            let _ = ext_tx.send(urls);
+        }
+        guard.tx = Some(ext_tx);
+    }
+    let ext_task = cx.spawn(async move |cx| {
+        while let Some(urls) = ext_rx.recv().await {
+            cx.update(|cx| handle_external_urls(urls, cx));
+        }
+    });
+    let notify_observe = cx.observe(&tasks, |tasks_entity, cx| {
+        poll_notifications(&tasks_entity, cx);
+    });
+    cx.set_global(NotificationState(NotificationTracker::new()));
     cx.set_global(MainWindow {
         tasks,
         pages,
         updates,
         clipboard: ClipboardMonitor::new(),
         clipboard_poll: None,
+        notify_tx,
+        _notify_rx: notify_task,
+        _notify_observe: notify_observe,
+        _external_urls_rx: ext_task,
         open: None,
     });
     monitor_clipboard(monitor, cx);
+}
+
+fn is_in_background(cx: &mut App) -> bool {
+    let Some((handle, _)) = find(cx) else {
+        return true;
+    };
+    handle
+        .update(cx, |_, window, _| !window.is_window_active())
+        .unwrap_or(true)
+}
+
+fn poll_notifications(tasks_entity: &Entity<Tasks>, cx: &mut App) {
+    let Some(tx) = cx.try_global::<MainWindow>().map(|m| m.notify_tx.clone()) else {
+        return;
+    };
+    let in_background = is_in_background(cx);
+    let notices = cx.update_global::<NotificationState, _>(|state, cx| {
+        let tasks_read = tasks_entity.read(cx);
+        let enabled = tasks_read.settings().system_notifications;
+        let task_ptrs: Vec<&solen_app::Task> = tasks_read.rows().iter().map(|r| &r.task).collect();
+        let batch_ptrs: Vec<&solen_app::Batch> = tasks_read.batches().iter().collect();
+        state.0.poll(
+            &task_ptrs,
+            &batch_ptrs,
+            enabled,
+            in_background,
+            Instant::now(),
+        )
+    });
+    for notice in notices {
+        dispatch_native(notice, tx.clone());
+    }
+}
+
+fn focus_notification_target(target: NotificationTarget, cx: &mut App) {
+    match target {
+        NotificationTarget::Task(id) => {
+            with_shell(cx, |shell, window, cx| {
+                shell.reveal_task(id, By::Click, window, cx);
+            });
+        }
+        NotificationTarget::Batch(bid) => {
+            with_shell(cx, |shell, window, cx| {
+                shell.reveal_batch(bid, By::Click, window, cx);
+            });
+        }
+    }
+}
+
+fn handle_external_urls(urls: Vec<String>, cx: &mut App) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
+    for raw in urls {
+        if let Ok(parsed) = hs_m3u8_core::Url::parse(&raw)
+            && parsed.scheme() == "file"
+            && let Ok(path) = parsed.to_file_path()
+        {
+            paths.push(path);
+            continue;
+        }
+        let extracted = solen_app::intake::extract_links_from_text(&raw);
+        if extracted.is_empty() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                links.push(trimmed.to_owned());
+            }
+        } else {
+            links.extend(extracted);
+        }
+    }
+    if !paths.is_empty() {
+        with_shell(cx, move |shell, window, cx| {
+            shell.submit_paths(paths, window, cx);
+        });
+    }
+    if !links.is_empty() {
+        let joined = links.join("\n");
+        with_shell(cx, move |shell, window, cx| {
+            shell.handed_over(Handoff::Link(joined), window, cx);
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
