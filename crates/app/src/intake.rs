@@ -399,6 +399,10 @@ impl TemplateRange {
         }
         if start_s.bytes().all(|b| b.is_ascii_digit()) && end_s.bytes().all(|b| b.is_ascii_digit())
         {
+            // 限制数字区间字面长度（u64 最多 20 位），防止恶意超长前导零触发内存放大
+            if start_s.len() > 20 || end_s.len() > 20 {
+                return None;
+            }
             let start: u64 = start_s.parse().ok()?;
             let end: u64 = end_s.parse().ok()?;
             let step: u64 = match step_part {
@@ -566,10 +570,11 @@ fn expand_url_template(line: &str, budget: usize) -> Result<Option<Vec<String>>,
         Range(TemplateRange),
     }
 
+    const MAX_TEMPLATE_SEGMENTS: usize = 8;
     let mut parts: Vec<Part<'_>> = Vec::new();
     let mut literal_start = 0usize;
     let mut cursor = scan_start;
-    let mut has_range = false;
+    let mut range_count = 0usize;
     let mut total: usize = 1;
 
     while let Some(rel_open) = trimmed[cursor..].find('[') {
@@ -580,7 +585,10 @@ fn expand_url_template(line: &str, budget: usize) -> Result<Option<Vec<String>>,
         let close = open + 1 + rel_close;
         let inner = &trimmed[open + 1..close];
         if let Some(range) = TemplateRange::parse(inner) {
-            has_range = true;
+            range_count += 1;
+            if range_count > MAX_TEMPLATE_SEGMENTS {
+                return Ok(None);
+            }
             total = total.saturating_mul(range.count());
             if total > budget {
                 return Err(total);
@@ -596,7 +604,7 @@ fn expand_url_template(line: &str, budget: usize) -> Result<Option<Vec<String>>,
         }
     }
 
-    if !has_range {
+    if range_count == 0 {
         return Ok(None);
     }
     if literal_start < trimmed.len() {

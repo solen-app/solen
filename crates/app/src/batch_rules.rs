@@ -553,22 +553,58 @@ fn preview_item_file_name(
         .filter(|s| !s.is_empty())
         .map(clean_title)
         .filter(|s| !s.is_empty());
+    let base_display = item.display_title();
+    let host = item
+        .url
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .unwrap_or_default();
+
+    // 对普通文件，与 `service::format_filename_with_rule` 保持完全一致的 `split_output_name` 拆分与扩展名保留逻辑
+    if item.media_kind == BatchMediaKind::File {
+        let source_name = item
+            .meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| item.url.as_ref().map(crate::batch::fallback_url_title))
+            .unwrap_or_else(|| base_display.clone());
+        let (stem, extension) = naming::split_output_name(&source_name);
+        let fallback_ext = extension
+            .filter(|ext| ext.len() <= 10 && ext.is_ascii())
+            .map(str::to_owned)
+            .or_else(|| {
+                item.meta
+                    .extension
+                    .as_deref()
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_owned)
+            });
+        let formatted = if let Some(custom) = custom_cleaned {
+            custom
+        } else if fallback_ext.is_some() {
+            apply_naming_template(&eff.naming_template, seq, total, stem, host)
+        } else {
+            apply_naming_template(&eff.naming_template, seq, total, &source_name, host)
+        };
+        return match fallback_ext {
+            Some(ext)
+                if !formatted
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", ext.to_ascii_lowercase())) =>
+            {
+                format!("{formatted}.{ext}")
+            }
+            _ => formatted,
+        };
+    }
+
     let raw_title = if let Some(custom) = custom_cleaned {
         custom
     } else {
-        let base = item.display_title();
-        let host = item
-            .url
-            .as_ref()
-            .and_then(|u| u.host_str())
-            .unwrap_or_default();
-        if item.media_kind == BatchMediaKind::File
-            && let (stem, Some(ext)) = naming::split_extension(&base)
-        {
-            let formatted = apply_naming_template(&eff.naming_template, seq, total, stem, host);
-            return format!("{formatted}.{ext}");
-        }
-        apply_naming_template(&eff.naming_template, seq, total, &base, host)
+        apply_naming_template(&eff.naming_template, seq, total, &base_display, host)
     };
     let ext = if eff.audio_only && item.media_kind.uses_video_preferences() {
         Some("m4a".to_owned())

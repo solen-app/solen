@@ -2196,6 +2196,9 @@ impl Shared {
                     }
                 }
             }
+            batch
+                .explicit_prefs
+                .record_diff(&batch.preferences, &preferences);
             batch.preferences = preferences.clone();
             batch_store::set_batch_preferences(&tx, id, &preferences)?;
             let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
@@ -2272,6 +2275,10 @@ impl Shared {
             {
                 overrides.custom_name = None;
             }
+            overrides.subfolder = match overrides.subfolder.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(raw) => Some(crate::validate_relative_subfolder(raw)?),
+            };
             let track_changed = old_ov.max_height != overrides.max_height
                 || old_ov.audio_only != overrides.audio_only;
             item.overrides = overrides;

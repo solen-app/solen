@@ -2771,25 +2771,32 @@ impl Shared {
             return Ok(Next::ask(previous));
         }
         self.rename(flow, &task, naming::clean_title(&resolved.media.title))?;
-        let task = if task.expected_checksum.is_none()
-            && let Some(expected) = resolved
-                .media
-                .expected_checksum
-                .as_deref()
-                .and_then(solen_plugin::protocol::normalize_expected_checksum)
+        let task = if let Some(expected) = resolved
+            .media
+            .expected_checksum
+            .as_deref()
+            .and_then(solen_plugin::protocol::normalize_expected_checksum)
         {
-            let updated = {
+            let (updated, changed) = {
                 let mut store = lock(&self.store);
                 self.live(flow)?;
                 self.write_in(&mut store, |tx| {
-                    store::set_expected_checksum(tx, flow.id, Some(&expected))?;
-                    store::get(tx, flow.id)?.ok_or(Error::NotFound(flow.id))
+                    let current = store::get(tx, flow.id)?.ok_or(Error::NotFound(flow.id))?;
+                    if current.expected_checksum.is_none() {
+                        store::set_expected_checksum(tx, flow.id, Some(&expected))?;
+                        let next = store::get(tx, flow.id)?.ok_or(Error::NotFound(flow.id))?;
+                        Ok((next, true))
+                    } else {
+                        Ok((current, false))
+                    }
                 })
                 .map_err(|error| Stop::of(&error))?
             };
-            self.events.send(Event::Changed {
-                task: Box::new(updated.clone()),
-            });
+            if changed {
+                self.events.send(Event::Changed {
+                    task: Box::new(updated.clone()),
+                });
+            }
             updated
         } else {
             task
@@ -2951,15 +2958,17 @@ impl Shared {
             self.live(flow)?;
             self.write_in(&mut store, |tx| {
                 store::set_redirected_url(tx, id, &target, &stored_merged)?;
-                if task.expected_checksum.is_none()
+                let current = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
+                if current.expected_checksum.is_none()
                     && let Some(expected) = redirect
                         .expected_checksum
                         .as_deref()
                         .and_then(solen_plugin::protocol::normalize_expected_checksum)
                 {
                     store::set_expected_checksum(tx, id, Some(&expected))?;
+                    return store::get(tx, id)?.ok_or(Error::NotFound(id));
                 }
-                store::get(tx, id)?.ok_or(Error::NotFound(id))
+                Ok(current)
             })
             .map_err(|error| Stop::of(&error))?
         };
