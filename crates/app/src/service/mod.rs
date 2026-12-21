@@ -3804,6 +3804,9 @@ impl Shared {
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
             }
+            if lock(&self.discarding).contains(&id) {
+                return Err(Error::Discarding(id));
+            }
             if lock(&self.seeders).contains_key(&id) {
                 return Err(Error::Seeding(id));
             }
@@ -6076,12 +6079,17 @@ fn remove_single_managed_file(path: &Path) -> Result<(), String> {
 fn is_hls_media_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "index.m3u8"
+        || lower == ".ds_store"
+        || lower == "thumbs.db"
+        || lower == "desktop.ini"
         || lower.ends_with(".m3u8")
         || lower.ends_with(".ts")
         || lower.ends_with(".m4s")
         || lower.ends_with(".mp4")
         || lower.ends_with(".aac")
         || lower.ends_with(".mp3")
+        || lower.ends_with(".ac3")
+        || lower.ends_with(".eac3")
         || lower.ends_with(".vtt")
         || lower.ends_with(".ttml")
         || lower.ends_with(".xml")
@@ -6151,7 +6159,42 @@ async fn delete_done_file_targets(
     }
     if let Some((root, cloud_files)) = targets.cloud {
         tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let root_meta = match std::fs::symlink_metadata(&root) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(format!("无法检查 {}：{err}", root.display())),
+            };
+            if root_meta.file_type().is_symlink() {
+                return remove_single_managed_file(&root);
+            }
+            if !root_meta.is_dir() {
+                return remove_single_managed_file(&root);
+            }
             for file in cloud_files.iter().filter(|f| f.fetched) {
+                let mut current = root.clone();
+                let mut parent_is_symlink = false;
+                if let Some(rel_parent) = Path::new(&file.path).parent() {
+                    for comp in rel_parent.components() {
+                        current.push(comp);
+                        match std::fs::symlink_metadata(&current) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                parent_is_symlink = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(err) => {
+                                return Err(format!("无法检查 {}：{err}", current.display()));
+                            }
+                        }
+                    }
+                }
+                if parent_is_symlink {
+                    return Err(format!(
+                        "{} 经过符号链接目录，拒绝删除",
+                        cloud::output_of(&root, &file.path).display()
+                    ));
+                }
                 let path = cloud::output_of(&root, &file.path);
                 remove_single_managed_file(&path)?;
             }
@@ -6180,9 +6223,11 @@ async fn delete_done_file_targets(
             });
             dirs.dedup();
             for dir in dirs {
-                let _ = std::fs::remove_dir(&dir);
+                if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+                    let _ = std::fs::remove_dir(&dir);
+                }
             }
-            if root.is_dir() {
+            if std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.file_type().is_dir()) {
                 let _ = std::fs::remove_dir(&root);
             }
             Ok(())

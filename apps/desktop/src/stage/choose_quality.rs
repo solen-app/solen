@@ -406,7 +406,9 @@ pub(super) fn web_containers(option: &Choice, picked: Option<Container>) -> Opti
         if allowed.contains(&container) {
             let label = match container {
                 Container::Original => {
-                    let ext = option.ext.to_uppercase();
+                    let ext = option
+                        .output_extension_for(Container::Original)
+                        .to_uppercase();
                     tr_format!("原格式 ({ext})", "原格式 ({ext})", "Original ({ext})")
                 }
                 Container::Mp4 => if option.video.is_none() { "M4A" } else { "MP4" }.to_owned(),
