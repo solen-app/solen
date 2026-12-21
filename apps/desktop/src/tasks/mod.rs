@@ -1277,6 +1277,20 @@ impl Tasks {
         Ok(())
     }
 
+    /// 开关后台系统原生通知（默认开启）。
+    pub fn set_system_notifications(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_system_notifications(enabled)
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.system_notifications = enabled;
+        cx.notify();
+        Ok(())
+    }
+
     /// 为指定任务记一条信号。
     pub fn push_signal(
         &mut self,

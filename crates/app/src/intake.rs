@@ -218,6 +218,24 @@ pub fn split_paths(
                     })),
                 }
             }
+            Some("webloc" | "url" | "desktop") => {
+                if items.len() + 1 > MAX_LINES {
+                    return Err(InputError::TooMany(items.len() + 1).into());
+                }
+                let content = std::fs::read_to_string(path).map_err(|cause| Error::Io {
+                    action: crate::IoAction::Read,
+                    path: path.clone(),
+                    cause,
+                })?;
+                match extract_shortcut_url(&content, ext.as_deref().unwrap_or("")) {
+                    Some(url_str) => items
+                        .push(parse_line(&url_str, folder).map_err(|err| err.at(position(None)))),
+                    None => items.push(Err(Rejected {
+                        text: position(None),
+                        reason: Box::new(InputError::Unsupported.into()),
+                    })),
+                }
+            }
             _ => {
                 if items.len() + 1 > MAX_LINES {
                     return Err(InputError::TooMany(items.len() + 1).into());
@@ -637,6 +655,84 @@ fn expand_url_template(line: &str, budget: usize) -> Result<Option<Vec<String>>,
     Ok(Some(expanded))
 }
 
+/// 从浏览器拖拽生成的快捷方式文件（macOS `.webloc`、Windows `.url`、Linux `.desktop`）提取目标下载链接。
+pub fn extract_shortcut_url(content: &str, ext_lower: &str) -> Option<String> {
+    match ext_lower {
+        "webloc" => {
+            // XML plist: `<key>URL</key><string>https://...</string>`
+            let start = content.find("<string>")? + "<string>".len();
+            let end = content[start..].find("</string>")?;
+            let raw = content[start..start + end].trim();
+            let unescaped = raw
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'");
+            (!unescaped.is_empty()).then_some(unescaped)
+        }
+        "url" | "desktop" => {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some((key, val)) = trimmed.split_once('=')
+                    && key.trim().eq_ignore_ascii_case("url")
+                {
+                    let target = val.trim();
+                    if !target.is_empty() {
+                        return Some(target.to_owned());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// 从拖拽的纯文本、多行选区或 HTML 片段（`href="..."`）中按出现顺序去重提取所有可下载链接（http/https/magnet/专链）。
+pub fn extract_links_from_text(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |candidate: &str| {
+        let cleaned = candidate
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+        if cleaned.is_empty() {
+            return;
+        }
+        if link(cleaned).is_ok() && seen.insert(cleaned.to_owned()) {
+            found.push(cleaned.to_owned());
+        }
+    };
+
+    // 1. 先扫描 HTML `href="..."` / `href='...'`（按 ASCII 字节窗口匹配，避免非 ASCII 大小写展开导致字节索引偏移）
+    let mut rest = text;
+    while let Some(pos) = rest
+        .as_bytes()
+        .windows(5)
+        .position(|w| w.eq_ignore_ascii_case(b"href="))
+    {
+        let after = &rest[pos + 5..];
+        let trimmed = after.trim_start();
+        if let Some(quote) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let body = &trimmed[quote.len_utf8()..];
+            if let Some(end) = body.find(quote) {
+                let raw = body[..end].replace("&amp;", "&");
+                push_unique(&raw);
+                rest = &body[end + quote.len_utf8()..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+
+    // 2. 再按空白与常见分隔符扫描纯文本中的链接
+    for token in text.split_whitespace() {
+        push_unique(token);
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,5 +938,37 @@ mod tests {
             split("https://cdn.example/[0001-5000].bin", &folder()),
             Err(Error::Intake(InputError::TooMany(n))) if n == 5000
         ));
+    }
+
+    #[test]
+    fn shortcut_files_and_mixed_dragged_text_extract_links() {
+        let webloc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>URL</key><string>https://example.test/a.mp4?x=1&amp;y=2</string></dict></plist>"#;
+        assert_eq!(
+            extract_shortcut_url(webloc, "webloc").as_deref(),
+            Some("https://example.test/a.mp4?x=1&y=2")
+        );
+        let win_url = "[InternetShortcut]\r\nURL=https://example.test/win.zip\r\n";
+        assert_eq!(
+            extract_shortcut_url(win_url, "url").as_deref(),
+            Some("https://example.test/win.zip")
+        );
+        let desktop = "[Desktop Entry]\nType=Link\nURL=https://example.test/linux.iso\n";
+        assert_eq!(
+            extract_shortcut_url(desktop, "desktop").as_deref(),
+            Some("https://example.test/linux.iso")
+        );
+
+        let mixed = format!(
+            "下载链接：<a href=\"https://a.example/1.mp4?a=1&amp;b=2\">第一集</a> 和 https://b.example/2.zip 以及 magnet:?xt=urn:btih:{HASH}"
+        );
+        assert_eq!(
+            extract_links_from_text(&mixed),
+            vec![
+                "https://a.example/1.mp4?a=1&b=2".to_owned(),
+                "https://b.example/2.zip".to_owned(),
+                format!("magnet:?xt=urn:btih:{HASH}"),
+            ]
+        );
     }
 }

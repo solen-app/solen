@@ -1243,6 +1243,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         on_duplicate,
         checksum,
         clipboard_monitor,
+        system_notifications,
         browser,
     } = patch;
     let proxy = proxy.as_deref().map(parse_proxy).transpose()?;
@@ -1349,6 +1350,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         on_duplicate.map(Setting::OnDuplicate),
         checksum.map(Setting::Checksum),
         clipboard_monitor.map(Setting::ClipboardMonitor),
+        system_notifications.map(Setting::SystemNotifications),
         browser.map(Setting::Browser),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
