@@ -47,12 +47,12 @@ pub use batch::{
 };
 pub use browser::{
     BrowserConnection, BrowserKind, BrowserRegistration, BrowserSettings, BrowserStatus,
-    BrowserSubmission, CHROMIUM_EXTENSION_ID, DEFAULT_MIN_SIZE_BYTES, ExtensionCookieItem,
-    ExtensionCookieQuery, ExtensionCookieResult, ExtensionCookieState, FIREFOX_EXTENSION_ID,
-    MIN_EXTENSION_VERSION, NATIVE_HOST_NAME, RegistrationIssue, cookie_auth_site_label,
-    extension_site_matches_url, filter_extension_cookies_for_url, normalize_excluded_sites,
-    normalize_extensions, parse_browser_extensions, parse_site_host,
-    validate_and_convert_extension_cookies,
+    BrowserSubmission, CHROME_WEB_STORE_EXTENSION_ID, CHROMIUM_EXTENSION_ID,
+    DEFAULT_MIN_SIZE_BYTES, ExtensionCookieItem, ExtensionCookieQuery, ExtensionCookieResult,
+    ExtensionCookieState, FIREFOX_EXTENSION_ID, MIN_EXTENSION_VERSION, NATIVE_HOST_NAME,
+    RegistrationIssue, cookie_auth_site_label, extension_site_matches_url,
+    filter_extension_cookies_for_url, normalize_excluded_sites, normalize_extensions,
+    parse_browser_extensions, parse_site_host, validate_and_convert_extension_cookies,
 };
 pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
 pub use checksum::{
