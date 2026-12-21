@@ -560,14 +560,14 @@ impl Shell {
                     .gap(px(8.))
                     .child(widgets::caption(tr!("新建任务", "新建任務", "New tasks")))
                     .child(mode(
-                        true,
-                        "queue-confirm",
-                        tr!("先确认", "先確認", "Ask first"),
-                    ))
-                    .child(mode(
                         false,
                         "queue-quick",
                         tr!("直接开始", "直接開始", "Start now"),
+                    ))
+                    .child(mode(
+                        true,
+                        "queue-confirm",
+                        tr!("全部先确认", "全部先確認", "Always confirm"),
                     )),
             )
             .child(self.concurrency_controls(cx))
@@ -744,23 +744,6 @@ impl Shell {
                             .child(filter.short_label())
                             .when(selected, |el| el.child("✓"))
                     }),
-            )
-            .child(div().h(px(1.)).bg(theme::rule()))
-            .child(
-                Button::new(
-                    "row-density",
-                    if self.list.read(cx).compact() {
-                        tr!("标准行距", "標準行距", "Roomy rows")
-                    } else {
-                        tr!("紧凑行距", "緊湊行距", "Compact rows")
-                    },
-                    Kind::Text,
-                )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.list.update(cx, |list, cx| list.toggle_compact(cx));
-                    this.close_popover(cx);
-                })),
             )
     }
 

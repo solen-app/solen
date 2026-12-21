@@ -248,6 +248,8 @@ pub struct TorrentFile {
     pub size: u64,
     /// 要下载
     pub wanted: bool,
+    /// 与前一个非空内容文件共用同一块。空文件不占块。
+    pub shares_previous_piece: bool,
 }
 
 /// 续传数据里的种子信息。
@@ -283,6 +285,7 @@ impl TorrentInfo {
                     path: file.path,
                     size: u64::try_from(file.size).expect("libtorrent 的文件大小不为负"),
                     wanted: file.wanted,
+                    shares_previous_piece: file.shares_previous_piece,
                 })
                 .collect(),
             done: metadata.done,

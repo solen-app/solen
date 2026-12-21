@@ -235,6 +235,9 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("http://{addr}/index-v2.json")).unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),

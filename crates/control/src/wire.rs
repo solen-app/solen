@@ -89,9 +89,11 @@ fn action_code(action: Action) -> Option<&'static str> {
         Action::Stop => Some("stop"),
         Action::Discard => Some("discard"),
         Action::Forget => Some("forget"),
+        Action::DeleteFiles => Some("delete-files"),
         Action::Seed => Some("seed"),
         Action::StopSeeding => Some("stop-seeding"),
         Action::OpenPage => Some("open-page"),
+        Action::RequestExtensionCookies => Some("request-extension-cookies"),
         Action::StartNow => Some("start-now"),
         Action::MoveToFront => Some("move-to-front"),
         Action::PasteCurl
@@ -153,6 +155,7 @@ pub fn task(task: &Task) -> Value {
             "duration": result.duration.map(millis),
             "bytes": result.bytes,
             "resolution": result.resolution,
+            "media": result.media,
         })),
     })
 }
@@ -405,11 +408,12 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
 }
 
 fn probe(probe: &Probe) -> Value {
-    let (variants, audio) = probe
-        .master
-        .as_ref()
-        .map_or_else(Default::default, |master| {
-            (
+    let (variants, audio, subtitles) =
+        probe
+            .master
+            .as_ref()
+            .map_or_else(Default::default, |master| {
+                (
                 master
                     .variants
                     .iter()
@@ -420,6 +424,7 @@ fn probe(probe: &Probe) -> Value {
                             "resolution": variant.resolution.map(|size| (size.width, size.height)),
                             "codecs": variant.codecs,
                             "audioGroup": variant.audio_group,
+                            "subtitleGroup": variant.subtitle_group,
                             "frameRate": variant.frame_rate,
                             "videoRange": variant.video_range,
                         })
@@ -441,8 +446,34 @@ fn probe(probe: &Probe) -> Value {
                         })
                     })
                     .collect::<Vec<_>>(),
+                master
+                    .subtitles
+                    .iter()
+                    .map(|sub| {
+                        let (supported, reason) = match &sub.support {
+                            solen_app::SubtitleSupport::Supported => (true, None),
+                            solen_app::SubtitleSupport::NotRead => (false, None),
+                            solen_app::SubtitleSupport::Unsupported(fmt) => {
+                                (false, Some(fmt.to_string()))
+                            }
+                            solen_app::SubtitleSupport::Unreadable(prob) => {
+                                (false, Some(prob.to_string()))
+                            }
+                        };
+                        json!({
+                            "index": sub.index,
+                            "group": sub.group,
+                            "name": sub.name,
+                            "language": sub.language,
+                            "default": sub.default,
+                            "forced": sub.forced,
+                            "supported": supported,
+                            "unsupportedReason": reason,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
             )
-        });
+            });
     let selected_variant = probe
         .master
         .as_ref()
@@ -453,6 +484,7 @@ fn probe(probe: &Probe) -> Value {
         "selectedVariant": selected_variant,
         "variants": variants,
         "audio": audio,
+        "subtitles": subtitles,
     })
 }
 
@@ -477,6 +509,15 @@ fn choice(choice: &Choice) -> Value {
         AudioCodec::Other(name) => name,
         AudioCodec::Unknown => "unknown",
     });
+    let allowed_containers: Vec<&'static str> = choice
+        .allowed_containers()
+        .into_iter()
+        .map(|c| match c {
+            solen_app::web::Container::Original => "original",
+            solen_app::web::Container::Mp4 => "mp4",
+            solen_app::web::Container::Matroska => "mkv",
+        })
+        .collect();
     json!({
         "width": choice.width,
         "height": choice.height,
@@ -485,6 +526,8 @@ fn choice(choice: &Choice) -> Value {
         "audio": audio,
         "dynamicRange": choice.dynamic_range,
         "extension": choice.ext,
+        "allowedContainers": allowed_containers,
+        "mp4IncompatibleReason": choice.mp4_incompatible_reason(),
         "size": choice.size.map(|size| size.bytes),
     })
 }
@@ -562,9 +605,13 @@ pub fn settings(settings: &Settings) -> Value {
     })
 }
 
-pub fn browser_statuses(statuses: &[solen_app::BrowserStatus]) -> Value {
+pub fn browser_statuses(
+    statuses: &[solen_app::BrowserStatus],
+    authorized_memory_sites: &[String],
+) -> Value {
     json!({
         "minExtensionVersion": solen_app::MIN_EXTENSION_VERSION,
+        "authorizedMemorySites": authorized_memory_sites,
         "browsers": statuses.iter().map(|s| {
             let registration = match &s.registration {
                 solen_app::BrowserRegistration::Registered => json!({ "state": "registered" }),
@@ -583,11 +630,14 @@ pub fn browser_statuses(statuses: &[solen_app::BrowserStatus]) -> Value {
                 "name": s.browser.display_name(),
                 "installed": s.installed,
                 "connected": s.is_connected(),
+                "siteCookies": s.supports_site_cookies(),
                 "versionOutdated": s.version_outdated,
                 "registration": registration,
                 "connection": s.connection.as_ref().map(|c| json!({
                     "version": c.version,
                     "lastSeen": c.last_seen,
+                    "protocolVersion": c.protocol_version,
+                    "siteCookies": c.site_cookies,
                 })),
             })
         }).collect::<Vec<_>>(),
@@ -777,6 +827,40 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             None,
             format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),
         ),
+        Event::ExtensionCookieState { id, state } => {
+            let payload = match state {
+                solen_app::ExtensionCookieState::Requested { request_id, site } => json!({
+                    "id": id.0,
+                    "status": "requested",
+                    "requestId": request_id,
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::AwaitingApproval { request_id, site } => json!({
+                    "id": id.0,
+                    "status": "awaiting-approval",
+                    "requestId": request_id,
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::Applied { site, count } => json!({
+                    "id": id.0,
+                    "status": "applied",
+                    "site": site,
+                    "count": count,
+                }),
+                solen_app::ExtensionCookieState::Empty { site } => json!({
+                    "id": id.0,
+                    "status": "empty",
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::Denied { site, reason } => json!({
+                    "id": id.0,
+                    "status": "denied",
+                    "site": site,
+                    "reason": reason,
+                }),
+            };
+            plain(Some(*id), "browser.extensionCookies", payload)
+        }
         Event::BatchAdded { batch } => {
             plain(None, "batch.added", json!({ "batch": self::batch(batch) }))
         }
@@ -797,6 +881,9 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
                 "unconfirmedSource": unconfirmed.as_ref().map(|u| unconfirmed_source(u, lang)),
             }),
         ),
+        Event::WeakResumeVerified { id } => {
+            plain(Some(*id), "task.weakResumeVerified", json!({ "id": id.0 }))
+        }
     }
 }
 

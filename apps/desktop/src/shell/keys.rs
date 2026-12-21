@@ -11,16 +11,13 @@ actions!(
     shell,
     [
         PasteLink,
+        NewTask,
         OpenSettings,
         FocusSearch,
         SelectAll,
         Dismiss,
         Previous,
         Next,
-        FindVideoPlugin,
-        OpenVideoPage,
-        NextSound,
-        ReselectVideo,
         Primary,
         TogglePause
     ]
@@ -34,14 +31,15 @@ pub(super) const LEAVING: &str = "Leaving";
 const TASKS: &str = "Tasks && !Input && !TaskProxy";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 15] {
-    let (paste, settings, find, select_all) = if cfg!(target_os = "macos") {
-        ("cmd-v", "cmd-,", "cmd-f", "cmd-a")
+pub fn key_bindings() -> [KeyBinding; 12] {
+    let (paste, new_task, settings, find, select_all) = if cfg!(target_os = "macos") {
+        ("cmd-v", "cmd-n", "cmd-,", "cmd-f", "cmd-a")
     } else {
-        ("ctrl-v", "ctrl-,", "ctrl-f", "ctrl-a")
+        ("ctrl-v", "ctrl-n", "ctrl-,", "ctrl-f", "ctrl-a")
     };
     [
         KeyBinding::new(paste, PasteLink, Some(SHELL)),
+        KeyBinding::new(new_task, NewTask, Some(SHELL)),
         KeyBinding::new(settings, OpenSettings, Some(SHELL)),
         KeyBinding::new(find, FocusSearch, Some(SHELL)),
         KeyBinding::new(select_all, SelectAll, Some(TASKS)),
@@ -50,10 +48,6 @@ pub fn key_bindings() -> [KeyBinding; 15] {
         KeyBinding::new("enter", Primary, Some(LEAVING)),
         KeyBinding::new("enter", Primary, Some(TASKS)),
         KeyBinding::new("up", Previous, Some(TASKS)),
-        KeyBinding::new("p", FindVideoPlugin, Some(TASKS)),
-        KeyBinding::new("a", NextSound, Some(TASKS)),
-        KeyBinding::new("r", ReselectVideo, Some(TASKS)),
-        KeyBinding::new("o", OpenVideoPage, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),
         KeyBinding::new("space", TogglePause, Some(TASKS)),
     ]
@@ -74,6 +68,15 @@ impl Shell {
         } else {
             SHELL_AND_TASKS
         }
+    }
+
+    pub(super) fn new_task_key(
+        &mut self,
+        _: &NewTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_home_stage(true, window, cx);
     }
 
     pub(super) fn open_settings_key(
@@ -154,6 +157,8 @@ impl Shell {
             self.viewing = false;
         } else if !self.list.read(cx).search().is_empty() {
             self.clear_search(window, cx);
+        } else if !super::single_column(window) && self.list.read(cx).selected_item().is_some() {
+            self.show_home_stage(false, window, cx);
         } else {
             self.viewing = false;
         }
@@ -179,76 +184,6 @@ impl Shell {
         }
         self.run(id, action, window, cx);
         true
-    }
-
-    pub(super) fn find_video_plugin(
-        &mut self,
-        _: &FindVideoPlugin,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.video_key(Act::FindPlugin, window, cx);
-    }
-
-    pub(super) fn open_video_page(
-        &mut self,
-        _: &OpenVideoPage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.video_key(Act::OpenPage, window, cx);
-    }
-
-    pub(super) fn next_sound(
-        &mut self,
-        _: &NextSound,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.stage_focus.is_focused(window) {
-            return;
-        }
-        let Some(id) = self.selected(cx) else { return };
-        let Some(Choosing {
-            options: Options::Streams(_),
-            groups,
-        }) = self
-            .scene(std::time::Instant::now(), cx)
-            .and_then(|scene| scene.choosing)
-        else {
-            return;
-        };
-        for group in groups {
-            if let crate::stage::GroupBody::Chips(chips) = group.body
-                && let Some(at) = chips
-                    .iter()
-                    .position(|c| c.selected && matches!(c.pick, Pick::Sound(_)))
-            {
-                self.pick(id, chips[(at + 1) % chips.len()].pick.clone(), cx);
-                break;
-            }
-        }
-    }
-
-    pub(super) fn reselect_key(
-        &mut self,
-        _: &ReselectVideo,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.task_proxy.is_none()
-            && self.editing_headers.is_none()
-            && !self.list.read(cx).is_multi()
-            && (!super::single_column(window) || self.viewing)
-            && let Some(id) = self.selected(cx)
-            && self
-                .tasks
-                .read(cx)
-                .row(id)
-                .is_some_and(|r| r.idle() && r.task.can_reselect_video())
-        {
-            self.reselect_video(id, cx);
-        }
     }
 
     pub(super) fn previous(&mut self, _: &Previous, window: &mut Window, cx: &mut Context<Self>) {
@@ -328,11 +263,17 @@ impl Shell {
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {
             scene.acts.into_iter().find(|act| match act {
                 Act::Do(action, Rank::Primary) => !irreversible(*action),
-                Act::Start { ready, .. } => *ready && self.output_for_selected(cx).is_none(),
+                Act::Start { ready, .. } => {
+                    *ready
+                        && self
+                            .output_for_selected(cx)
+                            .is_none_or(|d| d.picks.cloud || d.ready())
+                }
                 Act::ShowPage
                 | Act::PluginLogin { .. }
                 | Act::OpenDiskAccessSettings { primary: true }
-                | Act::RecheckDiskAccess => true,
+                | Act::RecheckDiskAccess { primary: true }
+                | Act::RelaunchForDiskAccess { primary: true } => true,
                 _ => false,
             })
         });
@@ -370,6 +311,10 @@ impl Shell {
 fn irreversible(action: Action) -> bool {
     matches!(
         action,
-        Action::Discard | Action::Forget | Action::Stop | Action::WriteRecorded
+        Action::Discard
+            | Action::Forget
+            | Action::DeleteFiles
+            | Action::Stop
+            | Action::WriteRecorded
     )
 }

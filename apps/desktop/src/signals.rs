@@ -102,6 +102,7 @@ pub enum Message {
     ChecksumMismatch(solen_app::ChecksumAlgorithm),
     SourceReplaced,
     SourceUnconfirmed(String),
+    WeakResumeVerified,
     OpenedDiskAccessSettings,
     DiskAccessRecheckDenied,
     DiskAccessAutoRetried,
@@ -373,6 +374,12 @@ impl Message {
                 "無法確認是同一個檔案：{reason}",
                 "Cannot confirm same file · {reason}"
             ),
+            Self::WeakResumeVerified => tr!(
+                "上游未提供强校验器，本次续传经抽样核对通过；建议下载完成后核对文件哈希",
+                "上游未提供強校驗器，本次續傳經抽樣核對通過；建議下載完成後核對檔案雜湊",
+                "No strong validator from server · Resumed after sampled byte check; verify file hash when complete"
+            )
+            .to_owned(),
             Self::OpenedDiskAccessSettings => tr!(
                 "已打开系统设置 · 完全磁盘访问权限",
                 "已開啟系統設定 · 完整磁碟存取權",

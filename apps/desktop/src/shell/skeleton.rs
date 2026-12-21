@@ -43,9 +43,9 @@ const TITLE_WIDTH: f32 = 360.;
 /// 单栏时：返回按钮与标题块离窗口顶多远、标题块（名字一行）到哪为止。
 pub(super) const BACK_TOP: f32 = 64.;
 const SINGLE_TITLE_TOP: f32 = 106.;
-const SINGLE_TITLE_BOTTOM: f32 = 160.;
+pub(super) const SINGLE_TITLE_BOTTOM: f32 = 160.;
 /// 下半部离窗口底边多远、最高到圆盘下方多远：内容多时内容区在这之间滚动，不压到圆盘上。
-const BOTTOM: f32 = 24.;
+pub(super) const BOTTOM: f32 = 24.;
 const BELOW_DISC: f32 = 24.;
 /// 以 900 点高的窗口为准（稿）：圆心离窗口顶 372。圆盘半径为窗口高的六分之一，限在这两者之间。
 const CENTER_SHARE: f32 = 372. / 900.;
@@ -185,13 +185,6 @@ impl Shell {
             source_recovery,
             mut acts,
         } = scene;
-        let editing_proxy = self
-            .task_proxy
-            .as_ref()
-            .is_some_and(|editor| editor.id == row.task.id);
-        if editing_proxy {
-            acts.clear();
-        }
         let output = self.outputs.get(&row.task.id);
         let editing = output.is_some_and(|d| !d.picks.cloud);
         let compact_actions = layout.right - layout.left < 700. && acts.len() >= 4;
@@ -377,41 +370,21 @@ impl Shell {
             content.push(self.output_editor(id, cx).into_any_element());
         }
         if let Some(trouble) = trouble {
-            content.push(self.trouble_section(trouble, cx).into_any_element());
+            content.push(self.trouble_section(trouble).into_any_element());
         }
-        if !editing_proxy
-            && self.editing_headers.is_none()
-            && row.idle()
-            && row.task.can_reselect_video()
+        if row.idle() && !row.logging_in() && row.task.can_set_proxy() && row.task.proxy.0.is_some()
         {
-            content.push(
-                div()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        Button::new(
-                            "reselect-video",
-                            tr!(
-                                "重新选片并另存 · R",
-                                "重新選片並另存 · R",
-                                "Choose again & save a copy · R"
-                            ),
-                            Kind::Secondary,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(move |this, _, _, cx| this.reselect_video(id, cx))),
-                    )
-                    .into_any_element(),
-            );
+            content.push(self.task_proxy_badge(row, cx).into_any_element());
         }
-        if row.idle() && !row.logging_in() && row.task.can_set_proxy() {
-            content.push(self.task_proxy_section(row, cx).into_any_element());
-        }
-        if source_recovery && !editing_proxy {
+        if source_recovery {
             content.push(self.source_recovery_section(row, cx).into_any_element());
         }
         if !stats.is_empty() {
-            let columns = if layout.single { 2 } else { stats.len() };
+            let columns = if layout.single {
+                stats.len().min(2)
+            } else {
+                stats.len()
+            };
             content.push(
                 widgets::stats_with_limit(
                     stats,
@@ -421,44 +394,6 @@ impl Shell {
                     }),
                 )
                 .into_any_element(),
-            );
-        }
-        if row.task.status == Status::Done
-            && let Some(at) = &row.present
-            && let Some(path) = at.shown.as_deref()
-        {
-            let fallback = !at.playable
-                && row
-                    .task
-                    .spec
-                    .hls()
-                    .is_some_and(|h| h.output.options().target.file().is_some())
-                && Some(path) != crate::tasks::main_output(&row.task.spec);
-            content.push(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(6.))
-                    .when(fallback, |d| {
-                        d.child(self.act(row, stage::Act::LocateOutput, cx))
-                    })
-                    .child(
-                        Button::new(
-                            "refresh-path",
-                            tr!(
-                                "重新检查原位置",
-                                "重新檢查原位置",
-                                "Check original location"
-                            ),
-                            Kind::Text,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.tasks
-                                .update(cx, |tasks, cx| tasks.check_output(id, None, cx))
-                        })),
-                    )
-                    .into_any_element(),
             );
         }
         if let Some(review) = stage::recording_review(row, &self.tasks) {
@@ -583,25 +518,10 @@ impl Shell {
                             .when(compact_actions, |bar| {
                                 bar.max_w_full().flex_wrap().justify_end()
                             })
-                            .children(acts.into_iter().map(|act| self.act(row, act, cx)))
-                            .when(editing_proxy, |bar| {
-                                bar.child(
-                                    Button::new(
-                                        "cancel-task-proxy",
-                                        tr!("取消", "取消", "Cancel"),
-                                        Kind::Secondary,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.task_proxy = None;
-                                            this.sync_clipboard_baseline_if_enabled(cx);
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            }),
+                            .children(acts.into_iter().map(|act| self.act(row, act, cx))),
                     ),
             );
+        let proxy_panel = self.task_proxy_panel(row, layout, below_top, cx);
         let headers = self
             .editing_headers
             .as_ref()
@@ -699,8 +619,8 @@ impl Shell {
                         })),
                 )
             })
-            // 改请求头的面板开着时不画下半部
-            .map(|stage| match headers {
+            // 改请求头或改任务代理的盖层面板开着时不画下半部
+            .map(|stage| match headers.or(proxy_panel) {
                 Some(panel) => stage.child(panel),
                 None => stage.child(below),
             })
@@ -789,14 +709,20 @@ impl Shell {
                         .flex_wrap()
                         .gap(px(8.))
                         .children(chips.into_iter().enumerate().map(|(at, chip)| {
-                            let pick = chip.pick;
-                            widgets::chip(
-                                ("chip", index * 100 + at),
-                                chip.label,
-                                chip.selected,
-                                Toward::Left,
-                                cx.listener(move |this, _, _, cx| this.pick(id, pick.clone(), cx)),
-                            )
+                            let chip_id = ("chip", index * 100 + at);
+                            if let Some(pick) = chip.pick {
+                                widgets::chip(
+                                    chip_id,
+                                    chip.label,
+                                    chip.selected,
+                                    Toward::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pick(id, pick.clone(), cx)
+                                    }),
+                                )
+                            } else {
+                                widgets::chip_disabled(chip_id, chip.label)
+                            }
                         }))
                         .into_any_element(),
                     GroupBody::Folder(path) => div()
@@ -1058,24 +984,8 @@ impl Shell {
             )
     }
 
-    /// 失败的原因与怎么办；与插件相关的失败另给打开插件页的入口。
-    fn trouble_section(&self, trouble: Trouble, cx: &Context<Self>) -> Div {
-        let mut extras: Vec<AnyElement> = Vec::new();
-        if let Some((plugin_id, settings)) = trouble.plugin {
-            let label = if settings {
-                tr!("打开插件设置", "開啟外掛設定", "Plugin settings")
-            } else {
-                tr!("查看插件详情", "查看外掛詳情", "Plugin details")
-            };
-            extras.push(
-                Button::new("trouble-plugin", label, Kind::Secondary)
-                    .size(Size::Small)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_plugins_at(plugin_id.clone(), settings, window, cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
+    /// 失败的原因与怎么办（插件入口统一收归底栏操作区）。
+    fn trouble_section(&self, trouble: Trouble) -> Div {
         div()
             .flex()
             .flex_col()
@@ -1101,17 +1011,6 @@ impl Shell {
                         .line_height(px(20.))
                         .text_color(theme::warn())
                         .child(warning),
-                )
-            })
-            .when(!extras.is_empty(), |section| {
-                section.child(
-                    div()
-                        .mt(px(4.))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.))
-                        .children(extras),
                 )
             })
     }
@@ -1214,7 +1113,6 @@ impl Shell {
             } else {
                 tr!("粘贴新地址", "貼上新位址", "Paste new link")
             };
-            let has_text = !self.replace_submission(id, cx).trim().is_empty();
             let shell_weak = cx.entity().downgrade();
             let input_clone = input.clone();
             section =
@@ -1250,23 +1148,35 @@ impl Shell {
                                         .is_ok()
                                 },
                             ),
-                        ))
-                        .when(has_text && row.idle(), |line| {
-                            line.child(
-                                Button::new(
-                                    "replace-inline-verify",
-                                    tr!("核对", "核對", "Verify"),
-                                    Kind::Secondary,
-                                )
-                                .size(Size::Small)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.submit_replace_input(id, window, cx);
-                                    },
-                                )),
-                            )
-                        }),
+                        )),
                 );
+            let has_saved_bytes = row
+                .unconfirmed_source
+                .as_ref()
+                .is_some_and(|u| u.downloaded_bytes > 0)
+                || match &row.disk {
+                    crate::tasks::Disk::Read(Some(hs_m3u8_core::Saved::File(f))) => f.bytes > 0,
+                    crate::tasks::Disk::Web(b) => *b > 0,
+                    _ => false,
+                };
+            if has_saved_bytes {
+                let strict = self.replace_strict_full;
+                section =
+                    section.child(div().flex().items_center().gap(px(8.)).child(widgets::chip(
+                        "replace-strict-full",
+                        tr!(
+                            "全量核对已下数据",
+                            "全量核對已下資料",
+                            "Verify all saved bytes"
+                        ),
+                        strict,
+                        Toward::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.replace_strict_full = !this.replace_strict_full;
+                            cx.notify();
+                        }),
+                    )));
+            }
         }
 
         if let Some((_, reason)) = self.replace_error.as_ref().filter(|(tid, _)| *tid == id) {
@@ -1760,6 +1670,24 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
         solen_app::Kind::Web(_) => Some(tr!("网页视频", "網頁影片", "Web video")),
     };
     let source = format::task_source(spec);
+    let subtitle = if row.task.status == Status::Done {
+        let label = tr!("来源", "來源", "Source");
+        match spec.web().filter(|web| !web.page_tracks()) {
+            Some(web) => {
+                let plugin = &web.plugin;
+                tr_format!(
+                    "{label}  {source} · 插件 {plugin}",
+                    "{label}  {source} · 外掛 {plugin}",
+                    "{label}  {source} · {plugin} plugin"
+                )
+            }
+            None => format!("{label}  {source}"),
+        }
+    } else if let Some(kind) = kind {
+        format!("{source} · {kind}")
+    } else {
+        source
+    };
     let (top, width, lines) = if layout.single {
         (SINGLE_TITLE_TOP, layout.right - layout.left, 1)
     } else if shifted_for_batch_back {
@@ -1786,10 +1714,7 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
                 .text_size(px(12.))
                 .text_color(theme::ink_2())
                 .truncate()
-                .child(match kind {
-                    Some(kind) => format!("{source} · {kind}"),
-                    None => source,
-                }),
+                .child(subtitle),
         )
 }
 

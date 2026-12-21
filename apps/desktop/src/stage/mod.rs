@@ -35,8 +35,8 @@ use gpui_kit::{Hsla, SharedString};
 use solen_app::{Kind, Offer, Seeding, Stage, Status};
 use solen_scene::Mode;
 
-pub use self::acts::{Act, Rank};
-use self::acts::{DISCARD, disk_access_acts, planned, source_acts};
+pub use self::acts::{Act, MoreItem, Rank};
+use self::acts::{DISCARD, disk_access_acts, planned, push_more, source_acts};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::done::recording_review;
@@ -49,12 +49,7 @@ use crate::widgets::{Stat, Step};
 
 /// 地址过期或文件内容不符时允许在原任务核对新地址。两者的失败原因保持独立。
 pub fn can_replace_source(row: &Row) -> bool {
-    (solen_app::is_expired_download(&row.task)
-        && !row
-            .task
-            .spec
-            .web()
-            .is_some_and(solen_app::WebSpec::page_tracks))
+    solen_app::is_expired_download(&row.task)
         || (row.task.work_dir.is_some()
             && matches!(row.task.spec.kind, Kind::File(_))
             && matches!(&row.task.status, Status::Failed(f) if f.kind == solen_app::FailureKind::SourceChanged))
@@ -194,6 +189,14 @@ pub struct Around<'a> {
     pub disk_access: crate::disk_access::TaskGuideState,
     /// 当前 `WebCookiesDenied` 任务关联的插件编号（供失败页「打开插件设置」）
     pub cookies_denied_plugin: Option<String>,
+    /// 任务关联插件是否以 `multiplex` 常驻共享进程运行（共享全局代理，不开放单任务代理）
+    pub plugin_multiplex: bool,
+    /// 当前任务生效的代理是否为直连
+    pub effective_proxy_direct: bool,
+    /// 换源输入框中是否已有非空待核对内容
+    pub has_replace_input: bool,
+    /// 已连接支持 `site_cookies` 的浏览器扩展且当前任务为非无痕 HTTP(S) 任务
+    pub site_cookie_extension: bool,
 }
 
 /// 任务 `row` 此刻的舞台。`picks` 为它在等用户时舞台上的选择，没选过（或已作废，见
@@ -244,12 +247,43 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
                 Status::Failed(failure) if failure.kind == solen_app::FailureKind::WebCookiesDenied
             );
         scene.acts = if scene.source_recovery {
-            source_acts(row, around.replaceable_plugin.as_deref())
+            source_acts(row, around)
         } else if macos_cookies_denied {
-            disk_access_acts(&around.disk_access, around.cookies_denied_plugin.clone())
+            disk_access_acts(
+                &around.disk_access,
+                around.cookies_denied_plugin.clone(),
+                around.site_cookie_extension,
+            )
         } else {
-            planned(row, around.plugin_installable)
+            planned(row, around)
         };
+    } else if matches!(row.task.status, Status::Waiting(_))
+        && row.idle()
+        && !row.logging_in()
+        && row.task.can_set_proxy()
+        && !around.plugin_multiplex
+    {
+        push_more(&mut scene.acts, MoreItem::EditTaskProxy);
+    }
+    if let Some((plugin_id, settings)) = scene.trouble.as_ref().and_then(|t| t.plugin.clone()) {
+        let already_in_bar = scene.acts.iter().any(|act| match act {
+            Act::ViewPlugin { id, .. } => id == &plugin_id,
+            Act::Do(solen_app::Action::InstallPlugin, _) => true,
+            Act::More(items) => items.iter().any(|item| {
+                matches!(item, MoreItem::ViewPlugin { id, .. } if id == &plugin_id)
+                    || matches!(item, MoreItem::Action(solen_app::Action::InstallPlugin))
+            }),
+            _ => false,
+        });
+        if !already_in_bar {
+            push_more(
+                &mut scene.acts,
+                MoreItem::ViewPlugin {
+                    id: plugin_id,
+                    settings,
+                },
+            );
+        }
     }
     if row.discarding {
         scene.readout.state = tr!("放弃中", "放棄中", "Discarding").into();
@@ -388,6 +422,10 @@ mod testing {
             other_waiting_for_account: 0,
             disk_access: crate::disk_access::TaskGuideState::default(),
             cookies_denied_plugin: None,
+            plugin_multiplex: false,
+            effective_proxy_direct: false,
+            has_replace_input: false,
+            site_cookie_extension: false,
         }
     }
 

@@ -26,9 +26,10 @@ use tokio::task::JoinHandle;
 
 use super::{Event, Handle, PROGRESS_INTERVAL, Shared, lock};
 use crate::plugins::{
-    Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginInfo,
-    PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
-    SettingValue, SiteChoice, parse_github_repository, validate_repository,
+    Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OFFICIAL_PLUGIN_MIRROR_BASE,
+    OfferState, PluginInfo, PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch,
+    RepoIndex, RepoPluginMatch, SettingValue, SiteChoice, official_plugin_mirror_url,
+    parse_github_repository, validate_repository,
 };
 use crate::store::{self, PluginRepoRow, PluginRow, RowState, Slot};
 use crate::{Error, Settings};
@@ -81,6 +82,13 @@ pub struct PluginConfig {
     /// 可选的第三方仓库索引基地址（仅测试用，设为 `http://127.0.0.1:<port>/` 时，第三方仓库 `owner/repo`
     /// 映射到 `<base>/<owner>/<repo>/index.json`）；生产环境为 None，一律走 GitHub 固定 `index` Release
     pub repo_index_base: Option<Url>,
+    /// 默认官方仓库（`solen-app/plugins`）在直连 GitHub 超时、重置或 5xx 时的边缘缓存镜像根地址（以 `/` 结尾）；
+    /// 仅用于默认官方仓库的索引与插件包，绝不用于第三方仓库或依赖库
+    pub official_mirror: Option<Url>,
+    /// 索引元数据拉取的超时上限（默认 10s 连接 / 15s 首包）
+    pub index_timeouts: Timeouts,
+    /// 插件包下载的超时覆盖（默认 None，遵循核心默认超时）
+    pub package_timeouts: Option<Timeouts>,
     /// 从 GitHub 地址装时用的接口与源码包的地址
     pub github: GitHub,
     /// 0.5.x 的组件目录（见 `crate::legacy`）；没有时为 None
@@ -112,6 +120,8 @@ impl GitHub {
 impl PluginConfig {
     /// 应用默认的检查间隔。
     pub const UPDATE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+    /// 索引元数据拉取的默认超时上限。
+    pub const DEFAULT_INDEX_TIMEOUTS: Timeouts = INDEX_TIMEOUTS;
 
     /// 插件放在 `root`、从默认仓库与 GitHub 取、每天查一次新版的配置。
     pub fn official(root: PathBuf, bundle: Option<Bundle>) -> PluginConfig {
@@ -121,6 +131,9 @@ impl PluginConfig {
             repository: DEFAULT_REPOSITORY.to_owned(),
             index: Index::v2_url(DEFAULT_REPOSITORY).expect("默认仓库的写法合规"),
             repo_index_base: None,
+            official_mirror: Some(Url::parse(OFFICIAL_PLUGIN_MIRROR_BASE).expect("固定合法地址")),
+            index_timeouts: INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub::official(),
             legacy: None,
             update_every: Some(PluginConfig::UPDATE_EVERY),
@@ -136,6 +149,9 @@ impl PluginConfig {
             repository: DEFAULT_REPOSITORY.to_owned(),
             index: Url::parse("http://127.0.0.1:9/index-v2.json").expect("写死的地址"),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").expect("写死的地址"),
                 archive: Url::parse("http://127.0.0.1:9/").expect("写死的地址"),
@@ -499,6 +515,9 @@ pub(super) struct Plugins {
     repository: String,
     index_url: Url,
     repo_index_base: Option<Url>,
+    official_mirror: Option<Url>,
+    index_timeouts: Timeouts,
+    package_timeouts: Option<Timeouts>,
     github: GitHub,
     pub(super) legacy: Option<PathBuf>,
     pub(super) update_every: Option<Duration>,
@@ -606,6 +625,9 @@ impl Plugins {
             repository: config.repository,
             index_url: config.index,
             repo_index_base: config.repo_index_base,
+            official_mirror: config.official_mirror,
+            index_timeouts: config.index_timeouts,
+            package_timeouts: config.package_timeouts,
             github: config.github,
             legacy: config.legacy,
             update_every: config.update_every,
@@ -943,10 +965,81 @@ fn runner_for(
         })
 }
 
+/// 主源（GitHub Releases）返回传输故障、超时、截断或 403/408/429/5xx 时允许自动回退至官方镜像。
+fn should_fallback_to_mirror(error: &hs_m3u8_core::Error) -> bool {
+    match error {
+        hs_m3u8_core::Error::Cancelled => false,
+        hs_m3u8_core::Error::Incomplete { .. } => true,
+        hs_m3u8_core::Error::Http { kind, .. } => matches!(
+            kind,
+            HttpErrorKind::Timeout
+                | HttpErrorKind::Connect(_)
+                | HttpErrorKind::Transport(_)
+                | HttpErrorKind::Status(403 | 408 | 429 | 500..=599)
+        ),
+        hs_m3u8_core::Error::Segment { cause, .. } => should_fallback_to_mirror(cause),
+        _ => false,
+    }
+}
+
 /// 经核心的文件下载（应用的代理、续传）下载插件包与依赖库。
 struct Downloader {
     engine: Engine,
     proxy: Proxy,
+    /// 仅默认官方仓库插件包启用：`(主索引基准地址, 镜像根地址)`
+    official_mirror: Option<(Url, Url)>,
+    timeouts: Option<Timeouts>,
+}
+
+impl Downloader {
+    async fn fetch_from(
+        &self,
+        url: &Url,
+        request: &FetchRequest<'_>,
+        fast_fail_for_mirror: bool,
+    ) -> Result<(), hs_m3u8_core::Error> {
+        let mut source = Source::new(url.clone());
+        source.http.proxy = self.proxy.clone();
+        if let Some(timeouts) = self.timeouts {
+            source.http.timeouts = timeouts;
+        }
+        if fast_fail_for_mirror {
+            source.http.retry = RetryPolicy {
+                attempts: NonZeroU32::new(1).expect("非零"),
+                base_delay: Duration::from_millis(100),
+                max_delay: Duration::from_millis(100),
+            };
+        }
+        let mut output = FileOutputOptions::new(request.dest.to_path_buf());
+        // 整个名字后加 `.hsdl`：`with_extension` 会截掉版本号里最后一个点之后的部分
+        let mut work_dir = request.dest.as_os_str().to_owned();
+        work_dir.push(".hsdl");
+        output.work_dir = Some(PathBuf::from(work_dir));
+        let mut file = FileRequest::new(source, output);
+        // GitHub、PyPI 的下载经重定向到每次签名不同的地址：以内容的哈希担保，换了地址也续传
+        file.identity = request.sha256.map(|sha256| format!("sha256:{sha256}"));
+        let job = self.engine.start_file(file)?;
+        let control = job.control();
+        let mut watching = control.progress();
+        let waiting = job.wait();
+        tokio::pin!(waiting);
+        let result = loop {
+            tokio::select! {
+                result = &mut waiting => break result,
+                changed = watching.changed() => {
+                    if changed.is_ok() {
+                        let now = watching.borrow_and_update().clone();
+                        (request.progress)(now.bytes, now.total);
+                    }
+                }
+                () = request.cancel.cancelled() => {
+                    control.cancel();
+                    break waiting.await;
+                }
+            }
+        };
+        result.map(|_| ())
+    }
 }
 
 impl Fetch for Downloader {
@@ -959,37 +1052,30 @@ impl Fetch for Downloader {
                     message: error.to_string(),
                 },
             };
-            let mut source = Source::new(request.url.clone());
-            source.http.proxy = self.proxy.clone();
-            let mut output = FileOutputOptions::new(request.dest.to_path_buf());
-            // 整个名字后加 `.hsdl`：`with_extension` 会截掉版本号里最后一个点之后的部分
-            let mut work_dir = request.dest.as_os_str().to_owned();
-            work_dir.push(".hsdl");
-            output.work_dir = Some(PathBuf::from(work_dir));
-            let mut file = FileRequest::new(source, output);
-            // GitHub、PyPI 的下载经重定向到每次签名不同的地址：以内容的哈希担保，换了地址也续传
-            file.identity = request.sha256.map(|sha256| format!("sha256:{sha256}"));
-            let job = self.engine.start_file(file).map_err(failed)?;
-            let control = job.control();
-            let mut watching = control.progress();
-            let waiting = job.wait();
-            tokio::pin!(waiting);
-            let result = loop {
-                tokio::select! {
-                    result = &mut waiting => break result,
-                    changed = watching.changed() => {
-                        if changed.is_ok() {
-                            let now = watching.borrow_and_update().clone();
-                            (request.progress)(now.bytes, now.total);
-                        }
+            let mirror_url =
+                self.official_mirror
+                    .as_ref()
+                    .and_then(|(primary_index, mirror_base)| {
+                        official_plugin_mirror_url(request.url, primary_index, mirror_base)
+                    });
+            match self
+                .fetch_from(request.url, &request, mirror_url.is_some())
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(primary_err) => {
+                    if !request.cancel.is_cancelled()
+                        && should_fallback_to_mirror(&primary_err)
+                        && let Some(mirror_url) = mirror_url
+                    {
+                        return self
+                            .fetch_from(&mirror_url, &request, false)
+                            .await
+                            .map_err(failed);
                     }
-                    () = request.cancel.cancelled() => {
-                        control.cancel();
-                        break waiting.await;
-                    }
+                    Err(failed(primary_err))
                 }
-            };
-            result.map(|_| ()).map_err(failed)
+            }
         })
     }
 }
@@ -1216,33 +1302,76 @@ impl Shared {
         let _ = tx.send(Some(outcome));
     }
 
-    /// 联网拉取并解析校验仓库 `repository` 的索引（优先 `index-v2.json`，仅在 HTTP 404 时回退 `index.json`，不写入缓存）。
+    /// 联网拉取并解析校验仓库 `repository` 的索引（优先 `index-v2.json`，仅在 HTTP 404 时回退 `index.json`，不写入缓存；
+    /// 默认官方仓库在主源超时、重置或 5xx 时自动回退官方边缘缓存镜像）。
     async fn fetch_and_parse_index(
         self: &Arc<Self>,
         repository: &str,
     ) -> Result<Arc<IndexView>, Error> {
         let (primary_url, fallback_url) = self.plugins.index_urls_of(repository)?;
         let proxy = self.settings()?.proxy;
-        let mut source = Source::new(primary_url);
-        source.http.proxy = proxy.clone();
-        source.http.retry = INDEX_RETRY;
-        source.http.timeouts = INDEX_TIMEOUTS;
-        let fetched = match self.engine.fetch(&source, INDEX_LIMIT).await {
-            Ok(fetched) => fetched,
-            Err(hs_m3u8_core::Error::Http {
-                kind: HttpErrorKind::Status(404),
-                ..
-            }) if fallback_url.is_some() => {
-                let mut fallback = Source::new(fallback_url.expect("已判 Some"));
-                fallback.http.proxy = proxy;
-                fallback.http.retry = INDEX_RETRY;
-                fallback.http.timeouts = INDEX_TIMEOUTS;
-                self.engine
-                    .fetch(&fallback, INDEX_LIMIT)
-                    .await
-                    .map_err(|error| Error::PluginIndex(error.to_string()))?
+        let timeouts = self.plugins.index_timeouts;
+        let mirror_urls = if repository.eq_ignore_ascii_case(DEFAULT_REPOSITORY)
+            && self
+                .plugins
+                .repository
+                .eq_ignore_ascii_case(DEFAULT_REPOSITORY)
+            && let Some(mirror_base) = &self.plugins.official_mirror
+            && let Some(mirror_v2) =
+                official_plugin_mirror_url(&primary_url, &self.plugins.index_url, mirror_base)
+        {
+            let mirror_v1 = fallback_url
+                .as_ref()
+                .and_then(|u| official_plugin_mirror_url(u, &self.plugins.index_url, mirror_base));
+            Some((mirror_v2, mirror_v1))
+        } else {
+            None
+        };
+        let fetch_pair = |v2: Url, v1: Option<Url>, retry: RetryPolicy| {
+            let engine = self.engine.clone();
+            let proxy = proxy.clone();
+            async move {
+                let mut source = Source::new(v2);
+                source.http.proxy = proxy.clone();
+                source.http.retry = retry;
+                source.http.timeouts = timeouts;
+                match engine.fetch(&source, INDEX_LIMIT).await {
+                    Ok(fetched) => Ok(fetched),
+                    Err(hs_m3u8_core::Error::Http {
+                        kind: HttpErrorKind::Status(404),
+                        ..
+                    }) if v1.is_some() => {
+                        let mut fallback = Source::new(v1.expect("已判 Some"));
+                        fallback.http.proxy = proxy;
+                        fallback.http.retry = retry;
+                        fallback.http.timeouts = timeouts;
+                        engine.fetch(&fallback, INDEX_LIMIT).await
+                    }
+                    Err(error) => Err(error),
+                }
             }
-            Err(error) => return Err(Error::PluginIndex(error.to_string())),
+        };
+        let primary_retry = if mirror_urls.is_some() {
+            RetryPolicy {
+                attempts: std::num::NonZeroU32::MIN,
+                ..INDEX_RETRY
+            }
+        } else {
+            INDEX_RETRY
+        };
+        let fetched = match fetch_pair(primary_url, fallback_url, primary_retry).await {
+            Ok(fetched) => fetched,
+            Err(primary_err) => {
+                if let Some((mirror_v2, mirror_v1)) = mirror_urls
+                    && should_fallback_to_mirror(&primary_err)
+                {
+                    fetch_pair(mirror_v2, mirror_v1, INDEX_RETRY)
+                        .await
+                        .map_err(|error| Error::PluginIndex(error.to_string()))?
+                } else {
+                    return Err(Error::PluginIndex(primary_err.to_string()));
+                }
+            }
         };
         let expected = repository.to_owned();
         let host = self.plugins.host_compat().clone();
@@ -1820,9 +1949,12 @@ impl Shared {
         } = spec;
         let last = Mutex::new(None);
         let progress = |progress: InstallProgress| self.job_progress(id, job_id, progress, &last);
+        let proxy = self.settings()?.proxy;
         let fetch = Downloader {
             engine: self.engine.clone(),
-            proxy: self.settings()?.proxy,
+            proxy: proxy.clone(),
+            official_mirror: None,
+            timeouts: self.plugins.package_timeouts,
         };
         let (staged, source, commit) = match &from {
             InstallFrom::Repo {
@@ -1860,10 +1992,28 @@ impl Shared {
                     size: release.size,
                     sha256: &release.sha256,
                 };
+                let repo_mirror = (repo.repository.eq_ignore_ascii_case(DEFAULT_REPOSITORY)
+                    && self
+                        .plugins
+                        .repository
+                        .eq_ignore_ascii_case(DEFAULT_REPOSITORY))
+                .then(|| {
+                    self.plugins
+                        .official_mirror
+                        .as_ref()
+                        .map(|m| (self.plugins.index_url.clone(), m.clone()))
+                })
+                .flatten();
+                let repo_fetch = Downloader {
+                    engine: self.engine.clone(),
+                    proxy: proxy.clone(),
+                    official_mirror: repo_mirror,
+                    timeouts: self.plugins.package_timeouts,
+                };
                 let staged = self
                     .plugins
                     .home
-                    .stage(package, &fetch, &progress, cancel)
+                    .stage(package, &repo_fetch, &progress, cancel)
                     .await?;
                 let skip_v1_non_default_claims =
                     view.index.version == 1 && channel != listing.default_channel;
@@ -3308,6 +3458,38 @@ impl Handle {
         self.shared.plugins.can_install_for_task(id)
     }
 
+    /// 任务所关联的插件此刻是否以 `multiplex` 常驻共享进程运行（共享全局代理，不支持单任务指定出口）。
+    pub fn task_uses_multiplex_plugin(&self, task: &crate::Task) -> bool {
+        let plugins = &self.shared.plugins;
+        let registry = lock(&plugins.registry);
+        if let Some(web) = task.spec.web() {
+            return registry
+                .entries
+                .get(&web.plugin)
+                .and_then(|entry| entry.runner.as_ref())
+                .is_some_and(|runner| runner.is_multiplex());
+        }
+        if task.spec.pending().is_some() {
+            if let Ok(ClaimDecision::Plugin(id)) = registry.claims.lookup_sync(&task.spec.url) {
+                return registry
+                    .entries
+                    .get(&id)
+                    .and_then(|entry| entry.runner.as_ref())
+                    .is_some_and(|runner| runner.is_multiplex());
+            }
+            let (installed, _) = registry.claims.matching_plugins_sync(&task.spec.url);
+            return !installed.is_empty()
+                && installed.iter().all(|id| {
+                    registry
+                        .entries
+                        .get(id)
+                        .and_then(|entry| entry.runner.as_ref())
+                        .is_some_and(|runner| runner.is_multiplex())
+                });
+        }
+        false
+    }
+
     /// 网址 `url` 有插件认领、不是 DRM（不起进程）：已启用的插件的认领，或手里已有的各仓库索引里没装的插件的（不为它去
     /// 取索引）。给剪贴板的提示用。
     pub fn is_claimed(&self, url: &Url) -> bool {
@@ -3552,6 +3734,8 @@ impl Shared {
                 let fetch = Downloader {
                     engine: self.engine.clone(),
                     proxy: self.settings()?.proxy,
+                    official_mirror: None,
+                    timeouts: self.plugins.package_timeouts,
                 };
                 let package = Package::Archive { url: &url, path };
                 let staged = self
@@ -3581,6 +3765,8 @@ impl Shared {
                 let fetch = Downloader {
                     engine: self.engine.clone(),
                     proxy: Proxy::Direct,
+                    official_mirror: None,
+                    timeouts: None,
                 };
                 let staged = self
                     .plugins

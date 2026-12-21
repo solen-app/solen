@@ -22,8 +22,8 @@ pub enum Call {
     Act(Act),
     SetHeaders(SetHeaders),
     SetProxy(SetProxy),
+    SetExpectedChecksum(SetExpectedChecksum),
     ReplaceSource(ReplaceSource),
-    ReselectVideo(Id),
     RedownloadUnconfirmed(Id),
     DismissUnconfirmed(Id),
     Reorder(Reorder),
@@ -54,6 +54,7 @@ pub enum Call {
     LogoutPluginAccount(PluginAccountParam),
     BrowserStatus,
     BrowserRegister(BrowserRegister),
+    BrowserClearCookies(BrowserClearCookies),
     Batches,
     GetBatch(Id),
     BatchPaste(BatchPaste),
@@ -81,8 +82,8 @@ impl Call {
             "tasks.act" => Call::Act(read(params)?),
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
             "tasks.setProxy" => Call::SetProxy(read(params)?),
+            "tasks.setExpectedChecksum" => Call::SetExpectedChecksum(read(params)?),
             "tasks.replaceSource" => Call::ReplaceSource(read(params)?),
-            "tasks.reselectVideo" => Call::ReselectVideo(read(params)?),
             "tasks.redownloadUnconfirmed" => Call::RedownloadUnconfirmed(read(params)?),
             "tasks.dismissUnconfirmed" => Call::DismissUnconfirmed(read(params)?),
             "tasks.reorder" => Call::Reorder(read(params)?),
@@ -113,6 +114,7 @@ impl Call {
             "plugins.logout" => Call::LogoutPluginAccount(read(params)?),
             "browser.status" => read::<Nothing>(params).map(|_| Call::BrowserStatus)?,
             "browser.register" => Call::BrowserRegister(read(params)?),
+            "browser.clearCookies" => Call::BrowserClearCookies(read(params)?),
             "batches.list" => read::<Nothing>(params).map(|_| Call::Batches)?,
             "batches.get" => Call::GetBatch(read(params)?),
             "batches.paste" => Call::BatchPaste(read(params)?),
@@ -179,9 +181,14 @@ pub enum Answer {
         variant: Option<usize>,
         /// 可选项里音轨的 `index`；不写时为默认的
         audio: Option<usize>,
+        /// 可选项里字幕轨的 `index`；不写时不下载字幕
+        subtitle: Option<usize>,
+        /// 字幕输出方式：`embed`（内封，默认）、`srt`（外挂 `.srt`）或 `both`（内封 + 外挂 `.srt`）
+        #[serde(default, rename = "subtitleDelivery")]
+        subtitle_delivery: SubtitleDeliveryParam,
         #[serde(default)]
         output: Output,
-        /// 只要音频（原音轨无损提取为 `.m4a`）；不能与 `hls` / `both` 同用
+        /// 只要音频（原音轨无损提取为 `.m4a` 或 `.mka`）；不能与 `hls` / `both` 同用
         #[serde(default, rename = "audioOnly")]
         audio_only: bool,
         folder: Option<PathBuf>,
@@ -189,6 +196,14 @@ pub enum Answer {
     },
     Web {
         choice: usize,
+        /// 可选封装格式覆盖：`original`、`mp4` 或 `mkv`
+        container: Option<WebContainer>,
+        folder: Option<PathBuf>,
+        name: Option<String>,
+    },
+    Paired {
+        #[serde(default)]
+        container: WebContainer,
         folder: Option<PathBuf>,
         name: Option<String>,
     },
@@ -235,6 +250,8 @@ pub enum DuplicateMode {
 pub enum Output {
     #[default]
     Mp4,
+    #[serde(alias = "matroska")]
+    Mkv,
     Hls,
     Both,
 }
@@ -243,8 +260,48 @@ impl From<Output> for OutputKind {
     fn from(output: Output) -> OutputKind {
         match output {
             Output::Mp4 => OutputKind::Mp4,
+            Output::Mkv => OutputKind::Matroska,
             Output::Hls => OutputKind::Hls,
             Output::Both => OutputKind::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleDeliveryParam {
+    #[default]
+    Embed,
+    Srt,
+    Both,
+}
+
+impl From<SubtitleDeliveryParam> for solen_app::SubtitleDelivery {
+    fn from(value: SubtitleDeliveryParam) -> Self {
+        match value {
+            SubtitleDeliveryParam::Embed => Self::Embed,
+            SubtitleDeliveryParam::Srt => Self::SidecarSrt,
+            SubtitleDeliveryParam::Both => Self::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebContainer {
+    Original,
+    #[default]
+    Mp4,
+    #[serde(alias = "matroska")]
+    Mkv,
+}
+
+impl From<WebContainer> for solen_app::web::Container {
+    fn from(value: WebContainer) -> Self {
+        match value {
+            WebContainer::Original => Self::Original,
+            WebContainer::Mp4 => Self::Mp4,
+            WebContainer::Mkv => Self::Matroska,
         }
     }
 }
@@ -265,11 +322,13 @@ pub enum Action {
     Stop,
     Discard,
     Forget,
+    DeleteFiles,
     Seed,
     StopSeeding,
     WriteRecorded,
     SwitchToHls,
     SwitchToMatroska,
+    RequestExtensionCookies,
     Offload,
     OpenPage,
     StartNow,
@@ -318,10 +377,19 @@ pub struct SetHeaders {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExpectedChecksum {
+    pub id: i64,
+    pub expected_checksum: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceSource {
     pub id: i64,
     pub source: ReplaceSourceParam,
+    #[serde(default, rename = "strictFull")]
+    pub strict_full: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -388,6 +456,14 @@ pub struct BrowserRegister {
     /// 指定浏览器（`chrome` / `edge` / `firefox`）；省略或为 null 时为全部已安装浏览器重新注册
     #[serde(default)]
     pub browser: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserClearCookies {
+    /// 指定站点（注册域或精确源）；省略或为 null 时清除当前会话全部内存扩展 Cookie
+    #[serde(default)]
+    pub site: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

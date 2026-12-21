@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Rgba, Subscription, Task};
-use solen_app::TaskId;
+use solen_app::{BatchId, BatchPhase, TaskId};
 use tokio::sync::mpsc;
 use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -40,6 +40,7 @@ const PASTE: &str = "paste";
 const PAUSE: &str = "pause";
 const QUIT: &str = "quit";
 const VIEW: &str = "view-";
+const VIEW_BATCH: &str = "view-batch-";
 
 /// 用户在托盘上点的。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -48,6 +49,8 @@ pub enum Action {
     Open,
     /// 打开主窗口并选中这个任务
     View(TaskId),
+    /// 打开主窗口并选中这个待确认批次
+    ViewBatch(BatchId),
     /// 打开主窗口，用剪贴板里的文字建任务
     Paste,
     /// 暂停所有在准备、运行的任务
@@ -63,12 +66,22 @@ impl Action {
             PASTE => Some(Action::Paste),
             PAUSE => Some(Action::Pause),
             QUIT => Some(Action::Quit),
-            id => id
-                .strip_prefix(VIEW)
-                .and_then(|id| id.parse().ok())
-                .map(|id| Action::View(TaskId(id))),
+            id => {
+                if let Some(rest) = id.strip_prefix(VIEW_BATCH) {
+                    return rest.parse().ok().map(|id| Action::ViewBatch(BatchId(id)));
+                }
+                id.strip_prefix(VIEW)
+                    .and_then(|id| id.parse().ok())
+                    .map(|id| Action::View(TaskId(id)))
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitingTarget {
+    Task(TaskId),
+    Batch(BatchId),
 }
 
 /// 托盘此刻显示的内容；与上次推给系统的相同的部分不再推。
@@ -90,8 +103,8 @@ struct Shown {
 /// 菜单最上面要用户看的；都没有时不显示。
 #[derive(Clone, PartialEq)]
 struct Head {
-    /// 等你处理的任务与要做的事，新的在前
-    waiting: Vec<(TaskId, String)>,
+    /// 等你处理的任务或待确认批次，新的在前
+    waiting: Vec<(WaitingTarget, String)>,
     /// 待看的提示有几条
     notices: usize,
 }
@@ -296,8 +309,22 @@ impl Tray {
             status,
             running: activity.running > 0,
             head: Head {
-                waiting: waiting(read.rows())
-                    .map(|(row, ask)| (row.task.id, entry(&row.task.spec.title, &ask)))
+                waiting: read
+                    .batches()
+                    .iter()
+                    .filter(|batch| batch.phase == BatchPhase::Previewing)
+                    .map(|batch| {
+                        (
+                            WaitingTarget::Batch(batch.id),
+                            entry(&batch.title, tr!("确认批次", "確認批次", "Review batch")),
+                        )
+                    })
+                    .chain(waiting(read.rows()).map(|(row, ask)| {
+                        (
+                            WaitingTarget::Task(row.task.id),
+                            entry(&row.task.spec.title, &ask),
+                        )
+                    }))
                     .collect(),
                 notices: read.notices().len(),
             },
@@ -401,8 +428,11 @@ impl Tray {
             self.head -= 1;
         }
         let mut items: Vec<Box<dyn IsMenuItem>> = Vec::new();
-        for (id, text) in head.waiting.iter().take(WAITING_LISTED) {
-            let id = format!("{VIEW}{}", id.0);
+        for (target, text) in head.waiting.iter().take(WAITING_LISTED) {
+            let id = match target {
+                WaitingTarget::Task(id) => format!("{VIEW}{}", id.0),
+                WaitingTarget::Batch(id) => format!("{VIEW_BATCH}{}", id.0),
+            };
             items.push(Box::new(MenuItem::with_id(id, text, true, None)));
         }
         let more = head.waiting.len().saturating_sub(WAITING_LISTED);

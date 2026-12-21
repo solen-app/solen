@@ -15,6 +15,117 @@ use crate::{AccountWaitTarget, Error};
 /// 默认的插件仓库（`<所有者>/<仓库>`）。
 pub const DEFAULT_REPOSITORY: &str = "solen-app/plugins";
 
+/// 默认官方插件仓库的边缘缓存镜像根地址（须以 `/` 结尾）。
+pub const OFFICIAL_PLUGIN_MIRROR_BASE: &str = "https://solenapp.org/mirror/plugins/";
+
+/// 默认官方插件仓库在 GitHub Releases 上的路径前缀。
+const OFFICIAL_RELEASE_PREFIX: &str = "/solen-app/plugins/releases/download/";
+
+/// 校验官方插件包 Release 标签名是否符合镜像路由白名单（对齐 `solen-site/delivery/plugin-mirror.js`）。
+fn is_valid_mirror_package_tag(tag: &str) -> bool {
+    if tag == "index" || !(5..=200).contains(&tag.len()) {
+        return false;
+    }
+    let bytes = tag.as_bytes();
+    let is_lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let is_alnum = |b: u8| b.is_ascii_alphanumeric();
+    let is_part_12 = |slice: &[u8]| {
+        !slice.is_empty()
+            && is_lower_alnum(slice[0])
+            && slice[1..]
+                .iter()
+                .all(|&b| is_lower_alnum(b) || b == b'_' || b == b'-')
+    };
+    let is_part_3 = |slice: &[u8]| {
+        !slice.is_empty()
+            && is_alnum(slice[0])
+            && slice[1..]
+                .iter()
+                .all(|&b| is_alnum(b) || b == b'.' || b == b'_' || b == b'-')
+    };
+    let dashes: Vec<usize> = bytes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &b)| (b == b'-').then_some(idx))
+        .collect();
+    for (ai, &i) in dashes.iter().enumerate() {
+        if i == 0 || !is_part_12(&bytes[..i]) {
+            continue;
+        }
+        for &j in &dashes[ai + 1..] {
+            if j <= i + 1 || j + 1 >= bytes.len() {
+                continue;
+            }
+            if is_part_12(&bytes[i + 1..j]) && is_part_3(&bytes[j + 1..]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 将默认官方插件仓库（`solen-app/plugins`）的公开索引或插件包地址映射为 `solenapp.org` 边缘缓存镜像地址。
+///
+/// 仅匹配官方仓库白名单路径（公开索引与官方插件包及其 `.minisig` 签名），绝不映射第三方仓库、PyPI 依赖库或任意带查询串的地址。
+pub fn official_plugin_mirror_url(
+    url: &Url,
+    primary_index: &Url,
+    mirror_base: &Url,
+) -> Option<Url> {
+    if url.as_str().starts_with(mirror_base.as_str())
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let path = url.path();
+    if path.contains('%') || path.contains("..") || path.contains('\\') || path.contains("//") {
+        return None;
+    }
+    let same_origin_as_primary = url.scheme() == primary_index.scheme()
+        && url.host_str() == primary_index.host_str()
+        && url.port_or_known_default() == primary_index.port_or_known_default();
+    let is_github_official =
+        url.scheme() == "https" && url.host_str() == Some("github.com") && url.port().is_none();
+
+    if (is_github_official || same_origin_as_primary)
+        && let Some(rest) = path.strip_prefix(OFFICIAL_RELEASE_PREFIX)
+    {
+        if matches!(
+            rest,
+            "index/index-v2.json"
+                | "index/index.json"
+                | "index/index-v2.json.minisig"
+                | "index/index.json.minisig"
+        ) {
+            return mirror_base.join(rest).ok();
+        }
+        if let Some((tag, asset)) = rest.split_once('/')
+            && !asset.contains('/')
+            && is_valid_mirror_package_tag(tag)
+            && (asset == format!("{tag}.zip") || asset == format!("{tag}.zip.minisig"))
+        {
+            return mirror_base.join(&format!("{tag}/{asset}")).ok();
+        }
+        return None;
+    }
+
+    if same_origin_as_primary {
+        let primary_dir = primary_index
+            .path()
+            .rsplit_once('/')
+            .map(|(prefix, _)| prefix)
+            .unwrap_or("");
+        if let Some((dir, file)) = path.rsplit_once('/')
+            && dir == primary_dir
+            && matches!(file, "index-v2.json" | "index.json")
+        {
+            return mirror_base.join(&format!("index/{file}")).ok();
+        }
+    }
+    None
+}
+
 /// 一个已配置的插件仓库（内置默认仓库或用户添加的第三方仓库）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginRepo {

@@ -1085,6 +1085,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
             Answer::Hls {
                 preference: Preference::default(),
                 output: OutputKind::Mp4,
+                subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: false,
                 folder: PathBuf::from("out"),
             },
@@ -1109,6 +1110,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
     let stale = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Mp4,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: folder.clone(),
     };
@@ -1139,6 +1141,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
             ..Preference::default()
         },
         output: OutputKind::Hls,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: folder.clone(),
     };
@@ -1257,6 +1260,7 @@ fn single_resolution_still_offers_independent_audio_tracks() {
         let answer = Answer::Hls {
             preference: solen_app::track_preference(&probe, None, Some(track.index)).unwrap(),
             output: OutputKind::Mp4,
+            subtitles: solen_app::SubtitleDelivery::default(),
             audio_only: false,
             folder: dir.join("out"),
         };
@@ -1368,6 +1372,7 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
     let answer = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Both,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: elsewhere.clone(),
     };
@@ -1378,6 +1383,18 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
     assert_eq!(preview.suffix, ".mp4");
     assert_eq!(preview.path, elsewhere.join("课程.mp4"));
     assert_eq!(preview.secondary, Some(elsewhere.join("课程")));
+    assert_eq!(preview.entries, solen_app::OutputEntries::Both);
+    let local = Answer::Hls {
+        preference: Preference::default(),
+        output: OutputKind::Hls,
+        subtitles: solen_app::SubtitleDelivery::default(),
+        audio_only: false,
+        folder: elsewhere.clone(),
+    };
+    assert_eq!(
+        service.preview_output(hls, &local, None).unwrap().entries,
+        solen_app::OutputEntries::Directory
+    );
     service
         .choose_named(hls, answer, "课程".to_owned())
         .unwrap();
@@ -1446,6 +1463,7 @@ fn hls_duplicate_prompt_matches_preview_for_related_outputs() {
         let answer = Answer::Hls {
             preference: Preference::default(),
             output: OutputKind::Mp4,
+            subtitles: solen_app::SubtitleDelivery::default(),
             audio_only,
             folder: folder.clone(),
         };
@@ -1720,6 +1738,7 @@ fn dash_vod_and_live_download_and_finish() {
                     ..Preference::default()
                 },
                 output: OutputKind::Mp4,
+                subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: false,
                 folder: folder.clone(),
             },
@@ -1857,6 +1876,7 @@ fn quality_limit_auto_picks_within_limit_and_falls_back_to_lowest_when_exceeded(
                 Answer::Hls {
                     preference: Preference::default(),
                     output: bad,
+                    subtitles: solen_app::SubtitleDelivery::default(),
                     audio_only: true,
                     folder: folder.clone(),
                 },
@@ -1872,6 +1892,7 @@ fn quality_limit_auto_picks_within_limit_and_falls_back_to_lowest_when_exceeded(
             Answer::Hls {
                 preference: Preference::default(),
                 output: OutputKind::Mp4,
+                subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: true,
                 folder: folder.clone(),
             },
@@ -1921,6 +1942,7 @@ fn audio_only_task_resumes_across_restart_and_rejects_switch_to_hls() {
                 Answer::Hls {
                     preference: Preference::default(),
                     output: OutputKind::Mp4,
+                    subtitles: solen_app::SubtitleDelivery::default(),
                     audio_only: true,
                     folder: folder.clone(),
                 },
@@ -1984,4 +2006,126 @@ fn audio_only_task_resumes_across_restart_and_rejects_switch_to_hls() {
         Status::Done
     );
     assert!(folder.join("index.mp4").is_file());
+}
+
+#[test]
+fn failed_task_immediate_resume_never_hits_running_race() {
+    let rt = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let server = rt.block_on(Server::start(true));
+    let (service, mut events) = service(&dir.path().join("tasks.sqlite"));
+    let url = server.base.join("missing.bin").unwrap();
+    let folder = dir.path().join("out");
+    let id = paste(&rt, &service, url.as_str(), &folder).id;
+
+    for round in 0..25 {
+        let status = rt.block_on(ended(&mut events, id, |_| {}));
+        assert!(
+            matches!(status, Status::Failed(_)),
+            "round {round}: expected Failed, got {status:?}"
+        );
+        // 收到 Failed 结束事件瞬间立即 resume，不得命中 Error::Running(id)
+        service
+            .resume(id)
+            .unwrap_or_else(|err| panic!("round {round}: immediate resume failed: {err:?}"));
+    }
+    let final_status = rt.block_on(ended(&mut events, id, |_| {}));
+    assert!(matches!(final_status, Status::Failed(_)));
+}
+
+#[test]
+fn desktop_defaults_auto_start_unambiguous_and_pause_ambiguous() {
+    let dir = test_dir("desktop-auto-start");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(true));
+    let store = Store::open_for_desktop(&dir.join("tasks.sqlite")).unwrap();
+    let (service, mut events) = Service::new(
+        store,
+        NonZeroUsize::new(4).unwrap(),
+        solen_app::TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        solen_app::PluginConfig::without_plugins(dir.join("plugins")),
+    )
+    .unwrap();
+    let folder = dir.join("out");
+
+    // 1. 无歧义单文件直链：零点击直达 Done
+    let direct_id = paste(
+        &rt,
+        &service,
+        server.base.join("report.pdf").unwrap().as_str(),
+        &folder,
+    )
+    .id;
+    assert_eq!(
+        rt.block_on(ended(&mut events, direct_id, |_| {})),
+        Status::Done
+    );
+    assert!(folder.join("report.pdf").is_file());
+
+    // 2. 重名文件冲突：桌面默认 DuplicatePolicy::Ask，必须停在 Waiting(Ask::Duplicate)
+    let dup_id = paste(
+        &rt,
+        &service,
+        server.base.join("report.pdf").unwrap().as_str(),
+        &folder,
+    )
+    .id;
+    let Offer::Duplicate(_) = rt.block_on(asked(&mut events, dup_id)) else {
+        panic!("桌面端默认策略下同名文件应停在 Duplicate 询问");
+    };
+    rt.block_on(service.discard(dup_id)).unwrap().unwrap();
+
+    // 3. 浏览器扩展接管幂等 GET 单文件：零点击直达 Done
+    let ext_task = rt
+        .block_on(service.add_from_browser(
+            solen_app::BrowserSubmission {
+                browser: solen_app::BrowserKind::Chrome,
+                url: server.base.join("report.pdf").unwrap(),
+                headers: Vec::new(),
+                folder: folder.join("ext"),
+                source_page: None,
+                filename: Some("from-ext.pdf".to_owned()),
+                auto_categorize: true,
+                incognito: false,
+            },
+            1,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(ended(&mut events, ext_task.id, |_| {})),
+        Status::Done
+    );
+    assert!(folder.join("ext").join("from-ext.pdf").is_file());
+
+    // 4. 单正片多分辨率 HLS（默认 1080p 上限唯一命中偏好）：零点击直达 Done
+    let hls_id = paste(
+        &rt,
+        &service,
+        server.base.join("master.m3u8").unwrap().as_str(),
+        &folder,
+    )
+    .id;
+    assert_eq!(
+        rt.block_on(ended(&mut events, hls_id, |_| {})),
+        Status::Done
+    );
+
+    // 5. 多独立语言音轨 HLS（存在语言歧义）：必须停在 Waiting(Ask::Quality)
+    let bilingual_id = paste(
+        &rt,
+        &service,
+        server.base.join("bilingual.m3u8").unwrap().as_str(),
+        &folder,
+    )
+    .id;
+    let Offer::Quality(_) = rt.block_on(asked(&mut events, bilingual_id)) else {
+        panic!("多独立语言音轨应停下等待用户选择");
+    };
+    rt.block_on(service.discard(bilingual_id)).unwrap().unwrap();
+
+    service.close().unwrap();
 }

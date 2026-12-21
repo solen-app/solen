@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use hs_m3u8_core::Probe;
 use hs_m3u8_core::hls::Preference;
-use solen_app::{Answer, Offer, OutputKind, Recognized, StreamOption};
+use solen_app::web::Container;
+use solen_app::{Answer, Offer, OutputKind, Recognized, StreamOption, SubtitleDelivery};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderSource {
@@ -25,9 +26,15 @@ pub struct Picks {
     pub tier: usize,
     /// 选片时为独立音轨的下标，None 表示不合并。HLS：选中的音频在 `MasterInfo::audio` 里的下标；None 为来源的默认
     pub audio: Option<usize>,
+    /// HLS：选中的字幕在 `MasterInfo::subtitles` 里的下标；None 为不下载字幕
+    pub subtitle: Option<usize>,
+    /// HLS：字幕输出方式（内封 / 外挂 `.srt` / 内封 + 外挂 `.srt`）
+    pub subtitle_delivery: SubtitleDelivery,
     pub output: OutputKind,
-    /// HLS / DASH：仅提取原音轨（`.m4a`）；为真时 `output` 恒为 [`OutputKind::Mp4`]
+    /// HLS / DASH：仅提取原音轨（`.m4a` 或 `.mka`）；为真时 `output` 为 [`OutputKind::Mp4`] 或 [`OutputKind::Matroska`]
     pub audio_only: bool,
+    /// 网页视频 / 配对流：用户显式选择的封装格式覆盖（`None` 跟随所选画质默认容器）
+    pub web_container: Option<Container>,
     /// 种子：与 `TorrentInfo::files` 一一对应，要下
     pub wanted: Vec<bool>,
     /// 种子：交给 PikPak 云离线（整个种子），而不是本机 BT
@@ -42,9 +49,12 @@ pub struct Picks {
 pub enum Pick {
     Tier(usize),
     Audio(usize),
+    Subtitle(Option<usize>),
+    SubtitleDelivery(SubtitleDelivery),
     Sound(Option<usize>),
     Output(OutputKind),
-    AudioOnly,
+    AudioOnly(OutputKind),
+    WebContainer(Container),
     /// 勾上或去掉种子里第几个文件（在 `TorrentInfo::files` 里的位置）
     File(usize),
     /// 全选（true）或全不选
@@ -94,8 +104,14 @@ impl Picks {
                 Offer::Streams(s) => s.get(tier).and_then(|v| v.paired_audio),
                 _ => None,
             },
+            subtitle: None,
+            subtitle_delivery: SubtitleDelivery::default(),
             output: OutputKind::Mp4,
             audio_only: false,
+            web_container: match offer {
+                Offer::Confirm(Recognized::Paired { .. }) => Some(Container::Mp4),
+                _ => None,
+            },
             wanted,
             cloud: false,
             folder,
@@ -113,14 +129,25 @@ impl Picks {
                     self.audio = streams[tier].paired_audio;
                 }
                 self.tier = tier;
-                // 换了变体、音频组跟着换了时回到来源默认的音频
+                // 换了变体、音频组或字幕组跟着换了时回到默认
                 if let Offer::Quality(probe) = offer
                     && let Some(master) = &probe.master
-                    && let Some(audio) = self.audio
-                    && Some(&master.audio[audio].group)
-                        != master.variants[tier].audio_group.as_ref()
                 {
-                    self.audio = None;
+                    if let Some(audio) = self.audio
+                        && Some(&master.audio[audio].group)
+                            != master.variants[tier].audio_group.as_ref()
+                    {
+                        self.audio = None;
+                    }
+                    if let Some(sub) = self.subtitle
+                        && Some(&master.subtitles[sub].group)
+                            != master.variants[tier].subtitle_group.as_ref()
+                    {
+                        self.subtitle = None;
+                    }
+                }
+                if matches!(offer, Offer::WebQuality(_)) {
+                    self.web_container = None;
                 }
             }
             Pick::Sound(audio) => {
@@ -145,13 +172,42 @@ impl Picks {
                     self.audio = Some(audio);
                 }
             }
+            Pick::Subtitle(sub) => {
+                if let Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) = offer {
+                    match sub {
+                        None => self.subtitle = None,
+                        Some(index) => {
+                            if let Some(master) = &probe.master
+                                && master.subtitles.get(index).is_some_and(|s| {
+                                    matches!(s.support, solen_app::SubtitleSupport::Supported)
+                                })
+                            {
+                                self.subtitle = Some(index);
+                            }
+                        }
+                    }
+                }
+            }
+            Pick::SubtitleDelivery(delivery) => {
+                self.subtitle_delivery = delivery;
+            }
             Pick::Output(output) => {
                 self.output = output;
                 self.audio_only = false;
+                if output == OutputKind::Hls {
+                    self.subtitle_delivery = SubtitleDelivery::Embed;
+                }
             }
-            Pick::AudioOnly => {
-                self.output = OutputKind::Mp4;
+            Pick::AudioOnly(container) => {
+                self.output = if container == OutputKind::Matroska {
+                    OutputKind::Matroska
+                } else {
+                    OutputKind::Mp4
+                };
                 self.audio_only = true;
+            }
+            Pick::WebContainer(container) => {
+                self.web_container = Some(container);
             }
             Pick::File(at) => {
                 if let Some(wanted) = self.wanted.get_mut(at) {
@@ -200,11 +256,17 @@ impl Picks {
             Offer::Quality(probe) => Answer::Hls {
                 preference: self.preference(probe)?,
                 output: self.output,
+                subtitles: if self.output == OutputKind::Hls {
+                    SubtitleDelivery::Embed
+                } else {
+                    self.subtitle_delivery
+                },
                 audio_only: self.audio_only,
                 folder,
             },
             Offer::WebQuality(_) => Answer::Web {
                 choice: self.tier,
+                container: self.web_container,
                 folder,
             },
             Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)) => {
@@ -224,12 +286,19 @@ impl Picks {
                 }
                 Answer::Files { wanted, folder }
             }
-            Offer::Confirm(Recognized::File(_) | Recognized::Paired { .. }) => {
-                Answer::File { folder }
-            }
+            Offer::Confirm(Recognized::File(_)) => Answer::File { folder },
+            Offer::Confirm(Recognized::Paired { .. }) => Answer::Paired {
+                container: self.web_container.unwrap_or(Container::Mp4),
+                folder,
+            },
             Offer::Confirm(Recognized::Hls(probe)) => Answer::Hls {
                 preference: self.preference(probe)?,
                 output: self.output,
+                subtitles: if self.output == OutputKind::Hls {
+                    SubtitleDelivery::Embed
+                } else {
+                    self.subtitle_delivery
+                },
                 audio_only: self.audio_only,
                 folder,
             },
@@ -258,9 +327,14 @@ impl Picks {
         })
     }
 
-    /// HLS 的选轨：有主播放列表时按身份选中的变体与音频，否则来源本身。
+    /// HLS 的选轨：有主播放列表时按身份选中的变体、音频与可选字幕，否则来源本身。
     fn preference(&self, probe: &Probe) -> Result<Preference, &'static str> {
-        solen_app::track_preference(probe, probe.master.as_ref().map(|_| self.tier), self.audio)
+        solen_app::track_preference_with_subtitle(
+            probe,
+            probe.master.as_ref().map(|_| self.tier),
+            self.audio,
+            self.subtitle,
+        )
     }
 }
 
@@ -394,6 +468,7 @@ mod tests {
             path: path.to_owned(),
             size: 10,
             wanted: true,
+            shares_previous_piece: false,
         };
         let offer = Offer::Files {
             info: Box::new(TorrentInfo {
@@ -442,7 +517,7 @@ mod tests {
         assert_eq!(picks.output, solen_app::OutputKind::Hls);
         assert!(!picks.audio_only);
 
-        picks.apply(Pick::AudioOnly, &offer);
+        picks.apply(Pick::AudioOnly(solen_app::OutputKind::Mp4), &offer);
         assert_eq!(picks.output, solen_app::OutputKind::Mp4);
         assert!(picks.audio_only);
         assert!(matches!(
@@ -453,6 +528,10 @@ mod tests {
                 ..
             })
         ));
+
+        picks.apply(Pick::AudioOnly(solen_app::OutputKind::Matroska), &offer);
+        assert_eq!(picks.output, solen_app::OutputKind::Matroska);
+        assert!(picks.audio_only);
 
         picks.apply(Pick::Output(solen_app::OutputKind::Both), &offer);
         assert_eq!(picks.output, solen_app::OutputKind::Both);
@@ -466,6 +545,7 @@ mod tests {
             path: path.to_owned(),
             size,
             wanted: true,
+            shares_previous_piece: false,
         };
         let offer = Offer::Files {
             info: Box::new(TorrentInfo {

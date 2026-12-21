@@ -34,8 +34,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.choose` | `id`，`answer` | |
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
-| `tasks.replaceSource` | `id`，`source`：`{ kind: "source-page" }` \| `{ kind: "plugin" }` \| `{ kind: "paste", text }` | `{ outcome: "resumed" \| "opening-page" \| "unconfirmed", unconfirmedSource? }` |
-| `tasks.reselectVideo` | id | 返回新任务的编号 { id }。本次会话的非私密候选可直接重选，缓存已清除时打开来源页。另存时自动编号。 |
+| `tasks.setExpectedChecksum` | `id`，`expectedChecksum`（如 `"sha256:…"` / `"md5:…"`，传 `null` 清除） | |
+| `tasks.replaceSource` | `id`，`source`：`{ kind: "source-page" }` \| `{ kind: "plugin" }` \| `{ kind: "paste", text }`，`strictFull?` | `{ outcome: "resumed" \| "opening-page" \| "unconfirmed", unconfirmedSource? }` |
 | `tasks.redownloadUnconfirmed` | `id` | `{ id }`：保持原任务已下数据不动，自动编号另存新建的任务编号 |
 | `tasks.dismissUnconfirmed` | `id` | 清除未确认换源状态，返回 `{}` |
 | `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |
@@ -65,8 +65,9 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugins.setSite` | `host`，`plugin` | |
 | `plugins.setDefaultAccount` | `id`，`accountId` | 将已登录账号设为该插件的默认账号（仅作用于此后新打开的 `browse` 与新建未绑定任务） |
 | `plugins.logout` | `id`，`accountId` | 退出登录并清除该账号的本地会话目录（正在使用该账号的任务停入 `account-required` 并清零未核验暂存进度） |
-| `browser.status` | | `{ minExtensionVersion, browsers }`：已安装浏览器的 Native Messaging 注册与扩展连接状态 |
-| `browser.register` | `browser?`（`chrome` \| `edge` \| `firefox`，省略则全部重新注册） | `{ minExtensionVersion, browsers }` |
+| `browser.status` | | `{ minExtensionVersion, authorizedMemorySites, browsers }`：已安装浏览器的 Native Messaging 注册与扩展连接状态（含 `protocolVersion` / `siteCookies`）及当前会话内存登录站点 |
+| `browser.register` | `browser?`（`chrome` \| `edge` \| `firefox`，省略则全部重新注册） | `{ minExtensionVersion, authorizedMemorySites, browsers }` |
+| `browser.clearCookies` | `site?`（省略则清除全部会话内存扩展 Cookie） | `{ minExtensionVersion, authorizedMemorySites, browsers }` |
 | `batches.list` | | `{ batches }`：全部批次（预览中与已开始） |
 | `batches.get` | `id` | `{ batch }` |
 | `batches.paste` | `text`，`title?`，`folder?`，`previewMixed?` | 默认按有效链接数分流，≤ 1 条时为 `{ kind: "single", lines }`，≥ 2 条时进入批量预览 `{ kind: "batch", batch }` |
@@ -92,7 +93,7 @@ solen --control-port 0    # 0 为由系统分配端口
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
 
-`action`：`pause`、`resume`、`start-now`（排队中的任务绕过并发上限立即开始）、`move-to-front`（移到队列最前）、`reannounce`（刷新正在下载或做种的 BT 任务的节点，遵守 tracker `min_interval`）、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
+`action`：`pause`、`resume`、`start-now`（排队中的任务绕过并发上限立即开始）、`move-to-front`（移到队列最前）、`reannounce`（刷新正在下载或做种的 BT 任务的节点，遵守 tracker `min_interval`）、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除，保留本地文件）、`delete-files`（已完成任务连同受管输出文件与关联外挂 `.srt` 字幕一起删除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`（HLS/DASH 或网页视频无损改存为 MKV/MKA，保留任务目录零网络重下）、`request-extension-cookies`（向已连接浏览器扩展请求当前任务站点的普通窗口授权 Cookie）、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume`（直播用 `write-recorded`）继续。
 
 `open-page` 用于因网站要求登录而失败（`status.reason` 为 `web-login`）的网页视频任务：应用打开网页显示给用户，任务的 `status` 不变，网页排队与打开由 `task.stage` 报来；用户登录后用 `tasks.choose` 回答 `{ kind: "logged-in" }`，任务带上网页中的 Cookie 继续，回答 `{ kind: "skip-login" }` 或用 `pause` 则关闭网页、任务不变。网页关闭时 `task.stage` 为 `null`。
 
@@ -102,10 +103,10 @@ solen --control-port 0    # 0 为由系统分配端口
 
 | `offer.kind` | `answer` |
 |---|---|
-| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output?: "mp4" \| "hls" \| "both", audioOnly?, folder?, name? }` |
-| `web-quality` | `{ kind: "web", choice, folder?, name? }`：`choices` 的下标 |
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, subtitle?, subtitleDelivery?: "embed" \| "srt" \| "both", output?: "mp4" \| "mkv" \| "hls" \| "both", audioOnly?, folder?, name? }` |
+| `web-quality` | `{ kind: "web", choice, container?: "original" \| "mp4" \| "mkv", folder?, name? }`：`choices` 的下标 |
 | `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder?, name? }` |
-| `confirm`（有 `file`） | `{ kind: "file", folder?, name? }` |
+| `confirm`（有 `file`） | `{ kind: "file", folder?, name? }`；配对合并流另支持 `{ kind: "paired", container?: "mp4" \| "mkv", folder?, name? }` |
 | `streams` | `{ kind: "stream", index }`、`{ kind: "open-page" }` 或 `{ kind: "find-plugin" }` |
 | `browsing` | `{ kind: "found" }` |
 | `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，已有候选时返回选片，否则在应用的网页中找视频流 |
@@ -120,11 +121,11 @@ solen --control-port 0    # 0 为由系统分配端口
 
 `find-plugin` 查询来源页的插件，安装与登录仍需单独回答。`web-quality` 也可回答 `open-page`。补充来源时 `found` 将结果追加到原任务，按列表下标明确选用。在浏览、账号授权、画质或下载确认阶段有原候选时可回答 `back-to-streams`。普通窗口交接的待选任务重启后重新探测勾选的视频。私密窗口的候选仅在本次运行中有效，重启后返回不可选项，`reason` 为 `private-expired`。
 
-`variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。
+`variant`、`audio` 与 `subtitle` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）、默认音轨与不下载字幕；`subtitleDelivery` 控制单条基础字幕输出方式（`embed` 内封、`srt` 外挂 `.srt`、`both` 两者，仅本地 HLS 不支持外挂 `.srt`）；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a` 或 `.mka`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨与字幕须属于所选画质的对应组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`、`allowedContainers` 与 `mp4IncompatibleReason`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频，`result.media` 记录实际产出的封装格式、视频/音频/字幕轨道状态、未保留项与关联外挂字幕路径。
 
 文件、播放列表、网页和种子任务可在确认时用 `folder` 指定本次保存的绝对目录，省略时沿用添加任务时的目录与分目录设置。`name` 是文件主名或多文件种子的根目录名，最长 200 字节，不能包含路径。输出扩展名由来源和所选格式决定，也可在名称中带上相同的后缀。重名仍按设置处理。例如 `{"kind":"file","name":"讲义","folder":"/tmp/course"}` 会将 PDF 保存为 `/tmp/course/讲义.pdf`。
 
-桌面应用首次建库默认开启开始前确认，已有设置保持不变。需要自动开始的客户端可通过 `settings.set` 显式设置 `{"confirmBeforeStart":false}`。单档播放列表有多个独立音轨时也会停在 `quality`。
+桌面应用（`Store::open_for_desktop`）首次建库默认开启无歧义自动开始（`confirmBeforeStart: false`、默认画质上限 `1080`、重名策略 `ask`），升级保留已有设置；库入口 `Store::open` 维持 `confirmBeforeStart: true`。客户端可通过 `settings.set` 随时切换 `confirmBeforeStart`。单档播放列表有多个独立音轨时也会停在 `quality`。
 
 ## 通知
 
@@ -140,7 +141,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `settings.changed` | 用 `settings.get` 取新的 |
 | `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
 | `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
-| `browser.changed` | 浏览器扩展注册状态或最近连接状态变了，用 `browser.status` 取新的 |
+| `browser.changed` | 浏览器扩展注册状态、最近连接状态或会话内存站点 Cookie 变了，用 `browser.status` 取新的 |
+| `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |
 | `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
 | `batch.removed` | `id`：批次被放弃或其全部子任务均已移除 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |

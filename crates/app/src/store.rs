@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 28] = [
+const MIGRATIONS: [Migration; 29] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -59,7 +59,21 @@ const MIGRATIONS: [Migration; 28] = [
     add_video_reselection,
     add_private_headers,
     add_page_tracks,
+    add_hls_mkv_subtitles_and_media_summary,
 ];
+
+/// 第 29 版：支持 HLS / DASH 输出 MKV 容器、单条基础字幕交付方式与完成详情页媒体轨道明细（含关联外挂字幕路径）。
+fn add_hls_mkv_subtitles_and_media_summary(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN hls_container TEXT NOT NULL DEFAULT 'mp4'
+             CHECK (hls_container IN ('mp4', 'matroska'));
+         ALTER TABLE task ADD COLUMN hls_subtitles TEXT NOT NULL DEFAULT 'embed'
+             CHECK (hls_subtitles IN ('embed', 'srt', 'both'));
+         ALTER TABLE task ADD COLUMN media_summary TEXT
+             CHECK (media_summary IS NULL OR (json_valid(media_summary) AND json_type(media_summary) = 'object'));",
+    )?;
+    Ok(())
+}
 
 /// 第 28 版：只有已选定的分轨需要在续传时重用。私密任务的分轨仅在内存中。
 fn add_page_tracks(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -113,30 +127,6 @@ pub(crate) fn page_tracks(
         serde_json::from_str(&data).map_err(|_| Error::Corrupt("音视频分轨信息无效".into()))
     })
     .transpose()
-}
-pub(crate) fn private_task(tx: &Transaction<'_>, id: TaskId) -> Result<bool, Error> {
-    Ok(tx.query_row(
-        "SELECT private_headers FROM task WHERE id=?1",
-        [id.0],
-        |row| row.get(0),
-    )?)
-}
-pub(crate) fn mark_video_copy(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
-    if tx.execute(
-        "UPDATE task SET video_copy=1, reselect_video=1 WHERE id=?1",
-        [id.0],
-    )? != 1
-    {
-        return Err(Error::NotFound(id));
-    }
-    Ok(())
-}
-pub(crate) fn video_copy(tx: &Transaction<'_>, id: TaskId) -> Result<bool, Error> {
-    Ok(
-        tx.query_row("SELECT video_copy FROM task WHERE id=?1", [id.0], |row| {
-            row.get(0)
-        })?,
-    )
 }
 
 /// 第 27 版：待选视频在定稿后不再保留，私密任务的请求头限制仍须跨重启生效。
@@ -1602,21 +1592,108 @@ pub struct Store {
     _lock: Option<LockFile>,
 }
 
+/// 跨版本写迁移前在同目录最多滚动保留多少个旧结构版本备份（`tasks.sqlite.bak-v<旧版>`）。
+const MAX_MIGRATION_BACKUPS: usize = 2;
+
+/// 构造 `db_path` 对应旧结构版本 `version` 的备份路径（`<文件名>.bak-v<version>`）。
+fn backup_file_path(db_path: &Path, version: usize) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(format!(".bak-v{version}"));
+    PathBuf::from(name)
+}
+
+/// 扫描 `db_path` 同目录下所有符合 `<文件名>.bak-v<正整数>` 的迁移备份，按版本号降序返回。
+fn list_migration_backups(db_path: &Path) -> Vec<(usize, PathBuf)> {
+    let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let Some(base) = db_path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{base}.bak-v");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(usize, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok().is_some_and(|ft| ft.is_file()) {
+                return None;
+            }
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            let rest = text.strip_prefix(&prefix)?;
+            if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let ver = rest.parse::<usize>().ok().filter(|&v| v > 0)?;
+            Some((ver, entry.path()))
+        })
+        .collect();
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found
+}
+
+/// 在开启任何写迁移事务之前，使用 SQLite 原生 `VACUUM INTO` 将当前库原子备份到 `<db_path>.bak-v<version>`。
+/// 备份文件收紧为仅当前用户可读写并 `sync_all` 后再原子落位；任何失败均清理半成品 `.tmp` 并中止迁移。
+fn backup_before_migration(
+    conn: &Connection,
+    db_path: &Path,
+    version: usize,
+) -> Result<PathBuf, Error> {
+    let bak_path = backup_file_path(db_path, version);
+    let mut tmp_name = bak_path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_name);
+    if tmp_path.exists() {
+        std::fs::remove_file(&tmp_path).map_err(io(crate::IoAction::Delete, &tmp_path))?;
+    }
+    let tmp_str = tmp_path.to_str().ok_or_else(|| {
+        Error::InvalidInput(format!("备份路径不是有效 UTF-8：{}", tmp_path.display()))
+    })?;
+    let write_res: Result<(), Error> = (|| {
+        conn.execute("VACUUM INTO ?1", [tmp_str])?;
+        restrict_to_owner(&tmp_path)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)
+            .and_then(|f| f.sync_all())
+            .map_err(io(crate::IoAction::Create, &tmp_path))?;
+        std::fs::rename(&tmp_path, &bak_path).map_err(io(crate::IoAction::Create, &bak_path))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(bak_path)
+}
+
+/// 迁移提交成功后，滚动清理超出 `keep` 个槽位的更旧 `.bak-v*` 备份文件。
+fn prune_old_backups(db_path: &Path, keep: usize) {
+    for (_, old_path) in list_migration_backups(db_path).into_iter().skip(keep) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
 impl Store {
     /// 打开（不存在时新建）`path` 处的存储并迁移到当前版本；所在目录不存在时创建。Unix 上文件只有本人可读写：
-    /// 里面明文存着请求头。版本比本应用认识的新时报 [`Error::Corrupt`]（用新版本的应用打开过）。同一份存储同时只能
+    /// 里面明文存着请求头。版本比本应用认识的新时报 [`Error::NewerSchema`]（用新版本的应用打开过）。同一份存储同时只能
     /// 被一个进程打开：先对同目录的 `<文件名>.lock` 加排他锁，已被别的进程锁着时报 [`Error::InUse`]；锁随存储释放，
     /// 进程退出时由系统释放。
     pub fn open(path: &Path) -> Result<Store, Error> {
-        Self::open_with_confirmation(path, false)
+        Self::open_with_desktop_defaults(path, false)
     }
 
-    /// 与 [`Store::open`] 相同，首次建库时默认开启开始前确认。已保存的设置保持不变。
+    /// 与 [`Store::open`] 相同，首次建库时初始化桌面端默认策略：无歧义任务默认直接开始（`confirm_before_start = false`）、
+    /// 默认画质上限 `1080p`（单正片多档位视频唯一命中上限自动开下，全超限时回退最低档）以及重名询问（`DuplicatePolicy::Ask`）。
+    /// 已保存的旧库设置保持不变。
     pub fn open_for_desktop(path: &Path) -> Result<Store, Error> {
-        Self::open_with_confirmation(path, true)
+        Self::open_with_desktop_defaults(path, true)
     }
 
-    fn open_with_confirmation(path: &Path, confirm: bool) -> Result<Store, Error> {
+    fn open_with_desktop_defaults(path: &Path, desktop_defaults: bool) -> Result<Store, Error> {
         let parent_dir = path.parent().filter(|d| !d.as_os_str().is_empty());
         if let Some(dir) = parent_dir {
             std::fs::create_dir_all(dir).map_err(io(crate::IoAction::Create, dir))?;
@@ -1649,7 +1726,7 @@ impl Store {
             path: Some(path.to_path_buf()),
             _lock: Some(lock),
         };
-        store.migrate(confirm)?;
+        store.migrate(desktop_defaults)?;
         Ok(store)
     }
 
@@ -1675,28 +1752,60 @@ impl Store {
         Ok(self.conn.transaction()?)
     }
 
-    fn migrate(&mut self, confirm: bool) -> Result<(), Error> {
+    fn migrate(&mut self, desktop_defaults: bool) -> Result<(), Error> {
+        self.migrate_with(&MIGRATIONS, desktop_defaults)
+    }
+
+    fn migrate_with(
+        &mut self,
+        migrations: &[Migration],
+        desktop_defaults: bool,
+    ) -> Result<(), Error> {
+        let raw_version: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let version = usize::try_from(raw_version)
+            .map_err(|_| Error::Corrupt(format!("表结构版本 {raw_version} 不是非负数")))?;
+        if version > migrations.len() {
+            let restore_backup = self.path.as_deref().and_then(|db_path| {
+                list_migration_backups(db_path)
+                    .into_iter()
+                    .find(|(v, _)| *v <= migrations.len())
+                    .map(|(_, path)| path)
+            });
+            return Err(Error::NewerSchema {
+                found: version,
+                supported: migrations.len(),
+                path: self.path.clone(),
+                restore_backup,
+            });
+        }
+        let upgrading_existing = version > 0 && version < migrations.len();
+        if upgrading_existing && let Some(db_path) = self.path.as_deref() {
+            backup_before_migration(&self.conn, db_path, version)?;
+        }
         let tx = self.conn.transaction()?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let version = usize::try_from(version)
-            .map_err(|_| Error::Corrupt(format!("表结构版本 {version} 不是非负数")))?;
-        if version > MIGRATIONS.len() {
+        let tx_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if tx_version != raw_version {
             return Err(Error::Corrupt(format!(
-                "表结构版本 {version} 比本应用认识的 {} 新",
-                MIGRATIONS.len()
+                "表结构版本在迁移前发生变化：{raw_version} -> {tx_version}"
             )));
         }
-        for migration in &MIGRATIONS[version..] {
+        for migration in &migrations[version..] {
             migration(&tx)?;
         }
         if version == 0 {
             set_proxy(&tx, &Settings::default().proxy)?;
         }
-        if version == 0 && confirm {
-            set_confirm_before_start(&tx, true)?;
+        if version == 0 && desktop_defaults {
+            set_max_height(&tx, std::num::NonZeroU32::new(1080))?;
+            set_on_duplicate(&tx, crate::DuplicatePolicy::Ask)?;
         }
-        tx.pragma_update(None, "user_version", schema_version(MIGRATIONS.len()))?;
+        tx.pragma_update(None, "user_version", schema_version(migrations.len()))?;
         tx.commit()?;
+        if upgrading_existing && let Some(db_path) = self.path.as_deref() {
+            prune_old_backups(db_path, MAX_MIGRATION_BACKUPS);
+        }
         Ok(())
     }
 }
@@ -1710,7 +1819,8 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
-                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy";
+                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
+                       hls_container, hls_subtitles, media_summary";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2300,6 +2410,8 @@ struct Columns<'a> {
     hls: Option<String>,
     live: Option<bool>,
     audio_only: bool,
+    hls_container: &'static str,
+    hls_subtitles: &'static str,
     file_path: Option<String>,
     file_length: Option<i64>,
     file_accepts_ranges: Option<bool>,
@@ -2350,6 +2462,8 @@ impl<'a> Columns<'a> {
             hls: None,
             live: None,
             audio_only: false,
+            hls_container: "mp4",
+            hls_subtitles: "embed",
             file_path: None,
             file_length: None,
             file_accepts_ranges: None,
@@ -2380,16 +2494,20 @@ impl<'a> Columns<'a> {
         match &spec.kind {
             Kind::Pending(_) => unreachable!("还没定下的任务由 insert_pending 建，不经这里"),
             Kind::Hls(hls) => {
-                if hls.audio_only && !matches!(hls.output, OutputSpec::Mp4(_)) {
+                if hls.audio_only
+                    && !matches!(hls.output, OutputSpec::Mp4(_) | OutputSpec::Matroska(_))
+                {
                     return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
                 }
-                let (kind, mp4, local) = output_columns(&hls.output)?;
+                let cols = output_columns(&hls.output)?;
                 columns.preference = Some(to_json(&hls.preference));
-                columns.output_kind = Some(kind);
-                columns.mp4 = mp4;
-                columns.hls = local;
+                columns.output_kind = Some(cols.kind);
+                columns.mp4 = cols.mp4;
+                columns.hls = cols.hls;
                 columns.live = Some(hls.live);
                 columns.audio_only = hls.audio_only;
+                columns.hls_container = cols.container;
+                columns.hls_subtitles = hls.subtitles.code();
             }
             Kind::File(file) => {
                 columns.file_path = Some(named_utf8(&file.path)?);
@@ -2701,7 +2819,8 @@ pub fn settle_with(
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
                          overwrite = ?40, renamed_from = ?41, audio_only = ?42,
                          source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44,
-                         plugin_account = ?45, browser_videos = NULL, reselect_video = 0
+                         plugin_account = ?45, browser_videos = NULL, reselect_video = 0,
+                         hls_container = ?46, hls_subtitles = ?47
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -2749,6 +2868,8 @@ pub fn settle_with(
             spec.source_browser.map(BrowserKind::code),
             columns.file_etag_origin,
             plugin_account,
+            columns.hls_container,
+            columns.hls_subtitles,
         ],
     )?;
     if settled == 0 {
@@ -2988,16 +3109,19 @@ fn taken_active_except(
 /// 换掉 HLS 任务的输出；新的输出路径与别的任务的输出或任务目录相同时报 [`Error::PathTaken`]，没有这个 HLS 任务时报
 /// [`Error::NotFound`]。任务目录不变。
 pub fn set_output(tx: &Transaction<'_>, id: TaskId, output: &OutputSpec) -> Result<(), Error> {
-    let (kind, mp4, hls) = output_columns(output)?;
+    let cols = output_columns(output)?;
     let others = taken_except(tx, Some(id))?;
-    for path in [mp4.as_deref(), hls.as_deref()].into_iter().flatten() {
+    for path in [cols.mp4.as_deref(), cols.hls.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         if others.contains(&naming::path_key(path)) {
             return Err(Error::PathTaken(path.into()));
         }
     }
     if tx.execute(
-        "UPDATE task SET output_kind = ?2, mp4_path = ?3, hls_path = ?4 WHERE id = ?1 AND kind = 'hls'",
-        params![id.0, kind, mp4, hls],
+        "UPDATE task SET output_kind = ?2, mp4_path = ?3, hls_path = ?4, hls_container = ?5 WHERE id = ?1 AND kind = 'hls'",
+        params![id.0, cols.kind, cols.mp4, cols.hls, cols.container],
     )? == 0
     {
         return Err(Error::NotFound(id));
@@ -3151,9 +3275,10 @@ pub fn set_result(tx: &Transaction<'_>, id: TaskId, result: &Finished) -> Result
         .map(|d| i64::try_from(d.as_millis()).expect("时长的毫秒数远小于 i64 的上限"));
     let bytes = i64::try_from(result.bytes).expect("字节数远小于 i64 的上限");
     let (width, height) = result.resolution.unzip();
+    let media = result.media.as_ref().map(to_json);
     if tx.execute(
-        "UPDATE task SET duration_ms = ?2, bytes = ?3, width = ?4, height = ?5, segment_bytes = ?6 WHERE id = ?1",
-        params![id.0, millis, bytes, width, height, result.segment_bytes],
+        "UPDATE task SET duration_ms = ?2, bytes = ?3, width = ?4, height = ?5, segment_bytes = ?6, media_summary = ?7 WHERE id = ?1",
+        params![id.0, millis, bytes, width, height, result.segment_bytes, media],
     )? == 0
     {
         return Err(Error::NotFound(id));
@@ -3428,6 +3553,22 @@ pub fn set_checksums(tx: &Transaction<'_>, id: TaskId, checksums: &Checksums) ->
         return Err(Error::NotFound(id));
     }
     Ok(())
+}
+
+/// 记下或清除任务的期望文件哈希值（供二级续传复核与完成后哈希终验使用）。
+pub fn set_expected_checksum(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    expected: Option<&str>,
+) -> Result<Task, Error> {
+    if tx.execute(
+        "UPDATE task SET expected_checksum = ?2 WHERE id = ?1",
+        params![id.0, expected],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(get(tx, id)?.expect("刚更新的任务仍在"))
 }
 
 /// 停下等用户、等的是 `ask` 的任务，按新建先后。
@@ -3916,6 +4057,9 @@ struct Row {
     recording: Option<String>,
     segment_bytes: bool,
     proxy: Option<String>,
+    hls_container: String,
+    hls_subtitles: String,
+    media_summary: Option<String>,
 }
 
 impl Row {
@@ -3989,6 +4133,9 @@ impl Row {
             recording: row.get(65)?,
             segment_bytes: row.get(66)?,
             proxy: row.get(67)?,
+            hls_container: row.get(68)?,
+            hls_subtitles: row.get(69)?,
+            media_summary: row.get(70)?,
         })
     }
 
@@ -4099,16 +4246,26 @@ impl Row {
             {
                 let preference: StoredPreference =
                     serde_json::from_str(&preference).map_err(|_| corrupt("选轨偏好"))?;
-                let output = output_spec(&output_kind, self.mp4_path, self.hls_path)
-                    .ok_or_else(|| corrupt("输出"))?;
-                if self.audio_only && !matches!(output, OutputSpec::Mp4(_)) {
+                let output = output_spec(
+                    &output_kind,
+                    &self.hls_container,
+                    self.mp4_path,
+                    self.hls_path,
+                )
+                .ok_or_else(|| corrupt("输出"))?;
+                if self.audio_only
+                    && !matches!(output, OutputSpec::Mp4(_) | OutputSpec::Matroska(_))
+                {
                     return Err(corrupt("仅音频输出"));
                 }
+                let subtitles = crate::SubtitleDelivery::parse(&self.hls_subtitles)
+                    .ok_or_else(|| corrupt("字幕输出方式"))?;
                 Kind::Hls(HlsSpec {
                     preference,
                     output,
                     live,
                     audio_only: self.audio_only,
+                    subtitles,
                 })
             }
             ("file", None, None, None, Some(path), Some(accepts_ranges), None, None)
@@ -4176,6 +4333,11 @@ impl Row {
             .map(usize::try_from)
             .transpose()
             .map_err(|_| corrupt("总片数"))?;
+        let media = self
+            .media_summary
+            .map(|text| serde_json::from_str::<crate::MediaSummary>(&text).map(Box::new))
+            .transpose()
+            .map_err(|_| corrupt("成品轨道明细"))?;
         let result = match (self.bytes, self.width, self.height) {
             (None, None, None) if self.duration_ms.is_none() => None,
             (Some(bytes), width, height) if width.is_some() == height.is_some() => Some(Finished {
@@ -4187,6 +4349,7 @@ impl Row {
                 bytes: u64::try_from(bytes).map_err(|_| corrupt("字节数"))?,
                 segment_bytes: self.segment_bytes,
                 resolution: width.zip(height),
+                media,
             }),
             _ => return Err(corrupt("写出的结果")),
         };
@@ -4308,19 +4471,27 @@ impl Row {
     }
 }
 
-/// 表里的输出三列读回成输出；种类与路径对不上、或路径不是以文件名结尾的绝对路径时为 None。
-fn output_spec(kind: &str, mp4: Option<String>, hls: Option<String>) -> Option<OutputSpec> {
-    let output = match (kind, mp4, hls) {
-        ("mp4", Some(mp4), None) => OutputSpec::Mp4(mp4.into()),
-        ("hls", None, Some(hls)) => OutputSpec::Hls(hls.into()),
-        ("both", Some(mp4), Some(hls)) => OutputSpec::Both {
+/// 表里的输出列读回成输出；种类与路径对不上、或路径不是以文件名结尾的绝对路径时为 None。
+fn output_spec(
+    kind: &str,
+    container: &str,
+    mp4: Option<String>,
+    hls: Option<String>,
+) -> Option<OutputSpec> {
+    let output = match (kind, container, mp4, hls) {
+        ("mp4", "matroska", Some(mkv), None) => OutputSpec::Matroska(mkv.into()),
+        ("mp4", "mp4", Some(mp4), None) => OutputSpec::Mp4(mp4.into()),
+        ("hls", _, None, Some(hls)) => OutputSpec::Hls(hls.into()),
+        ("both", _, Some(mp4), Some(hls)) => OutputSpec::Both {
             mp4: mp4.into(),
             hls: hls.into(),
         },
         _ => return None,
     };
     let valid = match &output {
-        OutputSpec::Mp4(path) | OutputSpec::Hls(path) => named_absolute(path),
+        OutputSpec::Mp4(path) | OutputSpec::Matroska(path) | OutputSpec::Hls(path) => {
+            named_absolute(path)
+        }
         OutputSpec::Both { mp4, hls } => named_absolute(mp4) && named_absolute(hls),
     };
     valid.then_some(output)
@@ -4917,14 +5088,40 @@ fn parse_proxy(code: &str) -> Result<Proxy, Error> {
     }
 }
 
-/// 输出在表里的三列：种类与两个路径。
-fn output_columns(
-    output: &OutputSpec,
-) -> Result<(&'static str, Option<String>, Option<String>), Error> {
+struct OutputColumns {
+    kind: &'static str,
+    mp4: Option<String>,
+    hls: Option<String>,
+    container: &'static str,
+}
+
+/// 输出在表里的四列：种类、合并文件路径、本地 HLS 目录路径与容器。
+fn output_columns(output: &OutputSpec) -> Result<OutputColumns, Error> {
     Ok(match output {
-        OutputSpec::Mp4(mp4) => ("mp4", Some(utf8(mp4)?), None),
-        OutputSpec::Hls(hls) => ("hls", None, Some(utf8(hls)?)),
-        OutputSpec::Both { mp4, hls } => ("both", Some(utf8(mp4)?), Some(utf8(hls)?)),
+        OutputSpec::Mp4(mp4) => OutputColumns {
+            kind: "mp4",
+            mp4: Some(utf8(mp4)?),
+            hls: None,
+            container: "mp4",
+        },
+        OutputSpec::Matroska(mkv) => OutputColumns {
+            kind: "mp4",
+            mp4: Some(utf8(mkv)?),
+            hls: None,
+            container: "matroska",
+        },
+        OutputSpec::Hls(hls) => OutputColumns {
+            kind: "hls",
+            mp4: None,
+            hls: Some(utf8(hls)?),
+            container: "mp4",
+        },
+        OutputSpec::Both { mp4, hls } => OutputColumns {
+            kind: "both",
+            mp4: Some(utf8(mp4)?),
+            hls: Some(utf8(hls)?),
+            container: "mp4",
+        },
     })
 }
 
@@ -5080,6 +5277,7 @@ mod tests {
             kind: Kind::Hls(HlsSpec {
                 preference: StoredPreference::try_from(&Preference::default()).unwrap(),
                 output,
+                subtitles: crate::SubtitleDelivery::default(),
                 live: true,
                 audio_only: false,
             }),
@@ -6092,16 +6290,32 @@ mod tests {
         {
             let mut store = Store::open_for_desktop(&path).unwrap();
             let tx = store.transaction().unwrap();
-            assert!(settings(&tx).unwrap().confirm_before_start);
-            set_confirm_before_start(&tx, false).unwrap();
+            let initial = settings(&tx).unwrap();
+            assert!(!initial.confirm_before_start);
+            assert_eq!(initial.max_height, std::num::NonZeroU32::new(1080));
+            assert_eq!(initial.on_duplicate, crate::DuplicatePolicy::Ask);
+            set_confirm_before_start(&tx, true).unwrap();
+            set_max_height(&tx, None).unwrap();
+            set_on_duplicate(&tx, crate::DuplicatePolicy::AutoNumber).unwrap();
             tx.commit().unwrap();
+        }
+        {
+            let mut store = Store::open_for_desktop(&path).unwrap();
+            let tx = store.transaction().unwrap();
+            let reopened = settings(&tx).unwrap();
+            assert!(reopened.confirm_before_start);
+            assert_eq!(reopened.max_height, None);
+            assert_eq!(reopened.on_duplicate, crate::DuplicatePolicy::AutoNumber);
         }
         let library = dir.join("library.sqlite");
         drop(Store::open(&library).unwrap());
-        for existing in [path, library] {
-            let mut store = Store::open_for_desktop(&existing).unwrap();
+        {
+            let mut store = Store::open_for_desktop(&library).unwrap();
             let tx = store.transaction().unwrap();
-            assert!(!settings(&tx).unwrap().confirm_before_start);
+            let existing = settings(&tx).unwrap();
+            assert!(!existing.confirm_before_start);
+            assert_eq!(existing.max_height, None);
+            assert_eq!(existing.on_duplicate, crate::DuplicatePolicy::AutoNumber);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -6123,7 +6337,146 @@ mod tests {
             .unwrap()
             .pragma_update(None, "user_version", schema_version(MIGRATIONS.len() + 1))
             .unwrap();
-        assert!(matches!(Store::open(&path), Err(Error::Corrupt(_))));
+        let Err(err) = Store::open(&path) else {
+            panic!("预期更高版本库被拒绝");
+        };
+        assert!(
+            matches!(
+                err,
+                Error::NewerSchema {
+                    found,
+                    supported,
+                    restore_backup: None,
+                    ..
+                } if found == MIGRATIONS.len() + 1 && supported == MIGRATIONS.len()
+            ),
+            "{err:?}"
+        );
+        // 若同目录存在兼容的迁移前备份，错误中应附带准确备份路径与恢复指引
+        let compat_bak = backup_file_path(&path, MIGRATIONS.len());
+        std::fs::write(&compat_bak, b"dummy").unwrap();
+        let Err(err_with_bak) = Store::open(&path) else {
+            panic!("预期更高版本库被拒绝");
+        };
+        assert!(
+            matches!(
+                &err_with_bak,
+                Error::NewerSchema {
+                    restore_backup: Some(bak),
+                    ..
+                } if bak == &compat_bak
+            ),
+            "{err_with_bak:?}"
+        );
+        assert!(err_with_bak.to_string().contains("tasks.sqlite.bak-v"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cross_version_migration_creates_owner_only_backup_and_rolls_latest_two() {
+        let dir = scratch("migration-backup-roll");
+        let path = dir.join("tasks.sqlite");
+        // 用户手工命名的备份文件不应被滚动清理误删
+        let manual_bak = dir.join("tasks.sqlite.bak-manual");
+        std::fs::write(&manual_bak, b"keep-me").unwrap();
+
+        // 先建立 v1 旧库并写入一条任务
+        version_1(&path, &[("老视频", "paused", "/tmp/old.mp4")]);
+
+        // 分段升级：v1 -> v5（生成 bak-v1）
+        {
+            let mut store = Store {
+                conn: Connection::open(&path).unwrap(),
+                path: Some(path.clone()),
+                _lock: None,
+            };
+            store.migrate_with(&MIGRATIONS[..5], false).unwrap();
+        }
+        let bak_v1 = backup_file_path(&path, 1);
+        assert!(bak_v1.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&bak_v1).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // 验证 bak-v1 是完整的 v1 SQLite 快照且保留原任务数据
+        {
+            let bak_conn = Connection::open(&bak_v1).unwrap();
+            let ver: i64 = bak_conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(ver, 1);
+            let title: String = bak_conn
+                .query_row("SELECT title FROM task LIMIT 1", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(title, "老视频");
+        }
+
+        // 继续升级：v5 -> v10（生成 bak-v5，保留 bak-v1 和 bak-v5）
+        {
+            let mut store = Store {
+                conn: Connection::open(&path).unwrap(),
+                path: Some(path.clone()),
+                _lock: None,
+            };
+            store.migrate_with(&MIGRATIONS[..10], false).unwrap();
+        }
+        let bak_v5 = backup_file_path(&path, 5);
+        assert!(bak_v1.is_file());
+        assert!(bak_v5.is_file());
+
+        // 再升级到当前最新版本（生成 bak-v10，自动淘汰最老的 bak-v1，仅保留 bak-v5 与 bak-v10）
+        drop(Store::open(&path).unwrap());
+        let bak_v10 = backup_file_path(&path, 10);
+        assert!(!bak_v1.exists(), "应只保留最近 2 个旧版本备份");
+        assert!(bak_v5.is_file());
+        assert!(bak_v10.is_file());
+        assert!(manual_bak.is_file(), "非自动命名备份不得被误删");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_and_preserves_backup_and_older_slots() {
+        let dir = scratch("migration-backup-fail");
+        let path = dir.join("tasks.sqlite");
+        version_1(&path, &[("回滚测试", "paused", "/tmp/rb.mp4")]);
+
+        // 预先准备两份旧版占位备份（如模拟已满 2 个槽位，本次失败绝不提前淘汰旧槽位）
+        let older_a = backup_file_path(&path, 2);
+        let older_b = backup_file_path(&path, 3);
+        std::fs::write(&older_a, b"a").unwrap();
+        std::fs::write(&older_b, b"b").unwrap();
+
+        fn failing_step(_tx: &Transaction<'_>) -> Result<(), Error> {
+            Err(Error::Corrupt("模拟迁移失败".to_owned()))
+        }
+        let mut migrations: Vec<Migration> = MIGRATIONS[..2].to_vec();
+        migrations.push(failing_step);
+
+        {
+            let mut store = Store {
+                conn: Connection::open(&path).unwrap(),
+                path: Some(path.clone()),
+                _lock: None,
+            };
+            let err = store.migrate_with(&migrations, false).unwrap_err();
+            assert!(matches!(err, Error::Corrupt(_)));
+        }
+        // 原库 user_version 仍为 1（事务已完整回滚），新备份 bak-v1 与原有备份均完好
+        let conn = Connection::open(&path).unwrap();
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+        drop(conn);
+        assert!(backup_file_path(&path, 1).is_file());
+        assert!(older_a.is_file());
+        assert!(older_b.is_file());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -7583,6 +7936,77 @@ mod tests {
         let loaded_hls = get(&tx, hid).unwrap().unwrap();
         assert_eq!(loaded_hls.spec.url, new_hls_url);
         assert_eq!(loaded_hls.spec.headers, new_headers);
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v29_migrates_v28_and_persists_mkv_subtitles_and_media_summary() {
+        let dir = scratch("v29");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..28] {
+                migration(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 28).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.transaction().unwrap();
+        let mut mkv_task = spec(OutputSpec::Matroska(m("movie.mkv")));
+        if let Kind::Hls(hls) = &mut mkv_task.kind {
+            hls.subtitles = crate::SubtitleDelivery::Both;
+            hls.live = false;
+        }
+        let id = insert(&tx, &mkv_task, Some(&m("movie.hsdl")), None, 200).unwrap();
+        let loaded = get(&tx, id).unwrap().unwrap();
+        let hls = loaded.spec.hls().unwrap();
+        assert_eq!(hls.output, OutputSpec::Matroska(m("movie.mkv")));
+        assert_eq!(hls.subtitles, crate::SubtitleDelivery::Both);
+
+        let summary = crate::MediaSummary {
+            container: Some("MKV".to_owned()),
+            video: crate::TrackOutcome::Present {
+                codec: "h264".to_owned(),
+                width: Some(1920),
+                height: Some(1080),
+                sample_rate: None,
+                channels: None,
+                language: None,
+            },
+            audio: crate::TrackOutcome::Present {
+                codec: "aac".to_owned(),
+                width: None,
+                height: None,
+                sample_rate: Some(48000),
+                channels: Some(2),
+                language: Some("zh".to_owned()),
+            },
+            subtitle: crate::SubtitleOutcome::Produced {
+                embedded_codec: Some("subrip".to_owned()),
+                sidecar_format: Some("srt".to_owned()),
+                language: Some("zh".to_owned()),
+                cues: Some(12),
+            },
+            unpreserved: vec![crate::UnpreservedItem::DiscardedCues { count: 1 }],
+            sidecar_files: vec![m("movie.zh.srt")],
+        };
+        let finished = Finished {
+            duration: Some(Duration::from_secs(60)),
+            bytes: 123_456,
+            segment_bytes: false,
+            resolution: Some((1920, 1080)),
+            media: Some(Box::new(summary.clone())),
+        };
+        set_result(&tx, id, &finished).unwrap();
+        set_status(&tx, id, &Status::Done).unwrap();
+        let after = get(&tx, id).unwrap().unwrap();
+        assert_eq!(after.result.unwrap().media.as_deref(), Some(&summary));
 
         drop(tx);
         drop(store);

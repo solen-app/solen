@@ -4,7 +4,7 @@
 //! 服务在运行时里起的任务 panic 即不变量被破坏，服务不兜：由应用决定（桌面应用直接中止进程），存储里还标着运行中的
 //! 任务下次打开时按暂停处理。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,7 +45,7 @@ mod web_tests;
 
 pub use batches::SubmitOutcome;
 pub use cloud::{CloudPhase, CloudProgress};
-pub use output::OutputPreview;
+pub use output::{OutputEntries, OutputPreview};
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
     Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step,
@@ -92,6 +92,86 @@ const DHT_FIRST_SAVE: Duration = Duration::from_secs(60);
 const DHT_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// 手动「检测网络」遇公共 tracker 列表尚未拉取时，本次按需拉取最多等待多久（留足时间给后续 UDP 探测）。
 const NETWORK_PUBLIC_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// BT 任务持续 `0 peers` 或极低速（低于此阈值）超过 [`TORRENT_STALL_YIELD_AFTER`] 后自动让出并发槽位，
+/// 转入后台低占探测态，避免冷门磁力/种子堵死排队中的 HTTP 与视频下载。
+const TORRENT_STALL_RATE_BPS: u64 = 10 * 1024;
+const TORRENT_STALL_YIELD_AFTER: Duration = Duration::from_secs(20);
+/// 后台让槽中的 BT 任务连续多少次进度采样恢复有效传输后，尝试重新纳管并发槽位。
+const TORRENT_RECOVER_TICKS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TorrentSlotAction {
+    None,
+    Yield,
+    Reclaim,
+}
+
+/// 运行中 BT 任务的停滞让槽与恢复纳管状态机。
+#[derive(Debug)]
+struct TorrentSlotTracker {
+    yield_after: Duration,
+    stalled_since: Option<Instant>,
+    recover_ticks: u32,
+}
+
+impl TorrentSlotTracker {
+    fn new(yield_after: Duration) -> Self {
+        Self {
+            yield_after,
+            stalled_since: None,
+            recover_ticks: 0,
+        }
+    }
+
+    fn update(
+        &mut self,
+        progress: &TorrentProgress,
+        occupies_slot: bool,
+        now: Instant,
+    ) -> TorrentSlotAction {
+        match progress.phase {
+            crate::TorrentPhase::Seeding | crate::TorrentPhase::Finishing => {
+                self.stalled_since = None;
+                self.recover_ticks = 0;
+                if occupies_slot {
+                    TorrentSlotAction::Yield
+                } else {
+                    TorrentSlotAction::None
+                }
+            }
+            crate::TorrentPhase::Checking { .. } => {
+                self.stalled_since = None;
+                self.recover_ticks = 0;
+                TorrentSlotAction::None
+            }
+            crate::TorrentPhase::Downloading => {
+                let stalled =
+                    progress.peers == 0 || progress.download_rate < TORRENT_STALL_RATE_BPS;
+                if stalled {
+                    self.recover_ticks = 0;
+                    if occupies_slot {
+                        let since = *self.stalled_since.get_or_insert(now);
+                        if now.saturating_duration_since(since) >= self.yield_after {
+                            self.stalled_since = None;
+                            return TorrentSlotAction::Yield;
+                        }
+                    }
+                    TorrentSlotAction::None
+                } else {
+                    self.stalled_since = None;
+                    if !occupies_slot {
+                        self.recover_ticks += 1;
+                        if self.recover_ticks >= TORRENT_RECOVER_TICKS {
+                            self.recover_ticks = 0;
+                            return TorrentSlotAction::Reclaim;
+                        }
+                    }
+                    TorrentSlotAction::None
+                }
+            }
+        }
+    }
+}
 
 /// 正在下载的更新（[`Handle::download_update`]）。
 pub struct UpdateDownload {
@@ -210,6 +290,11 @@ pub enum Event {
         browser: crate::BrowserKind,
         reason: String,
     },
+    /// 扩展按站点授权读取普通窗口 Cookie 的任务级进度与结果通知
+    ExtensionCookieState {
+        id: TaskId,
+        state: crate::ExtensionCookieState,
+    },
     /// 新建了批量预览批次
     BatchAdded { batch: Box<crate::Batch> },
     /// 批次的探测结果、勾选、偏好或阶段变了
@@ -223,6 +308,8 @@ pub enum Event {
         id: TaskId,
         unconfirmed: Option<UnconfirmedSource>,
     },
+    /// 上游缺少强校验器且任务无预设哈希，本次续传/换源经多点抽样核对通过，建议完成后核对文件哈希
+    WeakResumeVerified { id: TaskId },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -673,8 +760,6 @@ struct Shared {
     offers: Mutex<HashMap<TaskId, prepare::Asked>>,
     /// 正在补充来源的任务保留原候选与各自的请求头，安装和登录期间不换源。
     video_choices: Mutex<HashMap<TaskId, prepare::Asked>>,
-    /// 最近选过的非私密候选仅保留在本次运行，移除原任务时清除。
-    video_history: Mutex<std::collections::VecDeque<(TaskId, prepare::Asked)>>,
     private_pairs: Mutex<HashMap<TaskId, [store::PageTrack; 2]>>,
     private_videos: Mutex<HashMap<TaskId, Vec<BrowserVideo>>>,
     /// 内置网页的宿主与名额
@@ -716,8 +801,8 @@ struct Shared {
     speed: Arc<speed::SpeedManager>,
     /// 跨引擎全局限速分配协程；关闭时取消
     speed_task: Mutex<Option<AbortOnDropHandle<()>>>,
-    /// 正在后台进行完成后校验的任务的取消令牌；移除任务或关闭服务时取消
-    checksums: Mutex<HashMap<TaskId, CancellationToken>>,
+    /// 正在后台进行完成后校验的任务的代号与取消令牌；重入时先取消旧代，移除任务或关闭服务时取消
+    checksums: Mutex<HashMap<TaskId, (u64, CancellationToken)>>,
     /// 私密/无痕窗口交接任务的敏感请求头（仅存内存，严禁写入 SQLite、日志或事件）；键存在即标记该任务为私密来源
     ephemeral_headers: Mutex<HashMap<TaskId, Vec<(String, String)>>>,
     /// 私密/无痕窗口提交的预览批次集合（仅存内存；开始下载建子任务时把无痕标记与敏感头迁入 `ephemeral_headers`）
@@ -730,6 +815,12 @@ struct Shared {
     browser_connections: Mutex<HashMap<crate::BrowserKind, crate::BrowserConnection>>,
     /// 已探测的本机浏览器及其 Native Messaging 注册状态缓存
     browser_registrations: Mutex<Option<Vec<(crate::BrowserKind, crate::BrowserRegistration)>>>,
+    /// 通过已连接浏览器扩展按站点授权获取的普通窗口任务 Cookie（仅驻留内存，严禁写入 SQLite 或日志）
+    extension_cookies: Mutex<HashMap<TaskId, ExtensionTaskCookies>>,
+    /// 待通过 Native Messaging 投递给扩展的站点 Cookie 查询队列（仅驻留内存，最多 64 条）
+    pending_cookie_queries: Mutex<BTreeMap<String, PendingCookieQuery>>,
+    /// 站点 Cookie 查询请求序号
+    cookie_query_seq: AtomicU64,
     /// 预览态批次后台限并发探测的取消令牌与退出完成通知
     batch_probers: Mutex<HashMap<crate::BatchId, batches::BatchProberHandle>>,
     /// 正在执行退登流程中的 `(plugin_id, account_id)` 集合，用于立即阻断在途或新起的预览探测复活账号目录
@@ -742,11 +833,35 @@ struct Shared {
     browsing_pages: Mutex<HashSet<TaskId>>,
     /// 换源身份核对未通过时的待决定记录（仅存内存）
     unconfirmed_sources: Mutex<HashMap<TaskId, replace::UnconfirmedRecord>>,
-    /// 「重新下载 · 另存」新建任务时强制启用自动编号避让的标记集合
-    force_auto_number: Mutex<HashSet<TaskId>>,
+    /// 换源提交时已通过复核的一次性票据（按 `(TaskId, work_dir/part_dir)` 索引，60s 内免除启动预检重复校验）
+    verified_file_resumes: Mutex<HashMap<(TaskId, PathBuf), crate::file::VerifiedResumeTicket>>,
     /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
     redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
 }
+
+/// 任务通过已连接浏览器扩展获取的纯内存普通窗口 Cookie。
+#[derive(Debug, Clone)]
+struct ExtensionTaskCookies {
+    site: String,
+    authorized_https: bool,
+    cookies: Vec<solen_plugin::Cookie>,
+}
+
+/// 待通过已连接浏览器扩展查询/授权的站点 Cookie 请求。
+#[derive(Debug, Clone)]
+struct PendingCookieQuery {
+    query: crate::ExtensionCookieQuery,
+    dispatched_at: Option<Instant>,
+}
+
+/// 内存中最多保留的待授权扩展 Cookie 查询数量。
+const MAX_PENDING_COOKIE_QUERIES: usize = 64;
+
+/// 单次 `hello`/`ping` 交换中最多内联下发的站点 Cookie 查询条数（确保总耗时远低于扩展 3s 超时）。
+const MAX_INLINE_COOKIE_BATCH: usize = 2;
+
+/// 同一条待查询请求在未收到回传前的最小内联重派间隔。
+const INLINE_COOKIE_REDISPATCH: Duration = Duration::from_secs(5);
 
 /// 一个在做种的任务的控制。
 struct SeedControl {
@@ -913,6 +1028,9 @@ impl Service {
             ephemeral_filenames: Mutex::new(HashMap::new()),
             browser_connections: Mutex::new(HashMap::new()),
             browser_registrations: Mutex::new(None),
+            extension_cookies: Mutex::new(HashMap::new()),
+            pending_cookie_queries: Mutex::new(BTreeMap::new()),
+            cookie_query_seq: AtomicU64::new(1),
             batch_probers: Mutex::new(HashMap::new()),
             logging_out_accounts: Mutex::new(HashSet::new()),
             batch_probe_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -920,12 +1038,11 @@ impl Service {
             )),
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             video_choices: Mutex::new(HashMap::new()),
-            video_history: Mutex::default(),
             private_pairs: Mutex::default(),
             private_videos: Mutex::new(HashMap::new()),
             browsing_pages: Mutex::new(HashSet::new()),
             unconfirmed_sources: Mutex::new(HashMap::new()),
-            force_auto_number: Mutex::new(HashSet::new()),
+            verified_file_resumes: Mutex::new(HashMap::new()),
             redownload_presets: Mutex::new(HashMap::new()),
         });
         let service = Service {
@@ -1015,7 +1132,7 @@ impl Service {
             for seeder in lock(&self.shared.seeders).values() {
                 seeder.cancel.cancel();
             }
-            for cancel in lock(&self.shared.checksums).values() {
+            for (_, cancel) in lock(&self.shared.checksums).values() {
                 cancel.cancel();
             }
         }
@@ -1051,14 +1168,15 @@ impl Service {
         let flushed = self.flush();
         lock(&self.shared.video_choices).clear();
         lock(&self.shared.private_videos).clear();
-        lock(&self.shared.video_history).clear();
         lock(&self.shared.private_pairs).clear();
         lock(&self.shared.ephemeral_headers).clear();
         lock(&self.shared.incognito_batches).clear();
         lock(&self.shared.ephemeral_batch_headers).clear();
         lock(&self.shared.ephemeral_filenames).clear();
+        lock(&self.shared.extension_cookies).clear();
+        lock(&self.shared.pending_cookie_queries).clear();
         lock(&self.shared.unconfirmed_sources).clear();
-        lock(&self.shared.force_auto_number).clear();
+        lock(&self.shared.verified_file_resumes).clear();
         lock(&self.shared.redownload_presets).clear();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
@@ -1185,9 +1303,354 @@ impl Handle {
         version: String,
         last_seen: i64,
     ) {
-        {
+        self.record_browser_connection_with_capabilities(browser, version, None, None, last_seen);
+    }
+
+    /// 记录某浏览器扩展的一次活跃连接及其协议能力协商结果（`protocol_version` / `site_cookies` 为 `None` 且版本未变时沿用上次握手结果）。
+    /// 返回该浏览器当前是否满足最低版本且支持 `site_cookies` 能力。
+    pub fn record_browser_connection_with_capabilities(
+        &self,
+        browser: crate::BrowserKind,
+        version: String,
+        protocol_version: Option<u32>,
+        site_cookies: Option<bool>,
+        last_seen: i64,
+    ) -> bool {
+        let effective_site_cookies = {
             let mut conns = lock(&self.shared.browser_connections);
-            conns.insert(browser, crate::BrowserConnection { version, last_seen });
+            let prev = conns.get(&browser).filter(|c| c.version == version);
+            let proto = protocol_version.unwrap_or_else(|| prev.map_or(1, |c| c.protocol_version));
+            let cookies_cap = site_cookies.unwrap_or_else(|| prev.is_some_and(|c| c.site_cookies));
+            let usable = cookies_cap
+                && !crate::browser::is_extension_version_outdated(
+                    &version,
+                    crate::MIN_EXTENSION_VERSION,
+                );
+            conns.insert(
+                browser,
+                crate::BrowserConnection {
+                    version,
+                    last_seen,
+                    protocol_version: proto,
+                    site_cookies: cookies_cap,
+                },
+            );
+            usable
+        };
+        self.shared.events.send(Event::BrowserChanged);
+        effective_site_cookies
+    }
+
+    /// 当前是否已连接至少一个支持按站点授权读取普通窗口 Cookie 的浏览器扩展（`>= v0.8.0`）。
+    pub fn has_site_cookie_extension(&self) -> bool {
+        self.shared.has_site_cookie_extension()
+    }
+
+    /// 该任务是否为私密/无痕窗口来源任务（禁止读取或共享浏览器登录信息）。
+    pub fn is_ephemeral_task(&self, id: TaskId) -> bool {
+        self.shared.is_ephemeral(id)
+    }
+
+    /// 为非无痕 HTTP(S) 任务 `id` 发起一次普通窗口站点 Cookie 授权读取请求（仅驻留内存，绝不落盘）。
+    pub fn request_extension_cookies(
+        &self,
+        id: TaskId,
+    ) -> Result<crate::ExtensionCookieQuery, Error> {
+        if self.shared.is_ephemeral(id) {
+            return Err(Error::InvalidInput(
+                "私密窗口的任务不读取或共享浏览器登录信息".to_owned(),
+            ));
+        }
+        if !self.shared.has_site_cookie_extension() {
+            return Err(Error::InvalidInput(
+                "未连接支持站点登录授权的浏览器扩展（需 v0.8.0 及以上）".to_owned(),
+            ));
+        }
+        let task = self.task(id)?;
+        if matches!(task.status, Status::Done | Status::DiscardUnfinished) {
+            return Err(Error::InvalidInput(format!("{id}当前状态不需要登录信息")));
+        }
+        let site = crate::browser::cookie_auth_site_label(&task.spec.url).ok_or_else(|| {
+            Error::InvalidInput("仅支持为 HTTP(S) 网址获取站点登录信息".to_owned())
+        })?;
+        let seq = self.shared.cookie_query_seq.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("solen-cookie-{seq}");
+        let query = crate::ExtensionCookieQuery {
+            request_id: request_id.clone(),
+            task_id: id,
+            site: site.clone(),
+            url: task.spec.url.clone(),
+            source_url: task.spec.source_page.clone(),
+        };
+        {
+            let mut pending = lock(&self.shared.pending_cookie_queries);
+            pending.retain(|_, entry| entry.query.task_id != id);
+            while pending.len() >= MAX_PENDING_COOKIE_QUERIES {
+                let Some(oldest_key) = pending.keys().next().cloned() else {
+                    break;
+                };
+                pending.remove(&oldest_key);
+            }
+            pending.insert(
+                request_id.clone(),
+                PendingCookieQuery {
+                    query: query.clone(),
+                    dispatched_at: None,
+                },
+            );
+        }
+        self.shared.events.send(Event::ExtensionCookieState {
+            id,
+            state: crate::ExtensionCookieState::Requested { request_id, site },
+        });
+        self.shared.events.send(Event::BrowserChanged);
+        Ok(query)
+    }
+
+    /// 取出当前需要随 `hello` / `ping` 内联下发给扩展的待查站点 Cookie 请求（每次最多 `MAX_INLINE_COOKIE_BATCH` 条，避免单次交换超时）。
+    pub fn take_inline_extension_cookie_queries(&self) -> Vec<crate::ExtensionCookieQuery> {
+        let now = Instant::now();
+        let mut pending = lock(&self.shared.pending_cookie_queries);
+        let mut out = Vec::new();
+        for entry in pending.values_mut() {
+            if out.len() >= MAX_INLINE_COOKIE_BATCH {
+                break;
+            }
+            let ready = entry
+                .dispatched_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= INLINE_COOKIE_REDISPATCH);
+            if ready {
+                entry.dispatched_at = Some(now);
+                out.push(entry.query.clone());
+            }
+        }
+        out
+    }
+
+    /// 处理扩展回传的站点 Cookie 授权或读取结果（仅驻留内存，严禁落盘，成功获取有效 Cookie 后自动恢复任务）。
+    pub fn complete_extension_cookie_query(
+        &self,
+        result: crate::ExtensionCookieResult,
+    ) -> Result<(), Error> {
+        if result.code.as_deref() == Some("site-revoked") {
+            let revoked_site = result
+                .site
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(site) = revoked_site {
+                self.clear_extension_cookies(Some(site));
+            }
+        }
+        if result.status == "authorization-required" {
+            let found = lock(&self.shared.pending_cookie_queries)
+                .get(&result.request_id)
+                .map(|entry| (entry.query.task_id, entry.query.site.clone()));
+            if let Some((task_id, site)) = found {
+                self.shared.events.send(Event::ExtensionCookieState {
+                    id: task_id,
+                    state: crate::ExtensionCookieState::AwaitingApproval {
+                        request_id: result.request_id,
+                        site,
+                    },
+                });
+            }
+            return Ok(());
+        }
+        let Some(entry) = lock(&self.shared.pending_cookie_queries).remove(&result.request_id)
+        else {
+            return Ok(());
+        };
+        let query = entry.query;
+        let task_id = query.task_id;
+        if self.shared.is_ephemeral(task_id) {
+            self.shared.events.send(Event::ExtensionCookieState {
+                id: task_id,
+                state: crate::ExtensionCookieState::Denied {
+                    site: query.site,
+                    reason: "私密窗口的任务不接收浏览器登录信息".to_owned(),
+                },
+            });
+            self.shared.events.send(Event::BrowserChanged);
+            return Ok(());
+        }
+        if !result.ok || result.status != "granted" {
+            let reason = match result.code.as_deref() {
+                Some("user-denied") => "已在浏览器扩展中拒绝本次登录授权".to_owned(),
+                Some("site-revoked") => "已撤销该网站的浏览器登录授权".to_owned(),
+                Some("incognito-forbidden") => "无痕/私密窗口禁止共享站点登录信息".to_owned(),
+                Some("https-downgrade") => "已拦截 HTTPS 到 HTTP 的明文降级传递".to_owned(),
+                _ => "未能从浏览器扩展获取该网站的登录信息".to_owned(),
+            };
+            self.shared.events.send(Event::ExtensionCookieState {
+                id: task_id,
+                state: crate::ExtensionCookieState::Denied {
+                    site: query.site,
+                    reason,
+                },
+            });
+            self.shared.events.send(Event::BrowserChanged);
+            return Ok(());
+        }
+        let (site, cookie_header, cookies) =
+            match crate::browser::validate_and_convert_extension_cookies(
+                &query.url,
+                query.source_url.as_ref(),
+                &result,
+            ) {
+                Ok(parsed) => parsed,
+                Err(reason) => {
+                    self.shared.events.send(Event::ExtensionCookieState {
+                        id: task_id,
+                        state: crate::ExtensionCookieState::Denied {
+                            site: query.site,
+                            reason,
+                        },
+                    });
+                    self.shared.events.send(Event::BrowserChanged);
+                    return Ok(());
+                }
+            };
+        if cookies.is_empty() && cookie_header.is_empty() {
+            self.shared.events.send(Event::ExtensionCookieState {
+                id: task_id,
+                state: crate::ExtensionCookieState::Empty { site },
+            });
+            self.shared.events.send(Event::BrowserChanged);
+            return Ok(());
+        }
+        let count = cookies.len().max(1);
+        lock(&self.shared.extension_cookies).insert(
+            task_id,
+            ExtensionTaskCookies {
+                site: site.clone(),
+                authorized_https: query.url.scheme() == "https",
+                cookies,
+            },
+        );
+        self.shared.events.send(Event::ExtensionCookieState {
+            id: task_id,
+            state: crate::ExtensionCookieState::Applied { site, count },
+        });
+        self.shared.events.send(Event::BrowserChanged);
+
+        // 自动推进/恢复任务：不修改任务库中的持久化请求头，仅靠内存 extension_cookies 生效
+        self.resume_with_extension_cookies(task_id);
+        Ok(())
+    }
+
+    fn resume_with_extension_cookies(&self, task_id: TaskId) {
+        let Ok(task) = self.task(task_id) else {
+            return;
+        };
+        match task.status {
+            Status::Waiting(_) => {
+                let mut store = lock(&self.shared.store);
+                if self.shared.closed.load(Ordering::Relaxed)
+                    || lock(&self.shared.discarding).contains(&task_id)
+                {
+                    return;
+                }
+                let Ok(tx) = store.transaction() else {
+                    return;
+                };
+                let Ok(applied) = self.shared.apply_unsaved(&tx) else {
+                    return;
+                };
+                let Ok(Some(current)) = store::get(&tx, task_id) else {
+                    return;
+                };
+                if !matches!(current.status, Status::Waiting(_)) {
+                    return;
+                }
+                if current.spec.pending().is_some()
+                    && lock(&self.shared.offers).contains_key(&task_id)
+                {
+                    let _entered = self.runtime().enter();
+                    let _ = self.shared.begin_flow(
+                        tx,
+                        applied,
+                        current,
+                        prepare::Entry::Headers,
+                        false,
+                    );
+                } else {
+                    drop(tx);
+                    if lock(&self.shared.offers).remove(&task_id).is_some() {
+                        self.shared.events.send(Event::Stage {
+                            id: task_id,
+                            stage: None,
+                        });
+                    }
+                    let _entered = self.runtime().enter();
+                    let _ = self
+                        .shared
+                        .resume_in(&mut store, task_id, Run::Resume, false);
+                }
+            }
+            Status::Failed(_) | Status::Paused => {
+                let logging_in = matches!(
+                    lock(&self.shared.running).get(&task_id).map(|r| &r.control),
+                    Some(Control::Prepare(_) | Control::Replace { .. })
+                );
+                if logging_in {
+                    self.pause(task_id);
+                }
+                let _ = self.resume(task_id);
+            }
+            Status::Preparing
+            | Status::Queued
+            | Status::Running
+            | Status::Done
+            | Status::DiscardUnfinished => {}
+        }
+    }
+
+    /// 返回当前会话在内存中持有扩展授权 Cookie 或待授权请求的去重站点列表。
+    pub fn active_extension_cookie_sites(&self) -> Vec<String> {
+        let mut sites = BTreeSet::new();
+        for entry in lock(&self.shared.extension_cookies).values() {
+            sites.insert(entry.site.clone());
+        }
+        for entry in lock(&self.shared.pending_cookie_queries).values() {
+            sites.insert(entry.query.site.clone());
+        }
+        sites.into_iter().collect()
+    }
+
+    /// 清除本会话内存中缓存的扩展授权 Cookie 与待授权请求（`site` 为 `None` 时清除全部站点）。
+    pub fn clear_extension_cookies(&self, site: Option<&str>) {
+        let target = site.map(|s| s.trim().to_ascii_lowercase());
+        {
+            let mut map = lock(&self.shared.extension_cookies);
+            match &target {
+                Some(t) => map.retain(|_, entry| entry.site.to_ascii_lowercase() != *t),
+                None => map.clear(),
+            }
+        }
+        let cancelled: Vec<(TaskId, String)> = {
+            let mut pending = lock(&self.shared.pending_cookie_queries);
+            let mut removed = Vec::new();
+            pending.retain(|_, entry| {
+                let drop_it = match &target {
+                    Some(t) => entry.query.site.to_ascii_lowercase() == *t,
+                    None => true,
+                };
+                if drop_it {
+                    removed.push((entry.query.task_id, entry.query.site.clone()));
+                }
+                !drop_it
+            });
+            removed
+        };
+        for (id, removed_site) in cancelled {
+            self.shared.events.send(Event::ExtensionCookieState {
+                id,
+                state: crate::ExtensionCookieState::Denied {
+                    site: removed_site,
+                    reason: "已清除本会话的浏览器登录信息".to_owned(),
+                },
+            });
         }
         self.shared.events.send(Event::BrowserChanged);
     }
@@ -1772,7 +2235,7 @@ impl Handle {
             }
             let hls = match &spec.output {
                 OutputSpec::Hls(_) => return Ok(task),
-                OutputSpec::Mp4(mp4) => mp4.with_extension(""),
+                OutputSpec::Mp4(path) | OutputSpec::Matroska(path) => path.with_extension(""),
                 OutputSpec::Both { hls, .. } => hls.clone(),
             };
             spec.output = OutputSpec::Hls(hls);
@@ -1781,29 +2244,57 @@ impl Handle {
         })
     }
 
-    /// 把停着的网页视频任务的输出容器从 MP4 改为 MKV（输出的扩展名随之改为 `.mkv`），任务目录不变，已下的各路照样用：
-    /// 用于合并或转封装时内容放不进 MP4（[`crate::FailureKind::Mp4Unsupported`]）之后再继续。已是 MKV 的不变；保持原样
-    /// 的（一路、不转封装）报 [`Error::InvalidInput`]。返回改后的任务。新路径已被别的任务占着时报 [`Error::PathTaken`]；拒绝的情形同
-    /// [`Handle::set_headers`]。
-    pub fn switch_web_to_matroska(&self, id: TaskId) -> Result<Task, Error> {
+    /// 把停着的任务（HLS / DASH 或网页视频）的输出容器无损改存为 MKV（`.mkv` / 仅音频 `.mka`），任务目录与已验证的
+    /// 分片/分轨文件保持不动，继续或写出已录内容时零网络重下：用于所选编码或字幕无法装入 MP4
+    /// （[`crate::FailureKind::Mp4Unsupported`]）之后再继续。已是 MKV 的幂等返回；纯本地 HLS 或原样直存的单路网页任务
+    /// 报 [`Error::InvalidInput`]。新路径已被别的任务占着时报 [`Error::PathTaken`]。
+    pub fn switch_to_matroska(&self, id: TaskId) -> Result<Task, Error> {
         self.shared.change(|tx| {
             let mut task = self.shared.stopped(tx, id)?;
-            let Kind::Web(spec) = &mut task.spec.kind else {
-                return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
-            };
-            match spec.container {
-                crate::web::Container::Matroska => return Ok(task),
-                crate::web::Container::Original => {
-                    return Err(Error::InvalidInput(format!("{id}保持原样，不转封装")));
+            match &mut task.spec.kind {
+                Kind::Web(spec) => {
+                    match spec.container {
+                        crate::web::Container::Matroska => return Ok(task),
+                        crate::web::Container::Original => {
+                            return Err(Error::InvalidInput(format!("{id}保持原样，不转封装")));
+                        }
+                        crate::web::Container::Mp4 => {}
+                    }
+                    spec.container = crate::web::Container::Matroska;
+                    let ext = if spec.video.is_none() { "mka" } else { "mkv" };
+                    spec.path = spec.path.with_extension(ext);
+                    task.spec.title = store::set_web_output(tx, id, spec.container, &spec.path)?;
+                    clear_mp4_failure(tx, task)
                 }
-                crate::web::Container::Mp4 => {}
+                Kind::Hls(spec) => {
+                    let ext = if spec.audio_only { "mka" } else { "mkv" };
+                    let mkv = match &spec.output {
+                        OutputSpec::Matroska(_) => return Ok(task),
+                        OutputSpec::Hls(_) => {
+                            return Err(Error::InvalidInput(format!(
+                                "{id}仅保存本地 HLS，不转封装"
+                            )));
+                        }
+                        OutputSpec::Mp4(path) | OutputSpec::Both { mp4: path, .. } => {
+                            path.with_extension(ext)
+                        }
+                    };
+                    spec.output = OutputSpec::Matroska(mkv);
+                    store::set_output(tx, id, &spec.output)?;
+                    clear_mp4_failure(tx, task)
+                }
+                _ => Err(Error::InvalidInput(format!("{id}不支持改存为 MKV"))),
             }
-            spec.container = crate::web::Container::Matroska;
-            let ext = if spec.video.is_none() { "mka" } else { "mkv" };
-            spec.path = spec.path.with_extension(ext);
-            task.spec.title = store::set_web_output(tx, id, spec.container, &spec.path)?;
-            clear_mp4_failure(tx, task)
         })
+    }
+
+    /// 把停着的网页视频任务的输出容器从 MP4 改为 MKV（兼容旧入口，仅接受网页视频任务）。
+    pub fn switch_web_to_matroska(&self, id: TaskId) -> Result<Task, Error> {
+        let task = self.shared.task(id)?;
+        if task.spec.web().is_none() {
+            return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
+        }
+        self.switch_to_matroska(id)
     }
 
     /// 存储里的任务 `id`，停下了而状态还没补写进存储的按停下时的状态；没有时报 [`Error::NotFound`]。
@@ -1881,6 +2372,32 @@ impl Handle {
         })
     }
 
+    /// 连同已完成的受管输出文件（主输出、关联外挂 `.srt` 字幕、本地 HLS 目录或 BT/云离线受管文件）一起删除任务记录。
+    /// 仅允许对 [`Status::Done`] 任务调用；若正在做种会先停止做种。删除路径采用幂等与安全边界检查（绝不跟随符号链接删外部目录），
+    /// 任一文件因被占用等原因删不掉时返回错误并保留任务记录，可安全重试。
+    pub fn delete_with_files(&self, id: TaskId) -> JoinHandle<Result<(), Error>> {
+        let shared = self.shared.clone();
+        let _entered = self.runtime().enter();
+        self.shared.tracker.spawn(async move {
+            {
+                let mut discarding = lock(&shared.discarding);
+                if !discarding.insert(id) {
+                    return Err(Error::Discarding(id));
+                }
+            }
+            let _guard = DiscardGuard {
+                id,
+                shared: shared.clone(),
+            };
+            if let Some(mut ended) = shared.stop_seeding(id)? {
+                let _ended = ended.wait_for(|ended| *ended).await;
+            }
+            let plan = shared.collect_done_file_targets(id)?;
+            delete_done_file_targets(&shared, id, plan).await?;
+            shared.forget_inner(id, true)
+        })
+    }
+
     /// 仅修改当前任务，None 恢复跟随全局。提交前检查任务仍处于可改状态。
     pub fn set_task_proxy(&self, id: TaskId, proxy: Option<Proxy>) -> Result<Task, Error> {
         if let Some(value) = &proxy {
@@ -1895,6 +2412,11 @@ impl Handle {
         let mut task = self.shared.stopped(&tx, id)?;
         if !task.can_set_proxy() {
             return Err(Error::InvalidInput(format!("{id}当前无法单独设置代理")));
+        }
+        if proxy.is_some() && self.task_uses_multiplex_plugin(&task) {
+            return Err(Error::InvalidInput(
+                "该插件共享连接，不支持单独设置任务代理".to_owned(),
+            ));
         }
         store::set_task_proxy(&tx, id, proxy.as_ref())?;
         task.proxy = crate::TaskProxy(proxy);
@@ -1914,6 +2436,49 @@ impl Handle {
         Ok(task)
     }
 
+    /// 为任务记下或清除期望的文件哈希（支持 32 位 MD5 或 64 位 SHA-256 十六进制串，空白串视为清除）。
+    /// 带期望哈希的任务在跨地址换源时可走二级抽样复核，且下载完成后无论全局校验模式是否关闭都会强制执行全文件哈希终验。
+    pub fn set_expected_checksum(
+        &self,
+        id: TaskId,
+        expected: Option<String>,
+    ) -> Result<Task, Error> {
+        let normalized = match expected {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let (_, hex) = crate::checksum::parse_expected(trimmed).ok_or_else(|| {
+                        Error::InvalidInput(
+                            "期望哈希值必须是有效的 32 位 MD5 或 64 位 SHA-256 十六进制串"
+                                .to_owned(),
+                        )
+                    })?;
+                    Some(hex)
+                }
+            }
+        };
+        let updated = {
+            let mut store = lock(&self.shared.store);
+            if self.shared.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            let updated = self.shared.write_in(&mut store, |tx| {
+                store::set_expected_checksum(tx, id, normalized.as_deref())
+            })?;
+            self.shared.events.send(Event::Changed {
+                task: Box::new(updated.clone()),
+            });
+            updated
+        };
+        if updated.status == Status::Done && normalized.is_some() {
+            self.shared.maybe_start_checksum(&updated);
+        }
+        Ok(updated)
+    }
+
     /// 换掉停着的任务（暂停、失败，或还没定下、在等用户）的请求头，之后继续时照它请求。名与值不合要求（见
     /// [`check_option_header`]）、或任务没有请求头（BT、云离线，来源是磁力链接或种子文件的）的报
     /// [`Error::InvalidInput`]；任务在运行（含准备中、停在网页上等用户：后者换请求头经 [`Answer::Headers`]）或正在放弃时报 [`Error::Running`]、[`Error::Discarding`]，已完成、
@@ -1924,15 +2489,17 @@ impl Handle {
         }
         self.shared.change(|tx| {
             let mut task = self.shared.stopped(tx, id)?;
-            let headerless = task.spec.torrent().is_some()
-                || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
-                || task.spec.cloud().is_some()
-                || intake::torrent_source(&task.spec.url);
-            if headerless {
+            if !task.can_edit_headers() {
                 return Err(Error::InvalidInput(format!("{id}没有请求头")));
             }
             if task.spec.web().is_some() {
                 web_task::check_headers(&headers)?;
+            }
+            if headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            {
+                self.shared.remove_extension_cookies(id);
             }
             task.spec.headers = self
                 .shared
@@ -2502,13 +3069,8 @@ impl Shared {
         Ok(())
     }
 
-    fn forget_video_history(&self, id: TaskId) {
-        lock(&self.video_history).retain(|(key, _)| *key != id);
-    }
-
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.clear_ephemeral(id);
-        self.forget_video_history(id);
         lock(&self.browsing_pages).remove(&id);
         lock(&self.offers).remove(&id);
         self.events.send(Event::Removed { id });
@@ -2520,8 +3082,8 @@ impl Shared {
         }
     }
 
-    /// 合并任务的持久化请求头与私密窗口的仅内存敏感头（同名时以内存敏感头为准）。
-    pub(super) fn effective_headers(
+    /// 合并任务的持久化请求头与私密窗口的仅内存敏感头（严禁混入扩展授权 Cookie，专供写回任务库前的基底合并）。
+    pub(super) fn persistent_base_headers(
         &self,
         id: TaskId,
         base: &[(String, String)],
@@ -2531,6 +3093,95 @@ impl Shared {
             Some(secret) => crate::browser::merge_ephemeral_headers(base, secret),
             None => base.to_vec(),
         }
+    }
+
+    /// 合并任务的持久化请求头、私密窗口的仅内存敏感头以及与 `target_url` 匹配的扩展授权普通窗口 Cookie（仅内存，不落盘）。
+    pub(super) fn effective_headers(
+        &self,
+        id: TaskId,
+        target_url: &Url,
+        base: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let mut merged = self.persistent_base_headers(id, base);
+        let ext_header = lock(&self.extension_cookies).get(&id).map(|ext| {
+            crate::browser::filter_extension_cookies_for_url(
+                &ext.site,
+                ext.authorized_https,
+                target_url,
+                &ext.cookies,
+            )
+            .0
+        });
+        if let Some(cookie_header) = ext_header
+            && !cookie_header.is_empty()
+        {
+            merged = crate::browser::merge_ephemeral_headers(
+                &merged,
+                &[("Cookie".to_owned(), cookie_header)],
+            );
+        }
+        merged
+    }
+
+    /// 构造传给沙盒内插件标准输入的结构化 Cookie 列表：仅融合与 `url` 站点、协议、子域与路径匹配的扩展授权 Cookie。
+    pub(super) fn effective_plugin_cookies(
+        &self,
+        id: Option<TaskId>,
+        url: &Url,
+        effective_headers: &[(String, String)],
+    ) -> Vec<solen_plugin::Cookie> {
+        let mut cookies = web_task::cookies(url, effective_headers);
+        let matched = id.and_then(|task_id| {
+            lock(&self.extension_cookies).get(&task_id).map(|ext| {
+                crate::browser::filter_extension_cookies_for_url(
+                    &ext.site,
+                    ext.authorized_https,
+                    url,
+                    &ext.cookies,
+                )
+                .1
+            })
+        });
+        if let Some(ext_cookies) = matched
+            && !ext_cookies.is_empty()
+        {
+            cookies.retain(|existing| !ext_cookies.iter().any(|c| c.name == existing.name));
+            cookies.extend(ext_cookies);
+        }
+        cookies
+    }
+
+    /// 该任务是否在内存中持有扩展授权 Cookie（定稿落盘前作额外零落盘防护）。
+    pub(super) fn has_extension_cookies(&self, id: TaskId) -> bool {
+        lock(&self.extension_cookies).contains_key(&id)
+    }
+
+    /// 移除指定任务的内存扩展 Cookie（若有）并通知浏览器状态变化。
+    pub(super) fn remove_extension_cookies(&self, id: TaskId) {
+        if lock(&self.extension_cookies).remove(&id).is_some() {
+            self.events.send(Event::BrowserChanged);
+        }
+    }
+
+    /// 任务主 URL 变更后校验内存扩展 Cookie 是否仍与新 URL 同站且未降级；不匹配时立即清除。
+    pub(super) fn retain_extension_cookies_for_url(&self, id: TaskId, target_url: &Url) {
+        let mismatch = lock(&self.extension_cookies).get(&id).is_some_and(|ext| {
+            !crate::browser::extension_site_matches_url(&ext.site, ext.authorized_https, target_url)
+        });
+        if mismatch {
+            self.remove_extension_cookies(id);
+        }
+    }
+
+    /// 当前是否已连接至少一个支持 `site_cookies` 的有效扩展。
+    pub(super) fn has_site_cookie_extension(&self) -> bool {
+        lock(&self.browser_connections).values().any(|conn| {
+            conn.site_cookies
+                && !crate::browser::is_extension_version_outdated(
+                    &conn.version,
+                    crate::MIN_EXTENSION_VERSION,
+                )
+        })
     }
 
     /// 该任务是否为私密窗口来源（需要严禁将敏感请求头写入持久化存储）。
@@ -2633,8 +3284,10 @@ impl Shared {
         lock(&self.private_pairs).remove(&id);
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
+        lock(&self.extension_cookies).remove(&id);
+        lock(&self.pending_cookie_queries).retain(|_, entry| entry.query.task_id != id);
         lock(&self.unconfirmed_sources).remove(&id);
-        lock(&self.force_auto_number).remove(&id);
+        lock(&self.verified_file_resumes).retain(|(tid, _), _| *tid != id);
         lock(&self.redownload_presets).remove(&id);
     }
 
@@ -2653,8 +3306,6 @@ impl Shared {
             Ok(safe)
         } else {
             store::set_headers(tx, id, &headers)?;
-            // 候选持有独立的 Cookie。即使事务随后回滚，也不能在重新授权后复用旧凭据。
-            self.forget_video_history(id);
             Ok(headers)
         }
     }
@@ -2785,6 +3436,9 @@ impl Shared {
             logging_in,
             pages: self.pages.host().is_some(),
             plugin_installable,
+            site_cookie_extension: !self.is_ephemeral(task.id)
+                && self.has_site_cookie_extension()
+                && matches!(task.spec.url.scheme(), "http" | "https"),
         };
         crate::plan(task, situation)
     }
@@ -3150,6 +3804,9 @@ impl Shared {
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
             }
+            if lock(&self.discarding).contains(&id) {
+                return Err(Error::Discarding(id));
+            }
             if lock(&self.seeders).contains_key(&id) {
                 return Err(Error::Seeding(id));
             }
@@ -3317,6 +3974,71 @@ impl Shared {
         Ok(Some(ended))
     }
 
+    /// 为 [`Handle::delete_with_files`] 收集已完成任务的受管磁盘目标。
+    fn collect_done_file_targets(&self, id: TaskId) -> Result<DoneFileTargets, Error> {
+        let mut store = lock(&self.store);
+        let tx = store.transaction()?;
+        if lock(&self.running).contains_key(&id) {
+            return Err(Error::Running(id));
+        }
+        if lock(&self.seeders).contains_key(&id) {
+            return Err(Error::Seeding(id));
+        }
+        let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+        if task.status != Status::Done {
+            return Err(Error::NotFinished(id));
+        }
+        let mut files = Vec::new();
+        let mut hls_dirs = Vec::new();
+        if let Some(media) = task.result.as_ref().and_then(|r| r.media.as_deref()) {
+            files.extend(media.sidecar_files.iter().cloned());
+        }
+        let torrent = match &task.spec.kind {
+            Kind::File(spec) => {
+                files.push(spec.path.clone());
+                None
+            }
+            Kind::Web(spec) => {
+                files.push(spec.path.clone());
+                None
+            }
+            Kind::Hls(spec) => {
+                match &spec.output {
+                    OutputSpec::Mp4(path) | OutputSpec::Matroska(path) => files.push(path.clone()),
+                    OutputSpec::Hls(dir) => hls_dirs.push(dir.clone()),
+                    OutputSpec::Both { mp4, hls } => {
+                        files.push(mp4.clone());
+                        hls_dirs.push(hls.clone());
+                    }
+                }
+                None
+            }
+            Kind::Torrent(spec) => {
+                let resume = store::torrent_resume(&tx, id)?.data;
+                Some((spec.info_hash.clone(), resume, spec.root.clone()))
+            }
+            Kind::Cloud(spec) => {
+                if let Some(root) = &spec.root {
+                    let cloud_files = store::cloud_files(&tx, id)?;
+                    return Ok(DoneFileTargets {
+                        files,
+                        hls_dirs,
+                        torrent: None,
+                        cloud: Some((root.clone(), cloud_files)),
+                    });
+                }
+                None
+            }
+            Kind::Pending(_) => return Err(Error::NotFinished(id)),
+        };
+        Ok(DoneFileTargets {
+            files,
+            hls_dirs,
+            torrent,
+            cloud: None,
+        })
+    }
+
     /// 见 [`Handle::forget`]：不在做种的任务。在做种的报 [`Error::Seeding`]，在运行的（含刚停下、还在收尾的）报
     /// [`Error::Running`]。删了记录在 `store` 锁内发 [`Event::Removed`]。
     fn forget(&self, id: TaskId) -> Result<(), Error> {
@@ -3353,7 +4075,7 @@ impl Shared {
                 self.delete_task_with_batch_cleanup_in_tx(tx, id, &discarding_snapshot)?;
             Ok((part, effects))
         })?;
-        if let Some(cancel) = lock(&self.checksums).remove(&id) {
+        if let Some((_, cancel)) = lock(&self.checksums).remove(&id) {
             cancel.cancel();
         }
         self.emit_task_deleted(id, effects);
@@ -3491,15 +4213,22 @@ impl Shared {
             let (title, work_dir, resume, kind, renamed_from) = match &draft.kind {
                 DraftKind::Hls {
                     output,
+                    subtitles,
                     live,
                     audio_only,
                     ..
                 } => {
-                    let (output_kind, audio_only) = (*output, *audio_only);
-                    if audio_only && output_kind != OutputKind::Mp4 {
+                    let (output_kind, subtitles, audio_only) = (*output, *subtitles, *audio_only);
+                    if audio_only && !matches!(output_kind, OutputKind::Mp4 | OutputKind::Matroska)
+                    {
                         return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
                     }
-                    let ext = if audio_only { "m4a" } else { "mp4" };
+                    let ext = match (output_kind, audio_only) {
+                        (OutputKind::Matroska, true) => "mka",
+                        (OutputKind::Matroska, false) => "mkv",
+                        (_, true) => "m4a",
+                        (_, false) => "mp4",
+                    };
                     let orig_names = naming::hls_names(&base);
                     if draft.overwrite {
                         let folder_c = folder.clone();
@@ -3519,25 +4248,29 @@ impl Shared {
                         if let Some(path) = conflict {
                             return Err(Error::PathTaken(path));
                         }
-                        let mp4 = folder.join(format!("{base}.{ext}"));
+                        let merged = folder.join(format!("{base}.{ext}"));
                         let hls = folder.join(&base);
                         let output_spec = match output_kind {
-                            crate::OutputKind::Mp4 => OutputSpec::Mp4(mp4),
+                            crate::OutputKind::Mp4 => OutputSpec::Mp4(merged),
+                            crate::OutputKind::Matroska => OutputSpec::Matroska(merged),
                             crate::OutputKind::Hls => OutputSpec::Hls(hls),
-                            crate::OutputKind::Both => OutputSpec::Both { mp4, hls },
+                            crate::OutputKind::Both => OutputSpec::Both { mp4: merged, hls },
                         };
                         let work_dir = output_spec.options().resolved_work_dir()?;
                         let preference = preference.clone().expect("HLS 的草稿上面已转好选轨偏好");
                         let kind = Kind::Hls(HlsSpec {
                             preference,
                             output: output_spec,
+                            subtitles,
                             live: *live,
                             audio_only,
                         });
                         (base.clone(), Some(work_dir), None, kind, None)
                     } else {
                         let orig_display = match output_kind {
-                            crate::OutputKind::Mp4 | crate::OutputKind::Both => {
+                            crate::OutputKind::Mp4
+                            | crate::OutputKind::Matroska
+                            | crate::OutputKind::Both => {
                                 format!("{base}.{ext}")
                             }
                             crate::OutputKind::Hls => base.clone(),
@@ -3573,7 +4306,9 @@ impl Shared {
                             .await?;
                         if ask_duplicate && title != base {
                             let suggested = match output_kind {
-                                crate::OutputKind::Mp4 | crate::OutputKind::Both => {
+                                crate::OutputKind::Mp4
+                                | crate::OutputKind::Matroska
+                                | crate::OutputKind::Both => {
                                     format!("{title}.{ext}")
                                 }
                                 crate::OutputKind::Hls => title,
@@ -3591,6 +4326,7 @@ impl Shared {
                         let kind = Kind::Hls(HlsSpec {
                             preference,
                             output: output_spec,
+                            subtitles,
                             live: *live,
                             audio_only,
                         });
@@ -3876,7 +4612,7 @@ impl Shared {
         let proxy = || store::settings(tx).map(|s| task.proxy.effective(s.proxy));
         let headers = || {
             private.map_or_else(
-                || self.effective_headers(task.id, &task.spec.headers),
+                || self.effective_headers(task.id, &task.spec.url, &task.spec.headers),
                 |secret| crate::browser::merge_ephemeral_headers(&task.spec.headers, secret),
             )
         };
@@ -3911,6 +4647,13 @@ impl Shared {
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?;
         let expect_non_html =
             !crate::file::is_html_expected(&file.path, file.expected.content_type.as_deref());
+        let expected_etag = file.expected.etag.clone();
+        let has_expected_checksum = task
+            .expected_checksum
+            .as_deref()
+            .and_then(crate::checksum::parse_expected)
+            .is_some();
+        let ticket = lock(&self.verified_file_resumes).remove(&(task.id, work_dir.clone()));
         let cancel = CancellationToken::new();
         let (speed_tx, mut speed_rx) = watch::channel(task.speed_limit);
         let id = task.id;
@@ -3921,16 +4664,27 @@ impl Shared {
             let cancel = cancel.clone();
             async move {
                 let source_for_recheck = request.source.clone();
-                let job = crate::file::preflight_and_start_file(
+                let (job, verified_tier) = crate::file::preflight_and_start_file(
                     &engine,
                     request,
                     &work_dir,
-                    expect_non_html,
+                    crate::file::PreflightOptions {
+                        expect_non_html,
+                        verify_ctx: crate::file::VerifyContext {
+                            expected_etag: expected_etag.as_deref(),
+                            has_expected_checksum,
+                            strict_full: false,
+                        },
+                        ticket: ticket.as_ref(),
+                    },
                     || speed.enter_relay(),
                     &speed_rx,
                     &cancel,
                 )
                 .await?;
+                if verified_tier == Some(crate::file::VerifyTier::SampledWeak) {
+                    events.send(Event::WeakResumeVerified { id });
+                }
                 let control = job.control();
                 control.set_speed_limit(*speed_rx.borrow_and_update());
                 let done = CancellationToken::new();
@@ -4000,8 +4754,10 @@ impl Shared {
         let (speed_tx, speed_rx) = watch::channel(initial_limit);
         let events = self.events.clone();
         let speed = self.speed.clone();
+        let shared = self.clone();
         let (info_hash, folder) = (spec.info_hash.clone(), torrent_folder(spec));
         let seeding = self.seeding.subscribe();
+        let mut slot_tracker = TorrentSlotTracker::new(TORRENT_STALL_YIELD_AFTER);
         let work = Box::pin({
             let cancel = cancel.clone();
             async move {
@@ -4017,6 +4773,18 @@ impl Shared {
                     },
                     |progress| {
                         speed.set_bt_rate(id, progress.download_rate);
+                        let occupies = lock(&shared.running)
+                            .get(&id)
+                            .is_some_and(|r| r.occupies_slot);
+                        match slot_tracker.update(&progress, occupies, Instant::now()) {
+                            TorrentSlotAction::None => {}
+                            TorrentSlotAction::Yield => {
+                                shared.yield_torrent_slot(id);
+                            }
+                            TorrentSlotAction::Reclaim => {
+                                shared.reclaim_torrent_slot(id);
+                            }
+                        }
                         events.send(Event::TorrentProgress {
                             id,
                             progress: Box::new(progress),
@@ -4041,6 +4809,47 @@ impl Shared {
             .values()
             .filter(|running| running.occupies_slot)
             .count()
+    }
+
+    /// 停滞或进入做种的 BT 任务主动让出并发槽位，保留其后台低占运行并立即唤醒排队中的其他任务。
+    fn yield_torrent_slot(self: &Arc<Self>, id: TaskId) {
+        let yielded = {
+            let mut running = lock(&self.running);
+            if let Some(entry) = running.get_mut(&id)
+                && entry.occupies_slot
+            {
+                entry.occupies_slot = false;
+                true
+            } else {
+                false
+            }
+        };
+        if yielded {
+            let shared = self.clone();
+            self.tracker.spawn(async move {
+                shared.drain_queue();
+            });
+        }
+    }
+
+    /// 后台让槽中的 BT 任务恢复有效传输后，若当前仍有空闲并发槽位则平滑重新纳管。
+    fn reclaim_torrent_slot(&self, id: TaskId) {
+        let mut store = lock(&self.store);
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let max = match store.transaction().and_then(|tx| store::settings(&tx)) {
+            Ok(settings) => usize::from(settings.max_concurrent),
+            Err(_) => return,
+        };
+        let mut running = lock(&self.running);
+        let active = running.values().filter(|r| r.occupies_slot).count();
+        if active < max
+            && let Some(entry) = running.get_mut(&id)
+            && !entry.occupies_slot
+        {
+            entry.occupies_slot = true;
+        }
     }
 
     /// 云离线任务结束网盘轮询、进入本地取回前申请一个「同时下载数」并发名额。
@@ -4376,8 +5185,9 @@ impl Shared {
             } else {
                 None
             };
-            self.announce_in(&mut store, id, ending, None, leftovers, saved);
+            // 先在 store 锁内撤除 running 登记再广播结束事件，确保收到 Ended 或读到终态后立即 resume 绝不撞 Running(id)
             drop(guard);
+            self.announce_in(&mut store, id, ending, None, leftovers, saved);
             done_task
         };
         self.speed.notify();
@@ -4395,7 +5205,7 @@ impl Shared {
             return;
         };
         let id = task.id;
-        let (mode, cancel) = {
+        let (mode, generation, cancel) = {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
                 return;
@@ -4420,9 +5230,6 @@ impl Shared {
                     return;
                 }
             };
-            if settings.checksum == crate::ChecksumMode::Off {
-                return;
-            }
             let current = match store::get(&tx, id) {
                 Ok(Some(current)) => current,
                 Ok(None) => return,
@@ -4437,9 +5244,29 @@ impl Shared {
             if current.status != Status::Done {
                 return;
             }
+            let expected_algo = current
+                .expected_checksum
+                .as_deref()
+                .and_then(crate::checksum::parse_expected)
+                .map(|(algo, _)| algo);
+            let mode = match (settings.checksum, expected_algo) {
+                (crate::ChecksumMode::Off, None) => return,
+                (crate::ChecksumMode::Off, Some(crate::ChecksumAlgorithm::Sha256)) => {
+                    crate::ChecksumMode::Sha256
+                }
+                (
+                    crate::ChecksumMode::Off | crate::ChecksumMode::Sha256,
+                    Some(crate::ChecksumAlgorithm::Md5),
+                ) => crate::ChecksumMode::Sha256AndMd5,
+                (mode, _) => mode,
+            };
+            let generation = self.serials.fetch_add(1, Ordering::Relaxed);
             let cancel = CancellationToken::new();
-            lock(&self.checksums).insert(id, cancel.clone());
-            (settings.checksum, cancel)
+            if let Some((_, prev)) = lock(&self.checksums).insert(id, (generation, cancel.clone()))
+            {
+                prev.cancel();
+            }
+            (mode, generation, cancel)
         };
         let shared = self.clone();
         self.tracker.spawn(async move {
@@ -4462,39 +5289,57 @@ impl Shared {
             })
             .await
             .expect("文件校验阻塞任务不会 panic");
-            lock(&shared.checksums).remove(&id);
+            let remove_if_current = || {
+                let mut map = lock(&shared.checksums);
+                if map.get(&id).is_some_and(|(g, _)| *g == generation) {
+                    map.remove(&id);
+                    true
+                } else {
+                    false
+                }
+            };
             if cancel.is_cancelled() {
-                shared.events.send(Event::ChecksumProgress {
-                    id,
-                    done: 0,
-                    total: 0,
-                });
+                if remove_if_current() {
+                    shared.events.send(Event::ChecksumProgress {
+                        id,
+                        done: 0,
+                        total: 0,
+                    });
+                }
                 return;
             }
             let checksums = match computed {
                 Ok(Some(checksums)) if !checksums.is_empty() => checksums,
                 Ok(_) => {
-                    shared.events.send(Event::ChecksumProgress {
-                        id,
-                        done: 0,
-                        total: 0,
-                    });
+                    if remove_if_current() {
+                        shared.events.send(Event::ChecksumProgress {
+                            id,
+                            done: 0,
+                            total: 0,
+                        });
+                    }
                     return;
                 }
                 Err(err) => {
-                    shared.events.send(Event::ChecksumProgress {
-                        id,
-                        done: 0,
-                        total: 0,
-                    });
-                    shared.events.send(Event::ChecksumFailed {
-                        id,
-                        reason: err.to_string(),
-                    });
+                    if remove_if_current() {
+                        shared.events.send(Event::ChecksumProgress {
+                            id,
+                            done: 0,
+                            total: 0,
+                        });
+                        shared.events.send(Event::ChecksumFailed {
+                            id,
+                            reason: err.to_string(),
+                        });
+                    }
                     return;
                 }
             };
             let mut store = lock(&shared.store);
+            // 在 store 锁内核对并摘除当前代号，彻底杜绝旧校验覆盖新校验（如追加 MD5）的竞态窗口。
+            if cancel.is_cancelled() || !remove_if_current() {
+                return;
+            }
             let saved = shared.write_in(&mut store, |tx| {
                 store::set_checksums(tx, id, &checksums)?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
@@ -4603,7 +5448,8 @@ impl Shared {
     /// HLS 任务的 [`Shared::track`]：下载开始后的点播总片数与存储里记着的不同时记下。
     fn track_hls(self: &Arc<Self>, task: &Task, job: Job, run: Run, occupies_slot: bool) {
         let (id, total) = (task.id, task.total);
-        let live = task.spec.hls().is_some_and(|hls| hls.live);
+        let hls_spec = task.spec.hls().cloned();
+        let live = hls_spec.as_ref().is_some_and(|hls| hls.live);
         let recording = crate::RecordingRun::resume(task.recording.clone());
         let control = job.control();
         let guard = self.register(id, Control::Hls(control.clone()), occupies_slot);
@@ -4645,7 +5491,7 @@ impl Shared {
             let (status, result, leftovers) = match result {
                 Ok(output) => {
                     shared.events.report_output(id, &output);
-                    match finished_result(&output, last.duration).await {
+                    match finished_result(hls_spec.as_ref(), &output, last.duration).await {
                         Ok(result) => (Status::Done, Some(result), output.leftovers),
                         Err(failure) => (Status::Failed(failure), None, output.leftovers),
                     }
@@ -4815,29 +5661,33 @@ impl Shared {
                 ..Ending::of(status)
             };
             guard.stamp(&mut ending);
-            let saved = shared.save_in(&mut lock(&shared.store), id, &ending);
-            // 登记还在：删目录的这一段里任务不能继续、放弃要等、移除不收
-            if saved.is_ok() && ending.status == Status::Done {
-                shared
-                    .clean_web_plugin_artifacts(&plugin_id, plugin_account.as_deref(), id)
-                    .await;
-                if let Some(work_dir) = work_dir
-                    && let Err(error) = web_task::remove_work_dir(&work_dir).await
-                {
-                    // 输出已写好，留下的目录不影响结果
-                    shared.events.send(Event::Orphaned {
-                        paths: vec![work_dir],
-                        reason: error.to_string(),
-                    });
+            let done_task = if ending.status == Status::Done {
+                // 完成分支保持先写库再清理，仅在落库成功后删暂存与 work_dir，守住 PLACING 崩溃恢复契约。
+                let saved = shared.save_in(&mut lock(&shared.store), id, &ending);
+                if saved.is_ok() {
+                    shared
+                        .clean_web_plugin_artifacts(&plugin_id, plugin_account.as_deref(), id)
+                        .await;
+                    if let Some(work_dir) = work_dir
+                        && let Err(error) = web_task::remove_work_dir(&work_dir).await
+                    {
+                        // 输出已写好，留下的目录不影响结果
+                        shared.events.send(Event::Orphaned {
+                            paths: vec![work_dir],
+                            reason: error.to_string(),
+                        });
+                    }
                 }
-            }
-            let done_task = {
                 let mut store = lock(&shared.store);
-                let done_task = if ending.status == Status::Done {
-                    saved.as_ref().ok().cloned()
-                } else {
-                    None
-                };
+                let done_task = saved.as_ref().ok().cloned();
+                drop(guard);
+                shared.announce_in(&mut store, id, ending, None, leftovers, saved);
+                done_task
+            } else {
+                // 非 Done（Failed / Paused / Waiting）无需异步清理，在单一 store 锁内原子完成落库、撤登记与广播，
+                // 彻底消除 Failed 落库后到 drop(guard) 之间的 Running(TaskId) 竞态窗口。
+                let mut store = lock(&shared.store);
+                let saved = shared.save_in(&mut store, id, &ending);
                 let offer = account_wait.map(|wait| {
                     let offer =
                         prepare::Offer::AccountRequired(shared.build_account_offer(&wait, None));
@@ -4845,9 +5695,9 @@ impl Shared {
                         .insert(id, prepare::Asked::account_required(offer.clone(), wait));
                     offer
                 });
-                shared.announce_in(&mut store, id, ending, offer, leftovers, saved);
                 drop(guard);
-                done_task
+                shared.announce_in(&mut store, id, ending, offer, leftovers, saved);
+                None
             };
             shared.speed.notify();
             shared.drain_queue();
@@ -4894,7 +5744,9 @@ fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
     match &spec.kind {
         Kind::File(file) => Some(file.path.clone()),
         Kind::Hls(hls) => match &hls.output {
-            OutputSpec::Mp4(path) | OutputSpec::Both { mp4: path, .. } => Some(path.clone()),
+            OutputSpec::Mp4(path)
+            | OutputSpec::Matroska(path)
+            | OutputSpec::Both { mp4: path, .. } => Some(path.clone()),
             OutputSpec::Hls(_) => None,
         },
         Kind::Web(web) => Some(web.path.clone()),
@@ -5201,8 +6053,233 @@ fn written(output: &Output) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 完成时要记下的结果：合并文件里视频流的时长与宽高，纯音频时取音频流时长，都没有时时长取 `declared`（第 0 条轨分片的声明时长之和，为 0 时不记）。
-async fn finished_result(output: &Output, declared: Duration) -> Result<Finished, Failure> {
+struct DoneFileTargets {
+    files: Vec<PathBuf>,
+    hls_dirs: Vec<PathBuf>,
+    torrent: Option<(String, Vec<u8>, PathBuf)>,
+    cloud: Option<(PathBuf, Vec<crate::CloudFile>)>,
+}
+
+fn remove_single_managed_file(path: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("无法检查 {}：{err}", path.display())),
+    };
+    if meta.file_type().is_dir() {
+        return Err(format!("{} 是目录而非文件，拒绝删除", path.display()));
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("删除 {} 失败：{err}", path.display())),
+    }
+}
+
+fn is_hls_media_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "index.m3u8"
+        || lower == ".ds_store"
+        || lower == "thumbs.db"
+        || lower == "desktop.ini"
+        || lower.ends_with(".m3u8")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".m4s")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".aac")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".ac3")
+        || lower.ends_with(".eac3")
+        || lower.ends_with(".vtt")
+        || lower.ends_with(".ttml")
+        || lower.ends_with(".xml")
+}
+
+/// 仅安全清理本地 HLS 输出目录中的受管清单、数字轨道子目录及分片，绝不跟随符号链接或误删无关文件。
+fn remove_managed_hls_dir(dir: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("无法检查 {}：{err}", dir.display())),
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return std::fs::remove_file(dir)
+            .map_err(|err| format!("删除 {} 失败：{err}", dir.display()));
+    }
+    let entries =
+        std::fs::read_dir(dir).map_err(|err| format!("无法读取 {}：{err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("读取 {} 失败：{err}", dir.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let child_meta = std::fs::symlink_metadata(&path)
+            .map_err(|err| format!("无法检查 {}：{err}", path.display()))?;
+        if child_meta.file_type().is_dir()
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_digit())
+        {
+            let sub_entries = std::fs::read_dir(&path)
+                .map_err(|err| format!("无法读取 {}：{err}", path.display()))?;
+            for sub in sub_entries {
+                let sub = sub.map_err(|err| format!("读取 {} 失败：{err}", path.display()))?;
+                let sub_path = sub.path();
+                let sub_name = sub.file_name();
+                let sub_meta = std::fs::symlink_metadata(&sub_path)
+                    .map_err(|err| format!("无法检查 {}：{err}", sub_path.display()))?;
+                if !sub_meta.file_type().is_dir() && is_hls_media_file(&sub_name.to_string_lossy())
+                {
+                    remove_single_managed_file(&sub_path)?;
+                }
+            }
+            if let Err(err) = std::fs::remove_dir(&path) {
+                return Err(format!("删除轨道目录 {} 失败：{err}", path.display()));
+            }
+        } else if !child_meta.file_type().is_dir() && is_hls_media_file(&name) {
+            remove_single_managed_file(&path)?;
+        }
+    }
+    std::fs::remove_dir(dir)
+        .map_err(|err| format!("删除本地 HLS 目录 {} 失败：{err}", dir.display()))
+}
+
+async fn delete_done_file_targets(
+    shared: &Arc<Shared>,
+    id: TaskId,
+    targets: DoneFileTargets,
+) -> Result<(), Error> {
+    if let Some((info_hash, resume, root)) = targets.torrent {
+        let engine = shared.bt_engine()?;
+        torrent::delete(engine, &info_hash, &resume, &root)
+            .await
+            .map_err(|cause| Error::ContentLeft {
+                id,
+                cause: Box::new(cause),
+            })?;
+    }
+    if let Some((root, cloud_files)) = targets.cloud {
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let root_meta = match std::fs::symlink_metadata(&root) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(format!("无法检查 {}：{err}", root.display())),
+            };
+            if root_meta.file_type().is_symlink() {
+                return remove_single_managed_file(&root);
+            }
+            if !root_meta.is_dir() {
+                return remove_single_managed_file(&root);
+            }
+            for file in cloud_files.iter().filter(|f| f.fetched) {
+                let mut current = root.clone();
+                let mut parent_is_symlink = false;
+                if let Some(rel_parent) = Path::new(&file.path).parent() {
+                    for comp in rel_parent.components() {
+                        current.push(comp);
+                        match std::fs::symlink_metadata(&current) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                parent_is_symlink = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(err) => {
+                                return Err(format!("无法检查 {}：{err}", current.display()));
+                            }
+                        }
+                    }
+                }
+                if parent_is_symlink {
+                    return Err(format!(
+                        "{} 经过符号链接目录，拒绝删除",
+                        cloud::output_of(&root, &file.path).display()
+                    ));
+                }
+                let path = cloud::output_of(&root, &file.path);
+                remove_single_managed_file(&path)?;
+            }
+            let mut dirs: Vec<PathBuf> = cloud_files
+                .iter()
+                .filter(|f| f.fetched && !f.path.is_empty())
+                .flat_map(|f| {
+                    let path = cloud::output_of(&root, &f.path);
+                    let mut ancestors = Vec::new();
+                    let mut current = path.parent();
+                    while let Some(dir) = current {
+                        if dir == root {
+                            break;
+                        }
+                        ancestors.push(dir.to_path_buf());
+                        current = dir.parent();
+                    }
+                    ancestors
+                })
+                .collect();
+            dirs.sort_by(|a, b| {
+                b.components()
+                    .count()
+                    .cmp(&a.components().count())
+                    .then_with(|| a.cmp(b))
+            });
+            dirs.dedup();
+            for dir in dirs {
+                if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+                    let _ = std::fs::remove_dir(&dir);
+                }
+            }
+            if std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.file_type().is_dir()) {
+                let _ = std::fs::remove_dir(&root);
+            }
+            Ok(())
+        })
+        .await
+        .expect("删除云离线受管文件不会 panic")
+        .map_err(|reason| Error::ContentLeft {
+            id,
+            cause: Box::new(Error::InvalidInput(reason)),
+        })?;
+    }
+    let files = targets.files;
+    let hls_dirs = targets.hls_dirs;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        for path in &files {
+            remove_single_managed_file(path)?;
+        }
+        for dir in &hls_dirs {
+            remove_managed_hls_dir(dir)?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("删除受管输出文件不会 panic")
+    .map_err(|reason| Error::ContentLeft {
+        id,
+        cause: Box::new(Error::InvalidInput(reason)),
+    })
+}
+
+fn unused_items_from(report: &hs_m3u8_core::remux::MediaReport) -> Vec<crate::UnpreservedItem> {
+    report
+        .unused
+        .iter()
+        .map(|u| crate::UnpreservedItem::UnusedStream {
+            stream_kind: match u.shape {
+                Shape::Video { .. } => "video".to_owned(),
+                Shape::Audio { .. } => "audio".to_owned(),
+                Shape::Subtitle { .. } => "subtitle".to_owned(),
+            },
+            codec: u.shape.codec().to_owned(),
+            language: u.language.clone(),
+        })
+        .collect()
+}
+
+/// 完成时要记下的结果：合并文件里视频流的时长与宽高、封装核实明细与关联外挂字幕路径；纯音频时取音频流时长，都没有时时长取 `declared`。
+async fn finished_result(
+    hls: Option<&HlsSpec>,
+    output: &Output,
+    declared: Duration,
+) -> Result<Finished, Failure> {
     // 转封装会移除传输流的包头并写入容器索引，分片总量不能代表合并文件的长度。
     let bytes = match &output.merged {
         Some(file) => {
@@ -5230,29 +6307,145 @@ async fn finished_result(output: &Output, declared: Duration) -> Result<Finished
             .streams
             .iter()
             .find_map(|stream| match stream.shape {
-                Shape::Video { width, height, .. } => Some((stream.duration, (width, height))),
+                Shape::Video {
+                    codec,
+                    width,
+                    height,
+                    ..
+                } => Some((stream.duration, codec, (width, height))),
                 Shape::Audio { .. } | Shape::Subtitle { .. } => None,
             })
     });
-    let audio_duration = output.merged.as_ref().and_then(|file| {
+    let audio = output.merged.as_ref().and_then(|file| {
         file.report
             .streams
             .iter()
             .find_map(|stream| match stream.shape {
-                Shape::Audio { .. } => Some(stream.duration),
+                Shape::Audio {
+                    codec,
+                    sample_rate,
+                    channels,
+                } => Some((stream.duration, codec, sample_rate, channels)),
                 Shape::Video { .. } | Shape::Subtitle { .. } => None,
             })
     });
+    let audio_only = hls.is_some_and(|spec| spec.audio_only);
+    let audio_lang = hls.and_then(|spec| spec.preference.audio_language());
+    let sub_lang = hls.and_then(|spec| spec.preference.subtitle_language());
+    let has_sub_pref = hls.is_some_and(|spec| spec.preference.has_subtitles());
+
+    let container = match &output.merged {
+        Some(merged) => Some(match (merged.container, audio_only) {
+            (hs_m3u8_core::remux::Container::Matroska, true) => "MKA".to_owned(),
+            (hs_m3u8_core::remux::Container::Matroska, false) => "MKV".to_owned(),
+            (hs_m3u8_core::remux::Container::Mp4, true) => "M4A".to_owned(),
+            (hs_m3u8_core::remux::Container::Mp4, false) => "MP4".to_owned(),
+        }),
+        None => output.hls.as_ref().map(|_| "HLS".to_owned()),
+    };
+    let video_outcome = match (&output.merged, video) {
+        (Some(_), Some((_, codec, (width, height)))) => crate::TrackOutcome::Present {
+            codec: codec.to_owned(),
+            width: (width > 0).then_some(width),
+            height: (height > 0).then_some(height),
+            sample_rate: None,
+            channels: None,
+            language: None,
+        },
+        (Some(_), None) => crate::TrackOutcome::Absent,
+        (None, _) if audio_only => crate::TrackOutcome::Absent,
+        (None, _) => crate::TrackOutcome::Unknown,
+    };
+    let audio_outcome = match (&output.merged, audio) {
+        (Some(_), Some((_, codec, sample_rate, channels))) => crate::TrackOutcome::Present {
+            codec: codec.to_owned(),
+            width: None,
+            height: None,
+            sample_rate: (sample_rate > 0).then_some(sample_rate),
+            channels: (channels > 0).then_some(channels),
+            language: audio_lang,
+        },
+        (Some(_), None) => crate::TrackOutcome::Absent,
+        (None, _) => crate::TrackOutcome::Unknown,
+    };
+
+    let embedded_sub = output.merged.as_ref().and_then(|file| {
+        file.report
+            .streams
+            .iter()
+            .find_map(|stream| match stream.shape {
+                Shape::Subtitle { codec } => Some((codec.to_owned(), stream.discarded_cues)),
+                Shape::Video { .. } | Shape::Audio { .. } => None,
+            })
+    });
+    let sidecar_files: Vec<PathBuf> = output
+        .subtitle_files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    let sidecar_cues: usize = output.subtitle_files.iter().map(|f| f.cues).sum();
+    let sidecar_discarded: u64 = output.subtitle_files.iter().map(|f| f.discarded_cues).sum();
+    let subtitle_outcome = if embedded_sub.is_some() || !sidecar_files.is_empty() {
+        crate::SubtitleOutcome::Produced {
+            embedded_codec: embedded_sub.as_ref().map(|(c, _)| c.clone()),
+            sidecar_format: (!sidecar_files.is_empty()).then(|| "srt".to_owned()),
+            language: sub_lang,
+            cues: (!sidecar_files.is_empty()).then_some(sidecar_cues),
+        }
+    } else if output.merged.is_none() && output.hls.is_some() && has_sub_pref {
+        crate::SubtitleOutcome::Produced {
+            embedded_codec: Some("webvtt".to_owned()),
+            sidecar_format: None,
+            language: sub_lang,
+            cues: None,
+        }
+    } else {
+        crate::SubtitleOutcome::None
+    };
+
+    let mut unpreserved = output
+        .merged
+        .as_ref()
+        .map_or_else(Vec::new, |file| unused_items_from(&file.report));
+    let embedded_discarded = embedded_sub.map_or(0, |(_, d)| d);
+    let discarded_cues = embedded_discarded.max(sidecar_discarded);
+    if discarded_cues > 0 {
+        unpreserved.push(crate::UnpreservedItem::DiscardedCues {
+            count: discarded_cues,
+        });
+    }
+    let missing_segments: usize = output.missed.iter().map(|m| m.count()).sum();
+    let unrecorded_subtitle_tails = output
+        .live
+        .as_ref()
+        .map_or(0, |live| live.unrecorded_tails.len());
+    if missing_segments > 0 || unrecorded_subtitle_tails > 0 {
+        unpreserved.push(crate::UnpreservedItem::LiveGap {
+            missing_segments,
+            unrecorded_subtitle_tails,
+        });
+    }
+
+    let media = crate::MediaSummary {
+        container,
+        video: video_outcome,
+        audio: audio_outcome,
+        subtitle: subtitle_outcome,
+        unpreserved,
+        sidecar_files,
+    };
+
     Ok(Finished {
         duration: video
-            .map(|(duration, _)| duration)
-            .or(audio_duration)
+            .map(|(duration, _, _)| duration)
+            .or_else(|| audio.map(|(duration, _, _, _)| duration))
             .or((declared > Duration::ZERO).then_some(declared)),
         bytes,
         segment_bytes: output.merged.is_none(),
         resolution: video
-            .map(|(_, resolution)| resolution)
+            .map(|(_, _, resolution)| resolution)
             .filter(|&(width, height)| width > 0 && height > 0),
+        media: Some(Box::new(media)),
     })
 }
 
@@ -5340,6 +6533,22 @@ fn output_options(task: &Task) -> Result<OutputOptions, Error> {
     let mut options = hls.output.options();
     options.work_dir = Some(task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?);
     options.overwrite = task.overwrite;
+    if hls.preference.has_subtitles() && options.target.file().is_some() {
+        options.subtitles = match hls.subtitles {
+            crate::SubtitleDelivery::Embed => hs_m3u8_core::SubtitleOutput {
+                embed: true,
+                files: None,
+            },
+            crate::SubtitleDelivery::SidecarSrt => hs_m3u8_core::SubtitleOutput {
+                embed: false,
+                files: Some(hs_m3u8_core::SubtitleFileFormat::Srt),
+            },
+            crate::SubtitleDelivery::Both => hs_m3u8_core::SubtitleOutput {
+                embed: true,
+                files: Some(hs_m3u8_core::SubtitleFileFormat::Srt),
+            },
+        };
+    }
     Ok(options)
 }
 
@@ -5441,7 +6650,86 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_ascii_suffix_ignore_case;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        TORRENT_STALL_RATE_BPS, TorrentSlotAction, TorrentSlotTracker,
+        strip_ascii_suffix_ignore_case,
+    };
+    use crate::{TorrentPhase, TorrentProgress};
+
+    fn sample_progress(phase: TorrentPhase, peers: u32, download_rate: u64) -> TorrentProgress {
+        TorrentProgress {
+            phase,
+            wanted: 1000,
+            done: 0,
+            received: 0,
+            uploaded: 0,
+            seeding_seconds: 0,
+            download_rate,
+            upload_rate: 0,
+            peers,
+            seeds: 0,
+            pieces: 10,
+            reachable: 10,
+            scarce: false,
+            tracker_error: None,
+            proxy_problem: None,
+        }
+    }
+
+    #[test]
+    fn torrent_slot_tracker_yields_when_stalled_or_seeding_and_reclaims_on_recovery() {
+        let mut tracker = TorrentSlotTracker::new(Duration::from_secs(20));
+        let t0 = Instant::now();
+        let zero_peers = sample_progress(TorrentPhase::Downloading, 0, 0);
+        let slow = sample_progress(TorrentPhase::Downloading, 2, TORRENT_STALL_RATE_BPS - 1);
+        let fast = sample_progress(TorrentPhase::Downloading, 2, TORRENT_STALL_RATE_BPS);
+        let checking = sample_progress(TorrentPhase::Checking { progress: 0.5 }, 0, 0);
+        let seeding = sample_progress(TorrentPhase::Seeding, 3, 0);
+
+        // 刚开始 0 peers 不立即让槽；未满 20s 时继续等待
+        assert_eq!(
+            tracker.update(&zero_peers, true, t0),
+            TorrentSlotAction::None
+        );
+        assert_eq!(
+            tracker.update(&slow, true, t0 + Duration::from_secs(19)),
+            TorrentSlotAction::None
+        );
+        // 校验本地文件期间重置停滞计时
+        assert_eq!(
+            tracker.update(&checking, true, t0 + Duration::from_secs(20)),
+            TorrentSlotAction::None
+        );
+        assert_eq!(
+            tracker.update(&zero_peers, true, t0 + Duration::from_secs(21)),
+            TorrentSlotAction::None
+        );
+        // 连续停滞达到 20s 后自动让槽
+        assert_eq!(
+            tracker.update(&zero_peers, true, t0 + Duration::from_secs(41)),
+            TorrentSlotAction::Yield
+        );
+        // 恢复有效下载速率连续 2 次 tick 后重新纳管槽位
+        assert_eq!(
+            tracker.update(&fast, false, t0 + Duration::from_secs(42)),
+            TorrentSlotAction::None
+        );
+        assert_eq!(
+            tracker.update(&fast, false, t0 + Duration::from_secs(43)),
+            TorrentSlotAction::Reclaim
+        );
+        // 进入做种立即让槽
+        assert_eq!(
+            tracker.update(&seeding, true, t0 + Duration::from_secs(44)),
+            TorrentSlotAction::Yield
+        );
+        assert_eq!(
+            tracker.update(&seeding, false, t0 + Duration::from_secs(45)),
+            TorrentSlotAction::None
+        );
+    }
 
     #[test]
     fn strip_ascii_suffix_handles_multibyte_utf8_without_panicking() {

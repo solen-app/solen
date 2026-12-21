@@ -77,10 +77,9 @@ impl From<Error> for Fault {
             | Error::MaxConcurrent(_)
             | Error::TorrentPort(_)
             | Error::DhtBootstrap(_)
-            | Error::PrivateVideo
             | Error::InvalidInput(_) => (1, "invalid-input", None),
             Error::Store(_) => (2, "store", None),
-            Error::Corrupt(_) => (3, "corrupt", None),
+            Error::Corrupt(_) | Error::NewerSchema { .. } => (3, "corrupt", None),
             Error::NotFound(id) => (4, "not-found", Some(*id)),
             Error::Running(id) => (5, "running", Some(*id)),
             Error::Discarding(id) => (6, "discarding", Some(*id)),
@@ -116,7 +115,6 @@ impl From<Error> for Fault {
         };
         use solen_app::intake::{InputError, MAX_LINES};
         let mut parameters = match &error {
-            Error::PrivateVideo => json!({"reason":"private-video"}),
             Error::UpdateCheck(_) => json!({"action":"check"}),
             Error::Intake(problem) => match problem {
                 InputError::Empty => json!({"reason":"empty"}),

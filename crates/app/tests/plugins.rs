@@ -113,6 +113,9 @@ fn service_with_plugins(
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse("http://127.0.0.1:9/index.json").unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -267,6 +270,9 @@ fn example_plugin_end_to_end_resolve_download_ask_and_redirect() {
     let task_jump = service.task(id_jump).unwrap();
     assert_eq!(task_jump.spec.url.as_str(), format!("{base}/protected.mp4"));
     assert!(matches!(task_jump.spec.kind, Kind::File(_)));
+    for task in [&task_own, &task_plug, &task_jump] {
+        assert!(task.spec.source_page.is_some());
+    }
     assert_eq!(
         std::fs::read(out_dir.join("protected.mp4")).unwrap(),
         sample_bytes
@@ -904,6 +910,9 @@ if __name__ == "__main__":
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/index.json")).unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse(&format!("{base}/")).unwrap(),
                 archive: Url::parse(&format!("{base}/")).unwrap(),
@@ -1622,6 +1631,9 @@ if __name__ == "__main__":
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/index.json")).unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -1711,8 +1723,9 @@ if __name__ == "__main__":
     service
         .choose(
             browser_id,
-            Answer::StreamOutput {
+            Answer::Tracks {
                 index: 0,
+                audio: None,
                 folder: Some(manual.clone()),
                 name: Some("chosen".to_owned()),
             },
@@ -1753,6 +1766,9 @@ if __name__ == "__main__":
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/missing-index.json")).unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -1943,6 +1959,9 @@ fn legacy_05x_database_and_components_migrate_and_recover_offline_tasks() {
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse("http://127.0.0.1:9/index.json").unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -2128,6 +2147,9 @@ if __name__ == "__main__":
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/index.json")).unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -2306,6 +2328,9 @@ fn plugin_page_queries_match_urls_enable_overlaps_data_dir_and_readme() {
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/index.json")).unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -3177,6 +3202,9 @@ if __name__ == "__main__":
                 repository: "solen-app/plugins".to_owned(),
                 index: Url::parse(&format!("{base}/index.json")).unwrap(),
                 repo_index_base: Some(Url::parse(&format!("{base}/repos/")).unwrap()),
+                official_mirror: None,
+                index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+                package_timeouts: None,
                 github: GitHub {
                     api: Url::parse("http://127.0.0.1:9/").unwrap(),
                     archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -3782,6 +3810,9 @@ if __name__ == "__main__":
                 repository: "solen-app/plugins".to_owned(),
                 index: Url::parse(&format!("{base}/index-v2.json")).unwrap(),
                 repo_index_base: None,
+                official_mirror: None,
+                index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+                package_timeouts: None,
                 github: GitHub {
                     api: Url::parse(&format!("{base}/")).unwrap(),
                     archive: Url::parse(&format!("{base}/")).unwrap(),
@@ -4271,6 +4302,9 @@ fn index_single_flight_negative_cache_and_invalidation_under_refusing_proxy() {
             )
             .unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -4356,6 +4390,9 @@ fn index_single_flight_negative_cache_and_invalidation_under_refusing_proxy() {
                 repository: "solen-app/plugins".to_owned(),
                 index: Url::parse(&format!("{index_base}/index-v2.json")).unwrap(),
                 repo_index_base: Some(Url::parse(&format!("{index_base}/")).unwrap()),
+                official_mirror: None,
+                index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+                package_timeouts: None,
                 github: GitHub {
                     api: Url::parse("http://127.0.0.1:9/").unwrap(),
                     archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -4554,6 +4591,9 @@ fn suggest_respects_short_timeout_and_cancellation_on_stalled_index() {
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/stalled/index-v2.json")).unwrap(),
             repo_index_base: Some(Url::parse(&format!("{base}/")).unwrap()),
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),

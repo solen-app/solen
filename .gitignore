@@ -17,16 +17,16 @@ __pycache__/
 # rust
 target/
 
-third_party/ffmpeg/build/
-third_party/ffmpeg/dist/
+third_party/ffmpeg/build
+third_party/ffmpeg/dist
 
 # libtorrent、OpenSSL 与 Boost 的源码与静态库，由 third_party/libtorrent/build.sh 生成
-third_party/libtorrent/build/
-third_party/libtorrent/dist/
+third_party/libtorrent/build
+third_party/libtorrent/dist
 
 # 随应用带的 Python 与 QuickJS-NG，由 make runtime（scripts/runtime.py）生成
-third_party/runtime/build/
-third_party/runtime/dist/
+third_party/runtime/build
+third_party/runtime/dist
 
 # 模糊测试积累的输入与崩溃的输入
 fuzz/artifacts/

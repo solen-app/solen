@@ -70,6 +70,7 @@ pub(super) fn row_plan(row: &Row) -> solen_app::Plan {
             logging_in: row.logging_in(),
             pages: true,
             plugin_installable: false,
+            site_cookie_extension: false,
         },
     )
 }
@@ -731,6 +732,7 @@ impl Shell {
         let mut buttons = div().flex().items_center().gap(px(4.));
         for (action, key) in [
             (Action::Forget, "multi-forget"),
+            (Action::DeleteFiles, "multi-delete-files"),
             (Action::Discard, "multi-discard"),
         ] {
             let ids = self.targets(action, cx);
@@ -738,14 +740,18 @@ impl Shell {
             if n == 0 {
                 continue;
             }
-            let label = if action == Action::Forget {
-                tr_format!(
+            let label = match action {
+                Action::Forget => tr_format!(
                     "移除 {n} 条记录…",
                     "移除 {n} 筆紀錄…",
                     "Remove records ({n})…"
-                )
-            } else {
-                tr_format!("放弃 {n} 项…", "放棄 {n} 項…", "Discard ({n})…")
+                ),
+                Action::DeleteFiles => tr_format!(
+                    "连同文件删除 {n} 项…",
+                    "連同檔案刪除 {n} 項…",
+                    "Delete with files ({n})…"
+                ),
+                _ => tr_format!("放弃 {n} 项…", "放棄 {n} 項…", "Discard ({n})…"),
             };
             buttons = buttons.child(
                 Button::new(key, label, ButtonKind::Text)
@@ -776,6 +782,7 @@ impl Shell {
             PendingBulk::PauseBatch { ids, .. } => (Action::Pause, ids),
         };
         let discard = action == Action::Discard;
+        let delete_files = action == Action::DeleteFiles;
         let unchanged = self.still_valid(r, cx);
         let n = ids.len();
         let pausing = action == Action::Pause;
@@ -827,6 +834,12 @@ impl Shell {
                 "放棄 {n} 個任務並清除已下載內容？",
                 "Discard {n} tasks and delete partial downloads?"
             )
+        } else if delete_files {
+            tr_format!(
+                "删除 {n} 条记录及对应本地文件？",
+                "刪除 {n} 筆紀錄及對應本地檔案？",
+                "Delete {n} records and their local files?"
+            )
         } else {
             tr_format!(
                 "移除 {n} 条记录并保留文件？",
@@ -843,6 +856,12 @@ impl Shell {
             tr!("仍然暂停", "仍然暫停", "Pause anyway")
         } else if discard {
             tr!("放弃并删除", "放棄並刪除", "Discard and delete")
+        } else if delete_files {
+            tr!(
+                "删除文件与记录",
+                "刪除檔案與紀錄",
+                "Delete files and records"
+            )
         } else {
             tr!("仅移除记录", "僅移除紀錄", "Remove records")
         };
@@ -956,9 +975,10 @@ impl Shell {
                     for id in ids {
                         match action {
                             Action::Forget => tasks.forget(id, cx),
+                            Action::DeleteFiles => tasks.delete_files(id, cx),
                             Action::Pause => tasks.pause(id),
                             Action::Discard => tasks.discard(id),
-                            _ => unreachable!("批量确认只支持暂停、移除记录或放弃任务"),
+                            _ => unreachable!("批量确认只支持暂停、移除记录、删除文件或放弃任务"),
                         }
                     }
                 });

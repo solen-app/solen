@@ -268,7 +268,7 @@ pub fn show(
         return Some(
             handle
                 .update(cx, |_, window, _app| -> gpui_kit::Result<_> {
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     shell.update(_app, |shell, cx| shell.set_in_tray(false, window, cx))?;
                     window.activate_window();
                     Ok((handle, shell))
@@ -322,7 +322,12 @@ fn hand_over(handoff: Handoff, cx: &mut App) {
 pub fn from_tray(action: Action, cx: &mut App) {
     match action {
         Action::Open => reopen(cx),
-        Action::View(id) => with_shell(cx, |shell, _, cx| shell.select(id, By::Click, cx)),
+        Action::View(id) => with_shell(cx, |shell, window, cx| {
+            shell.reveal_task(id, By::Click, window, cx)
+        }),
+        Action::ViewBatch(id) => with_shell(cx, |shell, window, cx| {
+            shell.reveal_batch(id, By::Click, window, cx)
+        }),
         Action::Paste => with_shell(cx, |shell, window, cx| shell.paste_clipboard(window, cx)),
         Action::Pause => {
             if let Some(tasks) = tasks(cx) {
@@ -362,14 +367,15 @@ fn tell(text: String, cx: &mut App) {
     }
 }
 
-/// Windows 托盘可用时，关闭主窗口保留后台服务。显式退出与保存失败仍走退出流程。
+/// macOS 可从程序坞恢复，Windows 需要可用的托盘。显式退出与保存失败仍走退出流程。
 fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> bool {
     let (Some(shell), Some(tasks)) = (view.upgrade(), tasks(cx)) else {
         return true;
     };
     let departure = tasks.read(cx).departure();
-    #[cfg(target_os = "windows")]
-    if Tray::installed(cx)
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if ((cfg!(target_os = "macos") && !window.is_fullscreen())
+        || (cfg!(target_os = "windows") && Tray::installed(cx)))
         && tasks.read(cx).quit() == Quit::Staying
         && matches!(departure, Departure::Now | Departure::Busy { .. })
     {

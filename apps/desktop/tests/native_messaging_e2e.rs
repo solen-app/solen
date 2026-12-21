@@ -5,7 +5,7 @@
 //!    与 Firefox `<manifest.json> browser-extension@solenapp.org`）即可进入轻量无界面 stdio 模式；
 //! 2. 主程序未运行时返回 `appRunning: false` 与 `accepted: false`，绝不污染 stdout 帧头；
 //! 3. 主程序桥接监听器在线时，经本机鉴权 IPC（Unix domain socket / Windows named pipe + CSPRNG 令牌）完成
-//!    `hello` / `get_rules` / `download` 往返，stdin EOF 后优雅退出码 0。
+//!    `hello` / `download` / `download_batch` 往返，主实例退出后，浏览器仍保持管道打开时宿主也能退出。
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -313,10 +313,20 @@ fn firefox_invocation_forwards_requests_through_authenticated_bridge() {
     assert_eq!(batch["itemCount"], 2);
     assert_eq!(batch["pageTitle"], "Firefox Batch Page");
 
-    drop(stdin);
-    let status = child.wait().unwrap();
-    assert!(status.success(), "退出状态：{status}");
-    drop(listener);
     server_thread.join().unwrap();
+    drop(listener);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            drop(stdin);
+            child.wait().unwrap();
+            panic!("主实例退出后宿主仍在等待浏览器关闭管道");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(status.success(), "退出状态：{status}");
     let _ = std::fs::remove_dir_all(&root);
 }

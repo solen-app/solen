@@ -333,14 +333,6 @@ pub fn error(err: &solen_app::Error) -> String {
                 id.0
             );
         }
-        E::PrivateVideo => {
-            return tr!(
-                "请从私密窗口重新选片",
-                "請從私密視窗重新選片",
-                "Select videos again in the private window"
-            )
-            .to_owned();
-        }
         E::HandoffExpired => {
             return tr!(
                 "交接超时，下载由浏览器继续",
@@ -610,6 +602,34 @@ pub fn error(err: &solen_app::Error) -> String {
             tr!("任务库数据无效", "任務庫資料無效", "Invalid task data"),
             reason.clone(),
         ),
+        E::NewerSchema {
+            found,
+            supported,
+            path,
+            restore_backup,
+        } => {
+            if let Some(backup) = restore_backup {
+                let backup_name = backup
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map_or_else(|| backup.display().to_string(), str::to_owned);
+                let target_name = path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("tasks.sqlite");
+                return tr_format!(
+                    "任务库由新版 Solen 创建（结构 v{found}，当前仅支持至 v{supported}），请升级 Solen；若确需回退，请退出程序后将备份 {backup_name} 恢复为 {target_name}",
+                    "任務庫由新版 Solen 建立（結構 v{found}，目前僅支援至 v{supported}），請升級 Solen；若確需回退，請結束程式後將備份 {backup_name} 還原為 {target_name}",
+                    "This task database was created by a newer Solen (schema v{found}, supported up to v{supported}). Upgrade Solen, or quit and restore {backup_name} over {target_name} to roll back."
+                );
+            }
+            return tr_format!(
+                "任务库由新版 Solen 创建（结构 v{found}，当前仅支持至 v{supported}），请升级 Solen",
+                "任務庫由新版 Solen 建立（結構 v{found}，目前僅支援至 v{supported}），請升級 Solen",
+                "This task database was created by a newer Solen (schema v{found}, supported up to v{supported}). Upgrade Solen."
+            );
+        }
         E::Torrent(reason) => ("BT", reason.clone()),
         E::UpdateCheck(cause) => {
             let failure = crate::format::failure(solen_app::FailureKind::of(cause));

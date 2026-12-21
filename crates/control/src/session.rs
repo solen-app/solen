@@ -344,6 +344,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             let name = match &mut answer {
                 call::Answer::Hls { name, .. }
                 | call::Answer::Web { name, .. }
+                | call::Answer::Paired { name, .. }
                 | call::Answer::Files { name, .. }
                 | call::Answer::File { name, .. } => name.take(),
                 _ => None,
@@ -367,29 +368,37 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             }
             Done::Now(json!({}))
         }
-        Call::ReplaceSource(call::ReplaceSource { id, source }) => {
+        Call::SetExpectedChecksum(call::SetExpectedChecksum {
+            id,
+            expected_checksum,
+        }) => {
+            handle.set_expected_checksum(TaskId(id), expected_checksum)?;
+            Done::Now(json!({}))
+        }
+        Call::ReplaceSource(call::ReplaceSource {
+            id,
+            source,
+            strict_full,
+        }) => {
             let lang = effective_language(handle);
             let input = match source {
                 call::ReplaceSourceParam::SourcePage {} => solen_app::ReplaceInput::FromSourcePage,
                 call::ReplaceSourceParam::Plugin {} => solen_app::ReplaceInput::ReResolvePlugin,
                 call::ReplaceSourceParam::Paste { text } => solen_app::ReplaceInput::Pasted(text),
             };
-            later(handle.replace_source(TaskId(id), input), move |outcome| {
-                wire::replace_outcome(&outcome, lang)
-            })
+            later(
+                handle.replace_source_with_options(TaskId(id), input, strict_full),
+                move |outcome| wire::replace_outcome(&outcome, lang),
+            )
         }
-        Call::ReselectVideo(call::Id { id }) | Call::RedownloadUnconfirmed(call::Id { id }) => {
+        Call::RedownloadUnconfirmed(call::Id { id }) => {
             let at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .and_then(|since| i64::try_from(since.as_secs()).ok())
                 .ok_or_else(|| Fault::internal("系统时间不对"))?;
             later(
-                if matches!(call, Call::ReselectVideo(_)) {
-                    handle.reselect_video(TaskId(id), at)
-                } else {
-                    handle.redownload_unconfirmed(TaskId(id), at)
-                },
+                handle.redownload_unconfirmed(TaskId(id), at),
                 |new_task| json!({ "id": new_task.id.0 }),
             )
         }
@@ -560,7 +569,8 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 Ok(exe) => handle.refresh_browser_statuses(&exe, &context.data_dir),
                 Err(_) => handle.browser_statuses(),
             };
-            Done::Now(wire::browser_statuses(&statuses))
+            let sites = handle.active_extension_cookie_sites();
+            Done::Now(wire::browser_statuses(&statuses, &sites))
         }
         Call::BrowserRegister(call::BrowserRegister { browser }) => {
             let exe = std::env::current_exe()
@@ -575,7 +585,14 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 }
                 None => handle.register_browser_hosts(&exe, &context.data_dir),
             };
-            Done::Now(wire::browser_statuses(&statuses))
+            let sites = handle.active_extension_cookie_sites();
+            Done::Now(wire::browser_statuses(&statuses, &sites))
+        }
+        Call::BrowserClearCookies(call::BrowserClearCookies { site }) => {
+            handle.clear_extension_cookies(site.as_deref());
+            let statuses = handle.browser_statuses();
+            let sites = handle.active_extension_cookie_sites();
+            Done::Now(wire::browser_statuses(&statuses, &sites))
         }
         Call::Batches => {
             let (batches, before) = handle.batches_snapshot(events)?;
@@ -987,13 +1004,23 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
         call::Action::StopSeeding => handle.stop_seeding(id)?,
         call::Action::WriteRecorded => drop(handle.write_recorded(id)?),
         call::Action::SwitchToHls => drop(handle.switch_to_hls(id)?),
-        call::Action::SwitchToMatroska => drop(handle.switch_web_to_matroska(id)?),
+        call::Action::SwitchToMatroska => drop(handle.switch_to_matroska(id)?),
         call::Action::Offload => drop(handle.offload(id, CloudProvider::PikPak)?),
         call::Action::OpenPage => handle.open_page(id)?,
+        call::Action::RequestExtensionCookies => {
+            let query = handle.request_extension_cookies(id)?;
+            return Ok(Done::Now(json!({
+                "requestId": query.request_id,
+                "site": query.site,
+            })));
+        }
         call::Action::StartNow => drop(handle.start_now(id)?),
         call::Action::MoveToFront => handle.move_to_front(&[id])?,
         call::Action::Reannounce => handle.reannounce_torrent(id)?,
         call::Action::Forget => return Ok(later(handle.forget(id), |()| json!({}))),
+        call::Action::DeleteFiles => {
+            return Ok(later(handle.delete_with_files(id), |()| json!({})));
+        }
         call::Action::Discard => {
             return Ok(later(handle.discard(id), |leftovers| {
                 let leftovers: Vec<String> = leftovers.iter().map(ToString::to_string).collect();
@@ -1032,13 +1059,16 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         call::Answer::Hls {
             variant,
             audio,
+            subtitle,
+            subtitle_delivery,
             output,
             audio_only,
             folder,
             ..
         } => Answer::Hls {
-            preference: tracks(handle, id, variant, audio)?,
+            preference: tracks(handle, id, variant, audio, subtitle)?,
             output: output.into(),
+            subtitles: subtitle_delivery.into(),
             audio_only,
             folder: place(
                 folder,
@@ -1049,7 +1079,12 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
                 }),
             )?,
         },
-        call::Answer::Web { choice, folder, .. } => {
+        call::Answer::Web {
+            choice,
+            container,
+            folder,
+            ..
+        } => {
             let cat = match handle.stage(id)? {
                 Some(Stage::Asking(Offer::WebQuality(resolved))) => {
                     let settings = handle.settings()?;
@@ -1062,9 +1097,16 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
             };
             Answer::Web {
                 choice,
+                container: container.map(Into::into),
                 folder: place(folder, cat)?,
             }
         }
+        call::Answer::Paired {
+            container, folder, ..
+        } => Answer::Paired {
+            container: container.into(),
+            folder: place(folder, Some(solen_app::Category::Video))?,
+        },
         call::Answer::Files { wanted, folder, .. } => Answer::Files {
             wanted,
             folder: place(folder, Some(solen_app::Category::Torrent))?,
@@ -1109,15 +1151,19 @@ fn tracks(
     id: TaskId,
     variant: Option<usize>,
     audio: Option<usize>,
+    subtitle: Option<usize>,
 ) -> Result<Tracks, Fault> {
     let probe: Box<Probe> = match handle.stage(id)? {
         Some(Stage::Asking(Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)))) => {
             probe
         }
-        _ if variant.is_none() && audio.is_none() => return Ok(Tracks::default()),
+        _ if variant.is_none() && audio.is_none() && subtitle.is_none() => {
+            return Ok(Tracks::default());
+        }
         _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
     };
-    solen_app::track_preference(&probe, variant, audio).map_err(Fault::invalid_params)
+    solen_app::track_preference_with_subtitle(&probe, variant, audio, subtitle)
+        .map_err(Fault::invalid_params)
 }
 
 /// 当前有效界面语言（用于诊断与网络检测结果本地化）。

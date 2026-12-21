@@ -89,10 +89,18 @@ pub struct Activity {
     pub live_rate: f64,
 }
 
-/// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西）。
+/// 提示卡片附带的快捷操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeAction {
+    /// 打开「设置 · 下载」以修改默认保存目录
+    OpenDownloadSettings,
+}
+
+/// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西，或首单默认目录非阻塞提示）。
 pub struct Notice {
     pub id: u64,
     pub text: String,
+    pub action: Option<NoticeAction>,
 }
 
 pub struct Tasks {
@@ -115,6 +123,8 @@ pub struct Tasks {
     portable: bool,
     notices: Vec<Notice>,
     next_notice: u64,
+    /// 全新空库首次有任务无歧义自动开始下载时，展示一次非阻塞默认保存目录提示
+    first_auto_start_hint_armed: bool,
     quit: Quit,
     /// 撤回过几次退出（见 [`Tasks::stays`]）
     stays: u64,
@@ -246,6 +256,8 @@ impl Tasks {
             });
         let plugin_updates = count_plugin_updates(&service);
         let browser_statuses = service.browser_statuses();
+        let first_auto_start_hint_armed =
+            rows.is_empty() && batches.is_empty() && settings.folder.is_none();
         let mut tasks = Tasks {
             service,
             next_since: rows.len() as u64,
@@ -258,6 +270,7 @@ impl Tasks {
             portable: data_dir.portable,
             notices: Vec::new(),
             next_notice: 0,
+            first_auto_start_hint_armed,
             quit: Quit::Staying,
             stays: 0,
             free_space: None,
@@ -403,6 +416,9 @@ impl Tasks {
             Event::Added { task } => self.added(*task),
             Event::Changed { task } => self.changed(*task, cx),
             Event::Stage { id, stage } => {
+                if matches!(stage.as_deref(), Some(solen_app::Stage::Asking(_))) {
+                    self.first_auto_start_hint_armed = false;
+                }
                 if let Some(row) = self.row_mut(id) {
                     row.set_preparation(stage.map(|stage| *stage));
                 }
@@ -561,7 +577,38 @@ impl Tasks {
                     "Could not create a task from {name}. {reason}"
                 ));
             }
+            Event::ExtensionCookieState { state, .. } => {
+                let text = match state {
+                    solen_app::ExtensionCookieState::Requested { site, .. } => tr_format!(
+                        "已请求读取 {site} 的普通窗口登录信息，请点击浏览器工具栏上的 Solen 扩展图标确认",
+                        "已請求讀取 {site} 的一般視窗登入資訊，請點擊瀏覽器工具列上的 Solen 擴充功能圖示確認",
+                        "Requested normal-window sign-in for {site}. Click the Solen extension icon in your browser to authorize."
+                    ),
+                    solen_app::ExtensionCookieState::AwaitingApproval { site, .. } => tr_format!(
+                        "请在浏览器工具栏点击 Solen 扩展图标，授权读取 {site} 的普通窗口登录信息",
+                        "請在瀏覽器工具列點擊 Solen 擴充功能圖示，授權讀取 {site} 的一般視窗登入資訊",
+                        "Click the Solen extension icon in your browser toolbar to approve sign-in access for {site}."
+                    ),
+                    solen_app::ExtensionCookieState::Applied { site, .. } => tr_format!(
+                        "已从浏览器扩展获取 {site} 的登录信息（仅驻留内存），正在继续",
+                        "已從瀏覽器擴充功能取得 {site} 的登入資訊（僅駐留記憶體），正在繼續",
+                        "Loaded sign-in cookies for {site} into memory. Resuming."
+                    ),
+                    solen_app::ExtensionCookieState::Empty { site } => tr_format!(
+                        "浏览器普通窗口中未找到 {site} 的登录信息，请先在普通窗口登录该网站",
+                        "瀏覽器一般視窗中找不到 {site} 的登入資訊，請先在一般視窗登入該網站",
+                        "No sign-in cookies found for {site} in normal browser windows. Sign in there first."
+                    ),
+                    solen_app::ExtensionCookieState::Denied { site, reason } => tr_format!(
+                        "未能获取 {site} 的扩展登录信息：{reason}",
+                        "未能取得 {site} 的擴充功能登入資訊：{reason}",
+                        "Could not load extension sign-in for {site}. {reason}"
+                    ),
+                };
+                self.add_notice(text);
+            }
             Event::BatchAdded { batch } => {
+                self.first_auto_start_hint_armed = false;
                 let id = batch.id;
                 let previewing = batch.phase == solen_app::BatchPhase::Previewing;
                 if !self.batches.iter().any(|b| b.id == id) {
@@ -604,6 +651,11 @@ impl Tasks {
                     row.unconfirmed_source = unconfirmed;
                 }
             }
+            Event::WeakResumeVerified { id } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.signal(Level::Warn, Message::WeakResumeVerified);
+                }
+            }
         }
         self.rate_at = Instant::now();
         cx.notify();
@@ -613,11 +665,12 @@ impl Tasks {
     fn configured(&mut self, cx: &mut Context<Self>) {
         match self.service.settings() {
             Ok(settings) => {
-                if let Some(folder) = &settings.folder
-                    && *folder != self.folder
-                {
-                    self.folder = folder.clone();
-                    self.watch_free_space(cx);
+                if let Some(folder) = &settings.folder {
+                    self.first_auto_start_hint_armed = false;
+                    if *folder != self.folder {
+                        self.folder = folder.clone();
+                        self.watch_free_space(cx);
+                    }
                 }
                 self.settings = settings.clone();
                 cx.emit(TasksEvent::Configured(Box::new(settings)));
@@ -636,13 +689,26 @@ impl Tasks {
             return;
         }
         let id = task.id;
+        let is_first_task = self.rows.is_empty();
+        let in_batch = task.batch_id.is_some();
+        if !is_first_task || in_batch {
+            self.first_auto_start_hint_armed = false;
+        }
         let started = matches!(
             task.status,
             Status::Running | Status::Preparing | Status::Queued
         );
+        let auto_started = matches!(task.status, Status::Running | Status::Queued);
         let row = Row::new(task, Instant::now(), self.next_since);
+        let ever_waited = row.ever_waited;
+        if ever_waited {
+            self.first_auto_start_hint_armed = false;
+        }
         self.next_since += 1;
         self.rows.push(row);
+        if auto_started && !ever_waited && is_first_task && !in_batch {
+            self.maybe_show_first_auto_start_hint();
+        }
         if started && self.quitting() {
             self.service.pause(id);
         }
@@ -678,6 +744,12 @@ impl Tasks {
         if !task.checksums.is_empty() {
             row.checksum_progress = None;
         }
+        let in_batch = task.batch_id.is_some();
+        let entered_waiting = matches!(task.status, Status::Waiting(_));
+        if entered_waiting {
+            row.ever_waited = true;
+        }
+        let ever_waited = row.ever_waited;
         row.set_task(task);
         if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) {
             row.preparation = None;
@@ -709,10 +781,18 @@ impl Tasks {
         }
         let now_state = state(&row.task.status);
         let now_queued = row.task.status == Status::Queued;
+        let auto_started = !ever_waited
+            && !in_batch
+            && matches!(row.task.status, Status::Running | Status::Queued);
         let started = matches!(
             row.task.status,
             Status::Running | Status::Preparing | Status::Queued
         );
+        if entered_waiting || in_batch {
+            self.first_auto_start_hint_armed = false;
+        } else if auto_started {
+            self.maybe_show_first_auto_start_hint();
+        }
         if !was_queued && now_queued {
             let rank = self.queue_rank(id).unwrap_or(1);
             if let Some(row) = self.row_mut(id) {
@@ -1092,6 +1172,31 @@ impl Tasks {
             .any(solen_app::BrowserStatus::is_connected)
     }
 
+    /// 是否已连接支持按站点授权读取普通窗口 Cookie 的浏览器扩展（`>= v0.8.0`）。
+    pub fn has_site_cookie_extension(&self) -> bool {
+        self.service.has_site_cookie_extension()
+    }
+
+    /// 为非无痕 HTTP(S) 任务发起浏览器扩展站点 Cookie 授权读取请求（仅驻留内存）。
+    pub fn request_extension_cookies(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.request_extension_cookies(id) {
+            self.tell(crate::i18n::error(&error), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 返回本会话在内存中持有扩展授权 Cookie 或待授权请求的站点列表。
+    pub fn active_extension_cookie_sites(&self) -> Vec<String> {
+        self.service.active_extension_cookie_sites()
+    }
+
+    /// 清除本会话内存中缓存的扩展授权 Cookie（`site` 为 `None` 时清除全部站点）。
+    pub fn clear_extension_cookies(&mut self, site: Option<&str>, cx: &mut Context<Self>) {
+        self.service.clear_extension_cookies(site);
+        cx.notify();
+    }
+
     /// 刷新本机浏览器安装与 Native Messaging 注册状态。
     pub fn refresh_browser_statuses(&mut self, cx: &mut Context<Self>) {
         if let Ok(exe) = std::env::current_exe() {
@@ -1218,11 +1323,32 @@ impl Tasks {
 
     /// 加一条提示；调用方随后通知窗口重画。
     fn add_notice(&mut self, text: String) {
+        self.add_notice_with_action(text, None);
+    }
+
+    fn add_notice_with_action(&mut self, text: String, action: Option<NoticeAction>) {
         self.notices.push(Notice {
             id: self.next_notice,
             text,
+            action,
         });
         self.next_notice += 1;
+    }
+
+    /// 全库首单无歧义自动开始时发出一条非阻塞保存目录提示（仅触发一次）。
+    fn maybe_show_first_auto_start_hint(&mut self) {
+        if !self.first_auto_start_hint_armed {
+            return;
+        }
+        self.first_auto_start_hint_armed = false;
+        let home = dirs::home_dir();
+        let folder = crate::format::path(&self.folder, home.as_deref());
+        let text = tr_format!(
+            "首个任务已开始下载，默认保存至 {folder}",
+            "首個任務已開始下載，預設儲存至 {folder}",
+            "First download started · Saving to {folder}"
+        );
+        self.add_notice_with_action(text, Some(NoticeAction::OpenDownloadSettings));
     }
 
     pub fn dismiss_notice(&mut self, id: u64, cx: &mut Context<Self>) {

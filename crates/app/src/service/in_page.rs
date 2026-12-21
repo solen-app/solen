@@ -174,15 +174,7 @@ impl Shared {
             Left::Away { .. } => unreachable!("宿主关掉网页的在上面排回去了"),
             Left::Adopted(found, title) => {
                 let choices = Asked::streams(found, title.as_deref(), settings);
-                let (media, origin) = choices.only_video().expect("自动采用时恰有一个可用候选");
-                let next =
-                    self.adopt_stream(flow, task, media.clone(), origin.clone(), folder, settings)?;
-                if matches!(next, Next::Ask(_)) {
-                    let _store = lock(&self.store);
-                    self.live(flow)?;
-                    lock(&self.video_choices).insert(flow.id, choices);
-                }
-                Ok(next)
+                self.adopt_or_ask(flow, task, choices, folder, settings)
             }
             Left::Streams(found, title) => {
                 Ok(Next::ask(Asked::streams(found, title.as_deref(), settings)))
@@ -279,7 +271,7 @@ impl Shared {
             {
                 return Ok(None);
             }
-            let base_headers = self.effective_headers(id, &task.spec.headers);
+            let base_headers = self.persistent_base_headers(id, &task.spec.headers);
             let merged = crate::page::merge_cookies(&base_headers, cookies);
             if merged == base_headers {
                 return Ok(None);
@@ -403,7 +395,7 @@ impl Shared {
             Ok(cookies) => (cookies, None),
             Err(reason) => (Vec::new(), Some(reason)),
         };
-        let base_headers = self.effective_headers(task.id, &task.spec.headers);
+        let base_headers = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
         let headers = document_headers(&base_headers, &cookies);
         let origin = Origin {
             url: task.spec.url.clone(),
@@ -793,9 +785,9 @@ impl Watch<'_> {
         let engine = self.shared.engine.clone();
         let proxy = self.settings.proxy.clone();
         let preference = crate::preference::probe_preference(self.settings);
-        let mut own = self
-            .shared
-            .effective_headers(self.task.id, &self.task.spec.headers);
+        let mut own =
+            self.shared
+                .effective_headers(self.task.id, &stream.url, &self.task.spec.headers);
         let origin = self.task.spec.url.origin();
         if stream.url.origin() != origin
             || stream

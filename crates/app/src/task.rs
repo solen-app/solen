@@ -15,8 +15,41 @@ use crate::preference::StoredPreference;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
     Mp4,
+    Matroska,
     Hls,
     Both,
+}
+
+/// 选了字幕轨时的交付方式（合并文件为 MP4 / MKV 时生效；纯本地 HLS 自动写入 WebVTT 字幕轨）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleDelivery {
+    /// 软嵌入输出容器（MKV 为 SubRip，MP4 为 mov_text）
+    #[default]
+    Embed,
+    /// 外挂 `.srt` 字幕文件（WebVTT / TTML 按画面时间轴对齐转为 `.srt`）
+    SidecarSrt,
+    /// 同时软嵌入容器并另存外挂 `.srt`
+    Both,
+}
+
+impl SubtitleDelivery {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            SubtitleDelivery::Embed => "embed",
+            SubtitleDelivery::SidecarSrt => "srt",
+            SubtitleDelivery::Both => "both",
+        }
+    }
+
+    pub(crate) fn parse(code: &str) -> Option<Self> {
+        Some(match code {
+            "embed" => SubtitleDelivery::Embed,
+            "srt" => SubtitleDelivery::SidecarSrt,
+            "both" => SubtitleDelivery::Both,
+            _ => return None,
+        })
+    }
 }
 
 /// 任务存储里的编号，新建时由 SQLite 分配。
@@ -67,8 +100,10 @@ pub(crate) enum DraftKind {
         output: OutputKind,
         /// 来源是直播时录制；点播时不起作用
         live: bool,
-        /// 只要音频（原音轨无损提取为 `.m4a`）；不能与本地 HLS 输出同用
+        /// 只要音频（原音轨无损提取为 `.m4a` 或 `.mka`）；不能与本地 HLS 输出同用
         audio_only: bool,
+        /// 选了字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
+        subtitles: SubtitleDelivery,
     },
     /// 单个文件
     File {
@@ -155,8 +190,10 @@ pub struct HlsSpec {
     pub output: OutputSpec,
     /// 来源是直播时录制；点播时不起作用
     pub live: bool,
-    /// 只要音频（原音轨无损提取为 `.m4a`），续传时须给核心相同的值
+    /// 只要音频（原音轨无损提取为 `.m4a` 或 `.mka`），续传时须给核心相同的值
     pub audio_only: bool,
+    /// 选了字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
+    pub subtitles: SubtitleDelivery,
 }
 
 /// 文件任务特有的内容。
@@ -224,35 +261,6 @@ impl WebSpec {
     }
 }
 
-impl Task {
-    pub fn can_reselect_video(&self) -> bool {
-        if self.spec.source_page.is_none()
-            || !matches!(self.status, Status::Done | Status::Failed(_))
-        {
-            return false;
-        }
-        match &self.spec.kind {
-            Kind::Hls(_) | Kind::Web(_) => true,
-            Kind::File(f) => {
-                f.expected.content_type.as_deref().is_some_and(|s| {
-                    let s = s.to_ascii_lowercase();
-                    s.starts_with("video/")
-                        || s.starts_with("audio/mp4")
-                        || s.starts_with("application/mp4")
-                        || s.starts_with("audio/x-m4a")
-                }) || f
-                    .path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| {
-                        crate::naming::is_video_extension(e) || e.eq_ignore_ascii_case("m4a")
-                    })
-            }
-            _ => false,
-        }
-    }
-}
-
 /// 提供云离线的网盘。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudProvider {
@@ -301,7 +309,9 @@ impl TaskSpec {
         match &self.kind {
             Kind::Pending(_) => Vec::new(),
             Kind::Hls(hls) => match &hls.output {
-                OutputSpec::Mp4(path) | OutputSpec::Hls(path) => vec![path],
+                OutputSpec::Mp4(path) | OutputSpec::Matroska(path) | OutputSpec::Hls(path) => {
+                    vec![path]
+                }
                 OutputSpec::Both { mp4, hls } => vec![mp4, hls],
             },
             Kind::File(file) => vec![&file.path],
@@ -386,6 +396,7 @@ impl TaskSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputSpec {
     Mp4(PathBuf),
+    Matroska(PathBuf),
     Hls(PathBuf),
     Both { mp4: PathBuf, hls: PathBuf },
 }
@@ -394,15 +405,13 @@ impl OutputSpec {
     /// 核心的输出选项，任务目录取核心的默认位置（与输出同级的 `<主名>.hsdl`）。新建任务时由此定下任务目录，记在
     /// [`Task::work_dir`]，之后照它指定。
     pub fn options(&self) -> OutputOptions {
-        let file = |path| MergedFile {
-            path,
-            container: Container::Mp4,
-        };
+        let file = |path, container| MergedFile { path, container };
         OutputOptions::new(match self.clone() {
-            OutputSpec::Mp4(path) => Target::File(file(path)),
+            OutputSpec::Mp4(path) => Target::File(file(path, Container::Mp4)),
+            OutputSpec::Matroska(path) => Target::File(file(path, Container::Matroska)),
             OutputSpec::Hls(path) => Target::Hls(path),
             OutputSpec::Both { mp4, hls } => Target::Both {
-                file: file(mp4),
+                file: file(mp4, Container::Mp4),
                 hls,
             },
         })
@@ -615,6 +624,14 @@ impl TaskProxy {
 }
 
 impl Task {
+    /// 只有共用一组 HTTP 请求头的任务可直接编辑。分轨各自的凭据不能跨来源复用。
+    pub fn can_edit_headers(&self) -> bool {
+        self.spec.torrent().is_none()
+            && self.spec.cloud().is_none()
+            && !self.spec.web().is_some_and(crate::WebSpec::page_tracks)
+            && !crate::intake::torrent_source(&self.spec.url)
+    }
+
     /// 连接方式在下一次准备或传输开始时生效。BT 使用独立会话。
     pub fn can_set_proxy(&self) -> bool {
         matches!(
@@ -685,17 +702,108 @@ pub struct Task {
     pub recording: crate::RecordingLog,
 }
 
+/// 单路音视频轨道的实际产出状态（类型化存储，各语言端按生效语言渲染）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TrackOutcome {
+    /// 未经解复用核实或元数据不可读（如单轨原格式直存、纯本地 HLS）
+    #[default]
+    Unknown,
+    /// 明确不含该类轨道（如仅音频任务无画面，或纯画面流无音轨）
+    Absent,
+    /// 已由封装报告核实的实际输出轨道参数
+    Present {
+        codec: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_rate: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channels: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+    },
+}
+
+/// 字幕的实际产出状态。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SubtitleOutcome {
+    #[default]
+    None,
+    Unknown,
+    Produced {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        embedded_codec: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidecar_format: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cues: Option<usize>,
+    },
+}
+
+/// 未进入最终成品的轨道或元数据项。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnpreservedItem {
+    /// 输入中未合入成品的额外音视频流（来自 `MediaReport::unused`）
+    UnusedStream {
+        stream_kind: String,
+        codec: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+    },
+    /// 探测或选择时因格式不支持跳过的字幕轨
+    SkippedSubtitle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        reason: String,
+    },
+    /// 字幕对齐或转封装时因时间损坏/无正文被丢弃的 cue 数
+    DiscardedCues { count: u64 },
+    /// 直播缺片或字幕轨尾部未录到
+    LiveGap {
+        missing_segments: usize,
+        unrecorded_subtitle_tails: usize,
+    },
+}
+
+/// 完成任务实际产出的媒体轨道明细、未保留项及关联外挂字幕路径。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct MediaSummary {
+    /// 实际产出的封装格式（如 `MP4`、`MKV`、`M4A`、`MKA`、`HLS` 或原格式扩展名）；无法核实时为 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub video: TrackOutcome,
+    #[serde(default)]
+    pub audio: TrackOutcome,
+    #[serde(default)]
+    pub subtitle: SubtitleOutcome,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpreserved: Vec<UnpreservedItem>,
+    /// 实际写出的关联外挂字幕文件绝对路径（供完成页展示及「连同文件一起删除」精确清理）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecar_files: Vec<PathBuf>,
+}
+
 /// 完成时写出的结果，供之后显示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
-    /// MP4 里视频流的时长，没有 MP4 或没有视频流时为第 0 条轨分片的声明时长之和；都没有时与文件任务为 None
+    /// MP4 / MKV 里视频流的时长，没有合并文件或没有视频流时为第 0 条轨分片的声明时长之和；都没有时与文件任务为 None
     pub duration: Option<std::time::Duration>,
     /// 主输出文件的字节数，BT 和云离线为所下载文件的总量。分片总量见 [`Self::segment_bytes`]。
     pub bytes: u64,
     /// 为真时 [`Self::bytes`] 统计解密后的分片与 init 段，不能用于核对合并文件的大小。
     pub segment_bytes: bool,
-    /// MP4 里视频流的宽与高；没有时与文件任务为 None
+    /// 合并文件里视频流的宽与高；没有时与文件任务为 None
     pub resolution: Option<(u32, u32)>,
+    /// 实际产出的画质、音轨、字幕、封装格式及未保留项明细（第 29 版之前完成的任务为 None）
+    pub media: Option<Box<MediaSummary>>,
 }
 
 impl Finished {
@@ -706,6 +814,7 @@ impl Finished {
             bytes,
             segment_bytes: false,
             resolution: None,
+            media: None,
         }
     }
 }

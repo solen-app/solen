@@ -18,6 +18,7 @@ pub(super) fn resumes_after_headers(row: &Row) -> bool {
             logging_in: row.logging_in(),
             pages: true,
             plugin_installable: false,
+            site_cookie_extension: false,
         },
     )
     .resume_after_headers
@@ -79,6 +80,18 @@ impl Shell {
         }
         self.confirm_discard = None;
         self.tasks.read(cx).discard(id);
+    }
+
+    /// 连同本地受管文件一起删除已完成任务：第一次点要求确认，第二次点执行删除。
+    pub(super) fn delete_files(&mut self, id: TaskId, confirmed: bool, cx: &mut Context<Self>) {
+        if !confirmed {
+            self.confirm_discard = Some(id);
+            cx.notify();
+            return;
+        }
+        self.confirm_discard = None;
+        self.tasks
+            .update(cx, |tasks, cx| tasks.delete_files(id, cx));
     }
 
     /// 重新登录 PikPak：打开设置页的「网盘」一组（登录的进展在那里），在系统浏览器里打开确认页。
@@ -210,10 +223,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.replace_error = None;
-        let rx = match self
-            .tasks
-            .update(cx, |tasks, cx| tasks.replace_source(id, input, cx))
-        {
+        let strict_full = self.replace_strict_full;
+        let rx = match self.tasks.update(cx, |tasks, cx| {
+            tasks.replace_source(id, input, strict_full, cx)
+        }) {
             Ok(rx) => rx,
             Err(reason) => {
                 self.replace_error = Some((id, reason));
@@ -229,6 +242,7 @@ impl Shell {
                 match outcome {
                     Ok(ReplaceOutcome::Resumed(_)) => {
                         this.replace_error = None;
+                        this.replace_strict_full = false;
                         this.clear_replace_input(id, false, window, cx);
                     }
                     Ok(ReplaceOutcome::Unconfirmed(_)) => {
@@ -261,7 +275,7 @@ impl Shell {
         self.replace_error = None;
         let rx = match self
             .tasks
-            .update(cx, |tasks, cx| tasks.download_copy(id, false, cx))
+            .update(cx, |tasks, cx| tasks.download_copy(id, cx))
         {
             Ok(rx) => rx,
             Err(reason) => {
@@ -285,26 +299,6 @@ impl Shell {
         })
         .detach();
         cx.notify();
-    }
-
-    pub(super) fn reselect_video(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        let rx = match self
-            .tasks
-            .update(cx, |tasks, cx| tasks.download_copy(id, true, cx))
-        {
-            Ok(rx) => rx,
-            Err(reason) => return self.tell(reason, cx),
-        };
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(new_id)) = rx.await {
-                let _closed = this.update(cx, |this, cx| {
-                    this.return_to_batch = None;
-                    this.select(new_id, super::By::Paste, cx);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
     }
 
     /// 换源核对不符时点击「换一个地址」：清除未确认警告面板并聚焦换源输入框。

@@ -1,9 +1,22 @@
 //! 操作一行里的操作：服务排定的（[`solen_app::plan`]）按先后分成主、次与「更多」，最左是放弃或从列表移除；等用户的
 //! 舞台自己列出。
 
-use solen_app::{Action, Situation, Status, plan};
+use solen_app::{Action, FailureKind, Situation, Status, plan};
 
-use crate::tasks::Row;
+use super::Around;
+use crate::tasks::{Row, main_output};
+
+/// 「更多」弹出菜单里的一项操作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoreItem {
+    Action(Action),
+    EditTaskProxy,
+    LocateOutput,
+    RecheckOutput,
+    ViewPlugin { id: String, settings: bool },
+    OpenDiskAccessSettings,
+    SwitchToBuiltinLogin,
+}
 
 /// 舞台上的一个操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,8 +24,10 @@ pub enum Act {
     Do(Action, Rank),
     RecheckOutput,
     LocateOutput,
-    /// 放不下的其余操作（两个以上），点开后在按钮上方列出
-    More(Vec<Action>),
+    /// 403 且生效代理非直连时：切换此任务为直连并立即重试
+    RetryDirectProxy,
+    /// 放不下的其余操作，点开后在按钮上方列出
+    More(Vec<MoreItem>),
     /// 把还没定下的磁力任务交给 PikPak 云离线
     Offload,
     /// 照舞台上的选择开始（主操作）：`label` 写在按钮上，`detail` 为按钮上的小字；`ready` 为 false 时不可用
@@ -68,17 +83,16 @@ pub enum Act {
         primary: bool,
     },
     /// macOS 完全磁盘访问权限失败页（稿 D3）：按原任务重新检查并继续
-    RecheckDiskAccess,
+    RecheckDiskAccess {
+        primary: bool,
+    },
     /// macOS 完全磁盘访问权限失败页（稿 D3）：重新打开 Solen 并在重开后自动重试一次
-    RelaunchForDiskAccess,
+    RelaunchForDiskAccess {
+        primary: bool,
+    },
     /// macOS 完全磁盘访问权限失败页（稿 D3）：改用内置网页登录
     SwitchToBuiltinLogin {
         rank: Rank,
-    },
-    /// macOS 完全磁盘访问权限失败页（稿 D3）：「更多 ▾」菜单（收纳改用内置网页登录、打开插件设置与重开入口）
-    DiskAccessMore {
-        plugin: Option<String>,
-        relaunch: bool,
     },
 }
 
@@ -93,8 +107,28 @@ pub enum Rank {
 /// 放弃任务。
 pub(super) const DISCARD: Act = Act::Do(Action::Discard, Rank::Minor);
 
+/// 向已有操作栏的「更多」菜单追加一项；若当前尚无「更多」，则在首个非放弃项处插入。
+pub(super) fn push_more(acts: &mut Vec<Act>, item: MoreItem) {
+    if let Some(Act::More(items)) = acts.iter_mut().find(|a| matches!(a, Act::More(_))) {
+        if !items.contains(&item) {
+            items.push(item);
+        }
+        return;
+    }
+    let insert_at = acts
+        .iter()
+        .position(|a| {
+            matches!(
+                a,
+                Act::Do(Action::Discard | Action::Forget | Action::DeleteFiles, _)
+            )
+        })
+        .map_or(0, |pos| pos + 1);
+    acts.insert(insert_at, Act::More(vec![item]));
+}
+
 /// 服务给任务 `row` 排定的操作，从左到右。
-pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
+pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     let mut actions = plan(
         &row.task,
         Situation {
@@ -103,18 +137,22 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
             logging_in: row.logging_in(),
             // 应用启动时即注册了网页宿主
             pages: true,
-            plugin_installable,
+            plugin_installable: around.plugin_installable,
+            site_cookie_extension: around.site_cookie_extension,
         },
     )
     .actions;
-    if row.task.status == Status::Done
-        && let Some(present) = &row.present
-    {
-        actions.retain(|action| match action {
-            Action::Play => present.playable,
-            Action::Reveal | Action::Seed => present.shown.is_some(),
-            _ => true,
-        });
+    if row.task.status == Status::Done {
+        if row.present.as_ref().is_none_or(|p| p.shown.is_none()) {
+            actions.retain(|action| *action != Action::DeleteFiles);
+        }
+        if let Some(present) = &row.present {
+            actions.retain(|action| match action {
+                Action::Play => present.playable,
+                Action::Reveal | Action::Seed => present.shown.is_some(),
+                _ => true,
+            });
+        }
     }
     let last = actions
         .pop()
@@ -143,21 +181,57 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
         }
         return acts;
     }
+    let can_proxy =
+        row.idle() && !row.logging_in() && row.task.can_set_proxy() && !around.plugin_multiplex;
+    let offer_direct_retry = can_proxy
+        && !around.effective_proxy_direct
+        && matches!(&row.task.status, Status::Failed(f) if f.kind == FailureKind::Status(403));
+
     if actions.is_empty() {
-        return vec![Act::Do(last, Rank::Primary)];
+        let mut acts = vec![Act::Do(last, Rank::Primary)];
+        if can_proxy {
+            push_more(&mut acts, MoreItem::EditTaskProxy);
+        }
+        return acts;
     }
     let mut rest = actions.into_iter();
     let first = rest.next();
     let second = rest.next();
-    let more: Vec<Action> = rest.collect();
-    let mut acts = vec![Act::Do(last, Rank::Minor)];
-    match more[..] {
-        [] => {}
-        [action] if row.task.status == Status::Done && action == Action::OpenSourcePage => {
-            acts.push(Act::More(more));
+    let mut more: Vec<MoreItem> = rest.map(MoreItem::Action).collect();
+
+    // 完成页输出路径与原主输出不一致时，将「定位文件」「重新检查原位置」收归底栏「更多」
+    if row.task.status == Status::Done
+        && let Some(at) = &row.present
+        && let Some(path) = at.shown.as_deref()
+        && Some(path) != main_output(&row.task.spec)
+    {
+        let fallback = !at.playable
+            && row
+                .task
+                .spec
+                .hls()
+                .is_some_and(|h| h.output.options().target.file().is_some());
+        if fallback {
+            more.push(MoreItem::LocateOutput);
         }
-        [action] => acts.push(Act::Do(action, Rank::Minor)),
+        more.push(MoreItem::RecheckOutput);
+    }
+    if can_proxy {
+        more.push(MoreItem::EditTaskProxy);
+    }
+
+    let mut acts = vec![Act::Do(last, Rank::Minor)];
+    match more.as_slice() {
+        [] => {}
+        [MoreItem::Action(action)]
+            if !(row.task.status == Status::Done && *action == Action::OpenSourcePage) =>
+        {
+            acts.push(Act::Do(*action, Rank::Minor));
+        }
         _ => acts.push(Act::More(more)),
+    }
+    if offer_direct_retry {
+        acts.push(Act::RetryDirectProxy);
     }
     acts.extend(second.map(|action| Act::Do(action, Rank::Secondary)));
     acts.extend(first.map(|action| {
@@ -173,22 +247,40 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
 
 /// macOS「完全磁盘访问权限」失败页（稿 `D3`）的操作排布：
 /// - 未点过「打开系统设置」：`[放弃任务, (打开插件设置)?, 改用内置网页登录, 打开系统设置(主)]`；
-/// - 点过「打开系统设置」：`[放弃任务, 更多 ▾(改用内置网页登录、打开插件设置、需重开时含重新打开 Solen), 打开系统设置(次), 重新检查并继续(主)]`。
+/// - 点过「打开系统设置」且无需重开：`[放弃任务, 更多(改用内置网页登录、打开插件设置?), 打开系统设置(次), 重新检查并继续(主)]`；
+/// - 点过「打开系统设置」且需要重开：`[放弃任务, 更多(打开系统设置、改用内置网页登录、打开插件设置?), 重新检查并继续(次), 重新打开 Solen(主)]`。
 pub(super) fn disk_access_acts(
     state: &crate::disk_access::TaskGuideState,
     plugin: Option<String>,
+    site_cookie_extension: bool,
 ) -> Vec<Act> {
     let mut acts = vec![DISCARD];
     if state.opened {
-        acts.push(Act::DiskAccessMore {
-            plugin,
-            relaunch: state.needs_relaunch,
-        });
-        acts.push(Act::OpenDiskAccessSettings { primary: false });
-        acts.push(Act::RecheckDiskAccess);
+        let mut more = Vec::new();
+        if state.needs_relaunch {
+            more.push(MoreItem::OpenDiskAccessSettings);
+        }
+        if site_cookie_extension {
+            more.push(MoreItem::Action(Action::RequestExtensionCookies));
+        }
+        more.push(MoreItem::SwitchToBuiltinLogin);
+        if let Some(id) = plugin {
+            more.push(MoreItem::ViewPlugin { id, settings: true });
+        }
+        acts.push(Act::More(more));
+        if state.needs_relaunch {
+            acts.push(Act::RecheckDiskAccess { primary: false });
+            acts.push(Act::RelaunchForDiskAccess { primary: true });
+        } else {
+            acts.push(Act::OpenDiskAccessSettings { primary: false });
+            acts.push(Act::RecheckDiskAccess { primary: true });
+        }
     } else {
         if let Some(id) = plugin {
             acts.push(Act::ViewPlugin { id, settings: true });
+        }
+        if site_cookie_extension {
+            acts.push(Act::Do(Action::RequestExtensionCookies, Rank::Secondary));
         }
         acts.push(Act::SwitchToBuiltinLogin {
             rank: Rank::Secondary,
@@ -200,11 +292,10 @@ pub(super) fn disk_access_acts(
 
 /// 换源操作排布：
 /// - 存在未确认差异时：`[放弃任务, 换一个地址, 重新下载 · 另存]`；
-/// - 待换源时保留直接「重试」（及有来源页时的系统浏览器「打开来源页」）在操作栏左侧次要/更多槽位，
-///   右侧按实际具备的来源依次展示：① 有 `source_page` 时「从来源页重新取址」为主操作；
-///   ② 有认领插件时展示「交给〈插件名〉重新解析」（与 ① 并列时为次操作，单独存在时为主操作）；
-///   ③ 两者皆无时以提交换源输入框的「核对并继续」为主操作。
-pub(super) fn source_acts(row: &Row, replaceable_plugin: Option<&str>) -> Vec<Act> {
+/// - 待换源时在「更多」中收纳直接「重试」、来源页「打开来源页」、可改请求头任务的「修改请求头 / 粘贴 curl 并重试」与「任务代理…」；
+/// - 403 且当前生效代理非直连（非多路复用插件）时提供「改用直连重试」；
+/// - 右侧主动作去重：输入框有内容时以「核对并继续」为主；否则有认领插件时仅展示单一插件重解析主按钮，无插件但有来源页时展示从来源页重新取址，两者皆无时展示「核对并继续」。
+pub(super) fn source_acts(row: &Row, around: &Around<'_>) -> Vec<Act> {
     let mut acts = vec![DISCARD];
     if row.unconfirmed_source.is_some() {
         acts.push(Act::ReplaceTryAnother);
@@ -212,31 +303,56 @@ pub(super) fn source_acts(row: &Row, replaceable_plugin: Option<&str>) -> Vec<Ac
         return acts;
     }
     let has_source_page = row.task.spec.openable_source_page().is_some();
-    if has_source_page {
-        acts.push(Act::More(vec![Action::Resume, Action::OpenSourcePage]));
-    } else {
-        acts.push(Act::Do(Action::Resume, Rank::Minor));
+    let has_headers = row.task.can_edit_headers();
+    let can_proxy =
+        row.idle() && !row.logging_in() && row.task.can_set_proxy() && !around.plugin_multiplex;
+    let offer_direct_retry = can_proxy
+        && !around.effective_proxy_direct
+        && matches!(&row.task.status, Status::Failed(f) if f.kind == FailureKind::Status(403));
+
+    let mut more = vec![MoreItem::Action(Action::Resume)];
+    if around.site_cookie_extension {
+        more.push(MoreItem::Action(Action::RequestExtensionCookies));
     }
-    match (has_source_page, replaceable_plugin) {
-        (true, Some(name)) => {
+    if has_source_page {
+        more.push(MoreItem::Action(Action::OpenSourcePage));
+    }
+    if has_headers {
+        more.push(MoreItem::Action(Action::EditHeaders));
+        more.push(MoreItem::Action(Action::PasteCurl));
+    }
+    if can_proxy {
+        more.push(MoreItem::EditTaskProxy);
+    }
+    if more.len() == 1 {
+        acts.push(Act::Do(Action::Resume, Rank::Minor));
+    } else {
+        acts.push(Act::More(more));
+    }
+    if offer_direct_retry {
+        acts.push(Act::RetryDirectProxy);
+    }
+
+    let plugin = around.replaceable_plugin.as_deref();
+    if around.has_replace_input {
+        if let Some(name) = plugin {
             acts.push(Act::ReplaceViaPlugin {
                 name: name.to_owned(),
                 primary: false,
             });
-            acts.push(Act::ReplaceFromSourcePage { primary: true });
+        } else if has_source_page {
+            acts.push(Act::ReplaceFromSourcePage { primary: false });
         }
-        (true, None) => {
-            acts.push(Act::ReplaceFromSourcePage { primary: true });
-        }
-        (false, Some(name)) => {
-            acts.push(Act::ReplaceViaPlugin {
-                name: name.to_owned(),
-                primary: true,
-            });
-        }
-        (false, None) => {
-            acts.push(Act::ReplaceSubmitInput);
-        }
+        acts.push(Act::ReplaceSubmitInput);
+    } else if let Some(name) = plugin {
+        acts.push(Act::ReplaceViaPlugin {
+            name: name.to_owned(),
+            primary: true,
+        });
+    } else if has_source_page {
+        acts.push(Act::ReplaceFromSourcePage { primary: true });
+    } else {
+        acts.push(Act::ReplaceSubmitInput);
     }
     acts
 }
@@ -246,9 +362,10 @@ mod tests {
     use solen_app::{Failure, FailureKind};
 
     use super::*;
+    use crate::stage::testing::around;
     use crate::tasks::{Present, sample::row};
 
-    /// 主操作在最右、放弃在最左，第三个起只有一个时直接列出。
+    /// 主操作在最右、放弃在最左，可设代理时任务代理收纳进「更多」。
     #[test]
     fn the_first_action_is_on_the_right() {
         let mut failed = row(
@@ -259,18 +376,22 @@ mod tests {
             false,
             None,
         );
+        let a = around();
         assert_eq!(
-            planned(&failed, false),
+            planned(&failed, &a),
             [
                 DISCARD,
-                Act::Do(Action::EditHeaders, Rank::Minor),
+                Act::More(vec![
+                    MoreItem::Action(Action::EditHeaders),
+                    MoreItem::EditTaskProxy,
+                ]),
                 Act::Do(Action::OpenFolder, Rank::Secondary),
                 Act::Do(Action::Resume, Rank::Primary),
             ]
         );
         failed.task.status = Status::Running;
         assert_eq!(
-            planned(&failed, false),
+            planned(&failed, &a),
             [DISCARD, Act::Do(Action::Pause, Rank::Secondary)]
         );
     }
@@ -278,17 +399,15 @@ mod tests {
     #[test]
     fn missing_outputs_offer_recovery_instead_of_playback() {
         let mut done = row(Status::Done, false, None);
-        assert_eq!(
-            planned(&done, false),
-            [Act::Do(Action::Forget, Rank::Minor)]
-        );
+        let a = around();
+        assert_eq!(planned(&done, &a), [Act::Do(Action::Forget, Rank::Minor)]);
         done.present = Some(Present {
             playable: false,
             issue: None,
             shown: None,
         });
         assert_eq!(
-            planned(&done, false),
+            planned(&done, &a),
             [
                 Act::Do(Action::Forget, Rank::Minor),
                 Act::LocateOutput,
@@ -298,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn source_acts_preserve_retry_and_open_source_page_alongside_replace_entries() {
+    fn source_acts_deduplicate_plugin_replace_preserve_headers_and_switch_on_input() {
         let mut expired = row(
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
@@ -307,37 +426,71 @@ mod tests {
             false,
             Some(10),
         );
-        // 无来源页、无插件：保留低调「重试」与主操作「核对并继续」
+        let mut a = around();
+        // 无来源页、无插件、非直连 403：更多保留重试/改请求头/curl/代理，操作栏带直连重试与核对并继续
         assert_eq!(
-            source_acts(&expired, None),
+            source_acts(&expired, &a),
             [
                 DISCARD,
-                Act::Do(Action::Resume, Rank::Minor),
+                Act::More(vec![
+                    MoreItem::Action(Action::Resume),
+                    MoreItem::Action(Action::EditHeaders),
+                    MoreItem::Action(Action::PasteCurl),
+                    MoreItem::EditTaskProxy,
+                ]),
+                Act::RetryDirectProxy,
                 Act::ReplaceSubmitInput,
             ]
         );
-        // 有来源页与认领插件：「更多」收纳「重试 + 系统浏览器打开来源页」，右侧并列插件重解析与来源页重取址
+        // 有来源页与认领插件：不再与来源页重取址并列，只保留单一插件重解析主按钮
         expired.task.spec.source_page =
             Some(hs_m3u8_core::Url::parse("https://portal.example/dl").unwrap());
+        a.replaceable_plugin = Some("示例插件".into());
+        a.effective_proxy_direct = true;
         assert_eq!(
-            source_acts(&expired, Some("示例插件")),
+            source_acts(&expired, &a),
             [
                 DISCARD,
-                Act::More(vec![Action::Resume, Action::OpenSourcePage]),
+                Act::More(vec![
+                    MoreItem::Action(Action::Resume),
+                    MoreItem::Action(Action::OpenSourcePage),
+                    MoreItem::Action(Action::EditHeaders),
+                    MoreItem::Action(Action::PasteCurl),
+                    MoreItem::EditTaskProxy,
+                ]),
+                Act::ReplaceViaPlugin {
+                    name: "示例插件".into(),
+                    primary: true,
+                },
+            ]
+        );
+        // 换源输入框非空时：主按钮动态切为「核对并继续」，插件重解析退为次操作
+        a.has_replace_input = true;
+        assert_eq!(
+            source_acts(&expired, &a),
+            [
+                DISCARD,
+                Act::More(vec![
+                    MoreItem::Action(Action::Resume),
+                    MoreItem::Action(Action::OpenSourcePage),
+                    MoreItem::Action(Action::EditHeaders),
+                    MoreItem::Action(Action::PasteCurl),
+                    MoreItem::EditTaskProxy,
+                ]),
                 Act::ReplaceViaPlugin {
                     name: "示例插件".into(),
                     primary: false,
                 },
-                Act::ReplaceFromSourcePage { primary: true },
+                Act::ReplaceSubmitInput,
             ]
         );
     }
 
     #[test]
-    fn disk_access_acts_promote_recheck_after_opening_system_settings() {
+    fn disk_access_acts_promote_recheck_and_relaunch_after_opening_system_settings() {
         let initial = crate::disk_access::TaskGuideState::default();
         assert_eq!(
-            disk_access_acts(&initial, Some("demo".into())),
+            disk_access_acts(&initial, Some("demo".into()), false),
             [
                 DISCARD,
                 Act::ViewPlugin {
@@ -350,21 +503,60 @@ mod tests {
                 Act::OpenDiskAccessSettings { primary: true },
             ]
         );
-        let opened = crate::disk_access::TaskGuideState {
+        assert_eq!(
+            disk_access_acts(&initial, Some("demo".into()), true),
+            [
+                DISCARD,
+                Act::ViewPlugin {
+                    id: "demo".into(),
+                    settings: true,
+                },
+                Act::Do(Action::RequestExtensionCookies, Rank::Secondary),
+                Act::SwitchToBuiltinLogin {
+                    rank: Rank::Secondary,
+                },
+                Act::OpenDiskAccessSettings { primary: true },
+            ]
+        );
+        let opened_only = crate::disk_access::TaskGuideState {
+            opened: true,
+            recheck_denied: None,
+            needs_relaunch: false,
+        };
+        assert_eq!(
+            disk_access_acts(&opened_only, Some("demo".into()), false),
+            [
+                DISCARD,
+                Act::More(vec![
+                    MoreItem::SwitchToBuiltinLogin,
+                    MoreItem::ViewPlugin {
+                        id: "demo".into(),
+                        settings: true,
+                    },
+                ]),
+                Act::OpenDiskAccessSettings { primary: false },
+                Act::RecheckDiskAccess { primary: true },
+            ]
+        );
+        let opened_relaunch = crate::disk_access::TaskGuideState {
             opened: true,
             recheck_denied: Some("系统拒绝访问 Chrome 数据目录".into()),
             needs_relaunch: true,
         };
         assert_eq!(
-            disk_access_acts(&opened, Some("demo".into())),
+            disk_access_acts(&opened_relaunch, Some("demo".into()), false),
             [
                 DISCARD,
-                Act::DiskAccessMore {
-                    plugin: Some("demo".into()),
-                    relaunch: true,
-                },
-                Act::OpenDiskAccessSettings { primary: false },
-                Act::RecheckDiskAccess,
+                Act::More(vec![
+                    MoreItem::OpenDiskAccessSettings,
+                    MoreItem::SwitchToBuiltinLogin,
+                    MoreItem::ViewPlugin {
+                        id: "demo".into(),
+                        settings: true,
+                    },
+                ]),
+                Act::RecheckDiskAccess { primary: false },
+                Act::RelaunchForDiskAccess { primary: true },
             ]
         );
     }

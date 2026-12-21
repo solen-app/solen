@@ -128,6 +128,9 @@ fn open_service_and_install(
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(index_url).unwrap(),
             repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -905,6 +908,7 @@ if __name__ == "__main__":
                 tid,
                 solen_app::Answer::Web {
                     choice: 0,
+                    container: None,
                     folder: out_dir.clone(),
                 },
             )
@@ -989,6 +993,7 @@ if __name__ == "__main__":
             t_size_bad,
             solen_app::Answer::Web {
                 choice: 0,
+                container: None,
                 folder: out_dir.clone(),
             },
         )
@@ -1753,6 +1758,7 @@ if __name__ == "__main__":
     });
     let answer = solen_app::Answer::Web {
         choice,
+        container: None,
         folder: out_dir.clone(),
     };
     let original = service.preview_output(tid_ov, &answer, None).unwrap();

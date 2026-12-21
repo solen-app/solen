@@ -13,7 +13,7 @@ mod steps;
 mod text;
 
 pub use button::{Button, Kind, Size};
-pub use choice::{Toward, chip, lit};
+pub use choice::{Toward, chip, chip_disabled, lit};
 pub use field::{caption, field, input_frame, kbd, pastes_over};
 pub use record::{Line, record};
 pub use stats::{Stat, stats, stats_with_limit};

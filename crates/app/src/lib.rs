@@ -47,9 +47,12 @@ pub use batch::{
 };
 pub use browser::{
     BrowserConnection, BrowserKind, BrowserRegistration, BrowserSettings, BrowserStatus,
-    BrowserSubmission, CHROMIUM_EXTENSION_ID, DEFAULT_MIN_SIZE_BYTES, FIREFOX_EXTENSION_ID,
-    MIN_EXTENSION_VERSION, NATIVE_HOST_NAME, RegistrationIssue, normalize_excluded_sites,
+    BrowserSubmission, CHROMIUM_EXTENSION_ID, DEFAULT_MIN_SIZE_BYTES, ExtensionCookieItem,
+    ExtensionCookieQuery, ExtensionCookieResult, ExtensionCookieState, FIREFOX_EXTENSION_ID,
+    MIN_EXTENSION_VERSION, NATIVE_HOST_NAME, RegistrationIssue, cookie_auth_site_label,
+    extension_site_matches_url, filter_extension_cookies_for_url, normalize_excluded_sites,
     normalize_extensions, parse_browser_extensions, parse_site_host,
+    validate_and_convert_extension_cookies,
 };
 pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
 pub use checksum::{
@@ -65,6 +68,7 @@ pub use diagnostics::{
 };
 pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
 pub use failure::{Failure, FailureKind, is_expired_download, maybe_a_page};
+pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
 pub use naming::{file_name, task_title, title_of};
@@ -75,19 +79,20 @@ pub use page::{
 };
 pub use plugins::{
     Accept, AccountMismatchNotice, AccountOffer, Available, BrowseEntryItem, BrowseOutcome,
-    DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginAccountInfo, PluginAccountState,
-    PluginFlowPhase, PluginFlowSnapshot, PluginInfo, PluginOffer, PluginRepo, PluginSource,
-    PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch, SettingValue, SiteChoice,
-    parse_github_repository,
+    DEFAULT_REPOSITORY, Inspection, InstallFrom, OFFICIAL_PLUGIN_MIRROR_BASE, OfferState,
+    PluginAccountInfo, PluginAccountState, PluginFlowPhase, PluginFlowSnapshot, PluginInfo,
+    PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
+    SettingValue, SiteChoice, official_plugin_mirror_url, parse_github_repository,
 };
-pub use preference::{StoredPreference, track_preference};
+pub use preference::{StoredPreference, track_preference, track_preference_with_subtitle};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use recording::{RecordingLog, RecordingMark, RecordingRun};
 pub use service::{
     Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer,
-    Event, Events, GitHub, Handle, MismatchItem, Offer, OutputPreview, PikPakLogin, PluginConfig,
-    Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot, Stage, Step,
-    StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload, WebProgress,
+    Event, Events, GitHub, Handle, MismatchItem, Offer, OutputEntries, OutputPreview, PikPakLogin,
+    PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot,
+    Stage, Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload,
+    WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
@@ -99,8 +104,9 @@ pub use solen_plugin as plugin;
 pub use store::Store;
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
-    Expected, FileSpec, Finished, HlsSpec, Kind, OutputKind, OutputSpec, PageAsk, PendingSpec,
-    Status, Task, TaskId, TaskProxy, TaskSpec, TorrentSpec, WebSpec,
+    Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary, OutputKind, OutputSpec, PageAsk,
+    PendingSpec, Status, SubtitleDelivery, SubtitleOutcome, Task, TaskId, TaskProxy, TaskSpec,
+    TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
 };
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,

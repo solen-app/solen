@@ -1522,9 +1522,14 @@ impl Shared {
                     runner,
                     url.clone(),
                     headers,
-                    probe_account,
                     cancel.clone(),
-                    (prefs.web_preference, effective_cap, Default::default()),
+                    super::resolve::ResolveOptions {
+                        task_id: None,
+                        account_id: probe_account,
+                        preference: prefs.web_preference,
+                        max_height: effective_cap,
+                        route: Default::default(),
+                    },
                 ) else {
                     return Some((
                         BatchMediaKind::WebVideo,
@@ -2885,7 +2890,7 @@ impl Shared {
                     super::web_task::check_headers(&cookies_only)?;
                     cookies_only
                 } else {
-                    let mut merged = self.effective_headers(task.id, &task.spec.headers);
+                    let mut merged = self.persistent_base_headers(task.id, &task.spec.headers);
                     for (name, value) in &request.headers {
                         if let Some((_, existing)) = merged
                             .iter_mut()
@@ -2904,6 +2909,10 @@ impl Shared {
         if targets.is_empty() {
             return Err(crate::BatchError::NoMatchingCurlTarget.into());
         }
+        let request_has_cookie = request
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
         let mut updated = Vec::with_capacity(targets.len());
         {
             let tx = store.transaction()?;
@@ -2915,6 +2924,11 @@ impl Shared {
                 }
             }
             self.commit(tx, applied)?;
+        }
+        if request_has_cookie {
+            for (tid, _) in &targets {
+                self.remove_extension_cookies(*tid);
+            }
         }
         for t in updated {
             self.events.send(Event::Changed { task: Box::new(t) });

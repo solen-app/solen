@@ -3,7 +3,7 @@
 
 use hs_m3u8_core::Probe;
 use solen_app::web::{AudioCodec, Choice, Container, VideoCodec};
-use solen_app::{Ask, OutputKind, Resolved};
+use solen_app::{Ask, OutputKind, Resolved, SubtitleDelivery, SubtitleSupport};
 
 use super::choose::{self, Chip, Choosing, Group, GroupBody, Item, Options};
 use super::{Act, Around, Big, DISCARD, DiscAt, Pick, Picks, Readout, Scene, steps, tone};
@@ -81,17 +81,17 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
             if let Some(bw) = audio.bandwidth {
                 name = format!("{name} · {}", format::bitrate(bw));
             }
-            Chip {
-                label: if audio.default {
+            Chip::new(
+                if audio.default {
                     tr_format!("{name} · 默认", "{name} · 預設", "{name} · Default")
                 } else {
                     name
                 },
-                selected: picks
+                picks
                     .audio
                     .map_or(audio.default, |picked| picked == audio.index),
-                pick: Pick::Audio(audio.index),
-            }
+                Pick::Audio(audio.index),
+            )
         })
         .collect();
     let mut groups = Vec::new();
@@ -101,6 +101,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
             body: GroupBody::Chips(audio),
         });
     }
+    groups.extend(subtitle_groups(probe, picks));
     groups.push(outputs(picks.output, picks.audio_only));
     groups.push(choose::folder(picks, around));
     let tier = format::variant(selected);
@@ -109,12 +110,12 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
     } else {
         tr!("开始下载", "開始下載", "Start download")
     };
-    let last = if picks.audio_only {
-        tr!("写出 M4A", "輸出 M4A", "Save M4A")
-    } else if picks.output == OutputKind::Hls {
-        tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS")
-    } else {
-        tr!("写出 MP4", "輸出 MP4", "Save MP4")
+    let last = match (picks.output, picks.audio_only) {
+        (OutputKind::Hls, _) => tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS"),
+        (OutputKind::Matroska, true) => tr!("写出 MKA", "輸出 MKA", "Save MKA"),
+        (OutputKind::Matroska, false) => tr!("写出 MKV", "輸出 MKV", "Save MKV"),
+        (_, true) => tr!("写出 M4A", "輸出 M4A", "Save M4A"),
+        (_, false) => tr!("写出 MP4", "輸出 MP4", "Save MP4"),
     };
     let chosen_label = if picks.audio_only {
         tr!("仅音频", "僅音訊", "Audio only").to_owned()
@@ -122,7 +123,11 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
         tier.clone()
     };
     let disc_line = if picks.audio_only {
-        tr!("M4A · 原音轨", "M4A · 原音軌", "M4A · Original audio").to_owned()
+        if picks.output == OutputKind::Matroska {
+            tr!("MKA · 原音轨", "MKA · 原音軌", "MKA · Original audio").to_owned()
+        } else {
+            tr!("M4A · 原音轨", "M4A · 原音軌", "M4A · Original audio").to_owned()
+        }
     } else {
         let mut brief: Vec<String> = format::variant_codec(selected)
             .map(str::to_owned)
@@ -218,6 +223,11 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
         );
     }
     let tier = web_tier(option);
+    let mut groups = Vec::new();
+    if let Some(container_group) = web_containers(option, picks.web_container) {
+        groups.push(container_group);
+    }
+    groups.push(choose::folder(picks, around));
     choose::waiting(
         Readout {
             state: tr!("选择画质", "選擇畫質", "Choose quality").into(),
@@ -235,7 +245,7 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
                 items,
                 rings: Vec::new(),
             },
-            groups: vec![choose::folder(picks, around)],
+            groups,
         }),
         choose::headers(row)
             .into_iter()
@@ -255,25 +265,177 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
     )
 }
 
-/// 「输出」一组：MP4、本地 HLS、两者、仅音频 (M4A)。
+/// 「成品格式」一组：MP4、MKV、原格式 (本地 HLS)、两者、仅音频 (M4A / MKA)。
 pub(super) fn outputs(selected: OutputKind, audio_only: bool) -> Group {
-    let mut chips: Vec<Chip> = [OutputKind::Mp4, OutputKind::Hls, OutputKind::Both]
-        .into_iter()
-        .map(|kind| Chip {
-            label: format::output(kind).to_owned(),
-            selected: !audio_only && kind == selected,
-            pick: Pick::Output(kind),
-        })
-        .collect();
-    chips.push(Chip {
-        label: tr!("仅音频 (M4A)", "僅音訊 (M4A)", "Audio only (M4A)").to_owned(),
-        selected: audio_only,
-        pick: Pick::AudioOnly,
-    });
+    let mut chips: Vec<Chip> = [
+        OutputKind::Mp4,
+        OutputKind::Matroska,
+        OutputKind::Hls,
+        OutputKind::Both,
+    ]
+    .into_iter()
+    .map(|kind| {
+        Chip::new(
+            format::output(kind).to_owned(),
+            !audio_only && kind == selected,
+            Pick::Output(kind),
+        )
+    })
+    .collect();
+    chips.push(Chip::new(
+        tr!("仅音频 (M4A)", "僅音訊 (M4A)", "Audio only (M4A)").to_owned(),
+        audio_only && selected != OutputKind::Matroska,
+        Pick::AudioOnly(OutputKind::Mp4),
+    ));
+    chips.push(Chip::new(
+        tr!("仅音频 (MKA)", "僅音訊 (MKA)", "Audio only (MKA)").to_owned(),
+        audio_only && selected == OutputKind::Matroska,
+        Pick::AudioOnly(OutputKind::Matroska),
+    ));
     Group {
-        caption: tr!("输出", "輸出", "Output"),
+        caption: tr!("成品格式", "成品格式", "Format"),
         body: GroupBody::Chips(chips),
     }
+}
+
+/// HLS / DASH 字幕轨与字幕输出方式（单条 `.srt` 基础字幕，不可用字幕以禁用项标明原因）。
+pub(super) fn subtitle_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
+    let Some(master) = &probe.master else {
+        return Vec::new();
+    };
+    let selected = master
+        .variants
+        .get(picks.tier)
+        .unwrap_or(&master.selected.variant);
+    let Some(group_id) = selected.subtitle_group.as_ref() else {
+        return Vec::new();
+    };
+    let tracks: Vec<_> = master
+        .subtitles
+        .iter()
+        .filter(|sub| &sub.group == group_id)
+        .collect();
+    if tracks.is_empty() {
+        return Vec::new();
+    }
+    let mut chips = vec![Chip::new(
+        tr!("不下载字幕", "不下載字幕", "No subtitles").to_owned(),
+        picks.subtitle.is_none(),
+        Pick::Subtitle(None),
+    )];
+    for sub in tracks {
+        let mut label = sub
+            .name
+            .clone()
+            .or_else(|| sub.language.clone())
+            .unwrap_or_else(|| tr_format!("字幕 {}", "字幕 {}", "Subtitle {}", sub.index + 1));
+        if sub.forced {
+            label = tr_format!("{label} · 强制", "{label} · 強制", "{label} · Forced");
+        }
+        match &sub.support {
+            SubtitleSupport::Supported => {
+                chips.push(Chip::new(
+                    label,
+                    picks.subtitle == Some(sub.index),
+                    Pick::Subtitle(Some(sub.index)),
+                ));
+            }
+            SubtitleSupport::Unsupported(_) => {
+                chips.push(Chip::disabled(tr_format!(
+                    "{label} · 格式不支持",
+                    "{label} · 格式不支援",
+                    "{label} · Unsupported"
+                )));
+            }
+            SubtitleSupport::Unreadable(_) => {
+                chips.push(Chip::disabled(tr_format!(
+                    "{label} · 无法读取",
+                    "{label} · 無法讀取",
+                    "{label} · Unreadable"
+                )));
+            }
+            SubtitleSupport::NotRead => {
+                chips.push(Chip::disabled(tr_format!(
+                    "{label} · 不可用",
+                    "{label} · 不可用",
+                    "{label} · Unavailable"
+                )));
+            }
+        }
+    }
+    let mut groups = vec![Group {
+        caption: tr!("字幕", "字幕", "Subtitles"),
+        body: GroupBody::Chips(chips),
+    }];
+    if picks.subtitle.is_some() && picks.output != OutputKind::Hls {
+        groups.push(Group {
+            caption: tr!("字幕方式", "字幕方式", "Subtitle delivery"),
+            body: GroupBody::Chips(vec![
+                Chip::new(
+                    tr!("内封", "內封", "Embedded").to_owned(),
+                    picks.subtitle_delivery == SubtitleDelivery::Embed,
+                    Pick::SubtitleDelivery(SubtitleDelivery::Embed),
+                ),
+                Chip::new(
+                    tr!("外挂 .srt", "外掛 .srt", "Sidecar .srt").to_owned(),
+                    picks.subtitle_delivery == SubtitleDelivery::SidecarSrt,
+                    Pick::SubtitleDelivery(SubtitleDelivery::SidecarSrt),
+                ),
+                Chip::new(
+                    tr!("内封 + 外挂 .srt", "內封 + 外掛 .srt", "Embedded + .srt").to_owned(),
+                    picks.subtitle_delivery == SubtitleDelivery::Both,
+                    Pick::SubtitleDelivery(SubtitleDelivery::Both),
+                ),
+            ]),
+        });
+    }
+    groups
+}
+
+/// 网页视频的「成品格式」选项：按编码能力提供原格式 / MP4 / MKV，不兼容 MP4 时弱化标明原因。
+pub(super) fn web_containers(option: &Choice, picked: Option<Container>) -> Option<Group> {
+    let allowed = option.allowed_containers();
+    if allowed.len() <= 1 && option.mp4_incompatible_reason().is_none() {
+        return None;
+    }
+    let effective = picked
+        .filter(|c| allowed.contains(c))
+        .unwrap_or(option.container);
+    let mut chips = Vec::new();
+    for container in [Container::Original, Container::Mp4, Container::Matroska] {
+        if allowed.contains(&container) {
+            let label = match container {
+                Container::Original => {
+                    let ext = option
+                        .output_extension_for(Container::Original)
+                        .to_uppercase();
+                    tr_format!("原格式 ({ext})", "原格式 ({ext})", "Original ({ext})")
+                }
+                Container::Mp4 => if option.video.is_none() { "M4A" } else { "MP4" }.to_owned(),
+                Container::Matroska => {
+                    if option.video.is_none() { "MKA" } else { "MKV" }.to_owned()
+                }
+            };
+            chips.push(Chip::new(
+                label,
+                effective == container,
+                Pick::WebContainer(container),
+            ));
+        } else if container == Container::Mp4 && option.mp4_incompatible_reason().is_some() {
+            chips.push(Chip::disabled(
+                tr!(
+                    "MP4 · 编码不兼容",
+                    "MP4 · 編碼不相容",
+                    "MP4 · Incompatible codec"
+                )
+                .to_owned(),
+            ));
+        }
+    }
+    Some(Group {
+        caption: tr!("成品格式", "成品格式", "Format"),
+        body: GroupBody::Chips(chips),
+    })
 }
 
 /// 网页视频一档画质的清晰度：`1080p60`、`2160p HDR10`；只要音频的为「音频」，不知道分辨率的为「原画」。

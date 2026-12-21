@@ -207,15 +207,25 @@ impl Offer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// HLS / DASH（[`Offer::Quality`] 与认出播放列表的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
-    /// 下标）、输出种类、是否只要音频与保存目录
+    /// 下标）、输出种类、字幕输出方式、是否只要音频与保存目录
     Hls {
         preference: Preference,
         output: OutputKind,
+        subtitles: crate::SubtitleDelivery,
         audio_only: bool,
         folder: PathBuf,
     },
-    /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标与保存目录
-    Web { choice: usize, folder: PathBuf },
+    /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标、可选封装容器覆盖与保存目录
+    Web {
+        choice: usize,
+        container: Option<crate::web::Container>,
+        folder: PathBuf,
+    },
+    /// 浏览器配对音视频流（认出配对流的 [`Offer::Confirm`]）：输出容器（MP4 或 MKV）与保存目录
+    Paired {
+        container: crate::web::Container,
+        folder: PathBuf,
+    },
     /// 种子（[`Offer::Files`] 与认出种子的 [`Offer::Confirm`]）：要下的文件（[`crate::TorrentFile::index`]，至少一个）
     /// 与保存目录，由本机 BT 下
     Files { wanted: Vec<i32>, folder: PathBuf },
@@ -227,12 +237,6 @@ pub enum Answer {
     Tracks {
         index: usize,
         audio: Option<usize>,
-        folder: Option<PathBuf>,
-        name: Option<String>,
-    },
-    /// 采用候选且沿用用户手工编辑的输出。自动开始时也必须使用这些值。
-    StreamOutput {
-        index: usize,
         folder: Option<PathBuf>,
         name: Option<String>,
     },
@@ -291,14 +295,20 @@ pub(super) struct Asked {
     origin: Option<Origin>,
     /// [`Offer::Streams`]、[`Offer::Browsing`] 各条流的来历，与可选项一一对应；没探测成的为 None
     streams: Vec<Option<Origin>>,
-    /// 与候选一一对应，用于再次打开同一网页时识别同一框架。
-    frames: Vec<Option<Url>>,
+    /// 与候选一一对应，区分不同页面上的同一嵌入播放器。
+    frames: Vec<StreamFrame>,
     /// 登录用的网页开着（[`PageAsk::Login`]）时：用户的回答经它交给开着网页的那一轮
     pub login: Option<mpsc::UnboundedSender<LoginAnswer>>,
     /// [`Offer::Duplicate`] 时保留已准备好的草稿，用户决定后直接按该草稿定下
     pending_draft: Option<Box<Draft>>,
     /// [`Offer::AccountRequired`] 时随状态落盘持久化的等待插件与目标条件
     pub account_wait: Option<AccountWait>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct StreamFrame {
+    top: Option<Url>,
+    frame: Option<Url>,
 }
 
 /// 用户对登录用的网页的回答。
@@ -398,7 +408,10 @@ impl Asked {
                         .strip_suffix(['p', 'P'])
                         .is_some_and(|height| height.parse::<u32>().is_ok())
             });
-            frames.push(found.frame);
+            frames.push(StreamFrame {
+                top: found.top,
+                frame: found.frame,
+            });
             options.push(StreamOption {
                 source: StreamSource::Page,
                 previous: false,
@@ -577,11 +590,8 @@ fn default_preference(probe: &Probe) -> Preference {
     }
 }
 
-/// 只接受本次探测提供的画质与所属音轨。未指定画质时按探测的默认画质核对音频组。
+/// 只接受本次探测提供的画质、所属音轨与单条支持的字幕轨。未指定画质时按探测的默认画质核对音频组与字幕组。
 pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
-    if preference.subtitles != Renditions::None {
-        return false;
-    }
     let variant = if preference.variant == VariantChoice::Best {
         probe.master.as_ref().map(|master| &master.selected.variant)
     } else {
@@ -595,33 +605,66 @@ pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
         };
         Some(variant)
     };
-    let Renditions::These(choices) = &preference.audio else {
-        return preference.audio == Renditions::Default;
+    let audio_ok = match &preference.audio {
+        Renditions::Default | Renditions::None => true,
+        Renditions::These(choices) => {
+            let [choice] = choices.as_slice() else {
+                return false;
+            };
+            let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
+                // 混合音轨没有可核对的语言或轨道标识。
+                return false;
+            };
+            probe
+                .master
+                .iter()
+                .flat_map(|master| &master.audio)
+                .any(|audio| {
+                    &audio.group == group
+                        && match choice {
+                            RenditionChoice::Language(language) => {
+                                !audio.alternate
+                                    && audio
+                                        .language
+                                        .as_ref()
+                                        .is_some_and(|found| found.eq_ignore_ascii_case(language))
+                            }
+                            _ => audio.choice() == *choice,
+                        }
+                })
+        }
+        _ => false,
     };
-    let [choice] = choices.as_slice() else {
+    if !audio_ok {
         return false;
-    };
-    let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
-        // 混合音轨没有可核对的语言或轨道标识。
-        return false;
-    };
-    probe
-        .master
-        .iter()
-        .flat_map(|master| &master.audio)
-        .any(|audio| {
-            &audio.group == group
-                && match choice {
-                    RenditionChoice::Language(language) => {
-                        !audio.alternate
-                            && audio
+    }
+    match &preference.subtitles {
+        Renditions::None | Renditions::Default => true,
+        Renditions::These(choices) => {
+            let [choice] = choices.as_slice() else {
+                return false;
+            };
+            let Some(group) = variant.and_then(|v| v.subtitle_group.as_ref()) else {
+                return false;
+            };
+            probe
+                .master
+                .iter()
+                .flat_map(|master| &master.subtitles)
+                .any(|sub| {
+                    &sub.group == group
+                        && matches!(sub.support, hs_m3u8_core::SubtitleSupport::Supported)
+                        && match choice {
+                            RenditionChoice::Language(language) => sub
                                 .language
                                 .as_ref()
-                                .is_some_and(|found| found.eq_ignore_ascii_case(language))
-                    }
-                    _ => audio.choice() == *choice,
-                }
-        })
+                                .is_some_and(|found| found.eq_ignore_ascii_case(language)),
+                            _ => sub.choice() == *choice,
+                        }
+                })
+        }
+        _ => false,
+    }
 }
 
 fn absolute(folder: &Path) -> Result<(), Error> {
@@ -657,14 +700,19 @@ fn categorized(
     settings.resolve_folder(&fallback, auto, cat)
 }
 
+struct HlsDraftMode {
+    output: OutputKind,
+    subtitles: crate::SubtitleDelivery,
+    audio_only: bool,
+}
+
 /// 把还没定下的任务 `task` 定下为 HLS 任务的草稿：地址、请求头照 `origin`（网页里找到的流；任务照网页的标题取名），
 /// 没有时照任务自己的。
 fn hls_draft(
     task: &Task,
     probe: &Probe,
     preference: Preference,
-    output: OutputKind,
-    audio_only: bool,
+    mode: HlsDraftMode,
     folder: PathBuf,
     origin: Option<&Origin>,
 ) -> Draft {
@@ -684,9 +732,10 @@ fn hls_draft(
         kind: DraftKind::Hls {
             title: origin.and_then(|origin| origin.title.clone()),
             preference,
-            output,
+            output: mode.output,
+            subtitles: mode.subtitles,
             live: probe.live,
-            audio_only,
+            audio_only: mode.audio_only,
         },
     }
 }
@@ -701,6 +750,18 @@ fn multiple_audio(probe: &Probe) -> bool {
             .filter(|track| track.separate && !track.alternate && Some(&track.group) == group)
             .nth(1)
             .is_some()
+    })
+}
+
+/// 当前画质引用的字幕组里是否有可选字幕轨。
+fn has_subtitles(probe: &Probe) -> bool {
+    probe.master.as_ref().is_some_and(|master| {
+        let group = master.selected.variant.subtitle_group.as_ref();
+        group.is_some()
+            && master
+                .subtitles
+                .iter()
+                .any(|track| Some(&track.group) == group)
     })
 }
 
@@ -725,8 +786,11 @@ fn hls_next_with_rule(
             task,
             &probe,
             preference,
-            OutputKind::Mp4,
-            rule.audio_only,
+            HlsDraftMode {
+                output: OutputKind::Mp4,
+                subtitles: crate::SubtitleDelivery::default(),
+                audio_only: rule.audio_only,
+            },
             folder,
             origin.as_ref(),
         )));
@@ -737,7 +801,7 @@ fn hls_next_with_rule(
             && master.variants.iter().any(|v| v.resolution.is_some());
         master.variants.len() >= 2 && !auto_select
     });
-    let offer = if choose_quality || multiple_audio(&probe) {
+    let offer = if choose_quality || multiple_audio(&probe) || has_subtitles(&probe) {
         Offer::Quality(probe)
     } else if settings.confirm_before_start {
         Offer::Confirm(Recognized::Hls(probe))
@@ -748,8 +812,11 @@ fn hls_next_with_rule(
             task,
             &probe,
             preference,
-            OutputKind::Mp4,
-            false,
+            HlsDraftMode {
+                output: OutputKind::Mp4,
+                subtitles: crate::SubtitleDelivery::default(),
+                audio_only: false,
+            },
             folder,
             origin.as_ref(),
         )));
@@ -880,7 +947,6 @@ pub(super) struct AddMeta {
     pub source_browser: Option<crate::BrowserKind>,
     pub suggested_filename: Option<String>,
     pub incognito: bool,
-    pub force_auto_number: bool,
     pub plugin_account: Option<String>,
     pub proxy: crate::TaskProxy,
     pub redownload_preset: Option<super::replace::RedownloadPreset>,
@@ -906,7 +972,11 @@ fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
     {
         if preset_ao {
             *audio_only = true;
-            *output = OutputKind::Mp4;
+            *output = if preset_out == OutputKind::Matroska {
+                OutputKind::Matroska
+            } else {
+                OutputKind::Mp4
+            };
         } else if !*audio_only {
             *output = preset_out;
         }
@@ -966,7 +1036,16 @@ impl super::Handle {
                 None
             };
             let base = output::draft_base(&draft, info, rule.as_ref())?;
-            let torrent = info.map(|info| (info.single_file(), info.info_hash.clone()));
+            let torrent = match &draft.kind {
+                DraftKind::Torrent { wanted, .. } => {
+                    let info = info.expect("BT 草稿来自已解析的种子");
+                    Some((
+                        output::OutputEntries::torrent(info, wanted),
+                        info.info_hash.clone(),
+                    ))
+                }
+                _ => None,
+            };
             (draft, base, torrent, store::taken_paths(&tx)?)
         };
         output::preview(&draft, &base, torrent, &taken)
@@ -1002,7 +1081,6 @@ impl Shared {
                 suggested_filename: None,
                 incognito: false,
                 proxy,
-                force_auto_number: false,
                 plugin_account: None,
                 redownload_preset: None,
             },
@@ -1039,7 +1117,6 @@ impl Shared {
                 suggested_filename,
                 incognito: submission.incognito,
                 proxy: Default::default(),
-                force_auto_number: false,
                 plugin_account: None,
                 redownload_preset: None,
             },
@@ -1076,7 +1153,6 @@ impl Shared {
             source_browser,
             suggested_filename,
             incognito,
-            force_auto_number,
             plugin_account,
             redownload_preset,
             proxy,
@@ -1178,7 +1254,6 @@ impl Shared {
             super::Setting::Proxy(value.clone()).check()?;
             store::set_task_proxy(&tx, id, Some(value))?;
         }
-        let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
         // 写事务可能等待其他写入。此时退出会回滚新行，也不会发布任务或保留私密请求头。
         if expires_at.is_some_and(|deadline| std::time::SystemTime::now() >= deadline) {
             return Err(Error::HandoffExpired);
@@ -1186,9 +1261,7 @@ impl Shared {
         if incognito {
             store::mark_private(&tx, id)?;
         }
-        if matches!(entry, Entry::Return(_) | Entry::Page) {
-            store::mark_video_copy(&tx, id)?;
-        }
+        let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
         if let Entry::Browser(videos) = &entry {
             store::set_browser_videos(&tx, id, if incognito { &[] } else { videos })?;
             if incognito {
@@ -1200,9 +1273,6 @@ impl Shared {
         }
         if let Some(name) = suggested_filename {
             lock(&self.ephemeral_filenames).insert(id, name);
-        }
-        if force_auto_number {
-            lock(&self.force_auto_number).insert(id);
         }
         if let Some(preset) = redownload_preset {
             lock(&self.redownload_presets).insert(id, preset);
@@ -1367,6 +1437,7 @@ impl Shared {
                 answer,
                 Answer::Hls { .. }
                     | Answer::Web { .. }
+                    | Answer::Paired { .. }
                     | Answer::Files { .. }
                     | Answer::File { .. }
             )
@@ -1420,6 +1491,12 @@ impl Shared {
                         }
                         if task.spec.web().is_some() {
                             super::web_task::check_headers(&headers)?;
+                        }
+                        if headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                        {
+                            self.remove_extension_cookies(id);
                         }
                         let _ = self.persist_headers_respecting_ephemeral(&tx, id, headers)?;
                         self.commit(tx, applied)?;
@@ -1749,8 +1826,8 @@ impl Shared {
             lock(&self.offers).insert(id, asked);
             offer
         });
-        self.announce_in(&mut store, id, ending, offer, Vec::new(), saved);
         drop(guard);
+        self.announce_in(&mut store, id, ending, offer, Vec::new(), saved);
     }
 
     /// 任务 `id` 在运行表里的登记还是 `guard` 的那一次（没被另一轮或下载顶掉）。
@@ -1849,7 +1926,11 @@ impl Shared {
                 };
                 let folder = categorized(task, folder, settings, cat);
                 let out_kind = if preset_audio_only {
-                    OutputKind::Mp4
+                    if preset_output == OutputKind::Matroska {
+                        OutputKind::Matroska
+                    } else {
+                        OutputKind::Mp4
+                    }
                 } else {
                     preset_output
                 };
@@ -1857,8 +1938,11 @@ impl Shared {
                     task,
                     &probe,
                     preference,
-                    out_kind,
-                    preset_audio_only,
+                    HlsDraftMode {
+                        output: out_kind,
+                        subtitles: crate::SubtitleDelivery::default(),
+                        audio_only: preset_audio_only,
+                    },
                     folder,
                     origin.as_ref(),
                 )));
@@ -1983,19 +2067,8 @@ impl Shared {
                     previous.append_videos(*asked)?;
                     return Ok(Next::ask(previous));
                 }
-                if let Some((media, origin)) = asked.only_video() {
-                    let (task, folder, settings) = self.unsettled(flow)?;
-                    self.adopt_stream(
-                        flow,
-                        &task,
-                        media.clone(),
-                        origin.clone(),
-                        folder,
-                        &settings,
-                    )
-                } else {
-                    Ok(Next::Ask(asked))
-                }
+                let (task, folder, settings) = self.unsettled(flow)?;
+                self.adopt_or_ask(flow, &task, *asked, folder, &settings)
             }
             Entry::Install(offer) => {
                 if !self.plugins.available() {
@@ -2120,7 +2193,7 @@ impl Shared {
         };
         let mut source = Source::new(task.spec.url.clone());
         source.preference = crate::preference::probe_preference(&settings);
-        source.http.headers = self.effective_headers(task.id, &task.spec.headers);
+        source.http.headers = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
         source.http.proxy = settings.proxy.clone();
         let identified = {
             let Some(Ok(_permit)) = flow
@@ -2203,8 +2276,8 @@ impl Shared {
                 .map_or_else(|| task.spec.url.clone(), |o| o.url.clone()),
         );
         source.http.headers = match origin.as_ref() {
-            Some(o) => self.effective_headers(task.id, &o.headers),
-            None => self.effective_headers(task.id, &task.spec.headers),
+            Some(o) => self.effective_headers(task.id, &source.url, &o.headers),
+            None => self.effective_headers(task.id, &source.url, &task.spec.headers),
         };
         source.http.proxy = settings.proxy.clone();
         let fetched = match self.engine.fetch(&source, TORRENT_LIMIT).await {
@@ -2257,6 +2330,25 @@ impl Shared {
             settings.confirm_before_start = false;
         }
         Ok((task, folder, settings))
+    }
+
+    pub(super) fn adopt_or_ask(
+        &self,
+        flow: &Flow,
+        task: &Task,
+        mut choices: Asked,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Next, Stop> {
+        let Some((media, origin)) = choices.select_only_video() else {
+            return Ok(Next::ask(choices));
+        };
+        let next =
+            self.adopt_stream(flow, task, media.clone(), origin.clone(), folder, settings)?;
+        let _store = lock(&self.store);
+        self.live(flow)?;
+        lock(&self.video_choices).insert(flow.id, choices);
+        Ok(next)
     }
 
     /// 采用网页里找到的一条流：HLS 走 [`Shared::hls_next`]，直链视频文件走 [`Shared::file_next`] 并保留网页标题与请求头。
@@ -2357,7 +2449,7 @@ impl Shared {
         plugin: String,
     ) -> Result<Next, Stop> {
         let mut task = task.clone();
-        let mut effective = self.effective_headers(task.id, &task.spec.headers);
+        let mut effective = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
         let mut tried_accounts: BTreeSet<String> = BTreeSet::new();
         let mut rejected_accounts: Vec<String> = Vec::new();
         let mut tried_anonymous = false;
@@ -2482,13 +2574,14 @@ impl Shared {
                     runner,
                     task.spec.url.clone(),
                     &effective,
-                    attempt_account.clone(),
                     flow.cancel.clone(),
-                    (
-                        settings.web_preference,
-                        settings.max_height,
-                        task.proxy.clone(),
-                    ),
+                    super::resolve::ResolveOptions {
+                        task_id: Some(task.id),
+                        account_id: attempt_account.clone(),
+                        preference: settings.web_preference,
+                        max_height: settings.max_height,
+                        route: task.proxy.clone(),
+                    },
                 )
                 .map_err(|error| Stop::of(&error))?;
             let outcome = {
@@ -2792,6 +2885,7 @@ impl Shared {
                 )
             })?;
             let id = flow.id;
+            self.remove_extension_cookies(id);
             let updated = {
                 let mut store = lock(&self.store);
                 self.live(flow)?;
@@ -2807,18 +2901,28 @@ impl Shared {
             return self.torrent(flow, &updated, folder, settings).await;
         }
 
-        let effective_base = self.effective_headers(task.id, &task.spec.headers);
-        let merged =
-            merge_redirect_headers(&task.spec.url, &target, &effective_base, &redirect.headers);
         let id = flow.id;
+        let persistent_base = self.persistent_base_headers(id, &task.spec.headers);
+        let persistent_merged =
+            merge_redirect_headers(&task.spec.url, &target, &persistent_base, &redirect.headers);
         let is_ephemeral = self.is_ephemeral(id);
-        let (stored_merged, request_merged) = if is_ephemeral {
-            let (safe, secret) = crate::browser::split_sensitive_headers(&merged);
+        let stored_merged = if is_ephemeral {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&persistent_merged);
             lock(&self.ephemeral_headers).insert(id, secret);
-            (safe, merged)
+            safe
         } else {
-            (merged.clone(), merged)
+            persistent_merged.clone()
         };
+        if redirect
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            self.remove_extension_cookies(id);
+        } else {
+            self.retain_extension_cookies_for_url(id, &target);
+        }
+        let request_merged = self.effective_headers(id, &target, &stored_merged);
         let updated = {
             let mut store = lock(&self.store);
             self.live(flow)?;
@@ -2991,15 +3095,6 @@ impl Shared {
         mut draft: Draft,
     ) -> Result<Option<Asked>, Stop> {
         self.step(flow, Step::Starting);
-        let copy = {
-            let mut store = lock(&self.store);
-            let tx = store.transaction().map_err(|e| Stop::of(&e))?;
-            store::video_copy(&tx, flow.id).map_err(|e| Stop::of(&e))?
-        };
-        if lock(&self.force_auto_number).remove(&flow.id) || copy {
-            draft.auto_number = true;
-            draft.overwrite = false;
-        }
         if let Some(preset) = lock(&self.redownload_presets).remove(&flow.id) {
             apply_preset(&mut draft, preset);
         }
@@ -3067,6 +3162,12 @@ impl Shared {
                     && store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
             (changed || !secret.is_empty()).then_some(secret)
         } else {
+            if self.has_extension_cookies(id) {
+                sanitized.headers.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+                });
+                self.retain_extension_cookies_for_url(id, &sanitized.url);
+            }
             None
         };
         let pair = if spec.web().is_some_and(crate::WebSpec::page_tracks) {
@@ -3079,17 +3180,19 @@ impl Shared {
             None
         };
         let incognito = self.is_ephemeral(id);
+        if let Some(page) = lock(&self.video_choices)
+            .get(&id)
+            .and_then(Asked::selected_page)
+            .filter(|_| !incognito)
+            .cloned()
+        {
+            sanitized.source_page = Some(page);
+        }
         let settled = |private, pair| {
             if let Some(secret) = private {
                 lock(&self.ephemeral_headers).insert(id, secret);
             }
-            if let Some(choices) = lock(&self.video_choices).remove(&id)
-                && !incognito
-            {
-                let mut history = lock(&self.video_history);
-                history.push_front((id, choices));
-                history.truncate(12);
-            }
+            lock(&self.video_choices).remove(&id);
             if incognito && let Some(pair) = pair {
                 lock(&self.private_pairs).insert(id, pair);
             }
@@ -3178,25 +3281,54 @@ impl Shared {
                 Answer::Hls {
                     preference,
                     output,
+                    subtitles,
                     audio_only,
                     folder,
                 },
             ) => {
                 absolute(&folder)?;
                 if !offered(probe, &preference) {
-                    return Err(Error::InvalidInput("选的变体或音轨不在可选项里".to_owned()));
+                    return Err(Error::InvalidInput(
+                        "选的变体、音轨或字幕不在可选项里".to_owned(),
+                    ));
                 }
                 if audio_only {
-                    if output != OutputKind::Mp4 {
+                    if !matches!(output, OutputKind::Mp4 | OutputKind::Matroska) {
                         return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
                     }
                     if preference.audio == Renditions::None {
                         return Err(Error::InvalidInput("只要音频时不能去掉音轨".to_owned()));
                     }
                 }
-                hls_draft(task, probe, preference, output, audio_only, folder, origin)
+                if output == OutputKind::Hls
+                    && preference.subtitles != Renditions::None
+                    && subtitles != crate::SubtitleDelivery::Embed
+                {
+                    return Err(Error::InvalidInput(
+                        "仅保存本地 HLS 时不支持另存外挂 .srt 字幕".to_owned(),
+                    ));
+                }
+                hls_draft(
+                    task,
+                    probe,
+                    preference,
+                    HlsDraftMode {
+                        output,
+                        subtitles,
+                        audio_only,
+                    },
+                    folder,
+                    origin,
+                )
             }
-            (Offer::WebQuality(resolved), Answer::Web { choice, folder }) => {
+            (
+                Offer::WebQuality(resolved),
+                Answer::Web {
+                    choice,
+                    container,
+                    folder,
+                },
+            ) => {
                 absolute(&folder)?;
                 if choice >= resolved.choices.len() {
                     return Err(Error::InvalidInput(format!(
@@ -3205,6 +3337,20 @@ impl Shared {
                     )));
                 }
                 let mut draft = web_draft(task, resolved, choice, folder);
+                if let Some(want) = container {
+                    let option = &resolved.choices[choice];
+                    if !option.allowed_containers().contains(&want) {
+                        let reason = option
+                            .mp4_incompatible_reason()
+                            .filter(|_| want == crate::web::Container::Mp4)
+                            .unwrap_or("该画质不支持所选封装格式");
+                        return Err(Error::InvalidInput(reason.to_owned()));
+                    }
+                    if let DraftKind::Web(web) = &mut draft.kind {
+                        web.container = want;
+                        web.ext = option.output_extension_for(want);
+                    }
+                }
                 if let Some(origin) = origin {
                     draft.headers.clone_from(&origin.headers);
                 }
@@ -3230,6 +3376,33 @@ impl Shared {
                     .ok_or_else(|| Error::Corrupt(format!("{id}在等选文件却没有种子信息")))?;
                 torrent_draft(task, resume, wanted, folder)
             }
+            (Offer::Confirm(Recognized::Paired { .. }), Answer::Paired { container, folder }) => {
+                absolute(&folder)?;
+                if !matches!(
+                    container,
+                    crate::web::Container::Mp4 | crate::web::Container::Matroska
+                ) {
+                    return Err(Error::InvalidInput(
+                        "配对合并任务仅支持封装为 MP4 或 MKV".to_owned(),
+                    ));
+                }
+                let mut draft = asked
+                    .pending_draft
+                    .as_deref()
+                    .expect("合并确认保留分轨草稿")
+                    .clone();
+                if let DraftKind::Web(web) = &mut draft.kind {
+                    web.container = container;
+                    web.ext = match container {
+                        crate::web::Container::Matroska => "mkv".to_owned(),
+                        crate::web::Container::Mp4 | crate::web::Container::Original => {
+                            "mp4".to_owned()
+                        }
+                    };
+                }
+                draft.folder = folder;
+                draft
+            }
             (Offer::Confirm(Recognized::Paired { .. }), Answer::File { folder }) => {
                 absolute(&folder)?;
                 let mut draft = asked
@@ -3251,10 +3424,6 @@ impl Shared {
         };
         if let Some(preset) = self.redownload_preset(id) {
             apply_preset(&mut draft, preset);
-        }
-        if store::video_copy(tx, id)? {
-            draft.auto_number = true;
-            draft.overwrite = false;
         }
         if let Some(name) = name {
             output::set_name(&mut draft, asked.offer.torrent_info(), name)?;
@@ -3281,6 +3450,12 @@ impl Shared {
                 if intake::torrent_source(&task.spec.url) {
                     return Err(Error::InvalidInput(format!("{id}没有请求头")));
                 }
+                if headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                {
+                    self.remove_extension_cookies(id);
+                }
                 task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
                 return Ok(Entry::Headers);
             }
@@ -3293,10 +3468,7 @@ impl Shared {
                 return Ok(Entry::Install(Box::new(offer.clone())));
             }
             (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
-            (
-                Offer::Streams(options),
-                answer @ (Answer::Stream(_) | Answer::StreamOutput { .. } | Answer::Tracks { .. }),
-            ) => {
+            (Offer::Streams(options), answer @ (Answer::Stream(_) | Answer::Tracks { .. })) => {
                 let (index, folder, name, audio) = match answer {
                     Answer::Tracks {
                         index,
@@ -3308,16 +3480,6 @@ impl Shared {
                         index,
                         None,
                         None,
-                        options.get(index).and_then(|o| o.paired_audio),
-                    ),
-                    Answer::StreamOutput {
-                        index,
-                        folder,
-                        name,
-                    } => (
-                        index,
-                        folder,
-                        name,
                         options.get(index).and_then(|o| o.paired_audio),
                     ),
                     _ => unreachable!("只接受选片回答"),
@@ -3446,11 +3608,12 @@ pub(super) fn merge_redirect_headers(
 ) -> Vec<(String, String)> {
     let same_origin = from.origin() == to.origin();
     let is_same_site = crate::page::same_site(from, to);
+    let https_downgrade = from.scheme() == "https" && to.scheme() != "https";
     let mut merged: Vec<(String, String)> = base
         .iter()
         .filter(|(name, _)| {
             if name.eq_ignore_ascii_case("cookie") {
-                is_same_site
+                is_same_site && !https_downgrade
             } else {
                 same_origin || !crate::browser::is_sensitive_header_name(name)
             }

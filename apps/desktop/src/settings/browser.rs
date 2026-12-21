@@ -316,15 +316,106 @@ impl SettingsView {
         let min_size_row = self.render_browser_min_size(cx);
         let extensions_row = self.render_browser_extensions_row(cx);
         let excluded_row = self.render_browser_excluded_sites(cx);
+        let memory_cookies_row = self.render_browser_memory_cookie_sites(cx);
         let footer = self.render_browser_footer();
-        vec![
+        let mut rows = vec![
             status_panel,
             auto_takeover_row,
             min_size_row,
             extensions_row,
             excluded_row,
-            footer,
-        ]
+        ];
+        if let Some(cookie_row) = memory_cookies_row {
+            rows.push(cookie_row);
+        }
+        rows.push(footer);
+        rows
+    }
+
+    fn render_browser_memory_cookie_sites(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let sites = self.tasks.read(cx).active_extension_cookie_sites();
+        if sites.is_empty() {
+            return None;
+        }
+        let chips: Vec<Div> = sites
+            .iter()
+            .enumerate()
+            .map(|(index, site)| {
+                let site_for_remove = site.clone();
+                div()
+                    .h(px(26.))
+                    .pl(px(10.))
+                    .pr(px(4.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(theme::rule())
+                    .bg(theme::alpha(theme::ink(), 0.03))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::ink())
+                            .child(site.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("browser-cookie-site-clear", index))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(theme::ink_3())
+                            .hover(|style| {
+                                style
+                                    .bg(theme::alpha(theme::ink(), 0.08))
+                                    .text_color(theme::ink())
+                            })
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.tasks.update(cx, |tasks, cx| {
+                                    tasks.clear_extension_cookies(Some(&site_for_remove), cx);
+                                });
+                                cx.notify();
+                            })),
+                    )
+            })
+            .collect();
+        let clear_all = Button::new(
+            "browser-clear-all-memory-cookies",
+            tr!("全部清除", "全部清除", "Clear all"),
+            Kind::Text,
+        )
+        .size(Size::Small)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.tasks
+                .update(cx, |tasks, cx| tasks.clear_extension_cookies(None, cx));
+            cx.notify();
+        }));
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().flex().flex_wrap().gap(px(6.)).children(chips))
+            .child(div().flex().justify_start().child(clear_all));
+        Some(row(
+            tr!(
+                "本会话已加载的站点登录",
+                "本工作階段已載入的網站登入",
+                "Loaded site sign-ins (session)"
+            ),
+            Some(tr!(
+                "仅驻留内存，关闭 Solen 后自动清除；持久化站点授权可在浏览器扩展弹窗中撤销",
+                "僅駐留記憶體，關閉 Solen 後自動清除；持久化網站授權可在瀏覽器擴充功能彈窗中撤銷",
+                "Kept in memory only and cleared on quit. Revoke remembered site approvals in the browser extension popup."
+            )),
+            body,
+        ))
     }
 
     fn render_browser_status_panel(
@@ -428,18 +519,24 @@ impl SettingsView {
                 )
             } else {
                 let time = format_recent_clock(conn.last_seen);
-                (
-                    theme::accent(),
-                    theme::ink_2(),
+                let label = if conn.site_cookies {
+                    tr_format!(
+                        "已连接 · 扩展 {} · 支持站点登录授权 · 最近 {}",
+                        "已連線 · 擴充功能 {} · 支援網站登入授權 · 最近 {}",
+                        "Connected · Extension {} · Site sign-in ready · Last seen {}",
+                        conn.version,
+                        time
+                    )
+                } else {
                     tr_format!(
                         "已连接 · 扩展 {} · 最近 {}",
                         "已連線 · 擴充功能 {} · 最近 {}",
                         "Connected · Extension {} · Last seen {}",
                         conn.version,
                         time
-                    ),
-                    None,
-                )
+                    )
+                };
+                (theme::accent(), theme::ink_2(), label, None)
             }
         } else {
             match &status.registration {
@@ -749,6 +846,11 @@ impl SettingsView {
             "私密視窗的下載不會儲存登入資訊。",
             "Downloads from private windows do not save sign-in data."
         );
+        let cookie_auth = tr!(
+            "普通窗口站点登录信息需在浏览器扩展弹窗中按站点授权，仅驻留内存不落盘，可随时撤销。",
+            "一般視窗網站登入資訊需在瀏覽器擴充功能彈窗中按網站授權，僅駐留記憶體不寫入磁碟，可隨時撤銷。",
+            "Normal-window site cookies require per-site approval in the browser extension, stay in memory only, and can be revoked anytime."
+        );
         div()
             .py(px(16.))
             .flex()
@@ -759,6 +861,7 @@ impl SettingsView {
             .text_color(theme::ink_3())
             .child(bypass)
             .child(incognito)
+            .child(cookie_auth)
     }
 }
 

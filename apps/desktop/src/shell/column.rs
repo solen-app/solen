@@ -29,8 +29,6 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(self.paste.clone())
-            .children(self.clipboard.as_ref().map(|clip| clipboard_hint(clip, cx)))
             .when(has_tasks, |col| col.child(self.render_tools(single, cx)))
             // 撑满一栏剩下的高
             .child(
@@ -199,7 +197,37 @@ impl Shell {
                     })),
                 )
             })
+            .child(
+                Button::new(
+                    "toggle-row-density",
+                    if list.compact() {
+                        tr!("标准", "標準", "Roomy")
+                    } else {
+                        tr!("紧凑", "緊湊", "Compact")
+                    },
+                    Kind::Text,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.list.update(cx, |list, cx| list.toggle_compact(cx));
+                })),
+            )
             .child(filter_btn)
+            .child(
+                Button::new(
+                    "new-task-home",
+                    tr!("+ 新建", "+ 新增", "+ New"),
+                    if list.selected_item().is_none() && !single {
+                        Kind::Secondary
+                    } else {
+                        Kind::Primary
+                    },
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_home_stage(true, window, cx);
+                })),
+            )
     }
 }
 

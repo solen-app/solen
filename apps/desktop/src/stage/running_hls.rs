@@ -19,9 +19,12 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         .map(|(output, _)| output)
         .or(row.task.spec.hls().map(|hls| match hls.output {
             solen_app::OutputSpec::Hls(_) => Output::Hls,
+            solen_app::OutputSpec::Matroska(_) => Output::Matroska,
             solen_app::OutputSpec::Mp4(_) | solen_app::OutputSpec::Both { .. } => Output::Mp4,
         })) {
         Some(Output::Hls) => tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS"),
+        Some(Output::Matroska) if audio_only => tr!("写出 MKA", "輸出 MKA", "Save MKA"),
+        Some(Output::Matroska) => tr!("写出 MKV", "輸出 MKV", "Save MKV"),
         Some(Output::Mp4) | None if audio_only => tr!("写出 M4A", "輸出 M4A", "Save M4A"),
         Some(Output::Mp4) | None => tr!("写出 MP4", "輸出 MP4", "Save MP4"),
     };

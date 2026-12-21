@@ -79,7 +79,7 @@ pub enum MismatchItem {
 impl MismatchItem {
     fn from_ranges(check: RangeCheck) -> Option<Self> {
         match check {
-            RangeCheck::Verified => None,
+            RangeCheck::Verified(_) => None,
             RangeCheck::Changed => Some(Self::PrefixMismatch),
             RangeCheck::NoRanges => Some(Self::NoRanges),
             RangeCheck::Html => Some(Self::HtmlPage {
@@ -264,6 +264,8 @@ struct Candidate {
     headers: Vec<(String, String)>,
     /// 请求头是否已完整指定（例如来自 cURL 命令或内置网页捕获），不再叠加旧请求头
     headers_complete: bool,
+    /// 用户是否显式要求全量逐字节复核已落盘区间
+    strict_full: bool,
 }
 
 struct DirectVerify {
@@ -271,6 +273,7 @@ struct DirectVerify {
     url: Url,
     headers: Vec<(String, String)>,
     is_ephemeral: bool,
+    strict_full: bool,
 }
 
 struct WebVerifyInput<'a> {
@@ -283,6 +286,7 @@ struct WebVerifyInput<'a> {
     candidate_page_url: Url,
     cookie_headers: Vec<(String, String)>,
     is_ephemeral: bool,
+    strict_full: bool,
     proxy: &'a Proxy,
 }
 
@@ -302,9 +306,19 @@ impl Handle {
         id: TaskId,
         input: ReplaceInput,
     ) -> JoinHandle<Result<ReplaceOutcome, Error>> {
+        self.replace_source_with_options(id, input, false)
+    }
+
+    /// 同 [`Handle::replace_source`]，当 `strict_full` 为 `true` 时对已下载区间执行全量逐字节核对而非抽样。
+    pub fn replace_source_with_options(
+        &self,
+        id: TaskId,
+        input: ReplaceInput,
+        strict_full: bool,
+    ) -> JoinHandle<Result<ReplaceOutcome, Error>> {
         let shared = self.shared.clone();
         self.runtime()
-            .spawn(async move { shared.replace_source(id, input).await })
+            .spawn(async move { shared.replace_source(id, input, strict_full).await })
     }
 
     /// 对换源核对未通过（[`UnconfirmedSource`]）的任务选择「重新下载 · 另存」：
@@ -338,6 +352,7 @@ impl Handle {
 fn output_kind_of(spec: &OutputSpec) -> OutputKind {
     match spec {
         OutputSpec::Mp4(_) => OutputKind::Mp4,
+        OutputSpec::Matroska(_) => OutputKind::Matroska,
         OutputSpec::Hls(_) => OutputKind::Hls,
         OutputSpec::Both { .. } => OutputKind::Both,
     }
@@ -491,7 +506,6 @@ impl Shared {
                 suggested_filename,
                 incognito: record.is_ephemeral,
                 proxy: task.proxy,
-                force_auto_number: true,
                 plugin_account: inherited_account,
                 redownload_preset: Some(preset),
             },
@@ -513,14 +527,20 @@ impl Shared {
         } else {
             (headers, None)
         };
+        let wrote_cookie = persistent
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
         let updated = self.write_in(store, |tx| {
             self.stopped(tx, id)?;
             apply(tx, &persistent)?;
             store::get(tx, id)?.ok_or(Error::NotFound(id))
         })?;
-        self.forget_video_history(id);
         if let Some(secret) = ephemeral {
             lock(&self.ephemeral_headers).insert(id, secret);
+        } else if wrote_cookie {
+            self.remove_extension_cookies(id);
+        } else {
+            self.retain_extension_cookies_for_url(id, &updated.spec.url);
         }
         Ok(updated)
     }
@@ -541,6 +561,7 @@ impl Shared {
         self: &Arc<Self>,
         id: TaskId,
         input: ReplaceInput,
+        strict_full: bool,
     ) -> Result<ReplaceOutcome, Error> {
         let (flow, task, proxy, effective_headers, is_ephemeral) = {
             let mut store = lock(&self.store);
@@ -556,7 +577,7 @@ impl Shared {
                 )));
             }
             let proxy = task.proxy.effective(store::settings(&tx)?.proxy);
-            let effective = self.effective_headers(id, &task.spec.headers);
+            let effective = self.persistent_base_headers(id, &task.spec.headers);
             let ephemeral = self.is_ephemeral(id);
             self.commit(tx, applied)?;
             let cancel = CancellationToken::new();
@@ -579,7 +600,8 @@ impl Shared {
 
         match input {
             ReplaceInput::Pasted(raw) => {
-                let candidate = parse_pasted_candidate(&raw)?;
+                let mut candidate = parse_pasted_candidate(&raw)?;
+                candidate.strict_full = strict_full;
                 self.verify_and_apply_candidate(
                     flow,
                     &task,
@@ -608,6 +630,7 @@ impl Shared {
                         url: target_url,
                         headers: effective_headers,
                         is_ephemeral,
+                        strict_full,
                     },
                     &proxy,
                 )
@@ -630,6 +653,7 @@ impl Shared {
                                 url: source_page,
                                 headers: effective_headers,
                                 is_ephemeral,
+                                strict_full,
                             },
                             &proxy,
                         )
@@ -712,7 +736,7 @@ impl Shared {
             proxy_url_for(proxy, page_url).map_err(|e| Error::InvalidInput(e.to_string()))?;
         let req = ResolveRequest {
             url: page_url.clone(),
-            cookies: web_task::cookies(page_url, cookie_headers),
+            cookies: self.effective_plugin_cookies(Some(task.id), page_url, cookie_headers),
             expected_id,
             account_id: attempt_account.clone(),
         };
@@ -814,9 +838,9 @@ impl Shared {
         }
         let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
         lock(&self.offers).insert(id, Asked::account_required(offer.clone(), wait));
+        drop(guard);
         self.announce_in(&mut store, id, ending, Some(offer), Vec::new(), saved);
         self.emit_batch_changed_in(&mut store, waiting_task.batch_id);
-        drop(guard);
         Ok(ReplaceOutcome::Resumed(Box::new(waiting_task)))
     }
 
@@ -832,6 +856,7 @@ impl Shared {
             url: page_url,
             headers: effective_headers,
             is_ephemeral,
+            strict_full,
             ..
         } = direct;
         let cookie_headers = filter_cookie_headers(&effective_headers)?;
@@ -872,6 +897,7 @@ impl Shared {
                     candidate_page_url: page_url,
                     cookie_headers,
                     is_ephemeral,
+                    strict_full,
                     proxy,
                 })
                 .await
@@ -893,6 +919,7 @@ impl Shared {
                         url: target,
                         headers: merged,
                         is_ephemeral,
+                        strict_full,
                     },
                     proxy,
                 )
@@ -932,6 +959,7 @@ impl Shared {
                         url: target,
                         headers,
                         is_ephemeral,
+                        strict_full,
                     },
                     proxy,
                 )
@@ -1007,6 +1035,7 @@ impl Shared {
                         candidate_page_url: candidate.url,
                         cookie_headers,
                         is_ephemeral,
+                        strict_full: candidate.strict_full,
                         proxy,
                     })
                     .await
@@ -1054,6 +1083,7 @@ impl Shared {
                         url: target,
                         headers: redirected_headers,
                         is_ephemeral,
+                        strict_full: candidate.strict_full,
                     },
                     proxy,
                 )
@@ -1068,6 +1098,7 @@ impl Shared {
                 url: candidate.url,
                 headers: merged_headers,
                 is_ephemeral,
+                strict_full: candidate.strict_full,
             },
             proxy,
         )
@@ -1110,6 +1141,7 @@ impl Shared {
             headers: candidate_headers,
             is_ephemeral,
             chunk_size,
+            strict_full,
         } = direct;
         let chunk_size = chunk_size.or(file_spec.chunk_size);
         let id = task.id;
@@ -1126,15 +1158,28 @@ impl Shared {
         let expect_non_html =
             !file::is_html_expected(&file_spec.path, file_spec.expected.content_type.as_deref());
 
+        let candidate_had_cookie = candidate_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
         let mut source = Source::new(candidate_url.clone());
-        source.http.headers = candidate_headers;
+        source.http.headers = if candidate_had_cookie {
+            candidate_headers.clone()
+        } else {
+            self.effective_headers(id, &candidate_url, &candidate_headers)
+        };
         source.http.proxy = proxy.clone();
         let identified =
             file::identify_detecting_406(&self.engine, &mut source, &flow.cancel).await?;
-        let resolved_headers = source.http.headers.clone();
+        let mut resolved_headers = source.http.headers.clone();
+        if !candidate_had_cookie && self.has_extension_cookies(id) {
+            resolved_headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+            });
+        }
 
         let mut reasons = Vec::new();
         let mut matched_info: Option<FileInfo> = None;
+        let mut verified_tier_out: Option<file::VerifyTier> = None;
 
         match identified {
             Resource::Page { .. } if expect_non_html => {
@@ -1225,24 +1270,39 @@ impl Shared {
                 }
             }
 
-            if reasons.is_empty()
-                && let Some(reason) = MismatchItem::from_ranges(
-                    file::verify_saved_ranges(
-                        &work_dir,
-                        &local,
-                        &source,
-                        info,
-                        chunk_size,
-                        (
-                            self.speed.enter_relay().as_ref(),
-                            self.replacement_limit(&flow)?.as_ref(),
-                        ),
-                        &flow.cancel,
-                    )
-                    .await?,
-                )
-            {
-                reasons.push(reason);
+            let mut verified_tier: Option<file::VerifyTier> = None;
+            if reasons.is_empty() {
+                let verify_ctx = file::VerifyContext {
+                    expected_etag: file_spec.expected.etag.as_deref(),
+                    has_expected_checksum: task
+                        .expected_checksum
+                        .as_deref()
+                        .and_then(crate::checksum::parse_expected)
+                        .is_some(),
+                    strict_full,
+                };
+                let range_check = file::verify_saved_ranges(file::VerifyRequest {
+                    work_dir: &work_dir,
+                    local: &local,
+                    source: &source,
+                    info,
+                    ctx: verify_ctx,
+                    chunk_size,
+                    limits: (
+                        self.speed.enter_relay().as_ref(),
+                        self.replacement_limit(&flow)?.as_ref(),
+                    ),
+                    cancel: &flow.cancel,
+                })
+                .await?;
+                if let RangeCheck::Verified(tier) = range_check {
+                    verified_tier = Some(tier);
+                } else if let Some(reason) = MismatchItem::from_ranges(range_check) {
+                    reasons.push(reason);
+                }
+            }
+            if reasons.is_empty() {
+                verified_tier_out = verified_tier;
             }
         }
 
@@ -1330,6 +1390,24 @@ impl Shared {
             });
         }
         self.events.send(Event::SourceReplaced { id });
+        if local.downloaded_bytes > 0
+            && let Some(tier) = verified_tier_out
+        {
+            if tier == file::VerifyTier::SampledWeak {
+                self.events.send(Event::WeakResumeVerified { id });
+            }
+            lock(&self.verified_file_resumes).insert(
+                (id, work_dir),
+                file::VerifiedResumeTicket {
+                    url_digest: file::sha256_hex(candidate_url.as_str()),
+                    etag: info.etag.clone(),
+                    length: info.length,
+                    downloaded_bytes: local.downloaded_bytes,
+                    tier,
+                    verified_at: std::time::Instant::now(),
+                },
+            );
+        }
         let batch_id = updated.batch_id;
         self.events.send(Event::Changed {
             task: Box::new(updated),
@@ -1364,7 +1442,14 @@ impl Shared {
 
         let pref = Preference::from(&hls_spec.preference);
         let mut source = Source::new(candidate_url.clone());
-        source.http.headers = candidate_headers.clone();
+        source.http.headers = if candidate_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            candidate_headers.clone()
+        } else {
+            self.effective_headers(id, &candidate_url, &candidate_headers)
+        };
         source.http.proxy = proxy.clone();
         source.preference = pref.clone();
 
@@ -1411,12 +1496,13 @@ impl Shared {
 
         // 本地已存在已落盘分片时，必须在写库前先按新清单复核已落盘分片的字节与计划一致性，严禁先改库后回滚
         if reasons.is_empty() && downloaded_bytes > 0 {
-            let verify_target =
-                if matches!(hls_spec.output, OutputSpec::Hls(_)) && !hls_spec.audio_only {
-                    file::HlsVerifyTarget::LocalHls
-                } else {
-                    file::HlsVerifyTarget::Merged(hs_m3u8_core::remux::Container::Mp4)
-                };
+            let verify_target = match &hls_spec.output {
+                OutputSpec::Hls(_) if !hls_spec.audio_only => file::HlsVerifyTarget::LocalHls,
+                OutputSpec::Matroska(_) => {
+                    file::HlsVerifyTarget::Merged(hs_m3u8_core::remux::Container::Matroska)
+                }
+                _ => file::HlsVerifyTarget::Merged(hs_m3u8_core::remux::Container::Mp4),
+            };
             match file::verify_hls_workdir_segments(
                 &self.engine,
                 &work_dir,
@@ -1615,6 +1701,7 @@ impl Shared {
             candidate_page_url,
             cookie_headers,
             is_ephemeral,
+            strict_full,
             proxy,
         } = input;
         let id = task.id;
@@ -1635,6 +1722,7 @@ impl Shared {
         }
 
         let mut lane_rewrites: Vec<(PathBuf, Url, Option<String>, Option<String>)> = Vec::new();
+        let mut lane_tickets: Vec<(PathBuf, file::VerifiedResumeTicket)> = Vec::new();
         if reasons.is_empty() {
             for lane in lanes(web) {
                 let verified_file = lane.file(&verified_dir);
@@ -1709,24 +1797,44 @@ impl Shared {
                                     });
                                     break;
                                 }
-                                if let Some(reason) = MismatchItem::from_ranges(
-                                    file::verify_saved_ranges(
-                                        &part_dir,
-                                        &local,
-                                        &src,
-                                        &info,
-                                        fmt.chunk_size.and_then(NonZeroU64::new),
-                                        (
-                                            self.speed.enter_relay().as_ref(),
-                                            self.replacement_limit(&flow)?.as_ref(),
-                                        ),
-                                        &flow.cancel,
-                                    )
-                                    .await?,
-                                ) {
-                                    reasons.push(reason);
-                                    break;
-                                }
+                                let range_check = file::verify_saved_ranges(file::VerifyRequest {
+                                    work_dir: &part_dir,
+                                    local: &local,
+                                    source: &src,
+                                    info: &info,
+                                    ctx: file::VerifyContext {
+                                        expected_etag: None,
+                                        has_expected_checksum: false,
+                                        strict_full,
+                                    },
+                                    chunk_size: fmt.chunk_size.and_then(NonZeroU64::new),
+                                    limits: (
+                                        self.speed.enter_relay().as_ref(),
+                                        self.replacement_limit(&flow)?.as_ref(),
+                                    ),
+                                    cancel: &flow.cancel,
+                                })
+                                .await?;
+                                let lane_tier = match range_check {
+                                    RangeCheck::Verified(tier) => tier,
+                                    other => {
+                                        if let Some(reason) = MismatchItem::from_ranges(other) {
+                                            reasons.push(reason);
+                                        }
+                                        break;
+                                    }
+                                };
+                                lane_tickets.push((
+                                    part_dir.clone(),
+                                    file::VerifiedResumeTicket {
+                                        url_digest: file::sha256_hex(fmt_url.as_str()),
+                                        etag: info.etag.clone(),
+                                        length: info.length,
+                                        downloaded_bytes: local.downloaded_bytes,
+                                        tier: lane_tier,
+                                        verified_at: std::time::Instant::now(),
+                                    },
+                                ));
                                 lane_rewrites.push((
                                     part_dir,
                                     fmt_url,
@@ -1868,6 +1976,18 @@ impl Shared {
             });
         }
         self.events.send(Event::SourceReplaced { id });
+        if !lane_tickets.is_empty() {
+            let any_weak = lane_tickets
+                .iter()
+                .any(|(_, t)| t.tier == file::VerifyTier::SampledWeak && t.downloaded_bytes > 0);
+            if any_weak {
+                self.events.send(Event::WeakResumeVerified { id });
+            }
+            let mut tickets = lock(&self.verified_file_resumes);
+            for (part_dir, ticket) in lane_tickets {
+                tickets.insert((id, part_dir), ticket);
+            }
+        }
         let batch_id = updated.batch_id;
         self.events.send(Event::Changed {
             task: Box::new(updated),
@@ -1967,9 +2087,16 @@ impl Shared {
             if let Some((output_kind, audio_only)) = hls_mode {
                 let (stem, _) =
                     naming::output_for(&folder, &title, output_kind, audio_only, &taken)?;
-                let ext = if audio_only { "m4a" } else { "mp4" };
+                let ext = match (output_kind, audio_only) {
+                    (OutputKind::Matroska, true) => "mka",
+                    (OutputKind::Matroska, false) => "mkv",
+                    (_, true) => "m4a",
+                    (_, false) => "mp4",
+                };
                 Ok(match output_kind {
-                    OutputKind::Mp4 | OutputKind::Both => format!("{stem}.{ext}"),
+                    OutputKind::Mp4 | OutputKind::Matroska | OutputKind::Both => {
+                        format!("{stem}.{ext}")
+                    }
                     OutputKind::Hls => stem,
                 })
             } else {
@@ -2036,7 +2163,7 @@ impl Shared {
 
         let id = flow.id;
         let is_ephemeral = self.is_ephemeral(id);
-        let existing_effective = self.effective_headers(id, &task.spec.headers);
+        let existing_effective = self.persistent_base_headers(id, &task.spec.headers);
 
         let candidate = {
             let mut store = lock(&self.store);
@@ -2056,9 +2183,9 @@ impl Shared {
                 Err(Stop::Failed(failure)) => {
                     let ending = Ending::of(Status::Failed(failure));
                     let saved = self.save_in(&mut store, id, &ending);
+                    drop(flow);
                     self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
                     self.emit_batch_changed_in(&mut store, task.batch_id);
-                    drop(flow);
                     return;
                 }
                 Err(Stop::Cancelled | Stop::Lapsed) => {
@@ -2178,7 +2305,7 @@ impl Shared {
                         let stream_headers = headers_for(&stream, &cookies)
                             .map(|h| h.headers)
                             .unwrap_or_default();
-                        let base = self.effective_headers(task.id, &task.spec.headers);
+                        let base = self.persistent_base_headers(task.id, &task.spec.headers);
                         let headers = merge_redirect_headers(
                             &task.spec.url,
                             &stream.url,
@@ -2202,6 +2329,7 @@ impl Shared {
                                 url: stream.url,
                                 headers: matched_headers,
                                 headers_complete: true,
+                                strict_full: false,
                             });
                         }
                     }
@@ -2223,7 +2351,7 @@ impl Shared {
                         let cookies = within_cookie_timeout(session.page.cookies(source_page))
                             .await
                             .unwrap_or_default();
-                        let base = self.effective_headers(task.id, &task.spec.headers);
+                        let base = self.persistent_base_headers(task.id, &task.spec.headers);
                         let headers = document_headers(&base, &cookies);
                         if let Some(matched_headers) = self
                             .probe_matching_page_stream(
@@ -2241,6 +2369,7 @@ impl Shared {
                                 url: source_page.clone(),
                                 headers: matched_headers,
                                 headers_complete: true,
+                                strict_full: false,
                             });
                         }
                     }
@@ -2253,7 +2382,7 @@ impl Shared {
             .await
             .unwrap_or_default();
         drop(session);
-        let base = self.effective_headers(task.id, &task.spec.headers);
+        let base = self.persistent_base_headers(task.id, &task.spec.headers);
         let mut headers = document_headers(&base, &cookies);
         if !matches!(task.spec.kind, Kind::Web(_)) && &picked_url != source_page {
             upsert_header(&mut headers, "Referer", source_page.as_str());
@@ -2262,6 +2391,7 @@ impl Shared {
             url: picked_url,
             headers,
             headers_complete: true,
+            strict_full: false,
         })
     }
 
@@ -2275,8 +2405,23 @@ impl Shared {
         proxy: &Proxy,
         cancel: &CancellationToken,
     ) -> Option<Vec<(String, String)>> {
+        let had_cookie = headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
         let mut src = Source::new(url.clone());
-        src.http.headers = headers;
+        src.http.headers = if had_cookie {
+            headers.clone()
+        } else {
+            self.effective_headers(task.id, url, &headers)
+        };
+        let persistent_headers = |mut out: Vec<(String, String)>| {
+            if !had_cookie && self.has_extension_cookies(task.id) {
+                out.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+                });
+            }
+            out
+        };
         src.http.proxy = proxy.clone();
         if let Kind::Hls(hls_spec) = &task.spec.kind {
             src.preference = Preference::from(&hls_spec.preference);
@@ -2295,7 +2440,7 @@ impl Shared {
                 {
                     return None;
                 }
-                Some(src.http.headers)
+                Some(persistent_headers(src.http.headers))
             }
             (Kind::File(_), Resource::File(info)) => {
                 let (downloaded, known_len, expect_non_html) = local_file_meta?;
@@ -2321,7 +2466,7 @@ impl Shared {
                     }
                     _ => {}
                 }
-                Some(src.http.headers)
+                Some(persistent_headers(src.http.headers))
             }
             _ => None,
         }
@@ -2405,6 +2550,7 @@ fn parse_pasted_candidate(text: &str) -> Result<Candidate, Error> {
             url: req.url,
             headers: req.headers,
             headers_complete: true,
+            strict_full: false,
         });
     }
     let lines: Vec<&str> = trimmed
@@ -2433,6 +2579,7 @@ fn parse_pasted_candidate(text: &str) -> Result<Candidate, Error> {
         url,
         headers: Vec::new(),
         headers_complete: false,
+        strict_full: false,
     })
 }
 
