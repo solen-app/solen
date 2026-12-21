@@ -240,8 +240,12 @@ pub struct Runner {
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// 无状态模式专供 `claim`、`options` 使用的快速槽。
     quick: Arc<tokio::sync::Mutex<Option<IdleWorker>>>,
-    /// 按需拉起的无状态空闲子进程回收协程（池空时自动退出）。
-    idle_reaper: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 按需拉起的无状态空闲子进程回收协程（池空时在持锁核对后自动退出）。
+    idle_reaper: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// 新子进程归还时唤醒回收协程重算最早过期时刻。
+    reaper_wake: Arc<tokio::sync::Notify>,
+    /// 排干空闲池时通知回收协程在当前子进程停止完成后优雅退出（避免 `abort` 截断内核句柄回收）。
+    reaper_stop: CancellationToken,
     /// 无状态空闲子进程回收超时（默认 [`STATELESS_IDLE_TIMEOUT`]）。
     stateless_idle_timeout: Duration,
     /// 协议 2 `multiplex` 模式下按槽复用的常驻进程表。
@@ -292,7 +296,9 @@ impl Runner {
             slots: Semaphore::new(WORKERS),
             dying: Arc::new(Mutex::new(Vec::new())),
             quick: Arc::new(tokio::sync::Mutex::new(None)),
-            idle_reaper: Mutex::new(None),
+            idle_reaper: Arc::new(Mutex::new(None)),
+            reaper_wake: Arc::new(tokio::sync::Notify::new()),
+            reaper_stop: CancellationToken::new(),
             stateless_idle_timeout: STATELESS_IDLE_TIMEOUT,
             multiplex_slots: tokio::sync::Mutex::new(HashMap::new()),
             tracked_multiplex: Mutex::new(Vec::new()),
@@ -722,13 +728,14 @@ impl Runner {
     }
 
     async fn drain_idle_pools(&self) {
-        if let Some(reaper) = self
+        self.reaper_stop.cancel();
+        let reaper = self
             .idle_reaper
             .lock()
             .expect("idle_reaper 锁不会中毒")
-            .take()
-        {
-            reaper.abort();
+            .take();
+        if let Some(reaper) = reaper {
+            let _joined = reaper.await;
         }
         if let Some(entry) = self.quick.lock().await.take() {
             entry.worker.stop().await;
@@ -784,18 +791,32 @@ impl Runner {
         }
     }
 
-    /// 池非空时确保有一个回收协程按最早过期时刻清理超时空闲的无状态子进程，池空时自动退出。
+    /// 池非空时确保有一个回收协程按最早过期时刻清理超时空闲的无状态子进程，池空时在持 `idle_reaper` 锁复核后退出。
     fn ensure_idle_reaper(&self) {
+        if self.retired.load(Ordering::Acquire)
+            || self.closing.is_cancelled()
+            || self.reaper_stop.is_cancelled()
+        {
+            return;
+        }
         let mut slot = self.idle_reaper.lock().expect("idle_reaper 锁不会中毒");
-        if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
+        if slot.is_some() {
+            drop(slot);
+            self.reaper_wake.notify_one();
             return;
         }
         let idle = self.idle.clone();
         let quick = self.quick.clone();
+        let reaper_slot = self.idle_reaper.clone();
+        let wake = self.reaper_wake.clone();
         let closing = self.closing.clone();
+        let stop = self.reaper_stop.clone();
         let timeout = self.stateless_idle_timeout;
         *slot = Some(tokio::spawn(async move {
             loop {
+                if closing.is_cancelled() || stop.is_cancelled() {
+                    break;
+                }
                 let now = std::time::Instant::now();
                 let mut expired = Vec::new();
                 let mut next_deadline: Option<std::time::Instant> = None;
@@ -816,31 +837,46 @@ impl Runner {
                     }
                     *guard = remaining;
                 }
+                // `try_lock` 避免被正在执行耗时 RPC 的 `call_quick` 阻塞；拿不到锁说明槽内当前无空闲进程。
+                if let Ok(mut q) = quick.try_lock()
+                    && let Some(entry) = q.as_ref()
                 {
-                    let mut q = quick.lock().await;
-                    if let Some(entry) = q.as_ref() {
-                        let deadline = entry.parked_at + timeout;
-                        if deadline <= now {
-                            if let Some(taken) = q.take() {
-                                expired.push(taken.worker);
-                            }
-                        } else {
-                            next_deadline = Some(match next_deadline {
-                                Some(cur) => cur.min(deadline),
-                                None => deadline,
-                            });
+                    let deadline = entry.parked_at + timeout;
+                    if deadline <= now {
+                        if let Some(taken) = q.take() {
+                            expired.push(taken.worker);
                         }
+                    } else {
+                        next_deadline = Some(match next_deadline {
+                            Some(cur) => cur.min(deadline),
+                            None => deadline,
+                        });
                     }
                 }
-                for worker in expired {
-                    worker.stop().await;
+                if !expired.is_empty() {
+                    for worker in expired {
+                        worker.stop().await;
+                    }
+                    // 停止期间可能有新进程归还，立即复扫一轮。
+                    continue;
                 }
                 let Some(deadline) = next_deadline else {
-                    break;
+                    // 持 `idle_reaper` 锁复核两池均为空后再清槽退出，闭合与 `ensure_idle_reaper` 的并发窗口。
+                    let mut guard = reaper_slot.lock().expect("idle_reaper 锁不会中毒");
+                    let idle_empty = idle.lock().expect("idle 锁不会中毒").is_empty();
+                    let quick_empty = quick.try_lock().map_or(true, |q| q.is_none());
+                    if idle_empty && quick_empty {
+                        *guard = None;
+                        break;
+                    }
+                    drop(guard);
+                    continue;
                 };
                 let wait = deadline.saturating_duration_since(std::time::Instant::now());
                 tokio::select! {
                     () = closing.cancelled() => break,
+                    () = stop.cancelled() => break,
+                    () = wake.notified() => {}
                     () = tokio::time::sleep(wait) => {}
                 }
             }

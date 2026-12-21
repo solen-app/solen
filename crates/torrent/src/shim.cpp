@@ -288,6 +288,8 @@ bool Session::still_removing(std::string const& id) const {
 	if (found == m_removing.end()) return false;
 	if (!found->second.lost || found->second.handle.is_valid()) return true;
 	m_removing.erase(found);
+	m_added_trackers.erase(id);
+	m_flush_requests.erase(id);
 	return false;
 }
 
