@@ -189,7 +189,8 @@ jobs:
           $zip = (Get-Item 'target/release/solen_*_x64.zip').FullName
           $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
           function Test-SolenInstall([string]$Dir, [int]$Expected, [Diagnostics.Process]$PortableHost = $null) {
-            $options = $silent + @('/NS', ('/DIR="' + $Dir + '"'))
+            $logPath = Join-Path $root ("install-" + [Guid]::NewGuid().ToString('N') + '.log')
+            $options = $silent + @('/NS', ('/DIR="' + $Dir + '"'), ('/LOG="' + $logPath + '"'))
             $process = Start-Process -FilePath $setup -ArgumentList $options -PassThru
             # 长时间安装期间保持便携版的浏览器连接，并读出回应避免 stdout 管道写满阻塞。
             while (!$process.WaitForExit(15000)) {
@@ -222,6 +223,10 @@ jobs:
               }
             }
             if ($process.ExitCode -ne $Expected) {
+              if (Test-Path $logPath) {
+                Write-Host "=== Inno Setup log ($logPath) ==="
+                Get-Content -LiteralPath $logPath
+              }
               throw "安装到 $Dir 的退出码为 $($process.ExitCode)，预期为 $Expected"
             }
           }
