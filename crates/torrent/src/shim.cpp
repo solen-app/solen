@@ -25,6 +25,7 @@
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/pread_disk_io.hpp>
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/session_stats.hpp>
@@ -122,6 +123,12 @@ lt::settings_pack settings_of(SessionConfig const& config) {
 	pack.set_int(lt::settings_pack::max_failcount, 8);
 	pack.set_int(lt::settings_pack::min_reconnect_time, 20);
 	pack.set_int(lt::settings_pack::peer_connect_timeout, 10);
+	// 限制磁盘写队列、校验内存与发送缓冲水位，避免高速下载或长时做种时进程内存无界增长
+	pack.set_int(lt::settings_pack::max_queued_disk_bytes, 32 * 1024 * 1024);
+	pack.set_int(lt::settings_pack::checking_mem_usage, 2048);
+	pack.set_int(lt::settings_pack::file_pool_size, 40);
+	pack.set_int(lt::settings_pack::send_buffer_watermark, 1 * 1024 * 1024);
+	pack.set_int(lt::settings_pack::send_buffer_low_watermark, 256 * 1024);
 	pack.set_bool(lt::settings_pack::enable_outgoing_utp, config.outgoing_utp);
 	// 每层及同层所有 tracker 均通告：补的公共 tracker 与多 tracker 种子同时生效，不因单个 tracker 成功而跳过其余
 	pack.set_bool(lt::settings_pack::announce_to_all_tiers, true);
@@ -157,6 +164,8 @@ lt::session_params params_of(SessionConfig const& config) {
 			lt::session::save_dht_state);
 	}
 	params.settings = settings_of(config);
+	// 使用多线程 pread/pwrite 磁盘后端而非默认 mmap_disk_io，避免 64 位 Windows 上大文件映射页长期滞留进程工作集
+	params.disk_io_constructor = lt::pread_disk_io_constructor;
 	return params;
 }
 
@@ -193,6 +202,7 @@ rust::String Session::add(lt::add_torrent_params params, std::string const& id, 
 	m_handles[id] = h;
 	m_ids[h] = id;
 	m_added_trackers.erase(id);
+	m_flush_requests.erase(id);
 	return rust::String(id);
 }
 
@@ -278,6 +288,8 @@ bool Session::still_removing(std::string const& id) const {
 	if (found == m_removing.end()) return false;
 	if (!found->second.lost || found->second.handle.is_valid()) return true;
 	m_removing.erase(found);
+	m_added_trackers.erase(id);
+	m_flush_requests.erase(id);
 	return false;
 }
 
@@ -388,7 +400,11 @@ void Session::removed(std::string const& id, bool files_settled) const {
 		removing.removed = true;
 	}
 	// 移除的事件与（要删文件时）删的结果都来了才算移除完，两者先后不定
-	if (removing.removed && (!removing.deleting || removing.files_settled)) m_removing.erase(found);
+	if (removing.removed && (!removing.deleting || removing.files_settled)) {
+		m_removing.erase(found);
+		m_added_trackers.erase(id);
+		m_flush_requests.erase(id);
+	}
 }
 
 void Session::save_resume_data(rust::Str id) const {

@@ -946,8 +946,10 @@ impl Tasks {
                     }
                 };
                 let alive = this.update(cx, |this, cx| {
-                    this.free_space = Some(value);
-                    cx.notify();
+                    if this.free_space.as_ref() != Some(&value) {
+                        this.free_space = Some(value);
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -1341,11 +1343,16 @@ impl Tasks {
     }
 
     fn add_notice_with_action(&mut self, text: String, action: Option<NoticeAction>) {
+        const MAX_NOTICES: usize = 100;
         self.notices.push(Notice {
             id: self.next_notice,
             text,
             action,
         });
+        if self.notices.len() > MAX_NOTICES {
+            let excess = self.notices.len() - MAX_NOTICES;
+            self.notices.drain(..excess);
+        }
         self.next_notice += 1;
     }
 

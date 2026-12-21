@@ -286,5 +286,7 @@ impl Shell {
                 matches!(row.task.status, Status::Waiting(_)) && row.since == picks.since
             })
         });
+        self.checksum_logged
+            .retain(|id, _| tasks.row(*id).is_some());
     }
 }

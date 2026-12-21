@@ -201,6 +201,23 @@ impl Backdrop {
         self.stopped
     }
 
+    /// 窗口收起到托盘时暂停背景渲染并清除待画帧，避免隐藏期间持续以 30 FPS 分配像素缓冲与触发 GPU 读回。
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub fn set_suspended(&mut self, suspended: bool, cx: &mut App) {
+        if suspended {
+            let mut state = self.shared.lock();
+            state.wanted = None;
+            state.finished = None;
+            drop(state);
+            self.waiting = None;
+            if let Some(viewport) = &mut cx.global_mut::<Board>().viewport {
+                viewport.active = false;
+            }
+        } else {
+            self.last_tick = Instant::now();
+        }
+    }
+
     /// 渲染线程异步交回图片，取到终点那一帧再降频。
     pub fn moving(&self, cx: &App) -> bool {
         self.motion.moving()
