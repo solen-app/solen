@@ -219,15 +219,28 @@ pub fn split_paths(
                 }
             }
             Some("webloc" | "url" | "desktop") => {
+                const MAX_SHORTCUT_BYTES: u64 = 1024 * 1024;
                 if items.len() + 1 > MAX_LINES {
                     return Err(InputError::TooMany(items.len() + 1).into());
                 }
-                let content = std::fs::read_to_string(path).map_err(|cause| Error::Io {
+                let meta = std::fs::metadata(path).map_err(|cause| Error::Io {
                     action: crate::IoAction::Read,
                     path: path.clone(),
                     cause,
                 })?;
-                match extract_shortcut_url(&content, ext.as_deref().unwrap_or("")) {
+                if meta.len() > MAX_SHORTCUT_BYTES {
+                    items.push(Err(Rejected {
+                        text: position(None),
+                        reason: Box::new(InputError::Unsupported.into()),
+                    }));
+                    continue;
+                }
+                let bytes = std::fs::read(path).map_err(|cause| Error::Io {
+                    action: crate::IoAction::Read,
+                    path: path.clone(),
+                    cause,
+                })?;
+                match extract_shortcut_url_bytes(&bytes, ext.as_deref().unwrap_or("")) {
                     Some(url_str) => items
                         .push(parse_line(&url_str, folder).map_err(|err| err.at(position(None)))),
                     None => items.push(Err(Rejected {
@@ -655,20 +668,23 @@ fn expand_url_template(line: &str, budget: usize) -> Result<Option<Vec<String>>,
     Ok(Some(expanded))
 }
 
-/// 从浏览器拖拽生成的快捷方式文件（macOS `.webloc`、Windows `.url`、Linux `.desktop`）提取目标下载链接。
+/// 从浏览器拖拽生成的快捷方式文件文本（macOS XML `.webloc`、Windows `.url`、Linux `.desktop`）提取目标下载链接。
 pub fn extract_shortcut_url(content: &str, ext_lower: &str) -> Option<String> {
     match ext_lower {
         "webloc" => {
-            // XML plist: `<key>URL</key><string>https://...</string>`
-            let start = content.find("<string>")? + "<string>".len();
-            let end = content[start..].find("</string>")?;
-            let raw = content[start..start + end].trim();
+            // XML plist: 先定位 `<key>URL</key>`，再取紧随其后的 `<string>...</string>`，避免多键 plist 误提取其他字段
+            let key_tag = "<key>URL</key>";
+            let after_key = &content[content.find(key_tag)? + key_tag.len()..];
+            let start = after_key.find("<string>")? + "<string>".len();
+            let end = after_key[start..].find("</string>")?;
+            let raw = after_key[start..start + end].trim();
+            // `&amp;` 放最后反转义，防止 `&amp;lt;` 发生二次反转义
             let unescaped = raw
-                .replace("&amp;", "&")
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&quot;", "\"")
-                .replace("&apos;", "'");
+                .replace("&apos;", "'")
+                .replace("&amp;", "&");
             (!unescaped.is_empty()).then_some(unescaped)
         }
         "url" | "desktop" => {
@@ -689,14 +705,53 @@ pub fn extract_shortcut_url(content: &str, ext_lower: &str) -> Option<String> {
     }
 }
 
+/// 从快捷方式文件原始字节提取链接：`.url`/`.desktop` 兼容含非 UTF-8 注释的文件；
+/// 二进制 plist（`bplist00`）或无法识别的 `.webloc` 返回 `None` 供上层单条拒绝，不拖垮同批其他文件。
+fn extract_shortcut_url_bytes(bytes: &[u8], ext_lower: &str) -> Option<String> {
+    match ext_lower {
+        "webloc" => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            extract_shortcut_url(text, "webloc")
+        }
+        "url" | "desktop" => {
+            let text = String::from_utf8_lossy(bytes);
+            extract_shortcut_url(&text, ext_lower)
+        }
+        _ => None,
+    }
+}
+
 /// 从拖拽的纯文本、多行选区或 HTML 片段（`href="..."`）中按出现顺序去重提取所有可下载链接（http/https/magnet/专链）。
 pub fn extract_links_from_text(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push_unique = |candidate: &str| {
-        let cleaned = candidate
-            .trim()
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+        let cleaned = candidate.trim().trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\''
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | ','
+                    | ';'
+                    | '（'
+                    | '）'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '【'
+                    | '】'
+                    | '《'
+                    | '》'
+            )
+        });
         if cleaned.is_empty() {
             return;
         }
@@ -943,10 +998,23 @@ mod tests {
     #[test]
     fn shortcut_files_and_mixed_dragged_text_extract_links() {
         let webloc = r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>URL</key><string>https://example.test/a.mp4?x=1&amp;y=2</string></dict></plist>"#;
+<plist version="1.0"><dict><key>title</key><string>测试标题</string><key>URL</key><string>https://example.test/a.mp4?x=1&amp;y=2</string></dict></plist>"#;
         assert_eq!(
             extract_shortcut_url(webloc, "webloc").as_deref(),
             Some("https://example.test/a.mp4?x=1&y=2")
+        );
+        // 非 UTF-8 `.url` 与二进制 `bplist00` `.webloc` 不会拖垮同批其他有效文件
+        let mut gbk_url =
+            b"[InternetShortcut]\r\nName=\xB2\xE2\xCA\xD4\r\nURL=https://example.test/gbk.zip\r\n"
+                .to_vec();
+        assert_eq!(
+            extract_shortcut_url_bytes(&gbk_url, "url").as_deref(),
+            Some("https://example.test/gbk.zip")
+        );
+        gbk_url.clear();
+        assert_eq!(
+            extract_shortcut_url_bytes(b"bplist00\x00\xff", "webloc"),
+            None
         );
         let win_url = "[InternetShortcut]\r\nURL=https://example.test/win.zip\r\n";
         assert_eq!(
@@ -960,7 +1028,7 @@ mod tests {
         );
 
         let mixed = format!(
-            "下载链接：<a href=\"https://a.example/1.mp4?a=1&amp;b=2\">第一集</a> 和 https://b.example/2.zip 以及 magnet:?xt=urn:btih:{HASH}"
+            "下载链接：<a href=\"https://a.example/1.mp4?a=1&amp;b=2\">第一集</a> 和 （https://b.example/2.zip）。 以及 magnet:?xt=urn:btih:{HASH}"
         );
         assert_eq!(
             extract_links_from_text(&mixed),

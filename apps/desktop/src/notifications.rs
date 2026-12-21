@@ -296,12 +296,35 @@ fn truncate_title(title: &str) -> String {
 }
 
 /// 在后台线程以平台原生方式发送一条系统通知；若平台支持点击回调，点击后经 `activated` 回传目标。
+/// 限制同时存活的通知派发线程上限，避免系统通知进程长期阻塞时无限累积线程。
 pub fn dispatch_native(notice: NativeNotice, activated: mpsc::UnboundedSender<NotificationTarget>) {
-    let _ = std::thread::Builder::new()
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MAX_ACTIVE_NOTIFIERS: usize = 8;
+    static ACTIVE_NOTIFIERS: AtomicUsize = AtomicUsize::new(0);
+
+    struct SlotGuard;
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            ACTIVE_NOTIFIERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let prev = ACTIVE_NOTIFIERS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n < MAX_ACTIVE_NOTIFIERS).then_some(n + 1)
+    });
+    if prev.is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
         .name("solen-notify".to_owned())
         .spawn(move || {
+            let _guard = SlotGuard;
             send_platform_notice(&notice, &activated);
         });
+    if spawned.is_err() {
+        ACTIVE_NOTIFIERS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -328,18 +351,37 @@ fn send_platform_notice(
     notice: &NativeNotice,
     activated: &mpsc::UnboundedSender<NotificationTarget>,
 ) {
-    let mut cmd = std::process::Command::new("notify-send");
-    cmd.args(["--app-name=Solen", "--action=open=Open"]);
+    // 非紧急通知优先使用 libnotify >= 0.8 的 `--action` 支持点击回焦（带超时防止永久阻塞）；
+    // 紧急通知或旧版 libnotify 不支持 `--action` 时回退为标准 `notify-send`。
+    if !notice.critical {
+        let mut cmd = std::process::Command::new("notify-send");
+        cmd.args([
+            "--app-name=Solen",
+            "--expire-time=10000",
+            "--action=open=Open",
+            "--",
+        ]);
+        cmd.arg(&notice.title).arg(&notice.body);
+        if let Ok(output) = cmd.stdin(std::process::Stdio::null()).output()
+            && output.status.success()
+        {
+            if String::from_utf8_lossy(&output.stdout).trim() == "open" {
+                let _ = activated.send(notice.target);
+            }
+            return;
+        }
+    }
+    let mut fallback = std::process::Command::new("notify-send");
+    fallback.args(["--app-name=Solen"]);
     if notice.critical {
-        cmd.args(["--urgency=critical"]);
+        fallback.args(["--urgency=critical"]);
     }
-    cmd.arg(&notice.title).arg(&notice.body);
-    if let Ok(output) = cmd.stdin(std::process::Stdio::null()).output()
-        && output.status.success()
-        && String::from_utf8_lossy(&output.stdout).trim() == "open"
-    {
-        let _ = activated.send(notice.target);
-    }
+    fallback.arg("--").arg(&notice.title).arg(&notice.body);
+    let _ = fallback
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 #[cfg(target_os = "windows")]
@@ -351,7 +393,12 @@ fn send_platform_notice(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let xml_escape = |s: &str| {
-        s.replace('&', "&amp;")
+        let cleaned: String = s
+            .chars()
+            .filter(|&c| matches!(c, '\t' | '\n' | '\r') || c >= ' ')
+            .collect();
+        cleaned
+            .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
             .replace('"', "&quot;")

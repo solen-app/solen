@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, Subscription,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Context, Entity, Global,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, point, px,
+    size,
 };
 use solen_app::Settings;
 use solen_instance::Handoff;
@@ -32,7 +33,6 @@ struct MainWindow {
     updates: Entity<Updates>,
     clipboard: ClipboardMonitor,
     clipboard_poll: Option<gpui_kit::Task<()>>,
-    notifications: NotificationTracker,
     notify_tx: mpsc::UnboundedSender<NotificationTarget>,
     _notify_rx: gpui_kit::Task<()>,
     _notify_observe: Subscription,
@@ -40,17 +40,33 @@ struct MainWindow {
     open: Option<(AnyWindowHandle, WeakEntity<Shell>)>,
 }
 
-static EXTERNAL_URL_TX: Mutex<Option<mpsc::UnboundedSender<Vec<String>>>> = Mutex::new(None);
+/// 独立的后台通知状态，避免在高频刷新时克隆任务列表。
+struct NotificationState(NotificationTracker);
+
+impl Global for NotificationState {}
+
+struct ExternalUrlQueue {
+    tx: Option<mpsc::UnboundedSender<Vec<String>>>,
+    pending: Vec<Vec<String>>,
+}
+
+static EXTERNAL_URL_QUEUE: Mutex<ExternalUrlQueue> = Mutex::new(ExternalUrlQueue {
+    tx: None,
+    pending: Vec::new(),
+});
 
 /// 接收操作系统（如 macOS Dock 拖入 `.torrent` / `.webloc` / 链接或协议唤起）转交来的 URL 列表。
+/// 若主窗口尚未安装（冷启动阶段），暂存到待处理队列，待 `install` 就绪后立即转发。
 pub fn queue_external_urls(urls: Vec<String>) {
     if urls.is_empty() {
         return;
     }
-    if let Ok(guard) = EXTERNAL_URL_TX.lock()
-        && let Some(tx) = guard.as_ref()
-    {
-        let _ = tx.send(urls);
+    if let Ok(mut guard) = EXTERNAL_URL_QUEUE.lock() {
+        if let Some(tx) = guard.tx.as_ref() {
+            let _ = tx.send(urls);
+        } else {
+            guard.pending.push(urls);
+        }
     }
 }
 
@@ -125,8 +141,11 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
         }
     });
     let (ext_tx, mut ext_rx) = mpsc::unbounded_channel::<Vec<String>>();
-    if let Ok(mut guard) = EXTERNAL_URL_TX.lock() {
-        *guard = Some(ext_tx);
+    if let Ok(mut guard) = EXTERNAL_URL_QUEUE.lock() {
+        for urls in std::mem::take(&mut guard.pending) {
+            let _ = ext_tx.send(urls);
+        }
+        guard.tx = Some(ext_tx);
     }
     let ext_task = cx.spawn(async move |cx| {
         while let Some(urls) = ext_rx.recv().await {
@@ -136,13 +155,13 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
     let notify_observe = cx.observe(&tasks, |tasks_entity, cx| {
         poll_notifications(&tasks_entity, cx);
     });
+    cx.set_global(NotificationState(NotificationTracker::new()));
     cx.set_global(MainWindow {
         tasks,
         pages,
         updates,
         clipboard: ClipboardMonitor::new(),
         clipboard_poll: None,
-        notifications: NotificationTracker::new(),
         notify_tx,
         _notify_rx: notify_task,
         _notify_observe: notify_observe,
@@ -162,28 +181,23 @@ fn is_in_background(cx: &mut App) -> bool {
 }
 
 fn poll_notifications(tasks_entity: &Entity<Tasks>, cx: &mut App) {
-    if cx.try_global::<MainWindow>().is_none() {
+    let Some(tx) = cx.try_global::<MainWindow>().map(|m| m.notify_tx.clone()) else {
         return;
-    }
+    };
     let in_background = is_in_background(cx);
-    let enabled = tasks_entity.read(cx).settings().system_notifications;
-    let tasks_read = tasks_entity.read(cx);
-    let task_refs: Vec<solen_app::Task> =
-        tasks_read.rows().iter().map(|r| r.task.clone()).collect();
-    let batch_refs: Vec<solen_app::Batch> = tasks_read.batches().to_vec();
-    let task_ptrs: Vec<&solen_app::Task> = task_refs.iter().collect();
-    let batch_ptrs: Vec<&solen_app::Batch> = batch_refs.iter().collect();
-    let (notices, tx) = {
-        let main = cx.global_mut::<MainWindow>();
-        let notices = main.notifications.poll(
+    let notices = cx.update_global::<NotificationState, _>(|state, cx| {
+        let tasks_read = tasks_entity.read(cx);
+        let enabled = tasks_read.settings().system_notifications;
+        let task_ptrs: Vec<&solen_app::Task> = tasks_read.rows().iter().map(|r| &r.task).collect();
+        let batch_ptrs: Vec<&solen_app::Batch> = tasks_read.batches().iter().collect();
+        state.0.poll(
             &task_ptrs,
             &batch_ptrs,
             enabled,
             in_background,
             Instant::now(),
-        );
-        (notices, main.notify_tx.clone())
-    };
+        )
+    });
     for notice in notices {
         dispatch_native(notice, tx.clone());
     }
