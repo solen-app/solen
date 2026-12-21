@@ -570,7 +570,17 @@ begin
   if FileExists(Managed) or DirExists(Managed) then
     Result := CustomMessage('ManagedDirectory')
   else if not CanUseDataDirectory(ExpandConstant('{app}\data')) then
-    Result := CustomMessage('SharedDirectory');
+    Result := CustomMessage('SharedDirectory')
+  else
+  begin
+    { 在 RestartManager 检查之前先释放无窗口、不响应 WM_CLOSE 的孤立浏览器宿主，避免静默升级被 RmShutdown 误判中止；
+      若桌面主进程仍在运行，CloseBrowserHosts 会主动跳过并在 BeforeInstall 阶段再次兜底释放。 }
+    try
+      ReleaseBrowserHosts;
+    except
+      Result := GetExceptionMessage;
+    end;
+  end;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
