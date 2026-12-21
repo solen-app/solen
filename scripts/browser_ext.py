@@ -1,62 +1,42 @@
-"""Solen 浏览器扩展校验与打包工具（Chrome / Edge 与 Firefox 共用 MV3 核心源码）。
+"""Solen 浏览器扩展跨仓宿主协议常量契约校验工具。
+
+浏览器扩展源码已迁移至独立仓库 `solen-app/extension` 维护与发布；本脚本在主仓库中仅保留
+Native Messaging 宿主常量（`crates/app/src/browser.rs` 与 `crates/app/src/intake.rs`）与
+`solen-app/extension/contract.json` 跨仓契约的一致性核对。
 
 用法：
-- `python scripts/browser_ext.py verify`：核对双端清单、固定扩展 ID 与 Rust 常量一致、
-  三语 `_locales` 键集对齐、图标与 JS 语法；
-- `python scripts/browser_ext.py build --out target/browser-ext`：生成 `chromium/`、`firefox/` 目录与确定性 `.zip` 包。
+- `python scripts/browser_ext.py verify`：核对主仓 Rust 常量与锁定契约一致；
+- `python scripts/browser_ext.py verify --contract ../solen-extension/contract.json`：核对外部契约文件。
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
 import re
-import shutil
-import subprocess
 import sys
-import zipfile
 from pathlib import Path
 from typing import Any, cast
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXT_SRC = REPO_ROOT / "extensions" / "browser" / "src"
 RUST_BROWSER_RS = REPO_ROOT / "crates" / "app" / "src" / "browser.rs"
 RUST_INTAKE_RS = REPO_ROOT / "crates" / "app" / "src" / "intake.rs"
 
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-REQUIRED_LOCALES = ("zh_CN", "zh_TW", "en")
-REQUIRED_ICONS = ("16.png", "32.png", "48.png", "128.png")
-REQUIRED_SHARED_MODULES = ("constants.js", "rules.js", "media.js", "native.js", "batch.js", "overlay.js")
-REQUIRED_PERMISSIONS = (
-    "alarms",
-    "contextMenus",
-    "cookies",
-    "downloads",
-    "nativeMessaging",
-    "storage",
-    "tabs",
-    "webRequest",
-)
-ZIP_FIXED_TIME = (2026, 1, 1, 0, 0, 0)
-MANIFEST_V3 = 3
-TARGETS = ("chromium", "firefox")
+# 与独立仓库 solen-app/extension/contract.json 严格对齐的跨仓宿主协议契约基线。
+EXPECTED_CONTRACT: dict[str, str | int] = {
+    "native_host_name": "org.solenapp.solen",
+    "chromium_extension_id": "pmollacndcnpihhfnhlmakahlehhinhg",
+    "firefox_extension_id": "browser-extension@solenapp.org",
+    "min_extension_version": "0.7.1",
+    "max_batch_items": 2000,
+}
 
-
-def chromium_extension_id_from_key(pub_key_b64: str) -> str:
-    """按 Chromium 规范由 manifest `"key"`（SubjectPublicKeyInfo DER base64）计算 32 位 `a`–`p` 扩展 ID。"""
-    der = base64.b64decode(pub_key_b64, validate=True)
-    digest = hashlib.sha256(der).digest()[:16]
-    chars: list[str] = []
-    for byte in digest:
-        chars.append(chr(ord("a") + (byte >> 4)))
-        chars.append(chr(ord("a") + (byte & 0x0F)))
-    return "".join(chars)
+CHROMIUM_ID_RE = re.compile(r"^[a-p]{32}$")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
 def read_rust_constants(browser_rs: Path = RUST_BROWSER_RS) -> dict[str, str]:
-    """从 `crates/app/src/browser.rs` 提取扩展相关的固定常量供跨语言一致性核对。"""
+    """从 `crates/app/src/browser.rs` 提取扩展相关的固定常量供跨仓一致性核对。"""
     text = browser_rs.read_text(encoding="utf-8")
     wanted = (
         "NATIVE_HOST_NAME",
@@ -74,274 +54,104 @@ def read_rust_constants(browser_rs: Path = RUST_BROWSER_RS) -> dict[str, str]:
     return found
 
 
-def read_js_constants(constants_js: Path) -> dict[str, str]:
-    """从 `extensions/browser/src/shared/constants.js` 提取宿主名、版本与批量上限常量。"""
-    text = constants_js.read_text(encoding="utf-8")
-    wanted = ("NATIVE_HOST_NAME", "EXTENSION_VERSION", "MIN_EXTENSION_VERSION")
-    found: dict[str, str] = {}
-    for name in wanted:
-        match = re.search(rf'export const {name}\s*=\s*"([^"]+)"\s*;', text)
-        if not match:
-            msg = f"{constants_js} 中缺少常量 {name}"
-            raise ValueError(msg)
-        found[name] = match.group(1)
-    max_match = re.search(r"export const MAX_BATCH_ITEMS\s*=\s*(\d+)\s*;", text)
-    if not max_match:
-        msg = f"{constants_js} 中缺少常量 MAX_BATCH_ITEMS"
-        raise ValueError(msg)
-    found["MAX_BATCH_ITEMS"] = max_match.group(1)
-    return found
-
-
-def read_rust_max_batch_lines(intake_rs: Path = RUST_INTAKE_RS) -> str:
+def read_rust_max_batch_lines(intake_rs: Path = RUST_INTAKE_RS) -> int:
     """从 `crates/app/src/intake.rs` 提取 `MAX_LINES` 以确保扩展批量上限与宿主一致。"""
     text = intake_rs.read_text(encoding="utf-8")
     match = re.search(r"pub const MAX_LINES:\s*usize\s*=\s*(\d+)\s*;", text)
     if not match:
         msg = f"{intake_rs} 中缺少常量 MAX_LINES"
         raise ValueError(msg)
-    return match.group(1)
+    return int(match.group(1))
 
 
-def _load_json_dict(path: Path) -> dict[str, Any]:
-    raw: Any = json.loads(path.read_text(encoding="utf-8"))
+def load_contract(contract_path: Path | None = None) -> dict[str, str | int]:
+    """读取外部 `contract.json`（省略时返回主仓锁定的跨仓基线契约）。"""
+    if contract_path is None:
+        return dict(EXPECTED_CONTRACT)
+    raw: Any = json.loads(contract_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        msg = f"{path} 顶层必须是 JSON 对象"
+        msg = f"{contract_path} 顶层必须是 JSON 对象"
         raise TypeError(msg)
-    return cast("dict[str, Any]", raw)
-
-
-def _load_locale_keys(msg_file: Path) -> set[str]:
-    if not msg_file.is_file():
-        msg = f"缺少语言包：{msg_file}"
+    data = cast("dict[str, Any]", raw)
+    required_str = (
+        "native_host_name",
+        "chromium_extension_id",
+        "firefox_extension_id",
+        "min_extension_version",
+    )
+    parsed: dict[str, str | int] = {}
+    for key in required_str:
+        val = data.get(key)
+        if not isinstance(val, str) or not val.strip():
+            msg = f"{contract_path} 缺少非空字符串字段 {key}"
+            raise ValueError(msg)
+        parsed[key] = val
+    max_items = data.get("max_batch_items")
+    if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items <= 0:
+        msg = f"{contract_path} 缺少正整数字段 max_batch_items"
         raise ValueError(msg)
-    data = _load_json_dict(msg_file)
-    keys: set[str] = set()
-    for key, entry in data.items():
-        if not isinstance(entry, dict):
-            msg = f"{msg_file} 中键 {key} 不是对象"
-            raise TypeError(msg)
-        entry_map = cast("dict[str, Any]", entry)
-        message_val = entry_map.get("message")
-        if not isinstance(message_val, str):
-            msg = f"{msg_file} 中键 {key} 缺少字符串 message 字段"
-            raise TypeError(msg)
-        if not message_val.strip():
-            msg = f"{msg_file} 中键 {key} 的译文为空"
-            raise ValueError(msg)
-        keys.add(key)
-    return keys
+    parsed["max_batch_items"] = max_items
+    return parsed
 
 
-def _check_locales(src: Path, manifests: list[dict[str, Any]]) -> None:
-    locale_keys = {
-        locale: _load_locale_keys(src / "_locales" / locale / "messages.json") for locale in REQUIRED_LOCALES
-    }
-    baseline = locale_keys[REQUIRED_LOCALES[0]]
-    for locale in REQUIRED_LOCALES[1:]:
-        diff_missing = baseline - locale_keys[locale]
-        diff_extra = locale_keys[locale] - baseline
-        if diff_missing or diff_extra:
-            msg = (
-                f"语言包 {locale} 与 {REQUIRED_LOCALES[0]} 键集不一致："
-                f"缺 {sorted(diff_missing)}，多 {sorted(diff_extra)}"
-            )
-            raise ValueError(msg)
-
-    msg_re = re.compile(r"__MSG_([A-Za-z0-9_]+)__")
-    for manifest in manifests:
-        serialized = json.dumps(manifest, ensure_ascii=False)
-        for key in msg_re.findall(serialized):
-            if key not in baseline:
-                msg = f"manifest 引用了未定义的国际化键：__MSG_{key}__"
-                raise ValueError(msg)
-
-
-def _check_icons(src: Path) -> None:
-    for icon in REQUIRED_ICONS:
-        path = src / "icons" / icon
-        if not path.is_file():
-            msg = f"缺少扩展图标：{path}"
-            raise ValueError(msg)
-        if not path.read_bytes().startswith(PNG_SIGNATURE):
-            msg = f"扩展图标不是合法 PNG：{path}"
-            raise ValueError(msg)
-
-
-def _check_js_syntax(src: Path) -> None:
-    node = shutil.which("node")
-    if not node:
-        return
-    for js_file in sorted(src.rglob("*.js")):
-        result = subprocess.run(
-            [node, "--check", str(js_file)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            msg = f"JS 语法检查失败（{js_file}）：{result.stderr.strip()}"
-            raise ValueError(msg)
-
-
-def _check_shared_modules(src: Path) -> None:
-    for mod in REQUIRED_SHARED_MODULES:
-        path = src / "shared" / mod
-        if not path.is_file():
-            msg = f"缺少共享 JS 模块：{path}"
-            raise ValueError(msg)
-
-
-def _check_permissions(name: str, manifest: dict[str, Any]) -> None:
-    perms: object = manifest.get("permissions")
-    if not isinstance(perms, list):
-        msg = f"{name} 缺少 permissions 数组"
-        raise TypeError(msg)
-    perm_set: set[str] = {p for p in cast("list[object]", perms) if isinstance(p, str)}
-    missing = [p for p in REQUIRED_PERMISSIONS if p not in perm_set]
-    if missing:
-        msg = f"{name} 缺少必需权限：{missing}"
-        raise ValueError(msg)
-
-
-def verify_extension(
-    src: Path = EXT_SRC,
+def verify_host_contract(
     browser_rs: Path = RUST_BROWSER_RS,
     intake_rs: Path = RUST_INTAKE_RS,
-) -> dict[str, str]:
-    """校验浏览器扩展源码、清单、三语键集、图标与 Rust 宿主常量的一致性。"""
+    contract_path: Path | None = None,
+) -> dict[str, str | int]:
+    """校验主仓 Rust 宿主常量与跨仓浏览器扩展契约完全一致。"""
+    contract = load_contract(contract_path)
     rust_consts = read_rust_constants(browser_rs)
     rust_max_lines = read_rust_max_batch_lines(intake_rs)
-    js_consts = read_js_constants(src / "shared" / "constants.js")
 
-    chromium = _load_json_dict(src / "manifest.chromium.json")
-    firefox = _load_json_dict(src / "manifest.firefox.json")
-
-    if chromium.get("manifest_version") != MANIFEST_V3 or firefox.get("manifest_version") != MANIFEST_V3:
-        msg = "Chromium 与 Firefox 清单均须为 manifest_version 3"
+    chromium_id = rust_consts["CHROMIUM_EXTENSION_ID"]
+    if not CHROMIUM_ID_RE.match(chromium_id):
+        msg = f"CHROMIUM_EXTENSION_ID 格式无效（须为 32 位 a-p）：{chromium_id!r}"
         raise ValueError(msg)
 
-    _check_permissions("manifest.chromium.json", chromium)
-    _check_permissions("manifest.firefox.json", firefox)
-    _check_shared_modules(src)
-
-    ver_c = chromium.get("version")
-    ver_f = firefox.get("version")
-    if not isinstance(ver_c, str) or ver_c != ver_f or ver_c != js_consts["EXTENSION_VERSION"]:
-        msg = f"扩展版本号不一致：chromium={ver_c!r}, firefox={ver_f!r}, js={js_consts['EXTENSION_VERSION']!r}"
+    min_ver = rust_consts["MIN_EXTENSION_VERSION"]
+    if not SEMVER_RE.match(min_ver):
+        msg = f"MIN_EXTENSION_VERSION 须为三段语义化版本：{min_ver!r}"
         raise ValueError(msg)
 
-    if js_consts["NATIVE_HOST_NAME"] != rust_consts["NATIVE_HOST_NAME"]:
-        msg = "JS 与 Rust 的 NATIVE_HOST_NAME 不一致"
-        raise ValueError(msg)
-
-    if js_consts["MIN_EXTENSION_VERSION"] != rust_consts["MIN_EXTENSION_VERSION"]:
-        msg = "JS 与 Rust 的 MIN_EXTENSION_VERSION 不一致"
-        raise ValueError(msg)
-
-    if js_consts["MAX_BATCH_ITEMS"] != rust_max_lines:
-        msg = f"JS MAX_BATCH_ITEMS ({js_consts['MAX_BATCH_ITEMS']}) 与 Rust intake::MAX_LINES ({rust_max_lines}) 不一致"
-        raise ValueError(msg)
-
-    pub_key = chromium.get("key")
-    if not isinstance(pub_key, str) or not pub_key:
-        msg = "manifest.chromium.json 缺少固定扩展 ID 所需的 RSA 公钥 key"
-        raise ValueError(msg)
-    computed_id = chromium_extension_id_from_key(pub_key)
-    if computed_id != rust_consts["CHROMIUM_EXTENSION_ID"]:
-        msg = (
-            f"Chromium 扩展 ID 不一致：manifest 公钥算出 {computed_id}，Rust 为 {rust_consts['CHROMIUM_EXTENSION_ID']}"
-        )
-        raise ValueError(msg)
-
-    bss_raw = firefox.get("browser_specific_settings")
-    bss = cast("dict[str, Any]", bss_raw) if isinstance(bss_raw, dict) else {}
-    gecko_raw = bss.get("gecko")
-    gecko = cast("dict[str, Any]", gecko_raw) if isinstance(gecko_raw, dict) else {}
-    gecko_id_raw = gecko.get("id")
-    if not isinstance(gecko_id_raw, str) or gecko_id_raw != rust_consts["FIREFOX_EXTENSION_ID"]:
-        msg = f"Firefox 扩展 ID 不一致：manifest 为 {gecko_id_raw!r}，Rust 为 {rust_consts['FIREFOX_EXTENSION_ID']!r}"
-        raise ValueError(msg)
-
-    _check_locales(src, [chromium, firefox])
-    _check_icons(src)
-    _check_js_syntax(src)
-
-    return {
-        "version": ver_c,
-        "chromium_id": computed_id,
-        "firefox_id": gecko_id_raw,
-        "native_host": rust_consts["NATIVE_HOST_NAME"],
+    actual: dict[str, str | int] = {
+        "native_host_name": rust_consts["NATIVE_HOST_NAME"],
+        "chromium_extension_id": chromium_id,
+        "firefox_extension_id": rust_consts["FIREFOX_EXTENSION_ID"],
+        "min_extension_version": min_ver,
+        "max_batch_items": rust_max_lines,
     }
+    for key, expected_val in contract.items():
+        if actual[key] != expected_val:
+            msg = f"宿主常量 {key} 与扩展契约不一致：Rust 为 {actual[key]!r}，契约为 {expected_val!r}"
+            raise ValueError(msg)
 
-
-def build_extension(out_dir: Path, src: Path = EXT_SRC) -> dict[str, Path]:
-    """按目标浏览器生成 `chromium/`、`firefox/` 目录与确定性 `.zip` 包。"""
-    verify_extension(src)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    artifacts: dict[str, Path] = {}
-
-    for target in TARGETS:
-        target_dir = out_dir / target
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        target_dir.mkdir(parents=True)
-
-        for item in sorted(src.rglob("*")):
-            rel = item.relative_to(src)
-            if rel.name in ("manifest.chromium.json", "manifest.firefox.json"):
-                continue
-            dest = target_dir / rel
-            if item.is_dir():
-                dest.mkdir(parents=True, exist_ok=True)
-            else:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(item, dest)
-
-        manifest_src = src / f"manifest.{target}.json"
-        shutil.copy2(manifest_src, target_dir / "manifest.json")
-
-        zip_path = out_dir / f"solen-extension-{target}.zip"
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            for file_path in sorted(target_dir.rglob("*")):
-                if file_path.is_dir():
-                    continue
-                rel_posix = file_path.relative_to(target_dir).as_posix()
-                info = zipfile.ZipInfo(rel_posix, date_time=ZIP_FIXED_TIME)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
-                zf.writestr(info, file_path.read_bytes())
-
-        artifacts[target] = zip_path
-    return artifacts
+    return actual
 
 
 def main(argv: list[str] | None = None) -> int:
-    """命令行入口：`verify` 与 `build`。"""
-    parser = argparse.ArgumentParser(description="Solen 浏览器扩展校验与打包工具")
+    """命令行入口：校验主仓浏览器扩展宿主协议常量与跨仓契约。"""
+    parser = argparse.ArgumentParser(description="Solen 浏览器扩展跨仓宿主协议契约校验工具")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("verify", help="校验扩展清单、ID、三语与语法")
-    build_p = sub.add_parser("build", help="构建 Chrome/Edge 与 Firefox 扩展包")
-    build_p.add_argument(
-        "--out",
+    verify_cmd = sub.add_parser("verify", help="核对主仓 Rust 常量与扩展跨仓契约一致")
+    verify_cmd.add_argument(
+        "--contract",
         type=Path,
-        default=REPO_ROOT / "target" / "browser-ext",
-        help="输出目录（默认 target/browser-ext）",
+        default=None,
+        help="可选的外部 solen-app/extension/contract.json 路径",
     )
-    args = parser.parse_args(argv)
 
+    args = parser.parse_args(argv)
     if args.cmd == "verify":
-        info = verify_extension()
-        sys.stdout.write(json.dumps(info, ensure_ascii=False) + "\n")
-        return 0
-    if args.cmd == "build":
-        artifacts = build_extension(args.out)
+        info = verify_host_contract(contract_path=args.contract)
         sys.stdout.write(
-            json.dumps({k: str(v) for k, v in artifacts.items()}, ensure_ascii=False) + "\n",
+            f"OK host={info['native_host_name']} min_ext={info['min_extension_version']} "
+            f"chromium={info['chromium_extension_id']} firefox={info['firefox_extension_id']} "
+            f"max_batch={info['max_batch_items']}\n"
         )
         return 0
     return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

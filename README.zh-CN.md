@@ -115,7 +115,7 @@ minisign -Vm PACKAGE -p update.pub
 
 ## 浏览器与站点支持
 
-- **[浏览器扩展](extensions/browser/README.md)**　从 Chrome、Edge 或 Firefox 发送选中的媒体或整组链接。扩展需要单独构建。自动接管需要同时将扩展更新到 0.7.1 或更高版本。通过提交表单导出的报表，请保留在浏览器下载。
+- **[浏览器扩展](https://github.com/solen-app/extension)**　从 Chrome、Edge 或 Firefox 发送选中的媒体或整组链接。扩展已独立于 `solen-app/extension` 仓库维护与发布（可从 [solenapp.org](https://solenapp.org/zh) 或浏览器商店获取）。自动接管需扩展 0.7.1 及以上版本，按站点授权 Cookie 内存注入需 0.8.0 及以上版本；通过提交表单导出的报表，请保留在浏览器下载。
 - **[插件](https://solenapp.org/zh/plugins)**　在插件页粘贴网址，查找支持该站点的插件。安装前请核对来源、权限和隔离状态。请求 `browser-cookies` 权限的插件会在文件系统沙盒外运行。
 
 **隐私与联网**　任务记录保存在本机。桌面应用不发送使用统计，也不自动上传崩溃日志。下载会连接来源网站，插件和 BT 节点也会联网。详见[隐私与联网说明](https://solenapp.org/zh/privacy)。
