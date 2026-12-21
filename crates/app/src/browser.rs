@@ -16,8 +16,8 @@ use crate::Error;
 /// Native Messaging 宿主名（Chrome / Edge / Firefox 共用，三端一致）。
 pub const NATIVE_HOST_NAME: &str = "org.solenapp.solen";
 
-/// 随仓库发布的 Chromium（Chrome / Edge）固定扩展 ID（由 `extensions/browser/src/manifest.chromium.json`
-/// 中的确定性 RSA 公钥计算得出，32 位 `a`–`p` 字符）。
+/// Chromium（Chrome / Edge）固定扩展 ID（与独立仓库 `solen-app/extension/contract.json`
+/// 及确定性 RSA 公钥保持一致，32 位 `a`–`p` 字符）。
 pub const CHROMIUM_EXTENSION_ID: &str = "pmollacndcnpihhfnhlmakahlehhinhg";
 
 /// Chrome 应用商店分配的正式上架扩展 ID（商店包要求移除 `manifest.json` 的 `key` 字段）。

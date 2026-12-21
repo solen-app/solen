@@ -117,7 +117,7 @@ Open a magnet or a `.torrent`, select the files you want and skip the extras. Yo
 
 ## Browser and site support
 
-- **[Browser extension](extensions/browser/README.md)** — Send selected media or a list of links from Chrome, Edge or Firefox. The extension is built separately from the desktop app. Keep form submissions in your browser. To use automatic handoff, update the extension to 0.7.1 or later alongside the desktop app.
+- **[Browser extension](https://github.com/solen-app/extension)** — Send selected media or a list of links from Chrome, Edge or Firefox. The extension is maintained and released independently in `solen-app/extension` (installable from [solenapp.org](https://solenapp.org) or browser stores). Keep form submissions in your browser. Automatic handoff requires extension 0.7.1 or later; per-site authorized Cookie injection requires 0.8.0 or later.
 - **[Plugins](https://solenapp.org/plugins)** — Paste a page URL in the Plugins view to find a matching resolver. Review the publisher, permissions and isolation status before installing. Plugins that request `browser-cookies` run without the file system sandbox.
 
 **Privacy and network access** — Your task history stays on your computer. It sends no usage analytics or automatic crash reports. Sites you download from, plugins and torrent peers have their own network connections. [Privacy and network details](https://solenapp.org/privacy)
