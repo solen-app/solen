@@ -1617,6 +1617,7 @@ mod tests {
                 bytes: 220_700_000,
                 segment_bytes: false,
                 resolution: Some((1920, 1080)),
+                media: None,
             }),
             write_only: false,
             seeding: false,
@@ -1927,6 +1928,7 @@ mod tests {
                 kind: Kind::Hls(crate::HlsSpec {
                     preference: pref_720.clone(),
                     output: crate::OutputSpec::Mp4(PathBuf::from("/dl/Show.mp4")),
+                    subtitles: crate::SubtitleDelivery::default(),
                     live: false,
                     audio_only: false,
                 }),

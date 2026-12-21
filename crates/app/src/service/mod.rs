@@ -2235,7 +2235,7 @@ impl Handle {
             }
             let hls = match &spec.output {
                 OutputSpec::Hls(_) => return Ok(task),
-                OutputSpec::Mp4(mp4) => mp4.with_extension(""),
+                OutputSpec::Mp4(path) | OutputSpec::Matroska(path) => path.with_extension(""),
                 OutputSpec::Both { hls, .. } => hls.clone(),
             };
             spec.output = OutputSpec::Hls(hls);
@@ -2244,29 +2244,57 @@ impl Handle {
         })
     }
 
-    /// 把停着的网页视频任务的输出容器从 MP4 改为 MKV（输出的扩展名随之改为 `.mkv`），任务目录不变，已下的各路照样用：
-    /// 用于合并或转封装时内容放不进 MP4（[`crate::FailureKind::Mp4Unsupported`]）之后再继续。已是 MKV 的不变；保持原样
-    /// 的（一路、不转封装）报 [`Error::InvalidInput`]。返回改后的任务。新路径已被别的任务占着时报 [`Error::PathTaken`]；拒绝的情形同
-    /// [`Handle::set_headers`]。
-    pub fn switch_web_to_matroska(&self, id: TaskId) -> Result<Task, Error> {
+    /// 把停着的任务（HLS / DASH 或网页视频）的输出容器无损改存为 MKV（`.mkv` / 仅音频 `.mka`），任务目录与已验证的
+    /// 分片/分轨文件保持不动，继续或写出已录内容时零网络重下：用于所选编码或字幕无法装入 MP4
+    /// （[`crate::FailureKind::Mp4Unsupported`]）之后再继续。已是 MKV 的幂等返回；纯本地 HLS 或原样直存的单路网页任务
+    /// 报 [`Error::InvalidInput`]。新路径已被别的任务占着时报 [`Error::PathTaken`]。
+    pub fn switch_to_matroska(&self, id: TaskId) -> Result<Task, Error> {
         self.shared.change(|tx| {
             let mut task = self.shared.stopped(tx, id)?;
-            let Kind::Web(spec) = &mut task.spec.kind else {
-                return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
-            };
-            match spec.container {
-                crate::web::Container::Matroska => return Ok(task),
-                crate::web::Container::Original => {
-                    return Err(Error::InvalidInput(format!("{id}保持原样，不转封装")));
+            match &mut task.spec.kind {
+                Kind::Web(spec) => {
+                    match spec.container {
+                        crate::web::Container::Matroska => return Ok(task),
+                        crate::web::Container::Original => {
+                            return Err(Error::InvalidInput(format!("{id}保持原样，不转封装")));
+                        }
+                        crate::web::Container::Mp4 => {}
+                    }
+                    spec.container = crate::web::Container::Matroska;
+                    let ext = if spec.video.is_none() { "mka" } else { "mkv" };
+                    spec.path = spec.path.with_extension(ext);
+                    task.spec.title = store::set_web_output(tx, id, spec.container, &spec.path)?;
+                    clear_mp4_failure(tx, task)
                 }
-                crate::web::Container::Mp4 => {}
+                Kind::Hls(spec) => {
+                    let ext = if spec.audio_only { "mka" } else { "mkv" };
+                    let mkv = match &spec.output {
+                        OutputSpec::Matroska(_) => return Ok(task),
+                        OutputSpec::Hls(_) => {
+                            return Err(Error::InvalidInput(format!(
+                                "{id}仅保存本地 HLS，不转封装"
+                            )));
+                        }
+                        OutputSpec::Mp4(path) | OutputSpec::Both { mp4: path, .. } => {
+                            path.with_extension(ext)
+                        }
+                    };
+                    spec.output = OutputSpec::Matroska(mkv);
+                    store::set_output(tx, id, &spec.output)?;
+                    clear_mp4_failure(tx, task)
+                }
+                _ => Err(Error::InvalidInput(format!("{id}不支持改存为 MKV"))),
             }
-            spec.container = crate::web::Container::Matroska;
-            let ext = if spec.video.is_none() { "mka" } else { "mkv" };
-            spec.path = spec.path.with_extension(ext);
-            task.spec.title = store::set_web_output(tx, id, spec.container, &spec.path)?;
-            clear_mp4_failure(tx, task)
         })
+    }
+
+    /// 把停着的网页视频任务的输出容器从 MP4 改为 MKV（兼容旧入口，仅接受网页视频任务）。
+    pub fn switch_web_to_matroska(&self, id: TaskId) -> Result<Task, Error> {
+        let task = self.shared.task(id)?;
+        if task.spec.web().is_none() {
+            return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
+        }
+        self.switch_to_matroska(id)
     }
 
     /// 存储里的任务 `id`，停下了而状态还没补写进存储的按停下时的状态；没有时报 [`Error::NotFound`]。
@@ -2341,6 +2369,32 @@ impl Handle {
                 let _ended = ended.wait_for(|ended| *ended).await;
             }
             shared.forget(id)
+        })
+    }
+
+    /// 连同已完成的受管输出文件（主输出、关联外挂 `.srt` 字幕、本地 HLS 目录或 BT/云离线受管文件）一起删除任务记录。
+    /// 仅允许对 [`Status::Done`] 任务调用；若正在做种会先停止做种。删除路径采用幂等与安全边界检查（绝不跟随符号链接删外部目录），
+    /// 任一文件因被占用等原因删不掉时返回错误并保留任务记录，可安全重试。
+    pub fn delete_with_files(&self, id: TaskId) -> JoinHandle<Result<(), Error>> {
+        let shared = self.shared.clone();
+        let _entered = self.runtime().enter();
+        self.shared.tracker.spawn(async move {
+            {
+                let mut discarding = lock(&shared.discarding);
+                if !discarding.insert(id) {
+                    return Err(Error::Discarding(id));
+                }
+            }
+            let _guard = DiscardGuard {
+                id,
+                shared: shared.clone(),
+            };
+            if let Some(mut ended) = shared.stop_seeding(id)? {
+                let _ended = ended.wait_for(|ended| *ended).await;
+            }
+            let plan = shared.collect_done_file_targets(id)?;
+            delete_done_file_targets(&shared, id, plan).await?;
+            shared.forget_inner(id, true)
         })
     }
 
@@ -3917,6 +3971,71 @@ impl Shared {
         Ok(Some(ended))
     }
 
+    /// 为 [`Handle::delete_with_files`] 收集已完成任务的受管磁盘目标。
+    fn collect_done_file_targets(&self, id: TaskId) -> Result<DoneFileTargets, Error> {
+        let mut store = lock(&self.store);
+        let tx = store.transaction()?;
+        if lock(&self.running).contains_key(&id) {
+            return Err(Error::Running(id));
+        }
+        if lock(&self.seeders).contains_key(&id) {
+            return Err(Error::Seeding(id));
+        }
+        let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+        if task.status != Status::Done {
+            return Err(Error::NotFinished(id));
+        }
+        let mut files = Vec::new();
+        let mut hls_dirs = Vec::new();
+        if let Some(media) = task.result.as_ref().and_then(|r| r.media.as_deref()) {
+            files.extend(media.sidecar_files.iter().cloned());
+        }
+        let torrent = match &task.spec.kind {
+            Kind::File(spec) => {
+                files.push(spec.path.clone());
+                None
+            }
+            Kind::Web(spec) => {
+                files.push(spec.path.clone());
+                None
+            }
+            Kind::Hls(spec) => {
+                match &spec.output {
+                    OutputSpec::Mp4(path) | OutputSpec::Matroska(path) => files.push(path.clone()),
+                    OutputSpec::Hls(dir) => hls_dirs.push(dir.clone()),
+                    OutputSpec::Both { mp4, hls } => {
+                        files.push(mp4.clone());
+                        hls_dirs.push(hls.clone());
+                    }
+                }
+                None
+            }
+            Kind::Torrent(spec) => {
+                let resume = store::torrent_resume(&tx, id)?.data;
+                Some((spec.info_hash.clone(), resume, spec.root.clone()))
+            }
+            Kind::Cloud(spec) => {
+                if let Some(root) = &spec.root {
+                    let cloud_files = store::cloud_files(&tx, id)?;
+                    return Ok(DoneFileTargets {
+                        files,
+                        hls_dirs,
+                        torrent: None,
+                        cloud: Some((root.clone(), cloud_files)),
+                    });
+                }
+                None
+            }
+            Kind::Pending(_) => return Err(Error::NotFinished(id)),
+        };
+        Ok(DoneFileTargets {
+            files,
+            hls_dirs,
+            torrent,
+            cloud: None,
+        })
+    }
+
     /// 见 [`Handle::forget`]：不在做种的任务。在做种的报 [`Error::Seeding`]，在运行的（含刚停下、还在收尾的）报
     /// [`Error::Running`]。删了记录在 `store` 锁内发 [`Event::Removed`]。
     fn forget(&self, id: TaskId) -> Result<(), Error> {
@@ -4091,15 +4210,22 @@ impl Shared {
             let (title, work_dir, resume, kind, renamed_from) = match &draft.kind {
                 DraftKind::Hls {
                     output,
+                    subtitles,
                     live,
                     audio_only,
                     ..
                 } => {
-                    let (output_kind, audio_only) = (*output, *audio_only);
-                    if audio_only && output_kind != OutputKind::Mp4 {
+                    let (output_kind, subtitles, audio_only) = (*output, *subtitles, *audio_only);
+                    if audio_only && !matches!(output_kind, OutputKind::Mp4 | OutputKind::Matroska)
+                    {
                         return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
                     }
-                    let ext = if audio_only { "m4a" } else { "mp4" };
+                    let ext = match (output_kind, audio_only) {
+                        (OutputKind::Matroska, true) => "mka",
+                        (OutputKind::Matroska, false) => "mkv",
+                        (_, true) => "m4a",
+                        (_, false) => "mp4",
+                    };
                     let orig_names = naming::hls_names(&base);
                     if draft.overwrite {
                         let folder_c = folder.clone();
@@ -4119,25 +4245,29 @@ impl Shared {
                         if let Some(path) = conflict {
                             return Err(Error::PathTaken(path));
                         }
-                        let mp4 = folder.join(format!("{base}.{ext}"));
+                        let merged = folder.join(format!("{base}.{ext}"));
                         let hls = folder.join(&base);
                         let output_spec = match output_kind {
-                            crate::OutputKind::Mp4 => OutputSpec::Mp4(mp4),
+                            crate::OutputKind::Mp4 => OutputSpec::Mp4(merged),
+                            crate::OutputKind::Matroska => OutputSpec::Matroska(merged),
                             crate::OutputKind::Hls => OutputSpec::Hls(hls),
-                            crate::OutputKind::Both => OutputSpec::Both { mp4, hls },
+                            crate::OutputKind::Both => OutputSpec::Both { mp4: merged, hls },
                         };
                         let work_dir = output_spec.options().resolved_work_dir()?;
                         let preference = preference.clone().expect("HLS 的草稿上面已转好选轨偏好");
                         let kind = Kind::Hls(HlsSpec {
                             preference,
                             output: output_spec,
+                            subtitles,
                             live: *live,
                             audio_only,
                         });
                         (base.clone(), Some(work_dir), None, kind, None)
                     } else {
                         let orig_display = match output_kind {
-                            crate::OutputKind::Mp4 | crate::OutputKind::Both => {
+                            crate::OutputKind::Mp4
+                            | crate::OutputKind::Matroska
+                            | crate::OutputKind::Both => {
                                 format!("{base}.{ext}")
                             }
                             crate::OutputKind::Hls => base.clone(),
@@ -4173,7 +4303,9 @@ impl Shared {
                             .await?;
                         if ask_duplicate && title != base {
                             let suggested = match output_kind {
-                                crate::OutputKind::Mp4 | crate::OutputKind::Both => {
+                                crate::OutputKind::Mp4
+                                | crate::OutputKind::Matroska
+                                | crate::OutputKind::Both => {
                                     format!("{title}.{ext}")
                                 }
                                 crate::OutputKind::Hls => title,
@@ -4191,6 +4323,7 @@ impl Shared {
                         let kind = Kind::Hls(HlsSpec {
                             preference,
                             output: output_spec,
+                            subtitles,
                             live: *live,
                             audio_only,
                         });
@@ -5312,7 +5445,8 @@ impl Shared {
     /// HLS 任务的 [`Shared::track`]：下载开始后的点播总片数与存储里记着的不同时记下。
     fn track_hls(self: &Arc<Self>, task: &Task, job: Job, run: Run, occupies_slot: bool) {
         let (id, total) = (task.id, task.total);
-        let live = task.spec.hls().is_some_and(|hls| hls.live);
+        let hls_spec = task.spec.hls().cloned();
+        let live = hls_spec.as_ref().is_some_and(|hls| hls.live);
         let recording = crate::RecordingRun::resume(task.recording.clone());
         let control = job.control();
         let guard = self.register(id, Control::Hls(control.clone()), occupies_slot);
@@ -5354,7 +5488,7 @@ impl Shared {
             let (status, result, leftovers) = match result {
                 Ok(output) => {
                     shared.events.report_output(id, &output);
-                    match finished_result(&output, last.duration).await {
+                    match finished_result(hls_spec.as_ref(), &output, last.duration).await {
                         Ok(result) => (Status::Done, Some(result), output.leftovers),
                         Err(failure) => (Status::Failed(failure), None, output.leftovers),
                     }
@@ -5607,7 +5741,9 @@ fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
     match &spec.kind {
         Kind::File(file) => Some(file.path.clone()),
         Kind::Hls(hls) => match &hls.output {
-            OutputSpec::Mp4(path) | OutputSpec::Both { mp4: path, .. } => Some(path.clone()),
+            OutputSpec::Mp4(path)
+            | OutputSpec::Matroska(path)
+            | OutputSpec::Both { mp4: path, .. } => Some(path.clone()),
             OutputSpec::Hls(_) => None,
         },
         Kind::Web(web) => Some(web.path.clone()),
@@ -5914,8 +6050,191 @@ fn written(output: &Output) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 完成时要记下的结果：合并文件里视频流的时长与宽高，纯音频时取音频流时长，都没有时时长取 `declared`（第 0 条轨分片的声明时长之和，为 0 时不记）。
-async fn finished_result(output: &Output, declared: Duration) -> Result<Finished, Failure> {
+struct DoneFileTargets {
+    files: Vec<PathBuf>,
+    hls_dirs: Vec<PathBuf>,
+    torrent: Option<(String, Vec<u8>, PathBuf)>,
+    cloud: Option<(PathBuf, Vec<crate::CloudFile>)>,
+}
+
+fn remove_single_managed_file(path: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("无法检查 {}：{err}", path.display())),
+    };
+    if meta.file_type().is_dir() {
+        return Err(format!("{} 是目录而非文件，拒绝删除", path.display()));
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("删除 {} 失败：{err}", path.display())),
+    }
+}
+
+fn is_hls_media_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "index.m3u8"
+        || lower.ends_with(".m3u8")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".m4s")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".aac")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".vtt")
+        || lower.ends_with(".ttml")
+        || lower.ends_with(".xml")
+}
+
+/// 仅安全清理本地 HLS 输出目录中的受管清单、数字轨道子目录及分片，绝不跟随符号链接或误删无关文件。
+fn remove_managed_hls_dir(dir: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("无法检查 {}：{err}", dir.display())),
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return std::fs::remove_file(dir)
+            .map_err(|err| format!("删除 {} 失败：{err}", dir.display()));
+    }
+    let entries =
+        std::fs::read_dir(dir).map_err(|err| format!("无法读取 {}：{err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("读取 {} 失败：{err}", dir.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let child_meta = std::fs::symlink_metadata(&path)
+            .map_err(|err| format!("无法检查 {}：{err}", path.display()))?;
+        if child_meta.file_type().is_dir()
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_digit())
+        {
+            let sub_entries = std::fs::read_dir(&path)
+                .map_err(|err| format!("无法读取 {}：{err}", path.display()))?;
+            for sub in sub_entries {
+                let sub = sub.map_err(|err| format!("读取 {} 失败：{err}", path.display()))?;
+                let sub_path = sub.path();
+                let sub_name = sub.file_name();
+                let sub_meta = std::fs::symlink_metadata(&sub_path)
+                    .map_err(|err| format!("无法检查 {}：{err}", sub_path.display()))?;
+                if !sub_meta.file_type().is_dir() && is_hls_media_file(&sub_name.to_string_lossy())
+                {
+                    remove_single_managed_file(&sub_path)?;
+                }
+            }
+            if let Err(err) = std::fs::remove_dir(&path) {
+                return Err(format!("删除轨道目录 {} 失败：{err}", path.display()));
+            }
+        } else if !child_meta.file_type().is_dir() && is_hls_media_file(&name) {
+            remove_single_managed_file(&path)?;
+        }
+    }
+    std::fs::remove_dir(dir)
+        .map_err(|err| format!("删除本地 HLS 目录 {} 失败：{err}", dir.display()))
+}
+
+async fn delete_done_file_targets(
+    shared: &Arc<Shared>,
+    id: TaskId,
+    targets: DoneFileTargets,
+) -> Result<(), Error> {
+    if let Some((info_hash, resume, root)) = targets.torrent {
+        let engine = shared.bt_engine()?;
+        torrent::delete(engine, &info_hash, &resume, &root)
+            .await
+            .map_err(|cause| Error::ContentLeft {
+                id,
+                cause: Box::new(cause),
+            })?;
+    }
+    if let Some((root, cloud_files)) = targets.cloud {
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            for file in cloud_files.iter().filter(|f| f.fetched) {
+                let path = cloud::output_of(&root, &file.path);
+                remove_single_managed_file(&path)?;
+            }
+            let mut dirs: Vec<PathBuf> = cloud_files
+                .iter()
+                .filter(|f| f.fetched && !f.path.is_empty())
+                .flat_map(|f| {
+                    let path = cloud::output_of(&root, &f.path);
+                    let mut ancestors = Vec::new();
+                    let mut current = path.parent();
+                    while let Some(dir) = current {
+                        if dir == root {
+                            break;
+                        }
+                        ancestors.push(dir.to_path_buf());
+                        current = dir.parent();
+                    }
+                    ancestors
+                })
+                .collect();
+            dirs.sort_by(|a, b| {
+                b.components()
+                    .count()
+                    .cmp(&a.components().count())
+                    .then_with(|| a.cmp(b))
+            });
+            dirs.dedup();
+            for dir in dirs {
+                let _ = std::fs::remove_dir(&dir);
+            }
+            if root.is_dir() {
+                let _ = std::fs::remove_dir(&root);
+            }
+            Ok(())
+        })
+        .await
+        .expect("删除云离线受管文件不会 panic")
+        .map_err(|reason| Error::ContentLeft {
+            id,
+            cause: Box::new(Error::InvalidInput(reason)),
+        })?;
+    }
+    let files = targets.files;
+    let hls_dirs = targets.hls_dirs;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        for path in &files {
+            remove_single_managed_file(path)?;
+        }
+        for dir in &hls_dirs {
+            remove_managed_hls_dir(dir)?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("删除受管输出文件不会 panic")
+    .map_err(|reason| Error::ContentLeft {
+        id,
+        cause: Box::new(Error::InvalidInput(reason)),
+    })
+}
+
+fn unused_items_from(report: &hs_m3u8_core::remux::MediaReport) -> Vec<crate::UnpreservedItem> {
+    report
+        .unused
+        .iter()
+        .map(|u| crate::UnpreservedItem::UnusedStream {
+            stream_kind: match u.shape {
+                Shape::Video { .. } => "video".to_owned(),
+                Shape::Audio { .. } => "audio".to_owned(),
+                Shape::Subtitle { .. } => "subtitle".to_owned(),
+            },
+            codec: u.shape.codec().to_owned(),
+            language: u.language.clone(),
+        })
+        .collect()
+}
+
+/// 完成时要记下的结果：合并文件里视频流的时长与宽高、封装核实明细与关联外挂字幕路径；纯音频时取音频流时长，都没有时时长取 `declared`。
+async fn finished_result(
+    hls: Option<&HlsSpec>,
+    output: &Output,
+    declared: Duration,
+) -> Result<Finished, Failure> {
     // 转封装会移除传输流的包头并写入容器索引，分片总量不能代表合并文件的长度。
     let bytes = match &output.merged {
         Some(file) => {
@@ -5943,29 +6262,145 @@ async fn finished_result(output: &Output, declared: Duration) -> Result<Finished
             .streams
             .iter()
             .find_map(|stream| match stream.shape {
-                Shape::Video { width, height, .. } => Some((stream.duration, (width, height))),
+                Shape::Video {
+                    codec,
+                    width,
+                    height,
+                    ..
+                } => Some((stream.duration, codec, (width, height))),
                 Shape::Audio { .. } | Shape::Subtitle { .. } => None,
             })
     });
-    let audio_duration = output.merged.as_ref().and_then(|file| {
+    let audio = output.merged.as_ref().and_then(|file| {
         file.report
             .streams
             .iter()
             .find_map(|stream| match stream.shape {
-                Shape::Audio { .. } => Some(stream.duration),
+                Shape::Audio {
+                    codec,
+                    sample_rate,
+                    channels,
+                } => Some((stream.duration, codec, sample_rate, channels)),
                 Shape::Video { .. } | Shape::Subtitle { .. } => None,
             })
     });
+    let audio_only = hls.is_some_and(|spec| spec.audio_only);
+    let audio_lang = hls.and_then(|spec| spec.preference.audio_language());
+    let sub_lang = hls.and_then(|spec| spec.preference.subtitle_language());
+    let has_sub_pref = hls.is_some_and(|spec| spec.preference.has_subtitles());
+
+    let container = match &output.merged {
+        Some(merged) => Some(match (merged.container, audio_only) {
+            (hs_m3u8_core::remux::Container::Matroska, true) => "MKA".to_owned(),
+            (hs_m3u8_core::remux::Container::Matroska, false) => "MKV".to_owned(),
+            (hs_m3u8_core::remux::Container::Mp4, true) => "M4A".to_owned(),
+            (hs_m3u8_core::remux::Container::Mp4, false) => "MP4".to_owned(),
+        }),
+        None => output.hls.as_ref().map(|_| "HLS".to_owned()),
+    };
+    let video_outcome = match (&output.merged, video) {
+        (Some(_), Some((_, codec, (width, height)))) => crate::TrackOutcome::Present {
+            codec: codec.to_owned(),
+            width: (width > 0).then_some(width),
+            height: (height > 0).then_some(height),
+            sample_rate: None,
+            channels: None,
+            language: None,
+        },
+        (Some(_), None) => crate::TrackOutcome::Absent,
+        (None, _) if audio_only => crate::TrackOutcome::Absent,
+        (None, _) => crate::TrackOutcome::Unknown,
+    };
+    let audio_outcome = match (&output.merged, audio) {
+        (Some(_), Some((_, codec, sample_rate, channels))) => crate::TrackOutcome::Present {
+            codec: codec.to_owned(),
+            width: None,
+            height: None,
+            sample_rate: (sample_rate > 0).then_some(sample_rate),
+            channels: (channels > 0).then_some(channels),
+            language: audio_lang,
+        },
+        (Some(_), None) => crate::TrackOutcome::Absent,
+        (None, _) => crate::TrackOutcome::Unknown,
+    };
+
+    let embedded_sub = output.merged.as_ref().and_then(|file| {
+        file.report
+            .streams
+            .iter()
+            .find_map(|stream| match stream.shape {
+                Shape::Subtitle { codec } => Some((codec.to_owned(), stream.discarded_cues)),
+                Shape::Video { .. } | Shape::Audio { .. } => None,
+            })
+    });
+    let sidecar_files: Vec<PathBuf> = output
+        .subtitle_files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    let sidecar_cues: usize = output.subtitle_files.iter().map(|f| f.cues).sum();
+    let sidecar_discarded: u64 = output.subtitle_files.iter().map(|f| f.discarded_cues).sum();
+    let subtitle_outcome = if embedded_sub.is_some() || !sidecar_files.is_empty() {
+        crate::SubtitleOutcome::Produced {
+            embedded_codec: embedded_sub.as_ref().map(|(c, _)| c.clone()),
+            sidecar_format: (!sidecar_files.is_empty()).then(|| "srt".to_owned()),
+            language: sub_lang,
+            cues: (!sidecar_files.is_empty()).then_some(sidecar_cues),
+        }
+    } else if output.merged.is_none() && output.hls.is_some() && has_sub_pref {
+        crate::SubtitleOutcome::Produced {
+            embedded_codec: Some("webvtt".to_owned()),
+            sidecar_format: None,
+            language: sub_lang,
+            cues: None,
+        }
+    } else {
+        crate::SubtitleOutcome::None
+    };
+
+    let mut unpreserved = output
+        .merged
+        .as_ref()
+        .map_or_else(Vec::new, |file| unused_items_from(&file.report));
+    let embedded_discarded = embedded_sub.map_or(0, |(_, d)| d);
+    let discarded_cues = embedded_discarded.max(sidecar_discarded);
+    if discarded_cues > 0 {
+        unpreserved.push(crate::UnpreservedItem::DiscardedCues {
+            count: discarded_cues,
+        });
+    }
+    let missing_segments: usize = output.missed.iter().map(|m| m.count()).sum();
+    let unrecorded_subtitle_tails = output
+        .live
+        .as_ref()
+        .map_or(0, |live| live.unrecorded_tails.len());
+    if missing_segments > 0 || unrecorded_subtitle_tails > 0 {
+        unpreserved.push(crate::UnpreservedItem::LiveGap {
+            missing_segments,
+            unrecorded_subtitle_tails,
+        });
+    }
+
+    let media = crate::MediaSummary {
+        container,
+        video: video_outcome,
+        audio: audio_outcome,
+        subtitle: subtitle_outcome,
+        unpreserved,
+        sidecar_files,
+    };
+
     Ok(Finished {
         duration: video
-            .map(|(duration, _)| duration)
-            .or(audio_duration)
+            .map(|(duration, _, _)| duration)
+            .or_else(|| audio.map(|(duration, _, _, _)| duration))
             .or((declared > Duration::ZERO).then_some(declared)),
         bytes,
         segment_bytes: output.merged.is_none(),
         resolution: video
-            .map(|(_, resolution)| resolution)
+            .map(|(_, _, resolution)| resolution)
             .filter(|&(width, height)| width > 0 && height > 0),
+        media: Some(Box::new(media)),
     })
 }
 
@@ -6053,6 +6488,22 @@ fn output_options(task: &Task) -> Result<OutputOptions, Error> {
     let mut options = hls.output.options();
     options.work_dir = Some(task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?);
     options.overwrite = task.overwrite;
+    if hls.preference.has_subtitles() && options.target.file().is_some() {
+        options.subtitles = match hls.subtitles {
+            crate::SubtitleDelivery::Embed => hs_m3u8_core::SubtitleOutput {
+                embed: true,
+                files: None,
+            },
+            crate::SubtitleDelivery::SidecarSrt => hs_m3u8_core::SubtitleOutput {
+                embed: false,
+                files: Some(hs_m3u8_core::SubtitleFileFormat::Srt),
+            },
+            crate::SubtitleDelivery::Both => hs_m3u8_core::SubtitleOutput {
+                embed: true,
+                files: Some(hs_m3u8_core::SubtitleFileFormat::Srt),
+            },
+        };
+    }
     Ok(options)
 }
 

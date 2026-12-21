@@ -311,6 +311,10 @@ impl Shell {
 fn irreversible(action: Action) -> bool {
     matches!(
         action,
-        Action::Discard | Action::Forget | Action::Stop | Action::WriteRecorded
+        Action::Discard
+            | Action::Forget
+            | Action::DeleteFiles
+            | Action::Stop
+            | Action::WriteRecorded
     )
 }

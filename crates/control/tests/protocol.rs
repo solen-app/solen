@@ -393,7 +393,7 @@ fn a_task_is_pasted_chosen_and_downloaded() {
         let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
         let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
         assert!(output.starts_with(rig.dir.join("downloads")) && output.is_dir());
-        assert_eq!(got["task"]["actions"], json!(["forget"]));
+        assert_eq!(got["task"]["actions"], json!(["forget", "delete-files"]));
 
         let forget = json!({ "id": id, "action": "forget" });
         client.call("tasks.act", forget.clone()).await.unwrap();
@@ -2102,4 +2102,99 @@ fn diagnostics_export_via_control_protocol_writes_redacted_zip() {
         }
     }
     assert!(found_app_log);
+}
+
+#[test]
+fn hls_mkv_subtitle_and_delete_files_over_control_protocol() {
+    let rig = Rig::new();
+    let seg = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts"),
+    )
+    .unwrap();
+    let base = rig.rt.block_on(async move {
+        let router = axum::Router::new()
+            .route(
+                "/video.m3u8",
+                axum::routing::get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+                    )
+                }),
+            )
+            .route(
+                "/seg0.ts",
+                axum::routing::get(move || {
+                    let seg = seg.clone();
+                    async move { ([(header::CONTENT_TYPE, "video/mp2t")], seg).into_response() }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}/")
+    });
+
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        client
+            .call("settings.set", json!({ "confirmBeforeStart": true }))
+            .await
+            .unwrap();
+        let added = client
+            .call(
+                "tasks.paste",
+                json!({
+                    "text": format!("{base}video.m3u8"),
+                    "folder": rig.dir.join("out").to_string_lossy(),
+                }),
+            )
+            .await
+            .unwrap();
+        let id = added["lines"][0]["id"].as_i64().unwrap();
+        client
+            .until(|method, params| {
+                method == "task.stage" && params["id"] == id && params["stage"]["kind"] == "asking"
+            })
+            .await;
+        client
+            .call(
+                "tasks.choose",
+                json!({
+                    "id": id,
+                    "answer": {
+                        "kind": "hls",
+                        "output": "mkv",
+                        "subtitleDelivery": "embed"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended" && params["id"] == id && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        let mkv = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
+        assert!(mkv.is_file());
+        assert_eq!(got["task"]["result"]["media"]["container"], "MKV");
+        assert!(
+            got["task"]["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("delete-files"))
+        );
+
+        client
+            .call("tasks.act", json!({ "id": id, "action": "delete-files" }))
+            .await
+            .unwrap();
+        assert!(!mkv.exists(), "delete-files 应连同 MKV 主文件一起删除");
+    });
 }

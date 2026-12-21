@@ -117,7 +117,12 @@ pub(super) fn push_more(acts: &mut Vec<Act>, item: MoreItem) {
     }
     let insert_at = acts
         .iter()
-        .position(|a| matches!(a, Act::Do(Action::Discard | Action::Forget, _)))
+        .position(|a| {
+            matches!(
+                a,
+                Act::Do(Action::Discard | Action::Forget | Action::DeleteFiles, _)
+            )
+        })
         .map_or(0, |pos| pos + 1);
     acts.insert(insert_at, Act::More(vec![item]));
 }
@@ -137,14 +142,17 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         },
     )
     .actions;
-    if row.task.status == Status::Done
-        && let Some(present) = &row.present
-    {
-        actions.retain(|action| match action {
-            Action::Play => present.playable,
-            Action::Reveal | Action::Seed => present.shown.is_some(),
-            _ => true,
-        });
+    if row.task.status == Status::Done {
+        if row.present.as_ref().is_none_or(|p| p.shown.is_none()) {
+            actions.retain(|action| *action != Action::DeleteFiles);
+        }
+        if let Some(present) = &row.present {
+            actions.retain(|action| match action {
+                Action::Play => present.playable,
+                Action::Reveal | Action::Seed => present.shown.is_some(),
+                _ => true,
+            });
+        }
     }
     let last = actions
         .pop()

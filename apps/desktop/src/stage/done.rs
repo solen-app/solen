@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use gpui_kit::{Div, Entity, ParentElement as _, Styled as _, div, px};
-use solen_app::{RecordingMark, Seeding, Status, TorrentPhase};
+use solen_app::{
+    MediaSummary, RecordingMark, Seeding, Status, SubtitleOutcome, TorrentPhase, TrackOutcome,
+    UnpreservedItem,
+};
 use solen_scene::Mode;
 
 use super::{Around, Big, Note, Readout, Scene, stats, steps, stopped};
@@ -18,7 +21,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         .as_ref()
         .and_then(|p| p.shown.clone())
         .or_else(|| main_output(&row.task.spec).map(Path::to_path_buf));
-    let cells = output
+    let mut cells: Vec<Stat> = output
         .into_iter()
         .map(|output| {
             Stat::text(
@@ -28,6 +31,9 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         })
         .collect();
     let mut notes = Vec::new();
+    if let Some(media) = result.and_then(|r| r.media.as_deref()) {
+        append_media_details(media, &mut cells, &mut notes);
+    }
     // 存储里没有完成时刻的（0.6.0 之前完成的）不写
     if let Some(at) = row.task.finished_at.and_then(clock::day) {
         notes.push(Note::plain(if row.task.active.is_zero() {
@@ -98,6 +104,147 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             Mode::Done,
             steps::finished(row, &after),
         )
+    }
+}
+
+fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut Vec<Note>) {
+    let unknown = tr!("未知", "未知", "Unknown");
+    let none_label = tr!("无", "無", "None");
+    cells.push(Stat::text(
+        tr!("封装格式", "封裝格式", "Format"),
+        media.container.as_deref().unwrap_or(unknown).to_owned(),
+    ));
+    let video_text = match &media.video {
+        TrackOutcome::Unknown => unknown.to_owned(),
+        TrackOutcome::Absent => none_label.to_owned(),
+        TrackOutcome::Present {
+            codec,
+            width,
+            height,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if let (Some(w), Some(h)) = (width, height) {
+                parts.push(format!("{w}×{h}"));
+            }
+            parts.push(codec.to_uppercase());
+            parts.join(" · ")
+        }
+    };
+    cells.push(Stat::text(tr!("画质", "畫質", "Video"), video_text));
+    let audio_text = match &media.audio {
+        TrackOutcome::Unknown => unknown.to_owned(),
+        TrackOutcome::Absent => none_label.to_owned(),
+        TrackOutcome::Present {
+            codec,
+            sample_rate,
+            channels,
+            language,
+            ..
+        } => {
+            let mut parts = vec![codec.to_uppercase()];
+            if let Some(sr) = sample_rate {
+                parts.push(format!("{} kHz", *sr as f32 / 1000.0));
+            }
+            if let Some(ch) = channels {
+                parts.push(tr_format!("{ch} 声道", "{ch} 聲道", "{ch} ch"));
+            }
+            if let Some(lang) = language {
+                parts.push(lang.clone());
+            }
+            parts.join(" · ")
+        }
+    };
+    cells.push(Stat::text(tr!("音轨", "音軌", "Audio"), audio_text));
+    let subtitle_text = match &media.subtitle {
+        SubtitleOutcome::None => none_label.to_owned(),
+        SubtitleOutcome::Unknown => unknown.to_owned(),
+        SubtitleOutcome::Produced {
+            embedded_codec,
+            sidecar_format,
+            language,
+            cues,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(codec) = embedded_codec {
+                parts.push(tr_format!(
+                    "内封 ({codec})",
+                    "內封 ({codec})",
+                    "Embedded ({codec})"
+                ));
+            }
+            if let Some(fmt) = sidecar_format {
+                parts.push(tr_format!("外挂 .{fmt}", "外掛 .{fmt}", "Sidecar .{fmt}"));
+            }
+            if let Some(lang) = language {
+                parts.push(lang.clone());
+            }
+            if let Some(count) = cues {
+                parts.push(tr_format!("{count} 条", "{count} 條", "{count} cues"));
+            }
+            if parts.is_empty() {
+                unknown.to_owned()
+            } else {
+                parts.join(" · ")
+            }
+        }
+    };
+    cells.push(Stat::text(tr!("字幕", "字幕", "Subtitles"), subtitle_text));
+    if !media.sidecar_files.is_empty() {
+        let names: Vec<String> = media
+            .sidecar_files
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        if !names.is_empty() {
+            notes.push(Note::plain(tr_format!(
+                "关联外挂字幕：{}",
+                "關聯外掛字幕：{}",
+                "Sidecar subtitles: {}",
+                names.join(", ")
+            )));
+        }
+    }
+    for item in &media.unpreserved {
+        let text = match item {
+            UnpreservedItem::UnusedStream {
+                stream_kind,
+                codec,
+                language,
+            } => {
+                let lang = language
+                    .as_deref()
+                    .map(|l| format!(" ({l})"))
+                    .unwrap_or_default();
+                tr_format!(
+                    "未保留额外 {stream_kind} 流：{codec}{lang}",
+                    "未保留額外 {stream_kind} 串流：{codec}{lang}",
+                    "Unpreserved extra {stream_kind} stream: {codec}{lang}"
+                )
+            }
+            UnpreservedItem::SkippedSubtitle { language, reason } => {
+                let lang = language.as_deref().unwrap_or(unknown);
+                tr_format!(
+                    "未保留字幕（{lang}）：{reason}",
+                    "未保留字幕（{lang}）：{reason}",
+                    "Skipped subtitle ({lang}): {reason}"
+                )
+            }
+            UnpreservedItem::DiscardedCues { count } => tr_format!(
+                "字幕对齐时丢弃 {count} 条无效条目",
+                "字幕對齊時丟棄 {count} 條無效條目",
+                "Discarded {count} invalid subtitle cues"
+            ),
+            UnpreservedItem::LiveGap {
+                missing_segments,
+                unrecorded_subtitle_tails,
+            } => tr_format!(
+                "直播未完整保留：缺片 {missing_segments} 个，字幕尾部缺失 {unrecorded_subtitle_tails} 处",
+                "直播未完整保留：缺片 {missing_segments} 個，字幕尾部缺失 {unrecorded_subtitle_tails} 處",
+                "Incomplete live capture: {missing_segments} missing segments, {unrecorded_subtitle_tails} subtitle gaps"
+            ),
+        };
+        notes.push(Note::warn(text));
     }
 }
 
@@ -361,6 +508,7 @@ mod tests {
             bytes: 1_420_000_000,
             segment_bytes: false,
             resolution: Some((1920, 1080)),
+            media: None,
         });
         let seen = scene(&done, &around());
         assert_eq!(number(&seen), "48:12");

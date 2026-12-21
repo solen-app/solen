@@ -421,6 +421,7 @@ impl Shared {
             .map_err(|error| Stop::disk(&work_dir, &error))?;
         let mut resolution = None;
         let mut duration = None;
+        let mut merge_report: Option<hs_m3u8_core::remux::MediaReport> = None;
         let source = if let Some(merged) = &merged_target
             && exists(merged).await?
         {
@@ -494,9 +495,12 @@ impl Shared {
                     .await?
             };
             if let Some(merged) = merged_target {
-                (resolution, duration) = self
+                let (res, dur, report) = self
                     .merge(&current_task, cancel, &lanes, &files, &merged)
                     .await?;
+                resolution = res;
+                duration = dur;
+                merge_report = Some(report);
                 merged
             } else {
                 files.remove(0)
@@ -520,11 +524,13 @@ impl Shared {
         }
 
         place(&work_dir, &source, &target_output, current_task.overwrite).await?;
+        let media = Self::web_media_summary(spec, &target_output, merge_report.as_ref());
         Ok(Finished {
             duration,
             bytes: size_of(&target_output).await?,
             segment_bytes: false,
             resolution,
+            media: Some(Box::new(media)),
         })
     }
 
@@ -1304,7 +1310,14 @@ impl Shared {
         lanes: &[Lane<'_>],
         files: &[PathBuf],
         merged: &Path,
-    ) -> Result<(Option<(u32, u32)>, Option<Duration>), Stop> {
+    ) -> Result<
+        (
+            Option<(u32, u32)>,
+            Option<Duration>,
+            hs_m3u8_core::remux::MediaReport,
+        ),
+        Stop,
+    > {
         let mut total = 0;
         for file in files {
             total += size_of(file).await?;
@@ -1399,7 +1412,7 @@ impl Shared {
             .map(|(_, d)| d)
             .or(audio_duration)
             .filter(|d| !d.is_zero());
-        Ok((resolution, duration))
+        Ok((resolution, duration, report))
     }
 
     fn web_progress(&self, id: TaskId, progress: WebProgress) {
@@ -1407,6 +1420,92 @@ impl Shared {
             id,
             progress: Box::new(progress),
         });
+    }
+
+    fn web_media_summary(
+        spec: &WebSpec,
+        output_path: &Path,
+        report: Option<&hs_m3u8_core::remux::MediaReport>,
+    ) -> crate::MediaSummary {
+        let audio_only = spec.video.is_none();
+        let container = match spec.container {
+            Container::Mp4 => Some(if audio_only { "M4A" } else { "MP4" }.to_owned()),
+            Container::Matroska => Some(if audio_only { "MKA" } else { "MKV" }.to_owned()),
+            Container::Original => output_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .filter(|ext| !ext.is_empty())
+                .map(|ext| ext.to_ascii_uppercase()),
+        };
+        let (video, audio, unpreserved) = match report {
+            Some(report) => {
+                let video = report
+                    .streams
+                    .iter()
+                    .find_map(|stream| match stream.shape {
+                        hs_m3u8_core::remux::Shape::Video {
+                            codec,
+                            width,
+                            height,
+                            ..
+                        } => Some(crate::TrackOutcome::Present {
+                            codec: codec.to_owned(),
+                            width: (width > 0).then_some(width),
+                            height: (height > 0).then_some(height),
+                            sample_rate: None,
+                            channels: None,
+                            language: None,
+                        }),
+                        _ => None,
+                    })
+                    .unwrap_or(crate::TrackOutcome::Absent);
+                let audio = report
+                    .streams
+                    .iter()
+                    .find_map(|stream| match stream.shape {
+                        hs_m3u8_core::remux::Shape::Audio {
+                            codec,
+                            sample_rate,
+                            channels,
+                        } => Some(crate::TrackOutcome::Present {
+                            codec: codec.to_owned(),
+                            width: None,
+                            height: None,
+                            sample_rate: (sample_rate > 0).then_some(sample_rate),
+                            channels: (channels > 0).then_some(channels),
+                            language: None,
+                        }),
+                        _ => None,
+                    })
+                    .unwrap_or(crate::TrackOutcome::Absent);
+                let unpreserved = super::unused_items_from(report);
+                (video, audio, unpreserved)
+            }
+            None => {
+                let video = if spec.video.is_some() {
+                    crate::TrackOutcome::Unknown
+                } else {
+                    crate::TrackOutcome::Absent
+                };
+                // 单路原格式直存（Container::Original）时音频可能内嵌在视频文件中，未经解复用无法断定，标为 Unknown
+                let audio = if spec.audio.is_some()
+                    || (spec.video.is_some() && spec.container == Container::Original)
+                {
+                    crate::TrackOutcome::Unknown
+                } else {
+                    crate::TrackOutcome::Absent
+                };
+                (video, audio, Vec::new())
+            }
+        };
+        crate::MediaSummary {
+            container,
+            video,
+            audio,
+            subtitle: crate::SubtitleOutcome::None,
+            unpreserved,
+            sidecar_files: Vec::new(),
+        }
     }
 
     /// 清理网页任务在插件宿主私有 `verified/` 与沙盒 `staging/` 中关联的每任务目录。

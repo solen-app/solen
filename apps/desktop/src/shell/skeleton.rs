@@ -709,14 +709,20 @@ impl Shell {
                         .flex_wrap()
                         .gap(px(8.))
                         .children(chips.into_iter().enumerate().map(|(at, chip)| {
-                            let pick = chip.pick;
-                            widgets::chip(
-                                ("chip", index * 100 + at),
-                                chip.label,
-                                chip.selected,
-                                Toward::Left,
-                                cx.listener(move |this, _, _, cx| this.pick(id, pick.clone(), cx)),
-                            )
+                            let chip_id = ("chip", index * 100 + at);
+                            if let Some(pick) = chip.pick {
+                                widgets::chip(
+                                    chip_id,
+                                    chip.label,
+                                    chip.selected,
+                                    Toward::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pick(id, pick.clone(), cx)
+                                    }),
+                                )
+                            } else {
+                                widgets::chip_disabled(chip_id, chip.label)
+                            }
                         }))
                         .into_any_element(),
                     GroupBody::Folder(path) => div()

@@ -665,6 +665,7 @@ fn several_streams_stop_for_a_choice() {
     let answer = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Mp4,
+        subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: rig.folder.clone(),
     };

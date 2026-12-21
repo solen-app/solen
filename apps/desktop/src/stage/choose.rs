@@ -67,11 +67,29 @@ pub enum GroupBody {
     Folder(String),
 }
 
-/// 一组里的一项。
+/// 一组里的一项。`pick` 为 None 时表示不可选的弱化提示项。
 pub struct Chip {
     pub label: String,
     pub selected: bool,
-    pub pick: Pick,
+    pub pick: Option<Pick>,
+}
+
+impl Chip {
+    pub fn new(label: String, selected: bool, pick: Pick) -> Self {
+        Self {
+            label,
+            selected,
+            pick: Some(pick),
+        }
+    }
+
+    pub fn disabled(label: String) -> Self {
+        Self {
+            label,
+            selected: false,
+            pick: None,
+        }
+    }
 }
 
 /// 等用户选的任务 `row` 对可选项 `offer`、选择为 `picks` 时的舞台。

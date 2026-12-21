@@ -207,15 +207,25 @@ impl Offer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// HLS / DASH（[`Offer::Quality`] 与认出播放列表的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
-    /// 下标）、输出种类、是否只要音频与保存目录
+    /// 下标）、输出种类、字幕输出方式、是否只要音频与保存目录
     Hls {
         preference: Preference,
         output: OutputKind,
+        subtitles: crate::SubtitleDelivery,
         audio_only: bool,
         folder: PathBuf,
     },
-    /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标与保存目录
-    Web { choice: usize, folder: PathBuf },
+    /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标、可选封装容器覆盖与保存目录
+    Web {
+        choice: usize,
+        container: Option<crate::web::Container>,
+        folder: PathBuf,
+    },
+    /// 浏览器配对音视频流（认出配对流的 [`Offer::Confirm`]）：输出容器（MP4 或 MKV）与保存目录
+    Paired {
+        container: crate::web::Container,
+        folder: PathBuf,
+    },
     /// 种子（[`Offer::Files`] 与认出种子的 [`Offer::Confirm`]）：要下的文件（[`crate::TorrentFile::index`]，至少一个）
     /// 与保存目录，由本机 BT 下
     Files { wanted: Vec<i32>, folder: PathBuf },
@@ -580,11 +590,8 @@ fn default_preference(probe: &Probe) -> Preference {
     }
 }
 
-/// 只接受本次探测提供的画质与所属音轨。未指定画质时按探测的默认画质核对音频组。
+/// 只接受本次探测提供的画质、所属音轨与单条支持的字幕轨。未指定画质时按探测的默认画质核对音频组与字幕组。
 pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
-    if preference.subtitles != Renditions::None {
-        return false;
-    }
     let variant = if preference.variant == VariantChoice::Best {
         probe.master.as_ref().map(|master| &master.selected.variant)
     } else {
@@ -598,33 +605,66 @@ pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
         };
         Some(variant)
     };
-    let Renditions::These(choices) = &preference.audio else {
-        return preference.audio == Renditions::Default;
+    let audio_ok = match &preference.audio {
+        Renditions::Default | Renditions::None => true,
+        Renditions::These(choices) => {
+            let [choice] = choices.as_slice() else {
+                return false;
+            };
+            let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
+                // 混合音轨没有可核对的语言或轨道标识。
+                return false;
+            };
+            probe
+                .master
+                .iter()
+                .flat_map(|master| &master.audio)
+                .any(|audio| {
+                    &audio.group == group
+                        && match choice {
+                            RenditionChoice::Language(language) => {
+                                !audio.alternate
+                                    && audio
+                                        .language
+                                        .as_ref()
+                                        .is_some_and(|found| found.eq_ignore_ascii_case(language))
+                            }
+                            _ => audio.choice() == *choice,
+                        }
+                })
+        }
+        _ => false,
     };
-    let [choice] = choices.as_slice() else {
+    if !audio_ok {
         return false;
-    };
-    let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
-        // 混合音轨没有可核对的语言或轨道标识。
-        return false;
-    };
-    probe
-        .master
-        .iter()
-        .flat_map(|master| &master.audio)
-        .any(|audio| {
-            &audio.group == group
-                && match choice {
-                    RenditionChoice::Language(language) => {
-                        !audio.alternate
-                            && audio
+    }
+    match &preference.subtitles {
+        Renditions::None | Renditions::Default => true,
+        Renditions::These(choices) => {
+            let [choice] = choices.as_slice() else {
+                return false;
+            };
+            let Some(group) = variant.and_then(|v| v.subtitle_group.as_ref()) else {
+                return false;
+            };
+            probe
+                .master
+                .iter()
+                .flat_map(|master| &master.subtitles)
+                .any(|sub| {
+                    &sub.group == group
+                        && matches!(sub.support, hs_m3u8_core::SubtitleSupport::Supported)
+                        && match choice {
+                            RenditionChoice::Language(language) => sub
                                 .language
                                 .as_ref()
-                                .is_some_and(|found| found.eq_ignore_ascii_case(language))
-                    }
-                    _ => audio.choice() == *choice,
-                }
-        })
+                                .is_some_and(|found| found.eq_ignore_ascii_case(language)),
+                            _ => sub.choice() == *choice,
+                        }
+                })
+        }
+        _ => false,
+    }
 }
 
 fn absolute(folder: &Path) -> Result<(), Error> {
@@ -660,14 +700,19 @@ fn categorized(
     settings.resolve_folder(&fallback, auto, cat)
 }
 
+struct HlsDraftMode {
+    output: OutputKind,
+    subtitles: crate::SubtitleDelivery,
+    audio_only: bool,
+}
+
 /// 把还没定下的任务 `task` 定下为 HLS 任务的草稿：地址、请求头照 `origin`（网页里找到的流；任务照网页的标题取名），
 /// 没有时照任务自己的。
 fn hls_draft(
     task: &Task,
     probe: &Probe,
     preference: Preference,
-    output: OutputKind,
-    audio_only: bool,
+    mode: HlsDraftMode,
     folder: PathBuf,
     origin: Option<&Origin>,
 ) -> Draft {
@@ -687,9 +732,10 @@ fn hls_draft(
         kind: DraftKind::Hls {
             title: origin.and_then(|origin| origin.title.clone()),
             preference,
-            output,
+            output: mode.output,
+            subtitles: mode.subtitles,
             live: probe.live,
-            audio_only,
+            audio_only: mode.audio_only,
         },
     }
 }
@@ -704,6 +750,18 @@ fn multiple_audio(probe: &Probe) -> bool {
             .filter(|track| track.separate && !track.alternate && Some(&track.group) == group)
             .nth(1)
             .is_some()
+    })
+}
+
+/// 当前画质引用的字幕组里是否有可选字幕轨。
+fn has_subtitles(probe: &Probe) -> bool {
+    probe.master.as_ref().is_some_and(|master| {
+        let group = master.selected.variant.subtitle_group.as_ref();
+        group.is_some()
+            && master
+                .subtitles
+                .iter()
+                .any(|track| Some(&track.group) == group)
     })
 }
 
@@ -728,8 +786,11 @@ fn hls_next_with_rule(
             task,
             &probe,
             preference,
-            OutputKind::Mp4,
-            rule.audio_only,
+            HlsDraftMode {
+                output: OutputKind::Mp4,
+                subtitles: crate::SubtitleDelivery::default(),
+                audio_only: rule.audio_only,
+            },
             folder,
             origin.as_ref(),
         )));
@@ -740,7 +801,7 @@ fn hls_next_with_rule(
             && master.variants.iter().any(|v| v.resolution.is_some());
         master.variants.len() >= 2 && !auto_select
     });
-    let offer = if choose_quality || multiple_audio(&probe) {
+    let offer = if choose_quality || multiple_audio(&probe) || has_subtitles(&probe) {
         Offer::Quality(probe)
     } else if settings.confirm_before_start {
         Offer::Confirm(Recognized::Hls(probe))
@@ -751,8 +812,11 @@ fn hls_next_with_rule(
             task,
             &probe,
             preference,
-            OutputKind::Mp4,
-            false,
+            HlsDraftMode {
+                output: OutputKind::Mp4,
+                subtitles: crate::SubtitleDelivery::default(),
+                audio_only: false,
+            },
             folder,
             origin.as_ref(),
         )));
@@ -908,7 +972,11 @@ fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
     {
         if preset_ao {
             *audio_only = true;
-            *output = OutputKind::Mp4;
+            *output = if preset_out == OutputKind::Matroska {
+                OutputKind::Matroska
+            } else {
+                OutputKind::Mp4
+            };
         } else if !*audio_only {
             *output = preset_out;
         }
@@ -1369,6 +1437,7 @@ impl Shared {
                 answer,
                 Answer::Hls { .. }
                     | Answer::Web { .. }
+                    | Answer::Paired { .. }
                     | Answer::Files { .. }
                     | Answer::File { .. }
             )
@@ -1857,7 +1926,11 @@ impl Shared {
                 };
                 let folder = categorized(task, folder, settings, cat);
                 let out_kind = if preset_audio_only {
-                    OutputKind::Mp4
+                    if preset_output == OutputKind::Matroska {
+                        OutputKind::Matroska
+                    } else {
+                        OutputKind::Mp4
+                    }
                 } else {
                     preset_output
                 };
@@ -1865,8 +1938,11 @@ impl Shared {
                     task,
                     &probe,
                     preference,
-                    out_kind,
-                    preset_audio_only,
+                    HlsDraftMode {
+                        output: out_kind,
+                        subtitles: crate::SubtitleDelivery::default(),
+                        audio_only: preset_audio_only,
+                    },
                     folder,
                     origin.as_ref(),
                 )));
@@ -3205,25 +3281,54 @@ impl Shared {
                 Answer::Hls {
                     preference,
                     output,
+                    subtitles,
                     audio_only,
                     folder,
                 },
             ) => {
                 absolute(&folder)?;
                 if !offered(probe, &preference) {
-                    return Err(Error::InvalidInput("选的变体或音轨不在可选项里".to_owned()));
+                    return Err(Error::InvalidInput(
+                        "选的变体、音轨或字幕不在可选项里".to_owned(),
+                    ));
                 }
                 if audio_only {
-                    if output != OutputKind::Mp4 {
+                    if !matches!(output, OutputKind::Mp4 | OutputKind::Matroska) {
                         return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
                     }
                     if preference.audio == Renditions::None {
                         return Err(Error::InvalidInput("只要音频时不能去掉音轨".to_owned()));
                     }
                 }
-                hls_draft(task, probe, preference, output, audio_only, folder, origin)
+                if output == OutputKind::Hls
+                    && preference.subtitles != Renditions::None
+                    && subtitles != crate::SubtitleDelivery::Embed
+                {
+                    return Err(Error::InvalidInput(
+                        "仅保存本地 HLS 时不支持另存外挂 .srt 字幕".to_owned(),
+                    ));
+                }
+                hls_draft(
+                    task,
+                    probe,
+                    preference,
+                    HlsDraftMode {
+                        output,
+                        subtitles,
+                        audio_only,
+                    },
+                    folder,
+                    origin,
+                )
             }
-            (Offer::WebQuality(resolved), Answer::Web { choice, folder }) => {
+            (
+                Offer::WebQuality(resolved),
+                Answer::Web {
+                    choice,
+                    container,
+                    folder,
+                },
+            ) => {
                 absolute(&folder)?;
                 if choice >= resolved.choices.len() {
                     return Err(Error::InvalidInput(format!(
@@ -3232,6 +3337,20 @@ impl Shared {
                     )));
                 }
                 let mut draft = web_draft(task, resolved, choice, folder);
+                if let Some(want) = container {
+                    let option = &resolved.choices[choice];
+                    if !option.allowed_containers().contains(&want) {
+                        let reason = option
+                            .mp4_incompatible_reason()
+                            .filter(|_| want == crate::web::Container::Mp4)
+                            .unwrap_or("该画质不支持所选封装格式");
+                        return Err(Error::InvalidInput(reason.to_owned()));
+                    }
+                    if let DraftKind::Web(web) = &mut draft.kind {
+                        web.container = want;
+                        web.ext = option.output_extension_for(want);
+                    }
+                }
                 if let Some(origin) = origin {
                     draft.headers.clone_from(&origin.headers);
                 }
@@ -3256,6 +3375,33 @@ impl Shared {
                 let resume = store::pending_torrent(tx, id)?
                     .ok_or_else(|| Error::Corrupt(format!("{id}在等选文件却没有种子信息")))?;
                 torrent_draft(task, resume, wanted, folder)
+            }
+            (Offer::Confirm(Recognized::Paired { .. }), Answer::Paired { container, folder }) => {
+                absolute(&folder)?;
+                if !matches!(
+                    container,
+                    crate::web::Container::Mp4 | crate::web::Container::Matroska
+                ) {
+                    return Err(Error::InvalidInput(
+                        "配对合并任务仅支持封装为 MP4 或 MKV".to_owned(),
+                    ));
+                }
+                let mut draft = asked
+                    .pending_draft
+                    .as_deref()
+                    .expect("合并确认保留分轨草稿")
+                    .clone();
+                if let DraftKind::Web(web) = &mut draft.kind {
+                    web.container = container;
+                    web.ext = match container {
+                        crate::web::Container::Matroska => "mkv".to_owned(),
+                        crate::web::Container::Mp4 | crate::web::Container::Original => {
+                            "mp4".to_owned()
+                        }
+                    };
+                }
+                draft.folder = folder;
+                draft
             }
             (Offer::Confirm(Recognized::Paired { .. }), Answer::File { folder }) => {
                 absolute(&folder)?;

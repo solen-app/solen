@@ -150,11 +150,11 @@ fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
     let selected = streams.get(picks.tier)?;
     let video = selected.tracks().filter(|t| t.video_only())?;
     let paired = selected.paired_audio;
-    let mut chips = vec![Chip {
-        label: tr!("不合并", "不合併", "None").to_owned(),
-        selected: picks.audio.is_none(),
-        pick: Pick::Sound(None),
-    }];
+    let mut chips = vec![Chip::new(
+        tr!("不合并", "不合併", "None").to_owned(),
+        picks.audio.is_none(),
+        Pick::Sound(None),
+    )];
     for (i, s) in streams.iter().enumerate() {
         let Some(audio) = s.tracks().filter(|t| t.audio_only()) else {
             continue;
@@ -167,11 +167,11 @@ fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
         } else if paired.is_none() && video.close_to(audio) {
             label.push(tr!("时长接近", "時長接近", "Similar duration").to_owned());
         }
-        chips.push(Chip {
-            label: label.join(" · "),
-            selected: picks.audio == Some(i),
-            pick: Pick::Sound(Some(i)),
-        });
+        chips.push(Chip::new(
+            label.join(" · "),
+            picks.audio == Some(i),
+            Pick::Sound(Some(i)),
+        ));
     }
     (chips.len() > 1).then_some(Group {
         caption: tr!("搭配音轨", "搭配音軌", "Audio"),

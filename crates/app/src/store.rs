@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 28] = [
+const MIGRATIONS: [Migration; 29] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -59,7 +59,21 @@ const MIGRATIONS: [Migration; 28] = [
     add_video_reselection,
     add_private_headers,
     add_page_tracks,
+    add_hls_mkv_subtitles_and_media_summary,
 ];
+
+/// 第 29 版：支持 HLS / DASH 输出 MKV 容器、单条基础字幕交付方式与完成详情页媒体轨道明细（含关联外挂字幕路径）。
+fn add_hls_mkv_subtitles_and_media_summary(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN hls_container TEXT NOT NULL DEFAULT 'mp4'
+             CHECK (hls_container IN ('mp4', 'matroska'));
+         ALTER TABLE task ADD COLUMN hls_subtitles TEXT NOT NULL DEFAULT 'embed'
+             CHECK (hls_subtitles IN ('embed', 'srt', 'both'));
+         ALTER TABLE task ADD COLUMN media_summary TEXT
+             CHECK (media_summary IS NULL OR (json_valid(media_summary) AND json_type(media_summary) = 'object'));",
+    )?;
+    Ok(())
+}
 
 /// 第 28 版：只有已选定的分轨需要在续传时重用。私密任务的分轨仅在内存中。
 fn add_page_tracks(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1805,7 +1819,8 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
-                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy";
+                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
+                       hls_container, hls_subtitles, media_summary";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2395,6 +2410,8 @@ struct Columns<'a> {
     hls: Option<String>,
     live: Option<bool>,
     audio_only: bool,
+    hls_container: &'static str,
+    hls_subtitles: &'static str,
     file_path: Option<String>,
     file_length: Option<i64>,
     file_accepts_ranges: Option<bool>,
@@ -2445,6 +2462,8 @@ impl<'a> Columns<'a> {
             hls: None,
             live: None,
             audio_only: false,
+            hls_container: "mp4",
+            hls_subtitles: "embed",
             file_path: None,
             file_length: None,
             file_accepts_ranges: None,
@@ -2475,16 +2494,20 @@ impl<'a> Columns<'a> {
         match &spec.kind {
             Kind::Pending(_) => unreachable!("还没定下的任务由 insert_pending 建，不经这里"),
             Kind::Hls(hls) => {
-                if hls.audio_only && !matches!(hls.output, OutputSpec::Mp4(_)) {
+                if hls.audio_only
+                    && !matches!(hls.output, OutputSpec::Mp4(_) | OutputSpec::Matroska(_))
+                {
                     return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
                 }
-                let (kind, mp4, local) = output_columns(&hls.output)?;
+                let cols = output_columns(&hls.output)?;
                 columns.preference = Some(to_json(&hls.preference));
-                columns.output_kind = Some(kind);
-                columns.mp4 = mp4;
-                columns.hls = local;
+                columns.output_kind = Some(cols.kind);
+                columns.mp4 = cols.mp4;
+                columns.hls = cols.hls;
                 columns.live = Some(hls.live);
                 columns.audio_only = hls.audio_only;
+                columns.hls_container = cols.container;
+                columns.hls_subtitles = hls.subtitles.code();
             }
             Kind::File(file) => {
                 columns.file_path = Some(named_utf8(&file.path)?);
@@ -2796,7 +2819,8 @@ pub fn settle_with(
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
                          overwrite = ?40, renamed_from = ?41, audio_only = ?42,
                          source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44,
-                         plugin_account = ?45, browser_videos = NULL, reselect_video = 0
+                         plugin_account = ?45, browser_videos = NULL, reselect_video = 0,
+                         hls_container = ?46, hls_subtitles = ?47
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -2844,6 +2868,8 @@ pub fn settle_with(
             spec.source_browser.map(BrowserKind::code),
             columns.file_etag_origin,
             plugin_account,
+            columns.hls_container,
+            columns.hls_subtitles,
         ],
     )?;
     if settled == 0 {
@@ -3083,16 +3109,19 @@ fn taken_active_except(
 /// 换掉 HLS 任务的输出；新的输出路径与别的任务的输出或任务目录相同时报 [`Error::PathTaken`]，没有这个 HLS 任务时报
 /// [`Error::NotFound`]。任务目录不变。
 pub fn set_output(tx: &Transaction<'_>, id: TaskId, output: &OutputSpec) -> Result<(), Error> {
-    let (kind, mp4, hls) = output_columns(output)?;
+    let cols = output_columns(output)?;
     let others = taken_except(tx, Some(id))?;
-    for path in [mp4.as_deref(), hls.as_deref()].into_iter().flatten() {
+    for path in [cols.mp4.as_deref(), cols.hls.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         if others.contains(&naming::path_key(path)) {
             return Err(Error::PathTaken(path.into()));
         }
     }
     if tx.execute(
-        "UPDATE task SET output_kind = ?2, mp4_path = ?3, hls_path = ?4 WHERE id = ?1 AND kind = 'hls'",
-        params![id.0, kind, mp4, hls],
+        "UPDATE task SET output_kind = ?2, mp4_path = ?3, hls_path = ?4, hls_container = ?5 WHERE id = ?1 AND kind = 'hls'",
+        params![id.0, cols.kind, cols.mp4, cols.hls, cols.container],
     )? == 0
     {
         return Err(Error::NotFound(id));
@@ -3246,9 +3275,10 @@ pub fn set_result(tx: &Transaction<'_>, id: TaskId, result: &Finished) -> Result
         .map(|d| i64::try_from(d.as_millis()).expect("时长的毫秒数远小于 i64 的上限"));
     let bytes = i64::try_from(result.bytes).expect("字节数远小于 i64 的上限");
     let (width, height) = result.resolution.unzip();
+    let media = result.media.as_ref().map(to_json);
     if tx.execute(
-        "UPDATE task SET duration_ms = ?2, bytes = ?3, width = ?4, height = ?5, segment_bytes = ?6 WHERE id = ?1",
-        params![id.0, millis, bytes, width, height, result.segment_bytes],
+        "UPDATE task SET duration_ms = ?2, bytes = ?3, width = ?4, height = ?5, segment_bytes = ?6, media_summary = ?7 WHERE id = ?1",
+        params![id.0, millis, bytes, width, height, result.segment_bytes, media],
     )? == 0
     {
         return Err(Error::NotFound(id));
@@ -4027,6 +4057,9 @@ struct Row {
     recording: Option<String>,
     segment_bytes: bool,
     proxy: Option<String>,
+    hls_container: String,
+    hls_subtitles: String,
+    media_summary: Option<String>,
 }
 
 impl Row {
@@ -4100,6 +4133,9 @@ impl Row {
             recording: row.get(65)?,
             segment_bytes: row.get(66)?,
             proxy: row.get(67)?,
+            hls_container: row.get(68)?,
+            hls_subtitles: row.get(69)?,
+            media_summary: row.get(70)?,
         })
     }
 
@@ -4210,16 +4246,26 @@ impl Row {
             {
                 let preference: StoredPreference =
                     serde_json::from_str(&preference).map_err(|_| corrupt("选轨偏好"))?;
-                let output = output_spec(&output_kind, self.mp4_path, self.hls_path)
-                    .ok_or_else(|| corrupt("输出"))?;
-                if self.audio_only && !matches!(output, OutputSpec::Mp4(_)) {
+                let output = output_spec(
+                    &output_kind,
+                    &self.hls_container,
+                    self.mp4_path,
+                    self.hls_path,
+                )
+                .ok_or_else(|| corrupt("输出"))?;
+                if self.audio_only
+                    && !matches!(output, OutputSpec::Mp4(_) | OutputSpec::Matroska(_))
+                {
                     return Err(corrupt("仅音频输出"));
                 }
+                let subtitles = crate::SubtitleDelivery::parse(&self.hls_subtitles)
+                    .ok_or_else(|| corrupt("字幕输出方式"))?;
                 Kind::Hls(HlsSpec {
                     preference,
                     output,
                     live,
                     audio_only: self.audio_only,
+                    subtitles,
                 })
             }
             ("file", None, None, None, Some(path), Some(accepts_ranges), None, None)
@@ -4287,6 +4333,11 @@ impl Row {
             .map(usize::try_from)
             .transpose()
             .map_err(|_| corrupt("总片数"))?;
+        let media = self
+            .media_summary
+            .map(|text| serde_json::from_str::<crate::MediaSummary>(&text).map(Box::new))
+            .transpose()
+            .map_err(|_| corrupt("成品轨道明细"))?;
         let result = match (self.bytes, self.width, self.height) {
             (None, None, None) if self.duration_ms.is_none() => None,
             (Some(bytes), width, height) if width.is_some() == height.is_some() => Some(Finished {
@@ -4298,6 +4349,7 @@ impl Row {
                 bytes: u64::try_from(bytes).map_err(|_| corrupt("字节数"))?,
                 segment_bytes: self.segment_bytes,
                 resolution: width.zip(height),
+                media,
             }),
             _ => return Err(corrupt("写出的结果")),
         };
@@ -4419,19 +4471,27 @@ impl Row {
     }
 }
 
-/// 表里的输出三列读回成输出；种类与路径对不上、或路径不是以文件名结尾的绝对路径时为 None。
-fn output_spec(kind: &str, mp4: Option<String>, hls: Option<String>) -> Option<OutputSpec> {
-    let output = match (kind, mp4, hls) {
-        ("mp4", Some(mp4), None) => OutputSpec::Mp4(mp4.into()),
-        ("hls", None, Some(hls)) => OutputSpec::Hls(hls.into()),
-        ("both", Some(mp4), Some(hls)) => OutputSpec::Both {
+/// 表里的输出列读回成输出；种类与路径对不上、或路径不是以文件名结尾的绝对路径时为 None。
+fn output_spec(
+    kind: &str,
+    container: &str,
+    mp4: Option<String>,
+    hls: Option<String>,
+) -> Option<OutputSpec> {
+    let output = match (kind, container, mp4, hls) {
+        ("mp4", "matroska", Some(mkv), None) => OutputSpec::Matroska(mkv.into()),
+        ("mp4", "mp4", Some(mp4), None) => OutputSpec::Mp4(mp4.into()),
+        ("hls", _, None, Some(hls)) => OutputSpec::Hls(hls.into()),
+        ("both", _, Some(mp4), Some(hls)) => OutputSpec::Both {
             mp4: mp4.into(),
             hls: hls.into(),
         },
         _ => return None,
     };
     let valid = match &output {
-        OutputSpec::Mp4(path) | OutputSpec::Hls(path) => named_absolute(path),
+        OutputSpec::Mp4(path) | OutputSpec::Matroska(path) | OutputSpec::Hls(path) => {
+            named_absolute(path)
+        }
         OutputSpec::Both { mp4, hls } => named_absolute(mp4) && named_absolute(hls),
     };
     valid.then_some(output)
@@ -5028,14 +5088,40 @@ fn parse_proxy(code: &str) -> Result<Proxy, Error> {
     }
 }
 
-/// 输出在表里的三列：种类与两个路径。
-fn output_columns(
-    output: &OutputSpec,
-) -> Result<(&'static str, Option<String>, Option<String>), Error> {
+struct OutputColumns {
+    kind: &'static str,
+    mp4: Option<String>,
+    hls: Option<String>,
+    container: &'static str,
+}
+
+/// 输出在表里的四列：种类、合并文件路径、本地 HLS 目录路径与容器。
+fn output_columns(output: &OutputSpec) -> Result<OutputColumns, Error> {
     Ok(match output {
-        OutputSpec::Mp4(mp4) => ("mp4", Some(utf8(mp4)?), None),
-        OutputSpec::Hls(hls) => ("hls", None, Some(utf8(hls)?)),
-        OutputSpec::Both { mp4, hls } => ("both", Some(utf8(mp4)?), Some(utf8(hls)?)),
+        OutputSpec::Mp4(mp4) => OutputColumns {
+            kind: "mp4",
+            mp4: Some(utf8(mp4)?),
+            hls: None,
+            container: "mp4",
+        },
+        OutputSpec::Matroska(mkv) => OutputColumns {
+            kind: "mp4",
+            mp4: Some(utf8(mkv)?),
+            hls: None,
+            container: "matroska",
+        },
+        OutputSpec::Hls(hls) => OutputColumns {
+            kind: "hls",
+            mp4: None,
+            hls: Some(utf8(hls)?),
+            container: "mp4",
+        },
+        OutputSpec::Both { mp4, hls } => OutputColumns {
+            kind: "both",
+            mp4: Some(utf8(mp4)?),
+            hls: Some(utf8(hls)?),
+            container: "mp4",
+        },
     })
 }
 
@@ -5191,6 +5277,7 @@ mod tests {
             kind: Kind::Hls(HlsSpec {
                 preference: StoredPreference::try_from(&Preference::default()).unwrap(),
                 output,
+                subtitles: crate::SubtitleDelivery::default(),
                 live: true,
                 audio_only: false,
             }),
@@ -7849,6 +7936,77 @@ mod tests {
         let loaded_hls = get(&tx, hid).unwrap().unwrap();
         assert_eq!(loaded_hls.spec.url, new_hls_url);
         assert_eq!(loaded_hls.spec.headers, new_headers);
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v29_migrates_v28_and_persists_mkv_subtitles_and_media_summary() {
+        let dir = scratch("v29");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..28] {
+                migration(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 28).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.transaction().unwrap();
+        let mut mkv_task = spec(OutputSpec::Matroska(m("movie.mkv")));
+        if let Kind::Hls(hls) = &mut mkv_task.kind {
+            hls.subtitles = crate::SubtitleDelivery::Both;
+            hls.live = false;
+        }
+        let id = insert(&tx, &mkv_task, Some(&m("movie.hsdl")), None, 200).unwrap();
+        let loaded = get(&tx, id).unwrap().unwrap();
+        let hls = loaded.spec.hls().unwrap();
+        assert_eq!(hls.output, OutputSpec::Matroska(m("movie.mkv")));
+        assert_eq!(hls.subtitles, crate::SubtitleDelivery::Both);
+
+        let summary = crate::MediaSummary {
+            container: Some("MKV".to_owned()),
+            video: crate::TrackOutcome::Present {
+                codec: "h264".to_owned(),
+                width: Some(1920),
+                height: Some(1080),
+                sample_rate: None,
+                channels: None,
+                language: None,
+            },
+            audio: crate::TrackOutcome::Present {
+                codec: "aac".to_owned(),
+                width: None,
+                height: None,
+                sample_rate: Some(48000),
+                channels: Some(2),
+                language: Some("zh".to_owned()),
+            },
+            subtitle: crate::SubtitleOutcome::Produced {
+                embedded_codec: Some("subrip".to_owned()),
+                sidecar_format: Some("srt".to_owned()),
+                language: Some("zh".to_owned()),
+                cues: Some(12),
+            },
+            unpreserved: vec![crate::UnpreservedItem::DiscardedCues { count: 1 }],
+            sidecar_files: vec![m("movie.zh.srt")],
+        };
+        let finished = Finished {
+            duration: Some(Duration::from_secs(60)),
+            bytes: 123_456,
+            segment_bytes: false,
+            resolution: Some((1920, 1080)),
+            media: Some(Box::new(summary.clone())),
+        };
+        set_result(&tx, id, &finished).unwrap();
+        set_status(&tx, id, &Status::Done).unwrap();
+        let after = get(&tx, id).unwrap().unwrap();
+        assert_eq!(after.result.unwrap().media.as_deref(), Some(&summary));
 
         drop(tx);
         drop(store);

@@ -173,6 +173,51 @@ impl Choice {
             })
             && self.audio.is_none()
     }
+
+    /// 是否为单路流（只含一路音视频或纯音频，不需要宿主双轨合并；可直接以原格式保存并保留源容器封面与章节）。
+    pub fn is_single_lane(&self) -> bool {
+        self.video.is_some() ^ self.audio.is_some()
+    }
+
+    /// 若所选编码明确不能装入 MP4，返回面向用户的说明原因。
+    pub fn mp4_incompatible_reason(&self) -> Option<&'static str> {
+        if self.audio_codec == Some(AudioCodec::Vorbis) {
+            return Some("MP4 不支持 Vorbis 音频，请使用 MKV 或原格式");
+        }
+        None
+    }
+
+    /// 当前档位允许用户选择的输出容器列表（按 原格式 / MP4 / MKV 顺序）。
+    pub fn allowed_containers(&self) -> Vec<Container> {
+        if self.is_generic_asset() {
+            return vec![Container::Original];
+        }
+        let mut out = Vec::with_capacity(3);
+        if self.is_single_lane() {
+            out.push(Container::Original);
+        }
+        if self.mp4_incompatible_reason().is_none() {
+            out.push(Container::Mp4);
+        }
+        out.push(Container::Matroska);
+        out
+    }
+
+    /// 按选定容器计算成品扩展名（不含点号）。
+    pub fn output_extension_for(&self, container: Container) -> String {
+        match container {
+            Container::Original => self
+                .video
+                .as_ref()
+                .or(self.audio.as_ref())
+                .and_then(|key| key.ext.as_deref())
+                .filter(|ext| !ext.is_empty())
+                .unwrap_or(&self.ext)
+                .to_owned(),
+            Container::Mp4 => if self.video.is_none() { "m4a" } else { "mp4" }.to_owned(),
+            Container::Matroska => if self.video.is_none() { "mka" } else { "mkv" }.to_owned(),
+        }
+    }
 }
 
 /// 按画质上限从 `choices`（已按清晰度降序排好，末尾可为只要音频）中选出默认推荐下标（规则同核心

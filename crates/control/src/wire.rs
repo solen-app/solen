@@ -89,6 +89,7 @@ fn action_code(action: Action) -> Option<&'static str> {
         Action::Stop => Some("stop"),
         Action::Discard => Some("discard"),
         Action::Forget => Some("forget"),
+        Action::DeleteFiles => Some("delete-files"),
         Action::Seed => Some("seed"),
         Action::StopSeeding => Some("stop-seeding"),
         Action::OpenPage => Some("open-page"),
@@ -154,6 +155,7 @@ pub fn task(task: &Task) -> Value {
             "duration": result.duration.map(millis),
             "bytes": result.bytes,
             "resolution": result.resolution,
+            "media": result.media,
         })),
     })
 }
@@ -406,11 +408,12 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
 }
 
 fn probe(probe: &Probe) -> Value {
-    let (variants, audio) = probe
-        .master
-        .as_ref()
-        .map_or_else(Default::default, |master| {
-            (
+    let (variants, audio, subtitles) =
+        probe
+            .master
+            .as_ref()
+            .map_or_else(Default::default, |master| {
+                (
                 master
                     .variants
                     .iter()
@@ -421,6 +424,7 @@ fn probe(probe: &Probe) -> Value {
                             "resolution": variant.resolution.map(|size| (size.width, size.height)),
                             "codecs": variant.codecs,
                             "audioGroup": variant.audio_group,
+                            "subtitleGroup": variant.subtitle_group,
                             "frameRate": variant.frame_rate,
                             "videoRange": variant.video_range,
                         })
@@ -442,8 +446,34 @@ fn probe(probe: &Probe) -> Value {
                         })
                     })
                     .collect::<Vec<_>>(),
+                master
+                    .subtitles
+                    .iter()
+                    .map(|sub| {
+                        let (supported, reason) = match &sub.support {
+                            solen_app::SubtitleSupport::Supported => (true, None),
+                            solen_app::SubtitleSupport::NotRead => (false, None),
+                            solen_app::SubtitleSupport::Unsupported(fmt) => {
+                                (false, Some(fmt.to_string()))
+                            }
+                            solen_app::SubtitleSupport::Unreadable(prob) => {
+                                (false, Some(prob.to_string()))
+                            }
+                        };
+                        json!({
+                            "index": sub.index,
+                            "group": sub.group,
+                            "name": sub.name,
+                            "language": sub.language,
+                            "default": sub.default,
+                            "forced": sub.forced,
+                            "supported": supported,
+                            "unsupportedReason": reason,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
             )
-        });
+            });
     let selected_variant = probe
         .master
         .as_ref()
@@ -454,6 +484,7 @@ fn probe(probe: &Probe) -> Value {
         "selectedVariant": selected_variant,
         "variants": variants,
         "audio": audio,
+        "subtitles": subtitles,
     })
 }
 
@@ -478,6 +509,15 @@ fn choice(choice: &Choice) -> Value {
         AudioCodec::Other(name) => name,
         AudioCodec::Unknown => "unknown",
     });
+    let allowed_containers: Vec<&'static str> = choice
+        .allowed_containers()
+        .into_iter()
+        .map(|c| match c {
+            solen_app::web::Container::Original => "original",
+            solen_app::web::Container::Mp4 => "mp4",
+            solen_app::web::Container::Matroska => "mkv",
+        })
+        .collect();
     json!({
         "width": choice.width,
         "height": choice.height,
@@ -486,6 +526,8 @@ fn choice(choice: &Choice) -> Value {
         "audio": audio,
         "dynamicRange": choice.dynamic_range,
         "extension": choice.ext,
+        "allowedContainers": allowed_containers,
+        "mp4IncompatibleReason": choice.mp4_incompatible_reason(),
         "size": choice.size.map(|size| size.bytes),
     })
 }

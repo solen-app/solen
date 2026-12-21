@@ -109,6 +109,21 @@ impl TryFrom<&Preference> for StoredPreference {
 }
 
 impl StoredPreference {
+    /// 是否选择了任意字幕轨。
+    pub(crate) fn has_subtitles(&self) -> bool {
+        !self.subtitles.is_none()
+    }
+
+    /// 显式选中的音频语言（若偏好携带语言标签）。
+    pub(crate) fn audio_language(&self) -> Option<String> {
+        self.audio.language()
+    }
+
+    /// 显式选中的字幕语言（若偏好携带语言标签）。
+    pub(crate) fn subtitle_language(&self) -> Option<String> {
+        self.subtitles.language()
+    }
+
     /// 用于批量去重轨道比对的稳定变体标识键：单层播放列表或最高画质为 `"best"`，多变体主播放列表为 `StoredVariant` 的稳定 JSON。
     pub(crate) fn variant_track_key(&self) -> String {
         match &self.variant {
@@ -150,6 +165,16 @@ impl StoredPreference {
 }
 
 impl StoredRendition {
+    fn language(&self) -> Option<String> {
+        match self {
+            StoredRendition::Language(lang) => Some(lang.clone()),
+            StoredRendition::Attributes { language, .. } => language.clone(),
+            StoredRendition::None | StoredRendition::Default | StoredRendition::Stable { .. } => {
+                None
+            }
+        }
+    }
+
     fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }
@@ -284,8 +309,18 @@ pub fn track_preference(
     variant: Option<usize>,
     audio: Option<usize>,
 ) -> Result<Preference, &'static str> {
+    track_preference_with_subtitle(probe, variant, audio, None)
+}
+
+/// 将本次探测的变体、音轨与可选单条字幕序号转换成可续传的身份。
+pub fn track_preference_with_subtitle(
+    probe: &Probe,
+    variant: Option<usize>,
+    audio: Option<usize>,
+    subtitle: Option<usize>,
+) -> Result<Preference, &'static str> {
     let Some(master) = &probe.master else {
-        return if variant.is_none() && audio.is_none() {
+        return if variant.is_none() && audio.is_none() && subtitle.is_none() {
             Ok(Preference::default())
         } else {
             Err("此来源没有可选轨道")
@@ -308,6 +343,16 @@ pub fn track_preference(
         && let Some(default_audio) = master.selected.audio.first()
     {
         preference.audio = Renditions::These(vec![default_audio.choice()]);
+    }
+    if let Some(index) = subtitle {
+        let info = master.subtitles.get(index).ok_or("字幕序号超出范围")?;
+        if selected.subtitle_group.as_ref() != Some(&info.group) {
+            return Err("该画质不包含所选字幕");
+        }
+        if !matches!(info.support, hs_m3u8_core::SubtitleSupport::Supported) {
+            return Err("所选字幕格式当前不支持");
+        }
+        preference.subtitles = Renditions::These(vec![info.choice()]);
     }
     Ok(preference)
 }
