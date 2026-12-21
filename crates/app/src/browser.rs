@@ -23,9 +23,15 @@ pub const CHROMIUM_EXTENSION_ID: &str = "pmollacndcnpihhfnhlmakahlehhinhg";
 /// Chrome 应用商店分配的正式上架扩展 ID（商店包要求移除 `manifest.json` 的 `key` 字段）。
 pub const CHROME_WEB_STORE_EXTENSION_ID: &str = "coiiepkdgdmgpcjhcnlicfaankpkonli";
 
+/// Microsoft Edge 加载项商店分配的正式上架扩展 CRX ID。
+pub const EDGE_ADDONS_EXTENSION_ID: &str = "ohlknknbajjhbgeinagempjhnpmbpblb";
+
 /// 桌面端内置允许通过 Native Messaging 连接的全部 Chromium 扩展 ID。
-pub const BUILTIN_CHROMIUM_EXTENSION_IDS: [&str; 2] =
-    [CHROMIUM_EXTENSION_ID, CHROME_WEB_STORE_EXTENSION_ID];
+pub const BUILTIN_CHROMIUM_EXTENSION_IDS: [&str; 3] = [
+    CHROMIUM_EXTENSION_ID,
+    CHROME_WEB_STORE_EXTENSION_ID,
+    EDGE_ADDONS_EXTENSION_ID,
+];
 
 /// Firefox 扩展固定 ID（`browser_specific_settings.gecko.id`）。
 pub const FIREFOX_EXTENSION_ID: &str = "browser-extension@solenapp.org";
@@ -1421,12 +1427,16 @@ mod tests {
         assert!(is_valid_chromium_extension_id(
             CHROME_WEB_STORE_EXTENSION_ID
         ));
+        assert!(is_valid_chromium_extension_id(EDGE_ADDONS_EXTENSION_ID));
         let chromium_origins = allowed_chromium_origins(&[]);
         assert!(chromium_origins.contains(&format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/")));
         assert!(chromium_origins.contains(&format!(
             "chrome-extension://{CHROME_WEB_STORE_EXTENSION_ID}/"
         )));
-        // 缺少 Chrome 应用商店 ID 的旧清单须判为 InvalidManifest 以触发启动自动更新注册
+        assert!(
+            chromium_origins.contains(&format!("chrome-extension://{EDGE_ADDONS_EXTENSION_ID}/"))
+        );
+        // 缺少正式商店 ID 的旧清单须判为 InvalidManifest 以触发启动自动更新注册
         let legacy_manifest = serde_json::json!({
             "name": NATIVE_HOST_NAME,
             "description": "Legacy",
