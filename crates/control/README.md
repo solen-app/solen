@@ -34,7 +34,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.choose` | `id`，`answer` | |
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
-| `tasks.replaceSource` | `id`，`source`：`{ kind: "source-page" }` \| `{ kind: "plugin" }` \| `{ kind: "paste", text }` | `{ outcome: "resumed" \| "opening-page" \| "unconfirmed", unconfirmedSource? }` |
+| `tasks.setExpectedChecksum` | `id`，`expectedChecksum`（如 `"sha256:…"` / `"md5:…"`，传 `null` 清除） | |
+| `tasks.replaceSource` | `id`，`source`：`{ kind: "source-page" }` \| `{ kind: "plugin" }` \| `{ kind: "paste", text }`，`strictFull?` | `{ outcome: "resumed" \| "opening-page" \| "unconfirmed", unconfirmedSource? }` |
 | `tasks.redownloadUnconfirmed` | `id` | `{ id }`：保持原任务已下数据不动，自动编号另存新建的任务编号 |
 | `tasks.dismissUnconfirmed` | `id` | 清除未确认换源状态，返回 `{}` |
 | `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |
@@ -92,7 +93,7 @@ solen --control-port 0    # 0 为由系统分配端口
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
 
-`action`：`pause`、`resume`、`start-now`（排队中的任务绕过并发上限立即开始）、`move-to-front`（移到队列最前）、`reannounce`（刷新正在下载或做种的 BT 任务的节点，遵守 tracker `min_interval`）、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除，保留本地文件）、`delete-files`（已完成任务连同受管输出文件与关联外挂 `.srt` 字幕一起删除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`（HLS/DASH 或网页视频无损改存为 MKV/MKA，保留任务目录零网络重下）、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume`（直播用 `write-recorded`）继续。
+`action`：`pause`、`resume`、`start-now`（排队中的任务绕过并发上限立即开始）、`move-to-front`（移到队列最前）、`reannounce`（刷新正在下载或做种的 BT 任务的节点，遵守 tracker `min_interval`）、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除，保留本地文件）、`delete-files`（已完成任务连同受管输出文件与关联外挂 `.srt` 字幕一起删除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`（HLS/DASH 或网页视频无损改存为 MKV/MKA，保留任务目录零网络重下）、`request-extension-cookies`（向已连接浏览器扩展请求当前任务站点的普通窗口授权 Cookie）、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume`（直播用 `write-recorded`）继续。
 
 `open-page` 用于因网站要求登录而失败（`status.reason` 为 `web-login`）的网页视频任务：应用打开网页显示给用户，任务的 `status` 不变，网页排队与打开由 `task.stage` 报来；用户登录后用 `tasks.choose` 回答 `{ kind: "logged-in" }`，任务带上网页中的 Cookie 继续，回答 `{ kind: "skip-login" }` 或用 `pause` 则关闭网页、任务不变。网页关闭时 `task.stage` 为 `null`。
 
@@ -124,7 +125,7 @@ solen --control-port 0    # 0 为由系统分配端口
 
 文件、播放列表、网页和种子任务可在确认时用 `folder` 指定本次保存的绝对目录，省略时沿用添加任务时的目录与分目录设置。`name` 是文件主名或多文件种子的根目录名，最长 200 字节，不能包含路径。输出扩展名由来源和所选格式决定，也可在名称中带上相同的后缀。重名仍按设置处理。例如 `{"kind":"file","name":"讲义","folder":"/tmp/course"}` 会将 PDF 保存为 `/tmp/course/讲义.pdf`。
 
-桌面应用首次建库默认开启开始前确认，已有设置保持不变。需要自动开始的客户端可通过 `settings.set` 显式设置 `{"confirmBeforeStart":false}`。单档播放列表有多个独立音轨时也会停在 `quality`。
+桌面应用（`Store::open_for_desktop`）首次建库默认开启无歧义自动开始（`confirmBeforeStart: false`、默认画质上限 `1080`、重名策略 `ask`），升级保留已有设置；库入口 `Store::open` 维持 `confirmBeforeStart: true`。客户端可通过 `settings.set` 随时切换 `confirmBeforeStart`。单档播放列表有多个独立音轨时也会停在 `quality`。
 
 ## 通知
 
