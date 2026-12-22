@@ -7504,6 +7504,7 @@ dependencies = [
  "hs-m3u8-core",
  "icu_locale_core",
  "icu_normalizer",
+ "jiff",
  "libc",
  "md-5 0.11.0",
  "minisign-verify",

@@ -16,6 +16,7 @@ pub enum MoreItem {
     ViewPlugin { id: String, settings: bool },
     OpenDiskAccessSettings,
     SwitchToBuiltinLogin,
+    ScheduleStart,
 }
 
 /// 舞台上的一个操作。
@@ -215,6 +216,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
             more.push(MoreItem::LocateOutput);
         }
         more.push(MoreItem::RecheckOutput);
+    }
+    if matches!(row.task.status, Status::Paused | Status::Queued) && row.idle() {
+        more.push(MoreItem::ScheduleStart);
     }
     if can_proxy {
         more.push(MoreItem::EditTaskProxy);

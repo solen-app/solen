@@ -41,6 +41,10 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |
 | `tasks.setProxy` | `id`，`proxy`（暂停、失败、排队或等待选片、画质、确认的 HTTP 任务） | |
 | `tasks.setSpeedLimit` | `id`，`limit`（字节每秒，null 为不限；必填，对直播或超过 `i64::MAX` 报 `invalid-input`） | |
+| `tasks.setSchedule` | `id`，`startAt`（预约开始的 Unix 秒数，省略或 `null` 清除定时；仅暂停或排队中的任务可设） | `{ task }` |
+| `schedule.status` | | `{ effective, liveThrottlingNormal, afterQueue }`：当前生效的分时段并发/限速、直播占满总限速提示与全部完成后动作状态 |
+| `schedule.setAfterQueue` | `action`（`"none"` \| `"sleep"` \| `"shutdown"`，仅当前会话生效，不持久化） | `{ afterQueue }` |
+| `schedule.cancelAfterQueue` | | `{ afterQueue }`：取消正在进行的睡眠/关机倒计时并复位 |
 | `tasks.diagnose` | `id` | `{ checks }`：按 `bad → warn → ok` 排序的 BT 诊断项（`{ item, level, text }`） |
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
@@ -148,6 +152,9 @@ solen --control-port 0    # 0 为由系统分配端口
 | `browser.changed` | 浏览器扩展注册状态、最近连接状态或会话内存站点 Cookie 变了，用 `browser.status` 取新的 |
 | `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |
 | `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
+| `schedule.changed` | `{}`：分时段规则生效边界切换或直播占满总限速提示状态变化，用 `schedule.status` 取最新状态 |
+| `schedule.afterQueueChanged` | `afterQueue`：全部完成后睡眠/关机动作、倒计时剩余秒数或被拦截原因（存在失败/待确认/直播/校验时自动取消）变化 |
+| `schedule.afterQueueTriggered` | `action`（`"sleep"` \| `"shutdown"`）：倒计时归零且复核安全门禁通过时发出 |
 | `batch.removed` | `id`：批次被放弃或其全部子任务均已移除 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
 

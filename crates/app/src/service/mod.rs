@@ -310,6 +310,12 @@ pub enum Event {
     },
     /// 上游缺少强校验器且任务无预设哈希，本次续传/换源经多点抽样核对通过，建议完成后核对文件哈希
     WeakResumeVerified { id: TaskId },
+    /// 分时段调度生效规则、有效并发/限速或「直播占满总限速导致普通任务降速」提示状态发生变化
+    ScheduleChanged,
+    /// 「全部必选任务完成后睡眠/关机」状态、倒计时剩余秒数或被拦截原因发生变化
+    AfterQueueChanged { state: crate::AfterQueueState },
+    /// 全部完成后睡眠/关机的可取消倒计时归零且复核安全门禁通过，由宿主界面执行系统安全原语
+    AfterQueueTriggered { action: crate::AfterQueueAction },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -334,9 +340,23 @@ pub type Events = mpsc::UnboundedReceiver<Event>;
 pub(crate) struct Outbox {
     subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<Event>>>>,
     app_log: Arc<Mutex<crate::diagnostics::AppLog>>,
+    task_activity: Arc<AtomicBool>,
+    schedule_wake: Arc<Notify>,
 }
 
 impl Outbox {
+    fn schedule_wake(&self) -> Arc<Notify> {
+        self.schedule_wake.clone()
+    }
+
+    fn take_task_activity(&self) -> bool {
+        self.task_activity.swap(false, Ordering::AcqRel)
+    }
+
+    fn reset_task_activity(&self) {
+        self.task_activity.store(false, Ordering::Release);
+    }
+
     fn subscribe(&self) -> Events {
         let (sender, receiver) = mpsc::unbounded_channel();
         lock(&self.subscribers).push(sender);
@@ -397,8 +417,16 @@ impl Outbox {
     }
 
     fn send(&self, event: Event) {
+        let notify_schedule = matches!(
+            event,
+            Event::Added { .. } | Event::Changed { .. } | Event::Ended { .. }
+        );
         record_event_log(&self.app_log, &event);
         lock(&self.subscribers).retain(|subscriber| subscriber.send(event.clone()).is_ok());
+        if notify_schedule {
+            self.task_activity.store(true, Ordering::Release);
+            self.schedule_wake.notify_one();
+        }
     }
 }
 
@@ -801,6 +829,16 @@ struct Shared {
     speed: Arc<speed::SpeedManager>,
     /// 跨引擎全局限速分配协程；关闭时取消
     speed_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// 定时开始、分时段规则边界与全部完成后安全电源倒计时调度协程；关闭时取消
+    schedule_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// 调度设置、任务定时或全部完成后动作变更时立即唤醒调度协程
+    schedule_wake: Arc<Notify>,
+    /// 是否有待触发的定时任务（启动时默认为 true 扫一次库，无记录时置 false 避免空闲轮询查库）
+    has_scheduled_tasks: AtomicBool,
+    /// 当前是否因直播码率占满有效总限速而导致普通非直播任务被压低速率
+    live_throttling_normal: AtomicBool,
+    /// 会话级「全部必选任务完成后睡眠/关机」状态（绝不持久化到 SQLite）
+    after_queue: Mutex<AfterQueueRuntime>,
     /// 正在后台进行完成后校验的任务的代号与取消令牌；重入时先取消旧代，移除任务或关闭服务时取消
     checksums: Mutex<HashMap<TaskId, (u64, CancellationToken)>>,
     /// 私密/无痕窗口交接任务的敏感请求头（仅存内存，严禁写入 SQLite、日志或事件）；键存在即标记该任务为私密来源
@@ -837,6 +875,32 @@ struct Shared {
     verified_file_resumes: Mutex<HashMap<(TaskId, PathBuf), crate::file::VerifiedResumeTicket>>,
     /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
     redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
+}
+
+/// 会话级「全部必选任务完成后睡眠/关机」运行态（仅驻留内存，绝不写入数据库）。
+#[derive(Debug, Default)]
+struct AfterQueueRuntime {
+    action: crate::AfterQueueAction,
+    had_work: bool,
+    countdown_secs: Option<u32>,
+    blocked_reasons: Vec<crate::AfterQueueBlockReason>,
+}
+
+impl AfterQueueRuntime {
+    fn snapshot(&self) -> crate::AfterQueueState {
+        crate::AfterQueueState {
+            action: self.action,
+            countdown_secs: self.countdown_secs,
+            blocked_reasons: self.blocked_reasons.clone(),
+        }
+    }
+}
+
+/// 计算当前本地时间下生效的并发上限与全局限速。
+pub(super) fn effective_limits(settings: &Settings) -> crate::EffectiveLimits {
+    settings
+        .schedule
+        .effective_now(settings.max_concurrent, settings.download_limit)
 }
 
 /// 任务通过已连接浏览器扩展获取的纯内存普通窗口 Cookie。
@@ -964,6 +1028,7 @@ impl Service {
             ),
         );
         let receiver = events.subscribe();
+        let schedule_wake = events.schedule_wake();
         let plugins = plugins::Plugins::new(
             plugins,
             plugin_rows,
@@ -1016,6 +1081,11 @@ impl Service {
             plugin_flows: plugin_accounts::PluginFlows::new(),
             speed: Arc::new(speed::SpeedManager::new()),
             speed_task: Mutex::new(None),
+            schedule_task: Mutex::new(None),
+            schedule_wake,
+            has_scheduled_tasks: AtomicBool::new(true),
+            live_throttling_normal: AtomicBool::new(false),
+            after_queue: Mutex::new(AfterQueueRuntime::default()),
             checksums: Mutex::new(HashMap::new()),
             ephemeral_headers: Mutex::new(
                 private_tasks
@@ -1057,6 +1127,10 @@ impl Service {
             let weak_speed = Arc::downgrade(&service.shared);
             *lock(&service.shared.speed_task) = Some(AbortOnDropHandle::new(
                 service.runtime().spawn(run_speed_allocator(weak_speed)),
+            ));
+            let weak_schedule = Arc::downgrade(&service.shared);
+            *lock(&service.shared.schedule_task) = Some(AbortOnDropHandle::new(
+                service.runtime().spawn(run_scheduler(weak_schedule)),
             ));
             service.shared.speed.notify();
             let shared = service.shared.clone();
@@ -1143,6 +1217,7 @@ impl Service {
         drop(lock(&self.shared.dht_save).take());
         drop(lock(&self.shared.plugin_startup).take());
         drop(lock(&self.shared.speed_task).take());
+        drop(lock(&self.shared.schedule_task).take());
         drop(lock(&self.shared.proxy_probe).take());
         let runtime = self.runtime.as_ref().expect("运行时只在释放时取走");
         runtime.block_on(self.shared.cancel_all_plugin_flows());
@@ -2614,6 +2689,104 @@ impl Handle {
     /// 锁序严格分离：分步独立拍内存与存储快照，持锁期间不做任何磁盘压缩或目录扫描；
     /// 物理路径层统一排除 `<plugins_root>/installed/*/data/**`、`cache/**`、`verified/**`、
     /// `<plugins_root>/staging/**` 及原始数据库与控制文件。
+    /// 返回当前时刻生效的并发上限、全局限速与命中时段规则。
+    pub fn effective_limits(&self) -> Result<crate::EffectiveLimits, Error> {
+        let settings = self.settings()?;
+        Ok(effective_limits(&settings))
+    }
+
+    /// 当前是否因直播录制码率占满有效总限速而导致普通非直播任务被压低速率。
+    pub fn live_throttling_normal(&self) -> bool {
+        self.shared.live_throttling_normal.load(Ordering::Relaxed)
+    }
+
+    /// 设置或清除单个任务的定时开始时刻（Unix 秒）。
+    ///
+    /// 仅暂停或排队中的任务可设置定时；对排队中的任务设置定时会将其转为暂停等待预约时刻。
+    pub fn set_task_schedule(&self, id: TaskId, start_at: Option<i64>) -> Result<Task, Error> {
+        if let Some(ts) = start_at
+            && ts <= 0
+        {
+            return Err(Error::InvalidInput("定时开始时刻必须大于 0".to_owned()));
+        }
+        let mut store = lock(&self.shared.store);
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let tx = store.transaction()?;
+        let applied = self.shared.apply_unsaved(&tx)?;
+        let mut task = self.shared.stopped(&tx, id)?;
+        if start_at.is_some() && !matches!(task.status, Status::Paused | Status::Queued) {
+            return Err(Error::InvalidInput(
+                "仅暂停或排队中的任务可设置定时开始".to_owned(),
+            ));
+        }
+        if start_at.is_some() && task.status == Status::Queued {
+            task.status = Status::Paused;
+            store::set_status(&tx, id, &task.status)?;
+        }
+        task.scheduled_at = start_at;
+        store::set_task_scheduled_at(&tx, id, start_at)?;
+        self.shared.commit(tx, applied)?;
+        if start_at.is_some() {
+            self.shared
+                .has_scheduled_tasks
+                .store(true, Ordering::Relaxed);
+            let mut aq = lock(&self.shared.after_queue);
+            if aq.action != crate::AfterQueueAction::None {
+                aq.had_work = true;
+                aq.countdown_secs = None;
+            }
+        }
+        self.shared.events.send(Event::Changed {
+            task: Box::new(task.clone()),
+        });
+        self.shared.schedule_wake.notify_one();
+        Ok(task)
+    }
+
+    /// 读取当前「全部必选任务完成后睡眠/关机」状态快照。
+    pub fn after_queue_state(&self) -> crate::AfterQueueState {
+        lock(&self.shared.after_queue).snapshot()
+    }
+
+    /// 设置会话级「全部必选任务完成后睡眠/关机」动作（设为 `None` 即关闭并取消任何倒计时）。
+    pub fn set_after_queue_action(
+        &self,
+        action: crate::AfterQueueAction,
+    ) -> crate::AfterQueueState {
+        let has_active_work = if action != crate::AfterQueueAction::None {
+            self.tasks().ok().is_some_and(|tasks| {
+                tasks.iter().any(|t| {
+                    matches!(t.status, Status::Preparing | Status::Queued)
+                        || (t.status == Status::Running && !t.spec.is_live())
+                        || (t.status == Status::Paused && t.scheduled_at.is_some())
+                })
+            })
+        } else {
+            false
+        };
+        let state = {
+            let mut aq = lock(&self.shared.after_queue);
+            self.shared.events.reset_task_activity();
+            aq.action = action;
+            aq.had_work = has_active_work;
+            aq.countdown_secs = None;
+            aq.blocked_reasons.clear();
+            aq.snapshot()
+        };
+        self.shared.events.send(Event::AfterQueueChanged {
+            state: state.clone(),
+        });
+        self.shared.schedule_wake.notify_one();
+        state
+    }
+
+    /// 取消正在进行的自动睡眠/关机倒计时并复位动作为关闭。
+    pub fn cancel_after_queue_countdown(&self) -> crate::AfterQueueState {
+        self.set_after_queue_action(crate::AfterQueueAction::None)
+    }
+
     pub fn export_diagnostics(
         &self,
         dest: &Path,
@@ -4839,7 +5012,7 @@ impl Shared {
             return;
         }
         let max = match store.transaction().and_then(|tx| store::settings(&tx)) {
-            Ok(settings) => usize::from(settings.max_concurrent),
+            Ok(settings) => usize::from(effective_limits(&settings).max_concurrent),
             Err(_) => return,
         };
         let mut running = lock(&self.running);
@@ -4860,7 +5033,7 @@ impl Shared {
             return Err(Error::Closed);
         }
         let tx = store.transaction()?;
-        let max = usize::from(store::settings(&tx)?.max_concurrent);
+        let max = usize::from(effective_limits(&store::settings(&tx)?).max_concurrent);
         drop(tx);
         let mut running = lock(&self.running);
         let Some(entry) = running.get(&id) else {
@@ -4889,7 +5062,7 @@ impl Shared {
                 return;
             }
             let max = match store.transaction().and_then(|tx| store::settings(&tx)) {
-                Ok(settings) => usize::from(settings.max_concurrent),
+                Ok(settings) => usize::from(effective_limits(&settings).max_concurrent),
                 Err(_) => return,
             };
             if self.active_slots() >= max {
@@ -4957,6 +5130,10 @@ impl Shared {
         let tx = store.transaction()?;
         let applied = self.apply_unsaved(&tx)?;
         let mut task = self.stopped(&tx, id)?;
+        if task.scheduled_at.is_some() {
+            task.scheduled_at = None;
+            store::set_task_scheduled_at(&tx, id, None)?;
+        }
         if task.spec.pending().is_some() {
             if bypass_queue {
                 return Err(Error::InvalidInput(
@@ -4991,7 +5168,7 @@ impl Shared {
             }
         }
         let needs_slot = spec_occupies_slot(&task.spec, run);
-        let max_concurrent = usize::from(store::settings(&tx)?.max_concurrent);
+        let max_concurrent = usize::from(effective_limits(&store::settings(&tx)?).max_concurrent);
         let active = self.active_slots();
         if !bypass_queue && needs_slot && active >= max_concurrent {
             if task.status != Status::Queued {
@@ -5192,6 +5369,7 @@ impl Shared {
         };
         self.speed.notify();
         self.drain_queue();
+        self.schedule_wake.notify_one();
         if let Some(task) = finished_task {
             self.maybe_start_checksum(&task);
         }
@@ -5791,8 +5969,12 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
             }
             Ok(settings) => {
                 last_error = None;
-                match settings.download_limit {
+                let effective = effective_limits(&settings);
+                match effective.download_limit {
                     None => {
+                        if strong.live_throttling_normal.swap(false, Ordering::Relaxed) {
+                            strong.events.send(Event::ScheduleChanged);
+                        }
                         strong.engine.set_speed_limit(None);
                         strong.bt.set_download_limit(None);
                         strong.speed.plugin_global().set(None);
@@ -5837,6 +6019,16 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                             [core_active, bt_active, plugin_active],
                             [core_rate, bt_rate, plugin_rate],
                         );
+                        let throttled = live_bps > 0
+                            && live_bps >= limit.get()
+                            && (core_active || bt_active || plugin_active);
+                        if strong
+                            .live_throttling_normal
+                            .swap(throttled, Ordering::Relaxed)
+                            != throttled
+                        {
+                            strong.events.send(Event::ScheduleChanged);
+                        }
                         // hs-m3u8-core 引擎内部也会把直播流量计入 engine 桶；把 live_bps 补回 engine 上限避免双重扣减
                         let engine_cap = NonZeroU64::new(caps[0].get().saturating_add(live_bps))
                             .unwrap_or(caps[0]);
@@ -5910,6 +6102,155 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
             }
         } else {
             speed_mgr.notified().await;
+        }
+    }
+}
+
+/// 定时开始、分时段规则边界切换与「全部完成后安全睡眠/关机」倒计时后台协程。
+///
+/// 全部定时与分时段判定均直接对比系统墙钟（Unix 秒 / 本地时区分钟），确保跨日、错过起点与系统休眠唤醒后
+/// 立即补触发且按数据库 `scheduled_at` 原子清空，绝不重复启动。
+async fn run_scheduler(shared: Weak<Shared>) {
+    let mut last_effective: Option<crate::EffectiveLimits> = None;
+    loop {
+        let Some(strong) = shared.upgrade() else {
+            return;
+        };
+        if strong.closed.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // 1. 触发已到点的单任务定时开始（墙钟比较，支持休眠唤醒补触发且原子清 scheduled_at 防重入）
+        if strong.has_scheduled_tasks.load(Ordering::Relaxed) {
+            let now_secs = jiff::Timestamp::now().as_second();
+            let (due_ids, any_remaining) = {
+                let mut store = lock(&strong.store);
+                match store.transaction() {
+                    Ok(tx) => {
+                        let due = store::due_scheduled_task_ids(&tx, now_secs).unwrap_or_default();
+                        let remaining: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(1) FROM task WHERE status IN ('paused', 'queued') AND scheduled_at IS NOT NULL",
+                                [],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(0);
+                        let due_len = due.len() as i64;
+                        (due, remaining > due_len)
+                    }
+                    Err(_) => (Vec::new(), true),
+                }
+            };
+            if !any_remaining && due_ids.is_empty() {
+                strong.has_scheduled_tasks.store(false, Ordering::Relaxed);
+            }
+            for id in due_ids {
+                let mut store = lock(&strong.store);
+                if strong.closed.load(Ordering::Relaxed) {
+                    return;
+                }
+                // resume_in 内部会原子清空 scheduled_at 并按生效并发上限入队或启动
+                let _ = strong.resume_in(&mut store, id, Run::Resume, false);
+            }
+        }
+
+        // 2. 检查分时段并发上限与全局限速是否跨越规则边界
+        if let Ok(settings) = strong.settings() {
+            let current = effective_limits(&settings);
+            let changed = last_effective.as_ref().is_some_and(|prev| prev != &current);
+            last_effective = Some(current);
+            if changed {
+                strong.speed.notify();
+                strong.drain_queue();
+                strong.events.send(Event::ScheduleChanged);
+            }
+        }
+
+        // 3. 评估「全部必选任务完成后睡眠/关机」安全门禁与 60 秒可取消倒计时
+        let saw_activity = strong.events.take_task_activity();
+        let action_enabled = lock(&strong.after_queue).action != crate::AfterQueueAction::None;
+        if action_enabled {
+            let tasks = {
+                let mut store = lock(&strong.store);
+                store
+                    .transaction()
+                    .and_then(|tx| store::list(&tx))
+                    .unwrap_or_default()
+            };
+            let active_post_processing = lock(&strong.checksums).len();
+            let has_active_work = tasks.iter().any(|t| {
+                matches!(t.status, Status::Preparing | Status::Queued)
+                    || (t.status == Status::Running && !t.spec.is_live())
+                    || (t.status == Status::Paused && t.scheduled_at.is_some())
+            });
+            let mut emit_state: Option<crate::AfterQueueState> = None;
+            let mut trigger_action: Option<crate::AfterQueueAction> = None;
+            {
+                let mut aq = lock(&strong.after_queue);
+                if aq.action != crate::AfterQueueAction::None {
+                    if saw_activity {
+                        aq.had_work = true;
+                    }
+                    if has_active_work {
+                        aq.had_work = true;
+                        if aq.countdown_secs.take().is_some() {
+                            emit_state = Some(aq.snapshot());
+                        }
+                    } else {
+                        match crate::evaluate_after_queue_gate(
+                            aq.action,
+                            aq.had_work,
+                            &tasks,
+                            active_post_processing,
+                        ) {
+                            crate::AfterQueueGate::Pending => {
+                                if aq.countdown_secs.take().is_some() {
+                                    emit_state = Some(aq.snapshot());
+                                }
+                            }
+                            crate::AfterQueueGate::Blocked(reasons) => {
+                                aq.action = crate::AfterQueueAction::None;
+                                aq.had_work = false;
+                                aq.countdown_secs = None;
+                                aq.blocked_reasons = reasons;
+                                emit_state = Some(aq.snapshot());
+                            }
+                            crate::AfterQueueGate::Ready => match aq.countdown_secs {
+                                None => {
+                                    aq.countdown_secs = Some(crate::DEFAULT_POWER_COUNTDOWN_SECS);
+                                    emit_state = Some(aq.snapshot());
+                                }
+                                Some(secs) if secs > 1 => {
+                                    aq.countdown_secs = Some(secs - 1);
+                                    emit_state = Some(aq.snapshot());
+                                }
+                                Some(_) => {
+                                    let fire = aq.action;
+                                    aq.action = crate::AfterQueueAction::None;
+                                    aq.had_work = false;
+                                    aq.countdown_secs = None;
+                                    aq.blocked_reasons.clear();
+                                    emit_state = Some(aq.snapshot());
+                                    trigger_action = Some(fire);
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            if let Some(state) = emit_state {
+                strong.events.send(Event::AfterQueueChanged { state });
+            }
+            if let Some(action) = trigger_action {
+                strong.events.send(Event::AfterQueueTriggered { action });
+            }
+        }
+
+        let wake = strong.schedule_wake.clone();
+        drop(strong);
+        tokio::select! {
+            () = wake.notified() => {}
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
 }

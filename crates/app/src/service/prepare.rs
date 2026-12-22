@@ -3191,7 +3191,9 @@ impl Shared {
         let applied = self.apply_unsaved(&tx)?;
         let settings = store::settings(&tx)?;
         let needs_slot = super::spec_occupies_slot(spec, Run::Resume);
-        let queued = needs_slot && self.active_slots() >= usize::from(settings.max_concurrent);
+        let queued = needs_slot
+            && self.active_slots()
+                >= usize::from(super::effective_limits(&settings).max_concurrent);
         // 选片后以该候选的完整请求头为准。空凭据也要替换原网页的登录信息。
         let mut sanitized = spec.clone();
         let private = if self.is_ephemeral(id) {

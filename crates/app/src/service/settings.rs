@@ -10,8 +10,8 @@ use rusqlite::Transaction;
 use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
 use crate::{
-    BrowserSettings, CategoryRules, ChecksumMode, DuplicatePolicy, Error, Seeding, Settings, Theme,
-    store,
+    BrowserSettings, CategoryRules, ChecksumMode, DownloadSchedule, DuplicatePolicy, Error,
+    Seeding, Settings, Theme, store,
 };
 
 /// 要改的一项设置，各项说明见 [`Settings`] 与 [`Handle`] 上改它的方法。
@@ -42,6 +42,7 @@ pub enum Setting {
     ClipboardMonitor(bool),
     SystemNotifications(bool),
     Browser(BrowserSettings),
+    Schedule(DownloadSchedule),
 }
 
 impl Setting {
@@ -74,6 +75,7 @@ impl Setting {
                 browser.normalized()?;
                 Ok(())
             }
+            Setting::Schedule(schedule) => schedule.check(),
             _ => Ok(()),
         }
     }
@@ -108,6 +110,7 @@ impl Setting {
             Setting::ClipboardMonitor(enabled) => store::set_clipboard_monitor(tx, *enabled),
             Setting::SystemNotifications(enabled) => store::set_system_notifications(tx, *enabled),
             Setting::Browser(browser) => store::set_browser_settings(tx, browser),
+            Setting::Schedule(schedule) => store::set_schedule(tx, schedule),
         }
     }
 }
@@ -170,8 +173,19 @@ impl Shared {
             for change in &changes {
                 match change {
                     Setting::WebPages(pages) => self.pages.set_limit(usize::from(*pages)),
-                    Setting::MaxConcurrent(_) => drain_queue = true,
-                    Setting::DownloadLimit(_) => update_speed = true,
+                    Setting::MaxConcurrent(_) => {
+                        drain_queue = true;
+                        self.schedule_wake.notify_one();
+                    }
+                    Setting::DownloadLimit(_) => {
+                        update_speed = true;
+                        self.schedule_wake.notify_one();
+                    }
+                    Setting::Schedule(_) => {
+                        drain_queue = true;
+                        update_speed = true;
+                        self.schedule_wake.notify_one();
+                    }
                     _ => {}
                 }
             }
@@ -232,7 +246,8 @@ impl Shared {
                 | Setting::Checksum(_)
                 | Setting::ClipboardMonitor(_)
                 | Setting::SystemNotifications(_)
-                | Setting::Browser(_) => {}
+                | Setting::Browser(_)
+                | Setting::Schedule(_) => {}
             }
         }
         if drain_queue {
@@ -391,5 +406,10 @@ impl Handle {
     /// 记下浏览器扩展接管规则。
     pub fn set_browser_settings(&self, browser: BrowserSettings) -> Result<(), Error> {
         self.configure(vec![Setting::Browser(browser)])
+    }
+
+    /// 记下分时段并发与全局限速计划。
+    pub fn set_schedule(&self, schedule: DownloadSchedule) -> Result<(), Error> {
+        self.configure(vec![Setting::Schedule(schedule)])
     }
 }
