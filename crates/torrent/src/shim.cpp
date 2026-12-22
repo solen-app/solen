@@ -325,6 +325,10 @@ rust::String Session::add_resume(rust::Slice<std::uint8_t const> resume, rust::S
 	} else {
 		params.flags &= ~lt::torrent_flags::sequential_download;
 	}
+	if (!options.prioritize_first_last) {
+		// 关闭首尾块优先时清除续传数据中残留的 piece_priorities，让 libtorrent 按 file_priorities 重建默认优先级
+		params.piece_priorities.clear();
+	}
 	// 私有种子严格禁用 DHT / PEX / LSD，防止从非官方渠道泄露或拉取节点
 	if (params.ti && params.ti->priv()) {
 		params.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_pex | lt::torrent_flags::disable_lsd;
@@ -694,6 +698,16 @@ void Session::set_listen_interfaces(rust::Str interfaces) const {
 	m_session.apply_settings(std::move(pack));
 	std::lock_guard<std::mutex> net(m_network_mutex);
 	m_network.listen_errors.clear();
+	m_network.upnp_tcp_port = 0;
+	m_network.upnp_udp_port = 0;
+	m_network.upnp_tcp_mapping.reset();
+	m_network.upnp_udp_mapping.reset();
+	m_network.upnp_error.clear();
+	m_network.natpmp_tcp_port = 0;
+	m_network.natpmp_udp_port = 0;
+	m_network.natpmp_tcp_mapping.reset();
+	m_network.natpmp_udp_mapping.reset();
+	m_network.natpmp_error.clear();
 }
 
 void Session::set_dht_bootstrap_nodes(rust::Str nodes) const {
@@ -845,8 +859,10 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 				if (t->map_transport == lt::portmap_transport::upnp) {
 					if (is_udp) {
 						m_network.upnp_udp_port = port;
+						m_network.upnp_udp_mapping = t->mapping;
 					} else {
 						m_network.upnp_tcp_port = port;
+						m_network.upnp_tcp_mapping = t->mapping;
 					}
 					if (m_network.upnp_tcp_port != 0 && m_network.upnp_udp_port != 0) {
 						m_network.upnp_error.clear();
@@ -854,8 +870,10 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 				} else {
 					if (is_udp) {
 						m_network.natpmp_udp_port = port;
+						m_network.natpmp_udp_mapping = t->mapping;
 					} else {
 						m_network.natpmp_tcp_port = port;
+						m_network.natpmp_tcp_mapping = t->mapping;
 					}
 					if (m_network.natpmp_tcp_port != 0 && m_network.natpmp_udp_port != 0) {
 						m_network.natpmp_error.clear();
@@ -866,10 +884,34 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 		} else if (auto* t = lt::alert_cast<lt::portmap_error_alert>(a)) {
 			{
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				// 映射失效（租期到了没续上、路由器重启）也报这个：记录错误，若双方均未建立或失效则按错误展示
+				// 映射失效（租期到了没续上、路由器重启）也报这个：按 mapping 句柄精确清零对应协议端口；未匹配时清零该传输层旧端口
 				if (t->map_transport == lt::portmap_transport::upnp) {
+					if (m_network.upnp_tcp_mapping && *m_network.upnp_tcp_mapping == t->mapping) {
+						m_network.upnp_tcp_port = 0;
+						m_network.upnp_tcp_mapping.reset();
+					} else if (m_network.upnp_udp_mapping && *m_network.upnp_udp_mapping == t->mapping) {
+						m_network.upnp_udp_port = 0;
+						m_network.upnp_udp_mapping.reset();
+					} else {
+						m_network.upnp_tcp_port = 0;
+						m_network.upnp_udp_port = 0;
+						m_network.upnp_tcp_mapping.reset();
+						m_network.upnp_udp_mapping.reset();
+					}
 					m_network.upnp_error = t->error.message();
 				} else {
+					if (m_network.natpmp_tcp_mapping && *m_network.natpmp_tcp_mapping == t->mapping) {
+						m_network.natpmp_tcp_port = 0;
+						m_network.natpmp_tcp_mapping.reset();
+					} else if (m_network.natpmp_udp_mapping && *m_network.natpmp_udp_mapping == t->mapping) {
+						m_network.natpmp_udp_port = 0;
+						m_network.natpmp_udp_mapping.reset();
+					} else {
+						m_network.natpmp_tcp_port = 0;
+						m_network.natpmp_udp_port = 0;
+						m_network.natpmp_tcp_mapping.reset();
+						m_network.natpmp_udp_mapping.reset();
+					}
 					m_network.natpmp_error = t->error.message();
 				}
 			}

@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -128,9 +129,13 @@ private:
 		std::map<std::pair<bool, std::uint8_t>, std::string> listen_errors;
 		std::uint16_t upnp_tcp_port = 0;
 		std::uint16_t upnp_udp_port = 0;
+		std::optional<lt::port_mapping_t> upnp_tcp_mapping;
+		std::optional<lt::port_mapping_t> upnp_udp_mapping;
 		std::string upnp_error;
 		std::uint16_t natpmp_tcp_port = 0;
 		std::uint16_t natpmp_udp_port = 0;
+		std::optional<lt::port_mapping_t> natpmp_tcp_mapping;
+		std::optional<lt::port_mapping_t> natpmp_udp_mapping;
 		std::string natpmp_error;
 		std::int64_t dht_nodes = -1;
 		bool incoming = false;

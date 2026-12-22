@@ -2033,16 +2033,17 @@ impl Handle {
             let (task, spec, resume, session_state) = {
                 let mut store = lock(&shared.store);
                 let tx = store.transaction()?;
-                let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+                let mut task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
                 let spec =
                     task.spec.torrent().cloned().ok_or_else(|| {
                         Error::InvalidInput("仅 BT 任务支持修改所选文件".to_owned())
                     })?;
                 let stored = store::torrent_resume(&tx, id)?;
-                let resume = lock(&shared.unsaved)
-                    .get(&id)
-                    .and_then(|ending| ending.resume.clone())
-                    .unwrap_or(stored);
+                let unsaved = lock(&shared.unsaved).get(&id).cloned();
+                if let Some(ending) = &unsaved {
+                    ending.overlay(&mut task);
+                }
+                let resume = unsaved.and_then(|ending| ending.resume).unwrap_or(stored);
                 (task, spec, resume, store::torrent_session(&tx)?)
             };
             if lock(&shared.discarding).contains(&id) {
@@ -2075,19 +2076,32 @@ impl Handle {
             let updated_resume =
                 torrent::update_stopped_files(engine, &spec.info_hash, &resume, &folder, &wanted)
                     .await?;
-            let needs_reopen = if task.status == Status::Done {
-                let data = updated_resume.data.clone();
-                let info = tokio::task::spawn_blocking(move || TorrentInfo::of(&data))
-                    .await
-                    .expect("读种子信息不会 panic")?;
-                info.done < info.wanted()
-            } else {
-                false
-            };
+            let data = updated_resume.data.clone();
+            let info = tokio::task::spawn_blocking(move || TorrentInfo::of(&data))
+                .await
+                .expect("读种子信息不会 panic")?;
+            let has_unfinished = info.done < info.wanted();
             let updated_task = {
                 let mut store = lock(&shared.store);
+                // 持 store 锁重新核验并发状态，防止 update_stopped_files 期间任务已被启动、做种或放弃
+                if lock(&shared.discarding).contains(&id) {
+                    return Err(Error::Discarding(id));
+                }
+                if lock(&shared.seeders).contains_key(&id) {
+                    return Err(Error::Seeding(id));
+                }
+                if lock(&shared.running).contains_key(&id) {
+                    return Err(Error::Running(id));
+                }
                 shared.write_in(&mut store, |tx| {
-                    if needs_reopen {
+                    let current = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
+                    if !matches!(
+                        current.status,
+                        Status::Paused | Status::Queued | Status::Failed(_) | Status::Done
+                    ) {
+                        return Err(Error::InvalidInput("任务状态已变更，请重试".to_owned()));
+                    }
+                    if current.status == Status::Done && has_unfinished {
                         store::reopen_done_torrent(tx, id, &updated_resume)
                     } else {
                         store::set_torrent_resume(tx, id, &updated_resume)?;

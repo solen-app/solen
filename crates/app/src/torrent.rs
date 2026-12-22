@@ -1984,8 +1984,8 @@ pub(crate) async fn seed(
     Seeded { end, resume }
 }
 
-/// 仅在 Windows 且种子存在未选文件（libtorrent 才会生成 `.<info_hash>.parts`）时返回需加隐藏属性的 `.parts` 路径；
-/// 非 Windows 或全选/单文件种子返回 `None`，避免每 500ms 对不存在路径执行同步 `stat`。
+/// 仅在 Windows 且为多文件种子（运行中或动态改选未选文件时 libtorrent 会生成 `.<info_hash>.parts`）时返回需加隐藏属性的 `.parts` 路径；
+/// 非 Windows 或单文件种子返回 `None`。
 fn part_file_to_hide(resume: &[u8], save_path: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
@@ -1996,7 +1996,7 @@ fn part_file_to_hide(resume: &[u8], save_path: &Path) -> Option<PathBuf> {
     {
         TorrentInfo::of(resume)
             .ok()
-            .filter(|info| !info.part_file.is_empty() && info.files.iter().any(|file| !file.wanted))
+            .filter(|info| !info.part_file.is_empty() && info.files.len() > 1)
             .map(|info| save_path.join(info.part_file))
     }
 }
@@ -2049,6 +2049,10 @@ pub(crate) async fn update_stopped_files(
                 |_| {},
             )
             .await?;
+        if let Some(part) = part_file_to_hide(&resume.data, save_path) {
+            let mut hidden = false;
+            hide_if_exists(&part, &mut hidden);
+        }
         owner
             .session()
             .save_resume_data(&id)
@@ -2099,12 +2103,21 @@ async fn drive(
     let mut scarce = ScarceTracker::default();
     let mut trackers = TrackerErrors::default();
     let mut zero_peer = ZeroPeerBackoff::default();
+    let mut pending_save = false;
+    let is_checked = |owner: &Owner| {
+        owner.session().status(&owner.id).is_ok_and(|st| {
+            matches!(
+                st.state(),
+                Some(State::Downloading | State::Finished | State::Seeding)
+            )
+        })
+    };
     loop {
         tokio::select! {
             () = controls.cancel.cancelled() => return Outcome::Paused,
             () = controls.save_resume.notified() => {
-                // 动态增删文件后及时持久化最新 file_priorities，避免异常退出丢失选择
-                let _ = owner.session().save_resume_data(&owner.id);
+                // 动态增删文件后标记待持久化：仅在校验阶段结束且 FilePrio 生效后才保存续传数据，避免将校验中半截 have_pieces 标为 trusted=true
+                pending_save = true;
             }
             Ok(()) = controls.speed_limit.changed() => {
                 let limit = download_limit_of(*controls.speed_limit.borrow_and_update());
@@ -2131,7 +2144,17 @@ async fn drive(
                         });
                     }
                     AlertKind::TrackerError => trackers.latest = Some(alert.message),
-                    AlertKind::ResumeData => {
+                    AlertKind::FilePrio => {
+                        if let Some(part) = part_path {
+                            *part_hidden = false;
+                            hide_if_exists(part, part_hidden);
+                        }
+                        if pending_save && is_checked(owner) {
+                            pending_save = false;
+                            let _ = owner.session().save_resume_data(&owner.id);
+                        }
+                    }
+                    AlertKind::ResumeData if is_checked(owner) => {
                         on_save(Resume {
                             data: alert.data,
                             trusted: true,
@@ -2159,6 +2182,15 @@ async fn drive(
                 Ok(status) => {
                     if let Some(part) = part_path {
                         hide_if_exists(part, part_hidden);
+                    }
+                    if pending_save
+                        && matches!(
+                            status.state(),
+                            Some(State::Downloading | State::Finished | State::Seeding)
+                        )
+                    {
+                        pending_save = false;
+                        let _ = owner.session().save_resume_data(&owner.id);
                     }
                     let mut progress = TorrentProgress::of(&status);
                     if progress.phase == TorrentPhase::Finishing {

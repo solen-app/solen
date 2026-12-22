@@ -650,25 +650,46 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
                     }
                 }
                 (_, None, false, false, Mapping::Partial { tcp, udp, error }) => {
-                    let detail = match (tcp, udp) {
-                        (Some(p), None) => format!("TCP {p} 已映射，UDP 未映射"),
-                        (None, Some(p)) => format!("UDP {p} 已映射，TCP 未映射"),
-                        _ => "部分协议未映射".to_owned(),
-                    };
-                    let why = error
+                    let why_zh = error
                         .as_deref()
                         .map(|e| format!("（{e}）"))
                         .unwrap_or_default();
-                    check(
-                        NetItem::Incoming,
-                        CheckLevel::Warn,
-                        diagnostic!(
-                            nat_hint,
-                            "路由器仅完成部分端口映射：{detail}{why}，建议在路由器手动映射 TCP / UDP{nat_hint}",
-                            "路由器僅完成部分連接埠對應：{detail}{why}，建議在路由器手動對應 TCP / UDP{nat_hint}",
-                            "Partial port mapping ({detail}{why}). Forward both TCP and UDP on your router{nat_hint}"
+                    let why_en = error
+                        .as_deref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    match (tcp, udp) {
+                        (Some(p), None) => check(
+                            NetItem::Incoming,
+                            CheckLevel::Warn,
+                            diagnostic!(
+                                nat_hint,
+                                "路由器仅映射了 TCP 端口（外部 {p}），UDP 未映射{why_zh}，建议在路由器手动映射 UDP{nat_hint}",
+                                "路由器僅對應了 TCP 連接埠（外部 {p}），UDP 未對應{why_zh}，建議在路由器手動對應 UDP{nat_hint}",
+                                "Router mapped TCP port {p} only; UDP is not mapped{why_en}. Forward UDP on your router{nat_hint}"
+                            ),
                         ),
-                    )
+                        (None, Some(p)) => check(
+                            NetItem::Incoming,
+                            CheckLevel::Warn,
+                            diagnostic!(
+                                nat_hint,
+                                "路由器仅映射了 UDP 端口（外部 {p}），TCP 未映射{why_zh}，建议在路由器手动映射 TCP{nat_hint}",
+                                "路由器僅對應了 UDP 連接埠（外部 {p}），TCP 未對應{why_zh}，建議在路由器手動對應 TCP{nat_hint}",
+                                "Router mapped UDP port {p} only; TCP is not mapped{why_en}. Forward TCP on your router{nat_hint}"
+                            ),
+                        ),
+                        _ => check(
+                            NetItem::Incoming,
+                            CheckLevel::Warn,
+                            diagnostic!(
+                                nat_hint,
+                                "路由器仅完成部分端口映射{why_zh}，建议在路由器手动映射 TCP / UDP{nat_hint}",
+                                "路由器僅完成部分連接埠對應{why_zh}，建議在路由器手動對應 TCP / UDP{nat_hint}",
+                                "Partial port mapping{why_en}. Forward both TCP and UDP on your router{nat_hint}"
+                            ),
+                        ),
+                    }
                 }
                 (_, None, false, false, Mapping::Pending) => check(
                     NetItem::Incoming,
