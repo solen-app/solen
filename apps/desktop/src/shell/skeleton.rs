@@ -1628,25 +1628,9 @@ impl Shell {
                     Status::Running | Status::Paused | Status::Done
                 ) && file
                     .path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "mp4"
-                                | "m4v"
-                                | "mkv"
-                                | "webm"
-                                | "mov"
-                                | "ts"
-                                | "m2ts"
-                                | "avi"
-                                | "flv"
-                                | "mp3"
-                                | "m4a"
-                                | "flac"
-                        )
-                    })
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(solen_app::is_streamable_media)
             }
             _ => false,
         };

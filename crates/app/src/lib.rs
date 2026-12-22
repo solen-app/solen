@@ -116,7 +116,7 @@ pub use settings::{
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;
 pub use store::Store;
-pub use stream::StreamTarget;
+pub use stream::{StreamTarget, is_streamable_media};
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
     Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary, OutputKind, OutputSpec, PageAsk,

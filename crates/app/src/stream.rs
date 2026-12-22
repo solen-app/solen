@@ -2,8 +2,9 @@
 //!
 //! 为顺序下载中的 BT 视频与直链大视频（`Kind::File`）提供标准 HTTP/1.1 `Range` 媒体流端点：
 //! - 严格仅绑定 `127.0.0.1:0`，每个 `(TaskId, file_index)` 签发 128-bit 随机令牌并做恒定时间比对；
-//! - BT 任务根据播放器 `Range` 偏移实时调用 libtorrent `set_piece_deadline` 提升目标分片与预读窗口优先级，缓冲就绪即刻只读返回；
-//! - 直链大视频优先零开销只读 `<work_dir>/data` 已落盘区间（或已完成成品），遇到未落盘的随机跳转区间时只读直通拉取转发，绝不写盘、绝不破坏落盘完整性与最终哈希核验。
+//! - 每个令牌持有独立 `CancellationToken`，任务被移除、放弃、删除或取消勾选对应文件时立即中断在途连接并吊销令牌；
+//! - BT 任务根据播放器 `Range` 偏移实时调用 libtorrent `set_piece_deadline` 提升目标分片与预读窗口优先级，缓冲就绪即刻只读返回；等待期间实时检测客户端断开；绝不把稀疏未完成占位文件误判为已完整落盘；
+//! - 直链大视频优先零开销只读 `<work_dir>/data` 已落盘区间（或已完成成品），遇到未落盘的随机跳转区间时只读直通拉取转发（禁用自动重定向并按源站剥离敏感头、禁用自动解压、强校验 `If-Range` 与 `Content-Range`、代理异常绝不降级直连），绝不写盘、绝不破坏落盘完整性与最终哈希核验。
 
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -13,13 +14,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use hs_m3u8_core::{Proxy, Url};
-use reqwest::header::{HeaderName, HeaderValue, RANGE};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_RANGE, HeaderName, HeaderValue, IF_RANGE, LOCATION, RANGE,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::file::{open_no_follow, read_local_file_state};
+use crate::browser::is_sensitive_header_name;
+use crate::file::{open_no_follow, read_local_file_state, strong_etag};
 use crate::torrent::Bt;
 use crate::{Error, TaskId};
 
@@ -35,10 +40,19 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const BT_READAHEAD_BYTES: i64 = 4 * 1024 * 1024;
 /// 等待 BT 分片就绪或直链顺序落盘的轮询间隔。
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(80);
-/// 等待 BT 分片就绪的最大时长（超时后断开本次连接，播放器可按需重试）。
+/// 等待 BT 分片或直链顺序落盘的最大时长（超时后断开本次连接）。
 const WAIT_PIECE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 直链大视频未落盘区间的单次只读直通 Range 窗口上限（512 KiB）。
 const DIRECT_PASSTHROUGH_CHUNK: u64 = 512 * 1024;
+/// 直通 Range 请求最大手动重定向跳数。
+const MAX_PASSTHROUGH_REDIRECTS: usize = 10;
+
+/// 保留 RFC 3986 unreserved 字符（含 `.`、`-`、`_`、`~`），确保 `movie.mp4` 等后缀不被编码为 `%2E`。
+const URL_FILENAME_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 /// 边下边播返回的本机 HTTP Range 媒体流地址与元信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +78,8 @@ pub(crate) enum StreamSource {
         total_bytes: u64,
         piece_length: u64,
         file_offset: u64,
+        /// 检查任务是否已确认完成（`Status::Done`），绝不凭稀疏占位文件大小误判已完成
+        is_task_done: Arc<dyn Fn() -> bool + Send + Sync>,
     },
     DirectFile {
         final_path: PathBuf,
@@ -73,6 +89,7 @@ pub(crate) enum StreamSource {
         proxy: Proxy,
         total_bytes: u64,
         accepts_ranges: bool,
+        if_range: Option<String>,
     },
 }
 
@@ -83,6 +100,18 @@ impl StreamSource {
             | StreamSource::DirectFile { total_bytes, .. } => *total_bytes,
         }
     }
+
+    fn supports_range_seek(&self) -> bool {
+        match self {
+            StreamSource::Torrent { .. } => true,
+            StreamSource::DirectFile {
+                final_path,
+                total_bytes,
+                accepts_ranges,
+                ..
+            } => *accepts_ranges || is_complete_regular_file(final_path, *total_bytes),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -90,9 +119,10 @@ struct RegisteredStream {
     task_id: TaskId,
     file_index: Option<i32>,
     token: String,
-    filename: String,
     mime: String,
     source: StreamSource,
+    /// 该令牌专属取消令牌：任务被移除、放弃、删除或文件取消勾选时立即触发，中断全部在途连接
+    cancel: CancellationToken,
 }
 
 struct RunningServer {
@@ -132,7 +162,6 @@ impl StreamServer {
             .iter_mut()
             .find(|s| s.task_id == task_id && s.file_index == file_index)
         {
-            existing.filename = safe_name.clone();
             existing.mime = mime.clone();
             existing.source = source;
             existing.token.clone()
@@ -142,15 +171,14 @@ impl StreamServer {
                 task_id,
                 file_index,
                 token: token.clone(),
-                filename: safe_name.clone(),
                 mime: mime.clone(),
                 source,
+                cancel: CancellationToken::new(),
             });
             token
         };
         let encoded_name =
-            percent_encoding::utf8_percent_encode(&safe_name, percent_encoding::NON_ALPHANUMERIC)
-                .to_string();
+            percent_encoding::utf8_percent_encode(&safe_name, URL_FILENAME_ENCODE_SET).to_string();
         let url = format!("http://127.0.0.1:{port}/stream/{token}/{encoded_name}");
         Ok(StreamTarget {
             url,
@@ -160,9 +188,29 @@ impl StreamServer {
         })
     }
 
-    /// 吊销指定任务关联的全部流媒体访问令牌（任务被放弃、删除或移除时调用）。
+    /// 吊销指定任务关联的全部流媒体访问令牌，并立即中断所有在途流连接。
     pub(crate) fn revoke_task(&self, task_id: TaskId) {
-        lock(&self.streams).retain(|s| s.task_id != task_id);
+        let mut streams = lock(&self.streams);
+        for s in streams.iter().filter(|s| s.task_id == task_id) {
+            s.cancel.cancel();
+        }
+        streams.retain(|s| s.task_id != task_id);
+    }
+
+    /// 吊销 BT 任务中被取消勾选文件的流媒体访问令牌，并立即中断其对应的在途流连接。
+    pub(crate) fn revoke_torrent_unwanted(&self, task_id: TaskId, wanted: &[i32]) {
+        let mut streams = lock(&self.streams);
+        for s in streams.iter() {
+            if s.task_id == task_id
+                && let Some(idx) = s.file_index
+                && !wanted.contains(&idx)
+            {
+                s.cancel.cancel();
+            }
+        }
+        streams.retain(|s| {
+            s.task_id != task_id || s.file_index.is_none_or(|idx| wanted.contains(&idx))
+        });
     }
 
     /// 停止本地流媒体监听并清空全部令牌。
@@ -170,7 +218,11 @@ impl StreamServer {
         if let Some(running) = lock(&self.running).take() {
             running.shutdown.cancel();
         }
-        lock(&self.streams).clear();
+        let mut streams = lock(&self.streams);
+        for s in streams.iter() {
+            s.cancel.cancel();
+        }
+        streams.clear();
     }
 
     fn ensure_started(&self) -> Result<u16, Error> {
@@ -309,8 +361,8 @@ pub(crate) fn mime_for_filename(name: &str) -> &'static str {
     }
 }
 
-/// 判断扩展名是否属于常见可边下边播的音视频文件。
-pub(crate) fn is_streamable_media(name: &str) -> bool {
+/// 判断文件名或路径扩展名是否属于可边下边播的常见音视频容器。
+pub fn is_streamable_media(name: &str) -> bool {
     mime_for_filename(name) != "application/octet-stream"
 }
 
@@ -336,7 +388,6 @@ fn parse_range_header(header: Option<&str>, total: u64) -> ParsedRange {
     let Some(spec) = trimmed.strip_prefix("bytes=") else {
         return ParsedRange::Unsatisfiable;
     };
-    // 媒体播放器仅请求单一字节区间；多区间暂不支持，回退首段或 416
     if spec.contains(',') {
         return ParsedRange::Unsatisfiable;
     }
@@ -345,7 +396,6 @@ fn parse_range_header(header: Option<&str>, total: u64) -> ParsedRange {
     };
     let (start_s, end_s) = (start_s.trim(), end_s.trim());
     if start_s.is_empty() {
-        // 后缀范围 `bytes=-N`
         let Ok(suffix) = end_s.parse::<u64>() else {
             return ParsedRange::Unsatisfiable;
         };
@@ -449,6 +499,34 @@ async fn write_simple_response(
     socket.flush().await
 }
 
+/// 等待一小段时间，同时监听全局关闭、令牌吊销或客户端 TCP 对端断开（EOF），任一发生返回 `false`。
+async fn wait_poll_or_disconnect(
+    socket: &TcpStream,
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
+) -> bool {
+    tokio::select! {
+        () = shutdown.cancelled() => false,
+        () = token_cancel.cancelled() => false,
+        ready = socket.readable() => {
+            if ready.is_err() {
+                return false;
+            }
+            let mut peek = [0u8; 1];
+            match socket.try_read(&mut peek) {
+                Ok(0) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+                    true
+                }
+                Err(_) => false,
+                Ok(_) => true,
+            }
+        }
+        () = tokio::time::sleep(WAIT_POLL_INTERVAL) => true,
+    }
+}
+
 async fn handle_connection(
     mut socket: TcpStream,
     streams: Arc<Mutex<Vec<RegisteredStream>>>,
@@ -489,12 +567,19 @@ async fn handle_connection(
         return write_simple_response(socket, 404, "Not Found", &[]).await;
     };
     let total = entry.source.total_bytes();
+    let supports_range = entry.source.supports_range_seek();
+    let accept_ranges_val = if supports_range { "bytes" } else { "none" };
     let range_header = req.headers.get("range").map(String::as_str);
-    let (status_line, start, end, content_range) = match parse_range_header(range_header, total) {
+    let parsed_range = if supports_range {
+        parse_range_header(range_header, total)
+    } else {
+        ParsedRange::Full
+    };
+    let (status_line, start, end, content_range) = match parsed_range {
         ParsedRange::Full => {
             if total == 0 {
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: 0\r\nAccept-Ranges: {accept_ranges_val}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                     entry.mime
                 );
                 socket.write_all(head.as_bytes()).await?;
@@ -520,7 +605,7 @@ async fn handle_connection(
     };
     let content_length = end - start + 1;
     let mut head = format!(
-        "{status_line}\r\nContent-Type: {}\r\nContent-Length: {content_length}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        "{status_line}\r\nContent-Type: {}\r\nContent-Length: {content_length}\r\nAccept-Ranges: {accept_ranges_val}\r\nCache-Control: no-store\r\nConnection: close\r\n",
         entry.mime
     );
     if let Some(cr) = content_range {
@@ -533,6 +618,7 @@ async fn handle_connection(
     if head_only {
         return socket.flush().await;
     }
+    let token_cancel = entry.cancel;
     match entry.source {
         StreamSource::Torrent {
             bt,
@@ -542,6 +628,7 @@ async fn handle_connection(
             total_bytes,
             piece_length,
             file_offset,
+            is_task_done,
         } => {
             stream_torrent_range(
                 &mut socket,
@@ -553,10 +640,12 @@ async fn handle_connection(
                     total_bytes,
                     piece_length,
                     file_offset,
+                    is_task_done,
                 },
                 start,
                 end,
-                shutdown,
+                &shutdown,
+                &token_cancel,
             )
             .await
         }
@@ -568,6 +657,7 @@ async fn handle_connection(
             proxy,
             total_bytes,
             accepts_ranges,
+            if_range,
         } => {
             stream_direct_file_range(
                 &mut socket,
@@ -579,10 +669,12 @@ async fn handle_connection(
                     proxy,
                     total_bytes,
                     accepts_ranges,
+                    if_range,
                 },
                 start,
                 end,
-                shutdown,
+                &shutdown,
+                &token_cancel,
             )
             .await
         }
@@ -597,6 +689,7 @@ struct TorrentRangeParams {
     total_bytes: u64,
     piece_length: u64,
     file_offset: u64,
+    is_task_done: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 async fn stream_torrent_range(
@@ -604,10 +697,10 @@ async fn stream_torrent_range(
     params: TorrentRangeParams,
     start: u64,
     end: u64,
-    shutdown: CancellationToken,
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
 ) -> std::io::Result<()> {
     let mut pos = start;
-    // 立即按起始偏移提升分片与预读窗口优先级
     if let Some(engine) = params.bt.existing() {
         let _ = engine.prioritize_range(
             &params.info_hash,
@@ -617,13 +710,14 @@ async fn stream_torrent_range(
         );
     }
     while pos <= end {
-        if shutdown.is_cancelled() {
+        if shutdown.is_cancelled() || token_cancel.is_cancelled() {
             return Ok(());
         }
         let remaining = end - pos + 1;
         let to_read = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
-        // 确认覆盖 [pos, pos + to_read - 1] 的全部分片已就绪（或任务已不在会话且文件已完整落盘）
-        if !wait_torrent_bytes_ready(&params, pos, to_read as u64, &shutdown).await {
+        if !wait_torrent_bytes_ready(socket, &params, pos, to_read as u64, shutdown, token_cancel)
+            .await
+        {
             return Ok(());
         }
         let path = params.file_path.clone();
@@ -645,10 +739,12 @@ async fn stream_torrent_range(
 }
 
 async fn wait_torrent_bytes_ready(
+    socket: &TcpStream,
     params: &TorrentRangeParams,
     offset: u64,
     len: u64,
     shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
 ) -> bool {
     if params.piece_length == 0 {
         return false;
@@ -659,7 +755,7 @@ async fn wait_torrent_bytes_ready(
     let deadline = Instant::now() + WAIT_PIECE_TIMEOUT;
     let mut last_boost = Instant::now() - Duration::from_secs(10);
     loop {
-        if shutdown.is_cancelled() {
+        if shutdown.is_cancelled() || token_cancel.is_cancelled() {
             return false;
         }
         if let Some(engine) = params.bt.existing() {
@@ -692,18 +788,19 @@ async fn wait_torrent_bytes_ready(
                     last_boost = Instant::now();
                 }
             } else {
-                // 种子已离开会话（已完成不做种或已暂停）：若磁盘文件已完整落盘则直接只读提供
-                return is_complete_regular_file(&params.file_path, params.total_bytes);
+                // 种子已离开会话：仅在任务确认为 Done 且成品文件完整存在时放行，绝不把稀疏占位文件误判为已完成
+                return (params.is_task_done)()
+                    && is_complete_regular_file(&params.file_path, params.total_bytes);
             }
         } else {
-            return is_complete_regular_file(&params.file_path, params.total_bytes);
+            return (params.is_task_done)()
+                && is_complete_regular_file(&params.file_path, params.total_bytes);
         }
         if Instant::now() >= deadline {
             return false;
         }
-        tokio::select! {
-            () = shutdown.cancelled() => return false,
-            () = tokio::time::sleep(WAIT_POLL_INTERVAL) => {}
+        if !wait_poll_or_disconnect(socket, shutdown, token_cancel).await {
+            return false;
         }
     }
 }
@@ -716,6 +813,7 @@ struct DirectRangeParams {
     proxy: Proxy,
     total_bytes: u64,
     accepts_ranges: bool,
+    if_range: Option<String>,
 }
 
 async fn stream_direct_file_range(
@@ -723,18 +821,21 @@ async fn stream_direct_file_range(
     params: DirectRangeParams,
     start: u64,
     end: u64,
-    shutdown: CancellationToken,
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
 ) -> std::io::Result<()> {
     let mut pos = start;
     let mut client: Option<reqwest::Client> = None;
     let data_path = params.work_dir.join("data");
+    let mut wait_started: Option<Instant> = None;
     while pos <= end {
-        if shutdown.is_cancelled() {
+        if shutdown.is_cancelled() || token_cancel.is_cancelled() {
             return Ok(());
         }
         let remaining = end - pos + 1;
         // 1. 若成品文件已完整落盘，直接只读提供
         if is_complete_regular_file(&params.final_path, params.total_bytes) {
+            wait_started = None;
             let to_read = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
             let path = params.final_path.clone();
             let read_pos = pos;
@@ -762,6 +863,7 @@ async fn stream_direct_file_range(
         if let Some(state) = &state
             && let Some(hit) = state.ranges.iter().find(|r| r.start <= pos && pos < r.end)
         {
+            wait_started = None;
             let avail = (hit.end - pos)
                 .min(remaining)
                 .min(STREAM_CHUNK_BYTES as u64) as usize;
@@ -782,6 +884,7 @@ async fn stream_direct_file_range(
         }
         // 3. 当前偏移尚未落盘：若源支持 Range，则只读直通拉取该窗口（绝不写盘、不破坏原任务完整性）
         if params.accepts_ranges {
+            wait_started = None;
             let next_local = state
                 .as_ref()
                 .and_then(|s| s.ranges.iter().find(|r| r.start > pos).map(|r| r.start));
@@ -800,12 +903,17 @@ async fn stream_direct_file_range(
                 }
             };
             let Some(bytes) = fetch_remote_range(
-                http,
-                &params.url,
-                &params.headers,
-                pos,
-                window_end,
-                &shutdown,
+                RemoteRangeRequest {
+                    client: http,
+                    url: &params.url,
+                    headers: &params.headers,
+                    if_range: params.if_range.as_deref(),
+                    total_bytes: params.total_bytes,
+                    start: pos,
+                    end: window_end,
+                },
+                shutdown,
+                token_cancel,
             )
             .await
             else {
@@ -817,10 +925,13 @@ async fn stream_direct_file_range(
             socket.write_all(&bytes).await?;
             pos += bytes.len() as u64;
         } else {
-            // 不支持 Range 时等待后台顺序落盘推进
-            tokio::select! {
-                () = shutdown.cancelled() => return Ok(()),
-                () = tokio::time::sleep(WAIT_POLL_INTERVAL) => {}
+            // 不支持 Range 时带超时且检测对端断开地等待顺序落盘推进
+            let since = *wait_started.get_or_insert_with(Instant::now);
+            if since.elapsed() >= WAIT_PIECE_TIMEOUT {
+                return Ok(());
+            }
+            if !wait_poll_or_disconnect(socket, shutdown, token_cancel).await {
+                return Ok(());
             }
         }
     }
@@ -829,6 +940,11 @@ async fn stream_direct_file_range(
 
 fn build_passthrough_client(proxy: &Proxy) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30));
     match proxy {
@@ -837,52 +953,152 @@ fn build_passthrough_client(proxy: &Proxy) -> Result<reqwest::Client, reqwest::E
         }
         Proxy::System => {}
         Proxy::Url(url) => {
-            if let Ok(p) = reqwest::Proxy::all(url.as_str()) {
-                builder = builder.proxy(p);
-            }
+            // 代理配置解析失败时硬返回错误，绝不静默降级直连
+            let p = reqwest::Proxy::all(url.as_str())?;
+            builder = builder.proxy(p);
         }
     }
     builder.build()
 }
 
-async fn fetch_remote_range(
-    client: &reqwest::Client,
-    url: &Url,
-    headers: &[(String, String)],
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// 校验上游 `206` 响应的 `Content-Range` 与请求的起始偏移及预期总长一致。
+fn verify_content_range(
+    header_val: Option<&str>,
+    expected_start: u64,
+    expected_total: u64,
+) -> bool {
+    let Some(raw) = header_val else {
+        return false;
+    };
+    let Some(rest) = raw.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range_part, total_part)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some((start_s, end_s)) = range_part.split_once('-') else {
+        return false;
+    };
+    let (Ok(start), Ok(end)) = (start_s.trim().parse::<u64>(), end_s.trim().parse::<u64>()) else {
+        return false;
+    };
+    if start != expected_start || end < start {
+        return false;
+    }
+    if total_part.trim() != "*"
+        && let Ok(total) = total_part.trim().parse::<u64>()
+        && total != expected_total
+    {
+        return false;
+    }
+    true
+}
+
+struct RemoteRangeRequest<'a> {
+    client: &'a reqwest::Client,
+    url: &'a Url,
+    headers: &'a [(String, String)],
+    if_range: Option<&'a str>,
+    total_bytes: u64,
     start: u64,
     end: u64,
+}
+
+async fn fetch_remote_range(
+    req_spec: RemoteRangeRequest<'_>,
     shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
 ) -> Option<Vec<u8>> {
-    let mut req = client.get(url.as_str());
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("range") {
+    let mut current_url = req_spec.url.clone();
+    let mut active_headers = req_spec.headers.to_vec();
+    for _ in 0..=MAX_PASSTHROUGH_REDIRECTS {
+        let mut req = req_spec.client.get(current_url.as_str());
+        for (k, v) in &active_headers {
+            if k.eq_ignore_ascii_case("range")
+                || k.eq_ignore_ascii_case("accept-encoding")
+                || k.eq_ignore_ascii_case("if-range")
+            {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                req = req.header(name, val);
+            }
+        }
+        req = req
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, format!("bytes={}-{}", req_spec.start, req_spec.end));
+        if let Some(val) = req_spec.if_range
+            && let Ok(hv) = HeaderValue::from_str(val)
+        {
+            req = req.header(IF_RANGE, hv);
+        }
+        let resp = tokio::select! {
+            () = shutdown.cancelled() => return None,
+            () = token_cancel.cancelled() => return None,
+            res = req.send() => res.ok()?,
+        };
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            let loc = resp.headers().get(LOCATION)?.to_str().ok()?;
+            let next_url = current_url.join(loc).ok()?;
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return None;
+            }
+            // 跨源重定向严格剥离所有敏感凭据与登录头，防止泄露给第三方域
+            if !same_origin(&current_url, &next_url) {
+                active_headers.retain(|(k, _)| !is_sensitive_header_name(k));
+            }
+            current_url = next_url;
             continue;
         }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            req = req.header(name, val);
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return None;
         }
+        let cr = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        if !verify_content_range(cr, req_spec.start, req_spec.total_bytes) {
+            return None;
+        }
+        let expected = (req_spec.end - req_spec.start + 1) as usize;
+        let body = tokio::select! {
+            () = shutdown.cancelled() => return None,
+            () = token_cancel.cancelled() => return None,
+            res = resp.bytes() => res.ok()?,
+        };
+        return if body.len() > expected {
+            Some(body[..expected].to_vec())
+        } else {
+            Some(body.to_vec())
+        };
     }
-    req = req.header(RANGE, format!("bytes={start}-{end}"));
-    let resp = tokio::select! {
-        () = shutdown.cancelled() => return None,
-        res = req.send() => res.ok()?,
-    };
-    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return None;
-    }
-    let expected = (end - start + 1) as usize;
-    let body = tokio::select! {
-        () = shutdown.cancelled() => return None,
-        res = resp.bytes() => res.ok()?,
-    };
-    if body.len() > expected {
-        Some(body[..expected].to_vec())
-    } else {
-        Some(body.to_vec())
-    }
+    None
+}
+
+/// 选取用于 `If-Range` 的强校验器（优先强 ETag，其次 Last-Modified）。
+pub(crate) fn select_if_range(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
+    strong_etag(etag).map(str::to_owned).or_else(|| {
+        last_modified
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 fn is_complete_regular_file(path: &Path, expected_len: u64) -> bool {
@@ -968,11 +1184,18 @@ mod tests {
     }
 
     #[test]
-    fn mime_and_filename_sanitization_work() {
+    fn mime_filename_and_content_range_validation_work() {
         assert_eq!(mime_for_filename("movie.MP4"), "video/mp4");
         assert_eq!(mime_for_filename("clip.mkv"), "video/x-matroska");
         assert!(is_streamable_media("demo.webm"));
         assert!(!is_streamable_media("archive.zip"));
         assert_eq!(sanitize_filename("../evil/video?.mp4"), "video.mp4");
+        assert_eq!(
+            percent_encoding::utf8_percent_encode("movie.mp4", URL_FILENAME_ENCODE_SET).to_string(),
+            "movie.mp4"
+        );
+        assert!(verify_content_range(Some("bytes 100-199/1000"), 100, 1000));
+        assert!(!verify_content_range(Some("bytes 0-199/1000"), 100, 1000));
+        assert!(!verify_content_range(Some("bytes 100-199/2000"), 100, 1000));
     }
 }

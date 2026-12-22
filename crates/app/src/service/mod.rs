@@ -2066,6 +2066,7 @@ impl Handle {
             if let Some(save_resume) = save_notify {
                 let engine = shared.bt.existing().ok_or(Error::Closed)?;
                 engine.set_wanted_files(&spec.info_hash, &wanted, spec.prioritize_first_last)?;
+                shared.stream.revoke_torrent_unwanted(id, &wanted);
                 save_resume.notify_one();
                 return Ok(task);
             }
@@ -2113,6 +2114,7 @@ impl Handle {
                     }
                 })?
             };
+            shared.stream.revoke_torrent_unwanted(id, &wanted);
             shared.events.send(Event::Changed {
                 task: Box::new(updated_task.clone()),
             });
@@ -2190,10 +2192,6 @@ impl Handle {
         }
         match &task.spec.kind {
             Kind::Torrent(spec) => {
-                // 边下边播自动确保开启顺序下载与首尾块优先
-                if !spec.sequential || !spec.prioritize_first_last {
-                    let _ = self.set_torrent_options(id, Some(true), Some(true));
-                }
                 let save_dir = torrent_folder(spec);
                 let active = lock(&self.shared.running).contains_key(&id)
                     || lock(&self.shared.seeders).contains_key(&id);
@@ -2201,10 +2199,28 @@ impl Handle {
                     let files = engine.files(&spec.info_hash)?;
                     let chosen = pick_stream_torrent_file(&files, file_index)?;
                     let span = engine.file_piece_span(&spec.info_hash, chosen.index)?;
+                    // 先完成所有合法性校验后再持久化开启顺序下载与首尾块优先
+                    if !spec.sequential || !spec.prioritize_first_last {
+                        let _ = self.set_torrent_options(id, Some(true), Some(true));
+                    }
                     let file_path = save_dir.join(&span.path);
                     let total_bytes = u64::try_from(span.file_size).unwrap_or(chosen.size);
                     let piece_length = u64::try_from(span.piece_length).unwrap_or(0);
                     let file_offset = u64::try_from(span.file_offset).unwrap_or(0);
+                    let shared_for_done = self.shared.clone();
+                    let is_task_done: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                        let mut store = lock(&shared_for_done.store);
+                        let Ok(tx) = store.transaction() else {
+                            return false;
+                        };
+                        let Ok(Some(mut t)) = store::get(&tx, id) else {
+                            return false;
+                        };
+                        if let Some(ending) = lock(&shared_for_done.unsaved).get(&id) {
+                            ending.overlay(&mut t);
+                        }
+                        t.status == Status::Done
+                    });
                     return self.shared.stream.register(
                         id,
                         Some(chosen.index),
@@ -2217,17 +2233,20 @@ impl Handle {
                             total_bytes,
                             piece_length,
                             file_offset,
+                            is_task_done,
                         },
                     );
                 }
-                // 非运行中：仅在目标文件已完整落盘（如 Done）时提供只读 Range 流
+                // 非运行中：仅在任务已 Done 或该文件已校验字节达到完整大小且磁盘存在时提供只读 Range 流（绝不把稀疏占位文件当成品）
                 let resume = resume.ok_or_else(|| Error::NotFound(id))?;
                 let info = TorrentInfo::of(&resume.data)?;
                 let chosen = pick_stream_torrent_file(&info.files, file_index)?;
                 let file_path = save_dir.join(&chosen.path);
-                let ready = std::fs::symlink_metadata(&file_path)
-                    .ok()
-                    .is_some_and(|m| m.file_type().is_file() && m.len() >= chosen.size);
+                let verified_complete = task.status == Status::Done || chosen.done >= chosen.size;
+                let ready = verified_complete
+                    && std::fs::symlink_metadata(&file_path)
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_file() && m.len() >= chosen.size);
                 if !ready {
                     return Err(Error::InvalidInput(
                         "请先开始下载该 BT 任务后再使用边下边播".to_owned(),
@@ -2245,6 +2264,7 @@ impl Handle {
                         proxy: Proxy::Direct,
                         total_bytes: chosen.size,
                         accepts_ranges: false,
+                        if_range: None,
                     },
                 )
             }
@@ -2275,6 +2295,19 @@ impl Handle {
                     .and_then(|n| n.to_str())
                     .unwrap_or("video.mp4");
                 let proxy = task.proxy.0.clone().unwrap_or(settings_proxy);
+                let headers = self
+                    .shared
+                    .effective_headers(id, &task.spec.url, &task.spec.headers);
+                let if_range = crate::stream::select_if_range(
+                    local_state
+                        .as_ref()
+                        .and_then(|s| s.recorded_etag.as_deref())
+                        .or(file.expected.etag.as_deref()),
+                    local_state
+                        .as_ref()
+                        .and_then(|s| s.recorded_last_modified.as_deref())
+                        .or(file.expected.last_modified.as_deref()),
+                );
                 self.shared.stream.register(
                     id,
                     None,
@@ -2283,10 +2316,11 @@ impl Handle {
                         final_path: file.path.clone(),
                         work_dir,
                         url: task.spec.url.clone(),
-                        headers: task.spec.headers.clone(),
+                        headers,
                         proxy,
                         total_bytes,
                         accepts_ranges: file.expected.accepts_ranges,
+                        if_range,
                     },
                 )
             }
@@ -2833,6 +2867,7 @@ impl Handle {
     /// 仅允许对 [`Status::Done`] 任务调用；若正在做种会先停止做种。删除路径采用幂等与安全边界检查（绝不跟随符号链接删外部目录），
     /// 任一文件因被占用等原因删不掉时返回错误并保留任务记录，可安全重试。
     pub fn delete_with_files(&self, id: TaskId) -> JoinHandle<Result<(), Error>> {
+        self.shared.stream.revoke_task(id);
         let shared = self.shared.clone();
         let _entered = self.runtime().enter();
         self.shared.tracker.spawn(async move {
@@ -3619,6 +3654,7 @@ impl Shared {
     }
 
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
+        self.stream.revoke_task(id);
         self.clear_ephemeral(id);
         lock(&self.browsing_pages).remove(&id);
         lock(&self.offers).remove(&id);
