@@ -263,8 +263,8 @@ pub enum Preference {
 }
 
 /// `media` 的画质选项：每档清晰度一个（高的在前），最后是只要音频的（有可单独下的音频时）。没有能下的格式时为空。
-/// 要合并的（只有视频的格式配上另一条音轨）两路的编码都要是合并认得的（见 [`VideoCodec`]、[`AudioCodec`] 里有名字的），
-/// 认不出的不拿来合并：两路都下完了才会在合并时失败。
+/// 要合并的视频编码须是合并认得的（见 [`VideoCodec`] 里有名字的）；独立音频排除明确不支持的编码（[`AudioCodec::Other`]），
+/// 未标明编码（[`AudioCodec::Unknown`]，如 HLS `#EXT-X-MEDIA` 独立音轨）但容器可合并的音频仍参与配对。
 pub fn choices(media: &Media, preference: Preference) -> Vec<Choice> {
     let usable: Vec<&Format> = media
         .formats
@@ -293,13 +293,10 @@ pub fn choices(media: &Media, preference: Preference) -> Vec<Choice> {
         .iter()
         .copied()
         .filter(|format| {
-            mergeable(format)
-                && !matches!(
-                    AudioCodec::of(&format.audio),
-                    AudioCodec::Other(_) | AudioCodec::Unknown
-                )
+            mergeable(format) && !matches!(AudioCodec::of(&format.audio), AudioCodec::Other(_))
         })
         .collect();
+    let can_pair_audio = !pairable.is_empty();
     let mut heights: Vec<Option<u32>> = with_video.iter().map(|format| format.height).collect();
     heights.sort_unstable_by(|a, b| b.cmp(a));
     heights.dedup();
@@ -309,7 +306,7 @@ pub fn choices(media: &Media, preference: Preference) -> Vec<Choice> {
             .iter()
             .copied()
             .filter(|format| format.height == height)
-            .max_by(|a, b| compare_video(a, b, preference))
+            .max_by(|a, b| compare_video(a, b, preference, can_pair_audio))
             .expect("这一档至少有一个格式");
         let codec = VideoCodec::of(&best.video);
         // 视频本身就带音频（或没说）时不另配
@@ -405,10 +402,11 @@ fn mergeable(format: &Format) -> bool {
     }
 }
 
-/// 同一档清晰度里比较视频：自己下的先于交回插件的；兼容优先时 H.264、SDR 在前；帧率只分是否超过 30 fps
-/// （同核心 `VariantOrder` 规则，避免 30 fps 压过 29.97 fps 高码率），同类再比码率。
-fn compare_video(a: &Format, b: &Format, preference: Preference) -> Ordering {
+/// 同一档清晰度里比较视频：最终有音频的优先于配不到音频的纯视频；自己下的先于交回插件的；兼容优先时 H.264、SDR 在前；
+/// 帧率只分是否超过 30 fps（同核心 `VariantOrder` 规则，避免 30 fps 压过 29.97 fps 高码率），同类再比码率。
+fn compare_video(a: &Format, b: &Format, preference: Preference, can_pair_audio: bool) -> Ordering {
     let key = |format: &Format| {
+        let has_audio = !matches!(format.audio, Track::Absent) || can_pair_audio;
         let own = route(format) == Route::Own;
         let compatible = preference == Preference::Compatible;
         let h264 = compatible && VideoCodec::of(&format.video) == VideoCodec::H264;
@@ -419,12 +417,12 @@ fn compare_video(a: &Format, b: &Format, preference: Preference) -> Ordering {
                 .is_none_or(|range| range.eq_ignore_ascii_case("SDR"));
         let high_fps = format.fps.is_some_and(|fps| fps > 30.0);
         let bitrate = format.bitrate.unwrap_or(0.0);
-        (own, h264, sdr, high_fps, bitrate)
+        (has_audio, own, h264, sdr, high_fps, bitrate)
     };
-    let (a_own, a_h264, a_sdr, a_fps, a_br) = key(a);
-    let (b_own, b_h264, b_sdr, b_fps, b_br) = key(b);
-    (a_own, a_h264, a_sdr, a_fps)
-        .cmp(&(b_own, b_h264, b_sdr, b_fps))
+    let (a_audio, a_own, a_h264, a_sdr, a_fps, a_br) = key(a);
+    let (b_audio, b_own, b_h264, b_sdr, b_fps, b_br) = key(b);
+    (a_audio, a_own, a_h264, a_sdr, a_fps)
+        .cmp(&(b_audio, b_own, b_h264, b_sdr, b_fps))
         .then_with(|| a_br.total_cmp(&b_br))
 }
 
@@ -528,16 +526,20 @@ fn choice_of(main: &Format, audio: Option<&Format>) -> Choice {
         None => main.size,
     };
     let (container, ext) = match audio {
-        // 合并：MP4 放不下的编码出 MKV
-        Some(_) => {
+        // 合并：MP4 放不下的编码出 MKV；未声明音频编码但来源为 HLS 或 MP4/M4A/AAC/MP3 容器时仍出 MP4
+        Some(audio_fmt) => {
+            let unknown_audio_mp4 = audio_codec == Some(AudioCodec::Unknown)
+                && (audio_fmt.protocol == Protocol::Hls
+                    || audio_fmt.ext.as_deref().is_some_and(|ext| {
+                        ["mp4", "m4a", "aac", "mp3"]
+                            .iter()
+                            .any(|known| ext.eq_ignore_ascii_case(known))
+                    }));
             let mp4 = !matches!(
                 (&video_codec, &audio_codec),
                 (Some(VideoCodec::Other(_) | VideoCodec::Unknown), _)
-                    | (
-                        _,
-                        Some(AudioCodec::Vorbis | AudioCodec::Other(_) | AudioCodec::Unknown)
-                    )
-            );
+                    | (_, Some(AudioCodec::Vorbis | AudioCodec::Other(_)))
+            ) && (audio_codec != Some(AudioCodec::Unknown) || unknown_audio_mp4);
             if mp4 {
                 (Container::Mp4, "mp4".to_owned())
             } else {
@@ -984,5 +986,84 @@ mod tests {
             found[0].video.as_ref().map(|k| k.id.as_str()),
             Some("rel-zip")
         );
+    }
+
+    /// HLS `#EXT-X-MEDIA` 独立音轨常未声明 `acodec`（`Track::Unknown`），应正常配给无音轨视频并输出 MP4；
+    /// 若确实无任何可配音轨，则同档自带音画的格式优先于纯视频格式。
+    #[test]
+    fn hls_unknown_audio_pairs_with_video_and_muxed_beats_silent_when_unpairable() {
+        let mut hls_audio_low = format("hls-audio-32000", Some("none"), None, None, 32.0);
+        hls_audio_low.protocol = Protocol::Hls;
+        let mut hls_audio_high = format("hls-audio-128000", Some("none"), None, None, 128.0);
+        hls_audio_high.protocol = Protocol::Hls;
+        let mut hls_video = format(
+            "hls-4502",
+            Some("avc1.640032"),
+            Some("none"),
+            Some(1200),
+            4502.9,
+        );
+        hls_video.protocol = Protocol::Hls;
+        let http_muxed = format("http-10368", None, None, Some(1200), 10368.0);
+
+        let compat = choices(
+            &info(vec![
+                hls_audio_low.clone(),
+                hls_audio_high.clone(),
+                hls_video.clone(),
+                http_muxed.clone(),
+            ]),
+            Preference::Compatible,
+        );
+        assert_eq!(
+            compat[0].video.as_ref().map(|k| k.id.as_str()),
+            Some("hls-4502")
+        );
+        assert_eq!(
+            compat[0].audio.as_ref().map(|k| k.id.as_str()),
+            Some("hls-audio-128000")
+        );
+        assert_eq!(compat[0].container, Container::Mp4);
+        assert_eq!(compat[0].ext, "mp4");
+
+        let qual = choices(
+            &info(vec![
+                hls_audio_low,
+                hls_audio_high,
+                hls_video.clone(),
+                http_muxed.clone(),
+            ]),
+            Preference::Quality,
+        );
+        assert_eq!(
+            qual[0].video.as_ref().map(|k| k.id.as_str()),
+            Some("http-10368")
+        );
+        assert_eq!(qual[0].audio, None);
+        assert_eq!(qual[0].container, Container::Original);
+
+        // 无可配音轨时，自带音画的 http-10368 优先于无音轨的 hls-4502
+        let without_audio = choices(
+            &info(vec![hls_video.clone(), http_muxed]),
+            Preference::Compatible,
+        );
+        assert_eq!(
+            without_audio[0].video.as_ref().map(|k| k.id.as_str()),
+            Some("http-10368")
+        );
+
+        // WebM 容器且音频编码未知时，合并仍保守输出 MKV
+        let mut webm_unknown_audio = format("webm-a", Some("none"), None, None, 128.0);
+        webm_unknown_audio.ext = Some("webm".to_owned());
+        let mkv_paired = choices(
+            &info(vec![hls_video, webm_unknown_audio]),
+            Preference::Compatible,
+        );
+        assert_eq!(
+            mkv_paired[0].audio.as_ref().map(|k| k.id.as_str()),
+            Some("webm-a")
+        );
+        assert_eq!(mkv_paired[0].container, Container::Matroska);
+        assert_eq!(mkv_paired[0].ext, "mkv");
     }
 }
