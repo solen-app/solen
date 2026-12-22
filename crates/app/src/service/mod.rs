@@ -342,6 +342,7 @@ pub(crate) struct Outbox {
     app_log: Arc<Mutex<crate::diagnostics::AppLog>>,
     saw_done: Arc<AtomicBool>,
     saw_failed_or_waiting: Arc<AtomicBool>,
+    checksum_failures: Arc<std::sync::atomic::AtomicUsize>,
     schedule_wake: Arc<Notify>,
 }
 
@@ -350,16 +351,18 @@ impl Outbox {
         self.schedule_wake.clone()
     }
 
-    fn take_after_queue_signals(&self) -> (bool, bool) {
+    fn take_after_queue_signals(&self) -> (bool, bool, usize) {
         (
             self.saw_done.swap(false, Ordering::AcqRel),
             self.saw_failed_or_waiting.swap(false, Ordering::AcqRel),
+            self.checksum_failures.swap(0, Ordering::AcqRel),
         )
     }
 
     fn reset_after_queue_signals(&self) {
         self.saw_done.store(false, Ordering::Release);
         self.saw_failed_or_waiting.store(false, Ordering::Release);
+        self.checksum_failures.store(0, Ordering::Release);
     }
 
     fn subscribe(&self) -> Events {
@@ -437,6 +440,7 @@ impl Outbox {
             },
             Event::ChecksumFailed { .. } => {
                 self.saw_failed_or_waiting.store(true, Ordering::Release);
+                self.checksum_failures.fetch_add(1, Ordering::AcqRel);
                 wake = true;
             }
             _ => {}
@@ -902,6 +906,7 @@ struct AfterQueueRuntime {
     action: crate::AfterQueueAction,
     completed_any: bool,
     had_failure_or_wait: bool,
+    checksum_failures: usize,
     countdown_deadline: Option<Instant>,
     countdown_secs: Option<u32>,
     blocked_reasons: Vec<crate::AfterQueueBlockReason>,
@@ -917,7 +922,9 @@ impl AfterQueueRuntime {
     }
 
     fn clear_countdown(&mut self) -> bool {
-        self.countdown_deadline.take().is_some() || self.countdown_secs.take().is_some()
+        let had_deadline = self.countdown_deadline.take().is_some();
+        let had_secs = self.countdown_secs.take().is_some();
+        had_deadline || had_secs
     }
 }
 
@@ -2789,6 +2796,7 @@ impl Handle {
             aq.action = action;
             aq.completed_any = false;
             aq.had_failure_or_wait = false;
+            aq.checksum_failures = 0;
             aq.countdown_deadline = None;
             aq.countdown_secs = None;
             aq.blocked_reasons.clear();
@@ -6230,7 +6238,8 @@ async fn run_scheduler(shared: Weak<Shared>) {
         }
 
         // 3. 评估「全部必选任务完成后睡眠/关机」安全门禁与 60 秒单调时钟可取消倒计时
-        let (saw_done, saw_fail_or_wait) = strong.events.take_after_queue_signals();
+        let (saw_done, saw_fail_or_wait, new_checksum_failures) =
+            strong.events.take_after_queue_signals();
         let action_enabled = lock(&strong.after_queue).action != crate::AfterQueueAction::None;
         if action_enabled {
             let tasks_res = {
@@ -6249,6 +6258,8 @@ async fn run_scheduler(shared: Weak<Shared>) {
                     if saw_fail_or_wait {
                         aq.had_failure_or_wait = true;
                     }
+                    aq.checksum_failures =
+                        aq.checksum_failures.saturating_add(new_checksum_failures);
                     if aq.clear_countdown() {
                         emit_state = Some(aq.snapshot());
                     }
@@ -6264,12 +6275,15 @@ async fn run_scheduler(shared: Weak<Shared>) {
                         if saw_fail_or_wait {
                             aq.had_failure_or_wait = true;
                         }
+                        aq.checksum_failures =
+                            aq.checksum_failures.saturating_add(new_checksum_failures);
                         match crate::evaluate_after_queue_gate(
                             aq.action,
                             aq.completed_any,
                             aq.had_failure_or_wait,
                             &tasks,
                             active_post_processing,
+                            aq.checksum_failures,
                         ) {
                             crate::AfterQueueGate::Pending => {
                                 if aq.clear_countdown() {
@@ -6280,6 +6294,7 @@ async fn run_scheduler(shared: Weak<Shared>) {
                                 aq.action = crate::AfterQueueAction::None;
                                 aq.completed_any = false;
                                 aq.had_failure_or_wait = false;
+                                aq.checksum_failures = 0;
                                 aq.countdown_deadline = None;
                                 aq.countdown_secs = None;
                                 aq.blocked_reasons = reasons;
@@ -6297,6 +6312,7 @@ async fn run_scheduler(shared: Weak<Shared>) {
                                     aq.action = crate::AfterQueueAction::None;
                                     aq.completed_any = false;
                                     aq.had_failure_or_wait = false;
+                                    aq.checksum_failures = 0;
                                     aq.countdown_deadline = None;
                                     aq.countdown_secs = None;
                                     aq.blocked_reasons.clear();

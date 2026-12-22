@@ -367,8 +367,11 @@ pub fn evaluate_after_queue_gate(
     had_failure_or_wait: bool,
     tasks: &[Task],
     active_post_processing: usize,
+    checksum_failures: usize,
 ) -> AfterQueueGate {
-    if action == AfterQueueAction::None || (!completed_any && !had_failure_or_wait) {
+    if action == AfterQueueAction::None
+        || (!completed_any && !had_failure_or_wait && checksum_failures == 0)
+    {
         return AfterQueueGate::Pending;
     }
 
@@ -410,8 +413,10 @@ pub fn evaluate_after_queue_gate(
     if active_live > 0 {
         reasons.push(AfterQueueBlockReason::ActiveLiveRecordings { count: active_live });
     }
-    if failed > 0 {
-        reasons.push(AfterQueueBlockReason::FailedTasks { count: failed });
+    if failed + checksum_failures > 0 {
+        reasons.push(AfterQueueBlockReason::FailedTasks {
+            count: failed + checksum_failures,
+        });
     }
     if waiting > 0 {
         reasons.push(AfterQueueBlockReason::WaitingTasks { count: waiting });
@@ -584,7 +589,8 @@ mod tests {
                 true,
                 false,
                 &[done.clone(), scheduled],
-                0
+                0,
+                0,
             ),
             AfterQueueGate::Pending
         );
@@ -596,15 +602,29 @@ mod tests {
                 true,
                 false,
                 std::slice::from_ref(&done),
-                1
+                1,
+                0,
             ),
             AfterQueueGate::Pending
+        );
+
+        // 校验失败时即使任务表状态为 Done 也必须拦截取消自动关机
+        assert_eq!(
+            evaluate_after_queue_gate(
+                AfterQueueAction::Shutdown,
+                true,
+                true,
+                std::slice::from_ref(&done),
+                0,
+                1,
+            ),
+            AfterQueueGate::Blocked(vec![AfterQueueBlockReason::FailedTasks { count: 1 }])
         );
 
         // 仅有手动暂停任务且无任何完成记录：Pending（绝不误关机）
         let paused = dummy_task(6, Status::Paused, false, None);
         assert_eq!(
-            evaluate_after_queue_gate(AfterQueueAction::Shutdown, false, false, &[paused], 0),
+            evaluate_after_queue_gate(AfterQueueAction::Shutdown, false, false, &[paused], 0, 0),
             AfterQueueGate::Pending
         );
 
@@ -615,6 +635,7 @@ mod tests {
             true,
             true,
             &[done.clone(), failed, unfinished, waiting, live],
+            0,
             0,
         );
         assert_eq!(
@@ -628,7 +649,7 @@ mod tests {
 
         // 仅剩已完成任务且无后处理：允许进入倒计时
         assert_eq!(
-            evaluate_after_queue_gate(AfterQueueAction::Sleep, true, false, &[done], 0),
+            evaluate_after_queue_gate(AfterQueueAction::Sleep, true, false, &[done], 0, 0),
             AfterQueueGate::Ready
         );
     }
