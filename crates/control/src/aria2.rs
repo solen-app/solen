@@ -966,15 +966,22 @@ mod tests {
 
     #[test]
     fn dir_and_out_validators_block_traversal_and_unsafe_paths() {
+        let abs_dir = std::env::temp_dir().join("solen-aria2-downloads");
+        let traversal_dir = std::env::temp_dir().join("..").join("etc");
         assert!(validate_dir("relative/path").is_err());
-        assert!(validate_dir("/tmp/../etc").is_err());
-        assert!(validate_dir("/tmp/downloads").is_ok());
+        assert!(validate_dir(&traversal_dir.to_string_lossy()).is_err());
+        assert!(validate_dir(&abs_dir.to_string_lossy()).is_ok());
 
         assert!(validate_out_filename("../evil.sh").is_err());
         assert!(validate_out_filename("sub/file.bin").is_err());
         assert!(validate_out_filename("sub\\file.bin").is_err());
+        assert!(validate_out_filename("C:evil.txt").is_err());
         assert!(validate_out_filename("..").is_err());
         assert_eq!(validate_out_filename("archive.zip").unwrap(), "archive.zip");
+        assert_eq!(
+            validate_out_filename("archive..v2.zip").unwrap(),
+            "archive..v2.zip"
+        );
     }
 
     #[test]
