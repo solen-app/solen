@@ -886,10 +886,10 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			mark_lost();
 			out.push_back(alert_of(AlertKind::AlertsDropped, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::listen_succeeded_alert>(a)) {
-			// 仅按 (协议族, socket_type) 清除对应通道的监听错误，避免回环成功或另一协议族/传输协议成功抹除真实端口冲突
-			if (!t->address.is_loopback()) {
+			// 按 (是否回环, 协议族, socket_type) 精准清除对应通道的监听错误，既不让回环成功抹除公网端口冲突，也不让回环重试后残留旧错
+			{
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_errors.erase({t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)});
+				m_network.listen_errors.erase({t->address.is_loopback(), t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)});
 			}
 			out.push_back(alert_of(AlertKind::ListenSucceeded, *a, std::string()));
 		} else if (lt::alert_cast<lt::socks5_alert>(a)) {
@@ -898,13 +898,13 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			std::lock_guard<std::mutex> net(m_network_mutex);
 			m_network.proxy_error = a->message();
 		} else if (auto* t = lt::alert_cast<lt::listen_failed_alert>(a)) {
-			// 主机未启用 IPv6 协议栈时忽略 IPv6 的 EAFNOSUPPORT / EADDRNOTAVAIL，其余真实绑定错误按协议族与传输类型独立记录
+			// 主机未启用 IPv6 协议栈时忽略 IPv6 的 EAFNOSUPPORT / EADDRNOTAVAIL，其余真实绑定错误按回环、协议族与传输类型独立记录
 			bool const no_ipv6_stack = t->address.is_v6()
 				&& (t->error == boost::system::errc::address_family_not_supported
 					|| t->error == boost::system::errc::address_not_available);
 			if (!no_ipv6_stack) {
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_errors[{t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)}] = a->message();
+				m_network.listen_errors[{t->address.is_loopback(), t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)}] = a->message();
 			}
 			out.push_back(alert_of(AlertKind::ListenFailed, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::portmap_alert>(a)) {

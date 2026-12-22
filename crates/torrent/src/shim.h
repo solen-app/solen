@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <libtorrent/session.hpp>
@@ -129,8 +130,8 @@ private:
 
 	// 取事件时记下的网络状况（见 network()）
 	struct Network {
-		// 按 (是否 IPv6, socket_type) 记录各监听通道的最近失败原因，避免双栈或 TCP/uTP 之间互相抹除
-		std::map<std::pair<bool, std::uint8_t>, std::string> listen_errors;
+		// 按 (是否回环, 是否 IPv6, socket_type) 记录各监听通道的最近失败原因：既防止回环成功抹除公网端口冲突，又确保回环重试成功后清除旧错
+		std::map<std::tuple<bool, bool, std::uint8_t>, std::string> listen_errors;
 		std::uint16_t upnp_tcp_port = 0;
 		std::uint16_t upnp_udp_port = 0;
 		std::optional<lt::port_mapping_t> upnp_tcp_mapping;
