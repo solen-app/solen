@@ -109,6 +109,18 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     }
 }
 
+fn display_codec(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "avc1" | "avc3" => "H.264".to_owned(),
+        "h265" | "hevc" | "hvc1" | "hev1" => "HEVC".to_owned(),
+        "vp9" | "vp09" => "VP9".to_owned(),
+        "av1" | "av01" => "AV1".to_owned(),
+        "aac" => "AAC".to_owned(),
+        "opus" => "Opus".to_owned(),
+        _ => raw.to_uppercase(),
+    }
+}
+
 fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut Vec<Note>) {
     let unknown = tr!("未知", "未知", "Unknown");
     let none_label = tr!("无", "無", "None");
@@ -129,7 +141,7 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
             if let (Some(w), Some(h)) = (width, height) {
                 parts.push(format!("{w}×{h}"));
             }
-            parts.push(codec.to_uppercase());
+            parts.push(display_codec(codec));
             parts.join(" · ")
         }
     };
@@ -148,7 +160,7 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
             language,
             ..
         } => {
-            let mut parts = vec![codec.to_uppercase()];
+            let mut parts = vec![display_codec(codec)];
             if let Some(sr) = sample_rate {
                 parts.push(format!("{} kHz", *sr as f32 / 1000.0));
             }

@@ -275,6 +275,9 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
                 MoreItem::Action(solen_app::Action::EditHeaders),
             );
         }
+        if matches!(offer(row), Some(Offer::Streams(_))) {
+            push_more(&mut scene.acts, MoreItem::FindPlugin);
+        }
         if row.task.can_set_proxy() && !around.plugin_multiplex {
             push_more(&mut scene.acts, MoreItem::EditTaskProxy);
         }

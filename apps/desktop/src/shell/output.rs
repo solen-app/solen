@@ -115,10 +115,13 @@ impl Shell {
             .filter(|p| p.since == row.since)
             .cloned()
             .unwrap_or_else(|| stage::default_picks(row, offer, Some(tasks.settings())));
-        if self.outputs.get(&id).is_some_and(|d| d.picks == picks) {
-            return;
-        }
         if let Some(draft) = self.outputs.get_mut(&id) {
+            let mut prev = draft.picks.clone();
+            prev.more_formats = picks.more_formats;
+            if prev == picks {
+                draft.picks.more_formats = picks.more_formats;
+                return;
+            }
             draft.picks = picks;
         } else {
             let input = cx.new(|cx| {
@@ -362,7 +365,7 @@ impl Shell {
             } else {
                 file_name
             };
-            (!stem.is_empty()).then(|| stem.to_owned())
+            (!stem.is_empty() && stem.len() <= 200).then(|| stem.to_owned())
         });
         let info: Div = match &d.result {
             None => div().child(widgets::note(

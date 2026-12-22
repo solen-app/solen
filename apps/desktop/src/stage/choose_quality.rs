@@ -140,7 +140,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
     };
     let mut scene = choose::waiting(
         Readout {
-            state: tr!("选择清晰度", "選擇解析度", "Select quality").into(),
+            state: tr!("选择画质", "選擇畫質", "Choose quality").into(),
             tone: tone(),
             big: Big::Phrase(chosen_label.clone()),
             line: disc_line,

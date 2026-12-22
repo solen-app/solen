@@ -25,14 +25,15 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
     let current = streams.get(picks.tier);
     let start_detail = current.and_then(picked_detail);
     let tracks = current.and_then(StreamOption::tracks);
+    let is_direct_file = current.is_some_and(|s| s.file().is_some());
     let action = if picks.audio.is_some() {
         tr!("合并音画", "合併影音", "Combine tracks")
-    } else if tracks.is_some_and(|t| t.video_only()) {
+    } else if tracks.is_some_and(|t| t.video_only()) && !is_direct_file {
         tr!("仅保存画面", "僅儲存畫面", "Video only")
     } else if tracks.is_some_and(|t| t.audio_only()) {
         tr!("仅保存音频", "僅儲存音訊", "Audio only")
     } else {
-        tr!("使用所选视频", "使用所選影片", "Use selected video")
+        tr!("选择视频", "選擇影片", "Choose video")
     };
     choose::waiting(
         Readout {
@@ -65,7 +66,6 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
             .filter(|_| streams.iter().all(|s| s.probed.is_err()))
             .into_iter()
             .chain([
-                Act::FindPlugin,
                 Act::OpenPage,
                 DISCARD,
                 Act::Start {
@@ -130,6 +130,12 @@ fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> Strin
                 "Video + separate audio"
             )
             .to_owned(),
+            (Some(_), false) if stream.file().is_some() => tr!(
+                "保存原片 · 无声",
+                "儲存原片 · 無聲",
+                "Save original · Silent"
+            )
+            .to_owned(),
             (Some(_), false) => tr!("仅画面", "僅畫面", "Video only").to_owned(),
             (None, _) if t.single => audio_label(streams, index),
             (None, _) => tr!("多音轨音频", "多音軌音訊", "Multiple audio tracks").to_owned(),
@@ -147,8 +153,12 @@ fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> Strin
                 } else if let Some(master) = &probe.master
                     && master.variants.len() > 1
                 {
-                    parts.push(tr!("可选画质", "可選畫質", "Choose quality").to_owned());
-                    parts.push(quality_count(master.variants.len()));
+                    let count = master.variants.len();
+                    parts.push(tr_format!(
+                        "可选画质 · {count} 档",
+                        "可選畫質 · {count} 檔",
+                        "Choose quality · {count} options"
+                    ));
                 } else if let Some(master) = &probe.master
                     && let [only] = master.variants.as_slice()
                 {
@@ -156,10 +166,6 @@ fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> Strin
                     parts.push(format::variant(only));
                 } else {
                     parts.push(tr!("视频流", "影音串流", "Video stream").to_owned());
-                }
-                let duration = format::probe_duration(probe);
-                if !probe.live && !duration.is_zero() {
-                    parts.push(format::clock(duration));
                 }
             }
             Ok(StreamMedia::File(f)) => match f.tracks {
@@ -329,11 +335,7 @@ fn web_quality(web: &solen_app::Resolved) -> Option<String> {
 }
 
 fn quality_count(tiers: usize) -> String {
-    tr_format!(
-        "{tiers} 档清晰度",
-        "{tiers} 檔解析度",
-        "Quality options · {tiers}"
-    )
+    tr_format!("{tiers} 档画质", "{tiers} 檔畫質", "{tiers} options")
 }
 
 /// 一条流右侧的格式标签（如 `HLS`、`MP4`、`WebM`）。

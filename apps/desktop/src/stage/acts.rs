@@ -10,6 +10,7 @@ use crate::tasks::{Row, main_output};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoreItem {
     Action(Action),
+    FindPlugin,
     EditTaskProxy,
     LocateOutput,
     RecheckOutput,

@@ -510,6 +510,33 @@ fn confirm_start_with_auto_number_never_stops_at_duplicate_ask() {
     assert_eq!(done2.spec.title, "clip 3.mp4");
     assert!(out.join("clip 3.mp4").is_file());
 
+    // 3) Ask 策略下：保留冲突原名直接提交，必须停入 Waiting(Ask::Duplicate) 询问用户
+    let t3 = paste_one(&rt, &service, &server.url("clip.mp4"), &out);
+    rt.block_on(wait_for(&mut events, |e| match e {
+        Event::Stage {
+            id,
+            stage: Some(stage),
+        } if *id == t3.id && matches!(stage.as_ref(), Stage::Asking(Offer::Confirm(_))) => Some(()),
+        _ => None,
+    }));
+    service.choose(t3.id, answer).unwrap();
+    let dup = rt.block_on(wait_for(&mut events, |e| match e {
+        Event::Stage {
+            id,
+            stage: Some(stage),
+        } if *id == t3.id => match stage.as_ref() {
+            Stage::Asking(Offer::Duplicate(offer)) => Some(offer.clone()),
+            _ => None,
+        },
+        _ => None,
+    }));
+    assert_eq!(
+        service.task(t3.id).unwrap().status,
+        Status::Waiting(Ask::Duplicate)
+    );
+    assert_eq!(dup.name, "clip.mp4");
+    assert_eq!(dup.suggested, "clip 4.mp4");
+
     drop(service);
     let _ = std::fs::remove_dir_all(&dir);
 }

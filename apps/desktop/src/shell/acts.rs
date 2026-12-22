@@ -14,12 +14,18 @@ use crate::widgets::{Button, CONTAINER_RADIUS, Kind, Size};
 use crate::{format, theme};
 
 /// 在后台线程中用系统默认程序打开媒体文件并检测立即失败（如 Linux 缺少默认 `video/mp4` 关联应用导致 `xdg-open`
-/// 短时内返回非 0 退出码）。超过短观察窗口仍在运行的进程视为播放器已成功拉起，不阻塞界面。
+/// 短时内返回非 0 退出码）。
+/// - `stderr` 由独立排空线程持续读取至 EOF（仅留前 4 KiB 供错误首行提取，剩余直接丢弃），避免读端关闭引发
+///   SIGPIPE 误杀子播放器，也避免 64 KiB 管道缓冲写满死锁；
+/// - `child.wait()` 始终由独立回收线程完成，杜绝超时返回后残留 `<defunct>` 僵尸进程；
+/// - 1.5s 观察窗口内未退出视为播放器已正常拉起运行，立即返回 `Ok(())` 不阻塞界面；非 0 退出时最多等 150ms
+///   收集已读 stderr，不被孙进程继承管道永久阻塞。
 #[cfg(not(target_os = "windows"))]
 fn launch_media_file_unix(path: &std::path::Path) -> Result<(), String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
 
     let program = if cfg!(target_os = "macos") {
         "open"
@@ -34,33 +40,62 @@ fn launch_media_file_unix(path: &std::path::Path) -> Result<(), String> {
         .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
 
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (eof_tx, eof_rx) = mpsc::channel::<()>();
+    if let Some(mut pipe) = child.stderr.take() {
+        let shared = Arc::clone(&stderr_buf);
+        let _ = std::thread::Builder::new()
+            .name("play-stderr-drain".to_owned())
+            .spawn(move || {
+                const MAX_CAPTURE: usize = 4096;
+                let mut chunk = [0u8; 512];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = shared.lock()
+                                && guard.len() < MAX_CAPTURE
+                            {
+                                let take = n.min(MAX_CAPTURE - guard.len());
+                                guard.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
                 }
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                let detail = stderr.lines().next().unwrap_or("").trim();
-                if detail.is_empty() {
-                    return Err(match status.code() {
-                        Some(code) => format!("{program} exit {code}"),
-                        None => format!("{program} terminated"),
-                    });
-                }
-                return Err(detail.to_owned());
+                let _ = eof_tx.send(());
+            });
+    } else {
+        let _ = eof_tx.send(());
+    }
+
+    let (exit_tx, exit_rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("play-reaper".to_owned())
+        .spawn(move || {
+            let status = child.wait();
+            let _ = exit_tx.send(status);
+        });
+
+    match exit_rx.recv_timeout(Duration::from_millis(1500)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        Ok(Err(error)) => Err(format!("{program}: {error}")),
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => {
+            let _ = eof_rx.recv_timeout(Duration::from_millis(150));
+            let captured = stderr_buf
+                .lock()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let detail = captured.lines().next().unwrap_or("").trim();
+            if detail.is_empty() {
+                Err(match status.code() {
+                    Some(code) => format!("{program} exit {code}"),
+                    None => format!("{program} terminated"),
+                })
+            } else {
+                Err(detail.to_owned())
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(error) => return Err(format!("{program}: {error}")),
         }
     }
 }
@@ -411,6 +446,16 @@ impl Shell {
             MoreItem::Action(action) => {
                 self.action(row, action, Rank::Minor, cx).into_any_element()
             }
+            MoreItem::FindPlugin => Button::new(
+                "more-find-plugin",
+                tr!("查找插件", "尋找外掛", "Find plugin"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.more = None;
+                this.run(id, Act::FindPlugin, window, cx);
+            }))
+            .into_any_element(),
             MoreItem::EditTaskProxy => Button::new(
                 "more-task-proxy",
                 tr!("任务代理…", "任務代理…", "Task proxy…"),

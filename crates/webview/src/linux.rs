@@ -178,7 +178,7 @@ pub(crate) fn forward_mouse_down(
 
 /// 请求 GTK 优先使用深色主题（仅当 GTK 已在主线程初始化时生效）。
 fn prefer_gtk_dark_theme() {
-    use gtk::prelude::SettingsExt as _;
+    use gtk::prelude::GtkSettingsExt as _;
 
     if gtk::is_initialized_main_thread()
         && let Some(settings) = gtk::Settings::default()
@@ -196,12 +196,6 @@ pub fn apply_dark_window_theme(window: &Window) {
     use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as _;
 
-    if !gtk::is_initialized_main_thread() && std::env::var_os("DISPLAY").is_some() {
-        gtk::gdk::set_allowed_backends("x11");
-        let _ = gtk::init();
-    }
-    prefer_gtk_dark_theme();
-
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
@@ -213,6 +207,13 @@ pub fn apply_dark_window_theme(window: &Window) {
         },
         _ => return,
     };
+
+    if !gtk::is_initialized_main_thread() && std::env::var_os("DISPLAY").is_some() {
+        gtk::gdk::set_allowed_backends("x11");
+        let _ = gtk::init();
+    }
+    prefer_gtk_dark_theme();
+
     let Ok((conn, _)) = RustConnection::connect(None) else {
         return;
     };
@@ -225,7 +226,11 @@ pub fn apply_dark_window_theme(window: &Window) {
     let (Ok(variant), Ok(utf8)) = (variant_cookie.reply(), utf8_cookie.reply()) else {
         return;
     };
-    let _ = conn.change_property8(PropMode::REPLACE, xid, variant.atom, utf8.atom, b"dark");
+    if let Ok(cookie) =
+        conn.change_property8(PropMode::REPLACE, xid, variant.atom, utf8.atom, b"dark")
+    {
+        let _ = cookie.check();
+    }
     let _ = conn.flush();
 }
 

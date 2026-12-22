@@ -69,14 +69,14 @@ impl BrowserExtensionSettings {
             &extensions_input,
             window,
             |this: &mut SettingsView, _, event: &InputEvent, _, cx| match event {
-                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                InputEvent::PressEnter { .. } => {
                     this.save_browser_extensions(cx);
                 }
                 InputEvent::Change => {
                     this.browser.extensions_error = None;
                     cx.notify();
                 }
-                InputEvent::Focus => {}
+                InputEvent::Focus | InputEvent::Blur => {}
             },
         );
         let site_input = cx.new(|cx| crate::i18n::input(window, cx, || "docs.google.com"));

@@ -1509,7 +1509,7 @@ impl Tasks {
         cx.notify();
     }
 
-    /// 报告软件渲染静态背景回退：若用户此前在同一软件渲染环境下已关闭过该提示，则不再重复弹出。
+    /// 报告软件渲染静态背景回退：若用户此前在同一软件渲染环境下已关闭过该提示，或当前列表已有同类型通知，则不重复弹出。
     pub fn tell_software_rendering(&mut self, renderer: String, cx: &mut Context<Self>) {
         let marker = self.data_dir.join(DISMISSED_SOFTWARE_RENDERER_FILE);
         if std::fs::read_to_string(&marker)
@@ -1518,12 +1518,26 @@ impl Tasks {
         {
             return;
         }
+        if self
+            .notices
+            .iter()
+            .any(|n| matches!(n.content, NoticeContent::SoftwareRendering { .. }))
+        {
+            return;
+        }
         self.add_notice_content(NoticeContent::SoftwareRendering { renderer }, None);
         cx.notify();
     }
 
-    /// 报告动态背景不可用（结构化正文，支持切语言即时刷新）。
+    /// 报告动态背景不可用（结构化正文，支持切语言即时刷新；同类型通知已存在时不重复追加）。
     pub fn tell_backdrop_unavailable(&mut self, reason: String, cx: &mut Context<Self>) {
+        if self
+            .notices
+            .iter()
+            .any(|n| matches!(n.content, NoticeContent::BackdropUnavailable { .. }))
+        {
+            return;
+        }
         self.add_notice_content(NoticeContent::BackdropUnavailable { reason }, None);
         cx.notify();
     }
