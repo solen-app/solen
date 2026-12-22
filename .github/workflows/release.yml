@@ -411,6 +411,35 @@ jobs:
           pkg_root="manifests/s/Solen/Solen"
           dest="${pkg_root}/${VERSION}"
 
+          # 仅使用 GitHub REST API（search/issues + pulls）读写 microsoft/winget-pkgs PR，
+          # 避免 gh pr 走 GraphQL 触发 read:org 权限要求，保持 WINGET_TOKEN 最小权限 public_repo。
+          list_open_solen_prs() {
+            local numbers num pr_json
+            local prs="[]"
+            numbers=$(
+              GH_TOKEN="$SYNC_TOKEN" gh api -X GET search/issues \
+                -f q='repo:microsoft/winget-pkgs is:pr is:open in:title "Solen.Solen"' \
+                -f per_page=100 \
+                --jq '.items[].number'
+            )
+            while IFS= read -r num; do
+              [ -z "$num" ] && continue
+              pr_json=$(
+                GH_TOKEN="$SYNC_TOKEN" gh api "repos/microsoft/winget-pkgs/pulls/${num}" \
+                  --jq '{
+                    number,
+                    title,
+                    url: .html_url,
+                    headRefName: .head.ref,
+                    headRepository: { name: (.head.repo.name // "") },
+                    headRepositoryOwner: { login: (.head.repo.owner.login // .head.user.login // "") }
+                  }'
+              )
+              prs=$(printf '%s\n' "$prs" | jq -c --argjson pr "$pr_json" '. + [$pr]')
+            done <<< "$numbers"
+            printf '%s\n' "$prs"
+          }
+
           repo_dir="$RUNNER_TEMP/winget-pkgs"
           git clone --depth=1 --branch master --filter=blob:none --sparse https://github.com/microsoft/winget-pkgs.git "$repo_dir"
           cd "$repo_dir"
@@ -426,12 +455,7 @@ jobs:
             fi
             title="New version: Solen.Solen version ${VERSION}"
             existing_url=$(
-              GH_TOKEN="$SYNC_TOKEN" gh pr list \
-                --repo microsoft/winget-pkgs \
-                --state open \
-                --search "Solen.Solen in:title" \
-                --limit 100 \
-                --json title,url,headRepositoryOwner \
+              list_open_solen_prs \
               | jq -r --arg title "$title" --arg owner "$fork_owner" --arg ver "$VERSION" '
                   ($owner | ascii_downcase) as $owner_lc |
                   map(select(
@@ -462,12 +486,12 @@ jobs:
             git -c "http.https://github.com/.extraheader=${auth_header}" push \
               "https://github.com/${WINGET_FORK}.git" "HEAD:refs/heads/${branch}"
             pr_url=$(
-              GH_TOKEN="$SYNC_TOKEN" gh pr create \
-                --repo microsoft/winget-pkgs \
-                --base master \
-                --head "${fork_owner}:${branch}" \
-                --title "$title" \
-                --body "Automated release manifest for Solen v${VERSION}."
+              GH_TOKEN="$SYNC_TOKEN" gh api --method POST "repos/microsoft/winget-pkgs/pulls" \
+                -f base=master \
+                -f head="${fork_owner}:${branch}" \
+                -f title="$title" \
+                -f body="Automated release manifest for Solen v${VERSION}." \
+                --jq .html_url
             )
             echo "已创建 WinGet 版本更新 PR：${pr_url}"
             echo "status=synced" >> "$GITHUB_OUTPUT"
@@ -476,14 +500,7 @@ jobs:
           fi
 
           # 首包尚未合入 master：检索 WINGET_FORK 已打开的首包 PR 原地更新，不存在时新建 New package: PR
-          all_open=$(
-            GH_TOKEN="$SYNC_TOKEN" gh pr list \
-              --repo microsoft/winget-pkgs \
-              --state open \
-              --search "Solen.Solen in:title" \
-              --limit 100 \
-              --json number,title,headRefName,headRepository,headRepositoryOwner,url
-          )
+          all_open=$(list_open_solen_prs)
           fork_prs=$(
             printf '%s\n' "$all_open" | jq -c --arg owner "$fork_owner" --arg repo "$fork_repo" '
               ($owner | ascii_downcase) as $owner_lc |
@@ -532,9 +549,9 @@ jobs:
             fi
             title_updated=false
             if [ "$pr_title" != "$new_title" ]; then
-              GH_TOKEN="$SYNC_TOKEN" gh pr edit "$pr_number" \
-                --repo microsoft/winget-pkgs \
-                --title "$new_title"
+              GH_TOKEN="$SYNC_TOKEN" gh api --method PATCH "repos/microsoft/winget-pkgs/pulls/${pr_number}" \
+                -f title="$new_title" \
+                --jq .html_url >/dev/null
               title_updated=true
             fi
             if [ "$branch_updated" = "true" ] || [ "$title_updated" = "true" ]; then
@@ -572,12 +589,12 @@ jobs:
           git -c "http.https://github.com/.extraheader=${auth_header}" push \
             "https://github.com/${WINGET_FORK}.git" "HEAD:refs/heads/${branch}"
           pr_url=$(
-            GH_TOKEN="$SYNC_TOKEN" gh pr create \
-              --repo microsoft/winget-pkgs \
-              --base master \
-              --head "${fork_owner}:${branch}" \
-              --title "$new_title" \
-              --body "Initial package manifest for Solen v${VERSION}."
+            GH_TOKEN="$SYNC_TOKEN" gh api --method POST "repos/microsoft/winget-pkgs/pulls" \
+              -f base=master \
+              -f head="${fork_owner}:${branch}" \
+              -f title="$new_title" \
+              -f body="Initial package manifest for Solen v${VERSION}." \
+              --jq .html_url
           )
           echo "已创建 WinGet 首包 PR：${pr_url}"
           echo "status=synced" >> "$GITHUB_OUTPUT"
