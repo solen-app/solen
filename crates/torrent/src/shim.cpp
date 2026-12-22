@@ -649,7 +649,18 @@ FilePieceSpan Session::file_piece_span(rust::Str id, std::int32_t file_index) co
 
 bool Session::have_piece(rust::Str id, std::int32_t piece) const {
 	if (piece < 0) return false;
-	return handle(id).have_piece(lt::piece_index_t(piece));
+	lt::torrent_handle const h = handle(id);
+	lt::piece_index_t const pi(piece);
+	if (!h.have_piece(pi)) return false;
+	// libtorrent 的 have_piece 在分片通过哈希校验时即置真，在 pread_disk_io 下其 block 可能仍在内存写暂存区尚未落盘；
+	// 尚未 piece_flushed 的分片仍留在 piece_picker 下载队列中。直接读盘前须确认已移出队列，再复查一次 have_piece
+	// 以排除写盘失败回滚的窗口。仅读取按值拷贝的 piece_index，不解引用会话共享的 block_info 指针。
+	std::vector<lt::partial_piece_info> queue;
+	h.get_download_queue(queue);
+	for (lt::partial_piece_info const& entry : queue) {
+		if (entry.piece_index == pi) return false;
+	}
+	return h.have_piece(pi);
 }
 
 void Session::prioritize_range(
