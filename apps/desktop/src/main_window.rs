@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use crate::clipboard::{ClipboardMonitor, ClipboardPollOutcome, ClipboardSuppression};
 use crate::notifications::{NotificationTarget, NotificationTracker, dispatch_native};
 use crate::pages::Host;
+use crate::player::Player;
 use crate::shell::{By, Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
 use crate::tasks::{Departure, Quit, Tasks, TasksEvent};
 use crate::theme;
@@ -30,12 +31,15 @@ struct MainWindow {
     tasks: Entity<Tasks>,
     /// 服务开内置网页的一端：每次开主窗口时接上它
     pages: Arc<Host>,
+    /// 应用级内置边下边播播放器（不随左栏任务切换或主窗口收进托盘中断）
+    player: Entity<Player>,
     updates: Entity<Updates>,
     clipboard: ClipboardMonitor,
     clipboard_poll: Option<gpui_kit::Task<()>>,
     notify_tx: mpsc::UnboundedSender<NotificationTarget>,
     _notify_rx: gpui_kit::Task<()>,
     _notify_observe: Subscription,
+    _player_quit: Subscription,
     _external_urls_rx: gpui_kit::Task<()>,
     open: Option<(AnyWindowHandle, WeakEntity<Shell>)>,
 }
@@ -152,19 +156,34 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
             cx.update(|cx| handle_external_urls(urls, cx));
         }
     });
-    let notify_observe = cx.observe(&tasks, |tasks_entity, cx| {
+    let player = {
+        let data_dir = tasks.read(cx).data_dir().to_path_buf();
+        let theme = theme::current();
+        let lang = crate::i18n::current();
+        cx.new(|_| Player::new(&data_dir, theme, lang))
+    };
+    let player_for_quit = player.clone();
+    let player_quit = cx.on_app_quit(move |cx| {
+        player_for_quit.update(cx, |p, _| p.shutdown_blocking());
+        async {}
+    });
+    let player_for_observe = player.clone();
+    let notify_observe = cx.observe(&tasks, move |tasks_entity, cx| {
         poll_notifications(&tasks_entity, cx);
+        sync_player_with_tasks(&tasks_entity, &player_for_observe, cx);
     });
     cx.set_global(NotificationState(NotificationTracker::new()));
     cx.set_global(MainWindow {
         tasks,
         pages,
+        player,
         updates,
         clipboard: ClipboardMonitor::new(),
         clipboard_poll: None,
         notify_tx,
         _notify_rx: notify_task,
         _notify_observe: notify_observe,
+        _player_quit: player_quit,
         _external_urls_rx: ext_task,
         open: None,
     });
@@ -200,6 +219,29 @@ fn poll_notifications(tasks_entity: &Entity<Tasks>, cx: &mut App) {
     });
     for notice in notices {
         dispatch_native(notice, tx.clone());
+    }
+}
+
+/// 当任务被移除、进入放弃中/放弃未完成，或经桌面端/控制协议取消勾选了当前播放的 BT 文件导致流令牌被吊销时，优雅关闭内置播放窗。
+fn sync_player_with_tasks(tasks_entity: &Entity<Tasks>, player: &Entity<Player>, cx: &mut App) {
+    let Some(snap) = player.read(cx).snapshot().cloned() else {
+        return;
+    };
+    let invalid = {
+        let tasks_read = tasks_entity.read(cx);
+        match tasks_read.row(snap.task_id) {
+            None => true,
+            Some(row) => {
+                row.discarding
+                    || row.task.status == solen_app::Status::DiscardUnfinished
+                    || !tasks_read
+                        .service()
+                        .is_stream_active(snap.task_id, snap.file_index)
+            }
+        }
+    };
+    if invalid {
+        player.update(cx, |p, cx| p.stop_if_task(snap.task_id, cx));
     }
 }
 
@@ -289,6 +331,12 @@ fn configured(settings: &Settings, cx: &mut App) {
         if let Some((handle, _)) = find(cx) {
             let _ = handle.update(cx, |_, window, _| {
                 solen_webview::apply_dark_window_theme(window);
+            });
+        }
+        if let Some(player) = player(cx) {
+            player.update(cx, |p, _| {
+                p.set_theme(settings.theme);
+                p.set_language(language);
             });
         }
         Tray::appearance_changed(&tasks, cx);
@@ -394,6 +442,11 @@ pub fn updates(cx: &App) -> Option<Entity<Updates>> {
     Some(cx.try_global::<MainWindow>()?.updates.clone())
 }
 
+/// 内置播放器；还没 [`install`] 时为 None。
+pub fn player(cx: &App) -> Option<Entity<Player>> {
+    Some(cx.try_global::<MainWindow>()?.player.clone())
+}
+
 /// 任务状态；还没 [`install`] 时（启动失败）为 None。
 pub fn tasks(cx: &App) -> Option<Entity<Tasks>> {
     Some(cx.try_global::<MainWindow>()?.tasks.clone())
@@ -413,6 +466,7 @@ pub fn show(
 ) -> Option<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
     let tasks = tasks(cx)?;
     let updates = updates(cx)?;
+    let player = player(cx)?;
     let pages = cx.global::<MainWindow>().pages.clone();
     cx.activate(true);
     if let Some((handle, shell)) = find(cx) {
@@ -430,7 +484,7 @@ pub fn show(
     let opened = gpui_kit::open_window(options(cx), cx, |window, cx| {
         #[cfg(target_os = "linux")]
         solen_webview::apply_dark_window_theme(window);
-        cx.new(|cx| Shell::new(tasks, &pages, updates, link, window, cx))
+        cx.new(|cx| Shell::new(tasks, &pages, player, updates, link, window, cx))
     });
     if let Ok((handle, shell)) = &opened {
         let view = shell.downgrade();

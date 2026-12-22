@@ -609,6 +609,7 @@ pub fn settings(settings: &Settings) -> Value {
         "schedule": settings.schedule,
         "aria2Enabled": settings.aria2_enabled,
         "aria2Port": settings.aria2_port,
+        "streamPlayer": settings.stream_player.code(),
     })
 }
 

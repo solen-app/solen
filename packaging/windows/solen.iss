@@ -41,7 +41,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
-CloseApplicationsFilter=solen.exe
+CloseApplicationsFilter=solen.exe,mpv.exe
 RestartApplications=no
 ShowLanguageDialog=no
 LanguageDetectionMethod=uilanguage
@@ -124,6 +124,7 @@ Source: "{#CrtDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CrtDir}\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\apps\desktop\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#RepoRoot}\third_party\player\dist\*"; DestDir: "{app}\player"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\Solen"; Filename: "{app}\solen.exe"; AppUserModelID: "io.github.solen-app.solen"
@@ -774,6 +775,7 @@ begin
   Prefix := AddBackslash(DataDir);
   { 保留用户自行放入 data 的文件和旧版通用的 update 目录。 }
   RemoveDataFolder(Prefix + 'plugins');
+  RemoveDataFolder(Prefix + 'player-run');
   RemoveDataFolder(Prefix + 'webview');
   RemoveDataFolder(Prefix + 'crashes');
   RemoveDataFolder(Prefix + 'logs');

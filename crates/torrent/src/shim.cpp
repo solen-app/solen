@@ -649,7 +649,18 @@ FilePieceSpan Session::file_piece_span(rust::Str id, std::int32_t file_index) co
 
 bool Session::have_piece(rust::Str id, std::int32_t piece) const {
 	if (piece < 0) return false;
-	return handle(id).have_piece(lt::piece_index_t(piece));
+	lt::torrent_handle const h = handle(id);
+	lt::piece_index_t const pi(piece);
+	if (!h.have_piece(pi)) return false;
+	// libtorrent 的 have_piece 在分片通过哈希校验时即置真，在 pread_disk_io 下其 block 可能仍在内存写暂存区尚未落盘；
+	// 尚未 piece_flushed 的分片仍留在 piece_picker 下载队列中。直接读盘前须确认已移出队列，再复查一次 have_piece
+	// 以排除写盘失败回滚的窗口。仅读取按值拷贝的 piece_index，不解引用会话共享的 block_info 指针。
+	std::vector<lt::partial_piece_info> queue;
+	h.get_download_queue(queue);
+	for (lt::partial_piece_info const& entry : queue) {
+		if (entry.piece_index == pi) return false;
+	}
+	return h.have_piece(pi);
 }
 
 void Session::prioritize_range(
@@ -886,10 +897,10 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			mark_lost();
 			out.push_back(alert_of(AlertKind::AlertsDropped, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::listen_succeeded_alert>(a)) {
-			// 仅按 (协议族, socket_type) 清除对应通道的监听错误，避免回环成功或另一协议族/传输协议成功抹除真实端口冲突
-			if (!t->address.is_loopback()) {
+			// 按 (是否回环, 协议族, socket_type) 精准清除对应通道的监听错误，既不让回环成功抹除公网端口冲突，也不让回环重试后残留旧错
+			{
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_errors.erase({t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)});
+				m_network.listen_errors.erase({t->address.is_loopback(), t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)});
 			}
 			out.push_back(alert_of(AlertKind::ListenSucceeded, *a, std::string()));
 		} else if (lt::alert_cast<lt::socks5_alert>(a)) {
@@ -898,13 +909,13 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			std::lock_guard<std::mutex> net(m_network_mutex);
 			m_network.proxy_error = a->message();
 		} else if (auto* t = lt::alert_cast<lt::listen_failed_alert>(a)) {
-			// 主机未启用 IPv6 协议栈时忽略 IPv6 的 EAFNOSUPPORT / EADDRNOTAVAIL，其余真实绑定错误按协议族与传输类型独立记录
+			// 主机未启用 IPv6 协议栈时忽略 IPv6 的 EAFNOSUPPORT / EADDRNOTAVAIL，其余真实绑定错误按回环、协议族与传输类型独立记录
 			bool const no_ipv6_stack = t->address.is_v6()
 				&& (t->error == boost::system::errc::address_family_not_supported
 					|| t->error == boost::system::errc::address_not_available);
 			if (!no_ipv6_stack) {
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_errors[{t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)}] = a->message();
+				m_network.listen_errors[{t->address.is_loopback(), t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)}] = a->message();
 			}
 			out.push_back(alert_of(AlertKind::ListenFailed, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::portmap_alert>(a)) {

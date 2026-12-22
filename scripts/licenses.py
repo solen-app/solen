@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, NoReturn
 
+from player import MPV_RELEASE_TAG, MPV_VERSION
 from runtime import PYTHON_RELEASE, PYTHON_VERSION, QUICKJS_VERSION
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -85,7 +86,7 @@ LICENSE_MARKS = {
     "CC0-1.0": Marks(("cc0 1.0 universal", "statement of purpose")),
     "GPL-2.0-only": Marks(
         ("gnu general public license", "version 2, june 1991"),
-        ("lesser general public license", "library general public license"),
+        ("gnu lesser general public license version", "gnu library general public license version"),
     ),
     "ISC": Marks(
         (
@@ -450,10 +451,18 @@ Solen 桌面应用静态链接或随带了以下软件：
 
 10. Microsoft Visual C++ 可再发行运行库（仅 Windows 安装包与便携版随带 `vcruntime140.dll`、`vcruntime140_1.dll` 与
     `msvcp140.dll`，© Microsoft Corporation），按 Microsoft Visual Studio 可再发行代码条款随应用本地分发，未作修改。
+
+11. mpv {MPV_VERSION}（https://mpv.io，官方发布见
+    https://github.com/mpv-player/mpv/releases/tag/{MPV_RELEASE_TAG}），按 GNU General Public License Version 2
+    或更高版本（及部分组件 GNU Lesser General Public License Version 2.1 或更高版本）授权，版权声明与许可证全文见
+    mpv-LICENSES.txt。macOS 与 Windows 安装包/便携版随带上游官方发布的未修改独立可执行子进程，Linux .deb 软件包声明依赖
+    系统发行版提供的 `mpv` 包；Solen 主程序不链接 libmpv，仅通过本机 IPC 协议控制该独立播放子进程。完整对应源码与上游
+    构建清单可从上述官方发布页获取。
 """
 
 
 RUNTIME_LICENSES = ROOT / "third_party/runtime/licenses"
+PLAYER_LICENSES = ROOT / "third_party/player/licenses"
 # 随带的 Python 静态链入或随带的库（裁掉 Tcl/Tk 与 _dbm 之后，按 python-build-standalone 三个发布平台的 PYTHON.json
 # 合计）与 third_party/runtime/licenses/ 里它的许可证文件（python-<名字>.txt）
 PYTHON_LIBRARIES = (
@@ -507,6 +516,22 @@ def quickjs_licenses() -> str:
     )
 
 
+def mpv_licenses() -> str:
+    """mpv-LICENSES.txt：随 Solen 分发的独立播放子进程 mpv 的版权声明与 GPL/LGPL 许可证全文。"""
+    parts = (
+        ("mpv Copyright", "Copyright"),
+        ("GNU General Public License Version 2（LICENSE.GPL）", "LICENSE.GPL"),
+        ("GNU Lesser General Public License Version 2.1（LICENSE.LGPL）", "LICENSE.LGPL"),
+    )
+    body = "\n".join(
+        f"{RULE}\n{label}\n{RULE}\n\n{read_text(PLAYER_LICENSES / filename).strip()}\n" for label, filename in parts
+    )
+    return (
+        f"随 Solen 分发的独立播放器内核 mpv {MPV_VERSION} 的版权声明与许可证全文。由 scripts/licenses.py 生成。\n\n"
+        + body
+    )
+
+
 def found_crates(root: str) -> tuple[list[Crate], str]:
     """`root` 在各发布平台上依赖的 crate（合计）。"""
     names: set[tuple[str, str]] = set()
@@ -534,6 +559,7 @@ def main() -> int:
         out / "Boost-LICENSE_1_0.txt": read_text(LIBTORRENT_LICENSES / "Boost-LICENSE_1_0.txt"),
         out / "Python-LICENSES.txt": python_licenses(),
         out / "QuickJS-NG-LICENSES.txt": quickjs_licenses(),
+        out / "mpv-LICENSES.txt": mpv_licenses(),
     }
     stale: list[Path] = []
     for path, content in expected.items():

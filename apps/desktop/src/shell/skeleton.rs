@@ -379,6 +379,10 @@ impl Shell {
         if editing {
             content.push(self.output_editor(id, cx).into_any_element());
         }
+        let playing_this_task = self.player.read(cx).is_playing(id);
+        if playing_this_task && let Some(section) = self.stream_play_section(row, cx) {
+            content.push(section.into_any_element());
+        }
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble).into_any_element());
         }
@@ -458,7 +462,7 @@ impl Shell {
         if let Some(section) = self.torrent_controls_section(row, cx) {
             content.push(section.into_any_element());
         }
-        if let Some(section) = self.stream_play_section(row, cx) {
+        if !playing_this_task && let Some(section) = self.stream_play_section(row, cx) {
             content.push(section.into_any_element());
         }
         if diagnose && let Some(section) = self.diagnosis_section(row, cx) {
@@ -1587,6 +1591,7 @@ impl Shell {
             return;
         }
         let wanted = panel.wanted.clone();
+        let wanted_for_player = wanted.clone();
         panel.applying = true;
         panel.error = None;
         let handle = self.tasks.read(cx).service().set_torrent_files(id, wanted);
@@ -1604,6 +1609,9 @@ impl Shell {
                     match result {
                         Ok(()) => {
                             this.torrent_files = None;
+                            this.player.update(cx, |p, cx| {
+                                p.stop_if_torrent_unwanted(id, &wanted_for_player, cx);
+                            });
                         }
                         Err(msg) => {
                             panel.error = Some(msg);
@@ -1616,7 +1624,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// 顺序 BT 视频与直链大视频的本地 HTTP Range 边下边播入口。
+    /// 顺序 BT 视频与直链大视频的本地 HTTP Range 边下边播入口与内置播放器实时联动控制条。
     pub(super) fn stream_play_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
         let supported = match &row.task.spec.kind {
             solen_app::Kind::Torrent(_) => {
@@ -1638,22 +1646,177 @@ impl Shell {
             return None;
         }
         let id = row.task.id;
+        let playing_this = self
+            .player
+            .read(cx)
+            .snapshot()
+            .filter(|snap| snap.task_id == id)
+            .cloned();
         let feedback = self
             .stream_feedback
             .as_ref()
             .filter(|(tid, _)| *tid == id)
             .map(|(_, res)| match res {
-                Ok(url) => widgets::note(
-                    tr_format!(
-                        "本机流地址已复制：{url}",
-                        "本機串流位址已複製：{url}",
-                        "Local stream URL copied · {url}"
-                    ),
-                    false,
-                )
-                .into_any_element(),
+                Ok(note) => widgets::note(note.clone(), false).into_any_element(),
                 Err(msg) => widgets::error_text(msg.clone()).into_any_element(),
             });
+
+        if let Some(snap) = playing_this {
+            let status_label = if snap.buffering && !snap.paused {
+                tr!("正在缓冲", "正在緩衝", "Buffering")
+            } else if snap.paused {
+                tr!("已暂停", "已暫停", "Paused")
+            } else {
+                tr!("正在播放", "正在播放", "Playing")
+            };
+            let time_text = match (snap.position_secs, snap.duration_secs) {
+                (Some(pos), Some(dur)) if dur > 0.0 => {
+                    format!("{} / {}", format_player_secs(pos), format_player_secs(dur))
+                }
+                (Some(pos), _) => format_player_secs(pos),
+                _ => "00:00".to_owned(),
+            };
+            let pause_label = if snap.paused {
+                tr!("继续", "繼續", "Resume")
+            } else {
+                tr!("暂停", "暫停", "Pause")
+            };
+            let ontop_label = if snap.ontop {
+                tr!("取消置顶", "取消置頂", "Unpin")
+            } else {
+                tr!("置顶小窗", "置頂小窗", "Pin on top")
+            };
+            let card =
+                widgets::lit(
+                    div()
+                        .w_full()
+                        .px(px(14.))
+                        .py(px(12.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.)),
+                    Toward::Left,
+                    theme::accent(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(
+                                    if snap.paused {
+                                        theme::ink_3()
+                                    } else {
+                                        theme::accent()
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::ink())
+                                        .child(status_label),
+                                )
+                                .when(snap.ontop, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(theme::alpha(theme::accent(), 0.16))
+                                            .text_size(px(11.))
+                                            .text_color(theme::accent())
+                                            .child(tr!("置顶", "置頂", "Pinned")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(widgets::MONO)
+                                .text_size(px(12.5))
+                                .text_color(theme::ink_2())
+                                .child(time_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(
+                                "stream-focus",
+                                tr!("聚焦播放窗", "聚焦播放視窗", "Focus player"),
+                                Kind::Primary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.player.update(cx, |p, _| p.focus_window());
+                            })),
+                        )
+                        .child(
+                            Button::new("stream-pause", pause_label, Kind::Secondary)
+                                .size(Size::Small)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.player.update(cx, |p, _| p.toggle_pause());
+                                })),
+                        )
+                        .child(
+                            Button::new("stream-ontop", ontop_label, Kind::Secondary)
+                                .size(Size::Small)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.player.update(cx, |p, _| p.toggle_ontop());
+                                })),
+                        )
+                        .child(
+                            Button::new(
+                                "stream-stop",
+                                tr!("停止播放", "停止播放", "Stop"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.player.update(cx, |p, cx| p.stop(cx));
+                            })),
+                        )
+                        .child(
+                            Button::new(
+                                "stream-copy",
+                                tr!("复制本机流地址", "複製本機串流位址", "Copy stream URL"),
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_stream_url(id, false, cx);
+                                },
+                            )),
+                        ),
+                );
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(widgets::caption(tr!(
+                        "边下边播",
+                        "邊下邊播",
+                        "Stream while downloading"
+                    )))
+                    .child(card)
+                    .children(feedback),
+            );
+        }
+
         Some(
             div()
                 .flex()
@@ -1705,11 +1868,56 @@ impl Shell {
     fn open_stream_url(&mut self, id: TaskId, launch_player: bool, cx: &mut Context<Self>) {
         match self.tasks.read(cx).service().stream_url(id, None) {
             Ok(target) => {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(target.url.clone()));
-                if launch_player {
-                    cx.open_url(&target.url);
+                if !launch_player {
+                    crate::clipboard::write_text(target.url.clone(), cx);
+                    self.stream_feedback = Some((
+                        id,
+                        Ok(tr_format!(
+                            "本机流地址已复制：{}",
+                            "本機串流位址已複製：{}",
+                            "Local stream URL copied · {}",
+                            target.url
+                        )),
+                    ));
+                } else {
+                    let (mode, title) = {
+                        let tasks = self.tasks.read(cx);
+                        let mode = tasks.settings().stream_player;
+                        let title = tasks
+                            .row(id)
+                            .map(|r| r.task.spec.title.clone())
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| target.filename.clone());
+                        (mode, title)
+                    };
+                    let req = crate::player::PlayRequest {
+                        task_id: id,
+                        file_index: target.file_index,
+                        title,
+                        stream_url: target.url,
+                        mode,
+                        theme: theme::current(),
+                        language: crate::i18n::current(),
+                    };
+                    match self.player.update(cx, |p, cx| p.play_stream(req, cx)) {
+                        Ok(Some(external_name)) => {
+                            self.stream_feedback = Some((
+                                id,
+                                Ok(tr_format!(
+                                    "已通过 {external_name} 打开边下边播",
+                                    "已透過 {external_name} 開啟邊下邊播",
+                                    "Opened stream in {external_name}"
+                                )),
+                            ));
+                        }
+                        Ok(None) => {
+                            self.stream_feedback = None;
+                        }
+                        Err(err) => {
+                            self.stream_feedback = Some((id, Err(err)));
+                        }
+                    }
                 }
-                self.stream_feedback = Some((id, Ok(target.url)));
             }
             Err(error) => {
                 self.stream_feedback = Some((id, Err(crate::i18n::error(&error))));
@@ -2112,6 +2320,22 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
                 .truncate()
                 .child(subtitle),
         )
+}
+
+/// 将播放器秒数格式化为 `MM:SS` 或 `HH:MM:SS`。
+fn format_player_secs(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "00:00".to_owned();
+    }
+    let total = secs.round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 #[cfg(test)]

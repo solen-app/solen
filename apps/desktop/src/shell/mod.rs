@@ -55,6 +55,7 @@ use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
 use crate::main_window::clipboard_monitor;
 use crate::pages::{Host, Pages};
+use crate::player::Player;
 use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
@@ -142,6 +143,8 @@ pub struct Shell {
     tasks: Entity<Tasks>,
     /// 为任务开着的内置网页
     pages: Entity<Pages>,
+    /// 应用级内置边下边播播放器（全局持有，切任务不中断）
+    player: Entity<Player>,
     in_tray: bool,
     /// 更新：顶栏有新版本时提示，设置页里装
     updates: Entity<Updates>,
@@ -237,12 +240,14 @@ impl Shell {
     pub fn new(
         tasks: Entity<Tasks>,
         pages: &Arc<Host>,
+        player: Entity<Player>,
         updates: Entity<Updates>,
         link: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let updated = cx.observe(&updates, |_, _, cx| cx.notify());
+        let played = cx.observe(&player, |_, _, cx| cx.notify());
         let pages = cx.new(|cx| Pages::new(pages, &tasks, window, cx));
         let paged = cx.observe(&pages, |_, _, cx| cx.notify());
         let paste = cx.new(|cx| PasteBar::new(tasks.clone(), window, cx));
@@ -345,6 +350,7 @@ impl Shell {
         let mut shell = Shell {
             tasks,
             pages,
+            player,
             in_tray: false,
             updates,
             list,
@@ -409,6 +415,7 @@ impl Shell {
                     focus_lost,
                     released,
                     updated,
+                    played,
                     paged,
                 ];
                 // macOS 通过应用切换器取消隐藏时，不一定经过程序坞的重新打开回调。

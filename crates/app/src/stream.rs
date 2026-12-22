@@ -65,6 +65,8 @@ pub struct StreamTarget {
     pub total_bytes: u64,
     /// 安全处理后的媒体文件名（保留扩展名供播放器识别容器）
     pub filename: String,
+    /// BT 任务中对应的文件序号；直链单文件任务为 `None`
+    pub file_index: Option<i32>,
 }
 
 /// 边下边播底层数据源描述。
@@ -185,6 +187,7 @@ impl StreamServer {
             mime,
             total_bytes,
             filename: safe_name,
+            file_index,
         })
     }
 
@@ -211,6 +214,14 @@ impl StreamServer {
         streams.retain(|s| {
             s.task_id != task_id || s.file_index.is_none_or(|idx| wanted.contains(&idx))
         });
+    }
+
+    /// 判断指定 `(task_id, file_index)` 是否仍有有效且未取消的流媒体令牌。
+    pub(crate) fn is_active(&self, task_id: TaskId, file_index: Option<i32>) -> bool {
+        let streams = lock(&self.streams);
+        streams
+            .iter()
+            .any(|s| s.task_id == task_id && s.file_index == file_index && !s.cancel.is_cancelled())
     }
 
     /// 停止本地流媒体监听并清空全部令牌。

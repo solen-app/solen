@@ -2333,6 +2333,12 @@ impl Handle {
         }
     }
 
+    /// 检查指定任务（及 BT 文件序号）的本地边下边播流令牌是否仍然有效。
+    /// 任务被移除、放弃或 BT 对应文件被取消勾选后立即返回 `false`。
+    pub fn is_stream_active(&self, id: TaskId, file_index: Option<i32>) -> bool {
+        self.shared.stream.is_active(id, file_index)
+    }
+
     /// 手动刷新正在下载或做种的 BT 任务的节点（严格遵守 tracker `min_interval`，私有种子不触达 DHT / LSD）。
     pub fn reannounce_torrent(&self, id: TaskId) -> Result<(), Error> {
         let spec = {

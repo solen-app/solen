@@ -7471,6 +7471,7 @@ dependencies = [
  "dirs 7.0.0",
  "embed-resource",
  "fs4",
+ "getrandom 0.4.3",
  "gpui-kit",
  "hs-m3u8-core",
  "image",

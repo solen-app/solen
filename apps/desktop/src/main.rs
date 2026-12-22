@@ -19,6 +19,7 @@ mod main_window;
 mod native_messaging;
 mod notifications;
 mod pages;
+mod player;
 mod plugin_ui;
 mod plugins;
 mod power;

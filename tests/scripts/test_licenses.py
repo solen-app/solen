@@ -46,6 +46,8 @@ def read(path: str) -> str:
         ("MIT", "LICENSE"),
         ("Apache-2.0", "crates/webview/LICENSE-APACHE"),
         ("LGPL-2.1-or-later", "third_party/ffmpeg/LGPL-2.1.txt"),
+        ("GPL-2.0-only", "third_party/player/licenses/LICENSE.GPL"),
+        ("LGPL-2.1-or-later", "third_party/player/licenses/LICENSE.LGPL"),
         ("Unicode-DFS-2016", "tests/fixtures/Unicode-DFS-2016.txt"),
     ],
 )

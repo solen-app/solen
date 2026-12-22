@@ -20,7 +20,8 @@ use crate::web::Container;
 use crate::{
     AccountWait, Ask, CloudFile, CloudProvider, CloudSpec, DuplicatePolicy, Error, Expected,
     Failure, FailureKind, FileSpec, Finished, HlsSpec, Kind, OutputSpec, PendingSpec, Seeding,
-    Settings, Status, Task, TaskId, TaskSpec, Theme, TorrentSpec, WebSpec, naming,
+    Settings, Status, StreamPlayerMode, Task, TaskId, TaskSpec, Theme, TorrentSpec, WebSpec,
+    naming,
 };
 use solen_cloud::pikpak::Account;
 use solen_plugin::{FormatKey, Permission, Track};
@@ -30,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 34] = [
+const MIGRATIONS: [Migration; 35] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -65,7 +66,17 @@ const MIGRATIONS: [Migration; 34] = [
     add_download_schedule_and_task_scheduled_at,
     add_aria2_rpc_settings,
     add_torrent_sequential_and_first_last,
+    add_stream_player_mode,
 ];
+
+/// 第 35 版：设置新增边下边播播放器偏好（`builtin` / `external`，默认 `builtin`）。
+fn add_stream_player_mode(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN stream_player TEXT NOT NULL DEFAULT 'builtin'
+            CHECK (stream_player IN ('builtin', 'external'));",
+    )?;
+    Ok(())
+}
 
 /// 第 34 版：BT 任务新增顺序下载与首尾块优先开关列。
 fn add_torrent_sequential_and_first_last(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -4708,13 +4719,14 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         schedule: Option<String>,
         aria2_enabled: bool,
         aria2_port: Option<u16>,
+        stream_player: String,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                 torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
-                clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port
+                clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port, stream_player
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -4749,6 +4761,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 schedule: row.get(27)?,
                 aria2_enabled: row.get(28)?,
                 aria2_port: row.get(29)?,
+                stream_player: row.get(30)?,
             })
         },
     )?;
@@ -4783,6 +4796,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         schedule,
         aria2_enabled,
         aria2_port,
+        stream_player,
     } = row;
     let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
@@ -4902,6 +4916,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 parsed
             }
         },
+        stream_player: StreamPlayerMode::parse(&stream_player)
+            .ok_or_else(|| Error::Corrupt("设置里的边下边播播放器".to_owned()))?,
     })
 }
 
@@ -4990,6 +5006,15 @@ pub fn set_schedule(tx: &Transaction<'_>, schedule: &crate::DownloadSchedule) ->
     tx.execute(
         "UPDATE settings SET schedule = ?1 WHERE id = 1",
         params![encoded],
+    )?;
+    Ok(())
+}
+
+/// 记下边下边播使用的播放器偏好。
+pub fn set_stream_player(tx: &Transaction<'_>, mode: StreamPlayerMode) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET stream_player = ?1 WHERE id = 1",
+        [mode.code()],
     )?;
     Ok(())
 }

@@ -636,7 +636,7 @@ impl Session {
         Ok(self.inner().file_piece_span(id.as_str(), file_index)?)
     }
 
-    /// 查指定分片是否已校验通过。
+    /// 查指定分片是否已校验通过并完成落盘（可直接从磁盘读取，不会读到未刷盘的稀疏空洞）。
     pub fn have_piece(&self, id: &TorrentId, piece: i32) -> Result<bool, Error> {
         Ok(self.inner().have_piece(id.as_str(), piece)?)
     }
