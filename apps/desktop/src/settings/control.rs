@@ -268,7 +268,7 @@ impl SettingsView {
                             "aria2-off",
                             tr!("关闭", "關閉", "Off"),
                             !aria2_on,
-                            Toward::Left,
+                            Toward::Right,
                             cx.listener(|this, _, _, cx| {
                                 this.change_control(
                                     Line::Aria2,
@@ -281,7 +281,7 @@ impl SettingsView {
                             "aria2-on",
                             tr!("开启", "開啟", "On"),
                             aria2_on,
-                            Toward::Left,
+                            Toward::Right,
                             cx.listener(|this, _, _, cx| {
                                 this.change_control(
                                     Line::Aria2,

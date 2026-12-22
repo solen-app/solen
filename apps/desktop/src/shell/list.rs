@@ -22,7 +22,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 /// 一行的高。
 const ROW_HEIGHT: f32 = 58.;
 /// 相邻两行的间距。
-const ROW_GAP: f32 = 2.;
+const ROW_GAP: f32 = 5.;
 /// 行首小环的边长与环宽。
 const MARK: f32 = 30.;
 const MARK_WIDTH: f32 = 3.;
@@ -640,16 +640,17 @@ impl TaskList {
             let empty_store = tasks.rows().is_empty() && tasks.batches().is_empty();
             let q = self.search.trim().to_lowercase();
             let entries = arrange_all(tasks.rows(), tasks.batches(), self.kind_filter, &q);
-            let preparing = tasks
-                .rows()
-                .iter()
-                .any(|row| row.task.status == Status::Preparing)
-                || tasks.batches().iter().any(|b| {
-                    b.phase == BatchPhase::Previewing
-                        && b.items
-                            .iter()
-                            .any(|i| matches!(i.probe_state, BatchProbeState::Probing))
-                });
+            let preparing = tasks.rows().iter().any(|row| {
+                row.task.status == Status::Preparing
+                    || (row.task.status == Status::Running
+                        && !row.recording()
+                        && row.progress_share().is_none_or(|p| p <= 0.002))
+            }) || tasks.batches().iter().any(|b| {
+                b.phase == BatchPhase::Previewing
+                    && b.items
+                        .iter()
+                        .any(|i| matches!(i.probe_state, BatchProbeState::Probing))
+            });
             let keep_folded = match self.selected {
                 Some(SelectedItem::Task(tid)) => {
                     tasks.row(tid).is_some_and(|r| r.task.batch_id.is_some())
@@ -868,8 +869,9 @@ impl TaskList {
         let item = if selected {
             widgets::lit(item, Toward::Right, color)
         } else {
-            item.border_1()
-                .border_color(gpui_kit::transparent_black())
+            item.bg(theme::alpha(theme::ink(), 0.018))
+                .border_1()
+                .border_color(theme::alpha(theme::ink(), 0.045))
                 .hover(|s| s.bg(theme::wash()))
         };
         let right = match look.right {
@@ -1002,42 +1004,129 @@ impl TaskList {
         } else {
             item
         };
-        // 单光源受光液面进度（docs/design/0.7.8-light-touch.md）：
-        // 进行中任务铺底层漫射渐变 + 1px 速度感应前沿切线（无外发光）；暂停态退暗静态停驻；
-        // 失败/待处理态取消推进切线，在未选中时仅在朝圆盘右侧保留克制 warn 边线。
+        // 单光源受光液面与贴底精工光刃（docs/design/ui-craft-proposal.md P0-1）：
+        // - 已知进度：底层极淡潮汐漫射（无全行高竖直切线，避免 85–95% 穿字与低进度劈环）+ 贴底 2px 速度感应光刃；
+        // - 未知总大小（流媒体）：底层极淡微光 + 贴底 2px 槽内定向柔光梭巡航，语义彻底区分于确定进度；
+        // - 暂停态退暗静态底刃；失败/待处理态在未选中时仅于朝圆盘右侧保留 2px 克制 warn 边线。
         let liquid_overlay: Option<AnyElement> = match &row.task.status {
             Status::Running if !row.recording() => {
+                let speed_bps = row.rate.bytes_per_second(self.tasks.read(cx).rate_at());
+                let speed_factor =
+                    ((speed_bps / (100.0 * 1024.0)).max(1.0).log10() / 3.0).clamp(0.0, 1.0) as f32;
                 let p = row.progress_share().unwrap_or(0.).clamp(0.0, 1.0);
                 if p > 0.002 {
-                    let speed_bps = row.rate.bytes_per_second(self.tasks.read(cx).rate_at());
-                    let speed_factor = ((speed_bps / (100.0 * 1024.0)).max(1.0).log10() / 3.0)
-                        .clamp(0.0, 1.0) as f32;
-                    let edge_alpha = 0.45 + speed_factor * 0.43;
+                    let tip_alpha = 0.56 + speed_factor * 0.38;
                     Some(
                         div()
                             .absolute()
                             .top_0()
                             .left_0()
-                            .bottom_0()
-                            .w(relative(p))
-                            .bg(linear_gradient(
-                                90.,
-                                linear_color_stop(theme::alpha(theme::accent(), 0.03), 0.),
-                                linear_color_stop(theme::alpha(theme::accent(), 0.11), 1.),
-                            ))
+                            .size_full()
                             .child(
                                 div()
                                     .absolute()
                                     .top_0()
+                                    .left_0()
+                                    .bottom_0()
+                                    .w(relative(p))
+                                    .bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(theme::alpha(theme::accent(), 0.085), 0.),
+                                        linear_color_stop(gpui_kit::transparent_black(), 1.),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
                                     .right_0()
                                     .bottom_0()
-                                    .w(px(1.))
-                                    .bg(theme::alpha(theme::core(), edge_alpha)),
+                                    .h(px(2.))
+                                    .bg(theme::alpha(theme::ink(), 0.06))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .h_full()
+                                            .w(relative(p))
+                                            .bg(linear_gradient(
+                                                90.,
+                                                linear_color_stop(
+                                                    theme::alpha(theme::accent(), 0.42),
+                                                    0.,
+                                                ),
+                                                linear_color_stop(
+                                                    theme::alpha(theme::accent(), 0.90),
+                                                    1.,
+                                                ),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .w(px(24.))
+                                                    .bg(linear_gradient(
+                                                        90.,
+                                                        linear_color_stop(
+                                                            theme::alpha(theme::core(), 0.0),
+                                                            0.,
+                                                        ),
+                                                        linear_color_stop(
+                                                            theme::alpha(theme::core(), tip_alpha),
+                                                            1.,
+                                                        ),
+                                                    )),
+                                            ),
+                                    ),
                             )
                             .into_any_element(),
                     )
                 } else {
-                    None
+                    let shuttle_w = 0.32_f32;
+                    let head = ((spin * 0.72).rem_euclid(1.0) * (1.0 + shuttle_w))
+                        .clamp(0.0, 1.0 + shuttle_w);
+                    let left = (head - shuttle_w).max(0.0);
+                    let right = head.min(1.0);
+                    let vis_w = (right - left).max(0.0);
+                    let peak = 0.56 + speed_factor * 0.36;
+                    Some(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .bg(theme::alpha(theme::accent(), 0.03))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(2.))
+                                    .bg(theme::alpha(theme::ink(), 0.06))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(relative(left))
+                                            .w(relative(vis_w))
+                                            .bg(linear_gradient(
+                                                90.,
+                                                linear_color_stop(
+                                                    theme::alpha(theme::accent(), 0.0),
+                                                    0.,
+                                                ),
+                                                linear_color_stop(
+                                                    theme::alpha(theme::core(), peak),
+                                                    1.,
+                                                ),
+                                            )),
+                                    ),
+                            )
+                            .into_any_element(),
+                    )
                 }
             }
             Status::Paused => {
@@ -1048,17 +1137,34 @@ impl TaskList {
                             .absolute()
                             .top_0()
                             .left_0()
-                            .bottom_0()
-                            .w(relative(p))
-                            .bg(theme::alpha(theme::accent(), 0.04))
+                            .size_full()
                             .child(
                                 div()
                                     .absolute()
                                     .top_0()
+                                    .left_0()
+                                    .bottom_0()
+                                    .w(relative(p))
+                                    .bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(theme::alpha(theme::accent(), 0.035), 0.),
+                                        linear_color_stop(gpui_kit::transparent_black(), 1.),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
                                     .right_0()
                                     .bottom_0()
-                                    .w(px(1.))
-                                    .bg(theme::alpha(theme::ink(), 0.22)),
+                                    .h(px(2.))
+                                    .bg(theme::alpha(theme::ink(), 0.05))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(p))
+                                            .bg(theme::alpha(theme::ink(), 0.24)),
+                                    ),
                             )
                             .into_any_element(),
                     )
@@ -1069,11 +1175,12 @@ impl TaskList {
             Status::Failed(_) | Status::Waiting(_) if !selected => Some(
                 div()
                     .absolute()
-                    .top_0()
+                    .top(px(8.))
                     .right_0()
-                    .bottom_0()
-                    .w(px(1.))
-                    .bg(theme::alpha(theme::warn(), 0.55))
+                    .bottom(px(8.))
+                    .w(px(2.))
+                    .rounded_full()
+                    .bg(theme::alpha(theme::warn(), 0.80))
                     .into_any_element(),
             ),
             _ => None,
@@ -1081,8 +1188,9 @@ impl TaskList {
         let item = if selected {
             widgets::lit(item, Toward::Right, color)
         } else {
-            item.border_1()
-                .border_color(gpui_kit::transparent_black())
+            item.bg(theme::alpha(theme::ink(), 0.018))
+                .border_1()
+                .border_color(theme::alpha(theme::ink(), 0.045))
                 .hover(|s| s.bg(theme::wash()))
         };
         let item = if let Some(overlay) = liquid_overlay {
@@ -1215,6 +1323,7 @@ impl TaskList {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         div()
+            .w_full()
             .flex()
             .items_center()
             .justify_between()
@@ -1243,13 +1352,16 @@ impl TaskList {
             .children((group == Group::Queued).then(|| {
                 div()
                     .id("queue-concurrent-btn")
-                    .px(px(6.))
+                    .px(px(8.))
                     .py(px(2.))
                     .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme::rule())
+                    .bg(theme::wash())
                     .text_size(px(11.))
-                    .text_color(theme::ink_3())
+                    .text_color(theme::ink_2())
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::OpenConcurrency)))
                     .child(tr_format!(
                         "同时 {max_concurrent} 个 ▾",
@@ -1573,8 +1685,10 @@ enum Mark {
     Progress(f32, Hsla),
     /// 直播录制：直播色圈加实心点
     Live,
-    /// 整圈：完成为灰，做种为 `deep`
+    /// 整圈：做种为 `deep`
     Full(Hsla),
+    /// 已完成：低饱和主色微勾环
+    Done,
     /// 批次预览等你确认：两道同心警告虚线环加圆点（稿 B1 `M.batchNeed`）
     BatchNeed,
     /// 批次已开始：外层细环 + 内层进度环（稿 B2 / B3 `M.batch`）
@@ -2036,7 +2150,7 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Opti
             }
         }
         Status::Done => Look {
-            mark: Mark::Full(theme::alpha(theme::ink(), 0.34)),
+            mark: Mark::Done,
             detail: row.task.result.as_ref().map_or_else(
                 || row.file_name.clone(),
                 |result| finished_text(&row.task.spec, result),
@@ -2357,14 +2471,27 @@ fn mark(mark: Mark, spin: f32) -> impl IntoElement {
             .rounded_full()
             .border(px(1.5))
             .border_dashed()
-            .border_color(theme::outline())
+            .border_color(theme::alpha(theme::ink(), 0.36))
             .child(
                 div()
                     .size(px(MARK - 10.))
                     .rounded_full()
                     .border(px(1.5))
-                    .border_color(theme::alpha(theme::ink(), 0.2)),
+                    .border_color(theme::alpha(theme::ink(), 0.28)),
             )
+            .into_any_element(),
+        Mark::Done => frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(theme::alpha(theme::accent(), 0.10))
+            .border(px(1.6))
+            .border_color(theme::alpha(theme::accent(), 0.52))
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::accent())
+            .child("✓")
             .into_any_element(),
         Mark::Live => frame
             .flex()
@@ -2425,7 +2552,12 @@ fn mark(mark: Mark, spin: f32) -> impl IntoElement {
                 Mark::Seeking => (spin, SEEK_SPAN, theme::accent()),
                 Mark::Progress(fraction, color) => (0., fraction, color),
                 Mark::Full(color) => (0., 1., color),
-                Mark::Needs | Mark::Live | Mark::Queued | Mark::BatchNeed | Mark::Batch(..) => {
+                Mark::Needs
+                | Mark::Live
+                | Mark::Queued
+                | Mark::Done
+                | Mark::BatchNeed
+                | Mark::Batch(..) => {
                     unreachable!("上面分支已处理")
                 }
             };
