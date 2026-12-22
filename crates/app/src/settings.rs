@@ -37,6 +37,33 @@ impl DuplicatePolicy {
     }
 }
 
+/// 边下边播使用的播放器偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamPlayerMode {
+    /// 随包内置的 Solen 双主题无边框播放器（默认）
+    #[default]
+    BuiltIn,
+    /// 调用本机已安装的外部播放器（自动检测 IINA、PotPlayer、VLC、mpv）
+    External,
+}
+
+impl StreamPlayerMode {
+    pub fn code(self) -> &'static str {
+        match self {
+            StreamPlayerMode::BuiltIn => "builtin",
+            StreamPlayerMode::External => "external",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<StreamPlayerMode> {
+        match code {
+            "builtin" => Some(StreamPlayerMode::BuiltIn),
+            "external" => Some(StreamPlayerMode::External),
+            _ => None,
+        }
+    }
+}
+
 /// 应用的设置。
 #[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -97,6 +124,8 @@ pub struct Settings {
     pub browser: BrowserSettings,
     /// 分时段并发数与全局限速计划
     pub schedule: DownloadSchedule,
+    /// 边下边播播放器偏好（内置播放器或外部播放器）
+    pub stream_player: StreamPlayerMode,
 }
 
 impl Settings {
@@ -157,6 +186,7 @@ impl Default for Settings {
             system_notifications: true,
             browser: BrowserSettings::default(),
             schedule: DownloadSchedule::default(),
+            stream_player: StreamPlayerMode::BuiltIn,
         }
     }
 }
@@ -343,5 +373,21 @@ mod tests {
         assert!(parse_dht_bootstrap_text("host:0").is_err());
         assert!(parse_dht_bootstrap_text("bad host:6881").is_err());
         assert!(parse_dht_bootstrap_text("[not-ipv6]:6881").is_err());
+    }
+
+    #[test]
+    fn stream_player_mode_round_trips_codes() {
+        assert_eq!(StreamPlayerMode::default(), StreamPlayerMode::BuiltIn);
+        assert_eq!(StreamPlayerMode::BuiltIn.code(), "builtin");
+        assert_eq!(StreamPlayerMode::External.code(), "external");
+        assert_eq!(
+            StreamPlayerMode::parse("builtin"),
+            Some(StreamPlayerMode::BuiltIn)
+        );
+        assert_eq!(
+            StreamPlayerMode::parse("external"),
+            Some(StreamPlayerMode::External)
+        );
+        assert_eq!(StreamPlayerMode::parse("unknown"), None);
     }
 }

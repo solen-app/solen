@@ -506,6 +506,7 @@ pub struct Patch {
     pub schedule: Option<solen_app::DownloadSchedule>,
     pub aria2_enabled: Option<bool>,
     pub aria2_port: Option<std::num::NonZeroU16>,
+    pub stream_player: Option<StreamPlayerMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -539,6 +540,14 @@ pub struct CategoryRulePatch {
     pub extensions: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     pub folder: Option<Option<PathBuf>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StreamPlayerMode {
+    #[serde(rename = "builtin")]
+    BuiltIn,
+    External,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 dirs.workspace = true
 fs4.workspace = true
+getrandom.workspace = true
 gpui-kit.workspace = true
 jiff.workspace = true
 solen-app = { path = "../../crates/app" }
@@ -26,7 +27,7 @@ image = { version = "0.25.10", default-features = false }
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 # 托盘图标：0.x 近一年有两次不兼容升级，精确锁定；Linux 用 ksni 后端（StatusNotifierItem，纯 Rust 的 D-Bus），不要
 # 默认的 GTK 与 libappindicator
 tray-icon = { version = "=0.26.1", default-features = false, features = ["ksni"] }
@@ -75,6 +76,7 @@ resources = [
   { src = "assets/en.lproj", target = "en.lproj" },
   { src = "assets/zh-Hans.lproj", target = "zh-Hans.lproj" },
   { src = "assets/zh-Hant.lproj", target = "zh-Hant.lproj" },
+  { src = "../../third_party/player/dist", target = "player" },
 ]
 
 # 与 FFmpeg 预编译库的 MACOSX_DEPLOYMENT_TARGET 一致
@@ -84,5 +86,5 @@ minimum-system-version = "11.0"
 
 [package.metadata.packager.deb]
 desktop-template = "assets/solen.desktop"
-# 网页嵌入（WebKitGTK）与窗口（GTK、xkbcommon）用到的系统库
-depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libxkbcommon-x11-0", "fonts-noto-cjk"]
+# 网页嵌入（WebKitGTK）、窗口（GTK、xkbcommon）与内置边下边播播放内核（mpv）用到的系统库与组件
+depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libxkbcommon-x11-0", "fonts-noto-cjk", "mpv"]

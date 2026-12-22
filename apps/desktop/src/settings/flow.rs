@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use gpui_kit::{Context, Div, ParentElement as _, Styled as _, div, px};
 use solen_app::web::Preference;
-use solen_app::{Error, Service};
+use solen_app::{Error, Service, StreamPlayerMode};
 
 use super::{SettingsView, row};
 use crate::widgets::{self, Toward};
@@ -14,6 +14,7 @@ pub(super) struct Flow {
     pub confirm: bool,
     pub preference: Preference,
     pub max_height: Option<NonZeroU32>,
+    pub stream_player: StreamPlayerMode,
     /// 哪一行最近一次没存进去与原因
     pub error: Option<(Line, String)>,
 }
@@ -25,6 +26,7 @@ pub(super) enum Line {
     Pages,
     Preference,
     MaxHeight,
+    StreamPlayer,
 }
 
 impl SettingsView {
@@ -213,6 +215,46 @@ impl SettingsView {
                 "Limits by the shorter video edge. If all options exceed the limit, selects the lowest quality automatically."
             )),
             self.flow_choices(Line::MaxHeight, chips),
+        )
+    }
+
+    pub(super) fn render_stream_player(&self, cx: &mut Context<Self>) -> Div {
+        let chips = [
+            (
+                "stream-player-builtin",
+                tr!("内置播放器", "內建播放器", "Built-in player"),
+                StreamPlayerMode::BuiltIn,
+            ),
+            (
+                "stream-player-external",
+                tr!("本机外部播放器", "本機外部播放器", "External player"),
+                StreamPlayerMode::External,
+            ),
+        ]
+        .map(|(id, label, value)| {
+            widgets::chip(
+                id,
+                label,
+                self.flow.stream_player == value,
+                Toward::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.pick_flow(
+                        Line::StreamPlayer,
+                        |service| service.set_stream_player(value),
+                        |flow| flow.stream_player = value,
+                        cx,
+                    )
+                }),
+            )
+        });
+        row(
+            tr!("边下边播播放器", "邊下邊播播放器", "Stream player"),
+            Some(tr!(
+                "内置播放器支持 MKV、HEVC、AV1 与内封字幕，并随应用主题实时联动；外部播放器自动检测 IINA、PotPlayer、VLC 或 mpv",
+                "內建播放器支援 MKV、HEVC、AV1 與內封字幕，並隨應用程式主題即時聯動；外部播放器自動偵測 IINA、PotPlayer、VLC 或 mpv",
+                "The built-in player supports MKV, HEVC, AV1 and embedded subtitles with live theme sync. External mode auto-detects IINA, PotPlayer, VLC or mpv."
+            )),
+            self.flow_choices(Line::StreamPlayer, chips.into()),
         )
     }
 }

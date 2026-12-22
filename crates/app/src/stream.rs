@@ -65,6 +65,8 @@ pub struct StreamTarget {
     pub total_bytes: u64,
     /// 安全处理后的媒体文件名（保留扩展名供播放器识别容器）
     pub filename: String,
+    /// BT 任务中对应的文件序号；直链单文件任务为 `None`
+    pub file_index: Option<i32>,
 }
 
 /// 边下边播底层数据源描述。
@@ -185,6 +187,7 @@ impl StreamServer {
             mime,
             total_bytes,
             filename: safe_name,
+            file_index,
         })
     }
 

@@ -1296,6 +1296,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         schedule,
         aria2_enabled,
         aria2_port,
+        stream_player,
     } = patch;
     let proxy = proxy.as_deref().map(parse_proxy).transpose()?;
     let torrent_proxy = match torrent_proxy {
@@ -1379,6 +1380,10 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
             Some(current)
         }
     };
+    let stream_player = stream_player.map(|mode| match mode {
+        call::StreamPlayerMode::BuiltIn => solen_app::StreamPlayerMode::BuiltIn,
+        call::StreamPlayerMode::External => solen_app::StreamPlayerMode::External,
+    });
     let changes = [
         folder.map(Setting::Folder),
         proxy.map(Setting::Proxy),
@@ -1406,6 +1411,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         schedule.map(Setting::Schedule),
         aria2_enabled.map(Setting::Aria2Enabled),
         aria2_port.map(Setting::Aria2Port),
+        stream_player.map(Setting::StreamPlayer),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }

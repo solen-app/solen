@@ -186,16 +186,20 @@ def build_portable_zip(
     binary: Path,
     crt_dir: Path,
     licenses_dir: Path,
+    player_dir: Path | None = None,
 ) -> Path:
     """构建确定性的 Windows 便携压缩包（同时作为 Scoop 安装源）。
 
-    内含 `solen.exe`、必需 MSVC 运行库 DLL、`LICENSES/`、`.solen-managed-by`（内容 `portable`）与空 `data/` 目录。
+    内含 `solen.exe`、必需 MSVC 运行库 DLL、`LICENSES/`、内置播放器 `player/`（如传入）、
+    `.solen-managed-by`（内容 `portable`）与空 `data/` 目录。
     """
     _verify_crt_dir(crt_dir)
     if not binary.is_file():
         sys.exit(f"缺少编译产物：{binary}")
     if not (licenses_dir / "NOTICE.txt").is_file():
         sys.exit(f"缺少第三方声明：{licenses_dir / 'NOTICE.txt'}")
+    if player_dir is not None and not (player_dir / "mpv.exe").is_file():
+        sys.exit(f"缺少内置播放器内核：{player_dir / 'mpv.exe'}")
 
     entries: list[tuple[str, bytes, bool]] = [
         (".solen-managed-by", b"portable\n", False),
@@ -207,6 +211,11 @@ def build_portable_zip(
         (f"LICENSES/{file_path.relative_to(licenses_dir).as_posix()}", file_path.read_bytes(), False)
         for file_path in sorted(p for p in licenses_dir.rglob("*") if p.is_file())
     )
+    if player_dir is not None:
+        entries.extend(
+            (f"player/{file_path.relative_to(player_dir).as_posix()}", file_path.read_bytes(), False)
+            for file_path in sorted(p for p in player_dir.rglob("*") if p.is_file())
+        )
 
     entries.sort(key=lambda item: item[0])
     out_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -257,6 +266,9 @@ def main(argv: list[str] | None = None) -> int:
     licenses_dir = ROOT / "apps" / "desktop" / "LICENSES"
     if not (licenses_dir / "NOTICE.txt").is_file():
         sys.exit(f"缺少第三方声明：{licenses_dir / 'NOTICE.txt'}")
+    player_dir = ROOT / "third_party" / "player" / "dist"
+    if not (player_dir / "mpv.exe").is_file():
+        sys.exit(f"缺少内置播放器内核（请先运行 make player）：{player_dir / 'mpv.exe'}")
 
     crt_dir = find_msvc_crt_dir(args.crt_dir)
     iscc = find_iscc(args.iscc)
@@ -277,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.write(f"已生成：{installer}（{installer.stat().st_size} 字节）\n")
 
     portable = out_dir / expected_portable_name(version)
-    build_portable_zip(portable, binary, crt_dir, licenses_dir)
+    build_portable_zip(portable, binary, crt_dir, licenses_dir, player_dir)
     sys.stdout.write(f"已生成：{portable}（{portable.stat().st_size} 字节）\n")
     return 0
 

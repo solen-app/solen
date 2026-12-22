@@ -1,0 +1,531 @@
+//! 内置全格式无边框边下边播播放器管理器与主舞台状态联动。
+//!
+//! 生命周期完全独立于主窗口左栏的选中任务：用户切换查看其他下载任务时播放窗绝不中断；
+//! 任务被放弃/删除、BT 对应文件被取消勾选或 Solen 退出时，先经私有 IPC 优雅退出播放窗并兜底回收子进程。
+
+pub mod ipc;
+pub mod locate;
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui_kit::{Context, Task as GpuiTask};
+use serde_json::json;
+use solen_app::{Language, StreamPlayerMode, TaskId, Theme};
+use tokio::sync::mpsc;
+
+use self::ipc::{MpvEvent, RawCommand, SessionFiles, encode_command, encode_observe};
+use self::locate::{detect_external_player, launch_external, locate_builtin};
+
+/// 嵌入编译器的 Solen 双主题无边框播放器皮肤脚本。
+const SOLEN_OSC_LUA: &str = include_str!("solen_osc.lua");
+
+/// 优雅关闭播放窗等待子进程退出的最长时间，超时后强制终止。
+const GRACEFUL_QUIT_TIMEOUT: Duration = Duration::from_millis(450);
+
+/// 发起一次边下边播请求所需的上下文参数。
+pub struct PlayRequest {
+    pub task_id: TaskId,
+    pub file_index: Option<i32>,
+    pub title: String,
+    pub stream_url: String,
+    pub mode: StreamPlayerMode,
+    pub theme: Theme,
+    pub language: Language,
+}
+
+/// 供 Solen 右侧主舞台实时渲染的只读播放状态快照。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerSnapshot {
+    pub task_id: TaskId,
+    pub file_index: Option<i32>,
+    pub title: String,
+    pub paused: bool,
+    pub buffering: bool,
+    pub ontop: bool,
+    pub position_secs: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub speed: f64,
+}
+
+/// 单个正在运行的内置播放子进程会话。
+struct ActiveSession {
+    generation: u64,
+    snapshot: PlayerSnapshot,
+    child: Arc<Mutex<Child>>,
+    files: SessionFiles,
+    cmd_tx: mpsc::UnboundedSender<RawCommand>,
+    _ipc_thread: Option<std::thread::JoinHandle<()>>,
+    _event_pump: GpuiTask<()>,
+}
+
+/// 应用级内置播放器实体（由 `MainWindow` 持有到应用退出）。
+pub struct Player {
+    runtime_base: PathBuf,
+    next_gen: u64,
+    active: Option<ActiveSession>,
+    last_theme: Theme,
+    last_language: Language,
+}
+
+impl Player {
+    pub fn new(data_dir: &Path, theme: Theme, language: Language) -> Self {
+        Self {
+            runtime_base: data_dir.join("player-run"),
+            next_gen: 1,
+            active: None,
+            last_theme: theme,
+            last_language: language,
+        }
+    }
+
+    /// 当前活跃的内置播放状态（未播放时为 `None`）。
+    pub fn snapshot(&self) -> Option<&PlayerSnapshot> {
+        self.active.as_ref().map(|s| &s.snapshot)
+    }
+
+    /// 当前是否正在播放指定任务。
+    pub fn is_playing(&self, task_id: TaskId) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|s| s.snapshot.task_id == task_id)
+    }
+
+    /// 按用户设置的播放器模式开始或切换边下边播。
+    ///
+    /// 返回说明文案（外部模式返回已拉起的播放器名，内置模式返回 `None` 静默直接弹出窗口）。
+    pub fn play_stream(
+        &mut self,
+        req: PlayRequest,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<String>, String> {
+        let PlayRequest {
+            task_id,
+            file_index,
+            title,
+            stream_url,
+            mode,
+            theme,
+            language,
+        } = req;
+        self.last_theme = theme;
+        self.last_language = language;
+
+        if mode == StreamPlayerMode::External {
+            let Some(external) = detect_external_player() else {
+                return Err(tr!(
+                    "未检测到 IINA、PotPlayer、VLC 或 mpv，可复制本机流地址手动打开，或在「设置 → 下载」切回内置播放器",
+                    "未偵測到 IINA、PotPlayer、VLC 或 mpv，可複製本機串流位址手動開啟，或在「設定 → 下載」切回內建播放器",
+                    "No external player (IINA, PotPlayer, VLC or mpv) detected. Copy the stream URL or switch back to the built-in player in Settings → Download."
+                )
+                .to_owned());
+            };
+            launch_external(&external, &stream_url)?;
+            return Ok(Some(external.name.to_owned()));
+        }
+
+        // 先检查已打开的内置播放窗是否仍然存活
+        self.reap_exited(cx);
+
+        if let Some(active) = &mut self.active {
+            let same_stream =
+                active.snapshot.task_id == task_id && active.snapshot.file_index == file_index;
+            if same_stream {
+                self.focus_window();
+                return Ok(None);
+            }
+            // 无缝切流：复用已打开的窗口并通过私有 IPC 替换流地址与标题
+            active.snapshot.task_id = task_id;
+            active.snapshot.file_index = file_index;
+            active.snapshot.title = title.clone();
+            active.snapshot.position_secs = None;
+            active.snapshot.duration_secs = None;
+            active.snapshot.paused = false;
+            active.snapshot.buffering = true;
+            let _ = active.cmd_tx.send(encode_command(json!([
+                "script-message",
+                "solen-theme",
+                theme_key(theme)
+            ])));
+            let _ = active.cmd_tx.send(encode_command(json!([
+                "script-message",
+                "solen-lang",
+                language.tag()
+            ])));
+            let _ = active.cmd_tx.send(encode_command(json!([
+                "script-message",
+                "solen-title",
+                title
+            ])));
+            let _ = active
+                .cmd_tx
+                .send(encode_command(json!(["loadfile", stream_url, "replace"])));
+            let _ = active
+                .cmd_tx
+                .send(encode_command(json!(["set_property", "pause", false])));
+            self.focus_window();
+            cx.notify();
+            return Ok(None);
+        }
+
+        self.spawn_builtin(
+            PlayRequest {
+                task_id,
+                file_index,
+                title,
+                stream_url,
+                mode,
+                theme,
+                language,
+            },
+            cx,
+        )?;
+        Ok(None)
+    }
+
+    fn spawn_builtin(&mut self, req: PlayRequest, cx: &mut Context<Self>) -> Result<(), String> {
+        let PlayRequest {
+            task_id,
+            file_index,
+            title,
+            stream_url,
+            mode: _,
+            theme,
+            language,
+        } = req;
+        let builtin = locate_builtin()?;
+        let files = SessionFiles::create(&self.runtime_base, SOLEN_OSC_LUA)?;
+
+        let mut cmd = Command::new(&builtin.executable);
+        if let Some(icd) = &builtin.vulkan_icd {
+            cmd.env("VK_ICD_FILENAMES", icd);
+        }
+        // 安全红线：绝不将含 128-bit token 的 stream_url 放入 argv！
+        // 严禁原生老旧 OSC，全程启用无边框现代窗口与硬件加速解码。
+        cmd.args([
+            "--no-config",
+            "--load-scripts=no",
+            "--osc=no",
+            "--osd-bar=no",
+            "--osd-level=0",
+            "--ytdl=no",
+            "--idle=yes",
+            "--force-window=immediate",
+            "--no-border",
+            "--keep-open=yes",
+            "--hwdec=auto-safe",
+            "--autofit=68%x68%",
+            "--autofit-smaller=480x270",
+            "--autofit-larger=82%x82%",
+            "--geometry=50%:50%",
+            "--cache=yes",
+            "--demuxer-max-bytes=64MiB",
+            "--demuxer-max-back-bytes=16MiB",
+            "--sub-font=sans-serif",
+            "--sub-font-size=40",
+            "--sub-border-size=2.0",
+            "--sub-shadow-offset=1",
+            "--sub-margin-y=144",
+            "--title=Solen",
+        ]);
+        cmd.arg(format!("--input-ipc-server={}", files.ipc_endpoint));
+        cmd.arg(format!("--script={}", files.script_path.display()));
+        cmd.arg(format!(
+            "--script-opts=solen-theme={},solen-lang={}",
+            theme_key(theme),
+            language.tag()
+        ));
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                files.cleanup();
+                tr_format!(
+                    "无法启动内置播放器：{error}",
+                    "無法啟動內建播放器：{error}",
+                    "Could not start the built-in player. {error}"
+                )
+            })?;
+
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RawCommand>();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<MpvEvent>();
+
+        // 握手后首批次通过私有 IPC 推送属性订阅、标题与流地址（零命令行泄露）
+        let initial_commands = vec![
+            encode_observe(1, "pause"),
+            encode_observe(2, "time-pos"),
+            encode_observe(3, "duration"),
+            encode_observe(4, "ontop"),
+            encode_observe(5, "paused-for-cache"),
+            encode_observe(6, "speed"),
+            encode_observe(7, "eof-reached"),
+            encode_command(json!(["script-message", "solen-title", title])),
+            encode_command(json!(["loadfile", stream_url, "replace"])),
+        ];
+
+        let endpoint = files.ipc_endpoint.clone();
+        let ipc_thread = std::thread::Builder::new()
+            .name("solen-player-ipc".to_owned())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = event_tx.send(MpvEvent::Disconnected);
+                    return;
+                };
+                rt.block_on(ipc::run_ipc_session(
+                    endpoint,
+                    initial_commands,
+                    cmd_rx,
+                    event_tx,
+                ));
+            })
+            .ok();
+
+        let event_pump = cx.spawn(async move |this, cx| {
+            while let Some(event) = event_rx.recv().await {
+                let keep_going = this
+                    .update(cx, |this, cx| this.apply_event(generation, event, cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+
+        self.active = Some(ActiveSession {
+            generation,
+            snapshot: PlayerSnapshot {
+                task_id,
+                file_index,
+                title,
+                paused: false,
+                buffering: true,
+                ontop: false,
+                position_secs: None,
+                duration_secs: None,
+                speed: 1.0,
+            },
+            child: Arc::new(Mutex::new(child)),
+            files,
+            cmd_tx,
+            _ipc_thread: ipc_thread,
+            _event_pump: event_pump,
+        });
+        cx.notify();
+        Ok(())
+    }
+
+    fn apply_event(&mut self, generation: u64, event: MpvEvent, cx: &mut Context<Self>) -> bool {
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        if active.generation != generation {
+            return false;
+        }
+        match event {
+            MpvEvent::Paused(v) => active.snapshot.paused = v,
+            MpvEvent::TimePos(v) => active.snapshot.position_secs = v,
+            MpvEvent::Duration(v) => active.snapshot.duration_secs = v,
+            MpvEvent::Ontop(v) => active.snapshot.ontop = v,
+            MpvEvent::Buffering(v) => active.snapshot.buffering = v,
+            MpvEvent::Speed(v) => active.snapshot.speed = v,
+            MpvEvent::Eof(eof) => {
+                if eof {
+                    active.snapshot.paused = true;
+                    active.snapshot.buffering = false;
+                }
+            }
+            MpvEvent::Disconnected => {
+                if let Some(session) = self.active.take() {
+                    terminate_and_clean(session);
+                }
+                cx.notify();
+                return false;
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    fn reap_exited(&mut self, cx: &mut Context<Self>) {
+        let exited = self.active.as_ref().is_some_and(|session| {
+            session
+                .child
+                .lock()
+                .ok()
+                .and_then(|mut c| c.try_wait().ok().flatten())
+                .is_some()
+        });
+        if exited && let Some(session) = self.active.take() {
+            terminate_and_clean(session);
+            cx.notify();
+        }
+    }
+
+    /// 切换暂停/继续。
+    pub fn toggle_pause(&mut self) {
+        if let Some(active) = &self.active {
+            let _ = active
+                .cmd_tx
+                .send(encode_command(json!(["cycle", "pause"])));
+            let _ = active
+                .cmd_tx
+                .send(encode_command(json!(["script-message", "solen-wake"])));
+        }
+    }
+
+    /// 切换小窗置顶。
+    pub fn toggle_ontop(&mut self) {
+        if let Some(active) = &self.active {
+            let next = !active.snapshot.ontop;
+            let _ = active
+                .cmd_tx
+                .send(encode_command(json!(["set_property", "ontop", next])));
+            let _ = active
+                .cmd_tx
+                .send(encode_command(json!(["script-message", "solen-wake"])));
+        }
+    }
+
+    /// 聚焦已打开的播放窗口到前台并唤醒控制栏。
+    pub fn focus_window(&mut self) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let _ = active.cmd_tx.send(encode_command(json!([
+            "set_property",
+            "window-minimized",
+            false
+        ])));
+        let _ = active
+            .cmd_tx
+            .send(encode_command(json!(["script-message", "solen-wake"])));
+        // 非置顶态通过短暂置顶脉冲将无边框窗口浮到最前，三端通用且不触发系统自动化权限弹窗
+        if !active.snapshot.ontop {
+            let tx = active.cmd_tx.clone();
+            let _ = tx.send(encode_command(json!(["set_property", "ontop", true])));
+            let _ = std::thread::Builder::new()
+                .name("solen-player-focus".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(90));
+                    let _ = tx.send(encode_command(json!(["set_property", "ontop", false])));
+                });
+        }
+    }
+
+    /// 实时同步 Solen 主题到正在打开的播放窗。
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.last_theme = theme;
+        if let Some(active) = &self.active {
+            let _ = active.cmd_tx.send(encode_command(json!([
+                "script-message",
+                "solen-theme",
+                theme_key(theme)
+            ])));
+        }
+    }
+
+    /// 实时同步 Solen 界面语言到正在打开的播放窗。
+    pub fn set_language(&mut self, language: Language) {
+        self.last_language = language;
+        if let Some(active) = &self.active {
+            let _ = active.cmd_tx.send(encode_command(json!([
+                "script-message",
+                "solen-lang",
+                language.tag()
+            ])));
+        }
+    }
+
+    /// 主动停止播放并关闭播放窗。
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.active.take() {
+            terminate_and_clean(session);
+            cx.notify();
+        }
+    }
+
+    /// 当任务被放弃或删除时，若正播放该任务则立即关闭播放窗。
+    pub fn stop_if_task(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
+        if self.is_playing(task_id) {
+            self.stop(cx);
+        }
+    }
+
+    /// 当 BT 任务动态取消勾选了当前播放文件时，立即关闭播放窗。
+    pub fn stop_if_torrent_unwanted(
+        &mut self,
+        task_id: TaskId,
+        wanted: &[i32],
+        cx: &mut Context<Self>,
+    ) {
+        let should_stop = self.active.as_ref().is_some_and(|s| {
+            s.snapshot.task_id == task_id
+                && s.snapshot
+                    .file_index
+                    .is_some_and(|idx| !wanted.contains(&idx))
+        });
+        if should_stop {
+            self.stop(cx);
+        }
+    }
+
+    /// 应用退出时同步优雅关闭播放窗并回收子进程（零残留）。
+    pub fn shutdown_blocking(&mut self) {
+        if let Some(session) = self.active.take() {
+            terminate_and_clean(session);
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.shutdown_blocking();
+    }
+}
+
+fn terminate_and_clean(session: ActiveSession) {
+    let _ = session.cmd_tx.send(encode_command(json!(["quit"])));
+    drop(session.cmd_tx);
+    if let Ok(mut child) = session.child.lock() {
+        let deadline = Instant::now() + GRACEFUL_QUIT_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    session.files.cleanup();
+}
+
+fn theme_key(theme: Theme) -> &'static str {
+    match theme {
+        Theme::Eclipse => "eclipse",
+        Theme::BloodMoon => "blood_moon",
+    }
+}

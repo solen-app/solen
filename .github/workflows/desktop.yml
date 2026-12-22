@@ -52,10 +52,10 @@ jobs:
           update: false
           install: xz
 
-      # 与 check.yml 相同的桌面界面系统库
+      # 与 check.yml 相同的桌面界面系统库（含内置边下边播播放内核依赖 mpv）
       - name: 桌面界面的系统库（Linux）
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv
 
       # 随应用带的运行时与 Windows 打包脚本使用 uv；uv 的版本取 pyproject.toml 的 required-version
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
@@ -78,6 +78,11 @@ jobs:
 
       - name: 随应用带的 Python 与 QuickJS-NG
         uses: ./.github/actions/runtime
+        with:
+          cache-key: ${{ runner.os }}-${{ runner.arch }}
+
+      - name: 随应用带的内置播放器内核
+        uses: ./.github/actions/player
         with:
           cache-key: ${{ runner.os }}-${{ runner.arch }}
 

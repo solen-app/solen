@@ -11,7 +11,7 @@ use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
 use crate::{
     BrowserSettings, CategoryRules, ChecksumMode, DownloadSchedule, DuplicatePolicy, Error,
-    Seeding, Settings, Theme, store,
+    Seeding, Settings, StreamPlayerMode, Theme, store,
 };
 
 /// 要改的一项设置，各项说明见 [`Settings`] 与 [`Handle`] 上改它的方法。
@@ -45,6 +45,7 @@ pub enum Setting {
     SystemNotifications(bool),
     Browser(BrowserSettings),
     Schedule(DownloadSchedule),
+    StreamPlayer(StreamPlayerMode),
 }
 
 impl Setting {
@@ -115,6 +116,7 @@ impl Setting {
             Setting::SystemNotifications(enabled) => store::set_system_notifications(tx, *enabled),
             Setting::Browser(browser) => store::set_browser_settings(tx, browser),
             Setting::Schedule(schedule) => store::set_schedule(tx, schedule),
+            Setting::StreamPlayer(mode) => store::set_stream_player(tx, *mode),
         }
     }
 }
@@ -253,7 +255,8 @@ impl Shared {
                 | Setting::ClipboardMonitor(_)
                 | Setting::SystemNotifications(_)
                 | Setting::Browser(_)
-                | Setting::Schedule(_) => {}
+                | Setting::Schedule(_)
+                | Setting::StreamPlayer(_) => {}
             }
         }
         if drain_queue {
@@ -439,5 +442,10 @@ impl Handle {
     /// 记下分时段并发与全局限速计划。
     pub fn set_schedule(&self, schedule: DownloadSchedule) -> Result<(), Error> {
         self.configure(vec![Setting::Schedule(schedule)])
+    }
+
+    /// 记下边下边播使用的播放器模式（内置或本机外部播放器）。
+    pub fn set_stream_player(&self, mode: StreamPlayerMode) -> Result<(), Error> {
+        self.configure(vec![Setting::StreamPlayer(mode)])
     }
 }

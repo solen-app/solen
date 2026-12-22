@@ -409,6 +409,7 @@ impl SettingsView {
                 confirm: settings.confirm_before_start,
                 preference: settings.web_preference,
                 max_height: settings.max_height,
+                stream_player: settings.stream_player,
                 error: None,
             },
             control,
@@ -460,6 +461,7 @@ impl SettingsView {
         self.flow.confirm = settings.confirm_before_start;
         self.flow.preference = settings.web_preference;
         self.flow.max_height = settings.max_height;
+        self.flow.stream_player = settings.stream_player;
         self.control.enabled = settings.control_enabled;
         cx.notify();
     }
@@ -490,6 +492,7 @@ impl Render for SettingsView {
                 self.render_confirm(cx),
                 self.render_preference(cx),
                 self.render_max_height(cx),
+                self.render_stream_player(cx),
             ],
             Section::Queue => vec![
                 self.render_max_concurrent(cx),

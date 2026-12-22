@@ -82,11 +82,15 @@ def test_build_portable_zip_contains_exe_crt_licenses_marker_and_data_dir(tmp_pa
     licenses.mkdir()
     (licenses / "NOTICE.txt").write_text("notice", encoding="utf-8")
     (licenses / "LICENSE.txt").write_text("mit", encoding="utf-8")
+    player_dir = tmp_path / "player"
+    player_dir.mkdir()
+    (player_dir / "mpv.exe").write_bytes(b"MZ-mpv")
+    (player_dir / "vulkan-1.dll").write_bytes(b"MZ-vk")
 
     out_a = tmp_path / "a.zip"
     out_b = tmp_path / "b.zip"
-    wi.build_portable_zip(out_a, binary, crt_dir, licenses)
-    wi.build_portable_zip(out_b, binary, crt_dir, licenses)
+    wi.build_portable_zip(out_a, binary, crt_dir, licenses, player_dir)
+    wi.build_portable_zip(out_b, binary, crt_dir, licenses, player_dir)
     assert out_a.read_bytes() == out_b.read_bytes(), "便携压缩包应具备确定性字节输出"
 
     with zipfile.ZipFile(out_a) as archive:
@@ -100,6 +104,8 @@ def test_build_portable_zip_contains_exe_crt_licenses_marker_and_data_dir(tmp_pa
             "data/",
             "LICENSES/NOTICE.txt",
             "LICENSES/LICENSE.txt",
+            "player/mpv.exe",
+            "player/vulkan-1.dll",
         } <= names
         assert archive.read(".solen-managed-by") == b"portable\n"
 
@@ -133,6 +139,7 @@ def test_iss_script_enforces_design_and_upgrade_invariants() -> None:
         r'Source: "{#CrtDir}\vcruntime140.dll"; DestDir: "{app}"',
         r'Source: "{#CrtDir}\vcruntime140_1.dll"; DestDir: "{app}"',
         r'Source: "{#CrtDir}\msvcp140.dll"; DestDir: "{app}"',
+        r'Source: "{#RepoRoot}\third_party\player\dist\*"; DestDir: "{app}\player"',
         "GenerateUniqueName(",
         "CreateDir(ProbeDir)",
         "HasCommandLineSwitch('/NS')",

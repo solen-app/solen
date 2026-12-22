@@ -109,8 +109,8 @@ pub use service::{
     UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
-    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
-    parse_dht_bootstrap_text,
+    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme,
+    normalize_dht_bootstrap_nodes, parse_dht_bootstrap_text,
 };
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;
