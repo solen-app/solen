@@ -23,10 +23,10 @@ pub enum Step {
 }
 
 /// 各步按先后排开，之间连线按阶段分层呈现微光引线过渡：
-/// - 已完成段：静态低亮度主色实线（`now @ 0.35`）；
-/// - 当前活跃段：从前驱节点向当前节点渐亮的单色光痕（`now @ 0.15 → core @ 0.85`）；
-/// - 暂停段：静态低亮度中性线（`ink @ 0.22`）；
-/// - 失败/待处理段：收敛为静态警告色标示（`warn @ 0.65`）；
+/// - 已完成段：静态低亮度主色实线（`now @ 0.45`）；
+/// - 当前活跃段：从前驱节点向当前节点渐亮的单色光痕（`now @ 0.24 → 0.78`，右端 `12px` 叠加 `core @ 0.0 → 0.96`）；
+/// - 暂停段：静态低亮度中性线（`ink @ 0.28`）；
+/// - 失败/待处理段：收敛为静态警告色标示（`warn @ 0.75`）；
 /// - 未到达段：`rule`（`ink @ 0.10`）。
 pub fn steps(items: impl IntoIterator<Item = (SharedString, Step)>, now: Hsla) -> Div {
     let mut row = div()
@@ -39,59 +39,100 @@ pub fn steps(items: impl IntoIterator<Item = (SharedString, Step)>, now: Hsla) -
     let mut prev_step: Option<Step> = None;
     for (index, (text, step)) in items.into_iter().enumerate() {
         if index > 0 {
-            let connector = div().w(px(20.)).h(px(1.)).rounded_full();
+            let connector = div()
+                .relative()
+                .w(px(26.))
+                .h(px(2.))
+                .rounded_full()
+                .overflow_hidden();
             let connector = match (prev_step, step) {
-                (_, Step::Now) => connector.bg(linear_gradient(
-                    90.,
-                    linear_color_stop(theme::alpha(now, 0.15), 0.),
-                    linear_color_stop(theme::alpha(theme::core(), 0.85), 1.),
-                )),
-                (_, Step::Stopped) => connector.bg(theme::alpha(theme::warn(), 0.65)),
-                (_, Step::Paused) => connector.bg(theme::alpha(theme::ink(), 0.22)),
-                (Some(Step::Done), Step::Done) => connector.bg(theme::alpha(now, 0.35)),
+                (_, Step::Now) => connector
+                    .bg(linear_gradient(
+                        90.,
+                        linear_color_stop(theme::alpha(now, 0.24), 0.),
+                        linear_color_stop(theme::alpha(now, 0.78), 1.),
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(px(12.))
+                            .rounded_full()
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(theme::alpha(theme::core(), 0.0), 0.),
+                                linear_color_stop(theme::alpha(theme::core(), 0.96), 1.),
+                            )),
+                    ),
+                (_, Step::Stopped) => connector.bg(theme::alpha(theme::warn(), 0.75)),
+                (_, Step::Paused) => connector.bg(theme::alpha(theme::ink(), 0.28)),
+                (Some(Step::Done), Step::Done) => connector.bg(theme::alpha(now, 0.45)),
                 _ => connector.bg(theme::rule()),
             };
             row = row.child(connector);
         }
         prev_step = Some(step);
-        let (dot, color, ring) = match step {
-            Step::Done => (theme::ink_2(), theme::ink_2(), false),
-            Step::Now => (now, now, true),
-            Step::Paused => (theme::ink_2(), theme::ink(), true),
-            Step::Stopped => (theme::warn(), theme::warn(), true),
-            Step::Waiting => (theme::alpha(theme::ink(), 0.3), theme::ink_3(), false),
+        let (dot, color, ring, done_check) = match step {
+            Step::Done => (theme::alpha(now, 0.85), theme::ink_2(), false, true),
+            Step::Now => (now, now, true, false),
+            Step::Paused => (theme::ink_2(), theme::ink(), true, false),
+            Step::Stopped => (theme::warn(), theme::warn(), true, false),
+            Step::Waiting => (
+                theme::alpha(theme::ink(), 0.3),
+                theme::ink_3(),
+                false,
+                false,
+            ),
         };
         row = row.child(
             div()
                 .flex()
                 .items_center()
-                // 圆点占 12 宽、两边各空 3：离字 6
-                .gap(px(3.))
+                .gap(px(5.))
                 .whitespace_nowrap()
                 .text_color(color)
-                .child(marker(dot, ring))
+                .child(marker(dot, ring, done_check))
                 .child(text),
         );
     }
     row
 }
 
-/// 一步前面的圆点：直径 6；正在走与停下的外面多一圈同色的淡环（实边，不是光）。
-fn marker(color: Hsla, ring: bool) -> impl IntoElement {
-    let dot = div().size(px(6.)).rounded_full().bg(color);
-    if ring {
-        div()
-            .size(px(12.))
+/// 一步前面的标记：走过为低饱和主题色微勾环，正在走与停下为同色实点加淡环。
+fn marker(color: Hsla, ring: bool, done_check: bool) -> impl IntoElement {
+    if done_check {
+        return div()
+            .size(px(14.))
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
             .rounded_full()
-            .bg(theme::alpha(color, 0.22))
+            .bg(theme::alpha(color, 0.16))
+            .border_1()
+            .border_color(theme::alpha(color, 0.46))
+            .text_size(px(9.))
+            .text_color(color)
+            .child("✓");
+    }
+    let dot = div().size(px(6.)).rounded_full().bg(color);
+    if ring {
+        div()
+            .size(px(14.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(theme::alpha(color, 0.30))
+            .border_1()
+            .border_color(theme::alpha(theme::core(), 0.32))
             .child(dot)
     } else {
         div()
-            .size(px(12.))
+            .size(px(14.))
             .flex()
             .flex_none()
             .items_center()

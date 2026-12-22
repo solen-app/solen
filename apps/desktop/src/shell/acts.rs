@@ -666,10 +666,17 @@ impl Shell {
             Action::Play => ("play", tr!("播放", "播放", "Play").into()),
             Action::Reveal => ("reveal", reveal().into()),
         };
+        let destructive = matches!(action, Action::DeleteFiles)
+            || (action == Action::Discard
+                && !confirming
+                && row.task.status != Status::DiscardUnfinished);
         let button = Button::new(key, label, kind)
             .when(rank == Rank::Primary, |button| button.size(Size::Large))
             .when_some(detail, |button, detail| button.detail(detail))
-            .when(action == Action::Stop, |button| button.fill(theme::live()));
+            .when(action == Action::Stop, |button| button.fill(theme::live()))
+            .when(destructive && kind == Kind::Text, |button| {
+                button.text_color(theme::alpha(theme::danger(), 0.88))
+            });
         button
             .on_click(cx.listener(move |this, _, window, cx| this.perform(id, action, window, cx)))
     }

@@ -147,8 +147,9 @@ pub fn readout(readout: &Readout, radius: f32) -> Div {
             .child(number.clone())
             .children(unit.clone().map(|unit| {
                 div()
-                    .ml(px(3.))
-                    .text_size(px(figure_size * 0.4))
+                    .ml(px(4.))
+                    .text_size(px(figure_size * 0.36))
+                    .line_height(px(figure_size * 0.36))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(theme::ink_2())
                     .child(unit)

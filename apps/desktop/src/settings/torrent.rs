@@ -135,9 +135,9 @@ impl SettingsView {
         match self.tasks.read(cx).service().set_upload_limit(picked) {
             Ok(()) => {
                 self.upload_limit = picked;
-                self.seeding_error = None;
+                self.upload_limit_error = None;
             }
-            Err(error) => self.seeding_error = Some(crate::i18n::error(&error)),
+            Err(error) => self.upload_limit_error = Some(crate::i18n::error(&error)),
         }
         cx.notify();
     }
@@ -236,7 +236,12 @@ impl SettingsView {
                     "BT 所有任務合計",
                     "Shared by all BT tasks"
                 )),
-                div().flex().flex_wrap().gap(px(8.)).children(upload),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().flex().flex_wrap().gap(px(8.)).children(upload))
+                    .children(self.upload_limit_error.clone().map(widgets::error_text)),
             ),
         ]
     }

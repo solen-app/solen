@@ -33,14 +33,13 @@ pub fn record(id: &'static str, lines: impl IntoIterator<Item = Line>) -> Div {
             });
             div()
                 .flex()
-                .items_start()
-                .gap(px(12.))
+                .items_center()
+                .gap(px(10.))
                 .child(
                     mono(div())
                         .flex_none()
-                        .min_w(px(60.))
+                        .min_w(px(58.))
                         .whitespace_nowrap()
-                        .pt(px(1.))
                         .text_size(px(11.))
                         .text_color(theme::ink_3())
                         .child(line.at),
@@ -49,22 +48,29 @@ pub fn record(id: &'static str, lines: impl IntoIterator<Item = Line>) -> Div {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_color(if line.warn {
-                            theme::warn()
-                        } else {
-                            theme::ink_2()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(if line.warn {
+                                    theme::warn()
+                                } else {
+                                    theme::ink_2()
+                                })
+                                .child(line.text),
+                        )
+                        .when(line.repeat > 1, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(theme::ink_3())
+                                    .child(format!("×{}", line.repeat)),
+                            )
                         })
-                        .child(line.text),
+                        .children(copy),
                 )
-                .when(line.repeat > 1, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .text_color(theme::ink_3())
-                            .child(format!("×{}", line.repeat)),
-                    )
-                })
-                .children(copy)
         }))
 }

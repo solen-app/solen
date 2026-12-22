@@ -143,8 +143,10 @@ pub struct SettingsView {
     seeding_ratio_input: Entity<InputState>,
     seeding_minutes_input: Entity<InputState>,
     upload_limit: Option<NonZeroU32>,
-    /// 做种或上传限速最近一次没存进去的原因
+    /// 做种设置最近一次没存进去的原因
     seeding_error: Option<String>,
+    /// 上传限速最近一次没存进去的原因
+    upload_limit_error: Option<String>,
     /// 第三方声明打不开的原因
     notices_error: Option<String>,
     /// 数据目录打不开的原因
@@ -372,6 +374,7 @@ impl SettingsView {
             seeding_minutes_input,
             upload_limit: settings.upload_limit,
             seeding_error: None,
+            upload_limit_error: None,
             notices_error: None,
             data_dir_error: None,
             diagnostics_busy: false,

@@ -35,39 +35,88 @@ impl Shell {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let activity = tasks.activity();
-        let status = format::activity(activity.running, activity.speed).filter(|_| !single);
-        let limit = tasks
-            .settings()
-            .download_limit
-            .filter(|_| !single)
-            .map(|bps| {
-                let rate = format::speed_limit(bps.get());
-                tr_format!("限速 {rate}", "限速 {rate}", "Limit {rate}")
-            });
+        let active = activity.running > 0;
+        let speed_text = format!("{}/s", format::bytes(activity.speed.max(0.) as u64));
+        let limit_badge = tasks.settings().download_limit.map(|bps| {
+            let rate = format::speed_limit(bps.get());
+            tr_format!("限 {rate}", "限 {rate}", "Cap {rate}")
+        });
         let open = matches!(self.popover, Some(super::Popover::GlobalSpeed));
+        // 顶栏实时流量胶囊：将进行中计数、实时总速、限速微标与队列控制合为单一高辨识入口
         let download_settings = div()
             .id("global-speed-btn")
             .occlude()
             .flex_none()
             .h(px(30.))
-            .px(px(10.))
-            .rounded(px(8.))
+            .px(px(11.))
+            .rounded(px(9.))
             .border_1()
-            .border_color(theme::outline())
-            .bg(theme::wash())
+            .border_color(if open {
+                theme::alpha(theme::accent(), 0.55)
+            } else if active || limit_badge.is_some() {
+                theme::outline()
+            } else {
+                theme::rule()
+            })
+            .bg(if open {
+                theme::alpha(theme::accent(), 0.14)
+            } else {
+                theme::wash()
+            })
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .text_color(theme::ink_2())
             .cursor_pointer()
-            .when(open, |el| el.bg(theme::hover()).text_color(theme::accent()))
-            .when(!open, |el| {
-                el.hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+            .hover(|s| {
+                s.bg(theme::alpha(theme::accent(), 0.12))
+                    .border_color(theme::alpha(theme::accent(), 0.45))
+                    .text_color(theme::ink())
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_global_speed_popover(window, cx);
             }))
-            .child(tr!("队列与限速", "佇列與限速", "Queue & limits"))
-            .child(if open { "▴" } else { "▾" });
+            .when(active && !single, |pill| {
+                pill.child(crate::widgets::dot(theme::accent(), 6.))
+                    .child(tr_format!(
+                        "{} 进行中 ·",
+                        "{} 進行中 ·",
+                        "{} active ·",
+                        activity.running
+                    ))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child(format!("↓ {speed_text}")),
+                    )
+            })
+            .when(!active || single, |pill| {
+                pill.child(tr!("队列与限速", "佇列與限速", "Queue & limits"))
+            })
+            .when_some(limit_badge.filter(|_| !single), |pill, cap| {
+                pill.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .bg(theme::alpha(theme::accent(), 0.15))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent())
+                        .child(cap),
+                )
+            })
+            .child(
+                div()
+                    .text_color(if open {
+                        theme::accent()
+                    } else {
+                        theme::ink_3()
+                    })
+                    .child(if open { "▴" } else { "▾" }),
+            );
         // 可用空间：不足或读不出时标警告色，只标这一段
         let space = tasks.free_space().map(|free| match free {
             Ok(bytes) => (
@@ -147,20 +196,19 @@ impl Shell {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(14.))
-                            .text_size(px(13.))
-                            .text_color(theme::ink_2())
-                            .children(status)
-                            .children(limit)
+                            .gap(px(12.))
+                            .text_size(px(12.5))
+                            .text_color(theme::ink_3())
+                            .child(download_settings)
                             .children(space.map(|(text, warn)| {
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .when(warn, |s| s.text_color(theme::warn()))
                                     .child(text)
-                            }))
-                            .child(download_settings),
+                            })),
                     )
+                    .child(div().w(px(1.)).h(px(14.)).bg(theme::rule()))
                     .child(
                         div()
                             .flex()

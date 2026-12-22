@@ -191,43 +191,105 @@ fn value(value: SharedString, unit: Option<SharedString>, plain: bool, wrap: boo
 }
 
 /// 折线的高。
-const SPARK_HEIGHT: f32 = 26.;
+const SPARK_HEIGHT: f32 = 30.;
 
-/// 速度的折线：按其中最大的一格归一，最大的一格贴着上边；全为 0 时是贴着下边的一条直线。
+/// 速度的面积折线：柔和单色面积漫射 + 1.6px 折线 + 末端实时亮点；起步期自适应展开前导零窗，避免缩成右端尖刺。
 fn spark(history: Vec<f64>) -> impl IntoElement {
-    let peak = history.iter().copied().fold(0., f64::max);
+    let clean: Vec<f64> = history
+        .into_iter()
+        .map(|v| if v.is_finite() { v.max(0.) } else { 0. })
+        .collect();
+    let peak = clean.iter().copied().fold(0., f64::max);
+    let visible: Vec<f64> = if peak > 0. {
+        let first_nz = clean.iter().position(|&v| v > 0.).unwrap_or(0);
+        let start = first_nz
+            .saturating_sub(1)
+            .min(clean.len().saturating_sub(2));
+        clean[start..].to_vec()
+    } else {
+        clean
+    };
+    let scale = (peak * 1.18).max(1.);
     let color = theme::accent();
+    let fill_color = theme::alpha(color, 0.16);
+    let head_color = theme::core();
+    let baseline_color = theme::rule();
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
-            if history.len() < 2 {
+            if visible.len() < 2 {
                 return;
             }
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
-            // 线宽 1.4：上下各留半个线宽，峰值与 0 都不被裁掉
-            let span = height - 1.4;
-            let step = width / (history.len() - 1) as f32;
-            let mut path = PathBuilder::stroke(px(1.4));
-            for (index, speed) in history.iter().enumerate() {
-                let share = if peak > 0. { (speed / peak) as f32 } else { 0. };
-                let at = point(
-                    bounds.origin.x + px(index as f32 * step),
-                    bounds.origin.y + px(0.7 + span * (1. - share)),
-                );
-                if index == 0 {
-                    path.move_to(at);
+            let pad_top = 3.0;
+            let pad_bot = 1.5;
+            let span = (height - pad_top - pad_bot).max(1.);
+            let step = width / (visible.len() - 1) as f32;
+            let bottom_y = bounds.origin.y + px(height - pad_bot);
+            let mut pts = Vec::with_capacity(visible.len());
+            for (index, speed) in visible.iter().enumerate() {
+                let share = if peak > 0. {
+                    ((speed / scale) as f32).clamp(0., 1.)
                 } else {
-                    path.line_to(at);
+                    0.
+                };
+                pts.push(point(
+                    bounds.origin.x + px(index as f32 * step),
+                    bounds.origin.y + px(pad_top + span * (1. - share)),
+                ));
+            }
+            // 底基准细线
+            let mut base = PathBuilder::stroke(px(1.));
+            base.move_to(point(bounds.origin.x, bottom_y));
+            base.line_to(point(bounds.origin.x + bounds.size.width, bottom_y));
+            if let Ok(path) = base.build() {
+                window.paint_path(path, baseline_color);
+            }
+            // 单色面积柔和填充
+            if peak > 0. {
+                let mut area = PathBuilder::fill();
+                area.move_to(point(pts[0].x, bottom_y));
+                for &pt in &pts {
+                    area.line_to(pt);
+                }
+                area.line_to(point(pts[pts.len() - 1].x, bottom_y));
+                area.close();
+                if let Ok(path) = area.build() {
+                    window.paint_path(path, fill_color);
+                }
+            }
+            // 折线本体
+            let mut line = PathBuilder::stroke(px(1.6));
+            for (index, &pt) in pts.iter().enumerate() {
+                if index == 0 {
+                    line.move_to(pt);
+                } else {
+                    line.line_to(pt);
                 }
             }
             window.paint_path(
-                path.build().expect("折线只有直线段，宽高都是有限的数"),
+                line.build().expect("折线只有直线段，宽高都是有限的数"),
                 color,
             );
+            // 末端实时亮点（有速度时点亮）
+            if peak > 0.
+                && let Some(&last) = pts.last()
+            {
+                let mut dot = PathBuilder::fill();
+                let r = px(2.4);
+                dot.move_to(point(last.x, last.y - r));
+                dot.line_to(point(last.x + r, last.y));
+                dot.line_to(point(last.x, last.y + r));
+                dot.line_to(point(last.x - r, last.y));
+                dot.close();
+                if let Ok(path) = dot.build() {
+                    window.paint_path(path, head_color);
+                }
+            }
         },
     )
-    .mt(px(8.))
+    .mt(px(6.))
     .w_full()
     .h(px(SPARK_HEIGHT))
 }

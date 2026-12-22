@@ -1885,6 +1885,27 @@ impl Render for Shell {
             .overlay
             .is_some()
             .then(|| stage::corner_disc(width, height, cx));
+        let divider = (!standby && !single && self.overlay.is_none()).then(|| {
+            let x = COLUMN_LEFT + column + 20.;
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(crate::ui::TITLE_HEIGHT + 10.))
+                .bottom(px(22.))
+                .w(px(1.))
+                .flex()
+                .flex_col()
+                .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                    180.,
+                    gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 0.),
+                    gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.18), 1.),
+                )))
+                .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                    180.,
+                    gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.18), 0.),
+                    gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 1.),
+                )))
+        });
         let single_multi_bar = (multi && single).then(|| self.render_single_multi_bar(cx));
         let popover = self.render_popover(column, layout, cx);
         let cx = &*cx;
@@ -1914,6 +1935,7 @@ impl Render for Shell {
             .children(corner)
             .child(self.render_header(tasks, single, cx))
             .child(body)
+            .children(divider)
             .children(stage)
             .children(single_multi_bar)
             .children(popover)
