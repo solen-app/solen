@@ -991,10 +991,8 @@ fn verify_content_range(
     if start != expected_start || end < start {
         return false;
     }
-    if total_part.trim() != "*"
-        && let Ok(total) = total_part.trim().parse::<u64>()
-        && total != expected_total
-    {
+    let total_str = total_part.trim();
+    if total_str != "*" && total_str.parse::<u64>().ok() != Some(expected_total) {
         return false;
     }
     true

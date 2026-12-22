@@ -2207,16 +2207,19 @@ impl Handle {
                     let total_bytes = u64::try_from(span.file_size).unwrap_or(chosen.size);
                     let piece_length = u64::try_from(span.piece_length).unwrap_or(0);
                     let file_offset = u64::try_from(span.file_offset).unwrap_or(0);
-                    let shared_for_done = self.shared.clone();
+                    let shared_for_done = Arc::downgrade(&self.shared);
                     let is_task_done: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                        let mut store = lock(&shared_for_done.store);
+                        let Some(shared) = shared_for_done.upgrade() else {
+                            return false;
+                        };
+                        let mut store = lock(&shared.store);
                         let Ok(tx) = store.transaction() else {
                             return false;
                         };
                         let Ok(Some(mut t)) = store::get(&tx, id) else {
                             return false;
                         };
-                        if let Some(ending) = lock(&shared_for_done.unsaved).get(&id) {
+                        if let Some(ending) = lock(&shared.unsaved).get(&id) {
                             ending.overlay(&mut t);
                         }
                         t.status == Status::Done
