@@ -159,6 +159,16 @@ pub(super) struct Diagnosis {
     _running: Task<()>,
 }
 
+/// BT 任务动态管理文件的展开面板状态。
+pub(super) struct TorrentFilesPanel {
+    id: TaskId,
+    files: Option<Result<Vec<solen_app::TorrentFile>, String>>,
+    wanted: Vec<i32>,
+    applying: bool,
+    error: Option<String>,
+    _task: Task<()>,
+}
+
 impl Shell {
     /// 任务 `row` 的舞台：`scene` 为它此刻要填的，放在 `layout`。返回的一层撑满窗口（原点即窗口的原点）。
     pub(super) fn render_stage(
@@ -444,6 +454,9 @@ impl Shell {
         }
         if !files.is_empty() {
             content.push(cloud_files(files, &self.cloud_scroll).into_any_element());
+        }
+        if let Some(section) = self.torrent_controls_section(row, cx) {
+            content.push(section.into_any_element());
         }
         if diagnose && let Some(section) = self.diagnosis_section(row, cx) {
             content.push(section.into_any_element());
@@ -1320,6 +1333,284 @@ impl Shell {
             );
         }
         col
+    }
+
+    /// 已定稿 BT 任务的顺序下载、首尾块优先开关与动态增删文件面板。
+    pub(super) fn torrent_controls_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
+        let spec = row.task.spec.torrent()?;
+        let id = row.task.id;
+        let sequential = spec.sequential;
+        let first_last = spec.prioritize_first_last;
+        let can_edit_files = !row.task.seeding
+            && matches!(
+                row.task.status,
+                Status::Running
+                    | Status::Paused
+                    | Status::Queued
+                    | Status::Failed(_)
+                    | Status::Done
+            );
+        let panel = self.torrent_files.as_ref().filter(|p| p.id == id);
+        let opt_err = self
+            .torrent_options_error
+            .as_ref()
+            .filter(|(tid, _)| *tid == id)
+            .map(|(_, msg)| widgets::error_text(msg.clone()));
+
+        let mut bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(widgets::chip(
+                "bt-sequential",
+                tr!("顺序下载", "順序下載", "Sequential"),
+                sequential,
+                Toward::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_torrent_options(id, Some(!sequential), None, cx);
+                }),
+            ))
+            .child(widgets::chip(
+                "bt-first-last",
+                tr!("首尾块优先", "首尾塊優先", "First & last pieces"),
+                first_last,
+                Toward::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_torrent_options(id, None, Some(!first_last), cx);
+                }),
+            ));
+        if can_edit_files {
+            let open_label = if panel.is_some() {
+                tr!("收起文件", "收起檔案", "Hide files")
+            } else {
+                tr!("管理文件", "管理檔案", "Manage files")
+            };
+            bar = bar.child(
+                Button::new("bt-manage-files", open_label, Kind::Secondary)
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_torrent_files_panel(id, cx);
+                    })),
+            );
+        }
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.))
+            .child(widgets::caption(tr!(
+                "BT 策略与文件",
+                "BT 策略與檔案",
+                "BT options & files"
+            )))
+            .child(bar)
+            .children(opt_err);
+
+        if let Some(panel) = panel {
+            let panel_body: AnyElement =
+                match &panel.files {
+                    None => widgets::note(
+                        tr!("正在读取文件列表…", "正在讀取檔案清單…", "Loading files…"),
+                        false,
+                    )
+                    .into_any_element(),
+                    Some(Err(reason)) => widgets::error_text(reason.clone()).into_any_element(),
+                    Some(Ok(files)) => {
+                        let selected_count = panel.wanted.len();
+                        let list = div().flex().flex_col().gap(px(4.)).w_full().children(
+                            files.iter().map(|file| {
+                                let idx = file.index;
+                                let checked = panel.wanted.contains(&idx);
+                                let pct = if file.size > 0 {
+                                    ((file.done.min(file.size) as f64 / file.size as f64) * 100.0)
+                                        .floor() as u64
+                                } else {
+                                    100
+                                };
+                                let prefix = if checked { "[x] " } else { "[ ] " };
+                                let label = format!(
+                                    "{prefix}{} ({}, {pct}%)",
+                                    file.path,
+                                    crate::format::bytes(file.size)
+                                );
+                                widgets::chip(
+                                    ("bt-file", idx as usize),
+                                    label,
+                                    checked,
+                                    Toward::Right,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_torrent_file(id, idx, cx);
+                                    }),
+                                )
+                            }),
+                        );
+                        let apply_label = tr_format!(
+                            "应用更改（已选 {selected_count}）",
+                            "套用變更（已選 {selected_count}）",
+                            "Apply ({selected_count} selected)"
+                        );
+                        let actions = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new(
+                                    "bt-files-all",
+                                    tr!("全选", "全選", "Select all"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.select_all_torrent_files(id, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new("bt-files-apply", apply_label, Kind::Primary)
+                                    .size(Size::Small)
+                                    .disabled(selected_count == 0 || panel.applying)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_torrent_files(id, cx);
+                                    })),
+                            );
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .w_full()
+                            .child(list)
+                            .child(actions)
+                            .children(panel.error.clone().map(widgets::error_text))
+                            .into_any_element()
+                    }
+                };
+            col = col.child(panel_body);
+        }
+        Some(col)
+    }
+
+    fn toggle_torrent_options(
+        &mut self,
+        id: TaskId,
+        sequential: Option<bool>,
+        prioritize_first_last: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.tasks.read(cx).service().set_torrent_options(
+            id,
+            sequential,
+            prioritize_first_last,
+        ) {
+            Ok(_) => {
+                self.torrent_options_error = None;
+            }
+            Err(error) => {
+                self.torrent_options_error = Some((id, crate::i18n::error(&error)));
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_torrent_files_panel(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if self.torrent_files.as_ref().is_some_and(|p| p.id == id) {
+            self.torrent_files = None;
+            cx.notify();
+            return;
+        }
+        let handle = self.tasks.read(cx).service().torrent_files(id);
+        let task = cx.spawn(async move |this, cx| {
+            let result = match handle.await {
+                Ok(Ok(files)) => Ok(files),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(panel) = &mut this.torrent_files
+                    && panel.id == id
+                {
+                    if let Ok(files) = &result {
+                        panel.wanted = files.iter().filter(|f| f.wanted).map(|f| f.index).collect();
+                    }
+                    panel.files = Some(result);
+                    cx.notify();
+                }
+            });
+        });
+        self.torrent_files = Some(TorrentFilesPanel {
+            id,
+            files: None,
+            wanted: Vec::new(),
+            applying: false,
+            error: None,
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    fn toggle_torrent_file(&mut self, id: TaskId, index: i32, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.torrent_files
+            && panel.id == id
+        {
+            if let Some(pos) = panel.wanted.iter().position(|&i| i == index) {
+                panel.wanted.remove(pos);
+            } else {
+                panel.wanted.push(index);
+            }
+            panel.error = None;
+            cx.notify();
+        }
+    }
+
+    fn select_all_torrent_files(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.torrent_files
+            && panel.id == id
+            && let Some(Ok(files)) = &panel.files
+        {
+            panel.wanted = files.iter().map(|f| f.index).collect();
+            panel.error = None;
+            cx.notify();
+        }
+    }
+
+    fn apply_torrent_files(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.torrent_files else {
+            return;
+        };
+        if panel.id != id || panel.wanted.is_empty() || panel.applying {
+            return;
+        }
+        let wanted = panel.wanted.clone();
+        panel.applying = true;
+        panel.error = None;
+        let handle = self.tasks.read(cx).service().set_torrent_files(id, wanted);
+        panel._task = cx.spawn(async move |this, cx| {
+            let result = match handle.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(panel) = &mut this.torrent_files
+                    && panel.id == id
+                {
+                    panel.applying = false;
+                    match result {
+                        Ok(()) => {
+                            this.torrent_files = None;
+                        }
+                        Err(msg) => {
+                            panel.error = Some(msg);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        });
+        cx.notify();
     }
 
     /// 在下或做种的 BT 任务的诊断一节：按 `Bad → Warn → Ok` 置顶异常项，并附带冷却的手动「刷新节点」按钮。

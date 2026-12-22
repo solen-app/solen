@@ -467,6 +467,7 @@ mod tests {
             index,
             path: path.to_owned(),
             size: 10,
+            done: 0,
             wanted: true,
             shares_previous_piece: false,
         };
@@ -544,6 +545,7 @@ mod tests {
             index,
             path: path.to_owned(),
             size,
+            done: 0,
             wanted: true,
             shares_previous_piece: false,
         };

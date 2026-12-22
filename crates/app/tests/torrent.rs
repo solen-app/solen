@@ -95,6 +95,8 @@ fn seed_with(
         trust_pieces: false,
         paused: false,
         upload_only: false,
+        sequential: false,
+        prioritize_first_last: false,
     };
     seeder
         .add_resume(&resume, &id, dir.to_str().unwrap(), options)
@@ -1393,4 +1395,112 @@ fn public_tracker_cache_bt_settings_and_reannounce_work_end_to_end() {
     service.close().unwrap();
     drop(seeder);
     drop(seeder2);
+}
+
+/// 端到端验证：BT 任务下载中/完成后动态改选文件（共享边界块 .parts 无损复用、不重复下载）、
+/// 顺序下载与首尾块优先开关持久化并在重启后保留。
+#[test]
+fn dynamic_file_selection_and_sequential_options_persist_and_finish() {
+    let dir = test_dir("dynamic-files-and-options");
+    let store_path = dir.join("tasks.sqlite");
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let rt = Runtime::new().unwrap();
+    // v1_only=true 让 a.bin 与 b.bin 共享边界块
+    let (seeder, id) = seed(&dir.join("seed"), false, true);
+    let uri = magnet(&id, &seeder);
+
+    let task_id = {
+        let (service, mut events) = service_with(&store_path, Vec::new());
+        service.set_seeding(Seeding::Off).unwrap();
+
+        // 1. 仅选 a.bin 开始下载，途中开启顺序下载与首尾块优先
+        let (task, info) = start(&rt, &service, &uri, &downloads, |info| {
+            info.files
+                .iter()
+                .filter(|f| f.path.ends_with("a.bin"))
+                .map(|f| f.index)
+                .collect()
+        });
+        let idx_a = info
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("a.bin"))
+            .unwrap()
+            .index;
+        let idx_b = info
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("b.bin"))
+            .unwrap()
+            .index;
+
+        let updated = service
+            .set_torrent_options(task.id, Some(true), Some(true))
+            .unwrap();
+        let spec = updated.spec.torrent().unwrap();
+        assert!(spec.sequential && spec.prioritize_first_last);
+
+        assert_eq!(
+            rt.block_on(until(&mut events, task.id, |_| false)),
+            Some(Status::Done)
+        );
+        assert_eq!(
+            std::fs::read(downloads.join("album/a.bin")).unwrap(),
+            content(A, 1)
+        );
+        assert!(!downloads.join("album/b.bin").exists());
+
+        // 2. 已完成非做种任务动态增选 b.bin：状态自动切回 Paused，重启服务后保留顺序/首尾块开关并补下 b.bin
+        let files_before = rt
+            .block_on(service.torrent_files(task.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            files_before.iter().find(|f| f.index == idx_a).unwrap().done,
+            u64::from(A)
+        );
+        assert!(
+            !files_before
+                .iter()
+                .find(|f| f.index == idx_b)
+                .unwrap()
+                .wanted
+        );
+
+        let reopened = rt
+            .block_on(service.set_torrent_files(task.id, vec![idx_a, idx_b]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.status, Status::Paused);
+        service.close().unwrap();
+        task.id
+    };
+
+    // 3. 重启后确认 sequential/prioritize_first_last 保留，继续下载补齐 b.bin 且两文件内容 100% 准确
+    let (service, mut events) = service_with(&store_path, Vec::new());
+    let persisted = service
+        .tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == task_id)
+        .unwrap();
+    let persisted_spec = persisted.spec.torrent().unwrap();
+    assert!(persisted_spec.sequential && persisted_spec.prioritize_first_last);
+
+    service.resume(task_id).unwrap();
+    assert_eq!(
+        rt.block_on(until(&mut events, task_id, |_| false)),
+        Some(Status::Done)
+    );
+    assert_eq!(
+        std::fs::read(downloads.join("album/a.bin")).unwrap(),
+        content(A, 1)
+    );
+    assert_eq!(
+        std::fs::read(downloads.join("album/b.bin")).unwrap(),
+        content(B, 2)
+    );
+    service.close().unwrap();
+    drop(seeder);
 }

@@ -206,6 +206,10 @@ pub struct Shell {
     task_proxy: Option<task_proxy::Editor>,
     /// BT 任务的诊断（见 skeleton 的诊断一节）
     diagnosis: Option<skeleton::Diagnosis>,
+    /// BT 任务动态管理文件面板状态
+    torrent_files: Option<skeleton::TorrentFilesPanel>,
+    /// BT 选项（顺序下载 / 首尾块优先）切换报错
+    torrent_options_error: Option<(TaskId, String)>,
     /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
     reannounce_at: HashMap<TaskId, Instant>,
     reannounce_error: Option<(TaskId, String)>,
@@ -379,6 +383,8 @@ impl Shell {
             editing_headers: None,
             task_proxy: None,
             diagnosis: None,
+            torrent_files: None,
+            torrent_options_error: None,
             reannounce_at: HashMap::new(),
             reannounce_error: None,
             _reannounce_tick: None,

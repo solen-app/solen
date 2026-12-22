@@ -33,6 +33,9 @@ pub enum Call {
     SetAfterQueue(SetAfterQueue),
     CancelAfterQueue,
     Diagnose(Id),
+    TorrentFiles(Id),
+    SetTorrentFiles(SetTorrentFiles),
+    SetTorrentOptions(SetTorrentOptions),
     CheckNetwork,
     Settings,
     SetSettings(Box<Patch>),
@@ -103,6 +106,9 @@ impl Call {
                 read::<Nothing>(params).map(|_| Call::CancelAfterQueue)?
             }
             "tasks.diagnose" => Call::Diagnose(read(params)?),
+            "tasks.torrentFiles" => Call::TorrentFiles(read(params)?),
+            "tasks.setTorrentFiles" => Call::SetTorrentFiles(read(params)?),
+            "tasks.setTorrentOptions" => Call::SetTorrentOptions(read(params)?),
             "bt.checkNetwork" => read::<Nothing>(params).map(|_| Call::CheckNetwork)?,
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
             "settings.set" => Call::SetSettings(read(params)?),
@@ -172,6 +178,21 @@ pub struct Auth {
 #[serde(deny_unknown_fields)]
 pub struct Id {
     pub id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetTorrentFiles {
+    pub id: i64,
+    pub wanted: Vec<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetTorrentOptions {
+    pub id: i64,
+    pub sequential: Option<bool>,
+    pub prioritize_first_last: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
