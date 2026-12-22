@@ -46,6 +46,9 @@ solen --control-port 0    # 0 为由系统分配端口
 | `schedule.setAfterQueue` | `action`（`"none"` \| `"sleep"` \| `"shutdown"`，仅当前会话生效，不持久化） | `{ afterQueue }` |
 | `schedule.cancelAfterQueue` | | `{ afterQueue }`：取消正在进行的睡眠/关机倒计时并复位 |
 | `tasks.diagnose` | `id` | `{ checks }`：按 `bad → warn → ok` 排序的 BT 诊断项（`{ item, level, text }`） |
+| `tasks.torrentFiles` | `id` | `{ files }`：BT 任务各文件列表（`index`、`path`、`size`、`done`、`wanted`、`sharesPreviousPiece`） |
+| `tasks.setTorrentFiles` | `id`，`wanted`（非空文件序号数组） | `{ task }`：动态增删 BT 任务所选文件（维护 `.parts` 边界块、已校验分片零重复拉取） |
+| `tasks.setTorrentOptions` | `id`，`sequential?`，`prioritizeFirstLast?` | `{ task }`：切换 BT 任务顺序下载与首尾块优先（运行中即时生效） |
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |

@@ -603,10 +603,11 @@ enum Control {
         cancel: CancellationToken,
         speed_limit: watch::Sender<Option<NonZeroU64>>,
     },
-    /// 取消即暂停；附带单任务限速通道
+    /// 取消即暂停；附带单任务限速通道与动态改选文件后的续传持久化唤醒
     Torrent {
         cancel: CancellationToken,
         speed_limit: watch::Sender<Option<NonZeroU64>>,
+        save_resume: Arc<tokio::sync::Notify>,
     },
     /// 取消即暂停；附带单任务限速通道
     Cloud {
@@ -702,6 +703,7 @@ struct FileRun {
 struct TorrentRun {
     cancel: CancellationToken,
     speed_limit: watch::Sender<Option<NonZeroU64>>,
+    save_resume: Arc<tokio::sync::Notify>,
     work: Work<torrent::Ended>,
 }
 
@@ -1967,8 +1969,187 @@ impl Handle {
             };
             // 在下或做种的已建过会话；关闭之后没有了
             let engine = shared.bt.existing().ok_or(Error::Closed)?;
-            torrent::diagnose(&engine, &spec.info_hash, seeding, limit, shared.bt.proxy()).await
+            let cgnat_local = crate::netcheck::has_cgnat_ipv4().await;
+            torrent::diagnose(
+                &engine,
+                &spec.info_hash,
+                seeding,
+                limit,
+                shared.bt.proxy(),
+                cgnat_local,
+            )
+            .await
         })
+    }
+
+    /// 查 BT 任务各文件的当前选中状态与进度（运行中/做种中直接查会话实时进度，其余从续传数据解析）。
+    pub fn torrent_files(&self, id: TaskId) -> JoinHandle<Result<Vec<crate::TorrentFile>, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            let (spec, resume) = {
+                let mut store = lock(&shared.store);
+                let tx = store.transaction()?;
+                let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+                let spec =
+                    task.spec.torrent().cloned().ok_or_else(|| {
+                        Error::InvalidInput("仅 BT 任务支持查看文件列表".to_owned())
+                    })?;
+                let stored = store::torrent_resume(&tx, id)?;
+                let resume = lock(&shared.unsaved)
+                    .get(&id)
+                    .and_then(|ending| ending.resume.clone())
+                    .unwrap_or(stored);
+                (spec, resume)
+            };
+            let active =
+                lock(&shared.running).contains_key(&id) || lock(&shared.seeders).contains_key(&id);
+            if active
+                && let Some(engine) = shared.bt.existing()
+                && let Ok(files) = engine.files(&spec.info_hash)
+            {
+                return Ok(files);
+            }
+            let info = tokio::task::spawn_blocking(move || TorrentInfo::of(&resume.data))
+                .await
+                .expect("读种子信息不会 panic，运行时关闭时本任务也一起丢弃")
+                .map_err(|error| Error::Corrupt(format!("{id}的续传数据：{error}")))?;
+            Ok(info.files)
+        })
+    }
+
+    /// 动态修改 BT 任务的要下文件集合（至少选一个）：
+    /// - 运行中：即时对活跃种子调用 `prioritize_files`（libtorrent 自动维护 `.parts` 共享边界块，已校验分片零重复拉取），并异步落盘最新续传数据；
+    /// - 停着（暂停 / 排队 / 失败 / 已完成且未做种）：以暂停载入会话执行 `set_wanted_files` 导出 `.parts` 并保存续传数据；若已完成任务新增了未下完的文件，状态切回 `Paused` 供继续补下。
+    pub fn set_torrent_files(
+        &self,
+        id: TaskId,
+        wanted: Vec<i32>,
+    ) -> JoinHandle<Result<Task, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            if wanted.is_empty() {
+                return Err(Error::InvalidInput("至少选择一个要下载的文件".to_owned()));
+            }
+            let (task, spec, resume, session_state) = {
+                let mut store = lock(&shared.store);
+                let tx = store.transaction()?;
+                let mut task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+                let spec =
+                    task.spec.torrent().cloned().ok_or_else(|| {
+                        Error::InvalidInput("仅 BT 任务支持修改所选文件".to_owned())
+                    })?;
+                let stored = store::torrent_resume(&tx, id)?;
+                let unsaved = lock(&shared.unsaved).get(&id).cloned();
+                if let Some(ending) = &unsaved {
+                    ending.overlay(&mut task);
+                }
+                let resume = unsaved.and_then(|ending| ending.resume).unwrap_or(stored);
+                (task, spec, resume, store::torrent_session(&tx)?)
+            };
+            if lock(&shared.discarding).contains(&id) {
+                return Err(Error::Discarding(id));
+            }
+            if lock(&shared.seeders).contains_key(&id) {
+                return Err(Error::Seeding(id));
+            }
+            let save_notify =
+                lock(&shared.running)
+                    .get(&id)
+                    .and_then(|entry| match &entry.control {
+                        Control::Torrent { save_resume, .. } => Some(save_resume.clone()),
+                        _ => None,
+                    });
+            if let Some(save_resume) = save_notify {
+                let engine = shared.bt.existing().ok_or(Error::Closed)?;
+                engine.set_wanted_files(&spec.info_hash, &wanted, spec.prioritize_first_last)?;
+                save_resume.notify_one();
+                return Ok(task);
+            }
+            if !matches!(
+                task.status,
+                Status::Paused | Status::Queued | Status::Failed(_) | Status::Done
+            ) {
+                return Err(Error::InvalidInput("当前状态不支持修改所选文件".to_owned()));
+            }
+            let engine = shared.torrent_engine(session_state)?;
+            let folder = torrent_folder(&spec);
+            let updated_resume =
+                torrent::update_stopped_files(engine, &spec.info_hash, &resume, &folder, &wanted)
+                    .await?;
+            let data = updated_resume.data.clone();
+            let info = tokio::task::spawn_blocking(move || TorrentInfo::of(&data))
+                .await
+                .expect("读种子信息不会 panic")?;
+            let has_unfinished = info.done < info.wanted();
+            let updated_task = {
+                let mut store = lock(&shared.store);
+                // 持 store 锁重新核验并发状态，防止 update_stopped_files 期间任务已被启动、做种或放弃
+                if lock(&shared.discarding).contains(&id) {
+                    return Err(Error::Discarding(id));
+                }
+                if lock(&shared.seeders).contains_key(&id) {
+                    return Err(Error::Seeding(id));
+                }
+                if lock(&shared.running).contains_key(&id) {
+                    return Err(Error::Running(id));
+                }
+                shared.write_in(&mut store, |tx| {
+                    let current = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
+                    if !matches!(
+                        current.status,
+                        Status::Paused | Status::Queued | Status::Failed(_) | Status::Done
+                    ) {
+                        return Err(Error::InvalidInput("任务状态已变更，请重试".to_owned()));
+                    }
+                    if current.status == Status::Done && has_unfinished {
+                        store::reopen_done_torrent(tx, id, &updated_resume)
+                    } else {
+                        store::set_torrent_resume(tx, id, &updated_resume)?;
+                        store::get(tx, id)?.ok_or(Error::NotFound(id))
+                    }
+                })?
+            };
+            shared.events.send(Event::Changed {
+                task: Box::new(updated_task.clone()),
+            });
+            Ok(updated_task)
+        })
+    }
+
+    /// 切换 BT 任务的顺序下载与首尾块优先开关（持久化到存储；任务运行中即时生效）。
+    pub fn set_torrent_options(
+        &self,
+        id: TaskId,
+        sequential: Option<bool>,
+        prioritize_first_last: Option<bool>,
+    ) -> Result<Task, Error> {
+        let (task, spec) = {
+            let mut store = lock(&self.shared.store);
+            let updated = self.shared.write_in(&mut store, |tx| {
+                let current = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
+                if current.spec.torrent().is_none() {
+                    return Err(Error::InvalidInput(
+                        "仅 BT 任务支持顺序下载与首尾块优先设置".to_owned(),
+                    ));
+                }
+                store::set_torrent_options(tx, id, sequential, prioritize_first_last)
+            })?;
+            let spec = updated.spec.torrent().expect("已确认为 BT 任务").clone();
+            (updated, spec)
+        };
+        let is_running = lock(&self.shared.running).contains_key(&id);
+        if is_running && let Some(engine) = self.shared.bt.existing() {
+            if let Some(seq) = sequential {
+                engine.set_sequential(&spec.info_hash, seq)?;
+            }
+            if let Some(first_last) = prioritize_first_last {
+                engine.set_prioritize_first_last(&spec.info_hash, first_last)?;
+            }
+        }
+        self.shared.events.send(Event::Changed {
+            task: Box::new(task.clone()),
+        });
+        Ok(task)
     }
 
     /// 手动刷新正在下载或做种的 BT 任务的节点（严格遵守 tracker `min_interval`，私有种子不触达 DHT / LSD）。
@@ -3948,7 +4129,9 @@ impl Shared {
             let url = proxy_url.as_ref()?;
             Some(netcheck::through_proxy(url, &bootstrap_hosts).await)
         };
-        let (dht, ipv6, trackers, proxied) = tokio::join!(direct, ipv6, udp_trackers, proxied);
+        let cgnat = netcheck::has_cgnat_ipv4();
+        let (dht, ipv6, trackers, proxied, cgnat_local) =
+            tokio::join!(direct, ipv6, udp_trackers, proxied, cgnat);
         let proxy = match (proxy_url, proxied) {
             (Some(url), Some(through)) => {
                 let through = through.map_err(socket)?;
@@ -3971,7 +4154,7 @@ impl Shared {
             trackers,
             ipv6,
             proxy,
-            session: engine.map(|engine| engine.session_facts()),
+            session: engine.map(|engine| engine.session_facts(cgnat_local)),
         }))
     }
 
@@ -4673,7 +4856,12 @@ impl Shared {
                     })
                     .await
                     .expect("改根名不会 panic，运行时关闭时本任务也一起丢弃")?;
-                    let kind = Kind::Torrent(TorrentSpec { info_hash, root });
+                    let kind = Kind::Torrent(TorrentSpec {
+                        info_hash,
+                        root,
+                        sequential: false,
+                        prioritize_first_last: false,
+                    });
                     (root_name, None, Some(placed), kind, renamed)
                 }
                 DraftKind::Cloud { .. } => unreachable!("云离线的草稿上面已交给 create_cloud"),
@@ -4974,15 +5162,19 @@ impl Shared {
         let resume = store::torrent_resume(tx, id)?;
         let cancel = CancellationToken::new();
         let (speed_tx, speed_rx) = watch::channel(initial_limit);
+        let save_resume = Arc::new(tokio::sync::Notify::new());
         let events = self.events.clone();
         let speed = self.speed.clone();
         let shared = self.clone();
         let (info_hash, folder) = (spec.info_hash.clone(), torrent_folder(spec));
+        let (sequential, prioritize_first_last) = (spec.sequential, spec.prioritize_first_last);
         let seeding = self.seeding.subscribe();
         let mut slot_tracker = TorrentSlotTracker::new(TORRENT_STALL_YIELD_AFTER);
         let work = Box::pin({
             let cancel = cancel.clone();
+            let save_resume = save_resume.clone();
             async move {
+                let saving = shared.clone();
                 let ended = torrent::run(
                     engine,
                     &info_hash,
@@ -4992,6 +5184,9 @@ impl Shared {
                         seeding,
                         speed_limit: speed_rx,
                         cancel,
+                        sequential,
+                        prioritize_first_last,
+                        save_resume,
                     },
                     |progress| {
                         speed.set_bt_rate(id, progress.download_rate);
@@ -5012,6 +5207,11 @@ impl Shared {
                             progress: Box::new(progress),
                         });
                     },
+                    move |resume| {
+                        let mut store = lock(&saving.store);
+                        let _ = saving
+                            .write_in(&mut store, |tx| store::set_torrent_resume(tx, id, &resume));
+                    },
                 )
                 .await;
                 speed.clear_bt_rate(id);
@@ -5021,6 +5221,7 @@ impl Shared {
         Ok(TorrentRun {
             cancel,
             speed_limit: speed_tx,
+            save_resume,
             work,
         })
     }
@@ -5780,6 +5981,7 @@ impl Shared {
             Control::Torrent {
                 cancel: run.cancel.clone(),
                 speed_limit: run.speed_limit.clone(),
+                save_resume: run.save_resume.clone(),
             },
             occupies_slot,
         );

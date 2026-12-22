@@ -50,11 +50,15 @@ pub(crate) struct Facts {
     /// 在监听的端口；0 为没在监听
     pub listen_port: u16,
     pub listen_error: String,
-    /// UPnP、NAT-PMP 映射到的外部端口（0 为没映射成）与最近一次失败的说明
-    pub upnp_port: u16,
+    /// UPnP、NAT-PMP 映射到的外部 TCP / UDP 端口（0 为没映射成）与最近一次失败的说明
+    pub upnp_tcp_port: u16,
+    pub upnp_udp_port: u16,
     pub upnp_error: String,
-    pub natpmp_port: u16,
+    pub natpmp_tcp_port: u16,
+    pub natpmp_udp_port: u16,
     pub natpmp_error: String,
+    /// 本机默认出接口 IPv4 位于 RFC 6598 运营商级 NAT（100.64.0.0/10）地址段
+    pub cgnat_local: bool,
     /// DHT 路由表里的节点数；None 为没统计到
     pub dht_nodes: Option<u64>,
     pub incoming: bool,
@@ -215,7 +219,7 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
         ));
         return checks_after_connectivity(facts, checks);
     }
-    checks.push(if facts.listen_port > 0 {
+    checks.push(if facts.listen_port > 0 && facts.listen_error.is_empty() {
         check(
             CheckItem::Listen,
             CheckLevel::Ok,
@@ -224,6 +228,18 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
                 "在連接埠 {} 接受連入",
                 "Listening on port {}",
                 facts.listen_port
+            ),
+        )
+    } else if facts.listen_port > 0 {
+        check(
+            CheckItem::Listen,
+            CheckLevel::Warn,
+            diagnostic!(
+                "已在端口 {} 监听，但部分协议绑定失败（{}），可能存在端口冲突",
+                "已在連接埠 {} 監聽，但部分協定繫結失敗（{}），可能存在連接埠衝突",
+                "Listening on port {}, but some protocols failed to bind ({}). Port may be in use.",
+                facts.listen_port,
+                facts.listen_error
             ),
         )
     } else {
@@ -243,9 +259,18 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
         )
     });
     let listening = facts.listen_port > 0;
-    let mapped = [("UPnP", facts.upnp_port), ("NAT-PMP", facts.natpmp_port)]
-        .into_iter()
-        .find(|(_, port)| *port > 0);
+    let mapped_tcp = [
+        ("UPnP", facts.upnp_tcp_port),
+        ("NAT-PMP", facts.natpmp_tcp_port),
+    ]
+    .into_iter()
+    .find(|(_, port)| *port > 0);
+    let mapped_udp = [
+        ("UPnP", facts.upnp_udp_port),
+        ("NAT-PMP", facts.natpmp_udp_port),
+    ]
+    .into_iter()
+    .find(|(_, port)| *port > 0);
     let errors: Vec<String> = [
         ("UPnP", &facts.upnp_error),
         ("NAT-PMP", &facts.natpmp_error),
@@ -254,23 +279,75 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
     .filter(|(_, error)| !error.is_empty())
     .map(|(via, error)| format!("{via} · {error}"))
     .collect();
-    checks.push(match mapped {
+    checks.push(match (mapped_tcp, mapped_udp) {
         _ if !listening => check(
             CheckItem::PortMapping,
             CheckLevel::Warn,
             diagnostic!("未监听端口，无法映射", "未監聽連接埠，無法對應", "No listening port to map"),
         ),
-        Some((via, port)) => check(
-            CheckItem::PortMapping,
-            CheckLevel::Ok,
-            diagnostic!("路由器已映射端口（{via}，外部 {port}）", "路由器已對應連接埠（{via}，外部 {port}）", "Port mapped via {via} to external port {port}"),
-        ),
-        None if errors.is_empty() => check(
+        (Some((via_tcp, tcp_port)), Some((via_udp, udp_port))) => {
+            if via_tcp == via_udp && tcp_port == udp_port {
+                check(
+                    CheckItem::PortMapping,
+                    CheckLevel::Ok,
+                    diagnostic!(
+                        "路由器已映射 TCP / UDP 端口（{via_tcp}，外部 {tcp_port}）",
+                        "路由器已對應 TCP / UDP 連接埠（{via_tcp}，外部 {tcp_port}）",
+                        "TCP / UDP port mapped via {via_tcp} to external port {tcp_port}"
+                    ),
+                )
+            } else {
+                check(
+                    CheckItem::PortMapping,
+                    CheckLevel::Ok,
+                    diagnostic!(
+                        "路由器已映射端口（TCP：{via_tcp} {tcp_port}，UDP：{via_udp} {udp_port}）",
+                        "路由器已對應連接埠（TCP：{via_tcp} {tcp_port}，UDP：{via_udp} {udp_port}）",
+                        "Ports mapped (TCP · {via_tcp} {tcp_port}, UDP · {via_udp} {udp_port})"
+                    ),
+                )
+            }
+        }
+        (Some((via, port)), None) => {
+            let reason = if errors.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", errors.join(" · "))
+            };
+            check(
+                CheckItem::PortMapping,
+                CheckLevel::Warn,
+                diagnostic!(
+                    "仅映射了 TCP 端口（{via}，外部 {port}），UDP 尚未映射{reason}；请在路由器手动映射端口 {} 的 UDP",
+                    "僅對應了 TCP 連接埠（{via}，外部 {port}），UDP 尚未對應{reason}；請在路由器手動對應連接埠 {} 的 UDP",
+                    "TCP port mapped via {via} (external {port}), but UDP is not mapped{reason}. Forward UDP port {} on your router.",
+                    facts.listen_port
+                ),
+            )
+        }
+        (None, Some((via, port))) => {
+            let reason = if errors.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", errors.join(" · "))
+            };
+            check(
+                CheckItem::PortMapping,
+                CheckLevel::Warn,
+                diagnostic!(
+                    "仅映射了 UDP 端口（{via}，外部 {port}），TCP 尚未映射{reason}；请在路由器手动映射端口 {} 的 TCP",
+                    "僅對應了 UDP 連接埠（{via}，外部 {port}），TCP 尚未對應{reason}；請在路由器手動對應連接埠 {} 的 TCP",
+                    "UDP port mapped via {via} (external {port}), but TCP is not mapped{reason}. Forward TCP port {} on your router.",
+                    facts.listen_port
+                ),
+            )
+        }
+        (None, None) if errors.is_empty() => check(
             CheckItem::PortMapping,
             CheckLevel::Warn,
             diagnostic!("路由器尚未响应端口映射", "路由器尚未回應連接埠對應", "No response to the port mapping request yet"),
         ),
-        None => check(
+        (None, None) => check(
             CheckItem::PortMapping,
             CheckLevel::Warn,
             diagnostic!(
@@ -293,6 +370,16 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
             CheckItem::Incoming,
             CheckLevel::Warn,
             diagnostic!("未监听端口，外部节点无法连入", "未監聽連接埠，外部節點無法連入", "No listening port. Incoming connections are unavailable."),
+        )
+    } else if facts.cgnat_local {
+        check(
+            CheckItem::Incoming,
+            CheckLevel::Warn,
+            diagnostic!(
+                "检测到本机处于运营商级 NAT（CGNAT，100.64.0.0/10），IPv4 端口映射无效，外部节点无法经 IPv4 连入；建议开启 IPv6 或使用支持 UDP 的代理",
+                "偵測到本機處於電信業者級 NAT（CGNAT，100.64.0.0/10），IPv4 連接埠對應無效，外部節點無法經 IPv4 連入；建議開啟 IPv6 或使用支援 UDP 的代理",
+                "Detected carrier-grade NAT (CGNAT, 100.64.0.0/10). IPv4 port mapping will not allow incoming peers. Enable IPv6 or use a UDP-capable proxy."
+            ),
         )
     } else {
         check(
@@ -589,10 +676,13 @@ mod tests {
             proxy: None,
             listen_port: 51413,
             listen_error: String::new(),
-            upnp_port: 51413,
+            upnp_tcp_port: 51413,
+            upnp_udp_port: 51413,
             upnp_error: String::new(),
-            natpmp_port: 0,
+            natpmp_tcp_port: 0,
+            natpmp_udp_port: 0,
             natpmp_error: String::new(),
+            cgnat_local: false,
             dht_nodes: Some(320),
             incoming: true,
             private: false,
@@ -653,11 +743,31 @@ mod tests {
         assert!(text(&facts, CheckItem::PortMapping).contains("未监听端口"));
         assert!(text(&facts, CheckItem::Incoming).contains("未监听端口"));
         let mut facts = healthy();
-        facts.upnp_port = 0;
+        facts.upnp_tcp_port = 0;
+        facts.upnp_udp_port = 0;
         facts.upnp_error = "no router".into();
         assert_eq!(level(&facts, CheckItem::PortMapping), CheckLevel::Warn);
         let mapping = text(&facts, CheckItem::PortMapping);
         assert!(mapping.contains("no router") && mapping.contains("51413"));
+        // 仅 TCP 映射成功而 UDP 缺失时应报 Warn 并提示映射 UDP
+        let mut partial_map = healthy();
+        partial_map.upnp_udp_port = 0;
+        assert_eq!(
+            level(&partial_map, CheckItem::PortMapping),
+            CheckLevel::Warn
+        );
+        assert!(text(&partial_map, CheckItem::PortMapping).contains("UDP"));
+        // 部分协议端口冲突（TCP 已监听但 UDP 绑定失败）应报 Warn 而非 Ok
+        let mut partial_listen = healthy();
+        partial_listen.listen_error = "udp address in use".into();
+        assert_eq!(level(&partial_listen, CheckItem::Listen), CheckLevel::Warn);
+        assert!(text(&partial_listen, CheckItem::Listen).contains("端口冲突"));
+        // 本机处于 CGNAT（100.64.0.0/10）且无外部连入时明确提示
+        let mut cgnat = healthy();
+        cgnat.incoming = false;
+        cgnat.cgnat_local = true;
+        assert_eq!(level(&cgnat, CheckItem::Incoming), CheckLevel::Warn);
+        assert!(text(&cgnat, CheckItem::Incoming).contains("100.64.0.0/10"));
         let mut facts = healthy();
         facts.dht_nodes = Some(0);
         assert_eq!(level(&facts, CheckItem::Dht), CheckLevel::Warn);
@@ -710,7 +820,8 @@ mod tests {
             error: String::new(),
         });
         facts.listen_port = 0;
-        facts.upnp_port = 0;
+        facts.upnp_tcp_port = 0;
+        facts.upnp_udp_port = 0;
         facts.incoming = false;
         assert!(
             checks(&facts)

@@ -140,6 +140,8 @@ pub struct SettingsView {
     language_error: Option<String>,
     /// 存着的做种设置与上传限速
     seeding: Seeding,
+    seeding_ratio_input: Entity<InputState>,
+    seeding_minutes_input: Entity<InputState>,
     upload_limit: Option<NonZeroU32>,
     /// 做种或上传限速最近一次没存进去的原因
     seeding_error: Option<String>,
@@ -276,6 +278,35 @@ impl SettingsView {
                 cx.notify();
             });
         });
+        let (initial_ratio, initial_minutes) = match settings.seeding {
+            Seeding::Until {
+                ratio_percent,
+                minutes,
+            } => (
+                ratio_percent
+                    .map(|p| format!("{:.2}", f64::from(p.get()) / 100.0))
+                    .map(|s| s.trim_end_matches('0').trim_end_matches('.').to_owned())
+                    .unwrap_or_default(),
+                minutes.map(|m| m.get().to_string()).unwrap_or_default(),
+            ),
+            Seeding::Off => (String::new(), String::new()),
+        };
+        let seeding_ratio_input = cx.new(|cx| {
+            let state = crate::i18n::input(window, cx, || tr!("如 1.0", "如 1.0", "e.g. 1.0"));
+            if initial_ratio.is_empty() {
+                state
+            } else {
+                state.default_value(initial_ratio)
+            }
+        });
+        let seeding_minutes_input = cx.new(|cx| {
+            let state = crate::i18n::input(window, cx, || tr!("分钟", "分鐘", "min"));
+            if initial_minutes.is_empty() {
+                state
+            } else {
+                state.default_value(initial_minutes)
+            }
+        });
         let torrent_port = settings.torrent_port;
         let torrent_port_input = cx.new(|cx| {
             let state = crate::i18n::input(window, cx, || "1024–65535");
@@ -337,6 +368,8 @@ impl SettingsView {
             language: settings.language,
             language_error: None,
             seeding: settings.seeding,
+            seeding_ratio_input,
+            seeding_minutes_input,
             upload_limit: settings.upload_limit,
             seeding_error: None,
             notices_error: None,

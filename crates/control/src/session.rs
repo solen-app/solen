@@ -442,6 +442,23 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 wire::checks(&checks, lang)
             })
         }
+        Call::TorrentFiles(call::Id { id }) => {
+            later(handle.torrent_files(TaskId(id)), move |files| {
+                wire::torrent_files(&files)
+            })
+        }
+        Call::SetTorrentFiles(call::SetTorrentFiles { id, wanted }) => later(
+            handle.set_torrent_files(TaskId(id), wanted),
+            move |task| json!({ "task": wire::task(&task) }),
+        ),
+        Call::SetTorrentOptions(call::SetTorrentOptions {
+            id,
+            sequential,
+            prioritize_first_last,
+        }) => {
+            let task = handle.set_torrent_options(TaskId(id), sequential, prioritize_first_last)?;
+            Done::Now(json!({ "task": wire::task(&task) }))
+        }
         Call::CheckNetwork => {
             let lang = effective_language(handle);
             let task = handle.check_network();
