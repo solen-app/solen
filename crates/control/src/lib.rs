@@ -1,6 +1,7 @@
 //! 控制协议：外部程序在本机经 WebSocket 控制应用，信封为 JSON-RPC 2.0，用法见 README.md。只监听
 //! 127.0.0.1；带 `Origin` 头的连接（浏览器里的网页发起的）一律拒绝，其余先凭令牌通过鉴权。
 
+pub mod aria2;
 mod call;
 mod queue;
 mod rpc;
@@ -8,6 +9,7 @@ mod server;
 mod session;
 mod wire;
 
+pub use aria2::{Aria2Options, Aria2Server};
 pub use server::{Options, Server, StartError, forget, new_token};
 
 use tokio::sync::oneshot;

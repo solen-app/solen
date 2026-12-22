@@ -7,7 +7,7 @@ use gpui_kit::{
     AnyElement, AppContext as _, Bounds, ClickEvent, Context, Entity, EventEmitter, FontWeight,
     Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
     Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div,
-    list, point, px, size,
+    linear_color_stop, linear_gradient, list, point, px, relative, size,
 };
 use solen_app::{
     Ask, Batch, BatchId, BatchMediaKind, BatchPhase, BatchProbeState, CloudProgress, Kind, Offer,
@@ -971,6 +971,8 @@ impl TaskList {
         };
         let item = div()
             .id(("task", id.0 as u64))
+            .relative()
+            .overflow_hidden()
             .h(px(if self.compact { 46. } else { ROW_HEIGHT }))
             .flex()
             .items_center()
@@ -1000,12 +1002,93 @@ impl TaskList {
         } else {
             item
         };
+        // 单光源受光液面进度（docs/design/0.7.8-light-touch.md）：
+        // 进行中任务铺底层漫射渐变 + 1px 速度感应前沿切线（无外发光）；暂停态退暗静态停驻；
+        // 失败/待处理态取消推进切线，在未选中时仅在朝圆盘右侧保留克制 warn 边线。
+        let liquid_overlay: Option<AnyElement> = match &row.task.status {
+            Status::Running if !row.recording() => {
+                let p = row.progress_share().unwrap_or(0.).clamp(0.0, 1.0);
+                if p > 0.002 {
+                    let speed_bps = row.rate.bytes_per_second(self.tasks.read(cx).rate_at());
+                    let speed_factor = ((speed_bps / (100.0 * 1024.0)).max(1.0).log10() / 3.0)
+                        .clamp(0.0, 1.0) as f32;
+                    let edge_alpha = 0.45 + speed_factor * 0.43;
+                    Some(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .bottom_0()
+                            .w(relative(p))
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(theme::alpha(theme::accent(), 0.03), 0.),
+                                linear_color_stop(theme::alpha(theme::accent(), 0.11), 1.),
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .w(px(1.))
+                                    .bg(theme::alpha(theme::core(), edge_alpha)),
+                            )
+                            .into_any_element(),
+                    )
+                } else {
+                    None
+                }
+            }
+            Status::Paused => {
+                let p = kept_share(row).clamp(0.0, 1.0);
+                if p > 0.002 {
+                    Some(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .bottom_0()
+                            .w(relative(p))
+                            .bg(theme::alpha(theme::accent(), 0.04))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .w(px(1.))
+                                    .bg(theme::alpha(theme::ink(), 0.22)),
+                            )
+                            .into_any_element(),
+                    )
+                } else {
+                    None
+                }
+            }
+            Status::Failed(_) | Status::Waiting(_) if !selected => Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(1.))
+                    .bg(theme::alpha(theme::warn(), 0.55))
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
         let item = if selected {
             widgets::lit(item, Toward::Right, color)
         } else {
             item.border_1()
                 .border_color(gpui_kit::transparent_black())
                 .hover(|s| s.bg(theme::wash()))
+        };
+        let item = if let Some(overlay) = liquid_overlay {
+            item.child(overlay)
+        } else {
+            item
         };
         let right = match look.right {
             Right::Ask(label) if beside => div()
@@ -1866,21 +1949,22 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Opti
             } else {
                 kept_amount(row)
             };
+            let right_label = if row.resuming {
+                tr!("正在继续", "正在繼續", "Resuming").to_owned()
+            } else if row.replacing_source {
+                tr!("核对中", "核對中", "Verifying").to_owned()
+            } else if row.logging_in() {
+                tr!("取址中", "取址中", "Refreshing").to_owned()
+            } else if let Some(ts) = row.task.scheduled_at {
+                let time_str = clock::local(ts, "%H:%M").unwrap_or_else(|| "--:--".to_owned());
+                tr_format!("定时 {time_str}", "定時 {time_str}", "At {time_str}")
+            } else {
+                tr!("已暂停", "已暫停", "Paused").to_owned()
+            };
             Look {
                 mark: Mark::Progress(fraction, theme::alpha(theme::ink(), 0.5)),
                 detail: join([Some(source), Some(kind(row)), amount]),
-                right: text(
-                    if row.resuming {
-                        tr!("正在继续", "正在繼續", "Resuming")
-                    } else if row.replacing_source {
-                        tr!("核对中", "核對中", "Verifying")
-                    } else if row.logging_in() {
-                        tr!("取址中", "取址中", "Refreshing")
-                    } else {
-                        tr!("已暂停", "已暫停", "Paused")
-                    }
-                    .to_owned(),
-                ),
+                right: text(right_label),
             }
         }
         Status::Failed(failure) => {

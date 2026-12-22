@@ -28,6 +28,7 @@ mod proxy_probe;
 mod public_trackers;
 mod recording;
 pub mod redact;
+pub mod schedule;
 mod service;
 mod settings;
 mod socks;
@@ -94,12 +95,17 @@ pub use plugins::{
 pub use preference::{StoredPreference, track_preference, track_preference_with_subtitle};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use recording::{RecordingLog, RecordingMark, RecordingRun};
+pub use schedule::{
+    AfterQueueAction, AfterQueueBlockReason, AfterQueueGate, AfterQueueState,
+    DEFAULT_POWER_COUNTDOWN_SECS, DownloadSchedule, EffectiveLimits, MAX_SCHEDULE_RULES,
+    ScheduleLimit, ScheduleRule, evaluate_after_queue_gate,
+};
 pub use service::{
-    Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer,
-    Event, Events, GitHub, Handle, MismatchItem, Offer, OutputEntries, OutputPreview, PikPakLogin,
-    PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot,
-    Stage, Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload,
-    WebProgress,
+    AddOptions, Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice,
+    DuplicateOffer, Event, Events, GitHub, Handle, MismatchItem, Offer, OutputEntries,
+    OutputPreview, PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved,
+    Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
+    UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,

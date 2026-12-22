@@ -96,17 +96,25 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 None,
             )
         }
-        _ => (
-            Readout {
-                state: state(tr!("已暂停", "已暫停", "Paused")).into(),
-                tone: theme::ink_2(),
-                big: kept.big,
-                line,
-            },
-            Mode::Paused { progress: share },
-            Step::Paused,
-            None,
-        ),
+        _ => {
+            let state_label = if let Some(ts) = row.task.scheduled_at {
+                let at = crate::clock::local(ts, "%H:%M").unwrap_or_else(|| "--:--".to_owned());
+                tr_format!("已定时 · {at}", "已定時 · {at}", "Scheduled · {at}")
+            } else {
+                state(tr!("已暂停", "已暫停", "Paused")).to_owned()
+            };
+            (
+                Readout {
+                    state: state_label.into(),
+                    tone: theme::ink_2(),
+                    big: kept.big,
+                    line,
+                },
+                Mode::Paused { progress: share },
+                Step::Paused,
+                None,
+            )
+        }
     };
     let cells = if row.task.status == Status::DiscardUnfinished
         || (source_recovery && row.unconfirmed_source.is_some())

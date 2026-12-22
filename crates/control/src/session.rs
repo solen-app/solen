@@ -414,6 +414,28 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             handle.set_task_speed_limit(TaskId(id), limit)?;
             Done::Now(json!({}))
         }
+        Call::SetTaskSchedule(call::SetTaskSchedule { id, start_at }) => {
+            let task = handle.set_task_schedule(TaskId(id), start_at)?;
+            Done::Now(json!({ "task": wire::task(&task) }))
+        }
+        Call::ScheduleStatus => {
+            let effective = handle.effective_limits()?;
+            let live_throttling_normal = handle.live_throttling_normal();
+            let after_queue = handle.after_queue_state();
+            Done::Now(json!({
+                "effective": effective,
+                "liveThrottlingNormal": live_throttling_normal,
+                "afterQueue": after_queue,
+            }))
+        }
+        Call::SetAfterQueue(call::SetAfterQueue { action }) => {
+            let state = handle.set_after_queue_action(action);
+            Done::Now(json!({ "afterQueue": state }))
+        }
+        Call::CancelAfterQueue => {
+            let state = handle.cancel_after_queue_countdown();
+            Done::Now(json!({ "afterQueue": state }))
+        }
         Call::Diagnose(call::Id { id }) => {
             let lang = effective_language(handle);
             later(handle.diagnose(TaskId(id)), move |checks| {
@@ -1245,6 +1267,9 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         clipboard_monitor,
         system_notifications,
         browser,
+        schedule,
+        aria2_enabled,
+        aria2_port,
     } = patch;
     let proxy = proxy.as_deref().map(parse_proxy).transpose()?;
     let torrent_proxy = match torrent_proxy {
@@ -1352,6 +1377,9 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         clipboard_monitor.map(Setting::ClipboardMonitor),
         system_notifications.map(Setting::SystemNotifications),
         browser.map(Setting::Browser),
+        schedule.map(Setting::Schedule),
+        aria2_enabled.map(Setting::Aria2Enabled),
+        aria2_port.map(Setting::Aria2Port),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }

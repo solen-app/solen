@@ -700,6 +700,8 @@ pub struct Task {
     pub web_saved_bytes: u64,
     /// 直播在暂停、失败或完成时保存的录制记录。
     pub recording: crate::RecordingLog,
+    /// 定时开始的预约时刻（Unix 秒）；仅暂停或排队任务可设，到点启动或手动开始/放弃后自动清空。
+    pub scheduled_at: Option<i64>,
 }
 
 /// 单路音视频轨道的实际产出状态（类型化存储，各语言端按生效语言渲染）。

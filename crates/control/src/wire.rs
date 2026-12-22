@@ -150,6 +150,7 @@ pub fn task(task: &Task) -> Value {
             "md5": task.checksums.md5,
         },
         "expectedChecksum": task.expected_checksum,
+        "scheduledAt": task.scheduled_at,
         "batchId": task.batch_id.map(|b| b.0),
         "result": task.result.as_ref().map(|result| json!({
             "duration": result.duration.map(millis),
@@ -603,6 +604,9 @@ pub fn settings(settings: &Settings) -> Value {
             "extensions": settings.browser.extensions,
             "excludedSites": settings.browser.excluded_sites,
         }),
+        "schedule": settings.schedule,
+        "aria2Enabled": settings.aria2_enabled,
+        "aria2Port": settings.aria2_port,
     })
 }
 
@@ -885,6 +889,17 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         Event::WeakResumeVerified { id } => {
             plain(Some(*id), "task.weakResumeVerified", json!({ "id": id.0 }))
         }
+        Event::ScheduleChanged => plain(None, "schedule.changed", json!({})),
+        Event::AfterQueueChanged { state } => plain(
+            None,
+            "schedule.afterQueueChanged",
+            json!({ "afterQueue": state }),
+        ),
+        Event::AfterQueueTriggered { action } => plain(
+            None,
+            "schedule.afterQueueTriggered",
+            json!({ "action": action }),
+        ),
     }
 }
 

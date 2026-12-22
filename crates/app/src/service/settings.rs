@@ -10,8 +10,8 @@ use rusqlite::Transaction;
 use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
 use crate::{
-    BrowserSettings, CategoryRules, ChecksumMode, DuplicatePolicy, Error, Seeding, Settings, Theme,
-    store,
+    BrowserSettings, CategoryRules, ChecksumMode, DownloadSchedule, DuplicatePolicy, Error,
+    Seeding, Settings, Theme, store,
 };
 
 /// 要改的一项设置，各项说明见 [`Settings`] 与 [`Handle`] 上改它的方法。
@@ -33,6 +33,8 @@ pub enum Setting {
     WebPages(u8),
     ControlEnabled(bool),
     ControlPort(NonZeroU16),
+    Aria2Enabled(bool),
+    Aria2Port(NonZeroU16),
     MaxConcurrent(u8),
     DownloadLimit(Option<NonZeroU64>),
     Categorize(bool),
@@ -42,6 +44,7 @@ pub enum Setting {
     ClipboardMonitor(bool),
     SystemNotifications(bool),
     Browser(BrowserSettings),
+    Schedule(DownloadSchedule),
 }
 
 impl Setting {
@@ -74,6 +77,7 @@ impl Setting {
                 browser.normalized()?;
                 Ok(())
             }
+            Setting::Schedule(schedule) => schedule.check(),
             _ => Ok(()),
         }
     }
@@ -99,6 +103,8 @@ impl Setting {
             Setting::WebPages(pages) => store::set_web_pages(tx, *pages),
             Setting::ControlEnabled(enabled) => store::set_control_enabled(tx, *enabled),
             Setting::ControlPort(port) => store::set_control_port(tx, *port),
+            Setting::Aria2Enabled(enabled) => store::set_aria2_enabled(tx, *enabled),
+            Setting::Aria2Port(port) => store::set_aria2_port(tx, *port),
             Setting::MaxConcurrent(count) => store::set_max_concurrent(tx, *count),
             Setting::DownloadLimit(limit) => store::set_download_limit(tx, *limit),
             Setting::Categorize(enabled) => store::set_categorize(tx, *enabled),
@@ -108,6 +114,7 @@ impl Setting {
             Setting::ClipboardMonitor(enabled) => store::set_clipboard_monitor(tx, *enabled),
             Setting::SystemNotifications(enabled) => store::set_system_notifications(tx, *enabled),
             Setting::Browser(browser) => store::set_browser_settings(tx, browser),
+            Setting::Schedule(schedule) => store::set_schedule(tx, schedule),
         }
     }
 }
@@ -170,8 +177,19 @@ impl Shared {
             for change in &changes {
                 match change {
                     Setting::WebPages(pages) => self.pages.set_limit(usize::from(*pages)),
-                    Setting::MaxConcurrent(_) => drain_queue = true,
-                    Setting::DownloadLimit(_) => update_speed = true,
+                    Setting::MaxConcurrent(_) => {
+                        drain_queue = true;
+                        self.schedule_wake.notify_one();
+                    }
+                    Setting::DownloadLimit(_) => {
+                        update_speed = true;
+                        self.schedule_wake.notify_one();
+                    }
+                    Setting::Schedule(_) => {
+                        drain_queue = true;
+                        update_speed = true;
+                        self.schedule_wake.notify_one();
+                    }
                     _ => {}
                 }
             }
@@ -224,6 +242,8 @@ impl Shared {
                 | Setting::WebPages(_)
                 | Setting::ControlEnabled(_)
                 | Setting::ControlPort(_)
+                | Setting::Aria2Enabled(_)
+                | Setting::Aria2Port(_)
                 | Setting::MaxConcurrent(_)
                 | Setting::DownloadLimit(_)
                 | Setting::Categorize(_)
@@ -232,7 +252,8 @@ impl Shared {
                 | Setting::Checksum(_)
                 | Setting::ClipboardMonitor(_)
                 | Setting::SystemNotifications(_)
-                | Setting::Browser(_) => {}
+                | Setting::Browser(_)
+                | Setting::Schedule(_) => {}
             }
         }
         if drain_queue {
@@ -348,6 +369,28 @@ impl Handle {
         self.shared.write(|tx| store::set_control_token(tx, token))
     }
 
+    /// 开关本机 aria2 JSON-RPC 2.0 兼容层。
+    pub fn set_aria2_enabled(&self, enabled: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::Aria2Enabled(enabled)])
+    }
+
+    /// 设置本机 aria2 JSON-RPC 2.0 监听端口。
+    pub fn set_aria2_port(&self, port: NonZeroU16) -> Result<(), Error> {
+        self.configure(vec![Setting::Aria2Port(port)])
+    }
+
+    /// 读取本机 aria2 JSON-RPC 2.0 鉴权密钥；尚未生成时为 None。
+    pub fn aria2_token(&self) -> Result<Option<String>, Error> {
+        let mut store = lock(&self.shared.store);
+        let tx = store.transaction()?;
+        store::aria2_token(&tx)
+    }
+
+    /// 记下本机 aria2 JSON-RPC 2.0 鉴权密钥（至少 8 字节）。
+    pub fn set_aria2_token(&self, token: &str) -> Result<(), Error> {
+        self.shared.write(|tx| store::set_aria2_token(tx, token))
+    }
+
     /// 记下同时下载任务数上限（1 到 10）：调大时排队的任务随即按顺序启动，调小时已在下载的不受影响。
     pub fn set_max_concurrent(&self, count: u8) -> Result<(), Error> {
         self.configure(vec![Setting::MaxConcurrent(count)])
@@ -391,5 +434,10 @@ impl Handle {
     /// 记下浏览器扩展接管规则。
     pub fn set_browser_settings(&self, browser: BrowserSettings) -> Result<(), Error> {
         self.configure(vec![Setting::Browser(browser)])
+    }
+
+    /// 记下分时段并发与全局限速计划。
+    pub fn set_schedule(&self, schedule: DownloadSchedule) -> Result<(), Error> {
+        self.configure(vec![Setting::Schedule(schedule)])
     }
 }

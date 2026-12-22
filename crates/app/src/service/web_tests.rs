@@ -122,13 +122,21 @@ def resolve(ctx, req):
         fail("network", str(exc))
     title_match = re.search(r"<title>(.*?)</title>", html)
     title = title_match.group(1) if title_match else "video"
-    sources = re.findall(r'<source\s+src="([^"]+)"', html)
+    tags = re.findall(r'<source\s+([^>]+)>', html)
     formats = []
-    for idx, src in enumerate(sources):
+    for idx, attrs in enumerate(tags):
+        src_match = re.search(r'src="([^"]+)"', attrs)
+        if not src_match:
+            continue
+        src = src_match.group(1)
         full = urllib.parse.urljoin(url, src)
         path_part = urllib.parse.urlparse(full).path
         ext = path_part.rsplit(".", 1)[-1] if "." in path_part else "bin"
-        if ext == "m3u8":
+        vcodec = re.search(r'data-vcodec="([^"]+)"', attrs)
+        acodec = re.search(r'data-acodec="([^"]+)"', attrs)
+        proto = re.search(r'data-protocol="([^"]+)"', attrs)
+        ext_attr = re.search(r'data-ext="([^"]+)"', attrs)
+        if ext == "m3u8" and not proto and not vcodec and not acodec:
             formats.append({
                 "id": str(idx),
                 "url": full,
@@ -138,12 +146,17 @@ def resolve(ctx, req):
                 "audio": "mp4a.40.2",
             })
         else:
-            formats.append({
+            fmt = {
                 "id": str(idx),
                 "url": full,
-                "protocol": "http",
-                "ext": ext,
-            })
+                "protocol": proto.group(1) if proto else ("hls" if ext == "m3u8" else "http"),
+                "ext": ext_attr.group(1) if ext_attr else ext,
+            }
+            if vcodec:
+                fmt["video"] = vcodec.group(1)
+            if acodec:
+                fmt["audio"] = acodec.group(1)
+            formats.append(fmt)
     return {
         "media": {
             "id": "page-1",
@@ -1403,4 +1416,315 @@ fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
     assert_eq!(&bytes[4..8], b"ftyp");
     assert!(bytes.windows(4).any(|w| w == b"soun"));
     assert!(!bytes.windows(4).any(|w| w == b"vide"));
+}
+
+/// 从媒体测试样本提取出的纯视频（无音轨）MP4 字节。
+fn video_only_mp4_sample() -> Vec<u8> {
+    let dir = test_dir("video-only-sample");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts");
+    let out = dir.join("silent.mp4");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime
+        .block_on(hs_m3u8_core::merge_files(
+            vec![hs_m3u8_core::remux::FileInput {
+                path: src,
+                streams: hs_m3u8_core::remux::Streams::Video,
+            }],
+            out.clone(),
+            hs_m3u8_core::remux::Container::Mp4,
+            None,
+            hs_m3u8_core::CancellationToken::new(),
+            hs_m3u8_core::remux::WriteProgress::new(|_| {}),
+        ))
+        .unwrap();
+    std::fs::read(&out).unwrap()
+}
+
+/// 单路无音轨视频（含明确 `Track::Absent` 与未标明 `Track::Unknown`）在封装为 MP4 或 MKV 时均应正常完成，
+/// 不报「第 0 个输入里没有音频流」；正常双流单路视频仍保留音频；明确「只要音频」遇到无音轨视频仍明确报错。
+#[test]
+fn single_lane_video_without_audio_remuxes_while_audio_only_still_fails() {
+    use axum::response::{Html, IntoResponse as _};
+    use axum::routing::get;
+
+    let silent_mp4 = video_only_mp4_sample();
+    let (av_ts, _) = samples();
+    let fmp4_video_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/fmp4_a/video");
+    let hls_init = std::fs::read(fmp4_video_dir.join("init.mp4")).unwrap();
+    let hls_seg0 = std::fs::read(fmp4_video_dir.join("seg0.m4s")).unwrap();
+    let hls_seg1 = std::fs::read(fmp4_video_dir.join("seg1.m4s")).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let silent_for_http = silent_mp4.clone();
+    let av_for_http = av_ts.clone();
+    let base = runtime.block_on(async move {
+        let app = axum::Router::new()
+            .route(
+                "/page",
+                get(|| async {
+                    Html(
+                        "<html><head><title>无声视频</title></head><body><video>\
+                         <source src=\"/silent-absent.mp4\" data-vcodec=\"avc1.640032\" data-acodec=\"none\" data-ext=\"mp4\">\
+                         <source src=\"/silent-unknown.mp4\" data-ext=\"mp4\">\
+                         <source src=\"/av.ts\" data-ext=\"ts\">\
+                         <source src=\"/silent.m3u8\" data-protocol=\"hls\" data-vcodec=\"avc1.640032\" data-acodec=\"none\" data-ext=\"mp4\">\
+                         <source src=\"/silent-unknown.m3u8\" data-protocol=\"hls\" data-ext=\"mp4\">\
+                         </video></body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/silent-absent.mp4",
+                get(move || {
+                    let data = silent_for_http.clone();
+                    async move { data.into_response() }
+                }),
+            )
+            .route(
+                "/silent-unknown.mp4",
+                get(move || {
+                    let data = silent_mp4.clone();
+                    async move { data.into_response() }
+                }),
+            )
+            .route(
+                "/av.ts",
+                get(move || {
+                    let data = av_for_http.clone();
+                    async move { data.into_response() }
+                }),
+            )
+            .route(
+                "/silent.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+                     #EXT-X-MAP:URI=\"/hls/init.mp4\"\n\
+                     #EXTINF:1.0,\n/hls/seg0.m4s\n\
+                     #EXTINF:1.0,\n/hls/seg1.m4s\n\
+                     #EXT-X-ENDLIST\n"
+                }),
+            )
+            .route(
+                "/silent-unknown.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+                     #EXT-X-MAP:URI=\"/hls/init.mp4\"\n\
+                     #EXTINF:1.0,\n/hls/seg0.m4s\n\
+                     #EXTINF:1.0,\n/hls/seg1.m4s\n\
+                     #EXT-X-ENDLIST\n"
+                }),
+            )
+            .route(
+                "/hls/init.mp4",
+                get(move || {
+                    let data = hls_init.clone();
+                    async move { data.into_response() }
+                }),
+            )
+            .route(
+                "/hls/seg0.m4s",
+                get(move || {
+                    let data = hls_seg0.clone();
+                    async move { data.into_response() }
+                }),
+            )
+            .route(
+                "/hls/seg1.m4s",
+                get(move || {
+                    let data = hls_seg1.clone();
+                    async move { data.into_response() }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    });
+
+    let dir = test_dir("silent-video-remux");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+
+    // 1. 明确无音轨（Track::Absent）封装为 MP4 与 MKV 均成功，且 MediaSummary 如实反映有视频无音频
+    let absent_key = FormatKey {
+        id: "0".to_owned(),
+        ext: Some("mp4".to_owned()),
+        video: Track::Codec("avc1.640032".to_owned()),
+        audio: Track::Absent,
+        height: None,
+        language: None,
+        size: None,
+    };
+    for (name, container, ext, magic) in [
+        ("absent-mp4", Container::Mp4, "mp4", &b"ftyp"[..]),
+        (
+            "absent-mkv",
+            Container::Matroska,
+            "mkv",
+            &[0x1a, 0x45, 0xdf, 0xa3][..],
+        ),
+    ] {
+        let folder = dir.join(name);
+        let id = create(
+            &service,
+            web_draft(
+                &base,
+                folder.clone(),
+                Some(absent_key.clone()),
+                None,
+                container,
+                ext,
+            ),
+        );
+        assert_eq!(
+            runtime.block_on(ended(&mut events, id)),
+            Status::Done,
+            "{name}"
+        );
+        let output = std::fs::read(folder.join(format!("两路.{ext}"))).unwrap();
+        if container == Container::Mp4 {
+            assert_eq!(&output[4..8], magic);
+            assert!(output.windows(4).any(|w| w == b"vide"));
+            assert!(!output.windows(4).any(|w| w == b"soun"));
+        } else {
+            assert_eq!(&output[0..4], magic);
+        }
+        let finished = service.task(id).unwrap().result.unwrap();
+        assert!(finished.resolution.is_some());
+        let media = finished.media.unwrap();
+        assert!(matches!(media.video, crate::TrackOutcome::Present { .. }));
+        assert_eq!(media.audio, crate::TrackOutcome::Absent);
+    }
+
+    // 2. 未标明音轨（Track::Unknown）但实际无音轨，封装为 MP4 自动回退仅封装视频流并成功
+    let unknown_silent_key = FormatKey {
+        id: "1".to_owned(),
+        ext: Some("mp4".to_owned()),
+        video: Track::Unknown,
+        audio: Track::Unknown,
+        height: None,
+        language: None,
+        size: None,
+    };
+    let folder = dir.join("unknown-silent-mp4");
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            Some(unknown_silent_key.clone()),
+            None,
+            Container::Mp4,
+            "mp4",
+        ),
+    );
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    let output = std::fs::read(folder.join("两路.mp4")).unwrap();
+    assert_eq!(&output[4..8], b"ftyp");
+    assert!(output.windows(4).any(|w| w == b"vide"));
+    assert!(!output.windows(4).any(|w| w == b"soun"));
+    let media = service.task(id).unwrap().result.unwrap().media.unwrap();
+    assert!(matches!(media.video, crate::TrackOutcome::Present { .. }));
+    assert_eq!(media.audio, crate::TrackOutcome::Absent);
+
+    // 3. 正常音画双流单路视频（Track::Unknown）封装为 MP4 仍保留音画双流
+    let av_key = FormatKey {
+        id: "2".to_owned(),
+        ext: Some("ts".to_owned()),
+        video: Track::Unknown,
+        audio: Track::Unknown,
+        height: None,
+        language: None,
+        size: None,
+    };
+    let folder = dir.join("av-single-mp4");
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            Some(av_key),
+            None,
+            Container::Mp4,
+            "mp4",
+        ),
+    );
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    let output = std::fs::read(folder.join("两路.mp4")).unwrap();
+    assert_eq!(&output[4..8], b"ftyp");
+    assert!(output.windows(4).any(|w| w == b"vide"));
+    assert!(output.windows(4).any(|w| w == b"soun"));
+    let media = service.task(id).unwrap().result.unwrap().media.unwrap();
+    assert!(matches!(media.video, crate::TrackOutcome::Present { .. }));
+    assert!(matches!(media.audio, crate::TrackOutcome::Present { .. }));
+
+    // 5. HLS 单路无音轨视频（复现 x.com hls-4502：Track::Absent 与 Track::Unknown 均走 fetch_hls -> merge）
+    for (name, id_str, video, audio) in [
+        (
+            "hls-silent-absent",
+            "3",
+            Track::Codec("avc1.640032".to_owned()),
+            Track::Absent,
+        ),
+        ("hls-silent-unknown", "4", Track::Unknown, Track::Unknown),
+    ] {
+        let folder = dir.join(name);
+        let hls_key = FormatKey {
+            id: id_str.to_owned(),
+            ext: Some("mp4".to_owned()),
+            video,
+            audio,
+            height: None,
+            language: None,
+            size: None,
+        };
+        let id = create(
+            &service,
+            web_draft(
+                &base,
+                folder.clone(),
+                Some(hls_key),
+                None,
+                Container::Mp4,
+                "mp4",
+            ),
+        );
+        assert_eq!(
+            runtime.block_on(ended(&mut events, id)),
+            Status::Done,
+            "{name}"
+        );
+        let output = std::fs::read(folder.join("两路.mp4")).unwrap();
+        assert_eq!(&output[4..8], b"ftyp");
+        assert!(output.windows(4).any(|w| w == b"vide"));
+        assert!(!output.windows(4).any(|w| w == b"soun"));
+        let media = service.task(id).unwrap().result.unwrap().media.unwrap();
+        assert!(matches!(media.video, crate::TrackOutcome::Present { .. }));
+        assert_eq!(media.audio, crate::TrackOutcome::Absent);
+    }
+
+    // 4. 用户明确选择「只要音频」遇到无音轨视频时，明确失败且不产出成品文件
+    let folder = dir.join("audio-only-silent");
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            None,
+            Some(unknown_silent_key),
+            Container::Mp4,
+            "m4a",
+        ),
+    );
+    match runtime.block_on(ended(&mut events, id)) {
+        Status::Failed(failure) => {
+            assert_eq!(failure.kind, FailureKind::Unrecoverable);
+            assert!(
+                failure.message.contains("没有音频流"),
+                "unexpected failure: {}",
+                failure.message
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(!folder.join("两路.m4a").exists());
 }

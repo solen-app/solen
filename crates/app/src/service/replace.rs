@@ -493,6 +493,7 @@ impl Shared {
         let intake = Intake {
             url: record.url,
             headers: record.headers,
+            post_body: None,
             folder,
         };
         self.add_internal(
@@ -506,6 +507,8 @@ impl Shared {
                 suggested_filename,
                 incognito: record.is_ephemeral,
                 proxy: task.proxy,
+                speed_limit: None,
+                start_paused: false,
                 plugin_account: inherited_account,
                 redownload_preset: Some(preset),
             },

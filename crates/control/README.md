@@ -41,6 +41,10 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |
 | `tasks.setProxy` | `id`，`proxy`（暂停、失败、排队或等待选片、画质、确认的 HTTP 任务） | |
 | `tasks.setSpeedLimit` | `id`，`limit`（字节每秒，null 为不限；必填，对直播或超过 `i64::MAX` 报 `invalid-input`） | |
+| `tasks.setSchedule` | `id`，`startAt`（预约开始的 Unix 秒数，省略或 `null` 清除定时；仅暂停或排队中的任务可设） | `{ task }` |
+| `schedule.status` | | `{ effective, liveThrottlingNormal, afterQueue }`：当前生效的分时段并发/限速、直播占满总限速提示与全部完成后动作状态 |
+| `schedule.setAfterQueue` | `action`（`"none"` \| `"sleep"` \| `"shutdown"`，仅当前会话生效，不持久化） | `{ afterQueue }` |
+| `schedule.cancelAfterQueue` | | `{ afterQueue }`：取消正在进行的睡眠/关机倒计时并复位 |
 | `tasks.diagnose` | `id` | `{ checks }`：按 `bad → warn → ok` 排序的 BT 诊断项（`{ item, level, text }`） |
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
@@ -88,7 +92,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `app.diskAccessGuide` | `action?`（`status` \| `open` \| `close` \| `recheck` \| `switch-to-login` \| `relaunch`），`taskId?`，`openSystemSettings?` | `{ supported, open, taskId, needsRelaunch, deniedReason, draggableAppPath, openedSystemSettings, windowNumber }` |
 
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
-- `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、后台通知、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`systemNotifications`（是否开启后台系统原生通知，默认 `true`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）。
+- `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、后台通知、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`systemNotifications`（是否开启后台系统原生通知，默认 `true`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）、`aria2Enabled`（是否开启本机 aria2 JSON-RPC 2.0 兼容层，默认 `false`）与 `aria2Port`（兼容层监听端口，1024–65535，默认 `6800`；密钥仅存本机设置且不经 `settings.get` 透出）。
 - 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `expired`（是否因下载地址过期或上游返回网页而停在待换源恢复态）、`sourceBrowser`（来源浏览器 `chrome` / `edge` / `firefox` 或 `null`）、`queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）与 `renamedFrom`（自动编号避开重名时的原文件名或 `null`）、`pluginAccount`（绑定的插件账号编号或 `null`）、`webSavedBytes`（网页任务低频持久化已下字节数）及 `batchId`（所属批次编号或 `null`）。`tasks.list` 与 `tasks.get` 返回的任务快照另含 `unconfirmedSource`（换源核对未通过时的 `{ reasons: [{ code, text }], downloadedBytes, suggestedSaveAs }` 或 `null`）与 `replaceablePlugin`（可重新解析该任务的插件 `{ id, name, name_i18n }` 或 `null`）。
 - 任务的 `proxy` 可指定 `inherit`（跟随应用，默认）、`direct`、`system` 或完整代理 URL。粘贴时指定，从首次识别起生效。`tasks.setProxy` 只修改该任务，下次开始时生效。选片时若全部探测失败，修改代理会重新探测。任务失败后用 `tasks.act` 的 `resume` 重试。任务快照和事件将代理 URL 表示为 `custom`，不返回地址与口令。共享进程的常驻插件仅支持跟随应用。
 - `tasks.paste` 与 `batches.paste` 的 `text` 每行一条链接（可混合单行 cURL 命令），一次最多 2000 行。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。`tasks.paste` 逐行新建单任务。
@@ -148,6 +152,9 @@ solen --control-port 0    # 0 为由系统分配端口
 | `browser.changed` | 浏览器扩展注册状态、最近连接状态或会话内存站点 Cookie 变了，用 `browser.status` 取新的 |
 | `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |
 | `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
+| `schedule.changed` | `{}`：分时段规则生效边界切换或直播占满总限速提示状态变化，用 `schedule.status` 取最新状态 |
+| `schedule.afterQueueChanged` | `afterQueue`：全部完成后睡眠/关机动作、倒计时剩余秒数或被拦截原因（存在失败/待确认/直播/校验时自动取消）变化 |
+| `schedule.afterQueueTriggered` | `action`（`"sleep"` \| `"shutdown"`）：倒计时归零且复核安全门禁通过时发出 |
 | `batch.removed` | `id`：批次被放弃或其全部子任务均已移除 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
 
@@ -164,3 +171,16 @@ HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按�
 客户端使用 `error.message` 和 `error.data.parameters` 对象生成提示。参数按错误类型包含任务编号 `task`、插件编号 `plugin`、未确认权限 `missing`、路径 `path` 或超时秒数 `seconds` 等。文件操作和超时的 `action` 为语言无关的标识（例如 `read`、`set-permissions`、`check-folder`）。仓库输入错误给出 `reason: "repository"` 和 `cause`，内置网页数量或同时下载数（`maxConcurrent`）越界给出 `reason: "out-of-range"`、`field`、`value`、`min` 和 `max`。粘贴超过行数上限时，`invalid-input` 携带 `{"reason":"too-many-lines","count":2001,"limit":2000}`。cURL 与专用链接解析失败时，`reason` 为 `invalid-curl` 或 `invalid-link`，`cause` 区分具体原因，例如 `{"reason":"invalid-curl","cause":"missing-value","option":"-H"}`。任务失败时 `status.reason` 保持原有写法，`status.parameters.status` 为 HTTP 状态码（如有），浏览器 Cookie 读取失败时 `status.parameters.cause` 给出插件报告的细类（旧记录可能没有），`status.retryHelps` 表示处理故障后重试是否可能成功。诊断原文不参与程序判断。
 
 `error.code` 与 `error.message`（固定的英文名）供程序判断，`error.data.text` 为说明，`error.data.task` 为有关的任务。信封与参数的错误用 JSON-RPC 的标准码，没通过鉴权为 -32001，连接数已满为 -32002，应用的错误从 1 起，见 [`src/rpc.rs`](src/rpc.rs)。
+
+## 本机 aria2 JSON-RPC 2.0 兼容层
+
+为方便既有下载脚本、CLI 工具与第三方浏览器扩展迁移，Solen 额外提供默认关闭的本机 `aria2` JSON-RPC 2.0 兼容服务。在「设置 → 外部控制」中开启后，仅绑定 `127.0.0.1:<port>`（默认 `6800`），接受 `POST /jsonrpc` 请求（拒绝带非本机 `Origin` 的浏览器跨域调用，且强制校验 `token:<secret>`，缺省或错误一律返回 `Unauthorized`）。
+
+支持的方法：
+
+- `aria2.addUri`：添加 `http://`、`https://` 或 `magnet:` 任务（拒绝 `file://` 等非安全协议；`dir` 必须为存在的绝对目录，`out` 仅允许单级安全文件名，严禁路径分隔符与 `..` 穿越；可透传 `header`、`referer`、`user-agent`、`all-proxy`、`max-download-limit`、`pause`）。
+- `aria2.addTorrent`：添加 Base64 编码的 `.torrent` 种子任务（同样校验 `dir` / `pause` / `max-download-limit`）。
+- `aria2.tellActive` / `aria2.tellWaiting` / `aria2.tellStopped` / `aria2.tellStatus`：查询活跃、排队/暂停、已完成/失败任务及单任务详情（`gid` 为 16 位十六进制无符号任务编号）。
+- `aria2.pause` / `aria2.forcePause` / `aria2.unpause` / `aria2.remove` / `aria2.forceRemove` / `aria2.removeDownloadResult`：暂停、继续、移除任务或记录。
+- `aria2.getVersion`：返回版本信息与已启用特性列表。
+- `system.multicall`：批量执行多条兼容方法（每条子调用均独立执行 `token:<secret>` 鉴权，并支持嵌套批量调用拦截与单请求上限限制）。

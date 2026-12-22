@@ -18,7 +18,7 @@ use hs_m3u8_core::{
 };
 use solen_plugin::{
     AccountReason, Cookie, Format, FormatKey, Media, Op, PluginError, Protocol, ResolveOutput,
-    ResolveRequest, Runner,
+    ResolveRequest, Runner, Track,
 };
 
 use super::{Event, PROGRESS_INTERVAL, Shared, Work, lock, throttled};
@@ -162,7 +162,11 @@ pub(super) fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
         (Some(only), None) => vec![Lane {
             key: only,
             role: "media",
-            streams: Streams::All,
+            streams: if matches!(only.audio, Track::Absent) {
+                Streams::Video
+            } else {
+                Streams::All
+            },
         }],
         (None, Some(only)) => vec![Lane {
             key: only,
@@ -1322,46 +1326,67 @@ impl Shared {
         for file in files {
             total += size_of(file).await?;
         }
-        let (events, id) = (self.events.clone(), task.id);
-        let written = Mutex::new((0u64, None::<Instant>));
-        let progress = WriteProgress::new(move |amount| {
-            let mut written = lock(&written);
-            written.0 += amount;
-            let now = Instant::now();
-            if written.1.is_some_and(|last| now - last < PROGRESS_INTERVAL) {
-                return;
-            }
-            written.1 = Some(now);
-            events.send(Event::WebProgress {
-                id,
-                progress: Box::new(WebProgress::Merging {
-                    written: written.0,
-                    total,
-                }),
+        let container = task.spec.web().expect("合并网页视频").container.mux();
+        let run_merge = |streams: &[Streams]| {
+            let (events, id) = (self.events.clone(), task.id);
+            let written = Mutex::new((0u64, None::<Instant>));
+            let progress = WriteProgress::new(move |amount| {
+                let mut written = lock(&written);
+                written.0 += amount;
+                let now = Instant::now();
+                if written.1.is_some_and(|last| now - last < PROGRESS_INTERVAL) {
+                    return;
+                }
+                written.1 = Some(now);
+                events.send(Event::WebProgress {
+                    id,
+                    progress: Box::new(WebProgress::Merging {
+                        written: written.0,
+                        total,
+                    }),
+                });
             });
-        });
-        let inputs = lanes
-            .iter()
-            .zip(files)
-            .map(|(lane, file)| FileInput {
-                path: file.clone(),
-                streams: lane.streams,
-            })
-            .collect();
-        // 核心合并完会取消传给它的令牌：给它子令牌，任务自己的不受影响。失败或取消时核心删掉它写的临时文件，`merged`
-        // 要么是完整的、要么不在
-        let report = match hs_m3u8_core::merge_files(
-            inputs,
-            merged.to_path_buf(),
-            task.spec.web().expect("合并网页视频").container.mux(),
-            None,
-            cancel.child_token(),
-            progress,
-        )
-        .await
-        {
+            let inputs = streams
+                .iter()
+                .zip(files)
+                .map(|(&streams, file)| FileInput {
+                    path: file.clone(),
+                    streams,
+                })
+                .collect();
+            // 核心合并完会取消传给它的令牌：给它子令牌，任务自己的不受影响。失败或取消时核心删掉它写的临时文件，`merged`
+            // 要么是完整的、要么不在
+            hs_m3u8_core::merge_files(
+                inputs,
+                merged.to_path_buf(),
+                container,
+                None,
+                cancel.child_token(),
+                progress,
+            )
+        };
+        let initial_streams: Vec<Streams> = lanes.iter().map(|lane| lane.streams).collect();
+        let merge_result = match run_merge(&initial_streams).await {
+            // 单路视频（非「只要音频」）在探测后确认无音频流（如 Track::Unknown 或上游元数据不准的无声视频）时，
+            // 仅封装视频流；`open_file` 先检查视频流再检查音频流，报此错时已确认输入 0 含有视频流。
+            Err(error)
+                if initial_streams.as_slice() == [Streams::All]
+                    && is_missing_first_audio(&error) =>
+            {
+                run_merge(&[Streams::Video]).await
+            }
+            other => other,
+        };
+        let report = match merge_result {
             Ok(report) => report,
             Err(error) => {
+                if initial_streams.as_slice() == [Streams::Audio] && is_missing_first_audio(&error)
+                {
+                    return Err(Stop::failed(
+                        FailureKind::Unrecoverable,
+                        "所选来源中没有音频流，无法提取音频",
+                    ));
+                }
                 let Some(index) = broken_input(&error) else {
                     return Err(Stop::core(&error));
                 };
@@ -1394,7 +1419,7 @@ impl Shared {
                 ));
             }
         };
-        self.events.report_unused(id, &report);
+        self.events.report_unused(task.id, &report);
         let video = report.streams.iter().find_map(|stream| match stream.shape {
             hs_m3u8_core::remux::Shape::Video { width, height, .. } => {
                 Some(((width, height), stream.duration))
@@ -1860,6 +1885,22 @@ fn find<'a>(media: &'a Media, key: &FormatKey) -> Result<&'a Format, Stop> {
             ),
         )
     })
+}
+
+/// 合并完整文件时第 0 个输入缺少音频流。
+fn is_missing_first_audio(error: &hs_m3u8_core::Error) -> bool {
+    use hs_m3u8_core::remux::{Error as Remux, Origin, StreamKind};
+    matches!(
+        error,
+        hs_m3u8_core::Error::Remux(remux)
+            if matches!(
+                remux.as_ref(),
+                Remux::MissingStream {
+                    at: Origin::Input(0),
+                    kind: StreamKind::Audio,
+                }
+            )
+    )
 }
 
 /// 合并失败是不是第几路下坏了：打不开、读到一半出错、没有能写出的包，重下可能就好。这几种都是解复用器对内容的判断：

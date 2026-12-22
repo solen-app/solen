@@ -28,6 +28,10 @@ pub enum Call {
     DismissUnconfirmed(Id),
     Reorder(Reorder),
     SetSpeedLimit(SetSpeedLimit),
+    SetTaskSchedule(SetTaskSchedule),
+    ScheduleStatus,
+    SetAfterQueue(SetAfterQueue),
+    CancelAfterQueue,
     Diagnose(Id),
     CheckNetwork,
     Settings,
@@ -92,6 +96,12 @@ impl Call {
             "tasks.dismissUnconfirmed" => Call::DismissUnconfirmed(read(params)?),
             "tasks.reorder" => Call::Reorder(read(params)?),
             "tasks.setSpeedLimit" => Call::SetSpeedLimit(read(params)?),
+            "tasks.setSchedule" => Call::SetTaskSchedule(read(params)?),
+            "schedule.status" => read::<Nothing>(params).map(|_| Call::ScheduleStatus)?,
+            "schedule.setAfterQueue" => Call::SetAfterQueue(read(params)?),
+            "schedule.cancelAfterQueue" => {
+                read::<Nothing>(params).map(|_| Call::CancelAfterQueue)?
+            }
             "tasks.diagnose" => Call::Diagnose(read(params)?),
             "bt.checkNetwork" => read::<Nothing>(params).map(|_| Call::CheckNetwork)?,
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
@@ -370,6 +380,21 @@ where
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetTaskSchedule {
+    pub id: i64,
+    /// 预约开始的 Unix 秒数；null 表示清除定时
+    #[serde(default)]
+    pub start_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetAfterQueue {
+    pub action: solen_app::AfterQueueAction,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetProxy {
     pub id: i64,
@@ -448,6 +473,9 @@ pub struct Patch {
     pub clipboard_monitor: Option<bool>,
     pub system_notifications: Option<bool>,
     pub browser: Option<BrowserPatch>,
+    pub schedule: Option<solen_app::DownloadSchedule>,
+    pub aria2_enabled: Option<bool>,
+    pub aria2_port: Option<std::num::NonZeroU16>,
 }
 
 #[derive(Debug, Deserialize)]
