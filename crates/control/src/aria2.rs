@@ -30,6 +30,10 @@ use crate::server::StartError;
 const MAX_RPC_BODY_BYTES: usize = 24 * 1024 * 1024;
 /// Base64 解码后的 `.torrent` 大小上限（16 MiB）。
 const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
+/// 顶层批量 JSON-RPC 数组最大条数。
+const MAX_BATCH_ITEMS: usize = 64;
+/// 单次 HTTP 请求（含所有 `system.multicall` 展开项）累计最大调用次数，防放大 DoS。
+const MAX_TOTAL_CALLS_PER_REQUEST: usize = 256;
 
 /// 启动本机 `aria2` JSON-RPC 2.0 服务所需参数。
 pub struct Aria2Options {
@@ -124,9 +128,73 @@ impl Drop for Aria2Server {
     }
 }
 
+impl Aria2Context {
+    /// 动态读取最新默认保存目录（设置变更后立即生效，读取失败时回退到启动目录）。
+    fn effective_default_folder(&self) -> PathBuf {
+        self.handle
+            .settings()
+            .ok()
+            .and_then(|s| s.folder)
+            .unwrap_or_else(|| self.default_folder.clone())
+    }
+}
+
+/// 校验 HTTP `Host` 仅允许本机回环地址，防止 DNS Rebinding 绕过。
+fn validate_loopback_host(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let host = raw.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let name = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+}
+
+/// 校验浏览器 `Origin`：无 `Origin`（本地 CLI / 脚本）直接放行；带 `Origin` 时仅白名单放行扩展协议或本机回环，绝不反射外站网页 Origin。
+fn allowed_cors_origin(headers: &HeaderMap) -> Result<Option<HeaderValue>, StatusCode> {
+    let Some(raw_val) = headers.get(header::ORIGIN) else {
+        return Ok(None);
+    };
+    let Ok(origin) = raw_val.to_str() else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let origin = origin.trim();
+    if origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin.starts_with("safari-web-extension://")
+        || origin.starts_with("extension://")
+    {
+        return Ok(Some(raw_val.clone()));
+    }
+    if let Ok(parsed) = hs_m3u8_core::Url::parse(origin)
+        && matches!(parsed.scheme(), "http" | "https")
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    {
+        return Ok(Some(raw_val.clone()));
+    }
+    Err(StatusCode::FORBIDDEN)
+}
+
 async fn handle_cors_preflight(headers: HeaderMap) -> Response {
+    if !validate_loopback_host(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(allowed_origin) = allowed_cors_origin(&headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     let mut resp = StatusCode::NO_CONTENT.into_response();
-    attach_cors_headers(&headers, resp.headers_mut());
+    attach_cors_headers(allowed_origin, resp.headers_mut());
     resp
 }
 
@@ -135,13 +203,27 @@ async fn handle_jsonrpc(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !validate_loopback_host(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(rpc_error(Value::Null, -32600, "Forbidden host")),
+        )
+            .into_response();
+    }
+    let Ok(allowed_origin) = allowed_cors_origin(&headers) else {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(rpc_error(Value::Null, -32600, "Forbidden origin")),
+        )
+            .into_response();
+    };
     if body.len() > MAX_RPC_BODY_BYTES {
         let mut resp = (
             StatusCode::PAYLOAD_TOO_LARGE,
             axum::Json(rpc_error(Value::Null, -32600, "Request body too large")),
         )
             .into_response();
-        attach_cors_headers(&headers, resp.headers_mut());
+        attach_cors_headers(allowed_origin, resp.headers_mut());
         return resp;
     }
 
@@ -157,34 +239,41 @@ async fn handle_jsonrpc(
                 )),
             )
                 .into_response();
-            attach_cors_headers(&headers, resp.headers_mut());
+            attach_cors_headers(allowed_origin, resp.headers_mut());
             return resp;
         }
     };
 
+    let mut remaining_calls = MAX_TOTAL_CALLS_PER_REQUEST;
     let response_body = match parsed {
         Value::Array(items) => {
             if items.is_empty() {
                 rpc_error(Value::Null, -32600, "Invalid Request: empty batch")
+            } else if items.len() > MAX_BATCH_ITEMS {
+                rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: batch size exceeds limit",
+                )
             } else {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(dispatch_one(&ctx, item).await);
+                    out.push(dispatch_one(&ctx, item, &mut remaining_calls).await);
                 }
                 Value::Array(out)
             }
         }
-        single => dispatch_one(&ctx, single).await,
+        single => dispatch_one(&ctx, single, &mut remaining_calls).await,
     };
 
     let mut resp = (StatusCode::OK, axum::Json(response_body)).into_response();
-    attach_cors_headers(&headers, resp.headers_mut());
+    attach_cors_headers(allowed_origin, resp.headers_mut());
     resp
 }
 
-fn attach_cors_headers(req_headers: &HeaderMap, resp_headers: &mut HeaderMap) {
-    if let Some(origin) = req_headers.get(header::ORIGIN) {
-        resp_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+fn attach_cors_headers(allowed_origin: Option<HeaderValue>, resp_headers: &mut HeaderMap) {
+    if let Some(origin) = allowed_origin {
+        resp_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         resp_headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
     resp_headers.insert(
@@ -197,7 +286,7 @@ fn attach_cors_headers(req_headers: &HeaderMap, resp_headers: &mut HeaderMap) {
     );
 }
 
-async fn dispatch_one(ctx: &Aria2Context, item: Value) -> Value {
+async fn dispatch_one(ctx: &Aria2Context, item: Value, remaining_calls: &mut usize) -> Value {
     let Some(obj) = item.as_object() else {
         return rpc_error(Value::Null, -32600, "Invalid Request");
     };
@@ -211,7 +300,7 @@ async fn dispatch_one(ctx: &Aria2Context, item: Value) -> Value {
         Some(_) => return rpc_error(id, -32602, "Invalid params: expected array"),
     };
 
-    match execute_method(ctx, method, params).await {
+    match execute_method(ctx, method, params, remaining_calls).await {
         Ok(result) => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -225,28 +314,38 @@ async fn execute_method(
     ctx: &Aria2Context,
     method: &str,
     params: Vec<Value>,
+    remaining_calls: &mut usize,
 ) -> Result<Value, (i64, String)> {
     if method == "system.multicall" {
-        return execute_multicall(ctx, params).await;
+        return execute_multicall(ctx, params, remaining_calls).await;
     }
+    if *remaining_calls == 0 {
+        return Err((-32600, "Request exceeds maximum call budget".to_owned()));
+    }
+    *remaining_calls -= 1;
     // 所有 aria2.* 方法均强制首参为 "token:<secret>" 常量时间鉴权
     let args = verify_secret_owned(&ctx.secret, params)?;
     dispatch_authenticated(ctx, method, &args).await
 }
 
-async fn execute_multicall(ctx: &Aria2Context, params: Vec<Value>) -> Result<Value, (i64, String)> {
+async fn execute_multicall(
+    ctx: &Aria2Context,
+    params: Vec<Value>,
+    remaining_calls: &mut usize,
+) -> Result<Value, (i64, String)> {
     let calls = params.first().and_then(Value::as_array).ok_or_else(|| {
         (
             -32602,
             "system.multicall expects an array of call objects".to_owned(),
         )
     })?;
-    if calls.len() > 256 {
+    if calls.len() > *remaining_calls {
         return Err((
             -32602,
-            "system.multicall exceeds maximum of 256 calls".to_owned(),
+            "system.multicall exceeds maximum calls per HTTP request".to_owned(),
         ));
     }
+    *remaining_calls -= calls.len();
     let mut results = Vec::with_capacity(calls.len());
     for call in calls {
         let Some(obj) = call.as_object() else {
@@ -374,20 +473,24 @@ fn validate_dir(dir: &str) -> Result<PathBuf, (i64, String)> {
     Ok(path.to_path_buf())
 }
 
-/// 校验 aria2 `options.out`：禁止绝对路径、禁止 `/`、`\`、`..` 及控制字符。
+/// 校验 aria2 `options.out`：禁止控制字符、路径分隔符（`/`、`\`）、Windows 盘符（`:`）及 `.`/`..` 穿越。
 fn validate_out_filename(out: &str) -> Result<String, (i64, String)> {
-    let trimmed = out.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed.chars().any(char::is_control)
+    if out.chars().any(char::is_control)
+        || out.contains('/')
+        || out.contains('\\')
+        || out.contains(':')
     {
         return Err((
             -32602,
-            "out option must be a plain filename without path separators or '..'".to_owned(),
+            "out option must be a plain filename without control chars, path separators, or drive colons"
+                .to_owned(),
+        ));
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.len() > 200 {
+        return Err((
+            -32602,
+            "out option must be a valid single filename (1..=200 bytes)".to_owned(),
         ));
     }
     Ok(trimmed.to_owned())
@@ -395,9 +498,10 @@ fn validate_out_filename(out: &str) -> Result<String, (i64, String)> {
 
 struct ParsedAddOptions {
     folder: PathBuf,
+    out: Option<String>,
     headers: Vec<(String, String)>,
     proxy: TaskProxy,
-    max_download_limit: Option<u64>,
+    max_download_limit: Option<std::num::NonZeroU64>,
     pause: bool,
 }
 
@@ -431,6 +535,7 @@ fn parse_aria2_options(
     opt: Option<&Value>,
 ) -> Result<ParsedAddOptions, (i64, String)> {
     let mut folder = default_folder.to_path_buf();
+    let mut out = None;
     let mut headers = Vec::new();
     let mut proxy = TaskProxy::default();
     let mut max_download_limit = None;
@@ -439,6 +544,7 @@ fn parse_aria2_options(
     let Some(map) = opt.and_then(Value::as_object) else {
         return Ok(ParsedAddOptions {
             folder,
+            out,
             headers,
             proxy,
             max_download_limit,
@@ -448,8 +554,8 @@ fn parse_aria2_options(
     if let Some(dir) = map.get("dir").and_then(Value::as_str) {
         folder = validate_dir(dir)?;
     }
-    if let Some(out) = map.get("out").and_then(Value::as_str) {
-        let _ = validate_out_filename(out)?;
+    if let Some(raw_out) = map.get("out").and_then(Value::as_str) {
+        out = Some(validate_out_filename(raw_out)?);
     }
     if let Some(ua) = map.get("user-agent").and_then(Value::as_str)
         && !ua.trim().is_empty()
@@ -489,7 +595,8 @@ fn parse_aria2_options(
         proxy = TaskProxy(Some(hs_m3u8_core::Proxy::Url(parsed)));
     }
     if let Some(limit_str) = map.get("max-download-limit").and_then(Value::as_str) {
-        max_download_limit = parse_aria2_speed_limit(limit_str)?;
+        max_download_limit =
+            parse_aria2_speed_limit(limit_str)?.and_then(std::num::NonZeroU64::new);
     }
     if let Some(pause_val) = map.get("pause") {
         pause = match pause_val {
@@ -500,6 +607,7 @@ fn parse_aria2_options(
     }
     Ok(ParsedAddOptions {
         folder,
+        out,
         headers,
         proxy,
         max_download_limit,
@@ -538,30 +646,50 @@ async fn handle_add_uri(ctx: &Aria2Context, args: &[Value]) -> Result<Value, (i6
         ));
     }
 
-    let opts = parse_aria2_options(&ctx.default_folder, args.get(1))?;
+    let default_folder = ctx.effective_default_folder();
+    let opts = parse_aria2_options(&default_folder, args.get(1))?;
     let intake = Intake {
         url,
         headers: opts.headers,
         post_body: None,
         folder: opts.folder,
     };
+    let add_options = solen_app::AddOptions {
+        suggested_filename: opts.out,
+        proxy: opts.proxy,
+        speed_limit: opts.max_download_limit,
+        start_paused: opts.pause,
+    };
     let now = current_unix_secs();
     let task = ctx
         .handle
-        .add(intake, now)
+        .add_with_options(intake, add_options, now)
         .await
         .map_err(|e| (-32603, format!("Task creation failed: {e}")))?
         .map_err(|e| (1, e.to_string()))?;
-    if opts.proxy != TaskProxy::default() {
-        let _ = ctx.handle.set_task_proxy(task.id, opts.proxy.0);
-    }
-    if let Some(limit) = opts.max_download_limit.and_then(std::num::NonZeroU64::new) {
-        let _ = ctx.handle.set_task_speed_limit(task.id, Some(limit));
-    }
-    if opts.pause {
-        ctx.handle.pause(task.id);
-    }
     Ok(Value::String(task_to_gid(task.id)))
+}
+
+struct TempTorrentGuard(PathBuf);
+
+impl Drop for TempTorrentGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_private_torrent(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
 }
 
 async fn handle_add_torrent(ctx: &Aria2Context, args: &[Value]) -> Result<Value, (i64, String)> {
@@ -580,7 +708,8 @@ async fn handle_add_torrent(ctx: &Aria2Context, args: &[Value]) -> Result<Value,
             "Torrent payload size out of allowed bounds".to_owned(),
         ));
     }
-    let opts = parse_aria2_options(&ctx.default_folder, args.get(2))?;
+    let default_folder = ctx.effective_default_folder();
+    let opts = parse_aria2_options(&default_folder, args.get(2))?;
 
     let torrent_dir = ctx.temp_dir.join("aria2-torrents");
     std::fs::create_dir_all(&torrent_dir)
@@ -590,8 +719,9 @@ async fn handle_add_torrent(ctx: &Aria2Context, args: &[Value]) -> Result<Value,
         .map_err(|e| (-32603, format!("Failed to generate temp filename: {e}")))?;
     let name: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let torrent_path = torrent_dir.join(format!("{name}.torrent"));
-    std::fs::write(&torrent_path, &bytes)
+    write_private_torrent(&torrent_path, &bytes)
         .map_err(|e| (-32603, format!("Failed to write torrent file: {e}")))?;
+    let _temp_guard = TempTorrentGuard(torrent_path.clone());
     let file_url = hs_m3u8_core::Url::from_file_path(&torrent_path)
         .map_err(|()| (-32603, "Failed to build file URL for torrent".to_owned()))?;
     let intake = Intake {
@@ -600,19 +730,19 @@ async fn handle_add_torrent(ctx: &Aria2Context, args: &[Value]) -> Result<Value,
         post_body: None,
         folder: opts.folder,
     };
+    let add_options = solen_app::AddOptions {
+        suggested_filename: opts.out,
+        proxy: TaskProxy::default(),
+        speed_limit: opts.max_download_limit,
+        start_paused: opts.pause,
+    };
     let now = current_unix_secs();
     let task = ctx
         .handle
-        .add(intake, now)
+        .add_with_options(intake, add_options, now)
         .await
         .map_err(|e| (-32603, format!("Torrent task creation failed: {e}")))?
         .map_err(|e| (1, e.to_string()))?;
-    if let Some(limit) = opts.max_download_limit.and_then(std::num::NonZeroU64::new) {
-        let _ = ctx.handle.set_task_speed_limit(task.id, Some(limit));
-    }
-    if opts.pause {
-        ctx.handle.pause(task.id);
-    }
     Ok(Value::String(task_to_gid(task.id)))
 }
 

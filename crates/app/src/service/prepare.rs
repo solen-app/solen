@@ -960,6 +960,8 @@ pub(super) struct AddMeta {
     pub incognito: bool,
     pub plugin_account: Option<String>,
     pub proxy: crate::TaskProxy,
+    pub speed_limit: Option<std::num::NonZeroU64>,
+    pub start_paused: bool,
     pub redownload_preset: Option<super::replace::RedownloadPreset>,
 }
 
@@ -1074,6 +1076,36 @@ impl Shared {
             .await
     }
 
+    pub(super) async fn add_with_options(
+        self: &Arc<Self>,
+        intake: Intake,
+        options: super::AddOptions,
+        created_at: i64,
+    ) -> Result<Task, Error> {
+        let suggested_filename = options
+            .suggested_filename
+            .map(|name| naming::clean_file_name(&name))
+            .filter(|name| !name.is_empty());
+        self.add_internal(
+            intake,
+            created_at,
+            AddMeta {
+                expires_at: None,
+                auto_categorize: false,
+                source_page: None,
+                source_browser: None,
+                suggested_filename,
+                incognito: false,
+                proxy: options.proxy,
+                speed_limit: options.speed_limit,
+                start_paused: options.start_paused,
+                plugin_account: None,
+                redownload_preset: None,
+            },
+        )
+        .await
+    }
+
     pub(super) async fn add_with_categorize(
         self: &Arc<Self>,
         intake: Intake,
@@ -1092,6 +1124,8 @@ impl Shared {
                 suggested_filename: None,
                 incognito: false,
                 proxy,
+                speed_limit: None,
+                start_paused: false,
                 plugin_account: None,
                 redownload_preset: None,
             },
@@ -1129,6 +1163,8 @@ impl Shared {
                 suggested_filename,
                 incognito: submission.incognito,
                 proxy: Default::default(),
+                speed_limit: None,
+                start_paused: false,
                 plugin_account: None,
                 redownload_preset: None,
             },
@@ -1151,11 +1187,11 @@ impl Shared {
         } = req;
         let fallback_name = suggested_filename.unwrap_or_else(|| crate::file_name(&url, None));
         let initial_path = folder.join(&fallback_name);
-        let (safe_headers, _secret) = crate::browser::split_sensitive_headers(&full_headers);
+        // 显式 POST 绝不自动重放，所有请求头仅驻留本次内存请求，一律不写入 SQLite
         let spec = crate::TaskSpec {
             title: fallback_name.clone(),
             url: url.clone(),
-            headers: safe_headers,
+            headers: Vec::new(),
             source_page: None,
             source_browser: None,
             kind: crate::Kind::File(crate::FileSpec {
@@ -1233,6 +1269,7 @@ impl Shared {
             let _relay_guard = shared.speed.enter_relay();
             let result = super::post_download::run_post_download(
                 super::post_download::PostRequest {
+                    task_id: id,
                     url,
                     headers: full_headers,
                     body,
@@ -1332,6 +1369,8 @@ impl Shared {
             plugin_account,
             redownload_preset,
             proxy,
+            speed_limit,
+            start_paused,
         } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
@@ -1446,12 +1485,21 @@ impl Shared {
             super::Setting::Proxy(value.clone()).check()?;
             store::set_task_proxy(&tx, id, Some(value))?;
         }
+        if let Some(limit) = speed_limit {
+            if limit.get() > i64::MAX as u64 {
+                return Err(Error::InvalidInput("单任务限速超出允许范围".into()));
+            }
+            store::set_task_speed_limit(&tx, id, Some(limit))?;
+        }
         // 写事务可能等待其他写入。此时退出会回滚新行，也不会发布任务或保留私密请求头。
         if expires_at.is_some_and(|deadline| std::time::SystemTime::now() >= deadline) {
             return Err(Error::HandoffExpired);
         }
         if incognito {
             store::mark_private(&tx, id)?;
+        }
+        if start_paused {
+            store::set_status(&tx, id, &Status::Paused)?;
         }
         let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
         if let Entry::Browser(videos) = &entry {
@@ -1468,6 +1516,13 @@ impl Shared {
         }
         if let Some(preset) = redownload_preset {
             lock(&self.redownload_presets).insert(id, preset);
+        }
+        if start_paused {
+            self.commit(tx, applied)?;
+            self.events.send(Event::Added {
+                task: Box::new(task.clone()),
+            });
+            return Ok(task);
         }
         match self.begin_flow(tx, applied, task, entry, true) {
             Ok(task) => Ok(task),

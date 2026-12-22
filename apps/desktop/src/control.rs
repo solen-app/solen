@@ -84,6 +84,7 @@ pub struct Control {
     _quitting: Task<()>,
     _guiding: Task<()>,
     _closing: Subscription,
+    _sync_aria2: Subscription,
 }
 
 struct Installed(Entity<Control>);
@@ -132,6 +133,9 @@ impl Control {
                 this.aria2 = None;
                 async {}
             });
+            let sync_aria2 = cx.observe(&tasks, |this: &mut Control, _, cx| {
+                this.sync_aria2_from_settings(cx);
+            });
             Control {
                 tasks,
                 host: Arc::new(Exit {
@@ -148,6 +152,7 @@ impl Control {
                 _quitting: quitting,
                 _guiding: guiding,
                 _closing: closing,
+                _sync_aria2: sync_aria2,
             }
         });
         cx.set_global(Installed(control.clone()));
@@ -187,8 +192,21 @@ impl Control {
             .settings()
             .map_err(|error| crate::i18n::error(&error))?;
         if settings.aria2_enabled {
-            let token = self.aria2_token(cx)?;
-            self.start_aria2(settings.aria2_port.get(), token, cx)?;
+            let aria2_res = self
+                .aria2_token(cx)
+                .and_then(|token| self.start_aria2(settings.aria2_port.get(), token, cx));
+            if let Err(error) = aria2_res {
+                self.tasks.update(cx, |tasks, cx| {
+                    tasks.tell(
+                        tr_format!(
+                            "aria2 兼容层未能开启：{error}",
+                            "aria2 相容層未能開啟：{error}",
+                            "Could not start aria2 compatibility layer. {error}"
+                        ),
+                        cx,
+                    );
+                });
+            }
         }
         let port = match port {
             Some(port) => port,
@@ -403,6 +421,39 @@ impl Control {
         service
             .set_aria2_enabled(enabled)
             .map_err(|error| crate::i18n::error(&error))
+    }
+
+    /// 根据最新持久化设置热同步 aria2 兼容层启停与端口（经 `settings.set` 修改时自动生效）。
+    fn sync_aria2_from_settings(&mut self, cx: &mut Context<Self>) {
+        let Ok(settings) = self.service(cx).settings() else {
+            return;
+        };
+        let desired_port = settings.aria2_port.get();
+        match (settings.aria2_enabled, self.aria2_running().map(|(p, _)| p)) {
+            (false, Some(_)) => {
+                self.aria2 = None;
+                cx.notify();
+            }
+            (true, None) => {
+                if let Ok(token) = self.aria2_token(cx) {
+                    let _ = self.start_aria2(desired_port, token, cx);
+                }
+            }
+            (true, Some(current_port)) if current_port != desired_port => {
+                if let Ok(token) = self.aria2_token(cx) {
+                    let before = self
+                        .aria2
+                        .take()
+                        .map(|RunningAria2 { server, token }| (server.port(), token));
+                    if self.start_aria2(desired_port, token, cx).is_err()
+                        && let Some((old_port, old_token)) = before
+                    {
+                        let _ = self.start_aria2(old_port, old_token, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// 重置本机 aria2 JSON-RPC 2.0 兼容层密钥并重启监听。

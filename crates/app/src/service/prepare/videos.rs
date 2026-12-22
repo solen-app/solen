@@ -111,6 +111,8 @@ impl super::super::Handle {
                         suggested_filename: None,
                         incognito: page.incognito,
                         proxy: Default::default(),
+                        speed_limit: None,
+                        start_paused: false,
                         plugin_account: None,
                         redownload_preset: None,
                     },

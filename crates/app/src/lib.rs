@@ -101,11 +101,11 @@ pub use schedule::{
     ScheduleLimit, ScheduleRule, evaluate_after_queue_gate,
 };
 pub use service::{
-    Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer,
-    Event, Events, GitHub, Handle, MismatchItem, Offer, OutputEntries, OutputPreview, PikPakLogin,
-    PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot,
-    Stage, Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload,
-    WebProgress,
+    AddOptions, Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice,
+    DuplicateOffer, Event, Events, GitHub, Handle, MismatchItem, Offer, OutputEntries,
+    OutputPreview, PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved,
+    Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
+    UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,

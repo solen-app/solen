@@ -94,6 +94,16 @@ fn explicit_post_downloads_single_connection_and_never_leaks_body_or_secrets() {
                     )
                         .into_response()
                 }),
+            )
+            .route(
+                "/redirect",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/export")],
+                    )
+                        .into_response()
+                }),
             );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -104,7 +114,7 @@ fn explicit_post_downloads_single_connection_and_never_leaks_body_or_secrets() {
     });
 
     let curl_cmd = format!(
-        "curl -X POST '{base_url}/export' -H 'Authorization: {SECRET_AUTH}' -H 'Cookie: {SECRET_COOKIE}' --data-raw '{SECRET_BODY}'"
+        "curl -X POST '{base_url}/export' -H 'Authorization: {SECRET_AUTH}' -H 'Cookie: {SECRET_COOKIE}' -H 'X-Custom-Token: custom-secret-xyz' --data-raw '{SECRET_BODY}'"
     );
     let now = jiff::Timestamp::now().as_second();
     let lines = rt
@@ -148,6 +158,7 @@ fn explicit_post_downloads_single_connection_and_never_leaks_body_or_secrets() {
     assert!(!db_lossy.contains(SECRET_BODY));
     assert!(!db_lossy.contains(SECRET_AUTH));
     assert!(!db_lossy.contains(SECRET_COOKIE));
+    assert!(!db_lossy.contains("custom-secret-xyz"));
 
     // 2. 验证导出诊断包不含任何 POST 请求体、Authorization 或 Cookie 原文
     let diag_zip = dir.path().join("diag.zip");
@@ -184,6 +195,39 @@ fn explicit_post_downloads_single_connection_and_never_leaks_body_or_secrets() {
         html_task.status,
         Status::Failed(ref f) if f.kind == FailureKind::SourceChanged
     ));
+
+    // 4. 失败后的显式 POST 任务严禁经 resume 降级为 GET 重放
+    assert!(service.resume(html_id).is_err());
+
+    // 5. 验证 307 重定向被直接拒绝且不会跟随重放 POST 请求体到 /export
+    let redir_cmd = format!("curl -d 'a=1' '{base_url}/redirect'");
+    let redir_lines = rt
+        .block_on(service.paste(&redir_cmd, &save_dir, now))
+        .unwrap();
+    let redir_id = redir_lines[0].as_ref().unwrap().id;
+    let redir_task = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let task = service.task(redir_id).unwrap();
+            if matches!(task.status, Status::Failed(_)) {
+                return task;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "POST 307 重定向应立即失败"
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(100), events.recv()).await;
+        }
+    });
+    assert!(matches!(
+        redir_task.status,
+        Status::Failed(ref f) if f.kind == FailureKind::SourceChanged
+    ));
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        1,
+        "307 重定向绝不能重放 POST 到 /export"
+    );
 
     server.abort();
     let _ = service.close();

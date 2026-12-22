@@ -101,10 +101,10 @@ fn aria2_rpc_enforces_auth_path_safety_and_supports_core_methods() {
     });
 
     rt.block_on(async {
-        // 1. 缺 token 或错误 token（含跨源恶意网页请求）必须被拒绝
+        // 1. 缺 token 或错误 token 必须返回 Unauthorized；外站 Origin 在 HTTP 层直接 403 拒绝
         let (_, unauth) = rpc_post(
             port,
-            Some("https://evil.example"),
+            None,
             json!({ "jsonrpc": "2.0", "id": "1", "method": "aria2.getVersion", "params": [] }),
         )
         .await;
@@ -178,6 +178,34 @@ fn aria2_rpc_enforces_auth_path_safety_and_supports_core_methods() {
         )
         .await;
         assert_eq!(bad_out["error"]["code"], -32602);
+
+        // 3.5 外站网页 Origin 必须直接 403 拒绝（绝不反射任意 Origin）
+        let (evil_status, _) = rpc_post(
+            port,
+            Some("https://evil.example"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "6b",
+                "method": "aria2.getVersion",
+                "params": [token_param]
+            }),
+        )
+        .await;
+        assert_eq!(evil_status, 403);
+
+        // 3.6 Windows 盘符 out（如 C:evil.txt）必须被拒绝
+        let (_, bad_drive_out) = rpc_post(
+            port,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "6c",
+                "method": "aria2.addUri",
+                "params": [token_param, [file_url], { "out": "C:evil.txt" }]
+            }),
+        )
+        .await;
+        assert_eq!(bad_drive_out["error"]["code"], -32602);
 
         // 4. 正常 addUri 并经 tellStatus / tellStopped 验证下载完成
         let (_, added) = rpc_post(

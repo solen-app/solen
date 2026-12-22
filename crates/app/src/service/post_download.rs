@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Failure, FailureKind, Finished};
+use crate::{Failure, FailureKind, Finished, TaskId};
 
 /// POST 请求体上限（16 MiB），防止恶意超长输入撑爆内存。
 pub const MAX_POST_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -29,6 +29,7 @@ pub(super) struct PostOutcome {
 
 /// 单连接 POST 下载参数（请求体与敏感头仅驻留内存，绝不落库或写入日志）。
 pub(super) struct PostRequest {
+    pub task_id: TaskId,
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -46,6 +47,7 @@ pub(super) async fn run_post_download(
     mut on_progress: impl FnMut(FileProgress, u64),
 ) -> Result<PostOutcome, Failure> {
     let PostRequest {
+        task_id,
         url,
         headers,
         body,
@@ -88,6 +90,15 @@ pub(super) async fn run_post_download(
     };
 
     let status = response.status();
+    if status.is_redirection() {
+        return Err(Failure {
+            kind: FailureKind::SourceChanged,
+            message: format!(
+                "服务器返回重定向 HTTP {}（显式 POST 下载不自动跟随重定向）",
+                status.as_u16()
+            ),
+        });
+    }
     if !status.is_success() {
         return Err(Failure {
             kind: FailureKind::Status(status.as_u16()),
@@ -124,8 +135,11 @@ pub(super) async fn run_post_download(
             message: format!("无法准备保存路径：{error}"),
         })?;
 
-    let part_path = PathBuf::from(format!("{}.solen-post.part", target_path.display()));
-    let mut file = tokio::fs::File::create(&part_path)
+    let part_path = folder.join(format!(".solen-post-{}-{safe_name}.part", task_id.0));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
         .await
         .map_err(|error| Failure {
             kind: FailureKind::Disk,
@@ -133,6 +147,7 @@ pub(super) async fn run_post_download(
         })?;
 
     let task_limit = SpeedLimit::new(*task_limit_rx.borrow_and_update());
+    let mut limit_open = true;
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
 
@@ -146,9 +161,11 @@ pub(super) async fn run_post_download(
                         message: "已取消".to_owned(),
                     });
                 }
-                changed = task_limit_rx.changed() => {
+                changed = task_limit_rx.changed(), if limit_open => {
                     if changed.is_ok() {
                         task_limit.set(*task_limit_rx.borrow_and_update());
+                    } else {
+                        limit_open = false;
                     }
                     continue;
                 }
@@ -202,12 +219,13 @@ pub(super) async fn run_post_download(
     }
 
     drop(file);
-    tokio::fs::rename(&part_path, &target_path)
-        .await
-        .map_err(|error| Failure {
+    if let Err(error) = tokio::fs::rename(&part_path, &target_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(Failure {
             kind: FailureKind::Disk,
             message: format!("保存成品文件失败：{error}"),
-        })?;
+        });
+    }
 
     on_progress(
         FileProgress {
@@ -238,7 +256,7 @@ pub(super) async fn run_post_download(
 fn build_client(proxy: &Proxy) -> Result<reqwest::Client, Failure> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .redirect(reqwest::redirect::Policy::none());
     match proxy {
         Proxy::Direct => {
             builder = builder.no_proxy();
