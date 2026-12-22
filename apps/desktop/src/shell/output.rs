@@ -346,16 +346,34 @@ impl Shell {
             .settings()
             .max_height
             .filter(|limit| selected.is_some_and(|s| s > limit.get()));
-        let info = match &d.result {
-            None => widgets::note(
+        let on_duplicate = tasks.settings().on_duplicate;
+        let suggested_stem = d.result.as_ref().and_then(|res| {
+            let preview = res.as_ref().ok()?;
+            if !preview.conflict {
+                return None;
+            }
+            let file_name = preview.path.file_name()?.to_str()?;
+            let stem = if !preview.suffix.is_empty()
+                && file_name
+                    .to_ascii_lowercase()
+                    .ends_with(&preview.suffix.to_ascii_lowercase())
+            {
+                &file_name[..file_name.len() - preview.suffix.len()]
+            } else {
+                file_name
+            };
+            (!stem.is_empty()).then(|| stem.to_owned())
+        });
+        let info: Div = match &d.result {
+            None => div().child(widgets::note(
                 tr!(
                     "正在检查保存位置…",
                     "正在檢查儲存位置…",
                     "Checking destination…"
                 ),
                 false,
-            ),
-            Some(Err(reason)) => widgets::note(reason.clone(), true),
+            )),
+            Some(Err(reason)) => div().child(widgets::note(reason.clone(), true)),
             Some(Ok(preview)) => {
                 let mut target = format::path(&preview.path, self.home.as_deref());
                 if let Some(other) = &preview.secondary {
@@ -363,13 +381,54 @@ impl Shell {
                     target.push_str(&format::path(other, self.home.as_deref()))
                 }
                 if preview.conflict {
-                    target = tr_format!(
-                        "名称已占用，建议另存为 {target}",
-                        "名稱已被使用，建議另存為 {target}",
-                        "Name taken. Suggested path · {target}"
-                    );
+                    match on_duplicate {
+                        solen_app::DuplicatePolicy::AutoNumber => div().child(widgets::note(
+                            tr_format!(
+                                "已有同名文件，开始后将自动保存为 {target}",
+                                "已有同名檔案，開始後將自動儲存為 {target}",
+                                "File exists. Will save as {target}"
+                            ),
+                            false,
+                        )),
+                        solen_app::DuplicatePolicy::Ask => {
+                            let msg = tr_format!(
+                                "名称已占用。可在此改名，或继续后选择覆盖、改名或另存为 {target}",
+                                "名稱已被使用。可在此改名，或繼續後選擇覆寫、改名或另存為 {target}",
+                                "Name in use. Rename here, or continue to overwrite, rename, or save as {target}"
+                            );
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(widgets::note(msg, true))
+                                .when_some(suggested_stem, |line, stem| {
+                                    line.child(
+                                        Button::new(
+                                            "use-suggested-name",
+                                            tr!("改用建议名", "改用建議名", "Use suggested name"),
+                                            Kind::Secondary,
+                                        )
+                                        .size(Size::Small)
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                if let Some(draft) = this.outputs.get_mut(&id) {
+                                                    let value = stem.clone();
+                                                    draft.name = Some(value.clone());
+                                                    draft.input.update(cx, |input, cx| {
+                                                        input.set_value(value, window, cx);
+                                                    });
+                                                    this.check_output(id, false, window, cx);
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                })
+                        }
+                    }
+                } else {
+                    div().child(widgets::note(target, false))
                 }
-                widgets::note(target, preview.conflict)
             }
         };
         div()

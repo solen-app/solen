@@ -12,6 +12,8 @@ mod events;
 
 pub use agent::user_agent;
 pub use events::Event;
+#[cfg(target_os = "linux")]
+pub use linux::apply_dark_window_theme;
 pub use proxy::{PROXY_FIXED_FOR_PROCESS, WebProxy, custom_proxy_supported};
 #[cfg(target_os = "linux")]
 mod linux;

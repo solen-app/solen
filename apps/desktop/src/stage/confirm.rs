@@ -67,7 +67,7 @@ pub(super) fn scene(
         Recognized::Hls(probe) => {
             live = probe.live;
             groups.extend(subtitle_groups(probe, picks));
-            groups.push(outputs(picks.output, picks.audio_only));
+            groups.push(outputs(picks.output, picks.audio_only, picks.more_formats));
             let big = if probe.live {
                 Big::Phrase(tr!("直播", "直播", "Live").to_owned())
             } else {
@@ -104,21 +104,18 @@ pub(super) fn scene(
             options: Options::None,
             groups,
         }),
-        choose::headers(row)
-            .into_iter()
-            .chain([
-                DISCARD,
-                Act::Start {
-                    label: if live {
-                        tr!("开始录制", "開始錄製", "Start recording")
-                    } else {
-                        tr!("开始下载", "開始下載", "Start download")
-                    }
-                    .to_owned(),
-                    detail: None,
-                    ready: true,
-                },
-            ])
-            .collect(),
+        vec![
+            DISCARD,
+            Act::Start {
+                label: if live {
+                    tr!("开始录制", "開始錄製", "Start recording")
+                } else {
+                    tr!("开始下载", "開始下載", "Start download")
+                }
+                .to_owned(),
+                detail: None,
+                ready: true,
+            },
+        ],
     )
 }

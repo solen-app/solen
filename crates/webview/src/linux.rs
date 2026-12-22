@@ -44,6 +44,7 @@ impl GtkUser {
                 gtk::gdk::set_allowed_backends("x11");
                 gtk::init().map_err(|error| wry::Error::Io(std::io::Error::other(error)))?;
             }
+            prefer_gtk_dark_theme();
             cx.set_global(GtkLoop {
                 users: Rc::new(Cell::new(0)),
                 running: Rc::new(Cell::new(false)),
@@ -173,6 +174,59 @@ pub(crate) fn forward_mouse_down(
             .detach();
             Propagation::Proceed
         });
+}
+
+/// 请求 GTK 优先使用深色主题（仅当 GTK 已在主线程初始化时生效）。
+fn prefer_gtk_dark_theme() {
+    use gtk::prelude::SettingsExt as _;
+
+    if gtk::is_initialized_main_thread()
+        && let Some(settings) = gtk::Settings::default()
+    {
+        settings.set_gtk_application_prefer_dark_theme(true);
+    }
+}
+
+/// 在 Linux 下向 GTK 与 X11 窗口管理器声明深色窗口装饰偏好（`gtk-application-prefer-dark-theme = true` 与
+/// `_GTK_THEME_VARIANT = "dark"`），避免 XFCE / GTK 系窗口管理器在深色内容上方绘制亮白色系统标题栏。
+/// 属于尽力而为的外观偏好设置：非 X11 会话或无法连接 X11 显示服务器时静默返回。
+pub fn apply_dark_window_theme(window: &Window) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt as _, PropMode};
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !gtk::is_initialized_main_thread() && std::env::var_os("DISPLAY").is_some() {
+        gtk::gdk::set_allowed_backends("x11");
+        let _ = gtk::init();
+    }
+    prefer_gtk_dark_theme();
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let xid = match handle.as_raw() {
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        RawWindowHandle::Xlib(h) => match u32::try_from(h.window) {
+            Ok(id) => id,
+            Err(_) => return,
+        },
+        _ => return,
+    };
+    let Ok((conn, _)) = RustConnection::connect(None) else {
+        return;
+    };
+    let Ok(variant_cookie) = conn.intern_atom(false, b"_GTK_THEME_VARIANT") else {
+        return;
+    };
+    let Ok(utf8_cookie) = conn.intern_atom(false, b"UTF8_STRING") else {
+        return;
+    };
+    let (Ok(variant), Ok(utf8)) = (variant_cookie.reply(), utf8_cookie.reply()) else {
+        return;
+    };
+    let _ = conn.change_property8(PropMode::REPLACE, xid, variant.atom, utf8.atom, b"dark");
+    let _ = conn.flush();
 }
 
 /// 缩放页面，让它的 CSS 像素对上 GPUI 的缩放（GDK 只支持整数倍）。

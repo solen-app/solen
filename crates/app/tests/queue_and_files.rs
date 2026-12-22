@@ -418,6 +418,102 @@ fn categorize_duplicate_policy_and_checksum() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 回归 APP-01：开启「全部先确认」且「重名时 = 自动编号」时，确认页预览检测到重名后点击开始下载，
+/// 必须直接按自动编号保存并开始下载，绝不二次停入 `Waiting(Ask::Duplicate)`；而「询问」模式下传入
+/// 建议名可直接开始、保留冲突原名才停入 `Waiting(Ask::Duplicate)`。
+#[test]
+fn confirm_start_with_auto_number_never_stops_at_duplicate_ask() {
+    let rt = Runtime::new().unwrap();
+    let dir = scratch("app01-confirm-autonum");
+    let out = dir.join("downloads");
+    std::fs::create_dir_all(&out).unwrap();
+    let (service, mut events) = new_service(&dir);
+    service.set_confirm_before_start(true).unwrap();
+    service
+        .set_on_duplicate(DuplicatePolicy::AutoNumber)
+        .unwrap();
+
+    let payload = b"solen-app01-regression-payload".repeat(128);
+    let server = rt.block_on(TestServer::start(vec![(
+        "clip.mp4",
+        payload.clone(),
+        false,
+    )]));
+
+    // 预置同名文件模拟已下载过一次
+    std::fs::write(out.join("clip.mp4"), b"existing-first-download").unwrap();
+
+    // 1) AutoNumber + 确认页：预览报冲突并给建议路径 `clip 2.mp4`
+    let t1 = paste_one(&rt, &service, &server.url("clip.mp4"), &out);
+    rt.block_on(wait_for(&mut events, |e| match e {
+        Event::Stage {
+            id,
+            stage: Some(stage),
+        } if *id == t1.id && matches!(stage.as_ref(), Stage::Asking(Offer::Confirm(_))) => Some(()),
+        _ => None,
+    }));
+    let answer = Answer::File {
+        folder: out.clone(),
+    };
+    let preview = service.preview_output(t1.id, &answer, None).unwrap();
+    assert!(preview.conflict);
+    assert_eq!(preview.path, out.join("clip 2.mp4"));
+
+    // 点击开始下载（不传覆盖名）：绝不进入 Ask::Duplicate，直接下载完成为 `clip 2.mp4`
+    service.choose(t1.id, answer.clone()).unwrap();
+    let done1 = rt.block_on(wait_for(&mut events, |e| match e {
+        Event::Stage {
+            id,
+            stage: Some(stage),
+        } if *id == t1.id && matches!(stage.as_ref(), Stage::Asking(Offer::Duplicate(_))) => {
+            panic!("AutoNumber 策略下确认页点开始下载不应再次停在 Ask::Duplicate");
+        }
+        Event::Ended {
+            id,
+            status: Status::Done,
+            ..
+        } if *id == t1.id => Some(service.task(*id).unwrap()),
+        _ => None,
+    }));
+    assert_eq!(done1.spec.title, "clip 2.mp4");
+    assert_eq!(done1.renamed_from.as_deref(), Some("clip.mp4"));
+    assert!(out.join("clip 2.mp4").is_file());
+
+    // 2) Ask 策略下：若在确认页点「改用建议名」（传入 `clip 3`）提交，直接开始不二次询问；
+    //    若保留冲突原名提交，则按 Ask 策略进入 Waiting(Ask::Duplicate)。
+    service.set_on_duplicate(DuplicatePolicy::Ask).unwrap();
+    let t2 = paste_one(&rt, &service, &server.url("clip.mp4"), &out);
+    rt.block_on(wait_for(&mut events, |e| match e {
+        Event::Stage {
+            id,
+            stage: Some(stage),
+        } if *id == t2.id && matches!(stage.as_ref(), Stage::Asking(Offer::Confirm(_))) => Some(()),
+        _ => None,
+    }));
+    service
+        .choose_named(t2.id, answer.clone(), "clip 3".to_owned())
+        .unwrap();
+    let done2 = rt.block_on(wait_for(&mut events, |e| match e {
+        Event::Stage {
+            id,
+            stage: Some(stage),
+        } if *id == t2.id && matches!(stage.as_ref(), Stage::Asking(Offer::Duplicate(_))) => {
+            panic!("确认页已改用不冲突的建议名时不应停在 Ask::Duplicate");
+        }
+        Event::Ended {
+            id,
+            status: Status::Done,
+            ..
+        } if *id == t2.id => Some(service.task(*id).unwrap()),
+        _ => None,
+    }));
+    assert_eq!(done2.spec.title, "clip 3.mp4");
+    assert!(out.join("clip 3.mp4").is_file());
+
+    drop(service);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 全局下载限速生效验证。
 #[test]
 fn global_download_limit_throttles_file_transfer() {

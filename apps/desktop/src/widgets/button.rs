@@ -122,26 +122,44 @@ impl RenderOnce for Button {
             .font_weight(FontWeight::MEDIUM)
             .whitespace_nowrap();
         let fill = self.fill.unwrap_or_else(theme::accent);
-        button = match self.kind {
-            Kind::Primary => button
-                .bg(fill)
-                .text_color(theme::on())
-                .font_weight(FontWeight::SEMIBOLD),
-            Kind::Secondary => button
-                .bg(theme::wash())
-                .border_1()
-                .border_color(theme::outline())
-                .text_color(theme::ink()),
-            Kind::Text => button.text_color(theme::ink_2()),
-            Kind::Warn => button
-                .bg(theme::alpha(theme::warn(), 0.1))
-                .border_1()
-                .border_color(theme::alpha(theme::warn(), 0.6))
-                .text_color(theme::warn()),
-        };
         if self.disabled {
-            button = button.opacity(0.4);
+            button = match self.kind {
+                Kind::Primary => button
+                    .bg(theme::alpha(fill, 0.35))
+                    .border_1()
+                    .border_color(theme::alpha(fill, 0.4))
+                    .text_color(theme::alpha(theme::ink(), 0.72))
+                    .font_weight(FontWeight::SEMIBOLD),
+                Kind::Secondary => button
+                    .bg(theme::alpha(theme::ink(), 0.04))
+                    .border_1()
+                    .border_color(theme::alpha(theme::ink(), 0.22))
+                    .text_color(theme::ink_2()),
+                Kind::Text => button.text_color(theme::ink_3()),
+                Kind::Warn => button
+                    .bg(theme::alpha(theme::warn(), 0.06))
+                    .border_1()
+                    .border_color(theme::alpha(theme::warn(), 0.32))
+                    .text_color(theme::alpha(theme::warn(), 0.65)),
+            };
         } else {
+            button = match self.kind {
+                Kind::Primary => button
+                    .bg(fill)
+                    .text_color(theme::on())
+                    .font_weight(FontWeight::SEMIBOLD),
+                Kind::Secondary => button
+                    .bg(theme::wash())
+                    .border_1()
+                    .border_color(theme::outline())
+                    .text_color(theme::ink()),
+                Kind::Text => button.text_color(theme::ink_2()),
+                Kind::Warn => button
+                    .bg(theme::alpha(theme::warn(), 0.1))
+                    .border_1()
+                    .border_color(theme::alpha(theme::warn(), 0.6))
+                    .text_color(theme::warn()),
+            };
             let kind = self.kind;
             button = button.hover(move |s| match kind {
                 Kind::Primary => s.bg(theme::alpha(fill, 0.86)),

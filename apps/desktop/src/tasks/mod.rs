@@ -96,12 +96,59 @@ pub enum NoticeAction {
     OpenDownloadSettings,
 }
 
+/// 提示正文：面向固定文本的通用提示，以及随界面语言即时刷新正文的结构化提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeContent {
+    Plain(String),
+    /// 检测到软件渲染自动切换为静态背景；关闭后按渲染器标识持久化抑制同环境重弹
+    SoftwareRendering {
+        renderer: String,
+    },
+    /// 动态背景不可用
+    BackdropUnavailable {
+        reason: String,
+    },
+    /// 全库首单无歧义自动开始后的默认目录提示
+    FirstAutoStartFolder(PathBuf),
+}
+
 /// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西，或首单默认目录非阻塞提示）。
 pub struct Notice {
     pub id: u64,
-    pub text: String,
+    pub content: NoticeContent,
     pub action: Option<NoticeAction>,
 }
+
+impl Notice {
+    /// 按当前界面语言即时生成提示正文（切换语言时无需重建通知）。
+    pub fn display_text(&self, home: Option<&std::path::Path>) -> String {
+        match &self.content {
+            NoticeContent::Plain(text) => text.clone(),
+            NoticeContent::SoftwareRendering { .. } => tr!(
+                "当前环境未启用硬件加速，已自动切换为静态背景。",
+                "目前環境未啟用硬體加速，已自動切換為靜態背景。",
+                "Hardware acceleration is unavailable. Using a static background."
+            )
+            .to_owned(),
+            NoticeContent::BackdropUnavailable { reason } => tr_format!(
+                "动态背景暂不可用，已切换为静态背景：{reason}",
+                "動態背景暫不可用，已切換為靜態背景：{reason}",
+                "Dynamic background unavailable. Using a static background. {reason}"
+            ),
+            NoticeContent::FirstAutoStartFolder(folder) => {
+                let shown = crate::format::path(folder, home);
+                tr_format!(
+                    "首个任务已开始下载，默认保存至 {shown}",
+                    "首個任務已開始下載，預設儲存至 {shown}",
+                    "First download started · Saving to {shown}"
+                )
+            }
+        }
+    }
+}
+
+/// 持久化记录已关闭过的软件渲染器标识的文件名（位于数据目录下）。
+const DISMISSED_SOFTWARE_RENDERER_FILE: &str = "dismissed-software-renderer.txt";
 
 pub struct Tasks {
     service: Rc<Service>,
@@ -1462,16 +1509,35 @@ impl Tasks {
         cx.notify();
     }
 
-    /// 加一条提示；调用方随后通知窗口重画。
-    fn add_notice(&mut self, text: String) {
-        self.add_notice_with_action(text, None);
+    /// 报告软件渲染静态背景回退：若用户此前在同一软件渲染环境下已关闭过该提示，则不再重复弹出。
+    pub fn tell_software_rendering(&mut self, renderer: String, cx: &mut Context<Self>) {
+        let marker = self.data_dir.join(DISMISSED_SOFTWARE_RENDERER_FILE);
+        if std::fs::read_to_string(&marker)
+            .ok()
+            .is_some_and(|saved| saved.trim() == renderer.trim())
+        {
+            return;
+        }
+        self.add_notice_content(NoticeContent::SoftwareRendering { renderer }, None);
+        cx.notify();
     }
 
-    fn add_notice_with_action(&mut self, text: String, action: Option<NoticeAction>) {
+    /// 报告动态背景不可用（结构化正文，支持切语言即时刷新）。
+    pub fn tell_backdrop_unavailable(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.add_notice_content(NoticeContent::BackdropUnavailable { reason }, None);
+        cx.notify();
+    }
+
+    /// 加一条提示；调用方随后通知窗口重画。
+    fn add_notice(&mut self, text: String) {
+        self.add_notice_content(NoticeContent::Plain(text), None);
+    }
+
+    fn add_notice_content(&mut self, content: NoticeContent, action: Option<NoticeAction>) {
         const MAX_NOTICES: usize = 100;
         self.notices.push(Notice {
             id: self.next_notice,
-            text,
+            content,
             action,
         });
         if self.notices.len() > MAX_NOTICES {
@@ -1487,17 +1553,20 @@ impl Tasks {
             return;
         }
         self.first_auto_start_hint_armed = false;
-        let home = dirs::home_dir();
-        let folder = crate::format::path(&self.folder, home.as_deref());
-        let text = tr_format!(
-            "首个任务已开始下载，默认保存至 {folder}",
-            "首個任務已開始下載，預設儲存至 {folder}",
-            "First download started · Saving to {folder}"
+        let folder = self.folder.clone();
+        self.add_notice_content(
+            NoticeContent::FirstAutoStartFolder(folder),
+            Some(NoticeAction::OpenDownloadSettings),
         );
-        self.add_notice_with_action(text, Some(NoticeAction::OpenDownloadSettings));
     }
 
     pub fn dismiss_notice(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(NoticeContent::SoftwareRendering { renderer }) =
+            self.notices.iter().find(|n| n.id == id).map(|n| &n.content)
+        {
+            let marker = self.data_dir.join(DISMISSED_SOFTWARE_RENDERER_FILE);
+            let _ = std::fs::write(&marker, renderer.trim());
+        }
         self.notices.retain(|n| n.id != id);
         cx.notify();
     }
@@ -1550,5 +1619,24 @@ fn ended_signal(
                 "任务服务只在任务停下后发结束事件，停下的状态不会是准备中、排队中、运行中或放弃没做完"
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn software_rendering_notice_switches_language_dynamically() {
+        let notice = Notice {
+            id: 1,
+            content: NoticeContent::SoftwareRendering {
+                renderer: "llvmpipe (LLVM 20.1.2, 256 bits)".to_owned(),
+            },
+            action: None,
+        };
+        let text = notice.display_text(None);
+        assert!(!text.contains("llvmpipe"));
+        assert!(!text.is_empty());
     }
 }

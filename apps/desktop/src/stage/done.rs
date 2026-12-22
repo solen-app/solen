@@ -24,10 +24,12 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let mut cells: Vec<Stat> = output
         .into_iter()
         .map(|output| {
-            Stat::text(
-                tr!("保存为", "儲存為", "Saved as"),
-                format::path(&output, around.home),
-            )
+            let full = format::path(&output, around.home);
+            let shown = format::path_keep_filename(&output, around.home, 28);
+            Stat::text(tr!("保存为", "儲存為", "Saved as"), shown)
+                .span_full()
+                .wrap()
+                .tooltip(full)
         })
         .collect();
     let mut notes = Vec::new();
@@ -131,7 +133,11 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
             parts.join(" · ")
         }
     };
-    cells.push(Stat::text(tr!("画质", "畫質", "Video"), video_text));
+    cells.push(
+        Stat::text(tr!("画质", "畫質", "Video"), video_text.clone())
+            .wrap()
+            .tooltip(video_text),
+    );
     let audio_text = match &media.audio {
         TrackOutcome::Unknown => unknown.to_owned(),
         TrackOutcome::Absent => none_label.to_owned(),
@@ -155,7 +161,11 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
             parts.join(" · ")
         }
     };
-    cells.push(Stat::text(tr!("音轨", "音軌", "Audio"), audio_text));
+    cells.push(
+        Stat::text(tr!("音轨", "音軌", "Audio"), audio_text.clone())
+            .wrap()
+            .tooltip(audio_text),
+    );
     let subtitle_text = match &media.subtitle {
         SubtitleOutcome::None => none_label.to_owned(),
         SubtitleOutcome::Unknown => unknown.to_owned(),
@@ -189,7 +199,11 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
             }
         }
     };
-    cells.push(Stat::text(tr!("字幕", "字幕", "Subtitles"), subtitle_text));
+    cells.push(
+        Stat::text(tr!("字幕", "字幕", "Subtitles"), subtitle_text.clone())
+            .wrap()
+            .tooltip(subtitle_text),
+    );
     if !media.sidecar_files.is_empty() {
         let names: Vec<String> = media
             .sidecar_files

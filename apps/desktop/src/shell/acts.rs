@@ -13,6 +13,58 @@ use crate::tasks::{Amount, Row, folder, main_output, resume_label};
 use crate::widgets::{Button, CONTAINER_RADIUS, Kind, Size};
 use crate::{format, theme};
 
+/// 在后台线程中用系统默认程序打开媒体文件并检测立即失败（如 Linux 缺少默认 `video/mp4` 关联应用导致 `xdg-open`
+/// 短时内返回非 0 退出码）。超过短观察窗口仍在运行的进程视为播放器已成功拉起，不阻塞界面。
+#[cfg(not(target_os = "windows"))]
+fn launch_media_file_unix(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(program)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                let detail = stderr.lines().next().unwrap_or("").trim();
+                if detail.is_empty() {
+                    return Err(match status.code() {
+                        Some(code) => format!("{program} exit {code}"),
+                        None => format!("{program} terminated"),
+                    });
+                }
+                return Err(detail.to_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(format!("{program}: {error}")),
+        }
+    }
+}
+
 /// 在文件管理器里显示输出，各平台的叫法。
 fn reveal() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -736,7 +788,7 @@ impl Shell {
                     .filter(|p| p.playable)
                     .and_then(|p| p.shown.as_deref())
                 {
-                    cx.open_with_system(path);
+                    self.play_media_file(path.to_path_buf(), cx);
                 }
             }
             Action::Reveal => {
@@ -749,6 +801,54 @@ impl Shell {
                 });
                 cx.reveal_path(&path);
             }
+        }
+    }
+
+    fn play_media_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if !path.exists() {
+            self.tell(
+                tr!(
+                    "文件已不在原处，无法播放。",
+                    "檔案已不在原處，無法播放。",
+                    "File not found. Cannot play."
+                )
+                .to_owned(),
+                cx,
+            );
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            cx.open_with_system(&path);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let task = cx
+                .background_executor()
+                .spawn(async move { launch_media_file_unix(&path) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                if let Err(detail) = result {
+                    let reveal_name = reveal();
+                    let message = if detail.is_empty() {
+                        tr_format!(
+                            "未找到可用的默认视频播放器或打开失败，可点击「{reveal_name}」查看文件。",
+                            "找不到可用的預設影片播放器或開啟失敗，可點擊「{reveal_name}」查看檔案。",
+                            "No default video player found or failed to open. Use “{reveal_name}” to view the file."
+                        )
+                    } else {
+                        tr_format!(
+                            "未找到可用的默认视频播放器或打开失败（{detail}），可点击「{reveal_name}」查看文件。",
+                            "找不到可用的預設影片播放器或開啟失敗（{detail}），可點擊「{reveal_name}」查看檔案。",
+                            "Could not open a video player ({detail}). Use “{reveal_name}” to view the file."
+                        )
+                    };
+                    let _closed = this.update(cx, |this, cx| {
+                        this.tell(message, cx);
+                    });
+                }
+            })
+            .detach();
         }
     }
 

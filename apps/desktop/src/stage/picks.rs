@@ -33,6 +33,8 @@ pub struct Picks {
     pub output: OutputKind,
     /// HLS / DASH：仅提取原音轨（`.m4a` 或 `.mka`）；为真时 `output` 为 [`OutputKind::Mp4`] 或 [`OutputKind::Matroska`]
     pub audio_only: bool,
+    /// HLS / DASH：是否已展开除 MP4 / MKV 外的其他成品格式选项
+    pub more_formats: bool,
     /// 网页视频 / 配对流：用户显式选择的封装格式覆盖（`None` 跟随所选画质默认容器）
     pub web_container: Option<Container>,
     /// 种子：与 `TorrentInfo::files` 一一对应，要下
@@ -54,6 +56,7 @@ pub enum Pick {
     Sound(Option<usize>),
     Output(OutputKind),
     AudioOnly(OutputKind),
+    MoreFormats,
     WebContainer(Container),
     /// 勾上或去掉种子里第几个文件（在 `TorrentInfo::files` 里的位置）
     File(usize),
@@ -108,6 +111,7 @@ impl Picks {
             subtitle_delivery: SubtitleDelivery::default(),
             output: OutputKind::Mp4,
             audio_only: false,
+            more_formats: false,
             web_container: match offer {
                 Offer::Confirm(Recognized::Paired { .. }) => Some(Container::Mp4),
                 _ => None,
@@ -205,6 +209,10 @@ impl Picks {
                     OutputKind::Mp4
                 };
                 self.audio_only = true;
+                self.more_formats = true;
+            }
+            Pick::MoreFormats => {
+                self.more_formats = !self.more_formats;
             }
             Pick::WebContainer(container) => {
                 self.web_container = Some(container);

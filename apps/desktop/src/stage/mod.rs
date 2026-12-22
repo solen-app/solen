@@ -257,13 +257,27 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         } else {
             planned(row, around)
         };
-    } else if matches!(row.task.status, Status::Waiting(_))
-        && row.idle()
-        && !row.logging_in()
-        && row.task.can_set_proxy()
-        && !around.plugin_multiplex
-    {
-        push_more(&mut scene.acts, MoreItem::EditTaskProxy);
+    } else if matches!(row.task.status, Status::Waiting(_)) && row.idle() && !row.logging_in() {
+        let can_headers = !matches!(row.task.spec.url.scheme(), "magnet" | "file");
+        let headers_in_bar = scene
+            .acts
+            .iter()
+            .any(|act| matches!(act, Act::Do(solen_app::Action::EditHeaders, _)));
+        if can_headers
+            && !headers_in_bar
+            && matches!(
+                offer(row),
+                Some(Offer::Quality(_) | Offer::WebQuality(_) | Offer::Confirm(_))
+            )
+        {
+            push_more(
+                &mut scene.acts,
+                MoreItem::Action(solen_app::Action::EditHeaders),
+            );
+        }
+        if row.task.can_set_proxy() && !around.plugin_multiplex {
+            push_more(&mut scene.acts, MoreItem::EditTaskProxy);
+        }
     }
     if let Some((plugin_id, settings)) = scene.trouble.as_ref().and_then(|t| t.plugin.clone()) {
         let already_in_bar = scene.acts.iter().any(|act| match act {

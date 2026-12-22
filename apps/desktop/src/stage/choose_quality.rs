@@ -102,7 +102,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
         });
     }
     groups.extend(subtitle_groups(probe, picks));
-    groups.push(outputs(picks.output, picks.audio_only));
+    groups.push(outputs(picks.output, picks.audio_only, picks.more_formats));
     groups.push(choose::folder(picks, around));
     let tier = format::variant(selected);
     let verb = if probe.live {
@@ -150,20 +150,17 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
             options: Options::Tiers { items, rings },
             groups,
         }),
-        choose::headers(row)
-            .into_iter()
-            .chain([
-                DISCARD,
-                Act::Start {
-                    label: format!("{verb} · {chosen_label}"),
-                    detail: selected
-                        .bandwidth
-                        .filter(|_| !probe.live && !picks.audio_only)
-                        .map(|bandwidth| format::size_bound(bandwidth, duration)),
-                    ready: true,
-                },
-            ])
-            .collect(),
+        vec![
+            DISCARD,
+            Act::Start {
+                label: format!("{verb} · {chosen_label}"),
+                detail: selected
+                    .bandwidth
+                    .filter(|_| !probe.live && !picks.audio_only)
+                    .map(|bandwidth| format::size_bound(bandwidth, duration)),
+                ready: true,
+            },
+        ],
     );
     scene.disc = DiscAt::Stage { scale };
     scene
@@ -247,51 +244,77 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
             },
             groups,
         }),
-        choose::headers(row)
-            .into_iter()
-            .chain([
-                DISCARD,
-                Act::Start {
-                    label: tr_format!(
-                        "开始下载 · {tier}",
-                        "開始下載 · {tier}",
-                        "Download · {tier}"
-                    ),
-                    detail: size(option),
-                    ready: true,
-                },
-            ])
-            .collect(),
+        vec![
+            DISCARD,
+            Act::Start {
+                label: tr_format!(
+                    "开始下载 · {tier}",
+                    "開始下載 · {tier}",
+                    "Download · {tier}"
+                ),
+                detail: size(option),
+                ready: true,
+            },
+        ],
     )
 }
 
-/// 「成品格式」一组：MP4、MKV、原格式 (本地 HLS)、两者、仅音频 (M4A / MKA)。
-pub(super) fn outputs(selected: OutputKind, audio_only: bool) -> Group {
-    let mut chips: Vec<Chip> = [
-        OutputKind::Mp4,
-        OutputKind::Matroska,
-        OutputKind::Hls,
-        OutputKind::Both,
-    ]
-    .into_iter()
-    .map(|kind| {
-        Chip::new(
-            format::output(kind).to_owned(),
-            !audio_only && kind == selected,
-            Pick::Output(kind),
-        )
-    })
-    .collect();
-    chips.push(Chip::new(
-        tr!("仅音频 (M4A)", "僅音訊 (M4A)", "Audio only (M4A)").to_owned(),
-        audio_only && selected != OutputKind::Matroska,
-        Pick::AudioOnly(OutputKind::Mp4),
-    ));
-    chips.push(Chip::new(
-        tr!("仅音频 (MKA)", "僅音訊 (MKA)", "Audio only (MKA)").to_owned(),
-        audio_only && selected == OutputKind::Matroska,
-        Pick::AudioOnly(OutputKind::Matroska),
-    ));
+/// 「成品格式」一组：默认先展示常用的 MP4 与 MKV，其余（原格式 / 两者 / 仅音频）按需展开以减轻确认页视觉负担。
+pub(super) fn outputs(selected: OutputKind, audio_only: bool, expanded: bool) -> Group {
+    let show_all = expanded || audio_only || matches!(selected, OutputKind::Hls | OutputKind::Both);
+    let mut chips: Vec<Chip> = if show_all {
+        let mut all: Vec<Chip> = [
+            OutputKind::Mp4,
+            OutputKind::Matroska,
+            OutputKind::Hls,
+            OutputKind::Both,
+        ]
+        .into_iter()
+        .map(|kind| {
+            Chip::new(
+                format::output(kind).to_owned(),
+                !audio_only && kind == selected,
+                Pick::Output(kind),
+            )
+        })
+        .collect();
+        all.push(Chip::new(
+            tr!("仅音频 (M4A)", "僅音訊 (M4A)", "Audio only (M4A)").to_owned(),
+            audio_only && selected != OutputKind::Matroska,
+            Pick::AudioOnly(OutputKind::Mp4),
+        ));
+        all.push(Chip::new(
+            tr!("仅音频 (MKA)", "僅音訊 (MKA)", "Audio only (MKA)").to_owned(),
+            audio_only && selected == OutputKind::Matroska,
+            Pick::AudioOnly(OutputKind::Matroska),
+        ));
+        all
+    } else {
+        vec![
+            Chip::new(
+                format::output(OutputKind::Mp4).to_owned(),
+                selected == OutputKind::Mp4,
+                Pick::Output(OutputKind::Mp4),
+            ),
+            Chip::new(
+                format::output(OutputKind::Matroska).to_owned(),
+                selected == OutputKind::Matroska,
+                Pick::Output(OutputKind::Matroska),
+            ),
+            Chip::new(
+                tr!("更多格式…", "更多格式…", "More formats…").to_owned(),
+                false,
+                Pick::MoreFormats,
+            ),
+        ]
+    };
+    if show_all && !audio_only && matches!(selected, OutputKind::Mp4 | OutputKind::Matroska) {
+        chips.push(Chip::new(
+            tr!("收起", "收合", "Fewer").to_owned(),
+            false,
+            Pick::MoreFormats,
+        ));
+    }
     Group {
         caption: tr!("成品格式", "成品格式", "Format"),
         body: GroupBody::Chips(chips),

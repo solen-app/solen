@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, Bounds, Corners, Global, IntoElement, Pixels, Point, RenderImage, Size, Styled as _,
-    canvas, fill, px,
+    canvas, fill, linear_color_stop, linear_gradient, px,
 };
 use solen_scene::{Mode, Motion, Params, Renderer, Target, Theme};
 
@@ -457,6 +457,24 @@ pub fn layer() -> impl IntoElement {
                 {
                     cx.global_mut::<Board>().shown = None;
                 }
+            } else {
+                // 尚未出图或软件渲染回退时绘制零动画开销的静态主题柔和深色渐变背景，避免整窗只剩死黑纯色块。
+                window.paint_quad(fill(
+                    bounds,
+                    linear_gradient(
+                        135.,
+                        linear_color_stop(theme::alpha(theme::deep(), 0.14), 0.),
+                        linear_color_stop(theme::alpha(theme::bg(), 0.0), 0.58),
+                    ),
+                ));
+                window.paint_quad(fill(
+                    bounds,
+                    linear_gradient(
+                        315.,
+                        linear_color_stop(theme::alpha(theme::accent(), 0.08), 0.),
+                        linear_color_stop(theme::alpha(theme::bg(), 0.0), 0.52),
+                    ),
+                ));
             }
         },
     )
@@ -477,8 +495,8 @@ pub fn shown_disc(cx: &App) -> Option<(Point<Pixels>, f32)> {
     cx.global::<Board>().shown.as_ref().map(|shown| shown.disc)
 }
 
-/// 圆盘的底：铺着背景的图时什么也不画（圆盘在图里，跟着日冕滑动）；还没有图或背景已停时在所在的位置画深色圆盘与
-/// 一圈细线。
+/// 圆盘的底：铺着背景的图时什么也不画（圆盘在图里，跟着日冕滑动）；还没有图或背景已停时在所在的位置画带静态暗月
+/// 光晕层次的深色圆盘与主题色细环（零动画开销，随日蚀/血月主题切换）。
 pub fn disc_floor() -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -486,12 +504,29 @@ pub fn disc_floor() -> impl IntoElement {
             if cx.global::<Board>().shown.is_some() {
                 return;
             }
+            let expand = |pad: f32| {
+                let p = px(pad);
+                Bounds::new(
+                    Point::new(bounds.origin.x - p, bounds.origin.y - p),
+                    Size::new(bounds.size.width + p * 2., bounds.size.height + p * 2.),
+                )
+            };
+            let outer_halo = expand(26.);
+            let outer_radius = outer_halo.size.width.min(outer_halo.size.height) / 2.;
+            window.paint_quad(
+                fill(outer_halo, theme::alpha(theme::deep(), 0.14)).corner_radii(outer_radius),
+            );
+            let inner_halo = expand(10.);
+            let inner_radius = inner_halo.size.width.min(inner_halo.size.height) / 2.;
+            window.paint_quad(
+                fill(inner_halo, theme::alpha(theme::accent(), 0.12)).corner_radii(inner_radius),
+            );
             let radius = bounds.size.width.min(bounds.size.height) / 2.;
             window.paint_quad(
                 fill(bounds, theme::moon())
                     .corner_radii(radius)
-                    .border_widths(px(1.))
-                    .border_color(theme::rule()),
+                    .border_widths(px(1.2))
+                    .border_color(theme::alpha(theme::accent(), 0.42)),
             );
         },
     )

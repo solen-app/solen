@@ -614,7 +614,8 @@ impl PluginsView {
                     .when_some(description, |col, desc| {
                         col.child(
                             div()
-                                .truncate()
+                                .line_clamp(2)
+                                .line_height(px(17.))
                                 .text_size(px(12.))
                                 .text_color(theme::ink_2())
                                 .child(desc.to_owned()),

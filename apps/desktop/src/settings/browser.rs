@@ -22,6 +22,7 @@ pub(super) struct BrowserExtensionSettings {
     pub rules: BrowserSettings,
     pub min_size_input: Entity<InputState>,
     pub extensions_input: Entity<InputState>,
+    pub editing_extensions: bool,
     pub adding_site: bool,
     pub site_input: Entity<InputState>,
     pub min_size_error: Option<String>,
@@ -97,6 +98,7 @@ impl BrowserExtensionSettings {
             rules,
             min_size_input,
             extensions_input,
+            editing_extensions: false,
             adding_site: false,
             site_input,
             min_size_error: None,
@@ -207,6 +209,7 @@ impl SettingsView {
         let raw = self.browser.extensions_input.read(cx).value().to_string();
         match solen_app::parse_browser_extensions(&raw) {
             Ok(exts) => {
+                self.browser.editing_extensions = false;
                 if exts == self.browser.rules.extensions {
                     self.browser.extensions_error = None;
                     cx.notify();
@@ -230,6 +233,7 @@ impl SettingsView {
     fn reset_browser_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let defaults = BrowserSettings::default_extensions();
         let text = defaults.join(" ");
+        self.browser.editing_extensions = false;
         self.browser
             .extensions_input
             .update(cx, |input, cx| input.set_value(text, window, cx));
@@ -239,6 +243,17 @@ impl SettingsView {
             Ok(()) => self.browser.extensions_error = None,
             Err(error) => self.browser.extensions_error = Some(error),
         }
+        cx.notify();
+    }
+
+    fn start_edit_browser_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser.editing_extensions = true;
+        self.browser.extensions_error = None;
+        let text = self.browser.rules.extensions.join(" ");
+        self.browser.extensions_input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -544,9 +559,9 @@ impl SettingsView {
                     theme::ink_3(),
                     theme::ink_2(),
                     tr!(
-                        "已注册，尚未连接",
-                        "已註冊，尚未連線",
-                        "Registered · Not connected yet"
+                        "已注册，尚未连接 · 安装扩展后，在浏览器打开或刷新任意普通网页即可自动连接",
+                        "已註冊，尚未連線 · 安裝擴充功能後，在瀏覽器開啟或重新整理任意一般網頁即可自動連線",
+                        "Registered · Not connected yet — Install the extension, then open or refresh any regular webpage to connect"
                     )
                     .to_owned(),
                     Some(
@@ -682,34 +697,122 @@ impl SettingsView {
     }
 
     fn render_browser_extensions_row(&self, cx: &mut Context<Self>) -> Div {
-        let line = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                widgets::input_frame()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(6.))
-                    .child(Input::new(&self.browser.extensions_input).appearance(false)),
-            )
-            .child(
-                Button::new("browser-ext-save", tr!("保存", "儲存", "Save"), Kind::Text)
+        let body = if self.browser.editing_extensions {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    widgets::input_frame()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(6.))
+                        .child(Input::new(&self.browser.extensions_input).appearance(false)),
+                )
+                .child(
+                    Button::new(
+                        "browser-ext-save",
+                        tr!("保存", "儲存", "Save"),
+                        Kind::Secondary,
+                    )
                     .size(Size::Small)
                     .on_click(cx.listener(|this, _, _, cx| this.save_browser_extensions(cx))),
-            )
-            .child(
-                Button::new(
-                    "browser-ext-reset",
-                    tr!("恢复默认", "恢復預設", "Restore defaults"),
-                    Kind::Text,
                 )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.reset_browser_extensions(window, cx);
-                })),
-            );
-        let content = div().flex().flex_col().gap(px(6.)).child(line).children(
+                .child(
+                    Button::new(
+                        "browser-ext-cancel",
+                        tr!("取消", "取消", "Cancel"),
+                        Kind::Text,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.browser.editing_extensions = false;
+                        this.browser.extensions_error = None;
+                        cx.notify();
+                    })),
+                )
+        } else {
+            let tags: Vec<Div> = if self.browser.rules.extensions.is_empty() {
+                vec![
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::ink_2())
+                        .child(tr!(
+                            "不限类型（接管全部达到最小大小的下载）",
+                            "不限類型（接管全部達到最小大小的下載）",
+                            "All file types (any download meeting the minimum size)"
+                        )),
+                ]
+            } else {
+                self.browser
+                    .rules
+                    .extensions
+                    .iter()
+                    .map(|ext| {
+                        widgets::mono(div())
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::rule())
+                            .bg(theme::alpha(theme::ink(), 0.03))
+                            .text_size(px(12.))
+                            .text_color(theme::ink_2())
+                            .child(ext.clone())
+                    })
+                    .collect()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(theme::rule())
+                        .bg(theme::sunken())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(tags),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(
+                                "browser-ext-edit",
+                                tr!("编辑类型", "編輯類型", "Edit types"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.start_edit_browser_extensions(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(
+                                "browser-ext-reset",
+                                tr!("恢复默认", "恢復預設", "Restore defaults"),
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.reset_browser_extensions(window, cx);
+                                },
+                            )),
+                        ),
+                )
+        };
+        let content = div().flex().flex_col().gap(px(6.)).child(body).children(
             self.browser
                 .extensions_error
                 .as_ref()

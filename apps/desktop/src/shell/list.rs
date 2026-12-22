@@ -2234,18 +2234,18 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
         (Ask::Files, _) => tr!("等待选择文件", "等待選擇檔案", "Choose files").to_owned(),
         (Ask::Stream, Some(Offer::Streams(streams))) => {
             tr_format!(
-                "找到 {} 条视频流",
-                "找到 {} 條影音串流",
-                "Streams found · {}",
+                "找到 {} 个视频来源",
+                "找到 {} 個影片來源",
+                "Video sources found · {}",
                 streams.len()
             )
         }
-        (Ask::Stream, _) => tr!("等待选择视频流", "等待選擇影音串流", "Choose stream").to_owned(),
+        (Ask::Stream, _) => tr!("等待选择视频", "等待選擇影片", "Choose video").to_owned(),
         (Ask::Confirm, _) => tr!("开始前确认", "開始前確認", "Confirm before starting").to_owned(),
         (Ask::Page(_), Some(Offer::Browsing(_))) => tr!(
-            "在网页中选择视频流",
-            "在網頁中選擇影音串流",
-            "Select a stream on the page"
+            "在网页中选择视频",
+            "在網頁中選擇影片",
+            "Choose a video on the page"
         )
         .to_owned(),
         (Ask::Page(PageAsk::Challenge), _) => tr!(
@@ -2289,11 +2289,11 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
 fn ask_label(ask: Ask, offer: Option<&Offer>) -> &'static str {
     match ask {
         Ask::Page(_) if matches!(offer, Some(Offer::Browsing(_))) => {
-            tr!("选视频流", "選影音串流", "Choose stream")
+            tr!("选择视频", "選擇影片", "Choose video")
         }
         Ask::Quality => tr!("选画质", "選畫質", "Choose quality"),
         Ask::Files => tr!("选文件", "選檔案", "Choose files"),
-        Ask::Stream => tr!("选视频流", "選影音串流", "Choose stream"),
+        Ask::Stream => tr!("选择视频", "選擇影片", "Choose video"),
         Ask::Confirm => tr!("确认", "確認", "Confirm"),
         Ask::Page(PageAsk::Challenge) => tr!("验证", "驗證", "Verify"),
         Ask::Page(PageAsk::Login) => tr!("登录", "登入", "Sign in"),
