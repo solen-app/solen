@@ -340,7 +340,8 @@ pub type Events = mpsc::UnboundedReceiver<Event>;
 pub(crate) struct Outbox {
     subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<Event>>>>,
     app_log: Arc<Mutex<crate::diagnostics::AppLog>>,
-    task_activity: Arc<AtomicBool>,
+    saw_done: Arc<AtomicBool>,
+    saw_failed_or_waiting: Arc<AtomicBool>,
     schedule_wake: Arc<Notify>,
 }
 
@@ -349,12 +350,16 @@ impl Outbox {
         self.schedule_wake.clone()
     }
 
-    fn take_task_activity(&self) -> bool {
-        self.task_activity.swap(false, Ordering::AcqRel)
+    fn take_after_queue_signals(&self) -> (bool, bool) {
+        (
+            self.saw_done.swap(false, Ordering::AcqRel),
+            self.saw_failed_or_waiting.swap(false, Ordering::AcqRel),
+        )
     }
 
-    fn reset_task_activity(&self) {
-        self.task_activity.store(false, Ordering::Release);
+    fn reset_after_queue_signals(&self) {
+        self.saw_done.store(false, Ordering::Release);
+        self.saw_failed_or_waiting.store(false, Ordering::Release);
     }
 
     fn subscribe(&self) -> Events {
@@ -417,14 +422,28 @@ impl Outbox {
     }
 
     fn send(&self, event: Event) {
-        let notify_schedule = matches!(
-            event,
-            Event::Added { .. } | Event::Changed { .. } | Event::Ended { .. }
-        );
+        let mut wake = false;
+        match &event {
+            Event::Ended { status, .. } => match status {
+                Status::Done => {
+                    self.saw_done.store(true, Ordering::Release);
+                    wake = true;
+                }
+                Status::Failed(_) | Status::Waiting(_) | Status::DiscardUnfinished => {
+                    self.saw_failed_or_waiting.store(true, Ordering::Release);
+                    wake = true;
+                }
+                _ => {}
+            },
+            Event::ChecksumFailed { .. } => {
+                self.saw_failed_or_waiting.store(true, Ordering::Release);
+                wake = true;
+            }
+            _ => {}
+        }
         record_event_log(&self.app_log, &event);
         lock(&self.subscribers).retain(|subscriber| subscriber.send(event.clone()).is_ok());
-        if notify_schedule {
-            self.task_activity.store(true, Ordering::Release);
+        if wake {
             self.schedule_wake.notify_one();
         }
     }
@@ -881,7 +900,9 @@ struct Shared {
 #[derive(Debug, Default)]
 struct AfterQueueRuntime {
     action: crate::AfterQueueAction,
-    had_work: bool,
+    completed_any: bool,
+    had_failure_or_wait: bool,
+    countdown_deadline: Option<Instant>,
     countdown_secs: Option<u32>,
     blocked_reasons: Vec<crate::AfterQueueBlockReason>,
 }
@@ -893,6 +914,10 @@ impl AfterQueueRuntime {
             countdown_secs: self.countdown_secs,
             blocked_reasons: self.blocked_reasons.clone(),
         }
+    }
+
+    fn clear_countdown(&mut self) -> bool {
+        self.countdown_deadline.take().is_some() || self.countdown_secs.take().is_some()
     }
 }
 
@@ -1035,7 +1060,9 @@ impl Service {
             site_plugins,
             plugin_repos,
             &settings.proxy,
-            settings.download_limit.map(NonZeroU64::get),
+            effective_limits(&settings)
+                .download_limit
+                .map(NonZeroU64::get),
         )?;
         let data_root = store.path().and_then(Path::parent).map(Path::to_path_buf);
         let probe_dir = data_root
@@ -2729,15 +2756,16 @@ impl Handle {
         store::set_task_scheduled_at(&tx, id, start_at)?;
         self.shared.commit(tx, applied)?;
         if start_at.is_some() {
+            // 在持有 store 锁期间置位，避免与 run_scheduler 清零竞态
             self.shared
                 .has_scheduled_tasks
-                .store(true, Ordering::Relaxed);
+                .store(true, Ordering::Release);
             let mut aq = lock(&self.shared.after_queue);
             if aq.action != crate::AfterQueueAction::None {
-                aq.had_work = true;
-                aq.countdown_secs = None;
+                aq.clear_countdown();
             }
         }
+        drop(store);
         self.shared.events.send(Event::Changed {
             task: Box::new(task.clone()),
         });
@@ -2755,22 +2783,13 @@ impl Handle {
         &self,
         action: crate::AfterQueueAction,
     ) -> crate::AfterQueueState {
-        let has_active_work = if action != crate::AfterQueueAction::None {
-            self.tasks().ok().is_some_and(|tasks| {
-                tasks.iter().any(|t| {
-                    matches!(t.status, Status::Preparing | Status::Queued)
-                        || (t.status == Status::Running && !t.spec.is_live())
-                        || (t.status == Status::Paused && t.scheduled_at.is_some())
-                })
-            })
-        } else {
-            false
-        };
         let state = {
             let mut aq = lock(&self.shared.after_queue);
-            self.shared.events.reset_task_activity();
+            self.shared.events.reset_after_queue_signals();
             aq.action = action;
-            aq.had_work = has_active_work;
+            aq.completed_any = false;
+            aq.had_failure_or_wait = false;
+            aq.countdown_deadline = None;
             aq.countdown_secs = None;
             aq.blocked_reasons.clear();
             aq.snapshot()
@@ -5369,10 +5388,10 @@ impl Shared {
         };
         self.speed.notify();
         self.drain_queue();
-        self.schedule_wake.notify_one();
         if let Some(task) = finished_task {
             self.maybe_start_checksum(&task);
         }
+        self.schedule_wake.notify_one();
     }
 
     /// 若设置了完成后校验且任务输出为单个文件（含单文件 BT 种子，多文件目录自动跳过），在后台异步计算哈希、汇报进度并持久化。
@@ -5471,6 +5490,7 @@ impl Shared {
                 let mut map = lock(&shared.checksums);
                 if map.get(&id).is_some_and(|(g, _)| *g == generation) {
                     map.remove(&id);
+                    shared.schedule_wake.notify_one();
                     true
                 } else {
                     false
@@ -6121,9 +6141,9 @@ async fn run_scheduler(shared: Weak<Shared>) {
         }
 
         // 1. 触发已到点的单任务定时开始（墙钟比较，支持休眠唤醒补触发且原子清 scheduled_at 防重入）
-        if strong.has_scheduled_tasks.load(Ordering::Relaxed) {
+        if strong.has_scheduled_tasks.load(Ordering::Acquire) {
             let now_secs = jiff::Timestamp::now().as_second();
-            let (due_ids, any_remaining) = {
+            let due_ids = {
                 let mut store = lock(&strong.store);
                 match store.transaction() {
                     Ok(tx) => {
@@ -6134,23 +6154,66 @@ async fn run_scheduler(shared: Weak<Shared>) {
                                 [],
                                 |row| row.get(0),
                             )
-                            .unwrap_or(0);
+                            .unwrap_or(1);
                         let due_len = due.len() as i64;
-                        (due, remaining > due_len)
+                        // 在持有 store 锁期间清零标记，避免覆盖并发 set_task_schedule 写入的 true
+                        if due.is_empty() && remaining <= due_len {
+                            strong.has_scheduled_tasks.store(false, Ordering::Release);
+                        }
+                        due
                     }
-                    Err(_) => (Vec::new(), true),
+                    Err(_) => Vec::new(),
                 }
             };
-            if !any_remaining && due_ids.is_empty() {
-                strong.has_scheduled_tasks.store(false, Ordering::Relaxed);
-            }
             for id in due_ids {
                 let mut store = lock(&strong.store);
                 if strong.closed.load(Ordering::Relaxed) {
                     return;
                 }
-                // resume_in 内部会原子清空 scheduled_at 并按生效并发上限入队或启动
-                let _ = strong.resume_in(&mut store, id, Run::Resume, false);
+                // resume_in 内部会原子清空 scheduled_at 并按生效并发上限入队或启动；
+                // 若启动失败，立即清空 scheduled_at 并标为 Failed，防止每秒无限重试死循环。
+                if let Err(error) = strong.resume_in(&mut store, id, Run::Resume, false) {
+                    match error {
+                        Error::Closed | Error::Store(_) => break,
+                        Error::Running(_) | Error::Discarding(_) => continue,
+                        other => {
+                            let failure = match &other {
+                                Error::Core(core) => Failure::of(core),
+                                Error::NotLoggedIn => Failure {
+                                    kind: crate::FailureKind::CloudLogin,
+                                    message: other.to_string(),
+                                },
+                                Error::NoWorkDir(_) => Failure {
+                                    kind: crate::FailureKind::Unrecoverable,
+                                    message: other.to_string(),
+                                },
+                                _ => Failure {
+                                    kind: crate::FailureKind::Other,
+                                    message: other.to_string(),
+                                },
+                            };
+                            let status = Status::Failed(failure);
+                            if let Ok(Some(task)) = strong.write_in(&mut store, |tx| {
+                                store::set_task_scheduled_at(tx, id, None)?;
+                                store::set_status(tx, id, &status)?;
+                                store::get(tx, id)
+                            }) {
+                                strong.events.send(Event::Changed {
+                                    task: Box::new(task),
+                                });
+                                strong.events.send(Event::Ended {
+                                    id,
+                                    status,
+                                    result: None,
+                                    total: None,
+                                    recording: None,
+                                    leftovers: Vec::new(),
+                                    unsaved: None,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -6166,74 +6229,90 @@ async fn run_scheduler(shared: Weak<Shared>) {
             }
         }
 
-        // 3. 评估「全部必选任务完成后睡眠/关机」安全门禁与 60 秒可取消倒计时
-        let saw_activity = strong.events.take_task_activity();
+        // 3. 评估「全部必选任务完成后睡眠/关机」安全门禁与 60 秒单调时钟可取消倒计时
+        let (saw_done, saw_fail_or_wait) = strong.events.take_after_queue_signals();
         let action_enabled = lock(&strong.after_queue).action != crate::AfterQueueAction::None;
         if action_enabled {
-            let tasks = {
+            let tasks_res = {
                 let mut store = lock(&strong.store);
-                store
-                    .transaction()
-                    .and_then(|tx| store::list(&tx))
-                    .unwrap_or_default()
+                store.transaction().and_then(|tx| store::list(&tx))
             };
-            let active_post_processing = lock(&strong.checksums).len();
-            let has_active_work = tasks.iter().any(|t| {
-                matches!(t.status, Status::Preparing | Status::Queued)
-                    || (t.status == Status::Running && !t.spec.is_live())
-                    || (t.status == Status::Paused && t.scheduled_at.is_some())
-            });
             let mut emit_state: Option<crate::AfterQueueState> = None;
             let mut trigger_action: Option<crate::AfterQueueAction> = None;
-            {
-                let mut aq = lock(&strong.after_queue);
-                if aq.action != crate::AfterQueueAction::None {
-                    if saw_activity {
-                        aq.had_work = true;
+            match tasks_res {
+                Err(_) => {
+                    // 读库失败绝不以空列表替代真实状态；若正在倒计时则中止倒计时等待恢复
+                    let mut aq = lock(&strong.after_queue);
+                    if saw_done {
+                        aq.completed_any = true;
                     }
-                    if has_active_work {
-                        aq.had_work = true;
-                        if aq.countdown_secs.take().is_some() {
-                            emit_state = Some(aq.snapshot());
+                    if saw_fail_or_wait {
+                        aq.had_failure_or_wait = true;
+                    }
+                    if aq.clear_countdown() {
+                        emit_state = Some(aq.snapshot());
+                    }
+                }
+                Ok(tasks) => {
+                    let active_post_processing = lock(&strong.checksums).len();
+                    let now = Instant::now();
+                    let mut aq = lock(&strong.after_queue);
+                    if aq.action != crate::AfterQueueAction::None {
+                        if saw_done {
+                            aq.completed_any = true;
                         }
-                    } else {
+                        if saw_fail_or_wait {
+                            aq.had_failure_or_wait = true;
+                        }
                         match crate::evaluate_after_queue_gate(
                             aq.action,
-                            aq.had_work,
+                            aq.completed_any,
+                            aq.had_failure_or_wait,
                             &tasks,
                             active_post_processing,
                         ) {
                             crate::AfterQueueGate::Pending => {
-                                if aq.countdown_secs.take().is_some() {
+                                if aq.clear_countdown() {
                                     emit_state = Some(aq.snapshot());
                                 }
                             }
                             crate::AfterQueueGate::Blocked(reasons) => {
                                 aq.action = crate::AfterQueueAction::None;
-                                aq.had_work = false;
+                                aq.completed_any = false;
+                                aq.had_failure_or_wait = false;
+                                aq.countdown_deadline = None;
                                 aq.countdown_secs = None;
                                 aq.blocked_reasons = reasons;
                                 emit_state = Some(aq.snapshot());
                             }
-                            crate::AfterQueueGate::Ready => match aq.countdown_secs {
-                                None => {
-                                    aq.countdown_secs = Some(crate::DEFAULT_POWER_COUNTDOWN_SECS);
-                                    emit_state = Some(aq.snapshot());
-                                }
-                                Some(secs) if secs > 1 => {
-                                    aq.countdown_secs = Some(secs - 1);
-                                    emit_state = Some(aq.snapshot());
-                                }
-                                Some(_) => {
+                            crate::AfterQueueGate::Ready => {
+                                let deadline = *aq.countdown_deadline.get_or_insert_with(|| {
+                                    now + Duration::from_secs(u64::from(
+                                        crate::DEFAULT_POWER_COUNTDOWN_SECS,
+                                    ))
+                                });
+                                let remaining = deadline.saturating_duration_since(now);
+                                if remaining.is_zero() {
                                     let fire = aq.action;
                                     aq.action = crate::AfterQueueAction::None;
-                                    aq.had_work = false;
+                                    aq.completed_any = false;
+                                    aq.had_failure_or_wait = false;
+                                    aq.countdown_deadline = None;
                                     aq.countdown_secs = None;
                                     aq.blocked_reasons.clear();
                                     emit_state = Some(aq.snapshot());
                                     trigger_action = Some(fire);
+                                } else {
+                                    let secs = (remaining.as_secs()
+                                        + u64::from(remaining.subsec_nanos() > 0))
+                                    .min(u64::from(crate::DEFAULT_POWER_COUNTDOWN_SECS))
+                                        as u32;
+                                    if aq.countdown_secs != Some(secs) {
+                                        aq.countdown_secs = Some(secs);
+                                        emit_state = Some(aq.snapshot());
+                                    }
                                 }
-                            },
+                            }
                         }
                     }
                 }

@@ -356,17 +356,19 @@ pub struct AfterQueueState {
 /// 按当前全部任务状态与后处理占用数，判定是否允许进入「全部完成后睡眠/关机」倒计时。
 ///
 /// 不变量：
-/// - 若存在任何 `Running`（非直播）、`Preparing`、`Queued` 或带有 `scheduled_at` 的任务，返回 [`AfterQueueGate::Pending`]；
-/// - 若存在任何正在录制的直播任务、进行中的必选后处理/校验、`Failed` 任务或 `Waiting(_)` 待人工处理任务，
+/// - 若存在任何 `Running`（非直播）、`Preparing`、`Queued`、带有 `scheduled_at` 的任务，或进行中的必选后处理/校验（`active_post_processing > 0`），
+///   返回 [`AfterQueueGate::Pending`]（等待其完成，绝不进入倒计时，也不误取消动作）；
+/// - 若存在任何正在录制的直播任务、`Failed` 任务、`DiscardUnfinished` 异常未清理任务或 `Waiting(_)` 待人工处理任务，
 ///   一律返回 [`AfterQueueGate::Blocked`]，**严禁触发自动睡眠或关机**；
-/// - 仅当 `had_work` 为 `true`（本轮武装期间确实有任务运行或完成）且上述全部清空时，返回 [`AfterQueueGate::Ready`]。
+/// - 仅当 `completed_any` 为 `true`（本轮武装期间确实有必选任务真正到达 `Status::Done`）且上述全部清空时，返回 [`AfterQueueGate::Ready`]。
 pub fn evaluate_after_queue_gate(
     action: AfterQueueAction,
-    had_work: bool,
+    completed_any: bool,
+    had_failure_or_wait: bool,
     tasks: &[Task],
     active_post_processing: usize,
 ) -> AfterQueueGate {
-    if action == AfterQueueAction::None || !had_work {
+    if action == AfterQueueAction::None || (!completed_any && !had_failure_or_wait) {
         return AfterQueueGate::Pending;
     }
 
@@ -390,28 +392,23 @@ pub fn evaluate_after_queue_gate(
             Status::Paused if task.scheduled_at.is_some() => {
                 active_non_live += 1;
             }
-            Status::Failed(_) => {
+            Status::Failed(_) | Status::DiscardUnfinished => {
                 failed += 1;
             }
             Status::Waiting(_) => {
                 waiting += 1;
             }
-            Status::Paused | Status::Done | Status::DiscardUnfinished => {}
+            Status::Paused | Status::Done => {}
         }
     }
 
-    if active_non_live > 0 {
+    if active_non_live > 0 || active_post_processing > 0 {
         return AfterQueueGate::Pending;
     }
 
     let mut reasons = Vec::new();
     if active_live > 0 {
         reasons.push(AfterQueueBlockReason::ActiveLiveRecordings { count: active_live });
-    }
-    if active_post_processing > 0 {
-        reasons.push(AfterQueueBlockReason::ActivePostProcessing {
-            count: active_post_processing,
-        });
     }
     if failed > 0 {
         reasons.push(AfterQueueBlockReason::FailedTasks { count: failed });
@@ -422,6 +419,10 @@ pub fn evaluate_after_queue_gate(
 
     if !reasons.is_empty() {
         return AfterQueueGate::Blocked(reasons);
+    }
+
+    if !completed_any {
+        return AfterQueueGate::Pending;
     }
 
     AfterQueueGate::Ready
@@ -581,32 +582,53 @@ mod tests {
             evaluate_after_queue_gate(
                 AfterQueueAction::Shutdown,
                 true,
+                false,
                 &[done.clone(), scheduled],
                 0
             ),
             AfterQueueGate::Pending
         );
 
-        // 存在失败 + 待确认 + 直播 + 后处理：严禁关机，全部列出原因
+        // 存在进行中校验/后处理：Pending（等待完成，不取消动作）
+        assert_eq!(
+            evaluate_after_queue_gate(
+                AfterQueueAction::Shutdown,
+                true,
+                false,
+                std::slice::from_ref(&done),
+                1
+            ),
+            AfterQueueGate::Pending
+        );
+
+        // 仅有手动暂停任务且无任何完成记录：Pending（绝不误关机）
+        let paused = dummy_task(6, Status::Paused, false, None);
+        assert_eq!(
+            evaluate_after_queue_gate(AfterQueueAction::Shutdown, false, false, &[paused], 0),
+            AfterQueueGate::Pending
+        );
+
+        // 存在失败 + DiscardUnfinished + 待确认 + 直播：严禁关机，全部列出原因
+        let unfinished = dummy_task(7, Status::DiscardUnfinished, false, None);
         let gate = evaluate_after_queue_gate(
             AfterQueueAction::Shutdown,
             true,
-            &[done.clone(), failed, waiting, live],
-            1,
+            true,
+            &[done.clone(), failed, unfinished, waiting, live],
+            0,
         );
         assert_eq!(
             gate,
             AfterQueueGate::Blocked(vec![
                 AfterQueueBlockReason::ActiveLiveRecordings { count: 1 },
-                AfterQueueBlockReason::ActivePostProcessing { count: 1 },
-                AfterQueueBlockReason::FailedTasks { count: 1 },
+                AfterQueueBlockReason::FailedTasks { count: 2 },
                 AfterQueueBlockReason::WaitingTasks { count: 1 },
             ])
         );
 
         // 仅剩已完成任务且无后处理：允许进入倒计时
         assert_eq!(
-            evaluate_after_queue_gate(AfterQueueAction::Sleep, true, &[done], 0),
+            evaluate_after_queue_gate(AfterQueueAction::Sleep, true, false, &[done], 0),
             AfterQueueGate::Ready
         );
     }
