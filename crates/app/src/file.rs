@@ -171,7 +171,7 @@ pub(crate) struct LocalFileState {
     pub recorded_etag: Option<String>,
     pub recorded_last_modified: Option<String>,
     pub downloaded_bytes: u64,
-    ranges: Vec<Range<u64>>,
+    pub(crate) ranges: Vec<Range<u64>>,
     url_digest: Option<String>,
     has_identity: bool,
 }

@@ -36,6 +36,7 @@ pub enum Call {
     TorrentFiles(Id),
     SetTorrentFiles(SetTorrentFiles),
     SetTorrentOptions(SetTorrentOptions),
+    StreamUrl(StreamUrl),
     CheckNetwork,
     Settings,
     SetSettings(Box<Patch>),
@@ -109,6 +110,7 @@ impl Call {
             "tasks.torrentFiles" => Call::TorrentFiles(read(params)?),
             "tasks.setTorrentFiles" => Call::SetTorrentFiles(read(params)?),
             "tasks.setTorrentOptions" => Call::SetTorrentOptions(read(params)?),
+            "tasks.streamUrl" => Call::StreamUrl(read(params)?),
             "bt.checkNetwork" => read::<Nothing>(params).map(|_| Call::CheckNetwork)?,
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
             "settings.set" => Call::SetSettings(read(params)?),
@@ -193,6 +195,13 @@ pub struct SetTorrentOptions {
     pub id: i64,
     pub sequential: Option<bool>,
     pub prioritize_first_last: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StreamUrl {
+    pub id: i64,
+    pub file_index: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]

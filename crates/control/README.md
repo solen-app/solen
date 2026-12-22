@@ -49,6 +49,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.torrentFiles` | `id` | `{ files }`：BT 任务各文件列表（`index`、`path`、`size`、`done`、`wanted`、`sharesPreviousPiece`） |
 | `tasks.setTorrentFiles` | `id`，`wanted`（非空文件序号数组） | `{ task }`：动态增删 BT 任务所选文件（维护 `.parts` 边界块、已校验分片零重复拉取） |
 | `tasks.setTorrentOptions` | `id`，`sequential?`，`prioritizeFirstLast?` | `{ task }`：切换 BT 任务顺序下载与首尾块优先（运行中即时生效） |
+| `tasks.streamUrl` | `id`，`fileIndex?` | `{ url, mime, totalBytes, filename }`：签发仅绑定 `127.0.0.1` 带随机令牌的本地 HTTP Range 边下边播流地址 |
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |

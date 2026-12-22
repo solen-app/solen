@@ -28,6 +28,7 @@ struct NetworkStatus;
 struct TrackerState;
 struct CreateOptions;
 struct SocksProxy;
+struct FilePieceSpan;
 enum class Removal : std::uint8_t;
 
 class Session {
@@ -65,6 +66,9 @@ public:
 	void set_wanted_files(rust::Str id, rust::Slice<std::int32_t const> wanted) const;
 	void set_sequential(rust::Str id, bool enabled) const;
 	void set_prioritize_first_last(rust::Str id, bool enabled) const;
+	FilePieceSpan file_piece_span(rust::Str id, std::int32_t file_index) const;
+	bool have_piece(rust::Str id, std::int32_t piece) const;
+	void prioritize_range(rust::Str id, std::int32_t file_index, std::int64_t byte_offset, std::int64_t byte_len) const;
 	rust::Vec<Alert> pop_alerts(std::uint32_t wait_ms) const;
 
 private:

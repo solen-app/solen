@@ -227,6 +227,17 @@ mod ffi {
         shares_previous_piece: bool,
     }
 
+    /// 单个文件在种子中的字节偏移与分片覆盖范围（用于边下边播按 Range 偏移定位与提权分片）。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct FilePieceSpan {
+        piece_length: i32,
+        file_offset: i64,
+        file_size: i64,
+        first_piece: i32,
+        last_piece: i32,
+        path: String,
+    }
+
     /// 从会话里去掉种子时连带删什么。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Removal {
@@ -324,6 +335,15 @@ mod ffi {
         fn set_wanted_files(self: &Session, id: &str, wanted: &[i32]) -> Result<()>;
         fn set_sequential(self: &Session, id: &str, enabled: bool) -> Result<()>;
         fn set_prioritize_first_last(self: &Session, id: &str, enabled: bool) -> Result<()>;
+        fn file_piece_span(self: &Session, id: &str, file_index: i32) -> Result<FilePieceSpan>;
+        fn have_piece(self: &Session, id: &str, piece: i32) -> Result<bool>;
+        fn prioritize_range(
+            self: &Session,
+            id: &str,
+            file_index: i32,
+            byte_offset: i64,
+            byte_len: i64,
+        ) -> Result<()>;
         fn pop_alerts(self: &Session, wait_ms: u32) -> Result<Vec<Alert>>;
         fn create_torrent(path: &str, options: &CreateOptions) -> Result<Vec<u8>>;
         fn hide_file(path: &str) -> bool;
@@ -335,8 +355,8 @@ mod ffi {
 }
 
 pub use ffi::{
-    AddOptions, Alert, AlertKind, CreateOptions, FileEntry, NetworkStatus, Removal, SessionConfig,
-    SocksProxy, Status, TrackerState,
+    AddOptions, Alert, AlertKind, CreateOptions, FileEntry, FilePieceSpan, NetworkStatus, Removal,
+    SessionConfig, SocksProxy, Status, TrackerState,
 };
 
 // SAFETY: libtorrent 的会话把每个操作作为消息交给它自己的网络线程执行（docs/hacking.rst：「manipulates it by sending
@@ -609,6 +629,29 @@ impl Session {
         Ok(self
             .inner()
             .set_prioritize_first_last(id.as_str(), enabled)?)
+    }
+
+    /// 查指定文件在种子中的字节偏移与分片范围。
+    pub fn file_piece_span(&self, id: &TorrentId, file_index: i32) -> Result<FilePieceSpan, Error> {
+        Ok(self.inner().file_piece_span(id.as_str(), file_index)?)
+    }
+
+    /// 查指定分片是否已校验通过。
+    pub fn have_piece(&self, id: &TorrentId, piece: i32) -> Result<bool, Error> {
+        Ok(self.inner().have_piece(id.as_str(), piece)?)
+    }
+
+    /// 实时提升指定文件 `[byte_offset, byte_offset + byte_len)` 对应分片的下载紧迫度（libtorrent `set_piece_deadline`）。
+    pub fn prioritize_range(
+        &self,
+        id: &TorrentId,
+        file_index: i32,
+        byte_offset: i64,
+        byte_len: i64,
+    ) -> Result<(), Error> {
+        Ok(self
+            .inner()
+            .prioritize_range(id.as_str(), file_index, byte_offset, byte_len)?)
     }
 
     /// 实际监听的端口；还没监听成功时为 0。
