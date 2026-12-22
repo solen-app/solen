@@ -33,6 +33,7 @@ mod output;
 mod pages;
 mod plugin_accounts;
 mod plugins;
+mod post_download;
 mod prepare;
 mod replace;
 mod resolve;
@@ -98,6 +99,15 @@ const TORRENT_STALL_RATE_BPS: u64 = 10 * 1024;
 const TORRENT_STALL_YIELD_AFTER: Duration = Duration::from_secs(20);
 /// 后台让槽中的 BT 任务连续多少次进度采样恢复有效传输后，尝试重新纳管并发槽位。
 const TORRENT_RECOVER_TICKS: u32 = 2;
+
+/// 新建任务时的原子附加选项（供外部 RPC 兼容层在首次探测前一次性生效）。
+#[derive(Debug, Default, Clone)]
+pub struct AddOptions {
+    pub suggested_filename: Option<String>,
+    pub proxy: crate::TaskProxy,
+    pub speed_limit: Option<std::num::NonZeroU64>,
+    pub start_paused: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TorrentSlotAction {
@@ -1381,6 +1391,18 @@ impl Handle {
         let shared = self.shared.clone();
         self.runtime()
             .spawn(async move { shared.add(intake, at).await })
+    }
+
+    /// 原子附带自定义文件名、代理、单任务限速与初始暂停状态创建任务（供外部 RPC 兼容层在首次探测前生效）。
+    pub fn add_with_options(
+        &self,
+        intake: Intake,
+        options: AddOptions,
+        at: i64,
+    ) -> JoinHandle<Result<Task, Error>> {
+        let shared = self.shared.clone();
+        self.runtime()
+            .spawn(async move { shared.add_with_options(intake, options, at).await })
     }
 
     /// 接收浏览器扩展交接的单条下载并开始准备：保留来源浏览器与来源网页，私密窗口（`incognito`）的敏感请求头
@@ -5181,6 +5203,11 @@ impl Shared {
             };
         }
         lock(&self.browsing_pages).remove(&id);
+        if task.spec.file().is_some() && task.work_dir.is_none() {
+            return Err(Error::InvalidInput(
+                "显式 POST 下载不可恢复或重试，请重新提交原始命令".to_owned(),
+            ));
+        }
         if bypass_queue && task.status != Status::Queued {
             return Err(Error::InvalidInput(
                 "只有排队中的任务可以立即开始".to_owned(),

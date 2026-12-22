@@ -7550,6 +7550,7 @@ name = "solen-control"
 version = "0.7.7"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "getrandom 0.4.3",
  "hs-m3u8-core",

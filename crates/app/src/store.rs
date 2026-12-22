@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 32] = [
+const MIGRATIONS: [Migration; 33] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -63,7 +63,21 @@ const MIGRATIONS: [Migration; 32] = [
     crate::batch_store::migrate_v30,
     add_system_notifications,
     add_download_schedule_and_task_scheduled_at,
+    add_aria2_rpc_settings,
 ];
+
+/// 第 33 版：设置新增本机 aria2 JSON-RPC 2.0 兼容层开关、监听端口与鉴权密钥。
+fn add_aria2_rpc_settings(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN aria2_enabled INTEGER NOT NULL DEFAULT 0
+            CHECK (aria2_enabled IN (0, 1));
+         ALTER TABLE settings ADD COLUMN aria2_port INTEGER
+            CHECK (aria2_port IS NULL OR aria2_port BETWEEN 1 AND 65535);
+         ALTER TABLE settings ADD COLUMN aria2_token TEXT
+            CHECK (aria2_token IS NULL OR length(aria2_token) >= 8);",
+    )?;
+    Ok(())
+}
 
 /// 第 32 版：设置新增分时段并发与限速计划 JSON，任务表新增定时开始时刻（Unix 秒）。
 fn add_download_schedule_and_task_scheduled_at(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -4632,13 +4646,15 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         clipboard_monitor: bool,
         system_notifications: bool,
         schedule: Option<String>,
+        aria2_enabled: bool,
+        aria2_port: Option<u16>,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                 torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
-                clipboard_monitor, system_notifications, schedule
+                clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -4671,6 +4687,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 clipboard_monitor: row.get(25)?,
                 system_notifications: row.get(26)?,
                 schedule: row.get(27)?,
+                aria2_enabled: row.get(28)?,
+                aria2_port: row.get(29)?,
             })
         },
     )?;
@@ -4703,6 +4721,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         clipboard_monitor,
         system_notifications,
         schedule,
+        aria2_enabled,
+        aria2_port,
     } = row;
     let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
@@ -4718,6 +4738,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         Some(port) => NonZeroU16::new(port)
             .ok_or_else(|| Error::Corrupt("设置里控制协议的端口".to_owned()))?,
         None => Settings::CONTROL_PORT,
+    };
+    let aria2_port = match aria2_port {
+        Some(port) => NonZeroU16::new(port)
+            .ok_or_else(|| Error::Corrupt("设置里 aria2 RPC 的端口".to_owned()))?,
+        None => Settings::ARIA2_PORT,
     };
     let torrent_proxy = torrent_proxy
         .map(|text| {
@@ -4780,6 +4805,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         web_pages,
         control_enabled,
         control_port,
+        aria2_enabled,
+        aria2_port,
         max_concurrent,
         download_limit: download_limit
             .map(|v| {
@@ -4975,6 +5002,65 @@ pub fn set_control_token(tx: &Transaction<'_>, token: &str) -> Result<(), Error>
     tx.execute(
         "UPDATE settings SET control_token = ?1 WHERE id = 1",
         params![token],
+    )?;
+    Ok(())
+}
+
+/// 记下是否开启本机 aria2 JSON-RPC 2.0 兼容层。
+pub fn set_aria2_enabled(tx: &Transaction<'_>, enabled: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET aria2_enabled = ?1 WHERE id = 1",
+        params![enabled],
+    )?;
+    Ok(())
+}
+
+/// 记下本机 aria2 JSON-RPC 2.0 监听端口。
+pub fn set_aria2_port(tx: &Transaction<'_>, port: NonZeroU16) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET aria2_port = ?1 WHERE id = 1",
+        params![port.get()],
+    )?;
+    Ok(())
+}
+
+/// 本机 aria2 JSON-RPC 2.0 鉴权密钥；还没生成过时为 None。
+pub fn aria2_token(tx: &Transaction<'_>) -> Result<Option<String>, Error> {
+    Ok(
+        tx.query_row("SELECT aria2_token FROM settings WHERE id = 1", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// 记下本机 aria2 JSON-RPC 2.0 鉴权密钥（至少 8 字节）。
+pub fn set_aria2_token(tx: &Transaction<'_>, token: &str) -> Result<(), Error> {
+    if token.len() < 8 {
+        return Err(Error::InvalidInput(
+            "aria2 RPC 密钥长度至少为 8 个字符".to_owned(),
+        ));
+    }
+    tx.execute(
+        "UPDATE settings SET aria2_token = ?1 WHERE id = 1",
+        params![token],
+    )?;
+    Ok(())
+}
+
+/// 更新单文件任务的实际输出路径、标题与自动编号原名（如 POST 下载响应 `Content-Disposition` 确定最终文件名后）。
+pub fn update_file_output(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    title: &str,
+    path: &Path,
+    renamed_from: Option<&str>,
+) -> Result<(), Error> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| Error::InvalidInput("文件路径包含无效 UTF-8 字符".to_owned()))?;
+    tx.execute(
+        "UPDATE task SET title = ?2, file_path = ?3, renamed_from = ?4 WHERE id = ?1 AND kind = 'file'",
+        params![id.0, title, path_str, renamed_from],
     )?;
     Ok(())
 }

@@ -1268,6 +1268,8 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         system_notifications,
         browser,
         schedule,
+        aria2_enabled,
+        aria2_port,
     } = patch;
     let proxy = proxy.as_deref().map(parse_proxy).transpose()?;
     let torrent_proxy = match torrent_proxy {
@@ -1376,6 +1378,8 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         system_notifications.map(Setting::SystemNotifications),
         browser.map(Setting::Browser),
         schedule.map(Setting::Schedule),
+        aria2_enabled.map(Setting::Aria2Enabled),
+        aria2_port.map(Setting::Aria2Port),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }

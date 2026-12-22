@@ -474,6 +474,8 @@ pub struct Patch {
     pub system_notifications: Option<bool>,
     pub browser: Option<BrowserPatch>,
     pub schedule: Option<solen_app::DownloadSchedule>,
+    pub aria2_enabled: Option<bool>,
+    pub aria2_port: Option<std::num::NonZeroU16>,
 }
 
 #[derive(Debug, Deserialize)]

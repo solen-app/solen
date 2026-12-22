@@ -269,6 +269,10 @@ fn classify_clipboard_text(text: &str, is_claimed: impl Fn(&Url) -> bool) -> Cli
     }
     if solen_app::curl::is_command(trimmed) {
         match solen_app::curl::parse(trimmed) {
+            // 显式 POST 命令可能携带副作用请求体，后台剪贴板监听绝不自动提交，须由用户显式粘贴触发
+            Ok(parsed) if parsed.method == solen_app::curl::HttpMethod::Post => {
+                return ClipboardPollOutcome::Ignore;
+            }
             Ok(parsed) if matches!(parsed.url.scheme(), "http" | "https") => {
                 return ClipboardPollOutcome::Submit(trimmed.to_owned());
             }
@@ -280,10 +284,14 @@ fn classify_clipboard_text(text: &str, is_claimed: impl Fn(&Url) -> bool) -> Cli
     }
 
     for &raw_line in &raw_lines {
-        if solen_app::curl::is_command(raw_line)
-            && let Err(err) = solen_app::curl::parse(raw_line)
-        {
-            return ClipboardPollOutcome::InvalidCurl(err);
+        if solen_app::curl::is_command(raw_line) {
+            match solen_app::curl::parse(raw_line) {
+                Ok(parsed) if parsed.method == solen_app::curl::HttpMethod::Post => {
+                    return ClipboardPollOutcome::Ignore;
+                }
+                Ok(_) => {}
+                Err(err) => return ClipboardPollOutcome::InvalidCurl(err),
+            }
         }
     }
 
@@ -646,11 +654,16 @@ mod tests {
             )
         );
 
-        // POST / -d 等不支持的 cURL 命令必须明确返回 InvalidCurl 错误原因，绝不静默吞掉
+        // 显式 POST cURL 不得在后台剪贴板监听自动提交；PUT 等不支持的 HTTP 方法须明确返回 InvalidCurl
         let post_curl = "curl -X POST 'https://a.example/download' -d 'id=1'";
-        assert!(matches!(
+        assert_eq!(
             monitor.poll(Some(post_curl), None, ClipboardSuppression::None, none),
-            ClipboardPollOutcome::InvalidCurl(_)
+            ClipboardPollOutcome::Ignore
+        );
+        let put_curl = "curl -X PUT 'https://a.example/upload' -d 'id=1'";
+        assert!(matches!(
+            monitor.poll(Some(put_curl), None, ClipboardSuppression::None, none),
+            ClipboardPollOutcome::InvalidCurl(solen_app::curl::CurlError::Method(_))
         ));
     }
 
@@ -803,7 +816,7 @@ mod tests {
             )
             .is_some()
         );
-        // 多行混排中若包含裸 40 位 hex Git SHA-1 仍严格拒绝；包含非法 POST curl 时明确报 InvalidCurl
+        // 多行混排中若包含裸 40 位 hex Git SHA-1 或显式 POST curl 均不自动提交；包含非法 PUT curl 时明确报 InvalidCurl
         assert!(
             extract_downloadable_clipboard(
                 "curl 'https://a.example/api?id=1'\n0d9551382c37a77832db1adf6de9db10247249a3",
@@ -811,9 +824,18 @@ mod tests {
             )
             .is_none()
         );
-        assert!(matches!(
+        assert_eq!(
             mon.poll(
                 Some("https://a.example/part1.zip\ncurl -X POST 'https://a.example/api'"),
+                None,
+                ClipboardSuppression::None,
+                only_video
+            ),
+            ClipboardPollOutcome::Ignore
+        );
+        assert!(matches!(
+            mon.poll(
+                Some("https://a.example/part1.zip\ncurl -X PUT 'https://a.example/api'"),
                 None,
                 ClipboardSuppression::None,
                 only_video

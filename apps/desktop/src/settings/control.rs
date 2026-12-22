@@ -30,6 +30,7 @@ enum Line {
     Enabled,
     Port,
     Token,
+    Aria2,
 }
 
 enum ControlError {
@@ -244,6 +245,88 @@ impl SettingsView {
         } else if let Some(error) = self.control_error(Line::Token) {
             rows.push(row(tr!("令牌", "權杖", "Token"), None, error));
         }
+
+        // 本机 aria2 JSON-RPC 2.0 兼容层（默认关闭，仅绑 127.0.0.1 + 强制 token 鉴权）
+        let aria2_running = self
+            .control
+            .control
+            .read(cx)
+            .aria2_running()
+            .map(|(p, t)| (p, t.to_owned()));
+        let aria2_on = aria2_running.is_some();
+        rows.push(row(
+            tr!("aria2 RPC 兼容层", "aria2 RPC 相容層", "aria2 JSON-RPC"),
+            Some(tr!(
+                "默认关闭；开启后仅监听 127.0.0.1 并强制要求 token:<密钥> 鉴权，兼容第三方浏览器脚本与前端",
+                "預設關閉；開啟後僅監聽 127.0.0.1 並強制要求 token:<金鑰> 驗證，相容第三方瀏覽器腳本與前端",
+                "Off by default. Binds 127.0.0.1 only with mandatory token:<secret> auth for third-party aria2 clients."
+            )),
+            column()
+                .child(
+                    line()
+                        .child(widgets::chip(
+                            "aria2-off",
+                            tr!("关闭", "關閉", "Off"),
+                            !aria2_on,
+                            Toward::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.change_control(
+                                    Line::Aria2,
+                                    |c, cx| c.set_aria2_enabled(false, cx),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(widgets::chip(
+                            "aria2-on",
+                            tr!("开启", "開啟", "On"),
+                            aria2_on,
+                            Toward::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.change_control(
+                                    Line::Aria2,
+                                    |c, cx| c.set_aria2_enabled(true, cx),
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+                .children(aria2_running.map(|(port, secret)| {
+                    column()
+                        .child(
+                            widgets::field(format!("http://127.0.0.1:{port}/jsonrpc"))
+                                .text_size(px(11.)),
+                        )
+                        .child(
+                            line()
+                                .child(
+                                    Button::new(
+                                        "aria2-copy-secret",
+                                        tr!("复制密钥", "複製金鑰", "Copy secret"),
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        crate::clipboard::write_text(secret.clone(), cx);
+                                    }),
+                                )
+                                .child(
+                                    Button::new(
+                                        "aria2-reset-secret",
+                                        tr!("重置密钥", "重設金鑰", "Reset secret"),
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.change_control(
+                                            Line::Aria2,
+                                            Control::reset_aria2_token,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        )
+                }))
+                .children(self.control_error(Line::Aria2)),
+        ));
         rows
     }
 }

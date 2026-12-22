@@ -14,15 +14,38 @@
 use base64::Engine as _;
 use hs_m3u8_core::{Url, check_option_header};
 
+/// 显式支持的 HTTP 请求方法（浏览器自动接管仍严格仅限 GET；显式 cURL 或插件可提交单连接 POST）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpMethod {
+    #[default]
+    Get,
+    Post,
+}
+
 /// 从命令里拆出的请求。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub url: Url,
+    pub method: HttpMethod,
+    /// 请求体字节（仅显式 POST 存在；绝不写入 SQLite、明文日志或诊断包）
+    pub body: Option<Vec<u8>>,
     /// 交给核心的请求头，已按 [`check_option_header`] 校验，名字不分大小写各不相同
     pub headers: Vec<(String, String)>,
     /// 命令里有、没带上的请求头名（按命令里的写法，不分大小写去重）：Host、Content-Length、Connection 等由连接决定，
     /// Accept-Encoding、Range、If-* 由下载器决定，Proxy-Authorization 要写进代理地址
     pub dropped: Vec<String>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("url", &self.url.as_str())
+            .field("method", &self.method)
+            .field("body_bytes", &self.body.as_ref().map(Vec::len))
+            .field("header_count", &self.headers.len())
+            .field("dropped", &self.dropped)
+            .finish()
+    }
 }
 
 impl Request {
@@ -65,10 +88,10 @@ pub enum CurlError {
     #[error("{0} 后面缺少值")]
     MissingValue(String),
     /// 值为请求方法
-    #[error("仅支持 GET 请求，命令的请求方法是 {0}")]
+    #[error("仅支持 GET 或 POST 请求，命令的请求方法是 {0}")]
     Method(String),
     /// 值为选项
-    #[error("{0} 会发送请求体，仅支持不带请求体的 GET 请求")]
+    #[error("{0} 属于不支持的上传或表单参数，请使用 -d / --data-raw / --json 提交 POST 请求体")]
     Data(String),
     /// 值为 `-b` 后面的内容
     #[error("-b 指定了 Cookie 文件（{0}），请改为 名=值")]
@@ -437,7 +460,12 @@ enum Known {
     Ignored,
     Head,
     /// 要发请求体的
-    Data,
+    PostData {
+        raw: bool,
+        urlencode: bool,
+        json: bool,
+    },
+    UnsupportedBody,
 }
 
 impl Known {
@@ -456,8 +484,27 @@ impl Known {
                 Known::Ignored
             }
             "head" => Known::Head,
-            "data" | "data-raw" | "data-binary" | "data-urlencode" | "data-ascii" | "json"
-            | "form" | "form-string" | "upload-file" => Known::Data,
+            "data" | "data-ascii" | "data-binary" => Known::PostData {
+                raw: false,
+                urlencode: false,
+                json: false,
+            },
+            "data-raw" => Known::PostData {
+                raw: true,
+                urlencode: false,
+                json: false,
+            },
+            "data-urlencode" => Known::PostData {
+                raw: false,
+                urlencode: true,
+                json: false,
+            },
+            "json" => Known::PostData {
+                raw: false,
+                urlencode: false,
+                json: true,
+            },
+            "form" | "form-string" | "upload-file" => Known::UnsupportedBody,
             _ => return None,
         })
     }
@@ -474,12 +521,17 @@ impl Known {
             'g' => Known::Globoff,
             'L' | 's' | 'S' | 'O' | 'k' => Known::Ignored,
             'I' => Known::Head,
-            'd' | 'F' | 'T' => Known::Data,
+            'd' => Known::PostData {
+                raw: false,
+                urlencode: false,
+                json: false,
+            },
+            'F' | 'T' => Known::UnsupportedBody,
             _ => return None,
         })
     }
 
-    /// 后面带一个值。要发请求体的不读值，直接报错。
+    /// 后面带一个值。
     fn takes_value(self) -> bool {
         matches!(
             self,
@@ -491,6 +543,7 @@ impl Known {
                 | Known::User
                 | Known::Request
                 | Known::Output
+                | Known::PostData { .. }
         )
     }
 }
@@ -510,6 +563,9 @@ struct Options {
     /// `-H '名称:'` 去掉的请求头名与 `-A ''`：转成的同名头不用
     removed: Vec<String>,
     dropped: Vec<String>,
+    explicit_method: Option<HttpMethod>,
+    body_parts: Vec<String>,
+    body_is_json: bool,
 }
 
 impl Options {
@@ -593,12 +649,46 @@ impl Options {
                 ),
             ),
             Known::User => return Err(CurlError::NoPassword),
-            Known::Request if value == "GET" => {}
+            Known::Request if value == "GET" => self.explicit_method = Some(HttpMethod::Get),
+            Known::Request if value == "POST" => self.explicit_method = Some(HttpMethod::Post),
             Known::Request => return Err(CurlError::Method(value)),
             Known::Output | Known::Ignored => {}
             Known::Globoff => self.globoff = true,
             Known::Head => return Err(CurlError::Method("HEAD".to_owned())),
-            Known::Data => return Err(CurlError::Data(written.to_owned())),
+            Known::PostData {
+                raw,
+                urlencode,
+                json,
+            } => {
+                if !raw && value.starts_with('@') {
+                    return Err(CurlError::FromFile(written.to_owned()));
+                }
+                let encoded = if urlencode {
+                    if let Some((k, v)) = value.split_once('=') {
+                        format!(
+                            "{}={}",
+                            k,
+                            percent_encoding::utf8_percent_encode(
+                                v,
+                                percent_encoding::NON_ALPHANUMERIC
+                            )
+                        )
+                    } else {
+                        percent_encoding::utf8_percent_encode(
+                            &value,
+                            percent_encoding::NON_ALPHANUMERIC,
+                        )
+                        .to_string()
+                    }
+                } else {
+                    value
+                };
+                self.body_parts.push(encoded);
+                if json {
+                    self.body_is_json = true;
+                }
+            }
+            Known::UnsupportedBody => return Err(CurlError::Data(written.to_owned())),
         }
         Ok(())
     }
@@ -669,10 +759,34 @@ impl Options {
             .filter(|pair| !pair.is_empty())
             .collect::<Vec<_>>()
             .join("; ");
+        let has_body = !self.body_parts.is_empty();
+        let method = match (self.explicit_method, has_body) {
+            (Some(HttpMethod::Get), true) => return Err(CurlError::Data("-X GET".to_owned())),
+            (Some(method), _) => method,
+            (None, true) => HttpMethod::Post,
+            (None, false) => HttpMethod::Get,
+        };
         let mut derived = self.derived;
         if !cookie.is_empty() {
             derived.push(("Cookie".to_owned(), cookie));
         }
+        let body = if method == HttpMethod::Post {
+            if self.body_is_json {
+                derived.push(("Content-Type".to_owned(), "application/json".to_owned()));
+                derived.push(("Accept".to_owned(), "application/json".to_owned()));
+                Some(self.body_parts.join("").into_bytes())
+            } else if has_body {
+                derived.push((
+                    "Content-Type".to_owned(),
+                    "application/x-www-form-urlencoded".to_owned(),
+                ));
+                Some(self.body_parts.join("&").into_bytes())
+            } else {
+                Some(Vec::new())
+            }
+        } else {
+            None
+        };
         let mut headers = self.headers;
         let removed = self.removed;
         for (name, value) in derived {
@@ -684,6 +798,8 @@ impl Options {
         }
         Ok(Request {
             url,
+            method,
+            body,
             headers,
             dropped: self.dropped,
         })
@@ -793,6 +909,8 @@ mod tests {
     fn chrome_commands() {
         let expected = Request {
             url: Url::parse(URL).unwrap(),
+            method: HttpMethod::Get,
+            body: None,
             headers: pairs(&[
                 ("Accept", "*/*"),
                 ("Referer", REFERER),
@@ -820,6 +938,8 @@ mod tests {
         ]);
         let firefox = Request {
             url: Url::parse(URL).unwrap(),
+            method: HttpMethod::Get,
+            body: None,
             headers: headers.clone(),
             dropped: names(&["Accept-Encoding", "Range", "If-None-Match"]),
         };
@@ -829,6 +949,8 @@ mod tests {
             parse(SAFARI_BASH),
             Ok(Request {
                 url: Url::parse(URL).unwrap(),
+                method: HttpMethod::Get,
+                body: None,
                 headers,
                 dropped: names(&["Accept-Encoding", "Host", "Range", "If-None-Match"]),
             })
@@ -905,23 +1027,55 @@ mod tests {
     }
 
     #[test]
+    fn explicit_post_requests_are_parsed_and_file_reads_refused() {
+        let req = parse("curl -X POST https://a.example/export -d 'a=1' -d 'b=2'").unwrap();
+        assert_eq!(req.method, HttpMethod::Post);
+        assert_eq!(req.body.as_deref(), Some(b"a=1&b=2".as_slice()));
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "Content-Type" && v == "application/x-www-form-urlencoded")
+        );
+
+        let raw = parse("curl https://a.example/export --data-raw '@literal'").unwrap();
+        assert_eq!(raw.method, HttpMethod::Post);
+        assert_eq!(raw.body.as_deref(), Some(b"@literal".as_slice()));
+
+        let json_req = parse("curl https://a.example/export --json '{\"id\":1}'").unwrap();
+        assert_eq!(json_req.method, HttpMethod::Post);
+        assert_eq!(json_req.body.as_deref(), Some(b"{\"id\":1}".as_slice()));
+        assert!(
+            json_req
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Content-Type" && v == "application/json")
+        );
+
+        // -d @file 严禁读取本机文件
+        assert_eq!(
+            parse("curl https://a.example/ -d @/etc/passwd"),
+            Err(CurlError::FromFile("-d".into()))
+        );
+    }
+
+    #[test]
     fn unsupported_requests_are_refused() {
         let cases = [
             (
-                "curl https://a.example/ -X POST",
-                CurlError::Method("POST".into()),
+                "curl https://a.example/ -X PUT",
+                CurlError::Method("PUT".into()),
             ),
             (
                 "curl -I https://a.example/",
                 CurlError::Method("HEAD".into()),
             ),
             (
-                "curl https://a.example/ --data-raw 'a=1'",
-                CurlError::Data("--data-raw".into()),
+                "curl https://a.example/ -F file=@a.txt",
+                CurlError::Data("-F".into()),
             ),
             (
-                "curl https://a.example/ -d a=1",
-                CurlError::Data("-d".into()),
+                "curl https://a.example/ -X GET -d a=1",
+                CurlError::Data("-X GET".into()),
             ),
             (
                 "curl https://a.example/ -b cookies.txt",
@@ -1038,6 +1192,8 @@ mod tests {
             parse("curl \"https://a.example/?a=1&b=2\" ^\n  -H \"X: ^1\"").unwrap(),
             Request {
                 url: Url::parse("https://a.example/?a=1&b=2").unwrap(),
+                method: HttpMethod::Get,
+                body: None,
                 headers: pairs(&[("X", "^1")]),
                 dropped: Vec::new(),
             }
