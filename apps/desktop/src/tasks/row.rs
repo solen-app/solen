@@ -701,6 +701,7 @@ pub mod sample {
             proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
+            scheduled_at: None,
         };
         Row::new(task, Instant::now(), 0)
     }

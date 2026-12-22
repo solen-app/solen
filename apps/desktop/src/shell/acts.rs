@@ -441,6 +441,37 @@ impl Shell {
                 );
             }))
             .into_any_element(),
+            MoreItem::ScheduleStart => {
+                let scheduled = row.task.scheduled_at.is_some();
+                Button::new(
+                    "more-schedule-start",
+                    if scheduled {
+                        tr!("取消定时开始", "取消定時開始", "Cancel scheduled start")
+                    } else {
+                        tr!(
+                            "定时 1 小时后开始",
+                            "定時 1 小時後開始",
+                            "Schedule start in 1 hour"
+                        )
+                    },
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.more = None;
+                    let target = if scheduled {
+                        None
+                    } else {
+                        Some(crate::clock::unix_now() + 3600)
+                    };
+                    if let Err(err) = this
+                        .tasks
+                        .update(cx, |tasks, cx| tasks.set_task_schedule(id, target, cx))
+                    {
+                        this.tell(err, cx);
+                    }
+                }))
+                .into_any_element()
+            }
         });
         div()
             .relative()

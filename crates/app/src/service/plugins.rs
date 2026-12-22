@@ -2267,7 +2267,9 @@ impl Shared {
                     &slot.dir,
                     &row.settings,
                     &app_settings.proxy,
-                    app_settings.download_limit.map(std::num::NonZeroU64::get),
+                    super::effective_limits(&app_settings)
+                        .download_limit
+                        .map(std::num::NonZeroU64::get),
                 )
             } else {
                 None
@@ -2379,7 +2381,9 @@ impl Shared {
                     &previous.dir,
                     &row.settings,
                     &app_settings.proxy,
-                    app_settings.download_limit.map(std::num::NonZeroU64::get),
+                    super::effective_limits(&app_settings)
+                        .download_limit
+                        .map(std::num::NonZeroU64::get),
                 )
             } else {
                 None
@@ -2780,7 +2784,9 @@ impl Shared {
                             &slot.dir,
                             &row.settings,
                             &app_settings.proxy,
-                            app_settings.download_limit.map(std::num::NonZeroU64::get),
+                            super::effective_limits(&app_settings)
+                                .download_limit
+                                .map(std::num::NonZeroU64::get),
                         ),
                         _ => None,
                     };

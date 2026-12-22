@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 31] = [
+const MIGRATIONS: [Migration; 32] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -62,7 +62,19 @@ const MIGRATIONS: [Migration; 31] = [
     add_hls_mkv_subtitles_and_media_summary,
     crate::batch_store::migrate_v30,
     add_system_notifications,
+    add_download_schedule_and_task_scheduled_at,
 ];
+
+/// 第 32 版：设置新增分时段并发与限速计划 JSON，任务表新增定时开始时刻（Unix 秒）。
+fn add_download_schedule_and_task_scheduled_at(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN schedule TEXT
+            CHECK (schedule IS NULL OR (json_valid(schedule) AND json_type(schedule) = 'object'));
+         ALTER TABLE task ADD COLUMN scheduled_at INTEGER
+            CHECK (scheduled_at IS NULL OR scheduled_at > 0);",
+    )?;
+    Ok(())
+}
 
 /// 第 31 版：设置新增后台系统原生通知开关（默认开启 1）。
 fn add_system_notifications(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1831,7 +1843,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
                        plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
-                       hls_container, hls_subtitles, media_summary";
+                       hls_container, hls_subtitles, media_summary, scheduled_at";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -4071,6 +4083,7 @@ struct Row {
     hls_container: String,
     hls_subtitles: String,
     media_summary: Option<String>,
+    scheduled_at: Option<i64>,
 }
 
 impl Row {
@@ -4147,6 +4160,7 @@ impl Row {
             hls_container: row.get(68)?,
             hls_subtitles: row.get(69)?,
             media_summary: row.get(70)?,
+            scheduled_at: row.get(71)?,
         })
     }
 
@@ -4478,6 +4492,7 @@ impl Row {
             account_wait,
             web_saved_bytes,
             recording,
+            scheduled_at: self.scheduled_at,
         })
     }
 }
@@ -4616,13 +4631,14 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         browser_settings: Option<String>,
         clipboard_monitor: bool,
         system_notifications: bool,
+        schedule: Option<String>,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                 torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
-                clipboard_monitor, system_notifications
+                clipboard_monitor, system_notifications, schedule
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -4654,6 +4670,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 browser_settings: row.get(24)?,
                 clipboard_monitor: row.get(25)?,
                 system_notifications: row.get(26)?,
+                schedule: row.get(27)?,
             })
         },
     )?;
@@ -4685,6 +4702,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         browser_settings,
         clipboard_monitor,
         system_notifications,
+        schedule,
     } = row;
     let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
@@ -4786,6 +4804,17 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 .normalized()
                 .map_err(|_| Error::Corrupt("设置里的浏览器扩展规则".to_owned()))?,
         },
+        schedule: match schedule {
+            None => crate::DownloadSchedule::default(),
+            Some(text) => {
+                let parsed: crate::DownloadSchedule = serde_json::from_str(&text)
+                    .map_err(|_| Error::Corrupt("设置里的分时段调度计划".to_owned()))?;
+                parsed
+                    .check()
+                    .map_err(|_| Error::Corrupt("设置里的分时段调度计划".to_owned()))?;
+                parsed
+            }
+        },
     })
 }
 
@@ -4865,6 +4894,53 @@ pub fn set_system_notifications(tx: &Transaction<'_>, enabled: bool) -> Result<(
         params![enabled],
     )?;
     Ok(())
+}
+
+/// 记下分时段并发与全局限速调度计划。
+pub fn set_schedule(tx: &Transaction<'_>, schedule: &crate::DownloadSchedule) -> Result<(), Error> {
+    let encoded = serde_json::to_string(schedule)
+        .map_err(|error| Error::InvalidInput(format!("序列化分时段调度计划失败：{error}")))?;
+    tx.execute(
+        "UPDATE settings SET schedule = ?1 WHERE id = 1",
+        params![encoded],
+    )?;
+    Ok(())
+}
+
+/// 设置或清除单个任务的定时开始时刻（Unix 秒）。
+pub fn set_task_scheduled_at(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    scheduled_at: Option<i64>,
+) -> Result<bool, Error> {
+    if let Some(ts) = scheduled_at
+        && ts <= 0
+    {
+        return Err(Error::InvalidInput("定时开始时刻必须大于 0".to_owned()));
+    }
+    let affected = tx.execute(
+        "UPDATE task SET scheduled_at = ?2 WHERE id = ?1",
+        params![id.0, scheduled_at],
+    )?;
+    Ok(affected > 0)
+}
+
+/// 查出已到达或超过预约时刻（`scheduled_at <= now_unix_secs`）且仍处于暂停/排队状态的任务编号。
+pub fn due_scheduled_task_ids(
+    tx: &Transaction<'_>,
+    now_unix_secs: i64,
+) -> Result<Vec<TaskId>, Error> {
+    let mut stmt = tx.prepare(
+        "SELECT id FROM task
+         WHERE status IN ('paused', 'queued')
+           AND scheduled_at IS NOT NULL
+           AND scheduled_at <= ?1
+         ORDER BY scheduled_at ASC, id ASC",
+    )?;
+    let ids = stmt
+        .query_map(params![now_unix_secs], |row| Ok(TaskId(row.get(0)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
 }
 
 /// 记下打开应用时开不开控制协议。

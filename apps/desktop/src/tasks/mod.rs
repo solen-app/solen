@@ -134,6 +134,8 @@ pub struct Tasks {
     plugin_updates: usize,
     /// 本机已安装浏览器的 Native Messaging 注册与扩展连接状态缓存
     browser_statuses: Vec<solen_app::BrowserStatus>,
+    /// 会话级「全部必选任务完成后睡眠/关机」实时状态与倒计时缓存
+    after_queue: solen_app::AfterQueueState,
     pikpak: PikPak,
     /// 收得了后打开的实例转交来的（再次打开应用会回到窗口）；macOS 上总能点程序坞回到窗口，用不到
     #[cfg(not(target_os = "macos"))]
@@ -276,6 +278,7 @@ impl Tasks {
             free_space: None,
             plugin_updates,
             browser_statuses,
+            after_queue: solen_app::AfterQueueState::default(),
             pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
             receives_handoffs,
@@ -655,6 +658,61 @@ impl Tasks {
                 if let Some(row) = self.row_mut(id) {
                     row.signal(Level::Warn, Message::WeakResumeVerified);
                 }
+            }
+            Event::ScheduleChanged => {}
+            Event::AfterQueueChanged { state } => {
+                if !state.blocked_reasons.is_empty() {
+                    let details = state
+                        .blocked_reasons
+                        .iter()
+                        .map(|reason| match reason {
+                            solen_app::AfterQueueBlockReason::FailedTasks { count } => tr_format!(
+                                "{count} 个失败任务",
+                                "{count} 個失敗任務",
+                                "{count} failed task(s)"
+                            ),
+                            solen_app::AfterQueueBlockReason::WaitingTasks { count } => tr_format!(
+                                "{count} 个待处理任务",
+                                "{count} 個待處理任務",
+                                "{count} task(s) awaiting action"
+                            ),
+                            solen_app::AfterQueueBlockReason::ActiveLiveRecordings { count } => {
+                                tr_format!(
+                                    "{count} 个进行中的直播录制",
+                                    "{count} 個進行中的直播錄製",
+                                    "{count} active live recording(s)"
+                                )
+                            }
+                            solen_app::AfterQueueBlockReason::ActivePostProcessing { count } => {
+                                tr_format!(
+                                    "{count} 个进行中的校验/后处理",
+                                    "{count} 個進行中的校驗/後處理",
+                                    "{count} active verification/post-processing job(s)"
+                                )
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(tr!("、", "、", ", "));
+                    self.add_notice(tr_format!(
+                        "已取消自动睡眠/关机：存在 {details}",
+                        "已取消自動睡眠/關機：存在 {details}",
+                        "Auto sleep/shutdown cancelled due to: {details}"
+                    ));
+                }
+                self.after_queue = state;
+            }
+            Event::AfterQueueTriggered { action } => {
+                let bg = cx.background_executor().clone();
+                cx.spawn(async move |this, cx| {
+                    let result = bg.spawn(async move { crate::power::execute(action) }).await;
+                    if let Err(reason) = result {
+                        let _ = this.update(cx, |this, cx| {
+                            this.add_notice(reason);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
         }
         self.rate_at = Instant::now();
@@ -1122,6 +1180,73 @@ impl Tasks {
         self.settings.download_limit = limit;
         cx.notify();
         Ok(())
+    }
+
+    /// 返回当前时刻生效的并发上限、全局限速与命中时段规则。
+    pub fn effective_limits(&self) -> solen_app::EffectiveLimits {
+        self.service.effective_limits().unwrap_or_else(|_| {
+            self.settings
+                .schedule
+                .effective_now(self.settings.max_concurrent, self.settings.download_limit)
+        })
+    }
+
+    /// 当前是否因直播录制码率占满有效总限速而导致普通非直播任务被压低速率。
+    pub fn live_throttling_normal(&self) -> bool {
+        self.service.live_throttling_normal()
+    }
+
+    /// 保存分时段并发与限速计划。
+    pub fn set_schedule(
+        &mut self,
+        schedule: solen_app::DownloadSchedule,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_schedule(schedule.clone())
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.schedule = schedule;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 设置或清除单个任务的定时开始时刻（Unix 秒）。
+    pub fn set_task_schedule(
+        &mut self,
+        id: TaskId,
+        start_at: Option<i64>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let task = self
+            .service
+            .set_task_schedule(id, start_at)
+            .map_err(|error| crate::i18n::error(&error))?;
+        if let Some(row) = self.row_mut(id) {
+            row.task = task;
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// 当前会话级「全部完成后睡眠/关机」状态快照。
+    pub fn after_queue_state(&self) -> &solen_app::AfterQueueState {
+        &self.after_queue
+    }
+
+    /// 设置会话级「全部完成后睡眠/关机」动作。
+    pub fn set_after_queue_action(
+        &mut self,
+        action: solen_app::AfterQueueAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.after_queue = self.service.set_after_queue_action(action);
+        cx.notify();
+    }
+
+    /// 取消正在进行的睡眠/关机倒计时并复位动作。
+    pub fn cancel_after_queue_countdown(&mut self, cx: &mut Context<Self>) {
+        self.after_queue = self.service.cancel_after_queue_countdown();
+        cx.notify();
     }
 
     /// 开关按类型分目录。

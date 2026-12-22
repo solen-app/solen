@@ -8,6 +8,7 @@ use hs_m3u8_core::Proxy;
 use crate::browser::BrowserSettings;
 use crate::category::CategoryRules;
 use crate::checksum::ChecksumMode;
+use crate::schedule::DownloadSchedule;
 
 /// 重名文件的处理策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,6 +91,8 @@ pub struct Settings {
     pub system_notifications: bool,
     /// 浏览器扩展的自动接管与过滤规则
     pub browser: BrowserSettings,
+    /// 分时段并发数与全局限速计划
+    pub schedule: DownloadSchedule,
 }
 
 impl Settings {
@@ -145,6 +148,7 @@ impl Default for Settings {
             clipboard_monitor: false,
             system_notifications: true,
             browser: BrowserSettings::default(),
+            schedule: DownloadSchedule::default(),
         }
     }
 }

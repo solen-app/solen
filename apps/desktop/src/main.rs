@@ -21,6 +21,7 @@ mod notifications;
 mod pages;
 mod plugin_ui;
 mod plugins;
+mod power;
 mod rate;
 mod route;
 mod settings;

@@ -9,9 +9,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    px,
+    linear_color_stop, linear_gradient, px, relative,
 };
-use solen_app::{Action, Settings, Status, TaskId};
+use solen_app::{Action, AfterQueueAction, DownloadSchedule, Settings, Status, TaskId};
 
 use super::list::KindFilter;
 use super::skeleton::Layout;
@@ -400,13 +400,19 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .when(global, |card| card.child(self.queue_controls(cx)))
+            .when(global, |card| {
+                card.child(self.queue_preset_bar(cx))
+                    .child(self.queue_controls(cx))
+            })
             .child(
                 div()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
+            .when(global, |card| {
+                card.child(self.speed_ribbon_slider(current, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -493,6 +499,339 @@ impl Shell {
                     .child(div().h(px(1.)).bg(theme::rule()))
                     .child(widgets::note(text, warn))
             }))
+            .when(global, |card| {
+                card.child(self.schedule_and_power_section(cx))
+            })
+    }
+
+    /// 顶栏「队列与限速」三档单色预设胶囊（docs/design/0.7.8-light-touch.md）：
+    /// 全速（不限 / 并发 3）、日常浏览（5 MB/s / 并发 2）、后台静默（1 MB/s / 并发 1）。
+    fn queue_preset_bar(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let settings = self.tasks.read(cx).settings();
+        let limit_bps = settings.download_limit.map(NonZeroU64::get);
+        let conc = settings.max_concurrent;
+        let presets: [(&'static str, &'static str, Option<u64>, u8); 3] = [
+            ("preset-full", tr!("全速", "全速", "Full speed"), None, 3),
+            (
+                "preset-browse",
+                tr!("日常浏览", "日常瀏覽", "Browsing"),
+                Some(5 * 1_000_000),
+                2,
+            ),
+            (
+                "preset-quiet",
+                tr!("后台静默", "背景靜默", "Background"),
+                Some(1_000_000),
+                1,
+            ),
+        ];
+        div().flex().gap(px(6.)).children(presets.into_iter().map(
+            |(id, label, target_bps, target_conc)| {
+                let active = limit_bps == target_bps && conc == target_conc;
+                div()
+                    .id(id)
+                    .flex_1()
+                    .h(px(30.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { theme::ink() } else { theme::ink_2() })
+                    .bg(if active {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        theme::wash()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme::alpha(theme::accent(), 0.65)
+                    } else {
+                        theme::rule()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme::ink()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let new_limit = target_bps.and_then(NonZeroU64::new);
+                        let res_conc = this
+                            .tasks
+                            .update(cx, |tasks, cx| tasks.set_max_concurrent(target_conc, cx));
+                        let res_limit = this
+                            .tasks
+                            .update(cx, |tasks, cx| tasks.set_download_limit(new_limit, cx));
+                        if let Err(err) = res_conc.and(res_limit) {
+                            this.tell(err, cx);
+                        } else {
+                            this.open_speed_popover(Popover::GlobalSpeed, new_limit, window, cx);
+                        }
+                    }))
+                    .child(label)
+            },
+        ))
+    }
+
+    /// 单色光带限速推子：凹槽 `sunken` + `rule` 细边，内部 `accent` 渐变（0.12 → 0.34）+ 前端 2px `core` 高光切面。
+    fn speed_ribbon_slider(
+        &self,
+        current: Option<NonZeroU64>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
+        const STOPS_MB: [Option<u64>; 7] = [
+            Some(1),
+            Some(2),
+            Some(5),
+            Some(10),
+            Some(20),
+            Some(50),
+            None,
+        ];
+        let active_idx = match current.map(NonZeroU64::get) {
+            None => STOPS_MB.len() - 1,
+            Some(bps) => {
+                let mb = bps / 1_000_000;
+                STOPS_MB
+                    .iter()
+                    .position(|stop| stop.is_some_and(|v| mb <= v))
+                    .unwrap_or(STOPS_MB.len() - 2)
+            }
+        };
+        let ratio = (active_idx as f32 + 1.0) / STOPS_MB.len() as f32;
+        div().flex().flex_col().gap(px(4.)).child(
+            div()
+                .relative()
+                .h(px(24.))
+                .rounded(px(CONTROL_RADIUS))
+                .bg(theme::sunken())
+                .border_1()
+                .border_color(theme::rule())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .bottom_0()
+                        .w(relative(ratio))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(theme::alpha(theme::accent(), 0.12), 0.),
+                            linear_color_stop(theme::alpha(theme::accent(), 0.34), 1.),
+                        ))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(theme::core()),
+                        ),
+                )
+                .child(div().relative().size_full().flex().items_center().children(
+                    STOPS_MB.into_iter().enumerate().map(|(idx, stop_mb)| {
+                        let label = match stop_mb {
+                            Some(mb) => format!("{mb}M"),
+                            None => tr!("全速", "全速", "Max").to_owned(),
+                        };
+                        div()
+                            .id(("speed-ribbon-stop", idx))
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(if idx == active_idx {
+                                theme::ink()
+                            } else {
+                                theme::ink_3()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| match stop_mb {
+                                Some(mb) => this.pick_speed_popover_preset(mb, window, cx),
+                                None => this.set_speed_popover_mode(false, window, cx),
+                            }))
+                            .child(label)
+                    }),
+                )),
+        )
+    }
+
+    /// 分时段并发/限速计划与「全部完成后安全睡眠/关机」区块。
+    fn schedule_and_power_section(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let tasks = self.tasks.read(cx);
+        let schedule = tasks.settings().schedule.clone();
+        let effective = tasks.effective_limits();
+        let after_queue = tasks.after_queue_state().clone();
+        let live_throttled = tasks.live_throttling_normal();
+
+        let schedule_summary = if !schedule.enabled {
+            tr!(
+                "关闭（开启后按夜间 23:00–07:00 全速 / 工作日白天 5 MB/s 自动切换）",
+                "關閉（開啟後依夜間 23:00–07:00 全速 / 工作日白天 5 MB/s 自動切換）",
+                "Off (auto night full speed 23:00–07:00 & weekday 5 MB/s)"
+            )
+            .to_owned()
+        } else if let Some(rule_name) = effective.active_rule_name.as_deref() {
+            let lim = effective
+                .download_limit
+                .map(|v| format::speed_limit(v.get()))
+                .unwrap_or_else(|| tr!("不限速", "不限速", "Unlimited").to_owned());
+            tr_format!(
+                "当前命中「{rule_name}」· 并发 {} · {lim}",
+                "目前命中「{rule_name}」· 並行 {} · {lim}",
+                "Active: {rule_name} · {} slots · {lim}",
+                effective.max_concurrent
+            )
+        } else {
+            tr!(
+                "已开启分时段计划（当前处于常规时段）",
+                "已開啟分時段計畫（目前處於常規時段）",
+                "Schedule active (regular window)"
+            )
+            .to_owned()
+        };
+
+        let power_options = [
+            (AfterQueueAction::None, tr!("关闭", "關閉", "Off")),
+            (AfterQueueAction::Sleep, tr!("睡眠", "睡眠", "Sleep")),
+            (AfterQueueAction::Shutdown, tr!("关机", "關機", "Shutdown")),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(div().h(px(1.)).bg(theme::rule()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!("分时段计划", "分時段計畫", "Time schedule")),
+                    )
+                    .child(widgets::chip(
+                        "pop-schedule-toggle",
+                        if schedule.enabled {
+                            tr!("已开启", "已開啟", "On")
+                        } else {
+                            tr!("已关闭", "已關閉", "Off")
+                        },
+                        schedule.enabled,
+                        Toward::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = this.tasks.read(cx).settings().schedule.clone();
+                            if !next.enabled && next.rules.is_empty() {
+                                next = DownloadSchedule::default_preset();
+                            }
+                            next.enabled = !next.enabled;
+                            if let Err(err) =
+                                this.tasks.update(cx, |tasks, cx| tasks.set_schedule(next, cx))
+                            {
+                                this.tell(err, cx);
+                            }
+                        }),
+                    )),
+            )
+            .child(widgets::caption(schedule_summary))
+            .when(live_throttled, |sec| {
+                sec.child(widgets::note(
+                    tr!(
+                        "直播码率已超出当前总限速，普通下载已自动降速让出带宽",
+                        "直播碼率已超出目前總限速，一般下載已自動降速讓出頻寬",
+                        "Live stream exceeds total limit; regular downloads are throttled."
+                    ),
+                    true,
+                ))
+            })
+            .child(div().h(px(1.)).bg(theme::rule()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!(
+                                "全部必选任务完成后",
+                                "全部必選任務完成後",
+                                "After all required tasks"
+                            )),
+                    )
+                    .child(div().flex().gap(px(6.)).children(
+                        power_options.into_iter().enumerate().map(|(idx, (act, label))| {
+                            widgets::chip(
+                                ("pop-after-queue", idx),
+                                label,
+                                after_queue.action == act,
+                                Toward::Right,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.tasks.update(cx, |tasks, cx| {
+                                        tasks.set_after_queue_action(act, cx);
+                                    });
+                                }),
+                            )
+                        }),
+                    ))
+                    .when_some(after_queue.countdown_secs, |sec, secs| {
+                        let verb = match after_queue.action {
+                            AfterQueueAction::Sleep => tr!("睡眠", "睡眠", "sleep"),
+                            AfterQueueAction::Shutdown => tr!("关机", "關機", "shut down"),
+                            AfterQueueAction::None => "",
+                        };
+                        sec.child(
+                            div()
+                                .p(px(8.))
+                                .rounded(px(CONTROL_RADIUS))
+                                .bg(theme::alpha(theme::warn(), 0.12))
+                                .border_1()
+                                .border_color(theme::alpha(theme::warn(), 0.45))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme::warn())
+                                        .child(tr_format!(
+                                            "{secs} 秒后系统将{verb}",
+                                            "{secs} 秒後系統將{verb}",
+                                            "System will {verb} in {secs}s"
+                                        )),
+                                )
+                                .child(
+                                    Button::new(
+                                        "pop-cancel-power",
+                                        tr!("立即取消", "立即取消", "Cancel"),
+                                        Kind::Warn,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.tasks.update(cx, |tasks, cx| {
+                                            tasks.cancel_after_queue_countdown(cx);
+                                        });
+                                    })),
+                                ),
+                        )
+                    })
+                    .child(widgets::caption(tr!(
+                        "仅当前会话生效；存在失败、待处理或进行中的直播/校验时严禁触发，执行前提供 60 秒可取消倒计时",
+                        "僅目前工作階段生效；存在失敗、待處理或進行中的直播/校驗時嚴禁觸發，執行前提供 60 秒可取消倒數",
+                        "Session-only; blocked if any task failed, waits for input, or live/verify is active, with a 60s cancellable countdown."
+                    ))),
+            )
     }
 
     fn render_concurrency_card(&self, cx: &Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
