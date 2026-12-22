@@ -105,19 +105,22 @@ impl Shell {
     ) {
         let (initial, unit) = match current {
             Some(bps) => SpeedUnit::split(bps.get()),
-            None => ("8".to_owned(), SpeedUnit::Mbps),
+            None => (String::new(), SpeedUnit::Mbps),
         };
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("8");
-            state.set_value(initial, window, cx);
+            if !initial.is_empty() {
+                state.set_value(initial, window, cx);
+            }
             state
         });
         let sub = cx.subscribe_in(
             &input,
             window,
             |this: &mut Self, _, event: &InputEvent, _, cx| {
+                let global = this.popover == Some(Popover::GlobalSpeed);
                 if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. })
-                    && this.speed_popover.as_ref().is_some_and(|s| s.limited)
+                    && (global || this.speed_popover.as_ref().is_some_and(|s| s.limited))
                 {
                     this.apply_speed_popover_input(cx);
                 }
@@ -218,7 +221,7 @@ impl Shell {
                 .input
                 .update(cx, |input, cx| input.set_value(converted, window, cx));
         }
-        if limited {
+        if limited || self.popover == Some(Popover::GlobalSpeed) {
             self.apply_speed_popover_input(cx);
         }
         cx.notify();
@@ -242,6 +245,9 @@ impl Shell {
             .as_ref()
             .and_then(|state| SpeedUnit::parse(&state.input.read(cx).value(), state.unit));
         if let Some(bps) = parsed {
+            if let Some(state) = self.speed_popover.as_mut() {
+                state.limited = true;
+            }
             self.apply_speed_limit_target(Some(bps), cx);
         }
     }
@@ -1013,12 +1019,50 @@ impl Shell {
         ]
         .join(" · ");
 
-        let force_open = open || countdown.is_some();
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .child(div().h(px(1.)).bg(theme::rule()))
+            .when_some(countdown, |col, secs| {
+                let verb = match after_action {
+                    AfterQueueAction::Sleep => tr!("睡眠", "睡眠", "sleep"),
+                    AfterQueueAction::Shutdown => tr!("关机", "關機", "shut down"),
+                    AfterQueueAction::None => "",
+                };
+                col.child(
+                    div()
+                        .p(px(8.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .bg(theme::alpha(theme::warn(), 0.12))
+                        .border_1()
+                        .border_color(theme::alpha(theme::warn(), 0.45))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(div().text_size(px(12.)).text_color(theme::warn()).child(
+                            tr_format!(
+                                "{secs} 秒后系统将{verb}",
+                                "{secs} 秒後系統將{verb}",
+                                "System will {verb} in {secs}s"
+                            ),
+                        ))
+                        .child(
+                            Button::new(
+                                "pop-cancel-power",
+                                tr!("立即取消", "立即取消", "Cancel"),
+                                Kind::Warn,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tasks.update(cx, |tasks, cx| {
+                                    tasks.cancel_after_queue_countdown(cx);
+                                });
+                            })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("pop-advanced-toggle")
@@ -1053,14 +1097,14 @@ impl Shell {
                             .flex_none()
                             .text_size(px(11.))
                             .text_color(theme::ink_3())
-                            .child(if force_open {
+                            .child(if open {
                                 tr!("收起 ▴", "收起 ▴", "Hide ▴")
                             } else {
                                 tr!("计划与策略 ▾", "計畫與策略 ▾", "Schedule ▾")
                             }),
                     ),
             )
-            .when(force_open, |drawer| {
+            .when(open, |drawer| {
                 let mode = |active: bool, key: &'static str, label: &'static str| {
                     widgets::chip(
                         key,
@@ -1104,6 +1148,7 @@ impl Shell {
                 col.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap(px(8.))
                         .when(!pause.is_empty(), |d| {
                             d.child(
@@ -1112,13 +1157,14 @@ impl Shell {
                                     tr_format!(
                                         "暂停下载 · {}",
                                         "暫停下載 · {}",
-                                        "Pause downloads · {}",
+                                        "Pause · {}",
                                         pause.len()
                                     ),
                                     Kind::Secondary,
                                 )
                                 .size(Size::Small)
                                 .flex_1()
+                                .min_w(px(120.))
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.close_popover(cx);
@@ -1148,13 +1194,14 @@ impl Shell {
                                     tr_format!(
                                         "继续下载 · {}",
                                         "繼續下載 · {}",
-                                        "Resume downloads · {}",
+                                        "Resume · {}",
                                         resume.len()
                                     ),
                                     Kind::Secondary,
                                 )
                                 .size(Size::Small)
                                 .flex_1()
+                                .min_w(px(120.))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.tasks.update(cx, |tasks, cx| {
@@ -1302,48 +1349,6 @@ impl Shell {
                             )
                         }),
                     ))
-                    .when_some(after_queue.countdown_secs, |sec, secs| {
-                        let verb = match after_queue.action {
-                            AfterQueueAction::Sleep => tr!("睡眠", "睡眠", "sleep"),
-                            AfterQueueAction::Shutdown => tr!("关机", "關機", "shut down"),
-                            AfterQueueAction::None => "",
-                        };
-                        sec.child(
-                            div()
-                                .p(px(8.))
-                                .rounded(px(CONTROL_RADIUS))
-                                .bg(theme::alpha(theme::warn(), 0.12))
-                                .border_1()
-                                .border_color(theme::alpha(theme::warn(), 0.45))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme::warn())
-                                        .child(tr_format!(
-                                            "{secs} 秒后系统将{verb}",
-                                            "{secs} 秒後系統將{verb}",
-                                            "System will {verb} in {secs}s"
-                                        )),
-                                )
-                                .child(
-                                    Button::new(
-                                        "pop-cancel-power",
-                                        tr!("立即取消", "立即取消", "Cancel"),
-                                        Kind::Warn,
-                                    )
-                                    .size(Size::Small)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tasks.update(cx, |tasks, cx| {
-                                            tasks.cancel_after_queue_countdown(cx);
-                                        });
-                                    })),
-                                ),
-                        )
-                    })
                     .child(widgets::caption(tr!(
                         "仅当前会话生效；存在失败、待处理或进行中的直播/校验时严禁触发，执行前提供 60 秒可取消倒计时",
                         "僅目前工作階段生效；存在失敗、待處理或進行中的直播/校驗時嚴禁觸發，執行前提供 60 秒可取消倒數",

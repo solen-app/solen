@@ -195,15 +195,19 @@ const SPARK_HEIGHT: f32 = 30.;
 
 /// 速度的面积折线：柔和单色面积漫射 + 1.6px 折线 + 末端实时亮点；起步期自适应展开前导零窗，避免缩成右端尖刺。
 fn spark(history: Vec<f64>) -> impl IntoElement {
-    let peak = history.iter().copied().fold(0., f64::max);
+    let clean: Vec<f64> = history
+        .into_iter()
+        .map(|v| if v.is_finite() { v.max(0.) } else { 0. })
+        .collect();
+    let peak = clean.iter().copied().fold(0., f64::max);
     let visible: Vec<f64> = if peak > 0. {
-        let first_nz = history.iter().position(|&v| v > 0.).unwrap_or(0);
+        let first_nz = clean.iter().position(|&v| v > 0.).unwrap_or(0);
         let start = first_nz
             .saturating_sub(1)
-            .min(history.len().saturating_sub(2));
-        history[start..].to_vec()
+            .min(clean.len().saturating_sub(2));
+        clean[start..].to_vec()
     } else {
-        history
+        clean
     };
     let scale = (peak * 1.18).max(1.);
     let color = theme::accent();
@@ -226,7 +230,7 @@ fn spark(history: Vec<f64>) -> impl IntoElement {
             let mut pts = Vec::with_capacity(visible.len());
             for (index, speed) in visible.iter().enumerate() {
                 let share = if peak > 0. {
-                    (speed / scale) as f32
+                    ((speed / scale) as f32).clamp(0., 1.)
                 } else {
                     0.
                 };
