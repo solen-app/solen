@@ -33,6 +33,8 @@ pub enum Setting {
     WebPages(u8),
     ControlEnabled(bool),
     ControlPort(NonZeroU16),
+    Aria2Enabled(bool),
+    Aria2Port(NonZeroU16),
     MaxConcurrent(u8),
     DownloadLimit(Option<NonZeroU64>),
     Categorize(bool),
@@ -101,6 +103,8 @@ impl Setting {
             Setting::WebPages(pages) => store::set_web_pages(tx, *pages),
             Setting::ControlEnabled(enabled) => store::set_control_enabled(tx, *enabled),
             Setting::ControlPort(port) => store::set_control_port(tx, *port),
+            Setting::Aria2Enabled(enabled) => store::set_aria2_enabled(tx, *enabled),
+            Setting::Aria2Port(port) => store::set_aria2_port(tx, *port),
             Setting::MaxConcurrent(count) => store::set_max_concurrent(tx, *count),
             Setting::DownloadLimit(limit) => store::set_download_limit(tx, *limit),
             Setting::Categorize(enabled) => store::set_categorize(tx, *enabled),
@@ -238,6 +242,8 @@ impl Shared {
                 | Setting::WebPages(_)
                 | Setting::ControlEnabled(_)
                 | Setting::ControlPort(_)
+                | Setting::Aria2Enabled(_)
+                | Setting::Aria2Port(_)
                 | Setting::MaxConcurrent(_)
                 | Setting::DownloadLimit(_)
                 | Setting::Categorize(_)
@@ -361,6 +367,28 @@ impl Handle {
     /// 记下控制协议的令牌：32 个随机字节的十六进制（小写）。
     pub fn set_control_token(&self, token: &str) -> Result<(), Error> {
         self.shared.write(|tx| store::set_control_token(tx, token))
+    }
+
+    /// 开关本机 aria2 JSON-RPC 2.0 兼容层。
+    pub fn set_aria2_enabled(&self, enabled: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::Aria2Enabled(enabled)])
+    }
+
+    /// 设置本机 aria2 JSON-RPC 2.0 监听端口。
+    pub fn set_aria2_port(&self, port: NonZeroU16) -> Result<(), Error> {
+        self.configure(vec![Setting::Aria2Port(port)])
+    }
+
+    /// 读取本机 aria2 JSON-RPC 2.0 鉴权密钥；尚未生成时为 None。
+    pub fn aria2_token(&self) -> Result<Option<String>, Error> {
+        let mut store = lock(&self.shared.store);
+        let tx = store.transaction()?;
+        store::aria2_token(&tx)
+    }
+
+    /// 记下本机 aria2 JSON-RPC 2.0 鉴权密钥（至少 8 字节）。
+    pub fn set_aria2_token(&self, token: &str) -> Result<(), Error> {
+        self.shared.write(|tx| store::set_aria2_token(tx, token))
     }
 
     /// 记下同时下载任务数上限（1 到 10）：调大时排队的任务随即按顺序启动，调小时已在下载的不受影响。

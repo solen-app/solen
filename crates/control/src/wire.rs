@@ -605,6 +605,8 @@ pub fn settings(settings: &Settings) -> Value {
             "excludedSites": settings.browser.excluded_sites,
         }),
         "schedule": settings.schedule,
+        "aria2Enabled": settings.aria2_enabled,
+        "aria2Port": settings.aria2_port,
     })
 }
 

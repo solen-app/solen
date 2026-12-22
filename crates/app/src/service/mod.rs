@@ -33,6 +33,7 @@ mod output;
 mod pages;
 mod plugin_accounts;
 mod plugins;
+mod post_download;
 mod prepare;
 mod replace;
 mod resolve;

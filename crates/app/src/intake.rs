@@ -27,15 +27,28 @@ pub enum InputError {
 }
 
 /// 拆好的一条：要建的一个任务。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Intake {
     /// http(s) 链接、磁力链接（`magnet:`，带 `xt` 参数），或种子文件的 `file:` 地址（路径以 `.torrent` 结尾，不分
     /// 大小写）
     pub url: Url,
     /// 请求时带的请求头（curl 命令里的）；磁力链接与种子文件没有
     pub headers: Vec<(String, String)>,
+    /// 显式 POST 请求体（仅来自显式 POST cURL 命令；绝不写入 SQLite、明文日志或诊断包）
+    pub post_body: Option<Vec<u8>>,
     /// 保存目录，绝对路径
     pub folder: PathBuf,
+}
+
+impl std::fmt::Debug for Intake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Intake")
+            .field("url", &self.url.as_str())
+            .field("header_count", &self.headers.len())
+            .field("post_body_bytes", &self.post_body.as_ref().map(Vec::len))
+            .field("folder", &self.folder)
+            .finish()
+    }
 }
 
 /// 粘贴的文字里没建成任务的一段。
@@ -88,6 +101,7 @@ pub(crate) fn split_text(
                 return Ok(vec![Ok(Intake {
                     url: request.url,
                     headers: request.headers,
+                    post_body: request.body,
                     folder: folder.to_path_buf(),
                 })]);
             }
@@ -210,6 +224,7 @@ pub fn split_paths(
                     Ok(url) if torrent_source(&url) => items.push(Ok(Intake {
                         url,
                         headers: Vec::new(),
+                        post_body: None,
                         folder: folder.to_path_buf(),
                     })),
                     _ => items.push(Err(Rejected {
@@ -294,6 +309,7 @@ fn parse_line(line: &str, folder: &Path) -> Result<Intake, Rejected> {
             Ok(request) => Ok(Intake {
                 url: request.url,
                 headers: request.headers,
+                post_body: request.body,
                 folder: folder.to_path_buf(),
             }),
             Err(problem) => Err(Rejected {
@@ -306,6 +322,7 @@ fn parse_line(line: &str, folder: &Path) -> Result<Intake, Rejected> {
         Ok(url) => Ok(Intake {
             url,
             headers: Vec::new(),
+            post_body: None,
             folder: folder.to_path_buf(),
         }),
         Err(why) => Err(Rejected {

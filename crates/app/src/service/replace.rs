@@ -493,6 +493,7 @@ impl Shared {
         let intake = Intake {
             url: record.url,
             headers: record.headers,
+            post_body: None,
             folder,
         };
         self.add_internal(

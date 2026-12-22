@@ -100,6 +100,7 @@ impl super::super::Handle {
                         url: page.url.clone(),
                         folder: page.folder,
                         headers: Vec::new(),
+                        post_body: None,
                     },
                     at,
                     AddMeta {

@@ -940,6 +940,17 @@ fn torrent_draft(task: &Task, resume: Vec<u8>, wanted: Vec<i32>, folder: PathBuf
 }
 
 /// 内部建任务时的来源与隐私元数据。
+pub(super) struct ExplicitPostStart {
+    url: Url,
+    full_headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    folder: PathBuf,
+    created_at: i64,
+    task_proxy: crate::TaskProxy,
+    suggested_filename: Option<String>,
+}
+
+/// 准备任务时带的附加信息。
 pub(super) struct AddMeta {
     pub expires_at: Option<std::time::SystemTime>,
     pub auto_categorize: bool,
@@ -1104,6 +1115,7 @@ impl Shared {
         let intake = Intake {
             url: submission.url,
             headers: submission.headers,
+            post_body: None,
             folder: submission.folder,
         };
         self.add_internal(
@@ -1122,6 +1134,169 @@ impl Shared {
             },
         )
         .await
+    }
+
+    /// 执行单连接显式 POST 下载：
+    /// - 敏感请求头与 POST 请求体仅驻留内存，绝不写入 SQLite、日志或诊断包；
+    /// - 不走多连接分段、不假设服务端支持 Range、不自动重放。
+    fn start_explicit_post(self: &Arc<Self>, req: ExplicitPostStart) -> Result<Task, Error> {
+        let ExplicitPostStart {
+            url,
+            full_headers,
+            body,
+            folder,
+            created_at,
+            task_proxy,
+            suggested_filename,
+        } = req;
+        let fallback_name = suggested_filename.unwrap_or_else(|| crate::file_name(&url, None));
+        let initial_path = folder.join(&fallback_name);
+        let (safe_headers, _secret) = crate::browser::split_sensitive_headers(&full_headers);
+        let spec = crate::TaskSpec {
+            title: fallback_name.clone(),
+            url: url.clone(),
+            headers: safe_headers,
+            source_page: None,
+            source_browser: None,
+            kind: crate::Kind::File(crate::FileSpec {
+                path: initial_path.clone(),
+                expected: crate::Expected::default(),
+                chunk_size: None,
+            }),
+        };
+
+        let (task, resolved_proxy, speed_limit_init) = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            let tx = store.transaction()?;
+            let applied = self.apply_unsaved(&tx)?;
+            let settings = store::settings(&tx)?;
+            let id = store::insert_pending(
+                &tx,
+                &NewPending {
+                    title: &fallback_name,
+                    url: &url,
+                    headers: &spec.headers,
+                    folder: &folder,
+                    auto_categorize: false,
+                    source_page: None,
+                    source_browser: None,
+                    torrent: None,
+                    plugin_account: None,
+                },
+                created_at,
+            )?;
+            if let Some(value) = &task_proxy.0 {
+                super::Setting::Proxy(value.clone()).check()?;
+                store::set_task_proxy(&tx, id, Some(value))?;
+            }
+            store::settle_with(
+                &tx,
+                id,
+                &spec,
+                None,
+                None,
+                store::SettleOptions {
+                    queued: false,
+                    overwrite: true,
+                    renamed_from: None,
+                    plugin_account: None,
+                },
+            )?;
+            let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+            self.commit(tx, applied)?;
+            let resolved_proxy = task_proxy.0.unwrap_or_else(|| settings.proxy.clone());
+            let speed_limit_init = task.speed_limit;
+            (task, resolved_proxy, speed_limit_init)
+        };
+
+        let id = task.id;
+        let cancel = CancellationToken::new();
+        let (limit_tx, limit_rx) = tokio::sync::watch::channel(speed_limit_init);
+        let guard = self.register(
+            id,
+            super::Control::File {
+                cancel: cancel.clone(),
+                speed_limit: limit_tx,
+            },
+            true,
+        );
+        self.events.send(Event::Added {
+            task: Box::new(task.clone()),
+        });
+
+        let shared = self.clone();
+        let global_limit = self.speed.plugin_global();
+        self.tracker.spawn(async move {
+            let _relay_guard = shared.speed.enter_relay();
+            let result = super::post_download::run_post_download(
+                super::post_download::PostRequest {
+                    url,
+                    headers: full_headers,
+                    body,
+                    folder,
+                    fallback_name,
+                    proxy: resolved_proxy,
+                },
+                global_limit,
+                limit_rx,
+                cancel.clone(),
+                |progress, delta| {
+                    shared.speed.record_core_bytes(delta);
+                    shared.events.send(Event::FileProgress {
+                        id,
+                        progress: Box::new(progress),
+                    });
+                },
+            )
+            .await;
+
+            let (status, finished, output_update) = match result {
+                Ok(outcome) => (
+                    Status::Done,
+                    Some(outcome.finished),
+                    Some((outcome.path, outcome.renamed_from)),
+                ),
+                Err(_) if cancel.is_cancelled() => (
+                    Status::Failed(crate::Failure {
+                        kind: crate::FailureKind::Unrecoverable,
+                        message: "显式 POST 下载已取消（不自动重放，如需重试请重新提交）"
+                            .to_owned(),
+                    }),
+                    None,
+                    None,
+                ),
+                Err(failure) => (Status::Failed(failure), None, None),
+            };
+
+            if let Some((ref final_path, ref renamed_from)) = output_update
+                && *final_path != initial_path
+            {
+                let new_title = final_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("download")
+                    .to_owned();
+                let mut store = lock(&shared.store);
+                let _ = shared.write_in(&mut store, |tx| {
+                    store::update_file_output(
+                        tx,
+                        id,
+                        &new_title,
+                        final_path,
+                        renamed_from.as_deref(),
+                    )
+                });
+            }
+
+            let mut ending = super::Ending::of(status);
+            ending.result = finished;
+            shared.conclude(id, ending, Vec::new(), guard);
+        });
+
+        Ok(task)
     }
 
     pub(super) async fn add_internal(
@@ -1144,6 +1319,7 @@ impl Shared {
         let Intake {
             url,
             headers,
+            post_body,
             folder,
         } = intake;
         let AddMeta {
@@ -1161,6 +1337,22 @@ impl Shared {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
         absolute(&folder)?;
+        if let Some(body) = post_body {
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(Error::InvalidInput(
+                    "显式 POST 下载仅支持 http 或 https 链接".to_owned(),
+                ));
+            }
+            return self.start_explicit_post(ExplicitPostStart {
+                url,
+                full_headers: headers,
+                body,
+                folder,
+                created_at,
+                task_proxy: proxy,
+                suggested_filename,
+            });
+        }
         if !matches!(url.scheme(), "http" | "https") && !intake::torrent_source(&url) {
             return Err(Error::InvalidInput(format!(
                 "要 http 或 https 的地址、磁力链接或种子文件的地址：{url}"

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
 use solen_app::Handle;
 use solen_control::{
-    DiskAccessGuideAction, DiskAccessGuideStatus, Host, Options, Quitting, Server,
+    Aria2Options, Aria2Server, DiskAccessGuideAction, DiskAccessGuideStatus, Host, Options,
+    Quitting, Server,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -63,12 +64,18 @@ struct Running {
     token: String,
 }
 
+struct RunningAria2 {
+    server: Aria2Server,
+    token: String,
+}
+
 pub struct Control {
     tasks: Entity<Tasks>,
     host: Arc<Exit>,
     /// 告诉外部程序怎么连的文件
     file: PathBuf,
     running: Option<Running>,
+    aria2: Option<RunningAria2>,
     /// 由启动参数开的：改设置里的开关与端口要下次打开才生效
     by_argument: bool,
     /// 连着的程序数
@@ -122,6 +129,7 @@ impl Control {
             // 先于应用退出停下：各连接收完已有的消息
             let closing = cx.on_app_quit(|this: &mut Control, _| {
                 this.running = None;
+                this.aria2 = None;
                 async {}
             });
             Control {
@@ -133,6 +141,7 @@ impl Control {
                 }),
                 file,
                 running: None,
+                aria2: None,
                 by_argument: port.is_some(),
                 connected: 0,
                 _connected: Task::ready(()),
@@ -177,6 +186,10 @@ impl Control {
             .service(cx)
             .settings()
             .map_err(|error| crate::i18n::error(&error))?;
+        if settings.aria2_enabled {
+            let token = self.aria2_token(cx)?;
+            self.start_aria2(settings.aria2_port.get(), token, cx)?;
+        }
         let port = match port {
             Some(port) => port,
             None if settings.control_enabled => settings.control_port.get(),
@@ -184,6 +197,49 @@ impl Control {
         };
         let token = self.token(cx)?;
         self.start(port, token, cx)
+    }
+
+    fn aria2_token(&self, cx: &App) -> Result<String, String> {
+        let service = self.service(cx);
+        match service
+            .aria2_token()
+            .map_err(|error| crate::i18n::error(&error))?
+        {
+            Some(token) => Ok(token),
+            None => self.renew_aria2_token(cx),
+        }
+    }
+
+    fn renew_aria2_token(&self, cx: &App) -> Result<String, String> {
+        let token = solen_control::new_token()?;
+        self.service(cx)
+            .set_aria2_token(&token)
+            .map_err(|error| crate::i18n::error(&error))?;
+        Ok(token)
+    }
+
+    fn start_aria2(
+        &mut self,
+        port: u16,
+        token: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let temp_dir = self
+            .file
+            .parent()
+            .map(|p| p.join("tmp"))
+            .unwrap_or_else(std::env::temp_dir);
+        let options = Aria2Options {
+            port,
+            secret: token.clone(),
+            default_folder: self.tasks.read(cx).folder().clone(),
+            temp_dir,
+        };
+        let server =
+            Aria2Server::start(self.service(cx), options).map_err(|error| error.to_string())?;
+        self.aria2 = Some(RunningAria2 { server, token });
+        cx.notify();
+        Ok(())
     }
 
     fn service(&self, cx: &App) -> Handle {
@@ -316,6 +372,47 @@ impl Control {
                 self.running = None;
                 cx.notify();
                 self.start(port, token, cx)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// 正在运行的本机 aria2 JSON-RPC 2.0 兼容层端口与鉴权密钥；未开启时为 None。
+    pub fn aria2_running(&self) -> Option<(u16, &str)> {
+        let RunningAria2 { server, token } = self.aria2.as_ref()?;
+        Some((server.port(), token))
+    }
+
+    /// 开启或关闭本机 aria2 JSON-RPC 2.0 兼容层（默认关闭，开启时仅绑 127.0.0.1 并强制 token 鉴权）。
+    pub fn set_aria2_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let service = self.service(cx);
+        let settings = service
+            .settings()
+            .map_err(|error| crate::i18n::error(&error))?;
+        if !enabled {
+            self.aria2 = None;
+        } else if self.aria2.is_none() {
+            let token = self.aria2_token(cx)?;
+            self.start_aria2(settings.aria2_port.get(), token, cx)?;
+        }
+        cx.notify();
+        service
+            .set_aria2_enabled(enabled)
+            .map_err(|error| crate::i18n::error(&error))
+    }
+
+    /// 重置本机 aria2 JSON-RPC 2.0 兼容层密钥并重启监听。
+    pub fn reset_aria2_token(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let token = self.renew_aria2_token(cx)?;
+        match self.aria2_running().map(|(port, _)| port) {
+            Some(port) => {
+                self.aria2 = None;
+                cx.notify();
+                self.start_aria2(port, token, cx)
             }
             None => Ok(()),
         }
