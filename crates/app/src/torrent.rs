@@ -595,6 +595,47 @@ impl Engine {
             .map_err(|error| Error::Torrent(format!("设置首尾块优先失败（种子 {id}）：{error}")))
     }
 
+    /// 查指定文件在种子中的字节偏移与分片范围（用于边下边播）。
+    pub(crate) fn file_piece_span(
+        &self,
+        info_hash: &str,
+        file_index: i32,
+    ) -> Result<solen_torrent::FilePieceSpan, Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .file_piece_span(&id, file_index)
+            .map_err(|error| {
+                Error::Torrent(format!("读取种子文件分片映射失败（种子 {id}）：{error}"))
+            })
+    }
+
+    /// 查指定分片是否已校验通过。
+    pub(crate) fn have_piece(&self, info_hash: &str, piece: i32) -> Result<bool, Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .have_piece(&id, piece)
+            .map_err(|error| Error::Torrent(format!("查分片状态失败（种子 {id}）：{error}")))
+    }
+
+    /// 实时提升指定文件字节区间对应分片的下载紧迫度。
+    pub(crate) fn prioritize_range(
+        &self,
+        info_hash: &str,
+        file_index: i32,
+        byte_offset: i64,
+        byte_len: i64,
+    ) -> Result<(), Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .prioritize_range(&id, file_index, byte_offset, byte_len)
+            .map_err(|error| {
+                Error::Torrent(format!("提升边下边播分片优先级失败（种子 {id}）：{error}"))
+            })
+    }
+
     /// 监听、端口映射（区分 TCP 与 UDP）与有没有节点从外面连进来过。
     pub(crate) fn session_facts(&self, cgnat_local: bool) -> crate::netcheck::Session {
         use crate::netcheck::Mapping;

@@ -458,6 +458,9 @@ impl Shell {
         if let Some(section) = self.torrent_controls_section(row, cx) {
             content.push(section.into_any_element());
         }
+        if let Some(section) = self.stream_play_section(row, cx) {
+            content.push(section.into_any_element());
+        }
         if diagnose && let Some(section) = self.diagnosis_section(row, cx) {
             content.push(section.into_any_element());
         }
@@ -1610,6 +1613,124 @@ impl Shell {
                 }
             });
         });
+        cx.notify();
+    }
+
+    /// 顺序 BT 视频与直链大视频的本地 HTTP Range 边下边播入口。
+    pub(super) fn stream_play_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
+        let supported = match &row.task.spec.kind {
+            solen_app::Kind::Torrent(_) => {
+                matches!(row.task.status, Status::Running | Status::Done)
+            }
+            solen_app::Kind::File(file) => {
+                matches!(
+                    row.task.status,
+                    Status::Running | Status::Paused | Status::Done
+                ) && file
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "mp4"
+                                | "m4v"
+                                | "mkv"
+                                | "webm"
+                                | "mov"
+                                | "ts"
+                                | "m2ts"
+                                | "avi"
+                                | "flv"
+                                | "mp3"
+                                | "m4a"
+                                | "flac"
+                        )
+                    })
+            }
+            _ => false,
+        };
+        if !supported {
+            return None;
+        }
+        let id = row.task.id;
+        let feedback = self
+            .stream_feedback
+            .as_ref()
+            .filter(|(tid, _)| *tid == id)
+            .map(|(_, res)| match res {
+                Ok(url) => widgets::note(
+                    tr_format!(
+                        "本机流地址已复制：{url}",
+                        "本機串流位址已複製：{url}",
+                        "Local stream URL copied · {url}"
+                    ),
+                    false,
+                )
+                .into_any_element(),
+                Err(msg) => widgets::error_text(msg.clone()).into_any_element(),
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(widgets::caption(tr!(
+                    "边下边播",
+                    "邊下邊播",
+                    "Stream while downloading"
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(
+                                "stream-open",
+                                tr!("边下边播", "邊下邊播", "Stream now"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_stream_url(id, true, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(
+                                "stream-copy",
+                                tr!("复制本机流地址", "複製本機串流位址", "Copy stream URL"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_stream_url(id, false, cx);
+                                },
+                            )),
+                        ),
+                )
+                .children(feedback),
+        )
+    }
+
+    fn open_stream_url(&mut self, id: TaskId, launch_player: bool, cx: &mut Context<Self>) {
+        match self.tasks.read(cx).service().stream_url(id, None) {
+            Ok(target) => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(target.url.clone()));
+                if launch_player {
+                    cx.open_url(&target.url);
+                }
+                self.stream_feedback = Some((id, Ok(target.url)));
+            }
+            Err(error) => {
+                self.stream_feedback = Some((id, Err(crate::i18n::error(&error))));
+            }
+        }
         cx.notify();
     }
 

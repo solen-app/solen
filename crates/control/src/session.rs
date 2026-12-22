@@ -459,6 +459,15 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             let task = handle.set_torrent_options(TaskId(id), sequential, prioritize_first_last)?;
             Done::Now(json!({ "task": wire::task(&task) }))
         }
+        Call::StreamUrl(call::StreamUrl { id, file_index }) => {
+            let target = handle.stream_url(TaskId(id), file_index)?;
+            Done::Now(json!({
+                "url": target.url,
+                "mime": target.mime,
+                "totalBytes": target.total_bytes,
+                "filename": target.filename,
+            }))
+        }
         Call::CheckNetwork => {
             let lang = effective_language(handle);
             let task = handle.check_network();

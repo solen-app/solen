@@ -210,6 +210,8 @@ pub struct Shell {
     torrent_files: Option<skeleton::TorrentFilesPanel>,
     /// BT 选项（顺序下载 / 首尾块优先）切换报错
     torrent_options_error: Option<(TaskId, String)>,
+    /// 本地 HTTP Range 边下边播最近生成的流地址或报错
+    stream_feedback: Option<(TaskId, Result<String, String>)>,
     /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
     reannounce_at: HashMap<TaskId, Instant>,
     reannounce_error: Option<(TaskId, String)>,
@@ -385,6 +387,7 @@ impl Shell {
             diagnosis: None,
             torrent_files: None,
             torrent_options_error: None,
+            stream_feedback: None,
             reannounce_at: HashMap::new(),
             reannounce_error: None,
             _reannounce_tick: None,

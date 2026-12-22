@@ -34,6 +34,7 @@ mod settings;
 mod socks;
 pub mod special_link;
 mod store;
+mod stream;
 mod task;
 mod torrent;
 mod update;
@@ -115,6 +116,7 @@ pub use settings::{
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;
 pub use store::Store;
+pub use stream::StreamTarget;
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
     Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary, OutputKind, OutputSpec, PageAsk,

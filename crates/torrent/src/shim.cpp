@@ -628,6 +628,62 @@ void Session::set_prioritize_first_last(rust::Str id, bool enabled) const {
 	apply_first_last(handle(id), enabled);
 }
 
+FilePieceSpan Session::file_piece_span(rust::Str id, std::int32_t file_index) const {
+	lt::torrent_handle const h = handle(id);
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	if (!info) throw std::invalid_argument("还没有种子信息");
+	lt::file_storage const& layout = info->layout();
+	if (file_index < 0 || file_index >= layout.num_files() || layout.pad_file_at(lt::file_index_t(file_index))) {
+		throw std::invalid_argument("没有这个文件：" + std::to_string(file_index));
+	}
+	lt::file_index_t const idx(file_index);
+	FilePieceSpan out;
+	out.piece_length = layout.piece_length();
+	out.file_offset = layout.file_offset(idx);
+	out.file_size = layout.file_size(idx);
+	out.first_piece = static_cast<std::int32_t>(layout.piece_index_at_file(idx));
+	out.last_piece = static_cast<std::int32_t>(layout.last_piece_index_at_file(idx));
+	out.path = text_of(layout.file_path(idx));
+	return out;
+}
+
+bool Session::have_piece(rust::Str id, std::int32_t piece) const {
+	if (piece < 0) return false;
+	return handle(id).have_piece(lt::piece_index_t(piece));
+}
+
+void Session::prioritize_range(
+	rust::Str id, std::int32_t file_index, std::int64_t byte_offset, std::int64_t byte_len) const {
+	if (byte_offset < 0 || byte_len <= 0) return;
+	lt::torrent_handle const h = handle(id);
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	if (!info) return;
+	lt::file_storage const& layout = info->layout();
+	if (file_index < 0 || file_index >= layout.num_files() || layout.pad_file_at(lt::file_index_t(file_index))) {
+		return;
+	}
+	lt::file_index_t const idx(file_index);
+	std::int64_t const size = layout.file_size(idx);
+	if (size <= 0 || byte_offset >= size) return;
+	std::int64_t const piece_len = layout.piece_length();
+	if (piece_len <= 0) return;
+	std::int64_t const abs_start = layout.file_offset(idx) + byte_offset;
+	std::int64_t const clamped_len = std::min(byte_len, size - byte_offset);
+	std::int64_t const abs_end = abs_start + clamped_len - 1;
+	int const num_pieces = layout.num_pieces();
+	int const start_piece = static_cast<int>(abs_start / piece_len);
+	int const end_piece = std::min(num_pieces - 1, static_cast<int>(abs_end / piece_len));
+	// 对当前读取窗口设置递增时间紧迫度 deadline（最多 32 块），触发 libtorrent time-critical 优先拉取
+	int const limit = std::min(end_piece, start_piece + 31);
+	for (int p = start_piece; p <= limit; ++p) {
+		lt::piece_index_t const pi(p);
+		if (h.have_piece(pi)) continue;
+		if (h.piece_priority(pi) == lt::dont_download) continue;
+		int const deadline_ms = (p - start_piece) * 100;
+		h.set_piece_deadline(pi, deadline_ms);
+	}
+}
+
 bool Session::added_tracker(std::string const& id, std::string const& url) const {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	auto found = m_added_trackers.find(id);

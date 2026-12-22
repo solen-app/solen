@@ -831,7 +831,9 @@ struct Shared {
     /// （`Shared::finish_flow`）才让出，宿主那边开着的网页不会多出一个
     retired: Mutex<HashMap<u64, pages::Seat>>,
     /// BT 引擎，第一次用到时建会话
-    bt: Bt,
+    bt: Arc<Bt>,
+    /// 本机 HTTP Range 边下边播服务（按需懒启动，仅绑定 127.0.0.1 + 单任务随机令牌）
+    stream: crate::stream::StreamServer,
     /// 取公共 tracker 列表的任务（BT 会话建起时开始，取到为止）；关闭时取消
     public_fetch: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 定期持久化 BT DHT 状态（及首次随机端口）的后台任务；关闭时取消
@@ -1103,7 +1105,7 @@ impl Service {
             offers: Mutex::new(HashMap::new()),
             pages: pages::Pages::new(usize::from(settings.web_pages)),
             retired: Mutex::new(HashMap::new()),
-            bt: Bt::new(
+            bt: Arc::new(Bt::new(
                 network,
                 settings.upload_limit,
                 settings.torrent_proxy.clone(),
@@ -1111,7 +1113,8 @@ impl Service {
                 settings.dht_bootstrap_nodes.clone(),
                 probe_dir,
                 public_cache,
-            ),
+            )),
+            stream: crate::stream::StreamServer::new(),
             public_fetch: Mutex::new(None),
             dht_save: Mutex::new(None),
             plugin_startup: Mutex::new(None),
@@ -1299,6 +1302,7 @@ impl Service {
         lock(&self.shared.unconfirmed_sources).clear();
         lock(&self.shared.verified_file_resumes).clear();
         lock(&self.shared.redownload_presets).clear();
+        self.shared.stream.close();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
                 .shared
@@ -2152,6 +2156,146 @@ impl Handle {
         Ok(task)
     }
 
+    /// 为顺序 BT 视频或直链大视频签发本机 HTTP Range 边下边播地址（仅绑 `127.0.0.1` + 单任务随机令牌）。
+    /// 对 BT 任务会自动开启顺序下载与首尾块优先，保证首帧快速就绪。
+    pub fn stream_url(
+        &self,
+        id: TaskId,
+        file_index: Option<i32>,
+    ) -> Result<crate::StreamTarget, Error> {
+        let _entered = self.runtime().enter();
+        let (task, settings_proxy, resume) = {
+            let mut store = lock(&self.shared.store);
+            let tx = store.transaction()?;
+            let mut task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+            if let Some(ending) = lock(&self.shared.unsaved).get(&id) {
+                ending.overlay(&mut task);
+            }
+            let proxy = store::settings(&tx)?.proxy;
+            let resume = if task.spec.torrent().is_some() {
+                let stored = store::torrent_resume(&tx, id)?;
+                Some(
+                    lock(&self.shared.unsaved)
+                        .get(&id)
+                        .and_then(|ending| ending.resume.clone())
+                        .unwrap_or(stored),
+                )
+            } else {
+                None
+            };
+            (task, proxy, resume)
+        };
+        if lock(&self.shared.discarding).contains(&id) {
+            return Err(Error::Discarding(id));
+        }
+        match &task.spec.kind {
+            Kind::Torrent(spec) => {
+                // 边下边播自动确保开启顺序下载与首尾块优先
+                if !spec.sequential || !spec.prioritize_first_last {
+                    let _ = self.set_torrent_options(id, Some(true), Some(true));
+                }
+                let save_dir = torrent_folder(spec);
+                let active = lock(&self.shared.running).contains_key(&id)
+                    || lock(&self.shared.seeders).contains_key(&id);
+                if active && let Some(engine) = self.shared.bt.existing() {
+                    let files = engine.files(&spec.info_hash)?;
+                    let chosen = pick_stream_torrent_file(&files, file_index)?;
+                    let span = engine.file_piece_span(&spec.info_hash, chosen.index)?;
+                    let file_path = save_dir.join(&span.path);
+                    let total_bytes = u64::try_from(span.file_size).unwrap_or(chosen.size);
+                    let piece_length = u64::try_from(span.piece_length).unwrap_or(0);
+                    let file_offset = u64::try_from(span.file_offset).unwrap_or(0);
+                    return self.shared.stream.register(
+                        id,
+                        Some(chosen.index),
+                        &span.path,
+                        crate::stream::StreamSource::Torrent {
+                            bt: self.shared.bt.clone(),
+                            info_hash: spec.info_hash.clone(),
+                            file_index: chosen.index,
+                            file_path,
+                            total_bytes,
+                            piece_length,
+                            file_offset,
+                        },
+                    );
+                }
+                // 非运行中：仅在目标文件已完整落盘（如 Done）时提供只读 Range 流
+                let resume = resume.ok_or_else(|| Error::NotFound(id))?;
+                let info = TorrentInfo::of(&resume.data)?;
+                let chosen = pick_stream_torrent_file(&info.files, file_index)?;
+                let file_path = save_dir.join(&chosen.path);
+                let ready = std::fs::symlink_metadata(&file_path)
+                    .ok()
+                    .is_some_and(|m| m.file_type().is_file() && m.len() >= chosen.size);
+                if !ready {
+                    return Err(Error::InvalidInput(
+                        "请先开始下载该 BT 任务后再使用边下边播".to_owned(),
+                    ));
+                }
+                self.shared.stream.register(
+                    id,
+                    Some(chosen.index),
+                    &chosen.path,
+                    crate::stream::StreamSource::DirectFile {
+                        final_path: file_path,
+                        work_dir: save_dir,
+                        url: task.spec.url.clone(),
+                        headers: Vec::new(),
+                        proxy: Proxy::Direct,
+                        total_bytes: chosen.size,
+                        accepts_ranges: false,
+                    },
+                )
+            }
+            Kind::File(file) => {
+                let work_dir = task
+                    .work_dir
+                    .clone()
+                    .unwrap_or_else(|| naming::file_work_dir(&file.path));
+                let local_state = crate::file::read_local_file_state(&work_dir).ok();
+                let disk_len = std::fs::symlink_metadata(&file.path)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+                    .map(|m| m.len());
+                let total_bytes = file
+                    .expected
+                    .length
+                    .or_else(|| local_state.as_ref().and_then(|s| s.recorded_length))
+                    .or(disk_len)
+                    .ok_or_else(|| {
+                        Error::InvalidInput("文件总大小未知，暂不支持边下边播".to_owned())
+                    })?;
+                if total_bytes == 0 {
+                    return Err(Error::InvalidInput("空文件无法边下边播".to_owned()));
+                }
+                let filename = file
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("video.mp4");
+                let proxy = task.proxy.0.clone().unwrap_or(settings_proxy);
+                self.shared.stream.register(
+                    id,
+                    None,
+                    filename,
+                    crate::stream::StreamSource::DirectFile {
+                        final_path: file.path.clone(),
+                        work_dir,
+                        url: task.spec.url.clone(),
+                        headers: task.spec.headers.clone(),
+                        proxy,
+                        total_bytes,
+                        accepts_ranges: file.expected.accepts_ranges,
+                    },
+                )
+            }
+            _ => Err(Error::InvalidInput(
+                "仅 BT 任务与直链文件支持边下边播".to_owned(),
+            )),
+        }
+    }
+
     /// 手动刷新正在下载或做种的 BT 任务的节点（严格遵守 tracker `min_interval`，私有种子不触达 DHT / LSD）。
     pub fn reannounce_torrent(&self, id: TaskId) -> Result<(), Error> {
         let spec = {
@@ -2672,6 +2816,7 @@ impl Handle {
     /// 记不进存储时报那个错，做种照旧），停下后再删；等的期间又开始做种时报 [`Error::Seeding`]。返回的句柄在任何执行器
     /// 上都可等待。
     pub fn forget(&self, id: TaskId) -> JoinHandle<Result<(), Error>> {
+        self.shared.stream.revoke_task(id);
         let shared = self.shared.clone();
         let stopping = shared.stop_seeding(id);
         let _entered = self.runtime().enter();
@@ -2870,6 +3015,7 @@ impl Handle {
     /// 30 秒内做不完报 [`Error::TimedOut`]（之后再放弃从做到的地方接着做）。做完之前任务记为正在放弃，继续与移除都报
     /// [`Error::Discarding`]，再放弃一次同样报这个错误。返回的句柄在任何执行器上都可等待。
     pub fn discard(&self, id: TaskId) -> JoinHandle<Result<Vec<Leftover>, Error>> {
+        self.shared.stream.revoke_task(id);
         self.discard_in(id, &mut lock(&self.shared.store))
     }
 
@@ -6598,6 +6744,41 @@ fn torrent_draft(no_headers: bool, resume: &[u8], wanted: &[i32]) -> Result<Torr
         )));
     }
     Ok(info)
+}
+
+/// 从 BT 种子文件列表中挑选要边下边播的文件：指定了 `file_index` 时精确匹配并校验已选中；
+/// 未指定时优先挑已选中的最大音视频文件，其次挑已选中的最大非空文件。
+fn pick_stream_torrent_file(
+    files: &[crate::TorrentFile],
+    file_index: Option<i32>,
+) -> Result<&crate::TorrentFile, Error> {
+    if let Some(index) = file_index {
+        let found = files
+            .iter()
+            .find(|f| f.index == index)
+            .ok_or_else(|| Error::InvalidInput(format!("种子中不存在序号为 {index} 的文件")))?;
+        if !found.wanted {
+            return Err(Error::InvalidInput(
+                "该文件未勾选下载，无法边下边播".to_owned(),
+            ));
+        }
+        if found.size == 0 {
+            return Err(Error::InvalidInput("空文件无法边下边播".to_owned()));
+        }
+        return Ok(found);
+    }
+    let media = files
+        .iter()
+        .filter(|f| f.wanted && f.size > 0 && crate::stream::is_streamable_media(&f.path))
+        .max_by_key(|f| f.size);
+    if let Some(found) = media {
+        return Ok(found);
+    }
+    files
+        .iter()
+        .filter(|f| f.wanted && f.size > 0)
+        .max_by_key(|f| f.size)
+        .ok_or_else(|| Error::InvalidInput("没有可边下边播的已选文件".to_owned()))
 }
 
 /// BT 任务的保存目录：内容的根所在的目录。
