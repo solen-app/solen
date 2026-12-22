@@ -24,7 +24,7 @@ pub enum Step {
 
 /// 各步按先后排开，之间连线按阶段分层呈现微光引线过渡：
 /// - 已完成段：静态低亮度主色实线（`now @ 0.45`）；
-/// - 当前活跃段：从前驱节点向当前节点渐亮的单色光痕（`now @ 0.24 → 0.78`，右端 `12px` 叠加 `core @ 0.0 → 0.96`）；
+/// - 当前活跃段：从前驱节点向当前节点渐亮的单色光痕（`now @ 0.24 → 0.78`，右端 `10px` 叠加 `core @ 0.0 → 0.96`）；
 /// - 暂停段：静态低亮度中性线（`ink @ 0.28`）；
 /// - 失败/待处理段：收敛为静态警告色标示（`warn @ 0.75`）；
 /// - 未到达段：`rule`（`ink @ 0.10`）。
@@ -33,20 +33,20 @@ pub fn steps(items: impl IntoIterator<Item = (SharedString, Step)>, now: Hsla) -
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_x(px(10.))
+        .gap_x(px(6.))
         .gap_y(px(6.))
         .text_size(px(12.));
     let mut prev_step: Option<Step> = None;
     for (index, (text, step)) in items.into_iter().enumerate() {
-        if index > 0 {
-            let connector = div()
+        let connector = (index > 0).then(|| {
+            let line = div()
                 .relative()
-                .w(px(26.))
+                .w(px(18.))
                 .h(px(2.))
                 .rounded_full()
                 .overflow_hidden();
-            let connector = match (prev_step, step) {
-                (_, Step::Now) => connector
+            match (prev_step, step) {
+                (_, Step::Now) => line
                     .bg(linear_gradient(
                         90.,
                         linear_color_stop(theme::alpha(now, 0.24), 0.),
@@ -58,7 +58,7 @@ pub fn steps(items: impl IntoIterator<Item = (SharedString, Step)>, now: Hsla) -
                             .top_0()
                             .right_0()
                             .bottom_0()
-                            .w(px(12.))
+                            .w(px(10.))
                             .rounded_full()
                             .bg(linear_gradient(
                                 90.,
@@ -66,13 +66,12 @@ pub fn steps(items: impl IntoIterator<Item = (SharedString, Step)>, now: Hsla) -
                                 linear_color_stop(theme::alpha(theme::core(), 0.96), 1.),
                             )),
                     ),
-                (_, Step::Stopped) => connector.bg(theme::alpha(theme::warn(), 0.75)),
-                (_, Step::Paused) => connector.bg(theme::alpha(theme::ink(), 0.28)),
-                (Some(Step::Done), Step::Done) => connector.bg(theme::alpha(now, 0.45)),
-                _ => connector.bg(theme::rule()),
-            };
-            row = row.child(connector);
-        }
+                (_, Step::Stopped) => line.bg(theme::alpha(theme::warn(), 0.75)),
+                (_, Step::Paused) => line.bg(theme::alpha(theme::ink(), 0.28)),
+                (Some(Step::Done), Step::Done) => line.bg(theme::alpha(now, 0.45)),
+                _ => line.bg(theme::rule()),
+            }
+        });
         prev_step = Some(step);
         let (dot, color, ring, done_check) = match step {
             Step::Done => (theme::alpha(now, 0.85), theme::ink_2(), false, true),
@@ -86,7 +85,11 @@ pub fn steps(items: impl IntoIterator<Item = (SharedString, Step)>, now: Hsla) -
                 false,
             ),
         };
-        row = row.child(
+        let mut node = div().flex().items_center().gap(px(6.));
+        if let Some(line) = connector {
+            node = node.child(line);
+        }
+        node = node.child(
             div()
                 .flex()
                 .items_center()
@@ -96,6 +99,7 @@ pub fn steps(items: impl IntoIterator<Item = (SharedString, Step)>, now: Hsla) -
                 .child(marker(dot, ring, done_check))
                 .child(text),
         );
+        row = row.child(node);
     }
     row
 }

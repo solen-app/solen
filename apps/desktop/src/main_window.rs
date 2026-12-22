@@ -285,6 +285,12 @@ fn configured(settings: &Settings, cx: &mut App) {
     }
     if changed || theme::current() != settings.theme {
         theme::set(settings.theme);
+        #[cfg(target_os = "linux")]
+        if let Some((handle, _)) = find(cx) {
+            let _ = handle.update(cx, |_, window, _| {
+                solen_webview::apply_dark_window_theme(window);
+            });
+        }
         Tray::appearance_changed(&tasks, cx);
         crate::disk_access::DiskAccessGuide::appearance_changed(cx);
         cx.refresh_windows();
@@ -422,6 +428,8 @@ pub fn show(
         );
     }
     let opened = gpui_kit::open_window(options(cx), cx, |window, cx| {
+        #[cfg(target_os = "linux")]
+        solen_webview::apply_dark_window_theme(window);
         cx.new(|cx| Shell::new(tasks, &pages, updates, link, window, cx))
     });
     if let Ok((handle, shell)) = &opened {

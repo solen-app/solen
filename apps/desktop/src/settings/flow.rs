@@ -94,9 +94,9 @@ impl SettingsView {
         row(
             tr!("开始下载", "開始下載", "Start download"),
             Some(tr!(
-                "直接开始时，单文件与命中偏好的单个视频立即下载，多候选、多文件与重名时仍停下确认；选择全部先确认则所有任务下载前均先确认。",
-                "直接開始時，單一檔案與命中偏好的單部影片立即下載，多候選、多檔案與重名時仍停下確認；選擇全部先確認則所有任務下載前均先確認。",
-                "Auto-start begins single files and single videos matching preferences immediately, while multi-item or duplicate conflicts still pause. Always confirm pauses every task before downloading."
+                "默认无歧义直接开始：单文件及命中画质上限与偏好的单个视频会跳过画质与保存位置确认立即下载；多来源、多文件或重名时仍停下询问。选择全部先确认则每个任务下载前均先停下核对。",
+                "預設無歧義直接開始：單一檔案及命中畫質上限與偏好的單部影片會跳過畫質與儲存位置確認立即下載；多來源、多檔案或重名時仍停下詢問。選擇全部先確認則每個任務下載前均先停下核對。",
+                "Default auto-start begins single files and single videos matching your quality limit immediately without pausing at the quality or folder screen; multiple sources, multi-file torrents, or duplicates still pause. Choose Always confirm first to review every task before downloading."
             )),
             self.flow_choices(Line::Confirm, chips.into()),
         )

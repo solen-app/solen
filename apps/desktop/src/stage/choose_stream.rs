@@ -25,14 +25,15 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
     let current = streams.get(picks.tier);
     let start_detail = current.and_then(picked_detail);
     let tracks = current.and_then(StreamOption::tracks);
+    let is_direct_file = current.is_some_and(|s| s.file().is_some());
     let action = if picks.audio.is_some() {
         tr!("合并音画", "合併影音", "Combine tracks")
-    } else if tracks.is_some_and(|t| t.video_only()) {
+    } else if tracks.is_some_and(|t| t.video_only()) && !is_direct_file {
         tr!("仅保存画面", "僅儲存畫面", "Video only")
     } else if tracks.is_some_and(|t| t.audio_only()) {
         tr!("仅保存音频", "僅儲存音訊", "Audio only")
     } else {
-        tr!("选择此视频", "選擇此影片", "Use video")
+        tr!("选择视频", "選擇影片", "Choose video")
     };
     choose::waiting(
         Readout {
@@ -42,14 +43,19 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
                 number: streams.len().to_string(),
                 unit: Some(
                     if streams.len() == 1 {
-                        tr!("条", "條", "stream")
+                        tr!("个来源", "個來源", "source")
                     } else {
-                        tr!("条", "條", "streams")
+                        tr!("个来源", "個來源", "sources")
                     }
                     .to_owned(),
                 ),
             },
-            line: tr!("视频来源", "影片來源", "Video sources").to_owned(),
+            line: tr!(
+                "选择要下载的视频来源",
+                "選擇要下載的影片來源",
+                "Select a video source"
+            )
+            .to_owned(),
         },
         steps::waiting(row, Ask::Stream, &[tr!("下载", "下載", "Download")]),
         Some(Choosing {
@@ -60,7 +66,6 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
             .filter(|_| streams.iter().all(|s| s.probed.is_err()))
             .into_iter()
             .chain([
-                Act::FindPlugin,
                 Act::OpenPage,
                 DISCARD,
                 Act::Start {
@@ -104,11 +109,31 @@ fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> Strin
     }
     if let Some(t) = stream.tracks() {
         parts.push(match (t.video, t.audio) {
-            (Some(_), true) => tr!("有声视频", "有聲影片", "Video with audio").to_owned(),
+            (Some(_), true) => match &stream.probed {
+                Ok(StreamMedia::File(_)) => tr!("保存原片", "儲存原片", "Save original").to_owned(),
+                Ok(StreamMedia::Hls(probe)) if probe.live => {
+                    tr!("直播流", "直播串流", "Live stream").to_owned()
+                }
+                Ok(StreamMedia::Hls(probe))
+                    if probe
+                        .master
+                        .as_ref()
+                        .is_some_and(|master| master.variants.len() > 1) =>
+                {
+                    tr!("可选画质", "可選畫質", "Choose quality").to_owned()
+                }
+                _ => tr!("有声视频", "有聲影片", "Video with audio").to_owned(),
+            },
             (Some(_), false) if stream.paired_audio.is_some() => tr!(
                 "视频 + 独立音轨",
                 "影片 + 獨立音軌",
                 "Video + separate audio"
+            )
+            .to_owned(),
+            (Some(_), false) if stream.file().is_some() => tr!(
+                "保存原片 · 无声",
+                "儲存原片 · 無聲",
+                "Save original · Silent"
             )
             .to_owned(),
             (Some(_), false) => tr!("仅画面", "僅畫面", "Video only").to_owned(),
@@ -120,20 +145,47 @@ fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> Strin
         }
         parts.extend(t.duration_ms.map(time));
     } else {
-        parts.push(match &stream.probed {
-            Ok(StreamMedia::Web(web)) => web.media.title.clone(),
+        match &stream.probed {
+            Ok(StreamMedia::Web(web)) => parts.push(web.media.title.clone()),
+            Ok(StreamMedia::Hls(probe)) => {
+                if probe.live {
+                    parts.push(tr!("直播流", "直播串流", "Live stream").to_owned());
+                } else if let Some(master) = &probe.master
+                    && master.variants.len() > 1
+                {
+                    let count = master.variants.len();
+                    parts.push(tr_format!(
+                        "可选画质 · {count} 档",
+                        "可選畫質 · {count} 檔",
+                        "Choose quality · {count} options"
+                    ));
+                } else if let Some(master) = &probe.master
+                    && let [only] = master.variants.as_slice()
+                {
+                    parts.push(tr!("视频流", "影音串流", "Video stream").to_owned());
+                    parts.push(format::variant(only));
+                } else {
+                    parts.push(tr!("视频流", "影音串流", "Video stream").to_owned());
+                }
+            }
             Ok(StreamMedia::File(f)) => match f.tracks {
                 Err(solen_app::page::Inspection::Protected) => {
-                    tr!("受保护的媒体", "受保護的媒體", "Protected media")
+                    parts.push(tr!("受保护的媒体", "受保護的媒體", "Protected media").to_owned())
                 }
-                Err(solen_app::page::Inspection::Unavailable) => {
-                    tr!("无法读取轨道", "無法讀取軌道", "Tracks unavailable")
+                _ => {
+                    parts.push(tr!("保存原片", "儲存原片", "Save original").to_owned());
+                    parts.push(file_format_tag(f));
+                    if let Some(len) = f.length {
+                        parts.push(format::bytes(len));
+                    }
                 }
-                _ => tr!("轨道未知", "軌道未知", "Unknown tracks"),
+            },
+            Err(_) => {
+                parts.push(stream.label.clone().unwrap_or_else(|| {
+                    tr!("无法解析的来源", "無法解析的來源", "Unreadable source").to_owned()
+                }));
             }
-            .to_owned(),
-            _ => stream.label.clone().unwrap_or_else(|| short(&stream.url)),
-        });
+        }
     }
     parts.join(" · ")
 }
@@ -230,7 +282,7 @@ fn describe_stream(stream: &StreamOption) -> String {
             _ => reason.clone(),
         }),
     }
-    if stream.file().is_some() {
+    if stream.file().is_some() || matches!(stream.probed, Ok(StreamMedia::Hls(_)) | Err(_)) {
         parts.push(short(&stream.url));
     }
     parts.join(" · ")
@@ -283,11 +335,7 @@ fn web_quality(web: &solen_app::Resolved) -> Option<String> {
 }
 
 fn quality_count(tiers: usize) -> String {
-    tr_format!(
-        "{tiers} 档清晰度",
-        "{tiers} 檔解析度",
-        "Quality options · {tiers}"
-    )
+    tr_format!("{tiers} 档画质", "{tiers} 檔畫質", "{tiers} options")
 }
 
 /// 一条流右侧的格式标签（如 `HLS`、`MP4`、`WebM`）。

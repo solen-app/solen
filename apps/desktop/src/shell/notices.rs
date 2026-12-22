@@ -14,11 +14,12 @@ use crate::widgets::{Button, Kind};
 const SHOWN: usize = 4;
 
 impl Shell {
-    /// `width` 为列表一栏的宽。
+    /// `width` 为列表一栏的宽；`standby` 为待命页无任务时抬高底距，避免遮挡底栏状态信息。
     pub(super) fn render_notices(
         &self,
         tasks: &Tasks,
         width: f32,
+        standby: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let quitting = (tasks.quit() == Quit::Waiting).then(|| {
@@ -75,12 +76,13 @@ impl Shell {
                 } else {
                     theme::alpha(theme::warn(), 0.35)
                 };
+                let text = notice.display_text(self.home.as_deref());
                 match notice.action {
                     Some(NoticeAction::OpenDownloadSettings) => ui::card(border)
                         .flex()
                         .flex_col()
                         .gap(px(10.))
-                        .child(SharedString::from(notice.text.clone()))
+                        .child(SharedString::from(text))
                         .child(
                             div()
                                 .flex()
@@ -119,12 +121,7 @@ impl Shell {
                         .flex()
                         .items_start()
                         .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(SharedString::from(notice.text.clone())),
-                        )
+                        .child(div().flex_1().min_w_0().child(SharedString::from(text)))
                         .child(
                             Button::new(("dismiss", id), tr!("关闭", "關閉", "Close"), Kind::Text)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -135,9 +132,10 @@ impl Shell {
                 }
             })
             .collect();
+        let bottom_offset = if standby { 62. } else { PAD };
         div()
             .absolute()
-            .bottom(px(PAD))
+            .bottom(px(bottom_offset))
             .left(px(COLUMN_LEFT))
             .w(px(width))
             .flex()

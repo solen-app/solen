@@ -465,20 +465,13 @@ impl Shell {
             Ok(true) => cx.notify(),
             Ok(false) => {}
             Err(backdrop::Stopped { reason, software }) => {
-                let message = if software {
-                    tr_format!(
-                        "检测到软件渲染（{reason}），已切换为纯色背景",
-                        "檢測到軟體渲染（{reason}），已切換為純色背景",
-                        "Software rendering detected ({reason}). Using a solid background."
-                    )
+                if software {
+                    self.tasks
+                        .update(cx, |tasks, cx| tasks.tell_software_rendering(reason, cx));
                 } else {
-                    tr_format!(
-                        "动态背景无法启用，已改用纯色背景：{reason}",
-                        "動態背景無法啟用，已改用純色背景：{reason}",
-                        "Dynamic background unavailable. Using a solid background. {reason}"
-                    )
-                };
-                self.tell(message, cx);
+                    self.tasks
+                        .update(cx, |tasks, cx| tasks.tell_backdrop_unavailable(reason, cx));
+                }
                 cx.notify();
                 return;
             }
@@ -1910,6 +1903,7 @@ impl Render for Shell {
         let popover = self.render_popover(column, layout, cx);
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
+        let standby_empty = tasks.rows().is_empty() && tasks.batches().is_empty();
         widgets::typeset(div())
             .key_context(self.key_context())
             .track_focus(&self.focus)
@@ -1939,7 +1933,7 @@ impl Render for Shell {
             .children(stage)
             .children(single_multi_bar)
             .children(popover)
-            .child(self.render_notices(tasks, column, cx))
+            .child(self.render_notices(tasks, column, standby_empty, cx))
             .children(self.bulk_panel(width, height, cx))
             .children(self.render_question(width, height, cx))
     }

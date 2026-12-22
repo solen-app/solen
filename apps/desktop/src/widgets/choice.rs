@@ -1,9 +1,9 @@
 //! 「选中」的画法与选项。
 
 use gpui_kit::{
-    App, ClickEvent, Div, ElementId, Hsla, InteractiveElement as _, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled, Window, div, linear_color_stop,
-    linear_gradient, px,
+    App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div,
+    linear_color_stop, linear_gradient, px,
 };
 
 use super::CONTROL_RADIUS;
@@ -31,20 +31,20 @@ pub fn lit<E: ParentElement + Styled>(element: E, toward: Toward, color: Hsla) -
         .left_0()
         .size_full()
         .rounded(px(CONTROL_RADIUS))
-        .border_color(theme::alpha(color, 0.75));
+        .border_color(theme::alpha(color, 0.85));
     let edge = match toward {
-        Toward::Left => edge.border_l_1(),
-        Toward::Right => edge.border_r_1(),
+        Toward::Left => edge.border_l_2(),
+        Toward::Right => edge.border_r_2(),
     };
     element
         .relative()
         .bg(linear_gradient(
             angle,
-            linear_color_stop(theme::alpha(color, 0.13), 0.),
-            linear_color_stop(theme::alpha(color, 0.03), 1.),
+            linear_color_stop(theme::alpha(color, 0.18), 0.),
+            linear_color_stop(theme::alpha(color, 0.06), 1.),
         ))
         .border_1()
-        .border_color(theme::alpha(theme::ink(), 0.07))
+        .border_color(theme::alpha(color, 0.42))
         .child(edge)
 }
 
@@ -69,7 +69,9 @@ pub fn chip(
         .on_click(on_click)
         .child(label.into());
     if selected {
-        lit(chip, toward, theme::accent()).text_color(theme::ink())
+        lit(chip, toward, theme::accent())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::ink())
     } else {
         chip.border_1()
             .border_color(theme::outline())

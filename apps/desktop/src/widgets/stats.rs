@@ -1,5 +1,6 @@
 //! 读数：一排标签与数，之间以竖线分开；速度的一格下面带最近 60 秒的折线。
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, Div, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder,
@@ -18,6 +19,10 @@ pub struct Stat {
     plain: bool,
     /// 允许文字读数自然换行而不截断（用于插件详情的安全隔离状态与英文长能力摘要）
     wrap: bool,
+    /// 单独占满一整行（用于完成页完整文件路径展示）
+    span_full: bool,
+    /// 鼠标悬停时展示的完整全文（如完整绝对路径）
+    tooltip: Option<SharedString>,
     /// 最近一段时间的速度（字节每秒，旧的在前）
     history: Option<Vec<f64>>,
     /// 单任务限速标签：Some(None) 表示不限，Some(Some(bps)) 表示已限速
@@ -33,6 +38,8 @@ impl Stat {
             unit: None,
             plain: false,
             wrap: false,
+            span_full: false,
+            tooltip: None,
             history: None,
             speed_limit: None,
         }
@@ -49,6 +56,18 @@ impl Stat {
     /// 允许文字读数自然换行，避免插件详情的长隔离说明或英文能力摘要被省略号截断。
     pub fn wrap(mut self) -> Stat {
         self.wrap = true;
+        self
+    }
+
+    /// 占满整行（独立于下方多列网格），用于长路径等需要完整展示的字段。
+    pub fn span_full(mut self) -> Stat {
+        self.span_full = true;
+        self
+    }
+
+    /// 悬停时展示完整原文。
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Stat {
+        self.tooltip = Some(text.into());
         self
     }
 
@@ -94,95 +113,162 @@ fn render_stats(
     columns: usize,
     on_limit: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
 ) -> Div {
-    let columns = columns.max(1);
     let mut on_limit = on_limit;
-    div()
-        .grid()
-        .grid_cols(columns as u16)
-        .gap_y(px(16.))
-        .children(cells.into_iter().enumerate().map(|(index, stat)| {
-            let first = index % columns == 0;
-            let limit_el = stat.speed_limit.map(|limit| {
-                let (text, active) = match limit {
-                    Some(bps) => (
-                        tr_format!("限 {}", "限 {}", "Limit {}", format::speed_limit(bps.get())),
-                        true,
-                    ),
-                    None => (
-                        tr!("限速 不限 ▾", "限速 不限 ▾", "Limit None ▾").to_owned(),
-                        false,
-                    ),
-                };
-                let el = div()
-                    .id(("stat-limit", index))
-                    .flex_none()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(5.))
-                    .text_size(px(11.))
-                    .text_color(if active {
-                        theme::accent()
-                    } else {
-                        theme::ink_3()
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
-                    .child(text);
-                if let Some(cb) = on_limit.take() {
-                    el.on_click(cb)
-                } else {
-                    el
-                }
-            });
+    let mut full_rows = Vec::new();
+    let mut grid_cells = Vec::new();
+    for cell in cells {
+        if cell.span_full {
+            full_rows.push(cell);
+        } else {
+            grid_cells.push(cell);
+        }
+    }
+    let mut container = div().flex().flex_col().gap(px(14.));
+    for (idx, stat) in full_rows.into_iter().enumerate() {
+        let val = value(
+            stat.value,
+            stat.unit,
+            stat.plain,
+            stat.wrap,
+            stat.tooltip,
+            ("stat-full-val", idx),
+        );
+        container = container.child(
             div()
                 .min_w_0()
-                .pr(px(20.))
-                .when(!first, |cell| {
-                    cell.pl(px(20.)).border_l_1().border_color(theme::rule())
-                })
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
                         .text_size(px(11.))
                         .text_color(theme::ink_3())
-                        .child(stat.label)
-                        .children(limit_el),
+                        .child(stat.label),
                 )
-                .child(value(stat.value, stat.unit, stat.plain, stat.wrap))
-                .children(stat.history.map(spark))
-        }))
+                .child(val),
+        );
+    }
+    if !grid_cells.is_empty() {
+        let grid_cols = columns.min(grid_cells.len()).max(1);
+        let grid = div()
+            .grid()
+            .grid_cols(grid_cols as u16)
+            .gap_y(px(16.))
+            .children(grid_cells.into_iter().enumerate().map(|(index, stat)| {
+                let first = index % grid_cols == 0;
+                let limit_el = stat.speed_limit.map(|limit| {
+                    let (text, active) = match limit {
+                        Some(bps) => (
+                            tr_format!(
+                                "限 {}",
+                                "限 {}",
+                                "Limit {}",
+                                format::speed_limit(bps.get())
+                            ),
+                            true,
+                        ),
+                        None => (
+                            tr!("限速 不限 ▾", "限速 不限 ▾", "Limit None ▾").to_owned(),
+                            false,
+                        ),
+                    };
+                    let el = div()
+                        .id(("stat-limit", index))
+                        .flex_none()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .text_size(px(11.))
+                        .text_color(if active {
+                            theme::accent()
+                        } else {
+                            theme::ink_3()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                        .child(text);
+                    if let Some(cb) = on_limit.take() {
+                        el.on_click(cb)
+                    } else {
+                        el
+                    }
+                });
+                div()
+                    .min_w_0()
+                    .pr(px(16.))
+                    .when(!first, |cell| {
+                        cell.pl(px(16.)).border_l_1().border_color(theme::rule())
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .text_size(px(11.))
+                            .text_color(theme::ink_3())
+                            .child(stat.label)
+                            .children(limit_el),
+                    )
+                    .child(value(
+                        stat.value,
+                        stat.unit,
+                        stat.plain,
+                        stat.wrap,
+                        stat.tooltip,
+                        ("stat-grid-val", index),
+                    ))
+                    .children(stat.history.map(spark))
+            }));
+        container = container.child(grid);
+    }
+    container
 }
 
 /// 读数：数 20 号，单位 12 号；文字 15 号，与数同高。默认放不下时截断，`wrap` 为真时允许自然换行。
-fn value(value: SharedString, unit: Option<SharedString>, plain: bool, wrap: bool) -> Div {
+fn value(
+    value: SharedString,
+    unit: Option<SharedString>,
+    plain: bool,
+    wrap: bool,
+    tooltip: Option<SharedString>,
+    id: (&'static str, usize),
+) -> Div {
     let text_el = if wrap {
-        div().min_w_0().line_height(px(20.)).child(value)
+        div().min_w_0().line_height(px(21.)).child(value)
     } else {
         div().min_w_0().truncate().child(value)
     };
+    let inner = div()
+        .id(id)
+        .min_w_0()
+        .flex()
+        .items_baseline()
+        .child(text_el)
+        .children(unit.map(|unit| {
+            div()
+                .flex_none()
+                .ml(px(4.))
+                .text_size(px(12.))
+                .text_color(theme::ink_2())
+                .child(unit)
+        }))
+        .when_some(tooltip, |el, tip| {
+            el.tooltip(move |window, cx| {
+                let tip = tip.clone();
+                Tooltip::element(move |_, _| {
+                    div()
+                        .max_w(px(460.))
+                        .text_size(px(12.))
+                        .text_color(theme::ink())
+                        .child(tip.clone())
+                })
+                .build(window, cx)
+            })
+        });
     let box_el = div()
         .mt(px(4.))
         .flex()
         .items_center()
         .text_size(px(if plain { 15. } else { 20. }))
-        .child(
-            div()
-                .min_w_0()
-                .flex()
-                .items_baseline()
-                .child(text_el)
-                .children(unit.map(|unit| {
-                    div()
-                        .flex_none()
-                        .ml(px(4.))
-                        .text_size(px(12.))
-                        .text_color(theme::ink_2())
-                        .child(unit)
-                })),
-        );
+        .child(inner);
     if wrap {
         box_el.min_h(px(26.))
     } else {
