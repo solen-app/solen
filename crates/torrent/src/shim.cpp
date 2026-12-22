@@ -884,7 +884,8 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 		} else if (auto* t = lt::alert_cast<lt::portmap_error_alert>(a)) {
 			{
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				// 映射失效（租期到了没续上、路由器重启）也报这个：按 mapping 句柄精确清零对应协议端口；未匹配时清零该传输层旧端口
+				// 映射失效（租期到了没续上、路由器重启）也报这个：按 mapping 句柄精确清零对应协议端口；
+				// 仅网关级/整体故障（mapping == -1）清零该传输层双协议旧端口，避免单协议首次失败误清另一协议已成功的映射
 				if (t->map_transport == lt::portmap_transport::upnp) {
 					if (m_network.upnp_tcp_mapping && *m_network.upnp_tcp_mapping == t->mapping) {
 						m_network.upnp_tcp_port = 0;
@@ -892,7 +893,7 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 					} else if (m_network.upnp_udp_mapping && *m_network.upnp_udp_mapping == t->mapping) {
 						m_network.upnp_udp_port = 0;
 						m_network.upnp_udp_mapping.reset();
-					} else {
+					} else if (t->mapping == lt::port_mapping_t{-1}) {
 						m_network.upnp_tcp_port = 0;
 						m_network.upnp_udp_port = 0;
 						m_network.upnp_tcp_mapping.reset();
@@ -906,7 +907,7 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 					} else if (m_network.natpmp_udp_mapping && *m_network.natpmp_udp_mapping == t->mapping) {
 						m_network.natpmp_udp_port = 0;
 						m_network.natpmp_udp_mapping.reset();
-					} else {
+					} else if (t->mapping == lt::port_mapping_t{-1}) {
 						m_network.natpmp_tcp_port = 0;
 						m_network.natpmp_udp_port = 0;
 						m_network.natpmp_tcp_mapping.reset();
