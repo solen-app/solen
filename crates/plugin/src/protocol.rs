@@ -186,6 +186,8 @@ pub enum ResolveOutput {
 pub struct Redirect {
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// 插件附带的期望文件校验值（规范化为 `sha256:<64位小写hex>` 或 `md5:<32位小写hex>`）。
+    pub expected_checksum: Option<String>,
 }
 
 /// 一个网页地址解析出的媒体资源。
@@ -213,6 +215,8 @@ pub struct Media {
     pub incomplete: bool,
     /// 解析后属于该站点可注册域名的 Cookie。
     pub cookies: Vec<Cookie>,
+    /// 插件附带的期望文件校验值（规范化为 `sha256:<64位小写hex>` 或 `md5:<32位小写hex>`）。
+    pub expected_checksum: Option<String>,
 }
 
 impl Media {
@@ -369,6 +373,40 @@ pub struct Entry {
     pub duration: Option<f64>,
     #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
     pub size: Option<u64>,
+    #[serde(default)]
+    pub expected_checksum: Option<String>,
+}
+
+/// 校验并规范化插件给出的期望哈希值：仅接受 64 位 SHA-256 或 32 位 MD5（允许带 `sha256:` / `md5:` 前缀），返回小写 `算法:十六进制`。
+pub fn normalize_expected_checksum(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let (explicit_algo, body) = if let Some(rest) = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .or_else(|| trimmed.strip_prefix("sha-256:"))
+        .or_else(|| trimmed.strip_prefix("SHA-256:"))
+    {
+        (Some("sha256"), rest.trim())
+    } else if let Some(rest) = trimmed
+        .strip_prefix("md5:")
+        .or_else(|| trimmed.strip_prefix("MD5:"))
+    {
+        (Some("md5"), rest.trim())
+    } else {
+        (None, trimmed)
+    };
+    if !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = body.to_ascii_lowercase();
+    match (explicit_algo, hex.len()) {
+        (Some("sha256") | None, 64) => Some(format!("sha256:{hex}")),
+        (Some("md5") | None, 32) => Some(format!("md5:{hex}")),
+        _ => None,
+    }
 }
 
 fn deserialize_opt_u64_lenient<'de, D: Deserializer<'de>>(
@@ -680,6 +718,8 @@ pub(crate) struct WireRedirect {
     pub url: String,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub expected_checksum: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -708,6 +748,8 @@ pub(crate) struct WireMedia {
     pub incomplete: bool,
     #[serde(default)]
     pub cookies: Vec<Cookie>,
+    #[serde(default)]
+    pub expected_checksum: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -773,6 +815,10 @@ impl WireResolveOk {
             (None, Some(redirect), None) => Ok(ResolveOutput::Redirect(Redirect {
                 url: redirect.url,
                 headers: redirect.headers.into_iter().collect(),
+                expected_checksum: redirect
+                    .expected_checksum
+                    .as_deref()
+                    .and_then(normalize_expected_checksum),
             })),
             (None, None, Some(entries)) => Ok(ResolveOutput::Entries(entries)),
             _ => Err("resolve 的 ok 须恰好包含 media、redirect、entries 之一".to_owned()),
@@ -810,6 +856,10 @@ impl WireMedia {
             warnings: self.warnings,
             incomplete: self.incomplete,
             cookies: self.cookies,
+            expected_checksum: self
+                .expected_checksum
+                .as_deref()
+                .and_then(normalize_expected_checksum),
         }
     }
 }

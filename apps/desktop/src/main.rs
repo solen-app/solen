@@ -17,6 +17,7 @@ mod format;
 mod headers;
 mod main_window;
 mod native_messaging;
+mod notifications;
 mod pages;
 mod plugin_ui;
 mod plugins;
@@ -201,6 +202,8 @@ fn main() {
     let app = application().with_assets(AppAssets);
     // 点程序坞里的图标：回到窗口（关着时重新打开）
     app.on_reopen(main_window::reopen);
+    // 拖入程序坞图标或系统协议打开的 URL / 种子文件：统一转交主窗口建单
+    app.on_open_urls(main_window::queue_external_urls);
     app.run(|cx| {
             gpui_kit::init(cx);
             i18n::set(solen_app::Language::system(), cx);

@@ -610,6 +610,8 @@ pub struct BrowseEntryItem {
     pub title: Option<String>,
     pub duration: Option<f64>,
     pub size: Option<u64>,
+    /// 插件附带的期望文件校验值（规范化为 `sha256:<hex>` 或 `md5:<hex>`）。
+    pub expected_checksum: Option<String>,
     /// 仅当 `url` 仍由发起本次 `browse` 的同一插件认领时继承本次 `account_id`，其余恒为 `None`。
     pub inherited_account_id: Option<String>,
 }

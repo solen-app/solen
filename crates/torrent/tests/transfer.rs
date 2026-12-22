@@ -916,3 +916,33 @@ fn runtime_listen_port_private_guard_and_reannounce() {
     drop(occupied_udp);
     drop(occupied_tcp);
 }
+
+/// 验证 `pread_disk_io` + 磁盘写队列/校验内存上限下，16 MiB 本地做种、下载、校验、刷盘与移除链路完整收敛。
+#[test]
+fn multi_megabyte_transfer_completes_with_bounded_disk_io() {
+    let seed_dir = scratch("bounded-io-seed");
+    let fetch_dir = scratch("bounded-io-fetch");
+    let payload_path = seed_dir.join("large.bin");
+    let payload = content(16 * 1024 * 1024, 42);
+    std::fs::write(&payload_path, &payload).unwrap();
+
+    let (seeder, id, resume) = seed(&seed_dir, &payload_path, 256 << 10);
+    let fetcher = local_session();
+    fetcher
+        .add_resume(&resume, &id, path_str(&fetch_dir), TRUSTED)
+        .unwrap();
+    fetcher
+        .connect_peer(&id, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+    wait_until(&fetcher, Duration::from_secs(60), |s| done(s, &id));
+    flushed(&fetcher, &id);
+    assert_file(&fetch_dir, "large.bin", &payload);
+
+    fetcher.remove(&id, Removal::Keep).unwrap();
+    removed(&fetcher, &id, false);
+    assert!(!fetcher.removing(&id));
+    drop(fetcher);
+    drop(seeder);
+    let _ = std::fs::remove_dir_all(&seed_dir);
+    let _ = std::fs::remove_dir_all(&fetch_dir);
+}

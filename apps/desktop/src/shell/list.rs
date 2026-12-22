@@ -251,6 +251,8 @@ pub struct TaskList {
     spinning: Option<Task<()>>,
     /// 小弧从哪一刻开始转
     spin_since: Instant,
+    /// 主窗口隐藏到托盘期间暂停列表转圈定时器，避免后台 20 Hz 无效刷新
+    suspended: bool,
     _tasks: Subscription,
 }
 
@@ -275,6 +277,7 @@ impl TaskList {
             wanted: None,
             spinning: None,
             spin_since: Instant::now(),
+            suspended: false,
             _tasks: observing,
         };
         list.sync(cx);
@@ -347,6 +350,19 @@ impl TaskList {
             cx.notify();
         } else if let Some(&only) = all.first() {
             self.select(only, By::Key, cx);
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(super) fn set_suspended(&mut self, suspended: bool, cx: &mut Context<Self>) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        if suspended {
+            self.spinning = None;
+        } else {
+            self.sync(cx);
         }
     }
 
@@ -708,7 +724,7 @@ impl TaskList {
                 });
             }
         }
-        if !spinning_needed || cx.reduce_motion() {
+        if self.suspended || !spinning_needed || cx.reduce_motion() {
             self.spinning = None;
         } else if self.spinning.is_none() {
             self.spin_since = Instant::now();
@@ -2511,6 +2527,7 @@ mod tests {
             source: BatchSource::Paste,
             phase: BatchPhase::Previewing,
             preferences: prefs.clone(),
+            explicit_prefs: solen_app::BatchPreferenceMask::default(),
             original_count: 2,
             created_at: 100,
             started_at: None,
@@ -2530,6 +2547,7 @@ mod tests {
             source: BatchSource::Paste,
             phase: BatchPhase::Active,
             preferences: prefs,
+            explicit_prefs: solen_app::BatchPreferenceMask::default(),
             original_count: 3,
             created_at: 200,
             started_at: Some(210),

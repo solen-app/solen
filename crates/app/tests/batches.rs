@@ -598,6 +598,7 @@ fn deduplication_keeps_distinct_resources_with_reused_etags_and_respects_track_o
                 max_height: None,
                 audio_only: Some(true),
                 custom_name: Some("提取音频演讲".to_owned()),
+                subfolder: None,
             },
         )
         .unwrap();
@@ -1856,5 +1857,269 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
         close_service(service);
     }
 
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 场景 D/H 综合验收：
+/// 1. `[001-012]` 地址模板展开并自动命中按站点保存的批量规则（分目录 + 序号命名），验证提交前预览、单条覆盖优先级，以及部分失败后仅重试失败项零重下成功项；
+/// 2. 携带插件 `expected_checksum` 的批量条目自动写入子任务并在下载完成后自动比对匹配。
+#[test]
+fn batch_rules_url_templates_and_expected_checksum_end_to_end() {
+    let dir = scratch("batch-rules-templates-checksum");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+
+    let ok_hits = Arc::new(AtomicUsize::new(0));
+    let fail_gate = Arc::new(AtomicBool::new(true));
+    let payload: Vec<u8> = b"solen-batch-v077-verified-payload".to_vec();
+    let payload_sha256 = format!("sha256:{}", solen_app::sha256_hex(&payload));
+
+    let ok_hits_c = ok_hits.clone();
+    let fail_gate_c = fail_gate.clone();
+    let payload_c = payload.clone();
+    let base = rt.block_on(async move {
+        let app = axum::Router::new().route(
+            "/files/{name}",
+            axum::routing::get(
+                move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let ok_hits = ok_hits_c.clone();
+                    let fail_gate = fail_gate_c.clone();
+                    let payload = payload_c.clone();
+                    async move {
+                        if (name == "item-011.bin" || name == "item-012.bin")
+                            && fail_gate.load(Ordering::SeqCst)
+                        {
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                [
+                                    (axum::http::header::CONTENT_TYPE, "text/plain"),
+                                    (axum::http::header::RETRY_AFTER, "0"),
+                                ],
+                                b"busy".to_vec(),
+                            );
+                        }
+                        if name != "item-011.bin" && name != "item-012.bin" {
+                            ok_hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            [
+                                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                                (axum::http::header::CACHE_CONTROL, "no-store"),
+                            ],
+                            payload,
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    });
+
+    let (service, _events) = open_service(&dir);
+    service
+        .configure(vec![
+            Setting::ConfirmBeforeStart(false),
+            Setting::MaxConcurrent(6),
+            Setting::Checksum(solen_app::ChecksumMode::Off),
+        ])
+        .unwrap();
+
+    // 1. 保存按站点 + 扩展名匹配的批量规则
+    let saved_rule = service
+        .save_batch_rule(solen_app::BatchRule {
+            id: solen_app::BatchRuleId(0),
+            name: "本地发布归档".to_owned(),
+            host: Some("127.0.0.1".to_owned()),
+            media_kind: None,
+            extension: Some("bin".to_owned()),
+            max_height: None,
+            web_preference: None,
+            audio_only: None,
+            subfolder: Some("Releases".to_owned()),
+            auto_categorize: Some(false),
+            naming_template: Some("{序号}-{标题}".to_owned()),
+        })
+        .unwrap();
+    assert!(saved_rule.id.0 > 0);
+    assert_eq!(service.batch_rules().unwrap().len(), 1);
+
+    // 2. 通过 `[001-012]` 地址模板一次性提交 12 条（其中 011/012 初始返回 403）
+    let template_line = format!("{base}/files/item-[001-012].bin");
+    let SubmitOutcome::Batch(batch) = rt
+        .block_on(service.submit_text(
+            &template_line,
+            Some("模板批次".to_owned()),
+            BatchSource::Paste,
+            &downloads,
+            false,
+            100,
+        ))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("地址模板展开 12 条应自动进入批量预览");
+    };
+    assert_eq!(batch.items.len(), 12);
+
+    // 对第 1 条设置单条覆盖子目录与自定义名（验证单条覆盖 > 已保存规则）
+    let first_id = batch.items[0].id;
+    service
+        .set_batch_item_override(
+            batch.id,
+            first_id,
+            BatchItemOverride {
+                max_height: None,
+                audio_only: None,
+                custom_name: Some("special-first.bin".to_owned()),
+                subfolder: Some("Pinned".to_owned()),
+            },
+        )
+        .unwrap();
+
+    // 提交前预览：验证规则命中与落盘路径
+    let plan = service.preview_batch_submission(batch.id).unwrap();
+    assert_eq!(plan.included_count, 12);
+    assert_eq!(plan.excluded_count, 0);
+    assert_eq!(plan.conflict_count, 0);
+    assert_eq!(
+        plan.items[0].final_path.as_deref(),
+        Some(downloads.join("Pinned").join("special-first.bin").as_path())
+    );
+    assert_eq!(
+        plan.items[1].matched_rule_name.as_deref(),
+        Some("本地发布归档")
+    );
+    assert!(
+        plan.items[1]
+            .final_path
+            .as_ref()
+            .unwrap()
+            .starts_with(downloads.join("Releases"))
+    );
+
+    // 启动批次：10 条独立完成，2 条因 403 失败
+    let started = rt
+        .block_on(service.start_batch(batch.id, 101))
+        .unwrap()
+        .unwrap();
+    let task_ids: Vec<TaskId> = started.items.iter().filter_map(|i| i.task_id).collect();
+    assert_eq!(task_ids.len(), 12);
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let states: Vec<Status> = task_ids
+                .iter()
+                .map(|&tid| service.task(tid).unwrap().status)
+                .collect();
+            let done_cnt = states.iter().filter(|s| matches!(s, Status::Done)).count();
+            let fail_cnt = states
+                .iter()
+                .filter(|s| matches!(s, Status::Failed(_)))
+                .count();
+            if done_cnt == 10 && fail_cnt == 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等待 10 完成 + 2 失败超时：{states:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    // 验证单条覆盖与已保存规则确实按对应子目录落盘
+    assert!(downloads.join("Pinned").join("special-first.bin").is_file());
+    assert!(downloads.join("Releases").join("02-item-002.bin").is_file());
+
+    // 放开 403 并仅重试失败项：验证已成功的 10 条不会再发起任何 HTTP 请求
+    let hits_before_retry = ok_hits.load(Ordering::SeqCst);
+    fail_gate.store(false, Ordering::SeqCst);
+    let retried = service.retry_batch_failed(batch.id, None).unwrap();
+    assert_eq!(retried, 2);
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let all_done = task_ids
+                .iter()
+                .all(|&tid| service.task(tid).unwrap().status == Status::Done);
+            if all_done {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "重试失败项超时");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+    assert_eq!(
+        ok_hits.load(Ordering::SeqCst),
+        hits_before_retry,
+        "仅重试失败项时绝不重下已完成条目"
+    );
+
+    // 3. 验证插件条目预填 expected_checksum 自动带入并在完成后自动计算比对（即使全局 checksum = Off）
+    let checksum_url = Url::parse(&format!("{base}/files/verified.bin")).unwrap();
+    let checksum_batch = service
+        .create_batch(solen_app::BatchDraft {
+            title: Some("插件校验批次".to_owned()),
+            source: BatchSource::Plugin {
+                plugin_id: "github".to_owned(),
+                source_name: "GitHub".to_owned(),
+                account_id: None,
+            },
+            entries: vec![solen_app::BatchEntryInput {
+                raw_text: checksum_url.to_string(),
+                parsed: Ok(solen_app::BatchParsedInput {
+                    prefilled_title: Some("verified.bin".to_owned()),
+                    prefilled_kind: Some(solen_app::BatchMediaKind::File),
+                    prefilled_expected_checksum: Some(payload_sha256.clone()),
+                    ..solen_app::BatchParsedInput::plain(checksum_url, vec![])
+                }),
+            }],
+            folder: downloads.clone(),
+            auto_categorize: false,
+            incognito: false,
+            created_at: 200,
+        })
+        .unwrap();
+    let started_cs = rt
+        .block_on(service.start_batch(checksum_batch.id, 201))
+        .unwrap()
+        .unwrap();
+    let cs_tid = started_cs.items[0].task_id.unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let task = service.task(cs_tid).unwrap();
+            if task.status == Status::Done && task.checksums.sha256.is_some() {
+                assert_eq!(
+                    task.expected_checksum.as_deref(),
+                    Some(payload_sha256.as_str())
+                );
+                assert_eq!(
+                    solen_app::compare_checksum(&task.checksums, &payload_sha256),
+                    solen_app::ChecksumMatch::Matched(solen_app::ChecksumAlgorithm::Sha256)
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等待自动 SHA-256 校验超时：{:?}",
+                task.status
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    service.delete_batch_rule(saved_rule.id).unwrap();
+    assert!(service.batch_rules().unwrap().is_empty());
+
+    close_service(service);
     std::fs::remove_dir_all(dir).unwrap();
 }

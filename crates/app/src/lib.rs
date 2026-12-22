@@ -3,6 +3,7 @@
 
 mod actions;
 pub mod batch;
+pub mod batch_rules;
 mod batch_store;
 pub mod browser;
 mod category;
@@ -45,14 +46,20 @@ pub use batch::{
     MergedBasis, RawContentId, SuspectedBasis, apply_naming_template, magnet_info_hash,
     preview_first_file_name, strong_origin_etag,
 };
+pub use batch_rules::{
+    BatchExcludeReason, BatchPathConflict, BatchPreferenceMask, BatchPreviewEntry, BatchRule,
+    BatchRuleId, BatchSubmissionPreview, EffectiveItemConfig, item_effective_extension,
+    match_best_rule, preview_batch_submission, resolve_item_effective, scan_existing_disk_keys,
+    validate_relative_subfolder,
+};
 pub use browser::{
     BrowserConnection, BrowserKind, BrowserRegistration, BrowserSettings, BrowserStatus,
-    BrowserSubmission, CHROMIUM_EXTENSION_ID, DEFAULT_MIN_SIZE_BYTES, ExtensionCookieItem,
-    ExtensionCookieQuery, ExtensionCookieResult, ExtensionCookieState, FIREFOX_EXTENSION_ID,
-    MIN_EXTENSION_VERSION, NATIVE_HOST_NAME, RegistrationIssue, cookie_auth_site_label,
-    extension_site_matches_url, filter_extension_cookies_for_url, normalize_excluded_sites,
-    normalize_extensions, parse_browser_extensions, parse_site_host,
-    validate_and_convert_extension_cookies,
+    BrowserSubmission, CHROME_WEB_STORE_EXTENSION_ID, CHROMIUM_EXTENSION_ID,
+    DEFAULT_MIN_SIZE_BYTES, EDGE_ADDONS_EXTENSION_ID, ExtensionCookieItem, ExtensionCookieQuery,
+    ExtensionCookieResult, ExtensionCookieState, FIREFOX_EXTENSION_ID, MIN_EXTENSION_VERSION,
+    NATIVE_HOST_NAME, RegistrationIssue, cookie_auth_site_label, extension_site_matches_url,
+    filter_extension_cookies_for_url, normalize_excluded_sites, normalize_extensions,
+    parse_browser_extensions, parse_site_host, validate_and_convert_extension_cookies,
 };
 pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
 pub use checksum::{

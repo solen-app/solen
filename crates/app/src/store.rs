@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 29] = [
+const MIGRATIONS: [Migration; 31] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -60,7 +60,18 @@ const MIGRATIONS: [Migration; 29] = [
     add_private_headers,
     add_page_tracks,
     add_hls_mkv_subtitles_and_media_summary,
+    crate::batch_store::migrate_v30,
+    add_system_notifications,
 ];
+
+/// 第 31 版：设置新增后台系统原生通知开关（默认开启 1）。
+fn add_system_notifications(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN system_notifications INTEGER NOT NULL DEFAULT 1
+            CHECK (system_notifications IN (0, 1));",
+    )?;
+    Ok(())
+}
 
 /// 第 29 版：支持 HLS / DASH 输出 MKV 容器、单条基础字幕交付方式与完成详情页媒体轨道明细（含关联外挂字幕路径）。
 fn add_hls_mkv_subtitles_and_media_summary(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -4604,13 +4615,14 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         max_height: Option<u32>,
         browser_settings: Option<String>,
         clipboard_monitor: bool,
+        system_notifications: bool,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                 torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
-                clipboard_monitor
+                clipboard_monitor, system_notifications
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -4641,6 +4653,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 max_height: row.get(23)?,
                 browser_settings: row.get(24)?,
                 clipboard_monitor: row.get(25)?,
+                system_notifications: row.get(26)?,
             })
         },
     )?;
@@ -4671,6 +4684,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         max_height,
         browser_settings,
         clipboard_monitor,
+        system_notifications,
     } = row;
     let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
@@ -4764,6 +4778,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         checksum: ChecksumMode::parse(&checksum)
             .ok_or_else(|| Error::Corrupt("设置里的完成后校验".to_owned()))?,
         clipboard_monitor,
+        system_notifications,
         browser: match browser_settings {
             None => BrowserSettings::default(),
             Some(text) => serde_json::from_str::<BrowserSettings>(&text)
@@ -4838,6 +4853,15 @@ pub fn set_checksum(tx: &Transaction<'_>, mode: ChecksumMode) -> Result<(), Erro
 pub fn set_clipboard_monitor(tx: &Transaction<'_>, enabled: bool) -> Result<(), Error> {
     tx.execute(
         "UPDATE settings SET clipboard_monitor = ?1 WHERE id = 1",
+        params![enabled],
+    )?;
+    Ok(())
+}
+
+/// 记下是否启用后台系统原生通知。
+pub fn set_system_notifications(tx: &Transaction<'_>, enabled: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET system_notifications = ?1 WHERE id = 1",
         params![enabled],
     )?;
     Ok(())

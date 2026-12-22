@@ -1213,6 +1213,7 @@ async fn handle_download_batch_request(
                 prefilled_resolution,
                 prefilled_media: None,
                 prefilled_kind,
+                prefilled_expected_checksum: None,
             }),
         });
     }

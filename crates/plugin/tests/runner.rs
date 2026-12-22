@@ -1433,3 +1433,130 @@ if __name__ == "__main__":
     );
     bad_runner.stop_workers().await;
 }
+
+/// 验证无状态插件的 `idle` 与 `quick` 常驻子进程会在空闲超时后自动退出，回收后下一次请求透明重建新进程。
+#[tokio::test(flavor = "multi_thread")]
+async fn stateless_idle_and_quick_workers_reap_after_timeout() {
+    let dir = test_dir("stateless-idle-reap");
+    let plugin_dir = dir.join("plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1,
+            "id": "reap-test",
+            "name": "Reap Test",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "claim"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["reap.test"], "ask": true }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("main.py"),
+        r#"import os
+from solen_plugin import Plugin
+
+plugin = Plugin("reap-test", "1.0.0")
+
+@plugin.on("resolve")
+def resolve(_ctx, _req):
+    return {
+        "media": {
+            "id": str(os.getpid()),
+            "title": str(os.getpid()),
+            "formats": [{
+                "id": "f1",
+                "url": "https://reap.test/video.mp4",
+                "protocol": "http",
+                "ext": "mp4",
+                "video": "avc1",
+                "audio": "mp4a",
+            }],
+        }
+    }
+
+@plugin.on("claim")
+def claim(ctx, _req):
+    with open(os.path.join(ctx.data_dir, "quick_pids.txt"), "a", encoding="utf-8") as f:
+        f.write(f"{os.getpid()}\n")
+    return {"claim": "claim"}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+
+    let runner = make_runner(
+        &plugin_dir,
+        &dir.join("work"),
+        None,
+        Duration::from_secs(15),
+    )
+    .with_stateless_idle_timeout(Duration::from_millis(300));
+    let cancel = CancellationToken::new();
+    let url = Url::parse("https://reap.test/v/1").unwrap();
+
+    let resolve_pid = |out: ResolveOutput| match out {
+        ResolveOutput::Media(m) => m.id,
+        other => panic!("预期 Media：{other:?}"),
+    };
+
+    let pid_r1 = resolve_pid(
+        runner
+            .resolve(&ResolveRequest::new(url.clone()), None, &cancel)
+            .await
+            .unwrap(),
+    );
+    let pid_r2 = resolve_pid(
+        runner
+            .resolve(&ResolveRequest::new(url.clone()), None, &cancel)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pid_r1, pid_r2, "空闲超时前应复用同一个 resolve 子进程");
+
+    let _ = runner.claim(&url, &cancel).await.unwrap();
+    let _ = runner.claim(&url, &cancel).await.unwrap();
+    let quick_log = dir.join("work/data/quick_pids.txt");
+    let before_pids: Vec<String> = std::fs::read_to_string(&quick_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(before_pids.len(), 2);
+    assert_eq!(
+        before_pids[0], before_pids[1],
+        "空闲超时前应复用同一个 quick 子进程"
+    );
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    let pid_r3 = resolve_pid(
+        runner
+            .resolve(&ResolveRequest::new(url.clone()), None, &cancel)
+            .await
+            .unwrap(),
+    );
+    assert_ne!(
+        pid_r1, pid_r3,
+        "超过空闲超时后旧 resolve 子进程应被自动回收"
+    );
+
+    let _ = runner.claim(&url, &cancel).await.unwrap();
+    let after_pids: Vec<String> = std::fs::read_to_string(&quick_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(after_pids.len(), 3);
+    assert_ne!(
+        after_pids[0], after_pids[2],
+        "超过空闲超时后旧 quick 子进程应被自动回收"
+    );
+
+    runner.stop_workers().await;
+}

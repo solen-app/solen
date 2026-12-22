@@ -16,9 +16,22 @@ use crate::Error;
 /// Native Messaging 宿主名（Chrome / Edge / Firefox 共用，三端一致）。
 pub const NATIVE_HOST_NAME: &str = "org.solenapp.solen";
 
-/// 随仓库发布的 Chromium（Chrome / Edge）固定扩展 ID（由 `extensions/browser/src/manifest.chromium.json`
-/// 中的确定性 RSA 公钥计算得出，32 位 `a`–`p` 字符）。
+/// Chromium（Chrome / Edge）固定扩展 ID（与独立仓库 `solen-app/extension/contract.json`
+/// 及确定性 RSA 公钥保持一致，32 位 `a`–`p` 字符）。
 pub const CHROMIUM_EXTENSION_ID: &str = "pmollacndcnpihhfnhlmakahlehhinhg";
+
+/// Chrome 应用商店分配的正式上架扩展 ID（商店包要求移除 `manifest.json` 的 `key` 字段）。
+pub const CHROME_WEB_STORE_EXTENSION_ID: &str = "coiiepkdgdmgpcjhcnlicfaankpkonli";
+
+/// Microsoft Edge 加载项商店分配的正式上架扩展 CRX ID。
+pub const EDGE_ADDONS_EXTENSION_ID: &str = "ohlknknbajjhbgeinagempjhnpmbpblb";
+
+/// 桌面端内置允许通过 Native Messaging 连接的全部 Chromium 扩展 ID。
+pub const BUILTIN_CHROMIUM_EXTENSION_IDS: [&str; 3] = [
+    CHROMIUM_EXTENSION_ID,
+    CHROME_WEB_STORE_EXTENSION_ID,
+    EDGE_ADDONS_EXTENSION_ID,
+];
 
 /// Firefox 扩展固定 ID（`browser_specific_settings.gecko.id`）。
 pub const FIREFOX_EXTENSION_ID: &str = "browser-extension@solenapp.org";
@@ -775,10 +788,12 @@ pub struct BrowserSubmission {
     pub auto_categorize: bool,
 }
 
-/// 浏览器扩展 Native Messaging 允许的 Chromium 扩展 ID 列表（固定开发 ID + 额外商店 ID）。
+/// 浏览器扩展 Native Messaging 允许的 Chromium 扩展 ID 列表（内置离线/商店 ID + 额外商店 ID）。
 pub fn allowed_chromium_origins(extra_ids: &[&str]) -> Vec<String> {
-    let mut origins = Vec::with_capacity(1 + extra_ids.len());
-    origins.push(format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/"));
+    let mut origins = Vec::with_capacity(BUILTIN_CHROMIUM_EXTENSION_IDS.len() + extra_ids.len());
+    for id in BUILTIN_CHROMIUM_EXTENSION_IDS {
+        origins.push(format!("chrome-extension://{id}/"));
+    }
     for id in extra_ids {
         let id = id.trim();
         if is_valid_chromium_extension_id(id) {
@@ -851,13 +866,15 @@ pub fn validate_native_manifest_json(
         return BrowserRegistration::NotRegistered(RegistrationIssue::InvalidManifest);
     };
     let id_ok = if browser.is_chromium() {
-        let expected_origin = format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/");
         parsed
             .get("allowed_origins")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|arr| {
-                arr.iter()
-                    .any(|item| item.as_str() == Some(expected_origin.as_str()))
+                BUILTIN_CHROMIUM_EXTENSION_IDS.iter().all(|id| {
+                    let expected_origin = format!("chrome-extension://{id}/");
+                    arr.iter()
+                        .any(|item| item.as_str() == Some(expected_origin.as_str()))
+                })
             })
     } else {
         parsed
@@ -1407,6 +1424,31 @@ mod tests {
         fs::write(&other_exe, b"old").unwrap();
 
         assert!(is_valid_chromium_extension_id(CHROMIUM_EXTENSION_ID));
+        assert!(is_valid_chromium_extension_id(
+            CHROME_WEB_STORE_EXTENSION_ID
+        ));
+        assert!(is_valid_chromium_extension_id(EDGE_ADDONS_EXTENSION_ID));
+        let chromium_origins = allowed_chromium_origins(&[]);
+        assert!(chromium_origins.contains(&format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/")));
+        assert!(chromium_origins.contains(&format!(
+            "chrome-extension://{CHROME_WEB_STORE_EXTENSION_ID}/"
+        )));
+        assert!(
+            chromium_origins.contains(&format!("chrome-extension://{EDGE_ADDONS_EXTENSION_ID}/"))
+        );
+        // 缺少正式商店 ID 的旧清单须判为 InvalidManifest 以触发启动自动更新注册
+        let legacy_manifest = serde_json::json!({
+            "name": NATIVE_HOST_NAME,
+            "description": "Legacy",
+            "path": exe.to_str().unwrap(),
+            "type": "stdio",
+            "allowed_origins": [format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/")],
+        })
+        .to_string();
+        assert_eq!(
+            validate_native_manifest_json(BrowserKind::Chrome, &legacy_manifest, &exe),
+            BrowserRegistration::NotRegistered(RegistrationIssue::InvalidManifest)
+        );
         for macos in [true, false] {
             for browser in BrowserKind::ALL {
                 assert_eq!(

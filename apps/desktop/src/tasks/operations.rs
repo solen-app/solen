@@ -264,6 +264,39 @@ impl Tasks {
         cx.notify();
     }
 
+    pub fn batch_rules(&self) -> Vec<solen_app::BatchRule> {
+        self.service.batch_rules().unwrap_or_default()
+    }
+
+    pub fn save_batch_rule(&mut self, rule: solen_app::BatchRule, cx: &mut Context<Self>) {
+        match self.service.save_batch_rule(rule) {
+            Ok(saved) => {
+                self.add_notice(tr_format!(
+                    "已保存批量规则「{}」",
+                    "已儲存批次規則「{}」",
+                    "Saved batch rule \"{}\"",
+                    saved.name
+                ));
+            }
+            Err(error) => {
+                self.add_notice(tr_format!(
+                    "保存批量规则失败：{}",
+                    "儲存批次規則失敗：{}",
+                    "Could not save batch rule. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn preview_batch_submission(
+        &self,
+        id: BatchId,
+    ) -> Option<solen_app::BatchSubmissionPreview> {
+        self.service.preview_batch_submission(id).ok()
+    }
+
     pub fn set_batch_preferences(
         &mut self,
         id: BatchId,

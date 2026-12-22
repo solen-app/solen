@@ -543,6 +543,7 @@ fn incognito_batch_probes_and_downloads_with_ephemeral_headers_and_zero_sqlite_l
                     prefilled_resolution: None,
                     prefilled_media: None,
                     prefilled_kind: Some(solen_app::BatchMediaKind::File),
+                    prefilled_expected_checksum: None,
                 }),
             },
             solen_app::BatchEntryInput {
@@ -560,6 +561,7 @@ fn incognito_batch_probes_and_downloads_with_ephemeral_headers_and_zero_sqlite_l
                     prefilled_resolution: None,
                     prefilled_media: None,
                     prefilled_kind: Some(solen_app::BatchMediaKind::File),
+                    prefilled_expected_checksum: None,
                 }),
             },
         ],

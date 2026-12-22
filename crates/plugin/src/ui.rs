@@ -1803,6 +1803,13 @@ fn validate_browse_entries(entries: &[Entry]) -> Result<(), String> {
         {
             return Err(format!("entries[{idx}].title 不能全空白或包含控制字符"));
         }
+        if let Some(checksum) = &entry.expected_checksum
+            && crate::protocol::normalize_expected_checksum(checksum).is_none()
+        {
+            return Err(format!(
+                "entries[{idx}].expected_checksum 须为合法的 sha256 或 md5 十六进制校验值"
+            ));
+        }
     }
     Ok(())
 }

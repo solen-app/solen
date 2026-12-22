@@ -946,8 +946,10 @@ impl Tasks {
                     }
                 };
                 let alive = this.update(cx, |this, cx| {
-                    this.free_space = Some(value);
-                    cx.notify();
+                    if this.free_space.as_ref() != Some(&value) {
+                        this.free_space = Some(value);
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -1277,6 +1279,20 @@ impl Tasks {
         Ok(())
     }
 
+    /// 开关后台系统原生通知（默认开启）。
+    pub fn set_system_notifications(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_system_notifications(enabled)
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.system_notifications = enabled;
+        cx.notify();
+        Ok(())
+    }
+
     /// 为指定任务记一条信号。
     pub fn push_signal(
         &mut self,
@@ -1327,11 +1343,16 @@ impl Tasks {
     }
 
     fn add_notice_with_action(&mut self, text: String, action: Option<NoticeAction>) {
+        const MAX_NOTICES: usize = 100;
         self.notices.push(Notice {
             id: self.next_notice,
             text,
             action,
         });
+        if self.notices.len() > MAX_NOTICES {
+            let excess = self.notices.len() - MAX_NOTICES;
+            self.notices.drain(..excess);
+        }
         self.next_notice += 1;
     }
 

@@ -40,6 +40,7 @@ pub enum Setting {
     OnDuplicate(DuplicatePolicy),
     Checksum(ChecksumMode),
     ClipboardMonitor(bool),
+    SystemNotifications(bool),
     Browser(BrowserSettings),
 }
 
@@ -105,6 +106,7 @@ impl Setting {
             Setting::OnDuplicate(policy) => store::set_on_duplicate(tx, *policy),
             Setting::Checksum(mode) => store::set_checksum(tx, *mode),
             Setting::ClipboardMonitor(enabled) => store::set_clipboard_monitor(tx, *enabled),
+            Setting::SystemNotifications(enabled) => store::set_system_notifications(tx, *enabled),
             Setting::Browser(browser) => store::set_browser_settings(tx, browser),
         }
     }
@@ -229,6 +231,7 @@ impl Shared {
                 | Setting::OnDuplicate(_)
                 | Setting::Checksum(_)
                 | Setting::ClipboardMonitor(_)
+                | Setting::SystemNotifications(_)
                 | Setting::Browser(_) => {}
             }
         }
@@ -378,6 +381,11 @@ impl Handle {
     /// 记下是否启用剪贴板监听。
     pub fn set_clipboard_monitor(&self, enabled: bool) -> Result<(), Error> {
         self.configure(vec![Setting::ClipboardMonitor(enabled)])
+    }
+
+    /// 开关后台系统原生通知。
+    pub fn set_system_notifications(&self, enabled: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::SystemNotifications(enabled)])
     }
 
     /// 记下浏览器扩展接管规则。

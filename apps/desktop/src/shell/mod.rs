@@ -193,6 +193,10 @@ pub struct Shell {
     configured: Result<Settings, String>,
     /// 窗口的动态背景
     backdrop: Backdrop,
+    /// 背景刷新代次：切入/切出托盘时递增，防止快速切换叠加多条自续链
+    backdrop_epoch: u64,
+    /// 静止期 33ms 节流唤醒任务（受持有而非 detach，切入托盘时立即取消）
+    backdrop_timer: Option<gpui_kit::Task<()>>,
     /// 点过一次「放弃任务」、等着再点一次确认的任务
     confirm_discard: Option<TaskId>,
     /// 点开了「更多」的任务
@@ -316,7 +320,9 @@ impl Shell {
             this.focus.focus(window, cx);
         });
         let released = cx.on_release(Self::released);
-        cx.on_next_frame(window, Self::advance_backdrop);
+        cx.on_next_frame(window, |this, window, cx| {
+            this.advance_backdrop(0, window, cx);
+        });
         let mut flow_gen = tasks.read(cx).service().subscribe_plugin_flows();
         let flow_listener = cx.spawn_in(window, async move |this, cx| {
             while flow_gen.changed().await.is_ok() {
@@ -366,6 +372,8 @@ impl Shell {
             clipboard: None,
             configured,
             backdrop: Backdrop::new(cx),
+            backdrop_epoch: 0,
+            backdrop_timer: None,
             confirm_discard: None,
             more: None,
             editing_headers: None,
@@ -398,9 +406,13 @@ impl Shell {
                 #[cfg(target_os = "macos")]
                 subs.push(cx.observe_window_visibility(
                     window,
-                    |this: &mut Self, visibility, _, cx| {
+                    |this: &mut Self, visibility, window, cx| {
                         if this.in_tray && visibility.is_visible() {
                             this.in_tray = false;
+                            this.backdrop.set_suspended(false, cx);
+                            this.list
+                                .update(cx, |list, cx| list.set_suspended(false, cx));
+                            this.schedule_backdrop(window, cx);
                             cx.notify();
                         }
                     },
@@ -421,8 +433,25 @@ impl Shell {
         shell
     }
 
-    /// 每次只安排一次唤醒，渲染线程停用或窗口关闭后结束。
-    fn advance_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 递增背景代次、取消旧节流定时器，并在窗口可见且渲染器未停用时重新启动单条刷新链。
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn schedule_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backdrop_epoch = self.backdrop_epoch.wrapping_add(1);
+        self.backdrop_timer = None;
+        if !self.in_tray && !self.backdrop.stopped() {
+            let epoch = self.backdrop_epoch;
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.advance_backdrop(epoch, window, cx);
+            });
+        }
+    }
+
+    /// 每次只安排一次唤醒，渲染线程停用、代次失效、窗口隐藏进托盘或窗口关闭后结束。
+    fn advance_backdrop(&mut self, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if epoch != self.backdrop_epoch || self.in_tray || self.backdrop.stopped() {
+            return;
+        }
+        self.backdrop_timer = None;
         match self.backdrop.tick(cx) {
             Ok(true) => cx.notify(),
             Ok(false) => {}
@@ -449,14 +478,17 @@ impl Shell {
             return;
         }
         if self.backdrop.moving(cx) {
-            cx.on_next_frame(window, Self::advance_backdrop);
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.advance_backdrop(epoch, window, cx);
+            });
         } else {
-            cx.spawn_in(window, async move |this, cx| {
+            self.backdrop_timer = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(backdrop::FRAME).await;
                 // 窗口关闭后无需再唤醒。
-                let _closed = this.update_in(cx, Self::advance_backdrop);
-            })
-            .detach();
+                let _closed = this.update_in(cx, move |this, window, cx| {
+                    this.advance_backdrop(epoch, window, cx);
+                });
+            }));
         }
     }
 
@@ -1265,12 +1297,12 @@ impl Shell {
         cx.notify();
     }
 
-    /// 收到托盘恢复请求前，窗口仍保留草稿，但不参与输入与网页显示。
+    /// 收到托盘恢复请求前，窗口仍保留草稿，但不参与输入、背景渲染与网页显示。
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn set_in_tray(
         &mut self,
         hidden: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Result<()> {
         if self.in_tray != hidden {
@@ -1301,6 +1333,10 @@ impl Shell {
                     .update(cx, |pages, cx| pages.put_on_screen(None, cx));
             }
             self.in_tray = hidden;
+            self.backdrop.set_suspended(hidden, cx);
+            self.list
+                .update(cx, |list, cx| list.set_suspended(hidden, cx));
+            self.schedule_backdrop(window, cx);
             cx.notify();
         }
         #[cfg(target_os = "macos")]

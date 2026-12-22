@@ -63,8 +63,12 @@ pub enum Call {
     SetBatchPreferences(SetBatchPreferences),
     SetBatchChecked(SetBatchChecked),
     SetBatchItemOverride(SetBatchItemOverride),
+    PreviewBatchPlan(Id),
     StartBatch(Id),
     BatchAct(BatchAct),
+    BatchRules,
+    SaveBatchRule(SaveBatchRule),
+    DeleteBatchRule(Id),
     ExportDiagnostics(ExportDiagnostics),
     Info,
     Quit(Quit),
@@ -123,8 +127,12 @@ impl Call {
             "batches.setPreferences" => Call::SetBatchPreferences(read(params)?),
             "batches.setChecked" => Call::SetBatchChecked(read(params)?),
             "batches.setItemOverride" => Call::SetBatchItemOverride(read(params)?),
+            "batches.previewPlan" => Call::PreviewBatchPlan(read(params)?),
             "batches.start" => Call::StartBatch(read(params)?),
             "batches.act" => Call::BatchAct(read(params)?),
+            "batchRules.list" => read::<Nothing>(params).map(|_| Call::BatchRules)?,
+            "batchRules.save" => Call::SaveBatchRule(read(params)?),
+            "batchRules.delete" => Call::DeleteBatchRule(read(params)?),
             "diagnostics.export" => Call::ExportDiagnostics(read(params)?),
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
@@ -438,6 +446,7 @@ pub struct Patch {
     pub on_duplicate: Option<DuplicatePolicy>,
     pub checksum: Option<ChecksumMode>,
     pub clipboard_monitor: Option<bool>,
+    pub system_notifications: Option<bool>,
     pub browser: Option<BrowserPatch>,
 }
 
@@ -799,6 +808,25 @@ pub struct SetBatchItemOverride {
     pub audio_only: Option<Option<bool>>,
     #[serde(default, deserialize_with = "present")]
     pub custom_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub subfolder: Option<Option<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveBatchRule {
+    pub id: Option<i64>,
+    pub name: String,
+    pub host: Option<String>,
+    pub media_kind: Option<solen_app::BatchMediaKind>,
+    pub extension: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub max_height: Option<ItemMaxHeightPatch>,
+    pub web_preference: Option<Preference>,
+    pub audio_only: Option<bool>,
+    pub subfolder: Option<String>,
+    pub auto_categorize: Option<bool>,
+    pub naming_template: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

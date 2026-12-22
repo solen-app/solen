@@ -550,6 +550,7 @@ impl MultiplexFlowLease {
 
 impl Drop for MultiplexFlowLease {
     fn drop(&mut self) {
+        self.reset_token.cancel();
         let prev = self.proc.active_flows.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.proc.state_notify.notify_waiters();
@@ -1194,7 +1195,8 @@ impl MultiplexProc {
             .await
             .is_err()
         {
-            self.mark_draining();
+            self.force_kill_due_to(Some(target_id), "op:cancel 确认后目标请求 10 秒未收敛")
+                .await;
         }
         Err(PluginError::Cancelled)
     }
