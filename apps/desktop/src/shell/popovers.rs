@@ -179,11 +179,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let global = self.popover == Some(Popover::GlobalSpeed);
         let Some(state) = self.speed_popover.as_mut() else {
             return;
         };
         state.limited = limited;
         if !limited {
+            if global {
+                state
+                    .input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            }
             self.apply_speed_limit_target(None, cx);
         } else {
             let text = state.input.read(cx).value().to_string();
