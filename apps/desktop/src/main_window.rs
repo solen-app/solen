@@ -222,7 +222,7 @@ fn poll_notifications(tasks_entity: &Entity<Tasks>, cx: &mut App) {
     }
 }
 
-/// 当任务被移除、放弃，或 BT 选中文件发生变化导致当前播放文件被取消勾选时，优雅关闭内置播放窗。
+/// 当任务被移除、进入放弃中/放弃未完成，或经桌面端/控制协议取消勾选了当前播放的 BT 文件导致流令牌被吊销时，优雅关闭内置播放窗。
 fn sync_player_with_tasks(tasks_entity: &Entity<Tasks>, player: &Entity<Player>, cx: &mut App) {
     let Some(snap) = player.read(cx).snapshot().cloned() else {
         return;
@@ -231,7 +231,13 @@ fn sync_player_with_tasks(tasks_entity: &Entity<Tasks>, player: &Entity<Player>,
         let tasks_read = tasks_entity.read(cx);
         match tasks_read.row(snap.task_id) {
             None => true,
-            Some(row) => row.task.status == solen_app::Status::DiscardUnfinished,
+            Some(row) => {
+                row.discarding
+                    || row.task.status == solen_app::Status::DiscardUnfinished
+                    || !tasks_read
+                        .service()
+                        .is_stream_active(snap.task_id, snap.file_index)
+            }
         }
     };
     if invalid {

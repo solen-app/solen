@@ -6,6 +6,8 @@
 //! - 含 128-bit 随机令牌的流地址绝不出现在子进程命令行 `argv` 中，启动后一律经此私有 IPC 通道下发 `loadfile`。
 
 use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -16,6 +18,9 @@ use tokio::sync::mpsc;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 /// 每次尝试连接失败后的退避间隔。
 const CONNECT_RETRY: Duration = Duration::from_millis(35);
+/// macOS / BSD `sockaddr_un.sun_path` 有效字节上限（104 含末尾 NUL，保守取 100 字节）。
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_BYTES: usize = 100;
 
 /// 为单个播放器会话准备的隔离运行目录与端点。
 #[derive(Debug, Clone)]
@@ -46,11 +51,18 @@ impl SessionFiles {
                 .create(&runtime_dir)
                 .map_err(|e| format!("无法创建私有播放器目录：{e}"))?;
             let script_path = runtime_dir.join("solen_osc.lua");
-            std::fs::write(&script_path, lua_source.as_bytes())
-                .map_err(|e| format!("无法写入播放器界面脚本：{e}"))?;
+            if let Err(e) = std::fs::write(&script_path, lua_source.as_bytes()) {
+                let _ = std::fs::remove_dir_all(&runtime_dir);
+                return Err(format!("无法写入播放器界面脚本：{e}"));
+            }
             let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o600));
-            // macOS UNIX socket 路径有 104 字节限制：如果应用数据目录路径过长，socket 放进 /tmp 下 0700 私有短目录
-            let socket_path = choose_unix_socket_path(&runtime_dir, pid, &token)?;
+            let socket_path = match choose_unix_socket_path(&runtime_dir, pid, &token) {
+                Ok(path) => path,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&runtime_dir);
+                    return Err(e);
+                }
+            };
             Ok(Self {
                 runtime_dir,
                 ipc_endpoint: socket_path.to_string_lossy().into_owned(),
@@ -63,8 +75,10 @@ impl SessionFiles {
             std::fs::create_dir_all(&runtime_dir)
                 .map_err(|e| format!("无法创建播放器运行目录：{e}"))?;
             let script_path = runtime_dir.join("solen_osc.lua");
-            std::fs::write(&script_path, lua_source.as_bytes())
-                .map_err(|e| format!("无法写入播放器界面脚本：{e}"))?;
+            if let Err(e) = std::fs::write(&script_path, lua_source.as_bytes()) {
+                let _ = std::fs::remove_dir_all(&runtime_dir);
+                return Err(format!("无法写入播放器界面脚本：{e}"));
+            }
             let ipc_endpoint = format!(r"\\.\pipe\solen-mpv-{pid}-{token}");
             Ok(Self {
                 runtime_dir,
@@ -97,16 +111,25 @@ impl SessionFiles {
 #[cfg(unix)]
 fn choose_unix_socket_path(runtime_dir: &Path, pid: u32, token: &str) -> Result<PathBuf, String> {
     let direct = runtime_dir.join("ipc.sock");
-    if direct.as_os_str().len() <= 96 {
+    if direct.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_BYTES {
         return Ok(direct);
     }
     use std::os::unix::fs::DirBuilderExt as _;
-    let short_dir = std::env::temp_dir().join(format!("solen-p-{pid}-{}", &token[..12]));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&short_dir)
-        .map_err(|e| format!("无法创建私有 IPC 目录：{e}"))?;
-    Ok(short_dir.join("i.sock"))
+    let short_name = format!("solen-p-{pid}-{}", &token[..12]);
+    let candidates = [std::env::temp_dir(), PathBuf::from("/tmp")];
+    for base in candidates {
+        let short_dir = base.join(&short_name);
+        let sock = short_dir.join("i.sock");
+        if sock.as_os_str().as_encoded_bytes().len() > MAX_UNIX_SOCKET_BYTES {
+            continue;
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&short_dir)
+            .map_err(|e| format!("无法创建私有 IPC 目录：{e}"))?;
+        return Ok(sock);
+    }
+    Err("无法为播放器 IPC 分配符合长度限制的本机 Socket 路径".to_owned())
 }
 
 fn random_hex_16() -> Result<String, String> {
@@ -148,35 +171,86 @@ pub fn encode_observe(id: u64, property: &str) -> RawCommand {
     encode_command(json!(["observe_property", id, property]))
 }
 
-/// 异步连接 `mpv` IPC 端点，建立全双工读写循环。
+/// 异步连接 `mpv` IPC 端点，建立全双工读写循环；连接阶段实时感知子进程早退与上层停止信号。
 pub async fn run_ipc_session(
     endpoint: String,
     initial_commands: Vec<RawCommand>,
+    child: Arc<Mutex<Child>>,
     mut cmd_rx: mpsc::UnboundedReceiver<RawCommand>,
     event_tx: mpsc::UnboundedSender<MpvEvent>,
 ) {
-    let stream = match connect_with_retry(&endpoint).await {
+    let mut queued = Vec::new();
+    let stream = match connect_with_retry(&endpoint, &child, &mut cmd_rx, &mut queued).await {
         Ok(stream) => stream,
         Err(_) => {
             let _ = event_tx.send(MpvEvent::Disconnected);
             return;
         }
     };
-    pump_stream(stream, initial_commands, &mut cmd_rx, &event_tx).await;
+    let mut commands = initial_commands;
+    commands.extend(queued);
+    pump_stream(stream, commands, &mut cmd_rx, &event_tx).await;
     let _ = event_tx.send(MpvEvent::Disconnected);
 }
 
+fn child_exited(child: &Arc<Mutex<Child>>) -> bool {
+    child
+        .lock()
+        .ok()
+        .and_then(|mut c| c.try_wait().ok().flatten())
+        .is_some()
+}
+
+/// 在等待重连退避期间同时监听上层命令通道关闭（主动停止），避免停止后线程空转。
+async fn wait_retry_or_cancel(
+    cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
+    queued: &mut Vec<RawCommand>,
+) -> bool {
+    let sleep = tokio::time::sleep(CONNECT_RETRY);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return true,
+            maybe = cmd_rx.recv() => match maybe {
+                Some(cmd) => {
+                    if cmd.contains(r#"["quit"]"#) {
+                        return false;
+                    }
+                    queued.push(cmd);
+                }
+                None => return false,
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
-async fn connect_with_retry(endpoint: &str) -> std::io::Result<tokio::net::UnixStream> {
+async fn connect_with_retry(
+    endpoint: &str,
+    child: &Arc<Mutex<Child>>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
+    queued: &mut Vec<RawCommand>,
+) -> std::io::Result<tokio::net::UnixStream> {
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
+        if child_exited(child) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "player process exited before IPC ready",
+            ));
+        }
         match tokio::net::UnixStream::connect(endpoint).await {
             Ok(stream) => return Ok(stream),
             Err(err) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(err);
                 }
-                tokio::time::sleep(CONNECT_RETRY).await;
+                if !wait_retry_or_cancel(cmd_rx, queued).await {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "player session cancelled",
+                    ));
+                }
             }
         }
     }
@@ -185,17 +259,31 @@ async fn connect_with_retry(endpoint: &str) -> std::io::Result<tokio::net::UnixS
 #[cfg(windows)]
 async fn connect_with_retry(
     endpoint: &str,
+    child: &Arc<Mutex<Child>>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
+    queued: &mut Vec<RawCommand>,
 ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
+        if child_exited(child) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "player process exited before IPC ready",
+            ));
+        }
         match ClientOptions::new().open(endpoint) {
             Ok(client) => return Ok(client),
             Err(err) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(err);
                 }
-                tokio::time::sleep(CONNECT_RETRY).await;
+                if !wait_retry_or_cancel(cmd_rx, queued).await {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "player session cancelled",
+                    ));
+                }
             }
         }
     }

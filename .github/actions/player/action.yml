@@ -14,7 +14,9 @@ runs:
       if: inputs.cache-key != ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: third_party/player/dist
+        path: |
+          third_party/player/dist
+          third_party/player/meta
         key: player-${{ inputs.cache-key }}-${{ hashFiles('scripts/player.py') }}
 
     - name: 备随应用带的播放器内核

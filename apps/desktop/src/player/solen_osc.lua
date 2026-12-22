@@ -57,6 +57,7 @@ local STRINGS = {
         sub_off = "字幕 · 关",
         sub_none = "无字幕",
         audio = "音轨",
+        audio_off = "音轨 · 关",
         audio_none = "无音轨",
         mute = "静音",
         unmute = "取消静音",
@@ -76,6 +77,7 @@ local STRINGS = {
         sub_off = "字幕 · 關",
         sub_none = "無字幕",
         audio = "音軌",
+        audio_off = "音軌 · 關",
         audio_none = "無音軌",
         mute = "靜音",
         unmute = "取消靜音",
@@ -95,6 +97,7 @@ local STRINGS = {
         sub_off = "Sub · Off",
         sub_none = "No sub",
         audio = "Audio",
+        audio_off = "Audio · Off",
         audio_none = "No audio",
         mute = "Muted",
         unmute = "Unmuted",
@@ -165,7 +168,7 @@ local state = {
     hitboxes = {},
     deck_rect = nil,
     topbar_h = 64,
-    last_click_time = 0,
+    focus_pulse = false,
     dirty = true,
 }
 
@@ -195,7 +198,8 @@ end
 local function ass_escape(str)
     if not str then return "" end
     str = tostring(str)
-    str = str:gsub("\\", "\\\\")
+    -- 按 libass 规范在反斜杠后插入零宽字符，避免 \N / \n / \h 被解析为强制换行或空白控制符
+    str = str:gsub("\\", "\\\239\187\191")
     str = str:gsub("{", "\\{")
     str = str:gsub("}", "\\}")
     str = str:gsub("\n", " ")
@@ -513,7 +517,7 @@ local function current_audio_label()
         end
     end
     if not cur then
-        return S().audio .. " · 关", false
+        return S().audio_off, false
     end
     local tag = friendly_lang(cur.lang)
     if not tag then
@@ -1076,7 +1080,7 @@ local function cycle_audio()
     mp.commandv("cycle", "audio")
     mp.add_timeout(0.05, function()
         local lbl = current_audio_label()
-        show_toast(S().audio .. " · " .. lbl)
+        show_toast(lbl)
     end)
 end
 
@@ -1093,6 +1097,8 @@ local function cycle_sub()
 end
 
 local function toggle_ontop()
+    -- 任何显式置顶切换都取消正在进行的聚焦置顶脉冲，避免回写覆盖用户选择
+    state.focus_pulse = false
     local next_val = not state.ontop
     mp.set_property_bool("ontop", next_val)
     show_toast(next_val and S().pinned or S().unpinned)
@@ -1177,8 +1183,8 @@ local function handle_mbtn_left(tbl)
     state.mouse_y = vy
     wake_ui()
 
-    if tbl.event == "up" then
-        if state.dragging == "seek" and state.drag_seek_pct then
+    if tbl.event == "up" or tbl.event == "cancel" then
+        if tbl.event == "up" and state.dragging == "seek" and state.drag_seek_pct then
             mp.commandv("seek", string.format("%.4f", state.drag_seek_pct * 100), "absolute-percent+exact")
         end
         state.dragging = nil
@@ -1233,23 +1239,9 @@ local function handle_mbtn_left(tbl)
         return
     end
 
-    -- 点击顶栏空白处直接拖拽无边框窗口
-    if vy >= 0 and vy <= state.topbar_h then
+    -- 点击顶栏空白处或视频画布空白区域直接拖拽无边框窗口（双击全屏由 MBTN_LEFT_DBL 统一处理）
+    if (vy >= 0 and vy <= state.topbar_h) or not is_over_chrome(vx, vy) then
         mp.commandv("begin-window-dragging")
-        return
-    end
-
-    -- 点击视频主画布：双击全屏，单击切换播放/暂停（同时支持按住拖动窗口由 mpv 原生 window-dragging 接管）
-    if not is_over_chrome(vx, vy) then
-        local now = mp.get_time()
-        if (now - state.last_click_time) < 0.30 then
-            state.last_click_time = 0
-            toggle_fullscreen()
-        else
-            state.last_click_time = now
-            -- 启动拖拽，若未移动则在释放时视作轻点
-            mp.commandv("begin-window-dragging")
-        end
     end
 end
 
@@ -1266,7 +1258,7 @@ end)
 mp.add_forced_key_binding("MBTN_LEFT", "solen-mbtn-left", handle_mbtn_left, { complex = true })
 mp.add_forced_key_binding("MBTN_LEFT_DBL", "solen-mbtn-dbl", function()
     local vx, vy = mouse_virtual()
-    if not hit_test(vx, vy) then
+    if not hit_test(vx, vy) and not is_over_chrome(vx, vy) then
         toggle_fullscreen()
     end
 end)
@@ -1342,6 +1334,13 @@ mp.observe_property("ontop", "bool", function(_, v)
     state.ontop = (v == true)
     state.dirty = true
 end)
+mp.observe_property("focused", "bool", function(_, v)
+    if v == false and state.dragging then
+        state.dragging = nil
+        state.drag_seek_pct = nil
+        state.dirty = true
+    end
+end)
 mp.observe_property("fullscreen", "bool", function(_, v)
     state.fullscreen = (v == true)
     state.dirty = true
@@ -1416,6 +1415,31 @@ end)
 mp.register_script_message("solen-wake", function()
     wake_ui()
     render()
+end)
+
+mp.register_script_message("solen-ontop", function(val)
+    state.focus_pulse = false
+    local on = (val == "on" or val == "true" or val == "1")
+    mp.set_property_bool("ontop", on)
+    show_toast(on and S().pinned or S().unpinned)
+    wake_ui()
+    render()
+end)
+
+mp.register_script_message("solen-focus", function()
+    mp.set_property_bool("window-minimized", false)
+    wake_ui()
+    render()
+    if not state.ontop and not state.focus_pulse then
+        state.focus_pulse = true
+        mp.set_property_bool("ontop", true)
+        mp.add_timeout(0.09, function()
+            if state.focus_pulse then
+                state.focus_pulse = false
+                mp.set_property_bool("ontop", false)
+            end
+        end)
+    end
 end)
 
 -- ============================================================================

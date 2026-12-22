@@ -30,7 +30,9 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "third_party/player/build"
 DIST = ROOT / "third_party/player/dist"
-MARKER = DIST / ".solen-player"
+# 构建期校验标记单独存放在 meta/，绝不放入 dist/ 被打入三端安装包
+META = ROOT / "third_party/player/meta"
+MARKER = META / ".solen-player"
 
 # 上游官方 mpv 发布版本（https://github.com/mpv-player/mpv/releases/tag/v0.42.0，2026-11-05）
 MPV_VERSION = "0.42.0"
@@ -217,7 +219,7 @@ def present(triple: str) -> bool:
     target = TARGETS.get(triple)
     if target is None:
         return True
-    env = DIST / "bundle.env"
+    env = META / "bundle.env"
     if not (
         MARKER.exists()
         and MARKER.read_bytes() == Path(__file__).read_bytes()
@@ -227,7 +229,7 @@ def present(triple: str) -> bool:
         return False
     if target.executable is not None:
         return (DIST / target.executable).is_file()
-    return True
+    return DIST.is_dir()
 
 
 def main() -> None:
@@ -245,7 +247,9 @@ def main() -> None:
         raise SystemExit(message)
 
     shutil.rmtree(DIST, ignore_errors=True)
+    shutil.rmtree(META, ignore_errors=True)
     DIST.mkdir(parents=True)
+    META.mkdir(parents=True)
 
     if target.mode == "bundled":
         if target.asset is None or target.sha256 is None or target.executable is None:
@@ -263,6 +267,11 @@ def main() -> None:
         smoke_mpv(DIST / target.executable)
         size_mb = dir_size_bytes(DIST) / 1e6
     else:
+        # Linux .deb 声明系统依赖 mpv，不随包附带二进制；保留极简说明文件供 cargo-packager 资源条目打包
+        (DIST / "README.txt").write_text(
+            "On Linux, Solen uses the system mpv package declared in the .deb dependencies.\n",
+            encoding="utf-8",
+        )
         size_mb = 0.0
 
     lines = [
@@ -271,7 +280,7 @@ def main() -> None:
         f"MPV_VERSION={MPV_VERSION}",
         f"MPV_EXECUTABLE={target.executable or ''}",
     ]
-    (DIST / "bundle.env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (META / "bundle.env").write_text("\n".join(lines) + "\n", encoding="utf-8")
     shutil.copyfile(Path(__file__), MARKER)
     # 仅输出 ASCII，避免 Windows 管道 ANSI 编码异常
     mode_desc = f"{size_mb:.1f} MB" if target.mode == "bundled" else "system-package (deb depends: mpv)"

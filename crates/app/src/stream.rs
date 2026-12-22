@@ -216,6 +216,14 @@ impl StreamServer {
         });
     }
 
+    /// 判断指定 `(task_id, file_index)` 是否仍有有效且未取消的流媒体令牌。
+    pub(crate) fn is_active(&self, task_id: TaskId, file_index: Option<i32>) -> bool {
+        let streams = lock(&self.streams);
+        streams
+            .iter()
+            .any(|s| s.task_id == task_id && s.file_index == file_index && !s.cancel.is_cancelled())
+    }
+
     /// 停止本地流媒体监听并清空全部令牌。
     pub(crate) fn close(&self) {
         if let Some(running) = lock(&self.running).take() {

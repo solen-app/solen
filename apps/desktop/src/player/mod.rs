@@ -57,7 +57,7 @@ struct ActiveSession {
     child: Arc<Mutex<Child>>,
     files: SessionFiles,
     cmd_tx: mpsc::UnboundedSender<RawCommand>,
-    _ipc_thread: Option<std::thread::JoinHandle<()>>,
+    ipc_thread: Option<std::thread::JoinHandle<()>>,
     _event_pump: GpuiTask<()>,
 }
 
@@ -133,41 +133,49 @@ impl Player {
             let same_stream =
                 active.snapshot.task_id == task_id && active.snapshot.file_index == file_index;
             if same_stream {
-                self.focus_window();
-                return Ok(None);
+                if active
+                    .cmd_tx
+                    .send(encode_command(json!(["script-message", "solen-focus"])))
+                    .is_ok()
+                {
+                    return Ok(None);
+                }
+                // IPC 通道已断但断连事件尚未消费：清理旧会话并重新拉起播放窗
+                if let Some(stale) = self.active.take() {
+                    terminate_and_clean(stale);
+                }
+            } else {
+                // 无缝切流：复用已打开的窗口并通过私有 IPC 替换流地址与标题；通道已断时自动重建
+                let cmds = [
+                    encode_command(json!(["script-message", "solen-theme", theme_key(theme)])),
+                    encode_command(json!(["script-message", "solen-lang", language.tag()])),
+                    encode_command(json!(["script-message", "solen-title", title])),
+                    encode_command(json!(["loadfile", stream_url, "replace"])),
+                    encode_command(json!(["set_property", "pause", false])),
+                    encode_command(json!(["script-message", "solen-focus"])),
+                ];
+                let mut sent_all = true;
+                for cmd in cmds {
+                    if active.cmd_tx.send(cmd).is_err() {
+                        sent_all = false;
+                        break;
+                    }
+                }
+                if sent_all {
+                    active.snapshot.task_id = task_id;
+                    active.snapshot.file_index = file_index;
+                    active.snapshot.title = title;
+                    active.snapshot.position_secs = None;
+                    active.snapshot.duration_secs = None;
+                    active.snapshot.paused = false;
+                    active.snapshot.buffering = true;
+                    cx.notify();
+                    return Ok(None);
+                }
+                if let Some(stale) = self.active.take() {
+                    terminate_and_clean(stale);
+                }
             }
-            // 无缝切流：复用已打开的窗口并通过私有 IPC 替换流地址与标题
-            active.snapshot.task_id = task_id;
-            active.snapshot.file_index = file_index;
-            active.snapshot.title = title.clone();
-            active.snapshot.position_secs = None;
-            active.snapshot.duration_secs = None;
-            active.snapshot.paused = false;
-            active.snapshot.buffering = true;
-            let _ = active.cmd_tx.send(encode_command(json!([
-                "script-message",
-                "solen-theme",
-                theme_key(theme)
-            ])));
-            let _ = active.cmd_tx.send(encode_command(json!([
-                "script-message",
-                "solen-lang",
-                language.tag()
-            ])));
-            let _ = active.cmd_tx.send(encode_command(json!([
-                "script-message",
-                "solen-title",
-                title
-            ])));
-            let _ = active
-                .cmd_tx
-                .send(encode_command(json!(["loadfile", stream_url, "replace"])));
-            let _ = active
-                .cmd_tx
-                .send(encode_command(json!(["set_property", "pause", false])));
-            self.focus_window();
-            cx.notify();
-            return Ok(None);
         }
 
         self.spawn_builtin(
@@ -278,8 +286,10 @@ impl Player {
             encode_command(json!(["loadfile", stream_url, "replace"])),
         ];
 
+        let child_arc = Arc::new(Mutex::new(child));
+        let child_for_ipc = child_arc.clone();
         let endpoint = files.ipc_endpoint.clone();
-        let ipc_thread = std::thread::Builder::new()
+        let ipc_thread = match std::thread::Builder::new()
             .name("solen-player-ipc".to_owned())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -292,11 +302,25 @@ impl Player {
                 rt.block_on(ipc::run_ipc_session(
                     endpoint,
                     initial_commands,
+                    child_for_ipc,
                     cmd_rx,
                     event_tx,
                 ));
-            })
-            .ok();
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if let Ok(mut c) = child_arc.lock() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                files.cleanup();
+                return Err(tr_format!(
+                    "无法启动播放器通信线程：{error}",
+                    "無法啟動播放器通訊執行緒：{error}",
+                    "Could not start player IPC thread. {error}"
+                ));
+            }
+        };
 
         let event_pump = cx.spawn(async move |this, cx| {
             while let Some(event) = event_rx.recv().await {
@@ -322,10 +346,10 @@ impl Player {
                 duration_secs: None,
                 speed: 1.0,
             },
-            child: Arc::new(Mutex::new(child)),
+            child: child_arc,
             files,
             cmd_tx,
-            _ipc_thread: ipc_thread,
+            ipc_thread: Some(ipc_thread),
             _event_pump: event_pump,
         });
         cx.notify();
@@ -391,42 +415,27 @@ impl Player {
         }
     }
 
-    /// 切换小窗置顶。
+    /// 切换小窗置顶（经脚本消息清除可能进行中的聚焦脉冲，确保绝不被脉冲回写覆盖）。
     pub fn toggle_ontop(&mut self) {
         if let Some(active) = &self.active {
-            let next = !active.snapshot.ontop;
-            let _ = active
-                .cmd_tx
-                .send(encode_command(json!(["set_property", "ontop", next])));
+            let next = if active.snapshot.ontop { "off" } else { "on" };
+            let _ = active.cmd_tx.send(encode_command(json!([
+                "script-message",
+                "solen-ontop",
+                next
+            ])));
             let _ = active
                 .cmd_tx
                 .send(encode_command(json!(["script-message", "solen-wake"])));
         }
     }
 
-    /// 聚焦已打开的播放窗口到前台并唤醒控制栏。
+    /// 聚焦已打开的播放窗口到前台并唤醒控制栏（置顶脉冲由播放窗内脚本原子管理，绝不覆盖用户手动置顶）。
     pub fn focus_window(&mut self) {
-        let Some(active) = &self.active else {
-            return;
-        };
-        let _ = active.cmd_tx.send(encode_command(json!([
-            "set_property",
-            "window-minimized",
-            false
-        ])));
-        let _ = active
-            .cmd_tx
-            .send(encode_command(json!(["script-message", "solen-wake"])));
-        // 非置顶态通过短暂置顶脉冲将无边框窗口浮到最前，三端通用且不触发系统自动化权限弹窗
-        if !active.snapshot.ontop {
-            let tx = active.cmd_tx.clone();
-            let _ = tx.send(encode_command(json!(["set_property", "ontop", true])));
-            let _ = std::thread::Builder::new()
-                .name("solen-player-focus".to_owned())
-                .spawn(move || {
-                    std::thread::sleep(Duration::from_millis(90));
-                    let _ = tx.send(encode_command(json!(["set_property", "ontop", false])));
-                });
+        if let Some(active) = &self.active {
+            let _ = active
+                .cmd_tx
+                .send(encode_command(json!(["script-message", "solen-focus"])));
         }
     }
 
@@ -501,7 +510,7 @@ impl Drop for Player {
     }
 }
 
-fn terminate_and_clean(session: ActiveSession) {
+fn terminate_and_clean(mut session: ActiveSession) {
     let _ = session.cmd_tx.send(encode_command(json!(["quit"])));
     drop(session.cmd_tx);
     if let Ok(mut child) = session.child.lock() {
@@ -519,6 +528,9 @@ fn terminate_and_clean(session: ActiveSession) {
                 }
             }
         }
+    }
+    if let Some(handle) = session.ipc_thread.take() {
+        let _ = handle.join();
     }
     session.files.cleanup();
 }
