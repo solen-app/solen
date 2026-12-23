@@ -1442,6 +1442,74 @@ impl Tasks {
         Ok(rx)
     }
 
+    /// 重新下载已定稿的已完成、失败或已暂停任务，返回新建任务的编号。
+    pub fn redownload(
+        &mut self,
+        id: TaskId,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
+        if self.quitting() {
+            return Err(tr!(
+                "正在退出应用，无法重新下载",
+                "正在退出應用程式，無法重新下載",
+                "Cannot redownload while quitting"
+            )
+            .to_owned());
+        }
+        let at = now_seconds()?;
+        let Some(row) = self.row_mut(id) else {
+            return Err(tr!("找不到该任务", "找不到該任務", "Task not found").to_owned());
+        };
+        if !row.idle() || row.logging_in() {
+            return Err(tr!(
+                "任务正在处理中，请稍候",
+                "任務正在處理中，請稍候",
+                "Task is busy"
+            )
+            .to_owned());
+        }
+        if !row.task.can_redownload() {
+            return Err(tr!(
+                "当前状态不支持重新下载",
+                "目前狀態不支援重新下載",
+                "This task cannot be redownloaded right now"
+            )
+            .to_owned());
+        }
+        row.redownloading = true;
+        let title = self.title(id);
+        let handle = self.service.redownload(id, at);
+        let (reply, rx) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let result = match handle.await {
+                Ok(Ok(created)) => Ok(created.id),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "重新下载任务时出错：{join}",
+                    "重新下載任務時出錯：{join}",
+                    "Could not start redownload. {join}"
+                )),
+            };
+            let _gone = this.update(cx, |this, cx| {
+                if let Some(row) = this.row_mut(id) {
+                    row.redownloading = false;
+                }
+                if let Err(ref reason) = result {
+                    this.add_notice(tr_format!(
+                        "「{title}」重新下载失败：{reason}",
+                        "「{title}」重新下載失敗：{reason}",
+                        "Could not redownload “{title}”. {reason}"
+                    ));
+                }
+                cx.notify();
+            });
+            let _unread = reply.send(result);
+        })
+        .detach();
+        cx.notify();
+        Ok(rx)
+    }
+
     /// 清除未确认换源状态（对应「换一个地址」），原任务与已下数据不变。
     pub fn dismiss_unconfirmed(&mut self, id: TaskId, cx: &mut Context<Self>) {
         match self.service.dismiss_unconfirmed(id) {

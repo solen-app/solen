@@ -236,13 +236,72 @@ pub(super) struct UnconfirmedRecord {
     pub is_ephemeral: bool,
 }
 
-/// 「重新下载 · 另存」新建任务时继承原任务的文件名/标题、输出形态与纯音频偏好。
+/// 重下新建任务时的重名处理模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RedownloadDuplicate {
+    /// 遵循全局 `on_duplicate` 设置
+    FollowSetting,
+    /// 强制自动编号另存（换源核对不符时的「重新下载 · 另存」）
+    ForceAutoNumber,
+    /// 重名时强制停在重名询问舞台（已完成且成品仍在磁盘时的「重新下载」）
+    ForceAsk,
+}
+
+/// 重新下载新建任务时继承原任务的文件名/标题、输出形态与纯音频偏好。
 #[derive(Debug, Clone)]
 pub(super) struct RedownloadPreset {
     pub custom_name: String,
     pub chunk_size: Option<NonZeroU64>,
     pub hls_mode: Option<(OutputKind, bool)>,
     pub web_mode: Option<(bool, Container)>,
+    pub duplicate: RedownloadDuplicate,
+}
+
+impl RedownloadPreset {
+    pub(super) fn from_task(
+        task: &Task,
+        primary: Option<&Path>,
+        chunk_size_override: Option<NonZeroU64>,
+        duplicate: RedownloadDuplicate,
+    ) -> (Self, Option<String>) {
+        let file_name_str = primary
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let suggested_filename = matches!(task.spec.kind, Kind::File(_))
+            .then(|| file_name_str.clone())
+            .flatten();
+        let preset = match &task.spec.kind {
+            Kind::File(file) => RedownloadPreset {
+                chunk_size: chunk_size_override.or(file.chunk_size),
+                custom_name: file_name_str.unwrap_or_else(|| task.spec.title.clone()),
+                hls_mode: None,
+                web_mode: None,
+                duplicate,
+            },
+            Kind::Hls(hls) => RedownloadPreset {
+                chunk_size: None,
+                custom_name: task.spec.title.clone(),
+                hls_mode: Some((output_kind_of(&hls.output), hls.audio_only)),
+                web_mode: None,
+                duplicate,
+            },
+            Kind::Web(web) => RedownloadPreset {
+                chunk_size: None,
+                custom_name: task.spec.title.clone(),
+                hls_mode: None,
+                web_mode: Some((web.video.is_none(), web.container)),
+                duplicate,
+            },
+            Kind::Pending(_) | Kind::Torrent(_) | Kind::Cloud(_) => RedownloadPreset {
+                chunk_size: None,
+                custom_name: task.spec.title.clone(),
+                hls_mode: None,
+                web_mode: None,
+                duplicate,
+            },
+        };
+        (preset, suggested_filename)
+    }
 }
 
 /// 任一路恢复失败仍继续恢复其余分轨，同时保留导致回滚的原始错误。
@@ -327,6 +386,17 @@ impl Handle {
         let shared = self.shared.clone();
         self.runtime()
             .spawn(async move { shared.redownload_unconfirmed(id, at).await })
+    }
+
+    /// 重新下载已定稿的已完成、失败或已暂停任务：
+    /// - 已完成且成品仍在磁盘：绝不删除旧成品文件（非 BT 保留原任务，BT 仅移除旧记录以释放唯一 `info_hash` 约束），
+    ///   新建任务并触发重名询问舞台供用户选择另存、覆盖或改名；
+    /// - 已完成但成品已丢失：移除空壳完成记录后在原路径重新下载；
+    /// - 失败或已暂停：先安全放弃清理原未完成任务与坏分片，再以完整继承的上下文从头新建任务。
+    pub fn redownload(&self, id: TaskId, at: i64) -> JoinHandle<Result<Task, Error>> {
+        let shared = self.shared.clone();
+        self.runtime()
+            .spawn(async move { shared.redownload(id, at).await })
     }
 
     /// 清除任务的未确认换源记录（对应「换一个地址」），原任务与已下数据不变。
@@ -456,39 +526,12 @@ impl Shared {
             .parent()
             .ok_or_else(|| Error::InvalidInput(format!("{id}输出路径缺少父目录")))?
             .to_path_buf();
-        let file_name_str = primary
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
-        let suggested_filename = matches!(task.spec.kind, Kind::File(_))
-            .then(|| file_name_str.clone())
-            .flatten();
-
-        let preset = match &task.spec.kind {
-            Kind::File(_) => RedownloadPreset {
-                chunk_size: record.chunk_size,
-                custom_name: file_name_str.unwrap_or_else(|| task.spec.title.clone()),
-                hls_mode: None,
-                web_mode: None,
-            },
-            Kind::Hls(hls) => RedownloadPreset {
-                chunk_size: None,
-                custom_name: task.spec.title.clone(),
-                hls_mode: Some((output_kind_of(&hls.output), hls.audio_only)),
-                web_mode: None,
-            },
-            Kind::Web(web) => RedownloadPreset {
-                chunk_size: None,
-                custom_name: task.spec.title.clone(),
-                hls_mode: None,
-                web_mode: Some((web.video.is_none(), web.container)),
-            },
-            _ => RedownloadPreset {
-                chunk_size: None,
-                custom_name: task.spec.title.clone(),
-                hls_mode: None,
-                web_mode: None,
-            },
-        };
+        let (preset, suggested_filename) = RedownloadPreset::from_task(
+            &task,
+            Some(primary),
+            record.chunk_size,
+            RedownloadDuplicate::ForceAutoNumber,
+        );
 
         let intake = Intake {
             url: record.url,
@@ -507,6 +550,164 @@ impl Shared {
                 suggested_filename,
                 incognito: record.is_ephemeral,
                 proxy: task.proxy,
+                speed_limit: None,
+                start_paused: false,
+                plugin_account: inherited_account,
+                redownload_preset: Some(preset),
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn redownload(self: &Arc<Self>, id: TaskId, at: i64) -> Result<Task, Error> {
+        let (task, headers, is_ephemeral, inherited_account, folder, outputs, proxy) = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            let tx = store.transaction()?;
+            let applied = self.apply_unsaved(&tx)?;
+            let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+            if lock(&self.running).contains_key(&id) {
+                return Err(Error::Running(id));
+            }
+            if lock(&self.discarding).contains(&id) {
+                return Err(Error::Discarding(id));
+            }
+            if !task.can_redownload() {
+                return Err(Error::InvalidInput(format!(
+                    "{id}当前状态或类型不支持重新下载"
+                )));
+            }
+            let is_ephemeral = self.is_ephemeral(id);
+            let is_bt_like = matches!(task.spec.kind, Kind::Torrent(_) | Kind::Cloud(_));
+            let headers = if is_bt_like {
+                Vec::new()
+            } else {
+                self.persistent_base_headers(id, &task.spec.headers)
+            };
+            let inherited_account = if let (Kind::Web(web), Some(bound)) =
+                (&task.spec.kind, task.plugin_account.as_ref())
+            {
+                let alive = store::plugin_accounts(&tx, &web.plugin)?
+                    .iter()
+                    .any(|a| &a.account_id == bound);
+                alive.then(|| bound.clone())
+            } else {
+                None
+            };
+            let outputs: Vec<PathBuf> = task
+                .spec
+                .outputs()
+                .into_iter()
+                .map(Path::to_path_buf)
+                .collect();
+            let folder = match outputs
+                .first()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+                .or_else(|| task.spec.cloud().map(|c| c.folder.clone()))
+                .or_else(|| store::settings(&tx).ok().and_then(|s| s.folder))
+            {
+                Some(dir) => dir,
+                None => {
+                    return Err(Error::InvalidInput(format!("{id}没有可用的保存目录")));
+                }
+            };
+            let proxy = if is_bt_like {
+                crate::TaskProxy::default()
+            } else {
+                task.proxy.clone()
+            };
+            self.commit(tx, applied)?;
+            (
+                task,
+                headers,
+                is_ephemeral,
+                inherited_account,
+                folder,
+                outputs,
+                proxy,
+            )
+        };
+
+        let check_url = task.spec.url.clone();
+        let check_torrent = task.spec.torrent().map(|t| t.info_hash.clone());
+        let check_title = task.spec.title.clone();
+        let check_done = task.status == Status::Done;
+        let check_outputs = outputs.clone();
+        let (resolved_url, outputs_exist) = tokio::task::spawn_blocking(move || {
+            let url = if check_url.scheme() == "file"
+                && let Some(info_hash) = check_torrent
+            {
+                let file_exists = check_url
+                    .to_file_path()
+                    .ok()
+                    .is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()));
+                if file_exists {
+                    check_url
+                } else if info_hash.len() == 40
+                    && info_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    && let Some(magnet) = crate::task::magnet_fallback_url(&info_hash, &check_title)
+                    && let Ok(parsed) = Url::parse(&magnet)
+                {
+                    parsed
+                } else {
+                    check_url
+                }
+            } else {
+                check_url
+            };
+            let exist = check_done
+                && check_outputs
+                    .iter()
+                    .any(|p| std::fs::symlink_metadata(p).is_ok());
+            (url, exist)
+        })
+        .await
+        .expect("检查本地文件存在性不会 panic");
+
+        let duplicate = match &task.status {
+            Status::Done => {
+                if !outputs_exist || task.spec.torrent().is_some() {
+                    self.forget_done_for_redownload(id).await?;
+                }
+                if outputs_exist {
+                    RedownloadDuplicate::ForceAsk
+                } else {
+                    RedownloadDuplicate::FollowSetting
+                }
+            }
+            Status::Failed(_) | Status::Paused => {
+                self.discard_stopped_for_redownload(id).await?;
+                RedownloadDuplicate::FollowSetting
+            }
+            _ => unreachable!("can_redownload 已拦截非重下状态"),
+        };
+
+        let (preset, suggested_filename) = RedownloadPreset::from_task(
+            &task,
+            outputs.first().map(PathBuf::as_path),
+            None,
+            duplicate,
+        );
+        let intake = Intake {
+            url: resolved_url,
+            headers,
+            post_body: None,
+            folder,
+        };
+        self.add_internal(
+            intake,
+            at,
+            AddMeta {
+                expires_at: None,
+                auto_categorize: false,
+                source_page: task.spec.openable_source_page().cloned(),
+                source_browser: task.spec.source_browser,
+                suggested_filename,
+                incognito: is_ephemeral,
+                proxy,
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: inherited_account,

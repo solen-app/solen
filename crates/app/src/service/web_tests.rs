@@ -373,6 +373,7 @@ fn web_draft(
         source_browser: None,
         overwrite: false,
         auto_number: false,
+        ask_duplicate: false,
         custom_name: None,
         plugin_account: None,
         kind: DraftKind::Web(Box::new(WebDraft {

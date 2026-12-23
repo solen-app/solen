@@ -10,6 +10,7 @@ use crate::tasks::{Row, main_output};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoreItem {
     Action(Action),
+    Redownload,
     CopyDownloadLink,
     CopySourcePageLink,
     FindPlugin,
@@ -28,6 +29,8 @@ pub enum Act {
     Do(Action, Rank),
     RecheckOutput,
     LocateOutput,
+    /// 已完成但文件不在原处时在底栏直接提供的「重新下载」主操作
+    Redownload,
     /// 403 且生效代理非直连时：切换此任务为直连并立即重试
     RetryDirectProxy,
     /// 放不下的其余操作，点开后在按钮上方列出
@@ -182,6 +185,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
                 acts.push(Act::LocateOutput);
             }
             acts.push(Act::RecheckOutput);
+            if row.task.can_redownload() {
+                acts.push(Act::Redownload);
+            }
         }
         return acts;
     }
@@ -418,7 +424,8 @@ mod tests {
             [
                 Act::Do(Action::Forget, Rank::Minor),
                 Act::LocateOutput,
-                Act::RecheckOutput
+                Act::RecheckOutput,
+                Act::Redownload,
             ]
         );
     }

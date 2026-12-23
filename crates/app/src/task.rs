@@ -81,6 +81,8 @@ pub(crate) struct Draft {
     pub overwrite: bool,
     /// 是否强制按自动编号避开重名（用户在重名询问中选择另存为时为 true）
     pub auto_number: bool,
+    /// 重名时是否强制弹出重名询问舞台（已完成且原成品仍在磁盘的重新下载，无视全局自动编号设置）
+    pub ask_duplicate: bool,
     /// 用户在确认或重名询问中指定的文件名或主名
     pub custom_name: Option<String>,
     /// 网页视频任务定稿时固化绑定的插件账号 ID
@@ -399,15 +401,8 @@ impl TaskSpec {
                 Kind::Torrent(t) => Some(t.info_hash.as_str()),
                 Kind::Pending(p) => p.torrent_info_hash.as_deref(),
                 _ => None,
-            }
-            .map(str::trim)
-            .filter(|hash| !hash.is_empty())?;
-            let title = self.title.trim();
-            if title.is_empty() {
-                return Some(format!("magnet:?xt=urn:btih:{info_hash}"));
-            }
-            let encoded = percent_encoding::utf8_percent_encode(title, MAGNET_DN_ENCODE_SET);
-            return Some(format!("magnet:?xt=urn:btih:{info_hash}&dn={encoded}"));
+            }?;
+            return magnet_fallback_url(info_hash, &self.title);
         }
         Some(strip_url_userinfo(&self.url))
     }
@@ -433,6 +428,20 @@ const MAGNET_DN_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
+
+/// 按 `info_hash` 与可选标题构造标准磁力链接（供复制链接与本地 `.torrent` 缺失回退重下共享）。
+pub(crate) fn magnet_fallback_url(info_hash: &str, title: &str) -> Option<String> {
+    let info_hash = info_hash.trim();
+    if info_hash.is_empty() {
+        return None;
+    }
+    let title = title.trim();
+    if title.is_empty() {
+        return Some(format!("magnet:?xt=urn:btih:{info_hash}"));
+    }
+    let encoded = percent_encoding::utf8_percent_encode(title, MAGNET_DN_ENCODE_SET);
+    Some(format!("magnet:?xt=urn:btih:{info_hash}&dn={encoded}"))
+}
 
 fn strip_url_userinfo(url: &Url) -> String {
     if url.username().is_empty() && url.password().is_none() {
@@ -699,6 +708,14 @@ impl Task {
                 .is_none_or(|p| p.torrent_info_hash.is_none())
             && !matches!(self.spec.kind, Kind::Torrent(_) | Kind::Cloud(_))
             && (self.spec.pending().is_some() || self.work_dir.is_some())
+    }
+
+    /// 已定稿的已完成、失败或已暂停任务支持「重新下载」；待准备与活跃任务不可直接重下。
+    pub fn can_redownload(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Done | Status::Failed(_) | Status::Paused
+        ) && !matches!(self.spec.kind, Kind::Pending(_))
     }
 }
 

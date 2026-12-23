@@ -142,8 +142,14 @@ impl Shell {
             Act::RecheckOutput => Button::new(
                 "check-output",
                 tr!("重新检查", "重新檢查", "Check again"),
-                Kind::Primary,
+                Kind::Secondary,
             ),
+            Act::Redownload => Button::new(
+                "redownload",
+                tr!("重新下载", "重新下載", "Redownload"),
+                Kind::Primary,
+            )
+            .size(Size::Large),
             Act::Offload => Button::new(
                 "offload",
                 tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak"),
@@ -351,6 +357,7 @@ impl Shell {
                 .tasks
                 .update(cx, |tasks, cx| tasks.check_output(id, None, cx)),
             Act::LocateOutput => self.locate_output(id, cx),
+            Act::Redownload => self.redownload_task(id, window, cx),
             Act::Offload => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
             Act::Start { .. } => self.request_start(id, window, cx),
             Act::SkipInstall => self.tasks.update(cx, |tasks, cx| {
@@ -456,6 +463,16 @@ impl Shell {
             MoreItem::Action(action) => {
                 self.action(row, action, Rank::Minor, cx).into_any_element()
             }
+            MoreItem::Redownload => Button::new(
+                "more-redownload",
+                tr!("重新下载", "重新下載", "Redownload"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.more = None;
+                this.redownload_task(id, window, cx);
+            }))
+            .into_any_element(),
             MoreItem::CopyDownloadLink => Button::new(
                 "more-copy-download-link",
                 tr!("复制下载链接", "複製下載連結", "Copy download link"),

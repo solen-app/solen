@@ -727,6 +727,7 @@ fn hls_draft(
         source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
+        ask_duplicate: false,
         custom_name: None,
         plugin_account: None,
         kind: DraftKind::Hls {
@@ -872,6 +873,7 @@ fn file_draft(
         source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
+        ask_duplicate: false,
         custom_name: None,
         plugin_account: None,
         kind: DraftKind::File {
@@ -908,6 +910,7 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
         source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
+        ask_duplicate: false,
         custom_name: None,
         plugin_account: resolved.account_id.clone(),
         kind: DraftKind::Web(Box::new(WebDraft {
@@ -933,6 +936,7 @@ fn torrent_draft(task: &Task, resume: Vec<u8>, wanted: Vec<i32>, folder: PathBuf
         source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
+        ask_duplicate: false,
         custom_name: None,
         plugin_account: None,
         kind: DraftKind::Torrent { resume, wanted },
@@ -966,8 +970,23 @@ pub(super) struct AddMeta {
 }
 
 fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
-    draft.auto_number = true;
-    draft.overwrite = false;
+    match preset.duplicate {
+        super::replace::RedownloadDuplicate::FollowSetting => {
+            draft.auto_number = false;
+            draft.overwrite = false;
+            draft.ask_duplicate = false;
+        }
+        super::replace::RedownloadDuplicate::ForceAutoNumber => {
+            draft.auto_number = true;
+            draft.overwrite = false;
+            draft.ask_duplicate = false;
+        }
+        super::replace::RedownloadDuplicate::ForceAsk => {
+            draft.auto_number = false;
+            draft.overwrite = false;
+            draft.ask_duplicate = true;
+        }
+    }
     if let DraftKind::File { chunk_size, .. } = &mut draft.kind
         && let Some(size) = preset.chunk_size
     {
@@ -1824,6 +1843,7 @@ impl Shared {
             source_browser: task.spec.source_browser,
             overwrite: false,
             auto_number: false,
+            ask_duplicate: false,
             custom_name: None,
             plugin_account: None,
             kind: DraftKind::Cloud { provider },
