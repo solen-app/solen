@@ -440,24 +440,27 @@ fn conditional_etag_mirror_fallback_and_live_ws_subscription() {
         .subscribe_updates(&live_feed)
         .unwrap()
         .expect("配置了 live_ws 必须返回订阅句柄");
-    rt.block_on(async {
-        let ev1 = tokio::time::timeout(Duration::from_secs(10), sub.events.recv())
+    // 通过独立 async move 任务接收，验证整个订阅句柄（含后台 AbortOnDropHandle）被整体移入，
+    // 不会被 Rust 2024 闭包拆解捕获提前取消。
+    let recv_task = rt.spawn(async move {
+        let ev1 = tokio::time::timeout(Duration::from_secs(10), sub.recv())
             .await
             .expect("应在 10 秒内收到首帧")
             .unwrap();
-        let ev2 = tokio::time::timeout(Duration::from_secs(10), sub.events.recv())
+        let ev2 = tokio::time::timeout(Duration::from_secs(10), sub.recv())
             .await
             .expect("应在 10 秒内收到二次广播帧")
             .unwrap();
-        match ev1 {
-            LiveUpdateEvent::Snapshot(Some(rel)) => assert_eq!(rel.version.to_string(), "99.0.0"),
-            other => panic!("首帧不符合预期：{other:?}"),
-        }
-        match ev2 {
-            LiveUpdateEvent::Snapshot(Some(rel)) => assert_eq!(rel.version.to_string(), "99.1.0"),
-            other => panic!("广播帧不符合预期：{other:?}"),
-        }
+        (ev1, ev2)
     });
-    drop(sub);
+    let (ev1, ev2) = rt.block_on(recv_task).unwrap();
+    match ev1 {
+        LiveUpdateEvent::Snapshot(Some(rel)) => assert_eq!(rel.version.to_string(), "99.0.0"),
+        other => panic!("首帧不符合预期：{other:?}"),
+    }
+    match ev2 {
+        LiveUpdateEvent::Snapshot(Some(rel)) => assert_eq!(rel.version.to_string(), "99.1.0"),
+        other => panic!("广播帧不符合预期：{other:?}"),
+    }
     drop(service);
 }

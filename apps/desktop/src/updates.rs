@@ -367,7 +367,7 @@ impl Updates {
             return;
         };
         self._live_ws = Some(cx.spawn(async move |this, cx| {
-            while let Some(event) = sub.events.recv().await {
+            while let Some(event) = sub.recv().await {
                 let alive = this.update(cx, |this, cx| {
                     this.on_live_event(event, cx);
                 });
