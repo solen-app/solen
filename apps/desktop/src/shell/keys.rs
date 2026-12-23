@@ -11,6 +11,7 @@ actions!(
     shell,
     [
         PasteLink,
+        CopyLink,
         NewTask,
         OpenSettings,
         FocusSearch,
@@ -27,25 +28,28 @@ actions!(
 pub(super) const SHELL: &str = "Shell";
 pub(super) const SHELL_AND_TASKS: &str = "Shell Tasks";
 pub(super) const LEAVING: &str = "Leaving";
-/// 能对选中的任务操作，且焦点不在输入框里。
-const TASKS: &str = "Tasks && !Input && !TaskProxy";
+/// 能对选中的任务操作，且焦点不在输入框、任务代理面板或可激活按钮/选项控件上。
+const TASKS: &str = "Tasks && !Input && !TaskProxy && !Control";
+/// 退出或批量确认弹窗的回车默认操作：焦点落在具体按钮上时让按钮自己响应 `Enter`。
+const LEAVING_DEFAULT: &str = "Leaving && !Control";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 12] {
-    let (paste, new_task, settings, find, select_all) = if cfg!(target_os = "macos") {
-        ("cmd-v", "cmd-n", "cmd-,", "cmd-f", "cmd-a")
+pub fn key_bindings() -> [KeyBinding; 13] {
+    let (paste, copy, new_task, settings, find, select_all) = if cfg!(target_os = "macos") {
+        ("cmd-v", "cmd-c", "cmd-n", "cmd-,", "cmd-f", "cmd-a")
     } else {
-        ("ctrl-v", "ctrl-n", "ctrl-,", "ctrl-f", "ctrl-a")
+        ("ctrl-v", "ctrl-c", "ctrl-n", "ctrl-,", "ctrl-f", "ctrl-a")
     };
     [
         KeyBinding::new(paste, PasteLink, Some(SHELL)),
+        KeyBinding::new(copy, CopyLink, Some(TASKS)),
         KeyBinding::new(new_task, NewTask, Some(SHELL)),
         KeyBinding::new(settings, OpenSettings, Some(SHELL)),
         KeyBinding::new(find, FocusSearch, Some(SHELL)),
         KeyBinding::new(select_all, SelectAll, Some(TASKS)),
         KeyBinding::new("escape", Dismiss, Some(SHELL)),
         KeyBinding::new("escape", Dismiss, Some(LEAVING)),
-        KeyBinding::new("enter", Primary, Some(LEAVING)),
+        KeyBinding::new("enter", Primary, Some(LEAVING_DEFAULT)),
         KeyBinding::new("enter", Primary, Some(TASKS)),
         KeyBinding::new("up", Previous, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),
@@ -67,6 +71,21 @@ impl Shell {
             SHELL
         } else {
             SHELL_AND_TASKS
+        }
+    }
+
+    pub(super) fn copy_link_key(&mut self, _: &CopyLink, _: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some()
+            || self.overlay.is_some()
+            || self.popover.is_some()
+            || self.web_page(cx).is_some()
+        {
+            return;
+        }
+        if self.list.read(cx).is_multi() {
+            self.multi_copy_links(cx);
+        } else if let Some(id) = self.selected(cx) {
+            self.copy_task_download_link(id, cx);
         }
     }
 

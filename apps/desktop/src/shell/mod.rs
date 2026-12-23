@@ -136,6 +136,7 @@ pub(super) enum Popover {
     Concurrency,
     KindFilter,
     MultiMore,
+    UpdateReady,
 }
 
 /// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
@@ -431,6 +432,8 @@ impl Shell {
                             this.backdrop.set_suspended(false, cx);
                             this.list
                                 .update(cx, |list, cx| list.set_suspended(false, cx));
+                            this.updates
+                                .update(cx, |updates, cx| updates.set_window_visible(true, cx));
                             this.schedule_backdrop(window, cx);
                             cx.notify();
                         }
@@ -1350,6 +1353,8 @@ impl Shell {
             self.backdrop.set_suspended(hidden, cx);
             self.list
                 .update(cx, |list, cx| list.set_suspended(hidden, cx));
+            self.updates
+                .update(cx, |updates, cx| updates.set_window_visible(!hidden, cx));
             self.schedule_backdrop(window, cx);
             cx.notify();
         }
@@ -1886,7 +1891,8 @@ impl Render for Shell {
         } else if single && staged {
             div().into_any_element()
         } else {
-            self.render_column(column, single, cx).into_any_element()
+            self.render_column(column, single, window, cx)
+                .into_any_element()
         };
         let corner = self
             .overlay
@@ -1922,6 +1928,7 @@ impl Render for Shell {
             .key_context(self.key_context())
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste_link))
+            .on_action(cx.listener(Self::copy_link_key))
             .on_action(cx.listener(Self::new_task_key))
             .on_action(cx.listener(Self::open_settings_key))
             .on_action(cx.listener(Self::focus_search_key))

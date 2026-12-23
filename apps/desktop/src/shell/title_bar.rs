@@ -11,7 +11,7 @@ use gpui_kit::{
 use super::Shell;
 use crate::tasks::Tasks;
 use crate::ui::TITLE_HEIGHT;
-use crate::widgets::ring;
+use crate::widgets::{self, ring};
 use crate::{format, theme};
 
 /// 标志的小环（画到 [`ring::LOGO_ARC`]）的边长与环宽。
@@ -69,6 +69,9 @@ impl Shell {
             .text_size(px(12.5))
             .text_color(theme::ink_2())
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
             .hover(|s| {
                 s.bg(theme::alpha(theme::accent(), 0.12))
                     .border_color(theme::alpha(theme::accent(), 0.45))
@@ -76,6 +79,12 @@ impl Shell {
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_global_speed_popover(window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_global_speed_popover(window, cx);
+                }
             }))
             .when(active && !single, |pill| {
                 pill.child(crate::widgets::dot(theme::accent(), 6.))
@@ -117,6 +126,129 @@ impl Shell {
                     })
                     .child(if open { "▴" } else { "▾" }),
             );
+        let (ready_version, pending_version, restart_after_queue) = {
+            let updates = self.updates.read(cx);
+            (
+                updates.ready_version(),
+                updates.pending(),
+                updates.restart_after_queue(),
+            )
+        };
+        let update_popover_open = matches!(self.popover, Some(super::Popover::UpdateReady));
+        let busy_tasks = tasks.busy();
+        let update_chip = if let Some(version) = ready_version {
+            let label = if restart_after_queue {
+                tr_format!(
+                    "队列完成后重启 v{version}",
+                    "佇列完成後重新啟動 v{version}",
+                    "Restart after queue · v{version}"
+                )
+            } else if single {
+                tr_format!(
+                    "重启更新 v{version}",
+                    "重新啟動更新 v{version}",
+                    "Restart · v{version}"
+                )
+            } else {
+                tr_format!(
+                    "新版本 v{version} 已就绪 · 重启更新",
+                    "新版本 v{version} 已就緒 · 重新啟動更新",
+                    "v{version} ready · Restart to update"
+                )
+            };
+            Some(
+                div()
+                    .id("update-ready-pill")
+                    .occlude()
+                    .flex_none()
+                    .h(px(30.))
+                    .px(px(11.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(if update_popover_open || restart_after_queue {
+                        theme::alpha(theme::accent(), 0.65)
+                    } else {
+                        theme::alpha(theme::accent(), 0.42)
+                    })
+                    .bg(if update_popover_open || restart_after_queue {
+                        theme::alpha(theme::accent(), 0.2)
+                    } else {
+                        theme::alpha(theme::accent(), 0.13)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink())
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .hover(|s| {
+                        s.bg(theme::alpha(theme::accent(), 0.22))
+                            .border_color(theme::alpha(theme::accent(), 0.65))
+                    })
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let waiting = this.updates.read(cx).restart_after_queue();
+                        if busy_tasks == 0 && !waiting {
+                            this.updates
+                                .update(cx, |updates, cx| updates.apply_ready_and_restart(cx));
+                        } else {
+                            this.toggle_popover(super::Popover::UpdateReady, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, event, _window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            let waiting = this.updates.read(cx).restart_after_queue();
+                            if busy_tasks == 0 && !waiting {
+                                this.updates
+                                    .update(cx, |updates, cx| updates.apply_ready_and_restart(cx));
+                            } else {
+                                this.toggle_popover(super::Popover::UpdateReady, cx);
+                            }
+                        }
+                    }))
+                    .child(crate::widgets::dot(theme::accent(), 6.))
+                    .child(label)
+                    .into_any_element(),
+            )
+        } else {
+            pending_version.map(|version| {
+                div()
+                    .id("update-pending")
+                    .occlude()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .text_size(px(13.))
+                    .text_color(theme::accent())
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .hover(|s| s.text_color(theme::ink()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_updates(window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.open_updates(window, cx);
+                        }
+                    }))
+                    .child(tr_format!(
+                        "新版本 {version}",
+                        "新版本 {version}",
+                        "New version {version}"
+                    ))
+                    .into_any_element()
+            })
+        };
+
         // 可用空间：不足或读不出时标警告色，只标这一段
         let space = tasks.free_space().map(|free| match free {
             Ok(bytes) => (
@@ -144,10 +276,21 @@ impl Shell {
                     .px(px(4.))
                     .py(px(2.))
                     .rounded(px(6.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
                     .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
                     .hover(|s| s.bg(theme::wash()))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.show_home_stage(false, window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.show_home_stage(false, window, cx);
+                        }
                     }))
                     .child(
                         canvas(
@@ -175,23 +318,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(16.))
-                    .children(self.updates.read(cx).pending().map(|version| {
-                        div()
-                            .id("update-pending")
-                            .occlude()
-                            .text_size(px(13.))
-                            .text_color(theme::accent())
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(theme::ink()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_updates(window, cx);
-                            }))
-                            .child(tr_format!(
-                                "新版本 {version}",
-                                "新版本 {version}",
-                                "New version {version}"
-                            ))
-                    }))
+                    .children(update_chip)
                     .child(
                         div()
                             .flex()
@@ -237,6 +364,9 @@ impl Shell {
             .rounded(px(10.))
             .border_1()
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
             .map(|button| {
                 if on {
                     button
@@ -251,6 +381,12 @@ impl Shell {
                 }
             })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_plugins(window, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_plugins(window, cx);
+                }
+            }))
             .child(Icon::new(gpui_kit::assets::IconName::Blocks).size(px(17.)))
             .when(updates > 0, |button| {
                 button.child(
@@ -276,6 +412,9 @@ impl Shell {
             .rounded(px(10.))
             .border_1()
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
             .map(|button| {
                 if on {
                     button
@@ -290,6 +429,12 @@ impl Shell {
                 }
             })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_settings(window, cx);
+                }
+            }))
             .child(Icon::new(IconName::Settings).size(px(17.)))
     }
 }

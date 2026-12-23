@@ -486,6 +486,7 @@ pub struct Patch {
     /// 自定义 DHT 引导节点列表（空数组恢复默认）
     pub dht_bootstrap_nodes: Option<Vec<String>>,
     pub check_updates: Option<bool>,
+    pub update_mode: Option<UpdateMode>,
     pub web_preference: Option<Preference>,
     /// 画质短边上限，像素；null 为不限
     #[serde(default, deserialize_with = "present")]
@@ -540,6 +541,14 @@ pub struct CategoryRulePatch {
     pub extensions: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     pub folder: Option<Option<PathBuf>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateMode {
+    AutoPrepare,
+    NotifyOnly,
+    Manual,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

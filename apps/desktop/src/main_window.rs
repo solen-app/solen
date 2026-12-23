@@ -34,6 +34,7 @@ struct MainWindow {
     /// 应用级内置边下边播播放器（不随左栏任务切换或主窗口收进托盘中断）
     player: Entity<Player>,
     updates: Entity<Updates>,
+    last_proxy: hs_m3u8_core::Proxy,
     clipboard: ClipboardMonitor,
     clipboard_poll: Option<gpui_kit::Task<()>>,
     notify_tx: mpsc::UnboundedSender<NotificationTarget>,
@@ -105,39 +106,52 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
     cx.subscribe(&tasks, |_, event: &TasksEvent, cx| match event {
         TasksEvent::HandedOver(handoff) => hand_over(handoff.clone(), cx),
         TasksEvent::Configured(settings) => configured(settings, cx),
-        TasksEvent::BrowserUi(action) => {
-            if let Some(Ok((window, shell))) = show(None, cx) {
-                match *action {
-                    crate::native_messaging::BrowserUiAction::Activate => {}
-                    crate::native_messaging::BrowserUiAction::OpenBrowserSettings => {
-                        let _ = window.update(cx, |_, window, cx| {
-                            shell.update(cx, |shell, cx| {
-                                shell.open_browser_settings(window, cx);
+        TasksEvent::BrowserUi(action) => match *action {
+            crate::native_messaging::BrowserUiAction::HintUpdateVersion(version) => {
+                if let Some(updates) = self::updates(cx) {
+                    updates.update(cx, |u, cx| u.hint_newer_version(version, cx));
+                }
+            }
+            other => {
+                if let Some(Ok((window, shell))) = show(None, cx) {
+                    match other {
+                        crate::native_messaging::BrowserUiAction::Activate
+                        | crate::native_messaging::BrowserUiAction::HintUpdateVersion(_) => {}
+                        crate::native_messaging::BrowserUiAction::OpenBrowserSettings => {
+                            let _ = window.update(cx, |_, window, cx| {
+                                shell.update(cx, |shell, cx| {
+                                    shell.open_browser_settings(window, cx);
+                                });
                             });
-                        });
-                    }
-                    crate::native_messaging::BrowserUiAction::SelectTask(id) => {
-                        let _ = window.update(cx, |_, window, cx| {
-                            shell.update(cx, |shell, cx| shell.show_browser_task(id, window, cx));
-                        });
-                    }
-                    crate::native_messaging::BrowserUiAction::SelectBatch(batch_id) => {
-                        let _ = window.update(cx, |_, window, cx| {
-                            shell.update(cx, |shell, cx| {
-                                shell.show_browser_batch(batch_id, window, cx);
+                        }
+                        crate::native_messaging::BrowserUiAction::SelectTask(id) => {
+                            let _ = window.update(cx, |_, window, cx| {
+                                shell.update(cx, |shell, cx| {
+                                    shell.show_browser_task(id, window, cx)
+                                });
                             });
-                        });
+                        }
+                        crate::native_messaging::BrowserUiAction::SelectBatch(batch_id) => {
+                            let _ = window.update(cx, |_, window, cx| {
+                                shell.update(cx, |shell, cx| {
+                                    shell.show_browser_batch(batch_id, window, cx);
+                                });
+                            });
+                        }
                     }
                 }
             }
-        }
+        },
         TasksEvent::PluginsChanged
         | TasksEvent::PluginReposChanged
         | TasksEvent::BrowserChanged
         | TasksEvent::BatchCreated(_) => {}
     })
     .detach();
-    let monitor = tasks.read(cx).settings().clipboard_monitor;
+    let (monitor, initial_proxy) = {
+        let s = tasks.read(cx).settings();
+        (s.clipboard_monitor, s.proxy.clone())
+    };
     let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
     let notify_task = cx.spawn(async move |cx| {
         while let Some(target) = notify_rx.recv().await {
@@ -178,6 +192,7 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
         pages,
         player,
         updates,
+        last_proxy: initial_proxy,
         clipboard: ClipboardMonitor::new(),
         clipboard_poll: None,
         notify_tx,
@@ -368,7 +383,15 @@ fn configured(settings: &Settings, cx: &mut App) {
         crate::disk_access::DiskAccessGuide::appearance_changed(cx);
         cx.refresh_windows();
     }
-    updates.update(cx, |updates, cx| updates.follow(settings.check_updates, cx));
+    let proxy_changed = cx
+        .try_global::<MainWindow>()
+        .is_some_and(|main| main.last_proxy != settings.proxy);
+    if proxy_changed {
+        cx.global_mut::<MainWindow>().last_proxy = settings.proxy.clone();
+    }
+    updates.update(cx, |updates, cx| {
+        updates.follow(settings.update_mode, proxy_changed, cx)
+    });
     monitor_clipboard(settings.clipboard_monitor, cx);
 }
 
@@ -495,21 +518,23 @@ pub fn show(
     let pages = cx.global::<MainWindow>().pages.clone();
     cx.activate(true);
     if let Some((handle, shell)) = find(cx) {
-        return Some(
-            handle
-                .update(cx, |_, window, _app| -> gpui_kit::Result<_> {
-                    #[cfg(any(target_os = "windows", target_os = "macos"))]
-                    shell.update(_app, |shell, cx| shell.set_in_tray(false, window, cx))?;
-                    window.activate_window();
-                    Ok((handle, shell))
-                })
-                .and_then(std::convert::identity),
-        );
+        let result = handle
+            .update(cx, |_, window, _app| -> gpui_kit::Result<_> {
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                shell.update(_app, |shell, cx| shell.set_in_tray(false, window, cx))?;
+                window.activate_window();
+                Ok((handle, shell))
+            })
+            .and_then(std::convert::identity);
+        if result.is_ok() {
+            updates.update(cx, |u, cx| u.set_window_visible(true, cx));
+        }
+        return Some(result);
     }
     let opened = gpui_kit::open_window(options(cx), cx, |window, cx| {
         #[cfg(target_os = "linux")]
         solen_webview::apply_dark_window_theme(window);
-        cx.new(|cx| Shell::new(tasks, &pages, player, updates, link, window, cx))
+        cx.new(|cx| Shell::new(tasks, &pages, player, updates.clone(), link, window, cx))
     });
     if let Ok((handle, shell)) = &opened {
         let view = shell.downgrade();
@@ -520,6 +545,7 @@ pub fn show(
             return Some(Err(error));
         }
         cx.global_mut::<MainWindow>().open = Some((*handle, shell.downgrade()));
+        updates.update(cx, |u, cx| u.set_window_visible(true, cx));
     }
     Some(opened)
 }
@@ -626,6 +652,9 @@ fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> 
     let leave = Leave::Window;
     let close = shell.update(cx, |shell, cx| shell.leave(leave, departure, window, cx));
     if close {
+        if let Some(updates) = updates(cx) {
+            updates.update(cx, |u, cx| u.set_window_visible(false, cx));
+        }
         cx.defer(move |cx| {
             tasks.update(cx, |tasks, cx| {
                 if tasks.quit() != Quit::Leaving {

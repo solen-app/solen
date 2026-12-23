@@ -1,8 +1,8 @@
-"""用 Inno Setup 7 构建 Solen 的 Windows 安装程序与便携压缩包。
+"""用 Inno Setup 7 构建 Solen 的 Windows 安装程序与便携压缩包（支持 x64 与 arm64）。
 
-产物为 `solen_<版本>_x64-setup.exe` 与 `solen_<版本>_x64.zip`。
+产物为 `solen_<版本>_<x64|arm64>-setup.exe` 与 `solen_<版本>_<x64|arm64>.zip`。
 Windows 上不再经 cargo-packager 生成 NSIS 模板，而是先以 `--locked` 编译 release 二进制，
-从 MSVC `VCToolsRedistDir` 收集应用本地（App-Local）可再发行运行库 DLL（`vcruntime140.dll`、
+从 MSVC `VCToolsRedistDir` 收集对应架构的应用本地（App-Local）可再发行运行库 DLL（`vcruntime140.dll`、
 `vcruntime140_1.dll`、`msvcp140.dll`）确保纯净 Windows 零依赖启动，再调用 Inno Setup 7.1+ 的
 `ISCC.exe` 编译 `packaging/windows/solen.iss`，并同步打包供免安装使用与 Scoop 解压的便携压缩包。
 """
@@ -12,12 +12,14 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tomllib
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "packaging" / "windows" / "solen.iss"
 BACKGROUND = ROOT / "packaging" / "windows" / "installer-bg.png"
 MIN_INNO_VERSION = (7, 1)
+SUPPORTED_ARCHES = ("x64", "arm64")
 
 # 静态核对 PE 导入表得到的非系统 MSVC 运行库 DLL（App-Local Deployment，微软 REDIST 许可允许随程序分发）
 MSVC_CRT_DLLS = ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
@@ -51,14 +54,31 @@ def workspace_version(cargo_toml: Path = ROOT / "Cargo.toml") -> str:
     return version
 
 
-def expected_output_name(version: str) -> str:
+def host_arch(env: Mapping[str, str] | None = None) -> str:
+    """识别当前 Windows 构建目标架构（优先 `VSCMD_ARG_TGT_ARCH`，其次本机 CPU 架构，默认 `x64`）。"""
+    source = os.environ if env is None else env
+    raw = (source.get("VSCMD_ARG_TGT_ARCH") or source.get("PROCESSOR_ARCHITECTURE") or platform.machine()).lower()
+    if raw in {"arm64", "aarch64"}:
+        return "arm64"
+    return "x64"
+
+
+def _validate_arch(arch: str) -> str:
+    if arch not in SUPPORTED_ARCHES:
+        sys.exit(f"不支持的 Windows 架构：{arch!r}（仅支持 {', '.join(SUPPORTED_ARCHES)}）")
+    return arch
+
+
+def expected_output_name(version: str, arch: str = "x64") -> str:
     """与 `crates/app/src/update.rs` 及发版流程一致的 Windows 安装包文件名。"""
-    return f"solen_{version}_x64-setup.exe"
+    arch = _validate_arch(arch)
+    return f"solen_{version}_{arch}-setup.exe"
 
 
-def expected_portable_name(version: str) -> str:
+def expected_portable_name(version: str, arch: str = "x64") -> str:
     """Windows 便携压缩包与 Scoop 安装源使用的文件名。"""
-    return f"solen_{version}_x64.zip"
+    arch = _validate_arch(arch)
+    return f"solen_{version}_{arch}.zip"
 
 
 def parse_inno_version(banner: str) -> tuple[int, int] | None:
@@ -99,11 +119,13 @@ def _verify_crt_dir(crt_dir: Path) -> Path:
 def find_msvc_crt_dir(
     explicit: str | None = None,
     env: Mapping[str, str] | None = None,
+    arch: str = "x64",
 ) -> Path:
-    """定位包含 x64 App-Local MSVC 运行库 DLL 的目录。
+    """定位包含对应架构（`x64` 或 `arm64`）App-Local MSVC 运行库 DLL 的目录。
 
-    优先级：显式参数 `--crt-dir` → `SOLEN_MSVC_CRT_DIR` → `VCToolsRedistDir/x64/Microsoft.VC14*.CRT`。
+    优先级：显式参数 `--crt-dir` → `SOLEN_MSVC_CRT_DIR` → `VCToolsRedistDir/<arch>/Microsoft.VC14*.CRT`。
     """
+    arch = _validate_arch(arch)
     source = os.environ if env is None else env
     raw = explicit or source.get("SOLEN_MSVC_CRT_DIR")
     if raw:
@@ -112,20 +134,20 @@ def find_msvc_crt_dir(
     redist_root = source.get("VCToolsRedistDir")
     if not redist_root:
         sys.exit(
-            "未设置 VCToolsRedistDir 或 SOLEN_MSVC_CRT_DIR，无法定位 MSVC 运行库 DLL（请先加载 vcvarsall x64 环境）"
+            f"未设置 VCToolsRedistDir 或 SOLEN_MSVC_CRT_DIR，无法定位 MSVC 运行库 DLL（请先加载 vcvarsall {arch} 环境）"
         )
-    x64_dir = Path(redist_root) / "x64"
-    if not x64_dir.is_dir():
-        sys.exit(f"VCToolsRedistDir 下缺少 x64 目录：{x64_dir}")
+    arch_dir = Path(redist_root) / arch
+    if not arch_dir.is_dir():
+        sys.exit(f"VCToolsRedistDir 下缺少 {arch} 目录：{arch_dir}")
     candidates = sorted(
-        (path for path in x64_dir.iterdir() if path.is_dir() and re.fullmatch(r"Microsoft\.VC14\d+\.CRT", path.name)),
+        (path for path in arch_dir.iterdir() if path.is_dir() and re.fullmatch(r"Microsoft\.VC14\d+\.CRT", path.name)),
         key=lambda path: path.name,
         reverse=True,
     )
     for candidate in candidates:
         if all((candidate / name).is_file() for name in MSVC_CRT_DLLS):
             return candidate
-    sys.exit(f"在 {x64_dir} 未找到包含 {', '.join(MSVC_CRT_DLLS)} 的 Microsoft.VC14*.CRT 目录")
+    sys.exit(f"在 {arch_dir} 未找到包含 {', '.join(MSVC_CRT_DLLS)} 的 Microsoft.VC14*.CRT 目录")
 
 
 def verify_iscc_version(iscc: Path) -> tuple[int, int]:
@@ -156,21 +178,28 @@ def verify_iscc_version(iscc: Path) -> tuple[int, int]:
     return version
 
 
-def build_command(
-    iscc: Path,
-    version: str,
-    out_dir: Path,
-    crt_dir: Path,
-    repo_root: Path = ROOT,
-) -> list[str]:
+@dataclass(frozen=True)
+class InstallerBuildSpec:
+    """Inno Setup 编译参数。"""
+
+    version: str
+    out_dir: Path
+    crt_dir: Path
+    repo_root: Path = ROOT
+    arch: str = "x64"
+
+
+def build_command(iscc: Path, spec: InstallerBuildSpec) -> list[str]:
     """组装调用 `ISCC.exe` 的命令行参数。"""
+    arch = _validate_arch(spec.arch)
     return [
         str(iscc),
-        f"--define=AppVersion={version}",
-        f"--define=RepoRoot={repo_root}",
-        f"--define=CrtDir={crt_dir}",
-        f"--define=OutDir={out_dir}",
-        str(repo_root / "packaging" / "windows" / "solen.iss"),
+        f"--define=AppVersion={spec.version}",
+        f"--define=AppArch={arch}",
+        f"--define=RepoRoot={spec.repo_root}",
+        f"--define=CrtDir={spec.crt_dir}",
+        f"--define=OutDir={spec.out_dir}",
+        str(spec.repo_root / "packaging" / "windows" / "solen.iss"),
     ]
 
 
@@ -232,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(description="使用 Inno Setup 7 打包 Windows 安装程序与便携压缩包")
+    parser.add_argument("--arch", choices=SUPPORTED_ARCHES, default=None, help="目标架构：x64 或 arm64（默认自动检测）")
     parser.add_argument("--iscc", help="ISCC.exe 路径（默认读 SOLEN_ISCC 或常见路径）")
     parser.add_argument("--crt-dir", help="MSVC 运行库 DLL 目录（默认读 SOLEN_MSVC_CRT_DIR 或 VCToolsRedistDir）")
     parser.add_argument(
@@ -246,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
         help="跳过 cargo build --release --locked -p solen（已编好二进制时用）",
     )
     args = parser.parse_args(argv)
+    arch = _validate_arch(args.arch or host_arch())
 
     if not SCRIPT.is_file():
         sys.exit(f"缺少安装脚本：{SCRIPT}")
@@ -270,25 +301,28 @@ def main(argv: list[str] | None = None) -> int:
     if not (player_dir / "mpv.exe").is_file():
         sys.exit(f"缺少内置播放器内核（请先运行 make player）：{player_dir / 'mpv.exe'}")
 
-    crt_dir = find_msvc_crt_dir(args.crt_dir)
+    crt_dir = find_msvc_crt_dir(args.crt_dir, arch=arch)
     iscc = find_iscc(args.iscc)
     inno_ver = verify_iscc_version(iscc)
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = build_command(iscc, version, out_dir, crt_dir)
-    out_name = expected_output_name(version)
+    cmd = build_command(
+        iscc,
+        InstallerBuildSpec(version=version, out_dir=out_dir, crt_dir=crt_dir, arch=arch),
+    )
+    out_name = expected_output_name(version, arch)
     sys.stdout.write(
         f"使用 Inno Setup {inno_ver[0]}.{inno_ver[1]} ({iscc}) 与运行库 ({crt_dir}) 编译 {out_name}\n",
     )
     subprocess.run(cmd, cwd=ROOT, check=True)
 
-    installer = out_dir / expected_output_name(version)
+    installer = out_dir / expected_output_name(version, arch)
     if not installer.is_file():
         sys.exit(f"Inno Setup 执行完成，但未生成预期安装包：{installer}")
     sys.stdout.write(f"已生成：{installer}（{installer.stat().st_size} 字节）\n")
 
-    portable = out_dir / expected_portable_name(version)
+    portable = out_dir / expected_portable_name(version, arch)
     build_portable_zip(portable, binary, crt_dir, licenses_dir, player_dir)
     sys.stdout.write(f"已生成：{portable}（{portable.stat().st_size} 字节）\n")
     return 0

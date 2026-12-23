@@ -20,8 +20,8 @@ use crate::web::Container;
 use crate::{
     AccountWait, Ask, CloudFile, CloudProvider, CloudSpec, DuplicatePolicy, Error, Expected,
     Failure, FailureKind, FileSpec, Finished, HlsSpec, Kind, OutputSpec, PendingSpec, Seeding,
-    Settings, Status, StreamPlayerMode, Task, TaskId, TaskSpec, Theme, TorrentSpec, WebSpec,
-    naming,
+    Settings, Status, StreamPlayerMode, Task, TaskId, TaskSpec, Theme, TorrentSpec, UpdateMode,
+    WebSpec, naming,
 };
 use solen_cloud::pikpak::Account;
 use solen_plugin::{FormatKey, Permission, Track};
@@ -31,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 35] = [
+const MIGRATIONS: [Migration; 36] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -67,7 +67,18 @@ const MIGRATIONS: [Migration; 35] = [
     add_aria2_rpc_settings,
     add_torrent_sequential_and_first_last,
     add_stream_player_mode,
+    add_update_mode,
 ];
+
+/// 第 36 版：设置新增三档更新策略列 `update_mode`（`auto-prepare` / `notify-only` / `manual`），并按原有 `check_updates` 回填迁移。
+fn add_update_mode(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN update_mode TEXT NOT NULL DEFAULT 'auto-prepare'
+            CHECK (update_mode IN ('auto-prepare', 'notify-only', 'manual'));
+         UPDATE settings SET update_mode = CASE WHEN check_updates = 0 THEN 'manual' ELSE 'auto-prepare' END;",
+    )?;
+    Ok(())
+}
 
 /// 第 35 版：设置新增边下边播播放器偏好（`builtin` / `external`，默认 `builtin`）。
 fn add_stream_player_mode(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -4720,13 +4731,15 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         aria2_enabled: bool,
         aria2_port: Option<u16>,
         stream_player: String,
+        update_mode: String,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                 torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
-                clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port, stream_player
+                clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port, stream_player,
+                update_mode
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -4762,6 +4775,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 aria2_enabled: row.get(28)?,
                 aria2_port: row.get(29)?,
                 stream_player: row.get(30)?,
+                update_mode: row.get(31)?,
             })
         },
     )?;
@@ -4773,7 +4787,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         ratio,
         minutes,
         upload,
-        check_updates,
+        check_updates: _legacy_check_updates,
         torrent_proxy,
         torrent_port,
         dht_bootstrap_nodes,
@@ -4797,7 +4811,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         aria2_enabled,
         aria2_port,
         stream_player,
+        update_mode,
     } = row;
+    let update_mode = UpdateMode::parse(&update_mode)
+        .ok_or_else(|| Error::Corrupt("设置里的更新策略".to_owned()))?;
+    let check_updates = update_mode.checks_automatically();
     let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
         None => Vec::new(),
@@ -4866,6 +4884,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         seeding,
         upload_limit,
         check_updates,
+        update_mode,
         torrent_proxy,
         torrent_port,
         dht_bootstrap_nodes,
@@ -5236,11 +5255,30 @@ pub fn set_browser_settings(tx: &Transaction<'_>, browser: &BrowserSettings) -> 
     Ok(())
 }
 
-/// 记下要不要自动检查更新。
+/// 记下要不要自动检查更新（同步维护 `update_mode`：关闭写为 `manual`，开启时仅在原为 `manual` 时升为 `auto-prepare`）。
 pub fn set_check_updates(tx: &Transaction<'_>, check: bool) -> Result<(), Error> {
+    if check {
+        tx.execute(
+            "UPDATE settings
+             SET check_updates = 1,
+                 update_mode = CASE WHEN update_mode = 'manual' THEN 'auto-prepare' ELSE update_mode END
+             WHERE id = 1",
+            [],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE settings SET check_updates = 0, update_mode = 'manual' WHERE id = 1",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// 记下应用更新三档策略（同步维护 `check_updates` 列以兼容旧版读取）。
+pub fn set_update_mode(tx: &Transaction<'_>, mode: UpdateMode) -> Result<(), Error> {
     tx.execute(
-        "UPDATE settings SET check_updates = ?1 WHERE id = 1",
-        params![check],
+        "UPDATE settings SET update_mode = ?1, check_updates = ?2 WHERE id = 1",
+        params![mode.code(), mode.checks_automatically()],
     )?;
     Ok(())
 }
@@ -8282,6 +8320,59 @@ mod tests {
         set_status(&tx, id, &Status::Done).unwrap();
         let after = get(&tx, id).unwrap().unwrap();
         assert_eq!(after.result.unwrap().media.as_deref(), Some(&summary));
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_v36_backfills_update_mode_and_creates_v35_backup() {
+        let dir = std::env::temp_dir().join(format!("solen-v36-mig-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..35] {
+                migration(&tx).unwrap();
+            }
+            tx.execute("UPDATE settings SET check_updates = 0 WHERE id = 1", [])
+                .unwrap();
+            tx.pragma_update(None, "user_version", 35).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            backup_file_path(&path, 35).is_file(),
+            "升级至 v36 前应自动生成 v35 备份"
+        );
+        let tx = store.transaction().unwrap();
+        let read = settings(&tx).unwrap();
+        assert_eq!(read.update_mode, UpdateMode::Manual);
+        assert!(!read.check_updates);
+
+        set_update_mode(&tx, UpdateMode::NotifyOnly).unwrap();
+        let read = settings(&tx).unwrap();
+        assert_eq!(read.update_mode, UpdateMode::NotifyOnly);
+        assert!(read.check_updates);
+
+        set_check_updates(&tx, true).unwrap();
+        let read = settings(&tx).unwrap();
+        assert_eq!(read.update_mode, UpdateMode::NotifyOnly);
+
+        set_check_updates(&tx, false).unwrap();
+        let read = settings(&tx).unwrap();
+        assert_eq!(read.update_mode, UpdateMode::Manual);
+        assert!(!read.check_updates);
+
+        set_check_updates(&tx, true).unwrap();
+        let read = settings(&tx).unwrap();
+        assert_eq!(read.update_mode, UpdateMode::AutoPrepare);
+        assert!(read.check_updates);
 
         drop(tx);
         drop(store);

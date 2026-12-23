@@ -18,6 +18,14 @@ def test_workspace_version_and_output_names() -> None:
     version = wi.workspace_version()
     assert wi.expected_output_name(version) == f"solen_{version}_x64-setup.exe"
     assert wi.expected_portable_name(version) == f"solen_{version}_x64.zip"
+    assert wi.expected_output_name(version, "arm64") == f"solen_{version}_arm64-setup.exe"
+    assert wi.expected_portable_name(version, "arm64") == f"solen_{version}_arm64.zip"
+
+
+def test_host_arch_prefers_vscmd_target_arch() -> None:
+    assert wi.host_arch({"VSCMD_ARG_TGT_ARCH": "arm64", "PROCESSOR_ARCHITECTURE": "AMD64"}) == "arm64"
+    assert wi.host_arch({"VSCMD_ARG_TGT_ARCH": "x64", "PROCESSOR_ARCHITECTURE": "ARM64"}) == "x64"
+    assert wi.host_arch({"PROCESSOR_ARCHITECTURE": "ARM64"}) == "arm64"
 
 
 def test_parse_inno_version() -> None:
@@ -33,15 +41,24 @@ def test_build_command_passes_required_defines(tmp_path: Path) -> None:
     iscc = tmp_path / "ISCC.exe"
     out_dir = tmp_path / "out"
     crt_dir = tmp_path / "crt"
-    cmd = wi.build_command(iscc, "0.6.1", out_dir, crt_dir, tmp_path)
+    cmd = wi.build_command(
+        iscc,
+        wi.InstallerBuildSpec(version="0.6.1", out_dir=out_dir, crt_dir=crt_dir, repo_root=tmp_path),
+    )
     assert cmd == [
         str(iscc),
         "--define=AppVersion=0.6.1",
+        "--define=AppArch=x64",
         f"--define=RepoRoot={tmp_path}",
         f"--define=CrtDir={crt_dir}",
         f"--define=OutDir={out_dir}",
         str(tmp_path / "packaging" / "windows" / "solen.iss"),
     ]
+    arm_cmd = wi.build_command(
+        iscc,
+        wi.InstallerBuildSpec(version="0.7.10", out_dir=out_dir, crt_dir=crt_dir, repo_root=tmp_path, arch="arm64"),
+    )
+    assert "--define=AppArch=arm64" in arm_cmd
 
 
 def test_find_iscc_rejects_missing_explicit_path(tmp_path: Path) -> None:
@@ -62,6 +79,12 @@ def test_find_msvc_crt_dir_resolves_latest_vc14_and_rejects_incomplete(tmp_path:
 
     found = wi.find_msvc_crt_dir(env={"VCToolsRedistDir": str(redist)})
     assert found == new_crt
+
+    arm_crt = redist / "arm64" / "Microsoft.VC143.CRT"
+    arm_crt.mkdir(parents=True)
+    for dll in wi.MSVC_CRT_DLLS:
+        (arm_crt / dll).write_bytes(b"arm64")
+    assert wi.find_msvc_crt_dir(env={"VCToolsRedistDir": str(redist)}, arch="arm64") == arm_crt
 
     # 缺少单个 DLL 时显式指定必须失败
     incomplete = tmp_path / "incomplete"
@@ -117,7 +140,11 @@ def test_iss_script_enforces_design_and_upgrade_invariants() -> None:
     # 强制深色 + 日蚀底色 + 背景图 + 简繁英三语 + 当前用户免管理员 + 禁网络盘与 UNC + MSVC CRT 随带
     for required in [
         "AppId=io.github.solen-app.solen",
-        "OutputBaseFilename=solen_{#AppVersion}_x64-setup",
+        "OutputBaseFilename=solen_{#AppVersion}_{#AppArch}-setup",
+        "ArchitecturesAllowed={#ArchFilter}",
+        "ArchitecturesInstallIn64BitMode={#ArchFilter}",
+        '#define ArchFilter "arm64"',
+        '#define ArchFilter "x64compatible"',
         "WizardStyle=modern dark hidebevels includetitlebar",
         "WizardBackColor=#04060A",
         r"WizardBackImageFile={#RepoRoot}\packaging\windows\installer-bg.png",

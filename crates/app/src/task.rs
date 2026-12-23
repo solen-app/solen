@@ -81,6 +81,8 @@ pub(crate) struct Draft {
     pub overwrite: bool,
     /// 是否强制按自动编号避开重名（用户在重名询问中选择另存为时为 true）
     pub auto_number: bool,
+    /// 重名时是否强制弹出重名询问舞台（已完成且原成品仍在磁盘的重新下载，无视全局自动编号设置）
+    pub ask_duplicate: bool,
     /// 用户在确认或重名询问中指定的文件名或主名
     pub custom_name: Option<String>,
     /// 网页视频任务定稿时固化绑定的插件账号 ID
@@ -390,10 +392,65 @@ impl TaskSpec {
         matches!(page.scheme(), "http" | "https").then_some(page)
     }
 
+    /// 导出可分享给他人或粘贴复用的下载链接：
+    /// - 本机 `.torrent` 文件任务（`file://`）：已知 `info_hash` 时转为标准磁力链接（附规范编码的 `dn`），未知时返回 `None`；
+    /// - 其他地址：若含内嵌认证信息（`username` / `password`）则剥离后再返回，避免粘贴分享时泄露凭据。
+    pub fn copyable_download_url(&self) -> Option<String> {
+        if self.url.scheme() == "file" {
+            let info_hash = match &self.kind {
+                Kind::Torrent(t) => Some(t.info_hash.as_str()),
+                Kind::Pending(p) => p.torrent_info_hash.as_deref(),
+                _ => None,
+            }?;
+            return magnet_fallback_url(info_hash, &self.title);
+        }
+        Some(strip_url_userinfo(&self.url))
+    }
+
+    /// 导出可分享的来源网页链接：仅当存在可打开来源页且剥离凭据、归一化后与导出的下载链接不同时返回。
+    pub fn copyable_source_page_url(&self) -> Option<String> {
+        let page = strip_url_userinfo(self.openable_source_page()?);
+        if self.copyable_download_url().as_deref() == Some(page.as_str()) {
+            return None;
+        }
+        Some(page)
+    }
+
     /// 此任务是否是直播录制（不含点播）。
     pub fn is_live(&self) -> bool {
         self.hls().is_some_and(|hls| hls.live)
     }
+}
+
+/// RFC 3986 非保留字符以外的全部字节均做百分号编码，用于磁力链接 `dn` 参数。
+const MAGNET_DN_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// 按 `info_hash` 与可选标题构造标准磁力链接（供复制链接与本地 `.torrent` 缺失回退重下共享）。
+pub(crate) fn magnet_fallback_url(info_hash: &str, title: &str) -> Option<String> {
+    let info_hash = info_hash.trim();
+    if info_hash.is_empty() {
+        return None;
+    }
+    let title = title.trim();
+    if title.is_empty() {
+        return Some(format!("magnet:?xt=urn:btih:{info_hash}"));
+    }
+    let encoded = percent_encoding::utf8_percent_encode(title, MAGNET_DN_ENCODE_SET);
+    Some(format!("magnet:?xt=urn:btih:{info_hash}&dn={encoded}"))
+}
+
+fn strip_url_userinfo(url: &Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.as_str().to_owned();
+    }
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.into()
 }
 
 /// 输出：路径都是以文件名结尾的绝对路径。
@@ -652,6 +709,14 @@ impl Task {
             && !matches!(self.spec.kind, Kind::Torrent(_) | Kind::Cloud(_))
             && (self.spec.pending().is_some() || self.work_dir.is_some())
     }
+
+    /// 已定稿的已完成、失败或已暂停任务支持「重新下载」；待准备与活跃任务不可直接重下。
+    pub fn can_redownload(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Done | Status::Failed(_) | Status::Paused
+        ) && !matches!(self.spec.kind, Kind::Pending(_))
+    }
 }
 
 /// 存储里的一个任务。
@@ -847,5 +912,133 @@ impl From<&Expected> for hs_m3u8_core::Expected {
             last_modified: expected.last_modified.clone(),
             content_type: expected.content_type.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(url: &str, title: &str, kind: Kind) -> TaskSpec {
+        TaskSpec {
+            title: title.to_owned(),
+            url: Url::parse(url).unwrap(),
+            headers: Vec::new(),
+            source_page: None,
+            source_browser: None,
+            kind,
+        }
+    }
+
+    fn pending(info_hash: Option<&str>) -> Kind {
+        Kind::Pending(PendingSpec {
+            folder: PathBuf::from("/tmp"),
+            auto_categorize: false,
+            torrent_info_hash: info_hash.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn copyable_download_url_strips_userinfo_and_preserves_clean_urls() {
+        let with_creds = spec(
+            "https://alice:s3cr%40t@cdn.example.com:8443/path/archive.zip?sig=1#frag",
+            "archive.zip",
+            pending(None),
+        );
+        assert_eq!(
+            with_creds.copyable_download_url().as_deref(),
+            Some("https://cdn.example.com:8443/path/archive.zip?sig=1#frag")
+        );
+
+        let user_only = spec(
+            "http://token@files.example.com/a.bin",
+            "a.bin",
+            pending(None),
+        );
+        assert_eq!(
+            user_only.copyable_download_url().as_deref(),
+            Some("http://files.example.com/a.bin")
+        );
+
+        let magnet = spec(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu",
+            "Ubuntu",
+            pending(Some("0123456789abcdef0123456789abcdef01234567")),
+        );
+        assert_eq!(
+            magnet.copyable_download_url().as_deref(),
+            Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu")
+        );
+    }
+
+    #[test]
+    fn copyable_download_url_converts_local_torrent_to_magnet_or_omits_without_hash() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let finalized = spec(
+            "file:///tmp/local.torrent",
+            "Ubuntu 24.04 & 中文.iso",
+            Kind::Torrent(TorrentSpec {
+                info_hash: hash.to_owned(),
+                root: PathBuf::from("/tmp/Ubuntu 24.04 & 中文.iso"),
+                sequential: false,
+                prioritize_first_last: false,
+            }),
+        );
+        assert_eq!(
+            finalized.copyable_download_url().as_deref(),
+            Some(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu%2024.04%20%26%20%E4%B8%AD%E6%96%87.iso"
+            )
+        );
+
+        let pending_with_hash = spec("file:///tmp/local.torrent", "   ", pending(Some(hash)));
+        assert_eq!(
+            pending_with_hash.copyable_download_url().as_deref(),
+            Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+        );
+
+        let pending_without_hash = spec("file:///tmp/unknown.torrent", "unknown", pending(None));
+        assert_eq!(pending_without_hash.copyable_download_url(), None);
+    }
+
+    #[test]
+    fn copyable_source_page_url_deduplicates_normalized_urls_and_strips_userinfo() {
+        let mut hls = spec(
+            "https://cdn.example.com/live/index.m3u8",
+            "demo",
+            pending(None),
+        );
+        assert_eq!(hls.copyable_source_page_url(), None);
+
+        hls.source_page = Some(Url::parse("https://user:pw@video.example.com/watch?v=1").unwrap());
+        assert_eq!(
+            hls.copyable_source_page_url().as_deref(),
+            Some("https://video.example.com/watch?v=1")
+        );
+
+        // 归一化后与下载链接相同时不重复提供来源页链接
+        let mut same = spec(
+            "https://user:pw@video.example.com:443/watch?v=1",
+            "demo",
+            pending(None),
+        );
+        same.source_page = Some(Url::parse("https://VIDEO.EXAMPLE.COM/watch?v=1").unwrap());
+        assert_eq!(same.copyable_source_page_url(), None);
+
+        // 网页视频任务未单设 source_page 时 openable_source_page() 即 self.url，因此不重复返回
+        let web = spec(
+            "https://video.example.com/watch?v=42",
+            "demo",
+            Kind::Web(WebSpec {
+                extractor: "Example".to_owned(),
+                video_id: "42".to_owned(),
+                video: None,
+                audio: None,
+                container: crate::web::Container::Mp4,
+                path: PathBuf::from("/tmp/demo.mp4"),
+                plugin: "demo-plugin".to_owned(),
+            }),
+        );
+        assert_eq!(web.copyable_source_page_url(), None);
     }
 }

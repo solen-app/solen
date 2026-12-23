@@ -875,6 +875,7 @@ fn build_settings_json(settings: &Settings, pikpak_configured: bool, home: Optio
         "seeding": seeding,
         "uploadLimit": settings.upload_limit.map(std::num::NonZeroU32::get),
         "checkUpdates": settings.check_updates,
+        "updateMode": settings.update_mode.code(),
         "torrentProxy": torrent_proxy,
         "torrentPort": settings.torrent_port,
         "dhtBootstrapNodes": settings.dht_bootstrap_nodes,

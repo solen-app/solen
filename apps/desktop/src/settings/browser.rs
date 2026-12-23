@@ -323,6 +323,21 @@ impl SettingsView {
         cx.open_url(browser.store_url());
     }
 
+    fn open_safari_extension_settings(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            match solen_macos::open_safari_extension_preferences() {
+                Ok(()) => self.browser.action_error = None,
+                Err(reason) => self.browser.action_error = Some(reason),
+            }
+            cx.notify();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.open_extension_store(BrowserKind::Safari, cx);
+        }
+    }
+
     /// 渲染「浏览器扩展」整页各行（稿 E2）。
     pub(super) fn render_browser(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let statuses = self.tasks.read(cx).browser_statuses().to_vec();
@@ -447,16 +462,21 @@ impl SettingsView {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(theme::ink_2())
-                            .child(tr!(
+                    .child(div().text_size(px(13.)).text_color(theme::ink_2()).child(
+                        if cfg!(target_os = "macos") {
+                            tr!(
+                                "未检测到已安装的浏览器（支持 Chrome、Edge、Firefox、Safari）",
+                                "未偵測到已安裝的瀏覽器（支援 Chrome、Edge、Firefox、Safari）",
+                                "No supported browsers detected (Chrome, Edge, Firefox, Safari)"
+                            )
+                        } else {
+                            tr!(
                                 "未检测到已安装的浏览器（支持 Chrome、Edge、Firefox）",
                                 "未偵測到已安裝的瀏覽器（支援 Chrome、Edge、Firefox）",
                                 "No supported browsers detected (Chrome, Edge, Firefox)"
-                            )),
-                    )
+                            )
+                        },
+                    ))
                     .child(
                         Button::new(
                             "browser-redetect",
@@ -534,7 +554,15 @@ impl SettingsView {
                 )
             } else {
                 let time = format_recent_clock(conn.last_seen);
-                let label = if conn.site_cookies {
+                let label = if browser == BrowserKind::Safari {
+                    tr_format!(
+                        "已连接 · 扩展 {} · 右键菜单与网页媒体投递就绪 · 最近 {}",
+                        "已連線 · 擴充功能 {} · 右鍵選單與網頁媒體投遞就緒 · 最近 {}",
+                        "Connected · Extension {} · Context menus & page media ready · Last seen {}",
+                        conn.version,
+                        time
+                    )
+                } else if conn.site_cookies {
                     tr_format!(
                         "已连接 · 扩展 {} · 支持站点登录授权 · 最近 {}",
                         "已連線 · 擴充功能 {} · 支援網站登入授權 · 最近 {}",
@@ -551,7 +579,67 @@ impl SettingsView {
                         time
                     )
                 };
-                (theme::accent(), theme::ink_2(), label, None)
+                let safari_btn = (browser == BrowserKind::Safari).then(|| {
+                    Button::new(
+                        ("browser-safari-prefs", index),
+                        tr!(
+                            "打开 Safari 扩展设置",
+                            "開啟 Safari 擴充功能設定",
+                            "Safari extension settings"
+                        ),
+                        Kind::Secondary,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_safari_extension_settings(cx);
+                    }))
+                });
+                (theme::accent(), theme::ink_2(), label, safari_btn)
+            }
+        } else if browser == BrowserKind::Safari {
+            match &status.registration {
+                BrowserRegistration::Registered => (
+                    theme::ink_3(),
+                    theme::ink_2(),
+                    tr!(
+                        "内置于 Solen.app · 请在「Safari → 设置 → 扩展」中勾选启用 Solen",
+                        "內建於 Solen.app · 請在「Safari → 設定 → 擴充功能」中勾選啟用 Solen",
+                        "Bundled in Solen.app · Enable Solen in Safari → Settings → Extensions"
+                    )
+                    .to_owned(),
+                    Some(
+                        Button::new(
+                            ("browser-safari-prefs", index),
+                            tr!("打开 Safari 扩展设置", "開啟 Safari 擴充功能設定", "Open Safari settings"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_safari_extension_settings(cx);
+                        })),
+                    ),
+                ),
+                BrowserRegistration::NotRegistered(_) => (
+                    theme::ink_3(),
+                    theme::ink_2(),
+                    tr!(
+                        "随已打包的 Solen.app 内置提供 · 启动正式安装包后可在「Safari → 设置 → 扩展」中勾选启用",
+                        "隨已封裝的 Solen.app 內建提供 · 啟動正式安裝套件後可在「Safari → 設定 → 擴充功能」中勾選啟用",
+                        "Bundled inside packaged Solen.app · Launch the installed app and enable Solen in Safari → Settings → Extensions"
+                    )
+                    .to_owned(),
+                    Some(
+                        Button::new(
+                            ("browser-safari-prefs", index),
+                            tr!("打开 Safari 扩展设置", "開啟 Safari 擴充功能設定", "Open Safari settings"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_safari_extension_settings(cx);
+                        })),
+                    ),
+                ),
             }
         } else {
             match &status.registration {

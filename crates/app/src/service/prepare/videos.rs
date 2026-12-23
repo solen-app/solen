@@ -570,6 +570,7 @@ pub(super) fn pair_draft(
         source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
+        ask_duplicate: false,
         custom_name: None,
         plugin_account: None,
         kind: DraftKind::Web(Box::new(WebDraft {

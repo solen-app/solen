@@ -1,9 +1,10 @@
 name: desktop
 
-# 桌面应用的安装包：macOS 出 .dmg、Linux 出 deb（cargo-packager，配置见 apps/desktop/Cargo.toml），Windows 出 Inno Setup
-# 安装程序（packaging/windows/solen.iss），作为本次运行的构建产物上传，名为 solen-<系统>-<架构>。macOS 安装包经 Apple
-# Developer ID Application 签名（hardened runtime）、公证并钉上票据；Windows 与 Linux 暂未代码签名。不出
-# AppImage：它会带上打包机器的 WebKitGTK，而 WebKitGTK 按编译时写死的路径起辅助进程，在别的发行版上网页起不来。
+# 桌面应用的安装包：macOS 出 .dmg、Linux（x86_64 与 aarch64）出 .deb / .rpm / .flatpak，Windows（x64 与 arm64）
+# 出 Inno Setup 安装程序（packaging/windows/solen.iss）与便携 ZIP，作为本次运行的构建产物上传，名为
+# solen-<系统>-<架构>。macOS 安装包经 Apple Developer ID Application 签名（hardened runtime）、公证并钉上票据；
+# Windows 与 Linux 暂未代码签名。不出 AppImage：它会带上打包机器的 WebKitGTK，而 WebKitGTK 按编译时写死的路径起
+# 辅助进程，在别的发行版上网页起不来；改由基于 GNOME Platform 的 Flatpak 提供跨发行版离线包。
 on:
   # 手动试打包：打所选分支的最新提交
   workflow_dispatch:
@@ -29,8 +30,16 @@ jobs:
             formats: app,dmg
           - os: windows-2025
             formats: inno
+            win_arch: x64
+          - os: windows-11-arm
+            formats: inno
+            win_arch: arm64
           - os: ubuntu-24.04
             formats: deb
+            linux_arch: x86_64
+          - os: ubuntu-24.04-arm
+            formats: deb
+            linux_arch: aarch64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
@@ -42,25 +51,83 @@ jobs:
       - name: MSVC 环境（Windows）
         if: runner.os == 'Windows'
         uses: ./.github/actions/msvc-env
+        with:
+          arch: ${{ matrix.win_arch }}
 
-      - name: libtorrent 的 MSYS2 环境（Windows）
+      - name: libtorrent 与 FFmpeg 的 MSYS2 环境（Windows）
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         with:
           msystem: MSYS
           path-type: inherit
           update: false
-          install: xz
+          install: xz make diffutils
 
-      # 与 check.yml 相同的桌面界面系统库（含内置边下边播播放内核依赖 mpv）
-      - name: 桌面界面的系统库（Linux）
+      - name: 准备 Windows ARM64 构建工具（Perl 与 libclang）
+        if: runner.os == 'Windows' && matrix.win_arch == 'arm64'
+        shell: pwsh
+        run: |
+          # OpenSSL Configure 需要 Windows 原生 Perl（Strawberry Perl），避免落回 MSYS2 POSIX perl
+          $perlOk = $false
+          $perlCmd = Get-Command perl.exe -ErrorAction SilentlyContinue
+          if ($perlCmd) {
+            $osName = & $perlCmd.Source -e 'print $^O' 2>$null
+            if ($LASTEXITCODE -eq 0 -and $osName -eq 'MSWin32') { $perlOk = $true }
+          }
+          if (-not $perlOk) {
+            choco install -y strawberryperl --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "安装 Strawberry Perl 失败（退出码 $LASTEXITCODE）" }
+            $spBin = 'C:\Strawberry\perl\bin'
+            if (-not (Test-Path (Join-Path $spBin 'perl.exe'))) {
+              throw "未找到 Strawberry Perl 可执行文件：$spBin\perl.exe"
+            }
+            "$spBin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          # 校验 DLL 为原生 ARM64（PE Machine = 0xAA64），避免 bindgen 进程加载 x64/x86 libclang.dll 报 ERROR_BAD_EXE_FORMAT
+          function Test-Arm64Dll([string]$Path) {
+            if (-not (Test-Path $Path)) { return $false }
+            $fs = [IO.File]::OpenRead($Path)
+            try {
+              $br = New-Object IO.BinaryReader($fs)
+              if ($br.ReadUInt16() -ne 0x5A4D) { return $false }
+              $fs.Seek(0x3C, [IO.SeekOrigin]::Begin) | Out-Null
+              $peOffset = $br.ReadInt32()
+              $fs.Seek($peOffset, [IO.SeekOrigin]::Begin) | Out-Null
+              if ($br.ReadUInt32() -ne 0x00004550) { return $false }
+              $machine = $br.ReadUInt16()
+              return ($machine -eq 0xAA64)
+            } finally {
+              $fs.Dispose()
+            }
+          }
+          $clangCandidates = @()
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products * -property installationPath
+            if ($vs) {
+              $clangCandidates += "$vs\VC\Tools\Llvm\ARM64\bin"
+            }
+          }
+          $clangCandidates += 'C:\Program Files\LLVM\bin'
+          $libclangDir = $clangCandidates | Where-Object { Test-Arm64Dll (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          if (-not $libclangDir) {
+            winget install --id LLVM.LLVM --architecture arm64 --exact --silent --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -ne 0) { throw "安装 ARM64 LLVM 失败（退出码 $LASTEXITCODE）" }
+            $libclangDir = $clangCandidates | Where-Object { Test-Arm64Dll (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          }
+          if (-not $libclangDir) { throw '未找到原生 ARM64（0xAA64）libclang.dll，无法运行 bindgen' }
+          "LIBCLANG_PATH=$libclangDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # 与 check.yml 相同的桌面界面系统库（含内置边下边播播放内核依赖 mpv，以及 RPM/Flatpak 打包与元数据校验工具）
+      - name: 桌面界面的系统库与打包工具（Linux）
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv rpm flatpak appstream desktop-file-utils librsvg2-common
 
       # 随应用带的运行时与 Windows 打包脚本使用 uv；uv 的版本取 pyproject.toml 的 required-version
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
 
       - name: 缓存 FFmpeg 预编译包
+        if: "!(runner.os == 'Windows' && matrix.win_arch == 'arm64')"
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -69,6 +136,12 @@ jobs:
             ~/.cache/hs-m3u8-ffmpeg
           key: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: 静态 LGPL FFmpeg（Windows ARM64）
+        if: runner.os == 'Windows' && matrix.win_arch == 'arm64'
+        uses: ./.github/actions/ffmpeg
+        with:
+          cache-key: ${{ runner.os }}-${{ runner.arch }}
 
       # BT 引擎静态链接；Windows 上要上面的 MSVC 环境与 MSYS2
       - name: libtorrent
@@ -87,6 +160,13 @@ jobs:
           cache-key: ${{ runner.os }}-${{ runner.arch }}
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      # 在导入与解锁 Apple Developer ID 签名钥匙串之前完成外网拉取与 SHA-256 强验签缓存（零远程脚本执行）
+      - name: 拉取并校验 Safari 扩展静态资源包（macOS）
+        if: runner.os == 'macOS'
+        run: |
+          uv run --no-project --python 3.12 python -I scripts/macos_safari_appex.py verify-lock
+          uv run --no-project --python 3.12 python -I scripts/macos_safari_appex.py prepare
 
       # macOS：导入 Developer ID Application 证书至临时钥匙串并存储 notarytool API 凭据（见 scripts/macos_sign.py）。
       # 任一 Secret 缺失即报错终止，不出未签名公证的 macOS 安装包。
@@ -152,10 +232,31 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo install cargo-packager --locked --version 0.11.8
 
-      - name: 打包（macOS / Linux）
+      - name: 打包（macOS / Linux .deb）
         if: runner.os != 'Windows'
         working-directory: apps/desktop
         run: cargo packager --release --formats ${{ matrix.formats }}
+
+      - name: 打包 Linux .rpm 与 Flatpak（Linux）
+        if: runner.os == 'Linux'
+        run: |
+          uv run --no-sync python scripts/linux_rpm.py --arch ${{ matrix.linux_arch }} --skip-build
+          uv run --no-sync python scripts/linux_flatpak.py validate --strict-tools
+          uv run --no-sync python scripts/linux_flatpak.py bundle --arch ${{ matrix.linux_arch }} --skip-build
+
+      - name: 容器实测 .rpm 依赖安装与动态库完整性（Fedora）
+        if: runner.os == 'Linux'
+        run: |
+          rpm_file=$(ls target/release/solen_*_${{ matrix.linux_arch }}.rpm)
+          test -f "$rpm_file"
+          docker run --rm -v "${{ github.workspace }}:/work:ro" fedora:41 bash -euo pipefail -c "
+            dnf install -y --setopt=install_weak_deps=False /work/${rpm_file}
+            test -x /usr/bin/solen
+            test -f /usr/lib/solen/LICENSES/NOTICE.txt
+            test \"\$(cat /usr/lib/solen/.solen-managed-by)\" = 'rpm'
+            ldd /usr/bin/solen
+            ! ldd /usr/bin/solen | grep -F 'not found'
+          "
 
       - name: 签名、公证并核对磁盘映像（macOS）
         if: runner.os == 'macOS'
@@ -183,15 +284,15 @@ jobs:
 
       - name: 打包（Windows）
         if: runner.os == 'Windows'
-        run: uv run --no-sync python -X utf8 scripts/windows_installer.py
+        run: uv run --no-sync python -X utf8 scripts/windows_installer.py --arch ${{ matrix.win_arch }}
 
       - name: 验证安装目录隔离与静默升级（Windows）
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'Solen installation test'
-          $setup = (Get-Item 'target/release/solen_*_x64-setup.exe').FullName
-          $zip = (Get-Item 'target/release/solen_*_x64.zip').FullName
+          $setup = (Get-Item 'target/release/solen_*_${{ matrix.win_arch }}-setup.exe').FullName
+          $zip = (Get-Item 'target/release/solen_*_${{ matrix.win_arch }}.zip').FullName
           $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
           function Test-SolenInstall([string]$Dir, [int]$Expected, [Diagnostics.Process]$PortableHost = $null) {
             $logPath = Join-Path $root ("install-" + [Guid]::NewGuid().ToString('N') + '.log')
@@ -294,7 +395,10 @@ jobs:
             target/release/*.dmg
             target/release/*-setup.exe
             target/release/*_x64.zip
+            target/release/*_arm64.zip
             target/release/*.deb
+            target/release/*.rpm
+            target/release/*.flatpak
 
       - name: 清理临时签名钥匙串（macOS）
         if: always() && runner.os == 'macOS'

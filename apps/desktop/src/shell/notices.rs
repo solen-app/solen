@@ -71,7 +71,11 @@ impl Shell {
             .rev()
             .map(|notice| {
                 let id = notice.id;
-                let border = if notice.action.is_some() {
+                let border = if notice.action.is_some()
+                    || matches!(
+                        notice.content,
+                        crate::tasks::NoticeContent::SoftwareRendering { .. }
+                    ) {
                     theme::outline()
                 } else {
                     theme::alpha(theme::warn(), 0.35)

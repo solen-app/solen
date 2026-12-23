@@ -2,12 +2,23 @@
 ;
 ; 由 scripts/windows_installer.py 调用 ISCC.exe 编译，需通过 /D 传入：
 ;   AppVersion  工作区版本号，如 0.6.1
+;   AppArch     目标架构：x64 或 arm64（默认 x64）
 ;   RepoRoot    仓库根目录绝对路径
 ;   CrtDir      随带的 Microsoft Visual C++ 运行库 DLL 目录（vcruntime140.dll 等）
 ;   OutDir      安装包输出目录（默认 target\release）
 
 #ifndef AppVersion
   #error "必须传入 /DAppVersion=<主.次.修订>"
+#endif
+#ifndef AppArch
+  #define AppArch "x64"
+#endif
+#if AppArch == "arm64"
+  #define ArchFilter "arm64"
+#elif AppArch == "x64"
+  #define ArchFilter "x64compatible"
+#else
+  #error "AppArch 仅支持 x64 或 arm64"
 #endif
 #ifndef RepoRoot
   #error "必须传入 /DRepoRoot=<仓库根目录>"
@@ -38,8 +49,8 @@ DirExistsWarning=no
 AllowNetworkDrive=no
 AllowUNCPath=no
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#ArchFilter}
+ArchitecturesInstallIn64BitMode={#ArchFilter}
 CloseApplications=yes
 CloseApplicationsFilter=solen.exe,mpv.exe
 RestartApplications=no
@@ -49,7 +60,7 @@ UsePreviousLanguage=no
 Compression=lzma2/ultra64
 SolidCompression=yes
 OutputDir={#OutDir}
-OutputBaseFilename=solen_{#AppVersion}_x64-setup
+OutputBaseFilename=solen_{#AppVersion}_{#AppArch}-setup
 SetupIconFile={#RepoRoot}\apps\desktop\assets\icons\icon.ico
 UninstallDisplayIcon={app}\solen.exe
 UninstallDisplayName=Solen

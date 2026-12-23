@@ -307,16 +307,12 @@ impl Render for PasteBar {
             .items_center()
             .gap(px(8.))
             .child(
-                widgets::input_frame()
+                widgets::input_frame_focused(focused)
                     .id("paste-field")
                     .flex_1()
                     .h_full()
                     .px(px(4.))
-                    .border_color(if focused {
-                        theme::accent()
-                    } else {
-                        theme::outline()
-                    })
+                    .when(!focused, |d| d.border_color(theme::outline()))
                     .cursor_text()
                     .on_click(cx.listener(|this, _, window, cx| this.focus(window, cx)))
                     .text_size(px(14.))

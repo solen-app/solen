@@ -1442,6 +1442,156 @@ impl Tasks {
         Ok(rx)
     }
 
+    /// 重新下载已定稿的已完成、失败或已暂停任务，返回新建任务的编号。
+    pub fn redownload(
+        &mut self,
+        id: TaskId,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
+        self.redownload_inner(id, false, cx)
+    }
+
+    /// 批量重下前预先锁定全部合格目标，防止处理前项期间重复点击或其他批量操作介入。
+    pub fn reserve_redownload(&mut self, ids: &[TaskId], cx: &mut Context<Self>) -> Vec<TaskId> {
+        if self.quitting() {
+            return Vec::new();
+        }
+        let mut reserved = Vec::new();
+        for &id in ids {
+            if let Some(row) = self.row_mut(id)
+                && row.idle()
+                && !row.logging_in()
+                && row.task.can_redownload()
+            {
+                row.redownloading = true;
+                reserved.push(id);
+            }
+        }
+        if !reserved.is_empty() {
+            cx.notify();
+        }
+        reserved
+    }
+
+    /// 释放尚未消费的批量重下预占标记（如退出或提前中止时）。
+    pub fn release_redownload(&mut self, ids: &[TaskId], cx: &mut Context<Self>) {
+        let mut changed = false;
+        for &id in ids {
+            if let Some(row) = self.row_mut(id)
+                && row.redownloading
+            {
+                row.redownloading = false;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 消费已由 [`Tasks::reserve_redownload`] 锁定的单个任务并执行重新下载。
+    pub fn redownload_reserved(
+        &mut self,
+        id: TaskId,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
+        self.redownload_inner(id, true, cx)
+    }
+
+    fn redownload_inner(
+        &mut self,
+        id: TaskId,
+        already_reserved: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
+        if self.quitting() {
+            if already_reserved && let Some(row) = self.row_mut(id) {
+                row.redownloading = false;
+            }
+            return Err(tr!(
+                "正在退出应用，无法重新下载",
+                "正在退出應用程式，無法重新下載",
+                "Cannot redownload while quitting"
+            )
+            .to_owned());
+        }
+        let at = match now_seconds() {
+            Ok(at) => at,
+            Err(err) => {
+                if already_reserved && let Some(row) = self.row_mut(id) {
+                    row.redownloading = false;
+                }
+                return Err(err);
+            }
+        };
+        let Some(row) = self.row_mut(id) else {
+            return Err(tr!("找不到该任务", "找不到該任務", "Task not found").to_owned());
+        };
+        let busy = if already_reserved {
+            row.resuming
+                || row.replacing_source
+                || row.discarding
+                || row.forgetting
+                || row.logging_in()
+        } else {
+            !row.idle() || row.logging_in()
+        };
+        if busy {
+            if already_reserved {
+                row.redownloading = false;
+            }
+            return Err(tr!(
+                "任务正在处理中，请稍候",
+                "任務正在處理中，請稍候",
+                "Task is busy"
+            )
+            .to_owned());
+        }
+        if !row.task.can_redownload() {
+            if already_reserved {
+                row.redownloading = false;
+            }
+            return Err(tr!(
+                "当前状态不支持重新下载",
+                "目前狀態不支援重新下載",
+                "This task cannot be redownloaded right now"
+            )
+            .to_owned());
+        }
+        row.redownloading = true;
+        let title = self.title(id);
+        let handle = self.service.redownload(id, at);
+        let (reply, rx) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let result = match handle.await {
+                Ok(Ok(created)) => Ok(created.id),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "重新下载任务时出错：{join}",
+                    "重新下載任務時出錯：{join}",
+                    "Could not start redownload. {join}"
+                )),
+            };
+            let _gone = this.update(cx, |this, cx| {
+                if let Some(row) = this.row_mut(id) {
+                    row.redownloading = false;
+                }
+                if let Err(ref reason) = result {
+                    this.add_notice(tr_format!(
+                        "「{title}」重新下载失败：{reason}",
+                        "「{title}」重新下載失敗：{reason}",
+                        "Could not redownload “{title}”. {reason}"
+                    ));
+                }
+                cx.notify();
+            });
+            let _unread = reply.send(result);
+        })
+        .detach();
+        cx.notify();
+        Ok(rx)
+    }
+
     /// 清除未确认换源状态（对应「换一个地址」），原任务与已下数据不变。
     pub fn dismiss_unconfirmed(&mut self, id: TaskId, cx: &mut Context<Self>) {
         match self.service.dismiss_unconfirmed(id) {

@@ -6,27 +6,36 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 最多保留多少份历史崩溃日志，避免长期积累占用磁盘。
 const MAX_CRASH_LOGS: usize = 10;
 
-/// 应用数据目录下的崩溃日志目录；在启动解析完数据目录后注册一次。
-static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// 应用数据目录下的崩溃日志目录；启动初期可先注册已知便携目录，待完整解析数据目录后更新。
+static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// 注册崩溃日志存放目录（`<data_dir>/crashes`）；多次调用只生效第一次。
+/// 注册或更新崩溃日志存放目录（`<data_dir>/crashes`）。
 pub fn set_crash_dir(dir: PathBuf) {
-    let _already = CRASH_DIR.set(dir);
+    let mut slot = CRASH_DIR.lock().unwrap_or_else(PoisonError::into_inner);
+    *slot = Some(dir);
+}
+
+/// 读取当前已注册的崩溃日志目录；在 panic hook 中使用 `try_lock`，避免锁竞争导致二次卡死。
+fn current_crash_dir() -> (PathBuf, bool) {
+    match CRASH_DIR.try_lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(dir) => (dir.clone(), true),
+            None => (std::env::temp_dir(), false),
+        },
+        Err(_) => (std::env::temp_dir(), false),
+    }
 }
 
 /// 将未捕获 panic 的脱敏报告写入崩溃日志目录（未注册目录时直接写入系统临时目录，不创建共享固定子目录），
 /// 返回写入的文件路径；写入失败时返回 `None`。
 pub fn write_crash_log(version: &str, info: &std::panic::PanicHookInfo<'_>) -> Option<PathBuf> {
-    let (dir, prune) = match CRASH_DIR.get() {
-        Some(dir) => (dir.clone(), true),
-        None => (std::env::temp_dir(), false),
-    };
+    let (dir, prune) = current_crash_dir();
     let thread = std::thread::current()
         .name()
         .unwrap_or("unnamed")
@@ -44,6 +53,20 @@ pub fn write_crash_log(version: &str, info: &std::panic::PanicHookInfo<'_>) -> O
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
     write_crash_report(
         &dir, prune, version, &thread, &location, payload, &backtrace,
+    )
+}
+
+/// 将导致无法打开界面窗口的致命启动错误脱敏落盘，返回写入的文件路径；写入失败时返回 `None`。
+pub fn write_startup_error_log(version: &str, title: &str, detail: &str) -> Option<PathBuf> {
+    let (dir, prune) = current_crash_dir();
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_owned();
+    let message = format!("{title}: {detail}");
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    write_crash_report(
+        &dir, prune, version, &thread, "startup", &message, &backtrace,
     )
 }
 
@@ -271,5 +294,31 @@ mod tests {
         assert!(!dir.join("solen-crash-0000000001-000001-000.log").exists());
         assert!(!dir.join("solen-crash-0000000002-000001-000.log").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn set_crash_dir_updates_target_and_writes_redacted_startup_error() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        struct ResetCrashDir;
+        impl Drop for ResetCrashDir {
+            fn drop(&mut self) {
+                let mut slot = CRASH_DIR.lock().unwrap_or_else(PoisonError::into_inner);
+                *slot = None;
+            }
+        }
+        let _serial = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _reset = ResetCrashDir;
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        set_crash_dir(dir1.path().to_path_buf());
+        set_crash_dir(dir2.path().to_path_buf());
+        let written =
+            write_startup_error_log("0.7.10", "启动失败", "DirectX 初始化失败 token=topsecret")
+                .unwrap();
+        assert_eq!(written.parent(), Some(dir2.path()));
+        let text = fs::read_to_string(&written).unwrap();
+        assert!(text.contains("location: startup"), "{text}");
+        assert!(text.contains("DirectX 初始化失败"), "{text}");
+        assert!(!text.contains("topsecret"), "{text}");
     }
 }

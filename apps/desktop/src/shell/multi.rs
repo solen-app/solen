@@ -37,6 +37,8 @@ pub(super) struct MultiSummary {
     pub paused_resumable: usize,
     pub failed_retryable: usize,
     pub limitable: usize,
+    pub copyable_links: usize,
+    pub redownloadable: usize,
     pub total_size: u64,
     pub unknown: usize,
     pub downloaded: u64,
@@ -108,6 +110,8 @@ impl Shell {
             paused_resumable: 0,
             failed_retryable: 0,
             limitable: 0,
+            copyable_links: 0,
+            redownloadable: 0,
             total_size: 0,
             unknown: 0,
             downloaded: 0,
@@ -166,6 +170,12 @@ impl Shell {
                 && row.task.spec.pending().is_none()
             {
                 s.limitable += 1;
+            }
+            if row.task.spec.copyable_download_url().is_some() {
+                s.copyable_links += 1;
+            }
+            if row.idle() && !row.logging_in() && row.task.can_redownload() {
+                s.redownloadable += 1;
             }
             if let Some(res) = &row.task.result {
                 s.downloaded += res.bytes;
@@ -423,6 +433,38 @@ impl Shell {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(remove_btn)
+                                    .when(summary.copyable_links > 0, |bar| {
+                                        bar.child(
+                                            Button::new(
+                                                "multi-copy-links",
+                                                tr!(
+                                                    "复制下载链接",
+                                                    "複製下載連結",
+                                                    "Copy download links"
+                                                ),
+                                                ButtonKind::Text,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.multi_copy_links(cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(summary.redownloadable > 0, |bar| {
+                                        bar.child(
+                                            Button::new(
+                                                "multi-redownload",
+                                                tr!("重新下载", "重新下載", "Redownload"),
+                                                ButtonKind::Text,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.multi_redownload(window, cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
                                     .when(summary.limitable > 0, |bar| {
                                         bar.child(
                                             Button::new(
@@ -508,7 +550,11 @@ impl Shell {
     pub(super) fn render_single_multi_bar(&self, cx: &Context<Self>) -> Stateful<Div> {
         let summary = self.multi_summary(cx);
         let count = summary.ids.len();
-        let has_more = summary.queued > 0 || summary.failed_retryable > 0 || summary.limitable > 0;
+        let has_more = summary.queued > 0
+            || summary.failed_retryable > 0
+            || summary.limitable > 0
+            || summary.copyable_links > 0
+            || summary.redownloadable > 0;
         div()
             .id("single-multi-bar")
             .occlude()
@@ -692,6 +738,119 @@ impl Shell {
                 }
             }
         });
+        cx.notify();
+    }
+
+    pub(super) fn multi_copy_links(&mut self, cx: &mut Context<Self>) {
+        let ids = self.list.read(cx).multi_selected();
+        let links: Vec<String> = {
+            let tasks = self.tasks.read(cx);
+            ids.into_iter()
+                .filter_map(|id| tasks.row(id)?.task.spec.copyable_download_url())
+                .collect()
+        };
+        let count = links.len();
+        if count == 0 {
+            return;
+        }
+        crate::clipboard::write_text(links.join("\n"), cx);
+        let notice = if count == 1 {
+            tr!("已复制下载链接", "已複製下載連結", "Download link copied").to_owned()
+        } else {
+            tr_format!(
+                "已复制 {count} 条下载链接",
+                "已複製 {count} 條下載連結",
+                "Copied {count} download links"
+            )
+        };
+        self.tell(notice, cx);
+        cx.notify();
+    }
+
+    pub(super) fn multi_redownload(
+        &mut self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.list.read(cx).multi_selected();
+        let targets = self
+            .tasks
+            .update(cx, |tasks, cx| tasks.reserve_redownload(&selected, cx));
+        if targets.is_empty() {
+            return;
+        }
+        let tasks_entity = self.tasks.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut created = Vec::new();
+            let mut failed = 0usize;
+            let mut first_error: Option<String> = None;
+            for (idx, &id) in targets.iter().enumerate() {
+                let rx = match this.update(cx, |this, cx| {
+                    this.tasks
+                        .update(cx, |tasks, cx| tasks.redownload_reserved(id, cx))
+                }) {
+                    Ok(Ok(rx)) => rx,
+                    Ok(Err(err)) => {
+                        failed += 1;
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        tasks_entity.update(cx, |tasks, cx| {
+                            tasks.release_redownload(&targets[idx..], cx);
+                        });
+                        return;
+                    }
+                };
+                match rx.await {
+                    Ok(Ok(new_id)) => created.push(new_id),
+                    Ok(Err(err)) => {
+                        failed += 1;
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        failed += 1;
+                    }
+                }
+            }
+            let _closed = this.update_in(cx, |this, _, cx| {
+                let ok = created.len();
+                if ok == 1 && failed == 0 {
+                    this.return_to_batch = None;
+                    this.select(created[0], super::By::Paste, cx);
+                    this.tell(
+                        tr!("已开始重新下载", "已開始重新下載", "Started redownloading").to_owned(),
+                        cx,
+                    );
+                } else if ok > 0 && failed == 0 {
+                    this.tell(
+                        tr_format!(
+                            "已重新开始下载 {ok} 个任务",
+                            "已重新開始下載 {ok} 個任務",
+                            "Started redownloading {ok} tasks"
+                        ),
+                        cx,
+                    );
+                } else if ok > 0 {
+                    this.tell(
+                        tr_format!(
+                            "已重新开始下载 {ok} 个任务，{failed} 个失败",
+                            "已重新開始下載 {ok} 個任務，{failed} 個失敗",
+                            "Started redownloading {ok} tasks, {failed} failed"
+                        ),
+                        cx,
+                    );
+                } else if let Some(err) = first_error {
+                    this.tell(err, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

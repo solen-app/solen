@@ -302,6 +302,22 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
             );
         }
     }
+    if row.idle()
+        && !row.logging_in()
+        && row.task.can_redownload()
+        && !scene
+            .acts
+            .iter()
+            .any(|act| matches!(act, Act::Redownload | Act::ReplaceRedownload))
+    {
+        push_more(&mut scene.acts, MoreItem::Redownload);
+    }
+    if row.task.spec.copyable_download_url().is_some() {
+        push_more(&mut scene.acts, MoreItem::CopyDownloadLink);
+    }
+    if row.task.spec.copyable_source_page_url().is_some() {
+        push_more(&mut scene.acts, MoreItem::CopySourcePageLink);
+    }
     if row.discarding {
         scene.readout.state = tr!("放弃中", "放棄中", "Discarding").into();
         scene.readout.line = if row.task.spec.pending().is_some() {
@@ -451,6 +467,111 @@ mod testing {
         match &scene.readout.big {
             Big::Figure { number, .. } => number,
             Big::Phrase(text) => panic!("盘里是一句话：{text}"),
+        }
+    }
+
+    fn more_items(scene: &Scene) -> Vec<MoreItem> {
+        scene
+            .acts
+            .iter()
+            .find_map(|act| match act {
+                Act::More(items) => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn scene_exposes_copy_links_in_more_menu_across_statuses() {
+        let a = around();
+        for status in [
+            Status::Preparing,
+            Status::Queued,
+            Status::Running,
+            Status::Paused,
+            Status::Done,
+            Status::Waiting(solen_app::Ask::Confirm),
+            Status::Failed(solen_app::Failure {
+                kind: solen_app::FailureKind::Network,
+                message: String::new(),
+            }),
+        ] {
+            let mut r = crate::tasks::sample::row(status, false, None);
+            if matches!(r.task.status, Status::Preparing | Status::Waiting(_)) {
+                r.task.spec.kind = Kind::Pending(solen_app::PendingSpec {
+                    folder: std::path::PathBuf::from("/tmp"),
+                    auto_categorize: false,
+                    torrent_info_hash: None,
+                });
+            }
+            let items = more_items(&scene(&r, &a, None));
+            assert!(
+                items.contains(&MoreItem::CopyDownloadLink),
+                "status {:?} should include CopyDownloadLink",
+                r.task.status
+            );
+            assert!(!items.contains(&MoreItem::CopySourcePageLink));
+
+            r.task.spec.source_page =
+                Some(hs_m3u8_core::Url::parse("https://origin.example/page").unwrap());
+            let items = more_items(&scene(&r, &a, None));
+            assert!(items.contains(&MoreItem::CopyDownloadLink));
+            assert!(items.contains(&MoreItem::CopySourcePageLink));
+        }
+
+        // 本机 .torrent 文件无 info_hash 时不提供无效的复制下载链接
+        let mut local_unknown = crate::tasks::sample::row(Status::Preparing, false, None);
+        local_unknown.task.spec.url = hs_m3u8_core::Url::parse("file:///tmp/demo.torrent").unwrap();
+        local_unknown.task.spec.kind = Kind::Pending(solen_app::PendingSpec {
+            folder: std::path::PathBuf::from("/tmp"),
+            auto_categorize: false,
+            torrent_info_hash: None,
+        });
+        let items = more_items(&scene(&local_unknown, &a, None));
+        assert!(!items.contains(&MoreItem::CopyDownloadLink));
+    }
+
+    #[test]
+    fn scene_exposes_redownload_in_bar_for_missing_done_and_in_more_for_stopped_tasks() {
+        let a = around();
+        // 已完成且文件仍在：在「更多」菜单中提供重新下载，底栏不重复放按钮
+        let mut done_present = crate::tasks::sample::row(Status::Done, false, None);
+        done_present.present = Some(crate::tasks::Present {
+            playable: false,
+            issue: None,
+            shown: Some(std::path::PathBuf::from("/tmp/demo.mp4")),
+        });
+        let s = scene(&done_present, &a, None);
+        assert!(!s.acts.contains(&Act::Redownload));
+        assert!(more_items(&s).contains(&MoreItem::Redownload));
+
+        // 已完成但文件不在原处：底栏直接放出「重新下载」，「更多」菜单不重复
+        let mut done_missing = crate::tasks::sample::row(Status::Done, false, None);
+        done_missing.present = Some(crate::tasks::Present {
+            playable: false,
+            issue: None,
+            shown: None,
+        });
+        let s = scene(&done_missing, &a, None);
+        assert!(s.acts.contains(&Act::Redownload));
+        assert!(!more_items(&s).contains(&MoreItem::Redownload));
+
+        // 失败与已暂停（空闲、非登录中）：在「更多」菜单中提供重新下载
+        for status in [
+            Status::Paused,
+            Status::Failed(solen_app::Failure {
+                kind: solen_app::FailureKind::Network,
+                message: String::new(),
+            }),
+        ] {
+            let r = crate::tasks::sample::row(status, false, None);
+            assert!(more_items(&scene(&r, &a, None)).contains(&MoreItem::Redownload));
+        }
+
+        // 运行中与排队中不提供重新下载
+        for status in [Status::Running, Status::Queued] {
+            let r = crate::tasks::sample::row(status, false, None);
+            assert!(!more_items(&scene(&r, &a, None)).contains(&MoreItem::Redownload));
         }
     }
 }

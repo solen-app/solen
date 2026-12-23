@@ -626,6 +626,8 @@ fn nav_item(
     selected: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> Stateful<Div> {
+    let on_click = std::rc::Rc::new(on_click);
+    let on_key = std::rc::Rc::clone(&on_click);
     let item = div()
         .id(id)
         .h(px(38.))
@@ -635,7 +637,16 @@ fn nav_item(
         .rounded(px(widgets::CONTROL_RADIUS))
         .text_size(px(13.5))
         .cursor_pointer()
-        .on_click(on_click)
+        .key_context(widgets::CONTROL_CONTEXT)
+        .tab_index(0)
+        .focus_visible(widgets::focus_ring_style)
+        .on_click(move |event, window, cx| on_click(event, window, cx))
+        .on_key_down(move |event, window, cx| {
+            if widgets::is_keyboard_activate(event) {
+                cx.stop_propagation();
+                on_key(&ClickEvent::default(), window, cx);
+            }
+        })
         .child(label);
     if selected {
         widgets::lit(item, Toward::Right, theme::accent())

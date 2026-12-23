@@ -53,10 +53,31 @@ class Target(NamedTuple):
     stdlib: str
     # 要裁掉的，相对于包的根；可带通配符（Path.glob 的写法）
     trimmed: tuple[str, ...]
-    quickjs_asset: str
+    # QuickJS-NG 预编译资产名；None 表示从官方锁定版本源码包原地编译（如 Windows ARM64）
+    quickjs_asset: str | None
     quickjs_sha256: str
     # QuickJS-NG 在 dist 与组件目录里的文件名
     quickjs_file: str
+
+
+# QuickJS-NG 官方源码包 SHA-256（无上游预编译二进制的平台用 CMake + MSVC 原生构建）
+QUICKJS_SOURCE_SHA256 = "28bcd89aa3683fd2a946537e5ce3f11cc46b5cbf3383c7561aaef3df5ff9f1dd"
+
+# Windows 平台都裁掉的：头文件、开发库、脚本、Tcl/Tk 与测试扩展模块
+WINDOWS_TRIMMED = (
+    "python/include",
+    "python/libs",
+    "python/Scripts",
+    "python/tcl",
+    "python/pythonw.exe",
+    "python/DLLs/_tkinter.pyd",
+    "python/DLLs/tcl86t.dll",
+    "python/DLLs/tk86t.dll",
+    # 只有 _tkinter 链它（PYTHON.json）；zlib 模块编在 python313.dll 里
+    "python/DLLs/zlib1.dll",
+    "python/DLLs/_test*.pyd",
+    "python/DLLs/_ctypes_test.pyd",
+)
 
 
 # 各平台都裁掉的标准库部分（相对于标准库目录）：图形界面、开发工具、交互式命令行
@@ -109,27 +130,33 @@ TARGETS = {
         quickjs_sha256="85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d",
         quickjs_file="qjs",
     ),
+    "aarch64-unknown-linux-gnu": Target(
+        python_sha256="55c00325f7c1fddf325dfc621aabdfbbac4dc54adda224af88ec411dc12db239",
+        python_executable="python/bin/python3",
+        stdlib=f"python/lib/python{PYTHON_MINOR}",
+        trimmed=UNIX_TRIMMED,
+        quickjs_asset="qjs-linux-aarch64",
+        quickjs_sha256="2c005c7171424a598d31c53c8dc4a0ae2e4958eb6fbb37908c885a307c78187c",
+        quickjs_file="qjs",
+    ),
     # python.exe 要 python313.dll；python3.dll 给按稳定 ABI 编译的扩展模块（curl_cffi 等）用，都留着
     "x86_64-pc-windows-msvc": Target(
         python_sha256="2e0fed09d48989f64c9305da9ff2d37a41c0d13ab2aa6283405b2b620dfbf805",
         python_executable="python/python.exe",
         stdlib="python/Lib",
-        trimmed=(
-            "python/include",
-            "python/libs",
-            "python/Scripts",
-            "python/tcl",
-            "python/pythonw.exe",
-            "python/DLLs/_tkinter.pyd",
-            "python/DLLs/tcl86t.dll",
-            "python/DLLs/tk86t.dll",
-            # 只有 _tkinter 链它（PYTHON.json）；zlib 模块编在 python313.dll 里
-            "python/DLLs/zlib1.dll",
-            "python/DLLs/_test*.pyd",
-            "python/DLLs/_ctypes_test.pyd",
-        ),
+        trimmed=WINDOWS_TRIMMED,
         quickjs_asset="qjs-windows-x86_64.exe",
         quickjs_sha256="ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7",
+        quickjs_file="qjs.exe",
+    ),
+    # QuickJS-NG v0.18.0 尚未发布 Windows ARM64 预编译包，从官方锁定源码在 MSVC ARM64 环境下原生编译
+    "aarch64-pc-windows-msvc": Target(
+        python_sha256="0a8840071810ddb8565256cd406b466d4e9dc6dc523395a5477880dbc4f67eb3",
+        python_executable="python/python.exe",
+        stdlib="python/Lib",
+        trimmed=WINDOWS_TRIMMED,
+        quickjs_asset=None,
+        quickjs_sha256=QUICKJS_SOURCE_SHA256,
         quickjs_file="qjs.exe",
     ),
 }
@@ -243,6 +270,43 @@ def present(triple: str) -> bool:
     )
 
 
+def build_quickjs_from_source(source_tarball: bytes, target: Target) -> bytes:
+    """从官方锁定版本的 QuickJS-NG 源码包使用 CMake 原生编译出 `qjs` 可执行文件。"""
+    src_root = BUILD / f"quickjs-{QUICKJS_VERSION}-src"
+    build_dir = BUILD / f"quickjs-{QUICKJS_VERSION}-cmake"
+    shutil.rmtree(src_root, ignore_errors=True)
+    shutil.rmtree(build_dir, ignore_errors=True)
+    src_root.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(source_tarball), mode="r:gz") as tar:
+        tar.extractall(src_root, filter="data")
+    extracted = src_root / f"quickjs-{QUICKJS_VERSION}"
+    if not (extracted / "CMakeLists.txt").is_file():
+        message = f"QuickJS-NG 源码包目录结构异常：{extracted}"
+        raise RuntimeError(message)
+    cmake_args = [
+        "cmake",
+        "-S",
+        str(extracted),
+        "-B",
+        str(build_dir),
+        "-G",
+        "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        # 静态链接 MSVC CRT（/MT），确保解包到独立插件运行时目录的 qjs.exe 在纯净 Windows 上零运行库依赖
+        "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW",
+        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+        "-DQJS_BUILD_EXAMPLES=OFF",
+        "-DQJS_ENABLE_INSTALL=OFF",
+    ]
+    subprocess.run(cmake_args, check=True)
+    subprocess.run(["cmake", "--build", str(build_dir), "--target", "qjs_exe"], check=True)
+    built = build_dir / target.quickjs_file
+    if not built.is_file():
+        message = f"QuickJS-NG 编译完成但未生成 {built}"
+        raise RuntimeError(message)
+    return built.read_bytes()
+
+
 def main() -> None:
     """为本机这个目标备好 dist；`--present` 时只看是否已备好（见 `present`），没有时退出码为 1。"""
     triple = host()
@@ -259,9 +323,17 @@ def main() -> None:
     python_url = (
         f"https://github.com/astral-sh/python-build-standalone/releases/download/{PYTHON_RELEASE}/{python_name}"
     )
-    quickjs_url = f"https://github.com/quickjs-ng/quickjs/releases/download/v{QUICKJS_VERSION}/{target.quickjs_asset}"
     python_package = fetch(python_url, target.python_sha256, BUILD / python_name)
-    quickjs = fetch(quickjs_url, target.quickjs_sha256, BUILD / target.quickjs_asset)
+    if target.quickjs_asset is not None:
+        quickjs_url = (
+            f"https://github.com/quickjs-ng/quickjs/releases/download/v{QUICKJS_VERSION}/{target.quickjs_asset}"
+        )
+        quickjs = fetch(quickjs_url, target.quickjs_sha256, BUILD / target.quickjs_asset)
+    else:
+        source_name = f"quickjs-v{QUICKJS_VERSION}.tar.gz"
+        source_url = f"https://github.com/quickjs-ng/quickjs/archive/refs/tags/v{QUICKJS_VERSION}.tar.gz"
+        source_tarball = fetch(source_url, target.quickjs_sha256, BUILD / source_name)
+        quickjs = build_quickjs_from_source(source_tarball, target)
 
     unpacked = BUILD / "python"
     shutil.rmtree(unpacked, ignore_errors=True)

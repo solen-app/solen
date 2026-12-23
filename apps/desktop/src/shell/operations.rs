@@ -265,6 +265,42 @@ impl Shell {
         cx.notify();
     }
 
+    /// 重新下载单个已完成、失败或已暂停任务，新建任务后自动切换焦点至新任务。
+    pub(super) fn redownload_task(
+        &mut self,
+        id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = match self.tasks.update(cx, |tasks, cx| tasks.redownload(id, cx)) {
+            Ok(rx) => rx,
+            Err(reason) => {
+                self.tell(reason, cx);
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _closed = this.update_in(cx, |this, _, cx| {
+                match result {
+                    Ok(new_id) => {
+                        this.return_to_batch = None;
+                        this.select(new_id, super::By::Paste, cx);
+                    }
+                    Err(reason) => {
+                        this.tell(reason, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// 换源核对不符时点击「重新下载 · 另存」：保留原任务全部已下数据，新建自动编号任务并选中新任务。
     pub(super) fn redownload_unconfirmed(
         &mut self,

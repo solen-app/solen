@@ -57,6 +57,63 @@ pub fn set_window_visible(window: &Window, visible: bool) -> gpui_kit::Result<()
     Ok(())
 }
 
+/// 在 Windows 交互式桌面会话中弹出原生错误提示框；若当前进程不在可见窗口站（如服务 / Session 0）则静默跳过，
+/// 避免无界面的后台进程永久阻塞。用于 GPUI 窗口尚未就绪或无法打开时的致命启动错误与未捕获崩溃提示。
+#[cfg(target_os = "windows")]
+pub fn show_error_dialog(title: &str, message: &str) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW, WSF_VISIBLE,
+    };
+    use windows::core::PCWSTR;
+
+    // SAFETY: Win32 只读查询当前进程的窗口站句柄，不需要传入指针且返回句柄归系统所有、无需关闭。
+    let Ok(winsta) = (unsafe { GetProcessWindowStation() }) else {
+        return;
+    };
+    if winsta.is_invalid() {
+        return;
+    }
+    let mut flags = USEROBJECTFLAGS::default();
+    let size = std::mem::size_of::<USEROBJECTFLAGS>() as u32;
+    // SAFETY: `winsta` 刚由系统返回且非无效，`flags` 为有效可写栈内存且长度精确匹配 `USEROBJECTFLAGS`。
+    let queried = unsafe {
+        GetUserObjectInformationW(
+            HANDLE(winsta.0),
+            UOI_FLAGS,
+            Some((&raw mut flags).cast::<c_void>()),
+            size,
+            None,
+        )
+    };
+    if queried.is_err() || (flags.dwFlags & (WSF_VISIBLE as u32)) == 0 {
+        return;
+    }
+
+    let caption: Vec<u16> = std::ffi::OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let body: Vec<u16> = std::ffi::OsStr::new(message)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `body` 与 `caption` 均为以 NUL 结尾的 UTF-16 缓冲，在同步调用期间保持存活。
+    let _result = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+}
+
 /// 摆放网页时几件事各自最近一次没做成的原因，做成后清掉；各记各的，一件做成了不清掉另一件的原因。
 #[derive(Default)]
 struct Troubles {

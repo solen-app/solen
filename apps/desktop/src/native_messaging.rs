@@ -423,6 +423,15 @@ pub enum BrowserUiAction {
     OpenBrowserSettings,
     SelectBatch(solen_app::BatchId),
     SelectTask(solen_app::TaskId),
+    /// 扩展在握手中捎带了已知更高的桌面端正式版本号（仅触发一次条件核验，不弹出主窗口）
+    HintUpdateVersion(solen_app::Version),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BridgeCaller {
+    browser: Option<BrowserKind>,
+    via_loopback: bool,
+    trusted_extension: bool,
 }
 
 async fn handle_bridge_request(
@@ -432,19 +441,31 @@ async fn handle_bridge_request(
     cx: &gpui_kit::AsyncApp,
 ) -> Option<BrowserUiAction> {
     let payload = request.payload.clone();
+    let via_loopback = request.via_loopback;
     let req_id = payload.get("id").cloned();
     let req_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-    let browser = parse_request_browser(&payload);
+    let browser = parse_request_browser(&payload, via_loopback);
     let ext_version = payload
         .get("extensionVersion")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let trusted_extension = payload
-        .get("_trustedExtension")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let trusted_extension = if via_loopback {
+        // macOS 本机 127.0.0.1 + 0600 256-bit token 通道仅供内置沙盒 Safari App Extension 使用，
+        // 严禁信任客户端在 payload 中自填的 `_trustedExtension` 标记。
+        browser == Some(BrowserKind::Safari)
+    } else {
+        payload
+            .get("_trustedExtension")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let caller = BridgeCaller {
+        browser,
+        via_loopback,
+        trusted_extension,
+    };
     let protocol_version = payload
         .get("protocolVersion")
         .and_then(Value::as_u64)
@@ -477,6 +498,15 @@ async fn handle_bridge_request(
     let (mut response, ui_action) = match req_type {
         "hello" | "ping" => match service.settings() {
             Ok(settings) => {
+                let hinted_version = payload
+                    .get("latestDesktopVersion")
+                    .or_else(|| payload.get("latestAppVersion"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(|s| s.strip_prefix('v').unwrap_or(s))
+                    .and_then(solen_app::Version::parse)
+                    .filter(|&v| v > solen_app::Version::current())
+                    .map(BrowserUiAction::HintUpdateVersion);
                 let mut reply = json!({
                     "ok": true,
                     "connected": true,
@@ -505,10 +535,15 @@ async fn handle_bridge_request(
                                 })
                             })
                             .collect();
-                        obj.insert("_inlineCookieQueries".to_owned(), Value::Array(list));
+                        let field_name = if via_loopback {
+                            "cookieRequests"
+                        } else {
+                            "_inlineCookieQueries"
+                        };
+                        obj.insert(field_name.to_owned(), Value::Array(list));
                     }
                 }
-                (reply, None)
+                (reply, hinted_version)
             }
             Err(error) => (
                 json!({
@@ -597,7 +632,7 @@ async fn handle_bridge_request(
             (reply, action)
         }
         "choose_video" => {
-            handle_video_request(service, default_folder, browser, &payload, now, cx).await
+            handle_video_request(service, default_folder, caller, &payload, now, cx).await
         }
         "download_batch" => {
             handle_download_batch_request(service, default_folder, browser, &payload, now, cx).await
@@ -893,7 +928,7 @@ struct VideoItem {
 async fn handle_video_request(
     service: &Handle,
     default_folder: &Path,
-    browser: Option<BrowserKind>,
+    caller: BridgeCaller,
     payload: &Value,
     now: i64,
     cx: &gpui_kit::AsyncApp,
@@ -910,15 +945,15 @@ async fn handle_video_request(
             tr!("视频来源无效", "影片來源無效", "Invalid video source").to_owned(),
         )
     };
-    let Some(browser) = browser else {
+    let Some(browser) = caller.browser else {
         return invalid();
     };
-    let caller = if browser.is_chromium() {
-        "chromium"
-    } else {
-        "firefox"
-    };
-    if payload["_caller"] != caller {
+    if !is_valid_video_caller(
+        browser,
+        caller.via_loopback,
+        caller.trusted_extension,
+        payload,
+    ) {
         return invalid();
     }
     let Some(url) = payload["pageUrl"]
@@ -1322,11 +1357,39 @@ fn parse_batch_media_kind(raw: Option<&str>) -> Option<BatchMediaKind> {
     }
 }
 
-fn parse_request_browser(payload: &Value) -> Option<BrowserKind> {
+fn is_valid_video_caller(
+    browser: BrowserKind,
+    via_loopback: bool,
+    trusted_extension: bool,
+    payload: &Value,
+) -> bool {
+    if !trusted_extension {
+        return false;
+    }
+    match browser {
+        BrowserKind::Safari => via_loopback,
+        BrowserKind::Chrome | BrowserKind::Edge => {
+            !via_loopback && payload.get("_caller").and_then(Value::as_str) == Some("chromium")
+        }
+        BrowserKind::Firefox => {
+            !via_loopback && payload.get("_caller").and_then(Value::as_str) == Some("firefox")
+        }
+    }
+}
+
+fn parse_request_browser(payload: &Value, via_loopback: bool) -> Option<BrowserKind> {
+    if via_loopback {
+        // macOS 回环桥接通道仅服务内置 Safari App Extension
+        return payload
+            .get("browser")
+            .and_then(Value::as_str)
+            .and_then(BrowserKind::parse)
+            .filter(|&kind| kind == BrowserKind::Safari);
+    }
     if let Some(code) = payload.get("browser").and_then(Value::as_str)
         && let Some(kind) = BrowserKind::parse(code)
     {
-        return Some(kind);
+        return (kind != BrowserKind::Safari).then_some(kind);
     }
     match payload.get("_caller").and_then(Value::as_str) {
         Some("firefox") => Some(BrowserKind::Firefox),
@@ -1514,5 +1577,62 @@ mod tests {
         assert_eq!(forwarded[1]["type"], json!("site_cookies_result"));
         assert_eq!(forwarded[1]["requestId"], json!("solen-cookie-1"));
         assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn safari_loopback_channel_binds_caller_and_video_validation() {
+        let safari_payload = json!({ "browser": "safari" });
+        let chrome_payload = json!({ "browser": "chrome", "_caller": "chromium" });
+        let firefox_payload = json!({ "browser": "firefox", "_caller": "firefox" });
+
+        // loopback 通道只认 Safari，非 loopback 通道绝不把伪造 browser: "safari" 判为 Safari
+        assert_eq!(
+            parse_request_browser(&safari_payload, true),
+            Some(BrowserKind::Safari)
+        );
+        assert_eq!(parse_request_browser(&chrome_payload, true), None);
+        assert_eq!(parse_request_browser(&safari_payload, false), None);
+        assert_eq!(
+            parse_request_browser(&chrome_payload, false),
+            Some(BrowserKind::Chrome)
+        );
+
+        // choose_video 调用方校验：Safari 经可信回环通过，伪造非回环或未信任全部拒绝
+        assert!(is_valid_video_caller(
+            BrowserKind::Safari,
+            true,
+            true,
+            &safari_payload
+        ));
+        assert!(!is_valid_video_caller(
+            BrowserKind::Safari,
+            false,
+            true,
+            &safari_payload
+        ));
+        assert!(!is_valid_video_caller(
+            BrowserKind::Safari,
+            true,
+            false,
+            &safari_payload
+        ));
+        assert!(is_valid_video_caller(
+            BrowserKind::Chrome,
+            false,
+            true,
+            &chrome_payload
+        ));
+        assert!(is_valid_video_caller(
+            BrowserKind::Firefox,
+            false,
+            true,
+            &firefox_payload
+        ));
+        assert!(!is_valid_video_caller(
+            BrowserKind::Chrome,
+            true,
+            true,
+            &chrome_payload
+        ));
     }
 }
