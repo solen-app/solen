@@ -5,6 +5,38 @@
 
 ## [Unreleased]
 
+## [0.7.10] - 2026-12-23
+
+零轮询实时推送更新与后台静默预就绪、macOS 内置官方 Safari Web Extension、全平台与跨架构原生分发矩阵补齐、高对比度键盘焦点环、任务重新下载与复制下载链接，以及 Windows 10 便携版启动稳定性与原生错误诊断加固版本：前台接入休眠 WebSocket 广播实现发版秒级感知，支持官网边缘加速、内置离线 `minisign` 验签与空闲后台静默预就绪；macOS 正式签名公证安装包随包集成官方 Safari 扩展（`.appex`）；补齐 Windows ARM64、Linux ARM64、Linux `.rpm` 与 Flatpak 全矩阵原生分发，并全面升级双主题高对比度键盘焦点环；新增单条与多选批量「重新下载」（含成品文件丢失一键重下）与「复制下载链接」，并修复 Windows 10 便携版启动闪退、旧系统 DLL 兼容与静默崩溃盲区。
+
+### 新增
+
+- **零轮询实时推送更新与后台静默预就绪**（[#104](https://github.com/solen-app/solen/issues/104)、[#119](https://github.com/solen-app/solen/pull/119)）：
+  - 主窗口前台接入 `wss://solenapp.org/updates/live` 休眠广播通道，实现新版本发布后秒级感知；退居托盘或系统休眠时自动断开连接以保持零后台耗电，并辅以唤醒 `ETag` 条件查询及浏览器扩展握手版本号捎带兜底。
+  - 更新安装包与 `.minisig` 签名优先经 `solenapp.org` 边缘加速拉取，自动回退 GitHub Releases，并强制使用内置 `update.pub` 公钥完成离线 `minisign` 签名校验。
+  - 支持应用空闲时后台静默预下载并校验就绪，在顶栏提供「立即重启更新」与「队列完成后重启生效」一键操作。
+- **macOS 内置官方 Safari Web Extension（`.appex`）**（[#61](https://github.com/solen-app/solen/issues/61)、[#120](https://github.com/solen-app/solen/pull/120)）：
+  - 随经 Apple Developer ID 正式签名与公证的 `Solen.app` 内置官方 Safari 扩展（`1.0.3`），安装后可在「Safari → 设置 → 扩展」一键勾选启用，并经本机回环鉴权通道与桌面端安全通信。
+- **全平台与跨架构原生分发补齐**（[#60](https://github.com/solen-app/solen/issues/60)、[#118](https://github.com/solen-app/solen/pull/118)）：
+  - 新增 Windows ARM64 原生安装程序与便携包、Linux ARM64（`aarch64`）桌面安装包，以及 Linux `x86_64` / `aarch64` 双架构 `.rpm` 与离线 Flatpak 单文件包分发支持。
+- **任务「重新下载」与文件丢失一键重下**（[#117](https://github.com/solen-app/solen/issues/117)、[#121](https://github.com/solen-app/solen/pull/121)）：
+  - 支持对已完成（含成品文件已被外部移除或移动的场景）、失败与已暂停任务发起单条或多选批量重新下载。
+  - 完整继承原任务的保存目录、请求头、单任务代理、插件账号与媒体输出偏好；本地 `.torrent` 源文件缺失时自动回退至磁力链接，且绝不静默覆盖或毁坏已有完好成品文件。
+- **单任务与多选批量「复制下载链接」**（[#115](https://github.com/solen-app/solen/issues/115)、[#116](https://github.com/solen-app/solen/pull/116)）：
+  - 全状态任务「更多」菜单与多选操作栏支持一键复制下载链接（以及独立来源网页链接）。
+  - 本地种子任务自动导出标准磁力链接，复制时自动剥离 URL 内嵌认证凭据，并防止剪贴板监听自触发重复建单。
+
+### 改进
+
+- **血月/日蚀双主题高对比度键盘焦点环**（[#60](https://github.com/solen-app/solen/issues/60)、[#118](https://github.com/solen-app/solen/pull/118)）：
+  - 全面升级主窗口与对话框内可交互控件的键盘 `Tab` 焦点环对比度与可见性，确保深浅双主题下的键盘导航清晰可辨。
+
+### 修复
+
+- **Windows 10 便携版启动稳定性与原生错误诊断加固**（[#112](https://github.com/solen-app/solen/issues/112)、[#114](https://github.com/solen-app/solen/pull/114)）：
+  - 消除未完整解压直接从压缩包预览启动时因旧版 `msvcp140.dll` 导致的启动崩溃，将 `icuuc.dll` 调整为延迟加载以兼容 Windows 10 1809 LTSC。
+  - 收敛 Windows 端 `wgpu` 默认 DX12 后端配置与全程 panic 隔离，并补齐早期崩溃日志落盘与原生 `MessageBoxW` 致命错误提示。
+
 ## [0.7.9] - 2026-12-23
 
 BT 精细控制与网络诊断、本地 HTTP Range 与 HLS（m3u8 / DASH）边下边播服务、随包内置全格式播放内核与双主题无边框播放窗口、桌面端 P0 视觉精修与精工限速浮层，以及 Linux 桌面端 14 项实测问题全量修复版本：支持 BT 下载中动态增删所选文件、顺序下载与视频首尾块优先、自定义做种分享率/时长上限、私有种子保护与 TCP/UDP·CGNAT 诊断；内置仅绑定 `127.0.0.1` 并带 128-bit 单任务随机令牌的本地 HTTP/1.1 Range 与 HLS 边下边播服务（BT 实时分片提权、直链未落盘区间只读直通、HLS 点播完整片长与快进按需提权及下载完成后无缝接力至成品流）；随包内置精简全格式播放内核与血月/日蚀双主题无边框边下边播窗口，并提供统一「边下边播 / 播放」拆分下拉按钮一键切换内置或本机外部播放器；同时完成左栏卡片与受光进度、顶栏一体化流量胶囊与 36px 精工限速推子、步骤条微光引线与面积折线升级，并逐项修复 0.7.7 Linux 实测报告中的全部 14 项桌面应用问题。
