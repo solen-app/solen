@@ -51,50 +51,61 @@ fn installed_notices() -> Result<PathBuf, String> {
 }
 
 impl SettingsView {
-    /// 换「自动检查更新」：存进了才选中（见 [`crate::updates::Updates::follow`]）。
-    fn pick_auto_update(&mut self, auto: bool, cx: &mut Context<Self>) {
+    /// 换三档更新策略：存进了才选中（见 [`crate::updates::Updates::follow`]）。
+    fn pick_update_mode(&mut self, mode: solen_app::UpdateMode, cx: &mut Context<Self>) {
         self.updates_error = self
             .tasks
             .read(cx)
             .service()
-            .set_check_updates(auto)
+            .set_update_mode(mode)
             .err()
             .map(|error| crate::i18n::error(&error));
         cx.notify();
     }
 
-    /// 更新一行：自动检查的开关，与查到的新版本、下载与安装到了哪一步。
+    /// 更新一行：三档策略切换，与查到的新版本、下载与安装到了哪一步。
     pub(super) fn render_updates(&self, cx: &mut Context<Self>) -> Div {
-        let (auto, state, restarting, managed_by) = {
+        let (mode, state, restarting, restart_after_queue, managed_by) = {
             let updates = self.updates.read(cx);
             (
-                updates.auto(),
+                updates.mode(),
                 updates.state().clone(),
                 updates.restarting(),
+                updates.restart_after_queue(),
                 updates.managed_by().cloned(),
             )
         };
+        let busy = self.tasks.read(cx).busy();
         let chips = div()
             .flex()
             .flex_wrap()
             .gap(px(8.))
             .child(widgets::chip(
-                "update-auto",
-                tr!(
-                    "启动时与每天检查",
-                    "啟動時與每天檢查",
-                    "At startup and daily"
-                ),
-                auto,
+                "update-auto-prepare",
+                tr!("自动预下载更新", "自動預先下載更新", "Auto-prepare updates"),
+                mode == solen_app::UpdateMode::AutoPrepare,
                 Toward::Right,
-                cx.listener(|this, _, _, cx| this.pick_auto_update(true, cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.pick_update_mode(solen_app::UpdateMode::AutoPrepare, cx)
+                }),
+            ))
+            .child(widgets::chip(
+                "update-notify-only",
+                tr!("仅提示不自动下载", "僅提示不自動下載", "Notify only"),
+                mode == solen_app::UpdateMode::NotifyOnly,
+                Toward::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.pick_update_mode(solen_app::UpdateMode::NotifyOnly, cx)
+                }),
             ))
             .child(widgets::chip(
                 "update-manual",
                 tr!("不自动检查", "不自動檢查", "Manual only"),
-                !auto,
+                mode == solen_app::UpdateMode::Manual,
                 Toward::Right,
-                cx.listener(|this, _, _, cx| this.pick_auto_update(false, cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.pick_update_mode(solen_app::UpdateMode::Manual, cx)
+                }),
             ));
         let check = |cx: &mut Context<Self>| {
             Button::new(
@@ -199,19 +210,114 @@ impl SettingsView {
                     cx,
                 ));
             }
-            UpdateState::Downloading { release, received } => {
+            UpdateState::Downloading {
+                release,
+                received,
+                silent,
+            } => {
                 let total = release.package.as_ref().map_or(0, |package| package.size);
                 lines.push(
-                    widgets::caption(tr_format!(
-                        "下载 {}：{} / {}",
-                        "下載 {}：{} / {}",
-                        "Downloading {} · {} / {}",
-                        release.version,
-                        crate::format::bytes(*received),
-                        crate::format::bytes(total)
-                    ))
+                    widgets::caption(if *silent {
+                        tr_format!(
+                            "后台预下载 {}：{} / {}",
+                            "背景預先下載 {}：{} / {}",
+                            "Preparing {} in background · {} / {}",
+                            release.version,
+                            crate::format::bytes(*received),
+                            crate::format::bytes(total)
+                        )
+                    } else {
+                        tr_format!(
+                            "下载 {}：{} / {}",
+                            "下載 {}：{} / {}",
+                            "Downloading {} · {} / {}",
+                            release.version,
+                            crate::format::bytes(*received),
+                            crate::format::bytes(total)
+                        )
+                    })
                     .into_any_element(),
                 );
+            }
+            UpdateState::Ready(release) => {
+                let version = release.version;
+                lines.push(
+                    widgets::caption(if restart_after_queue {
+                        tr_format!(
+                            "v{version} 已通过离线签名校验，将在当前队列完成后自动重启更新",
+                            "v{version} 已通過離線簽章驗證，將於目前佇列完成後自動重新啟動更新",
+                            "v{version} verified offline. Solen will restart automatically after the queue finishes."
+                        )
+                    } else {
+                        tr_format!(
+                            "v{version} 已在后台下载并完成离线签名校验，重启即可生效",
+                            "v{version} 已於背景下載並完成離線簽章驗證，重新啟動即可生效",
+                            "v{version} downloaded and verified offline. Restart to apply."
+                        )
+                    })
+                    .into_any_element(),
+                );
+                if busy > 0 {
+                    buttons.push(
+                        Button::new(
+                            "update-after-queue",
+                            if restart_after_queue {
+                                tr!(
+                                    "取消队列完成后重启",
+                                    "取消佇列完成後重新啟動",
+                                    "Cancel restart after queue"
+                                )
+                            } else {
+                                tr!(
+                                    "当前队列完成后重启更新",
+                                    "目前佇列完成後重新啟動更新",
+                                    "Restart after queue"
+                                )
+                            },
+                            Kind::Primary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.updates.update(cx, |updates, cx| {
+                                updates.set_restart_after_queue(!restart_after_queue, cx);
+                            });
+                        }))
+                        .into_any_element(),
+                    );
+                    buttons.push(
+                        Button::new(
+                            "update-restart-now",
+                            tr!(
+                                "立即暂停并重启",
+                                "立即暫停並重新啟動",
+                                "Pause & restart now"
+                            ),
+                            Kind::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updates
+                                .update(cx, |updates, cx| updates.apply_ready_and_restart(cx));
+                        }))
+                        .into_any_element(),
+                    );
+                } else {
+                    buttons.push(
+                        Button::new(
+                            "update-restart",
+                            tr!("立即重启更新", "立即重新啟動更新", "Restart to update"),
+                            Kind::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updates
+                                .update(cx, |updates, cx| updates.apply_ready_and_restart(cx));
+                        }))
+                        .into_any_element(),
+                    );
+                }
+                buttons.push(page(
+                    &release.page,
+                    tr!("更新内容", "更新內容", "Release notes"),
+                    cx,
+                ));
             }
             UpdateState::Installing(version) => {
                 lines.push(
@@ -281,15 +387,15 @@ impl SettingsView {
         }
         let subtitle = match &managed_by {
             Some(managed) => tr_format!(
-                "由 {} 管理安装与升级 · 从 GitHub 检查，使用「下载」中的代理设置",
-                "由 {} 管理安裝與升級 · 從 GitHub 檢查，使用「下載」中的代理伺服器設定",
-                "Managed by {} · Checks GitHub using your download proxy.",
+                "由 {} 管理安装与升级 · 前台匿名订阅实时更新广播，使用「下载」中的代理设置",
+                "由 {} 管理安裝與升級 · 前景匿名訂閱即時更新廣播，使用「下載」中的代理伺服器設定",
+                "Managed by {} · Subscribes to anonymous live release notices using your download proxy.",
                 source_name(managed)
             ),
             None => tr!(
-                "从 GitHub 检查，使用「下载」中的代理设置",
-                "從 GitHub 檢查，使用「下載」中的代理伺服器設定",
-                "Checks GitHub using your download proxy."
+                "前台匿名订阅实时更新广播，经官网边缘加速下载（回退 GitHub）并强制离线验签；退居托盘自动断连",
+                "前景匿名訂閱即時更新廣播，經官網邊緣加速下載（回退 GitHub）並強制離線驗簽；收起至系統列自動中斷",
+                "Anonymous live update notices while open (disconnects in tray). Downloads via edge mirror with GitHub fallback and mandatory offline minisign verification."
             )
             .to_owned(),
         };

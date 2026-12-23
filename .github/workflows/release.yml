@@ -206,9 +206,44 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
       TAG: v${{ needs.plan.outputs.version }}
       SYNC_TOKEN: ${{ secrets.PACKAGE_SYNC_TOKEN }}
     steps:
+      - name: 秒级广播实时更新频道（solenapp.org/updates/publish）
+        run: |
+          synced=false
+          for attempt in 1 2 3; do
+            headers_file="$RUNNER_TEMP/updates-publish-headers-${attempt}.txt"
+            body_file="$RUNNER_TEMP/updates-publish-body-${attempt}.json"
+            code=$(curl --silent --show-error --max-time 30 \
+              -D "$headers_file" -o "$body_file" -w '%{http_code}' \
+              -X POST "https://solenapp.org/updates/publish" \
+              -H "Content-Type: application/json" \
+              -d "{\"expected_version\":\"${VERSION}\"}" || echo "000")
+            body=$(cat "$body_file" 2>/dev/null || true)
+            echo "Broadcast attempt ${attempt}: HTTP ${code} ${body}"
+            if [ "$code" = "200" ]; then
+              resp_ver=$(jq -r '.version // empty' "$body_file" 2>/dev/null || true)
+              if [ "$resp_ver" = "$VERSION" ]; then
+                synced=true
+                break
+              fi
+              sleep 31
+            elif [ "$code" = "429" ]; then
+              wait_sec=$(awk 'tolower($1)=="retry-after:" {gsub("\r",""); print $2}' "$headers_file" | head -n 1)
+              if [[ ! "$wait_sec" =~ ^[0-9]+$ ]] || [ "$wait_sec" -gt 35 ]; then
+                wait_sec=31
+              fi
+              sleep $((wait_sec + 1))
+            else
+              sleep 5
+            fi
+          done
+          if [ "$synced" != "true" ]; then
+            echo "::warning::未能立即触发 https://solenapp.org/updates/publish 广播 ${VERSION}，不影响已发布的 Release（稍后官网 deploy.yml 将自动补同步）。"
+          fi
+
       - name: 触发官网重新部署更新 release.json（solen-app/site）
         id: sync
         run: |

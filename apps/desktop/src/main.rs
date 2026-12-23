@@ -353,7 +353,7 @@ fn main() {
                         .clone()
                         .or_else(default_folder)
                         .ok_or_else(|| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), tr!("找不到保存视频的目录", "找不到儲存影片的目錄", "Cannot locate a folder for videos")))?;
-                    let check_updates = settings.check_updates;
+                    let update_mode = settings.update_mode;
                     Ok(Some((
                         service,
                         pages,
@@ -362,7 +362,7 @@ fn main() {
                         data_dir,
                         settings,
                         handoffs,
-                        check_updates,
+                        update_mode,
                         link,
                         control_port,
                     )))
@@ -377,7 +377,7 @@ fn main() {
                     data_dir,
                     settings,
                     handoffs,
-                    check_updates,
+                    update_mode,
                     link,
                     control_port,
                 ))) => {
@@ -397,7 +397,7 @@ fn main() {
                         Updates::new(
                             tasks.clone(),
                             updates::feed(update_dir.clone()),
-                            check_updates,
+                            update_mode,
                             cx,
                         )
                     });

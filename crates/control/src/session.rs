@@ -1280,6 +1280,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         torrent_port,
         dht_bootstrap_nodes,
         check_updates,
+        update_mode,
         web_preference,
         max_height,
         confirm_before_start,
@@ -1380,6 +1381,11 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
             Some(current)
         }
     };
+    let update_mode = update_mode.map(|mode| match mode {
+        call::UpdateMode::AutoPrepare => solen_app::UpdateMode::AutoPrepare,
+        call::UpdateMode::NotifyOnly => solen_app::UpdateMode::NotifyOnly,
+        call::UpdateMode::Manual => solen_app::UpdateMode::Manual,
+    });
     let stream_player = stream_player.map(|mode| match mode {
         call::StreamPlayerMode::BuiltIn => solen_app::StreamPlayerMode::BuiltIn,
         call::StreamPlayerMode::External => solen_app::StreamPlayerMode::External,
@@ -1395,6 +1401,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         torrent_port.map(Setting::TorrentPort),
         dht_bootstrap_nodes.map(Setting::DhtBootstrapNodes),
         check_updates.map(Setting::CheckUpdates),
+        update_mode.map(Setting::UpdateMode),
         preference.map(Setting::WebPreference),
         max_height.map(Setting::MaxHeight),
         confirm_before_start.map(Setting::ConfirmBeforeStart),

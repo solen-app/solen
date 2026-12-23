@@ -423,6 +423,8 @@ pub enum BrowserUiAction {
     OpenBrowserSettings,
     SelectBatch(solen_app::BatchId),
     SelectTask(solen_app::TaskId),
+    /// 扩展在握手中捎带了已知更高的桌面端正式版本号（仅触发一次条件核验，不弹出主窗口）
+    HintUpdateVersion(solen_app::Version),
 }
 
 async fn handle_bridge_request(
@@ -477,6 +479,15 @@ async fn handle_bridge_request(
     let (mut response, ui_action) = match req_type {
         "hello" | "ping" => match service.settings() {
             Ok(settings) => {
+                let hinted_version = payload
+                    .get("latestDesktopVersion")
+                    .or_else(|| payload.get("latestAppVersion"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(|s| s.strip_prefix('v').unwrap_or(s))
+                    .and_then(solen_app::Version::parse)
+                    .filter(|&v| v > solen_app::Version::current())
+                    .map(BrowserUiAction::HintUpdateVersion);
                 let mut reply = json!({
                     "ok": true,
                     "connected": true,
@@ -508,7 +519,7 @@ async fn handle_bridge_request(
                         obj.insert("_inlineCookieQueries".to_owned(), Value::Array(list));
                     }
                 }
-                (reply, None)
+                (reply, hinted_version)
             }
             Err(error) => (
                 json!({

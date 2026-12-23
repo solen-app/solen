@@ -573,6 +573,7 @@ pub fn settings(settings: &Settings) -> Value {
         "torrentPort": settings.torrent_port,
         "dhtBootstrapNodes": settings.dht_bootstrap_nodes,
         "checkUpdates": settings.check_updates,
+        "updateMode": settings.update_mode.code(),
         "webPreference": match settings.web_preference {
             Preference::Compatible => "compatible",
             Preference::Quality => "quality",

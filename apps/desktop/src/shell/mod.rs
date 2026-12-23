@@ -136,6 +136,7 @@ pub(super) enum Popover {
     Concurrency,
     KindFilter,
     MultiMore,
+    UpdateReady,
 }
 
 /// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
@@ -1350,6 +1351,8 @@ impl Shell {
             self.backdrop.set_suspended(hidden, cx);
             self.list
                 .update(cx, |list, cx| list.set_suspended(hidden, cx));
+            self.updates
+                .update(cx, |updates, cx| updates.set_window_visible(!hidden, cx));
             self.schedule_backdrop(window, cx);
             cx.notify();
         }
