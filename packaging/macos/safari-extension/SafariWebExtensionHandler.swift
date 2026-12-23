@@ -3,7 +3,8 @@ import Foundation
 import SafariServices
 
 private let maxBridgeWireBytes = 1024 * 1024 + 512
-private let ioTimeoutSeconds = 5
+private let sendTimeoutSeconds = 5
+private let recvTimeoutSeconds = 15
 private let nativeProtocolVersion = 2
 private let minExtensionVersion = "0.7.1"
 private let hostCapabilities = ["choose_video", "site_cookies"]
@@ -54,7 +55,9 @@ public final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandli
             "token": record.token,
             "payload": sanitized,
         ]
-        guard let requestBytes = try? JSONSerialization.data(withJSONObject: envelope, options: []),
+        // 先核对合法 JSON 对象再调用 JSONSerialization.data，防止 NaN/Infinity 等触发 ObjC NSInvalidArgumentException 崩溃
+        guard JSONSerialization.isValidJSONObject(envelope),
+              let requestBytes = try? JSONSerialization.data(withJSONObject: envelope, options: []),
               !requestBytes.isEmpty,
               requestBytes.count <= maxBridgeWireBytes
         else {
@@ -88,7 +91,14 @@ public final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandli
     }
 
     private static func bridgeRecordPath() -> URL? {
-        guard let pw = getpwuid(getuid()), let homeCString = pw.pointee.pw_dir else {
+        // 使用线程安全可重入的 getpwuid_r 获取当前登录用户真实主目录（绕开沙盒重写后的 NSHomeDirectory）
+        let sysBufSize = sysconf(_SC_GETPW_R_SIZE_MAX)
+        let bufSize = sysBufSize > 0 ? Int(sysBufSize) : 16_384
+        var pw = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buffer = [CChar](repeating: 0, count: bufSize)
+        let status = getpwuid_r(getuid(), &pw, &buffer, bufSize, &result)
+        guard status == 0, let found = result, let homeCString = found.pointee.pw_dir else {
             return nil
         }
         let realHome = String(cString: homeCString)
@@ -178,9 +188,10 @@ public final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandli
 
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: ioTimeoutSeconds, tv_usec: 0)
-        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var sendTimeout = timeval(tv_sec: sendTimeoutSeconds, tv_usec: 0)
+        var recvTimeout = timeval(tv_sec: recvTimeoutSeconds, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -206,12 +217,16 @@ public final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandli
             return .failed("Failed to write request frame to Solen")
         }
 
-        guard let respHeader = readExact(fd: fd, count: 4) else {
+        guard let respHeader = readExact(fd: fd, count: 4), respHeader.count == 4 else {
             return .failed("Failed to read response header from Solen")
         }
-        let respLen = respHeader.withUnsafeBytes { raw -> Int in
-            Int(UInt32(littleEndian: raw.load(as: UInt32.self)))
-        }
+        // 逐字节拼接小端 32 位长度，避免 Data 内联存储未对齐时 load(as: UInt32.self) 触发运行时崩溃
+        let respLenU32 =
+            UInt32(respHeader[0])
+            | (UInt32(respHeader[1]) << 8)
+            | (UInt32(respHeader[2]) << 16)
+            | (UInt32(respHeader[3]) << 24)
+        let respLen = Int(respLenU32)
         guard respLen > 0, respLen <= maxBridgeWireBytes else {
             return .failed("Solen response length out of bounds: \(respLen)")
         }

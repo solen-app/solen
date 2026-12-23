@@ -3,8 +3,8 @@
 流程：
 1. 读取 `packaging/macos/safari-extension/lock.json` 中锁定的 `solen-app/extension` 提交哈希与确定性
    `solen-extension-safari.zip` SHA-256；
-2. 优先复用本地缓存（或显式指定的 `--extension-dir` / `--safari-zip`），否则从 GitHub 拉取锁定提交归档并调用其
-   `scripts/browser_ext.py build --target safari` 生成扩展资源包，并强校验 SHA-256 完全一致；
+2. 优先复用本地缓存（或显式指定的 `--extension-dir` / `--safari-zip`），否则从 GitHub 拉取锁定提交归档，
+   **仅读取静态 `src/` 文件在本地执行确定性打包（绝不执行远程归档中的任何脚本）**，并强校验 SHA-256 完全一致；
 3. 使用本机 Xcode 工具链编译 `packaging/macos/safari-extension/SafariWebExtensionHandler.swift` 生成 App Extension
    二进制（入口 `_NSExtensionMain`），写入 `Info.plist` 与解包后的 Web Extension 静态资源，原子嵌入
    `Solen.app/Contents/PlugIns/SolenSafariExtension.appex`。
@@ -51,6 +51,12 @@ GIT_SHA_HEX_LEN = 40
 SHA256_HEX_LEN = 64
 UNIX_SYMLINK_MODE = 0o120000
 MANIFEST_V3 = 3
+ZIP_FIXED_TIME = (2026, 1, 1, 0, 0, 0)
+MANIFEST_SOURCE_FILES = (
+    "manifest.chromium.json",
+    "manifest.firefox.json",
+    "manifest.safari.json",
+)
 
 
 @dataclass(frozen=True)
@@ -151,26 +157,35 @@ def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> Path:
     return top_dirs[0]
 
 
-def _build_safari_zip_from_repo(repo_dir: Path, out_dir: Path) -> Path:
-    script = repo_dir / "scripts" / "browser_ext.py"
-    if not script.is_file():
-        msg = f"扩展仓库缺少构建脚本：{script}"
+def build_safari_zip_from_repo(repo_dir: Path, out_dir: Path) -> Path:
+    """仅读取扩展仓库 `src/` 静态文件生成确定性 Safari ZIP，严禁执行远程归档中的任何脚本代码。"""
+    src_dir = repo_dir / "src"
+    manifest_src = src_dir / "manifest.safari.json"
+    if not src_dir.is_dir() or not manifest_src.is_file():
+        msg = f"扩展仓库缺少 src/ 或 manifest.safari.json：{src_dir}"
         raise FileNotFoundError(msg)
-    done = subprocess.run(
-        [sys.executable, "-I", str(script), "build", "--target", "safari", "--out", str(out_dir)],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=STEP_TIMEOUT,
-    )
-    if done.returncode != 0:
-        msg = f"构建 Safari 扩展资源包失败：{done.stderr.strip() or done.stdout.strip()}"
-        raise RuntimeError(msg)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     zip_path = out_dir / "solen-extension-safari.zip"
-    if not zip_path.is_file():
-        msg = f"构建未产出预期文件：{zip_path}"
-        raise FileNotFoundError(msg)
+
+    entries: dict[str, bytes] = {"manifest.json": manifest_src.read_bytes()}
+    for item in sorted(src_dir.rglob("*")):
+        if item.is_dir():
+            continue
+        if item.is_symlink():
+            msg = f"扩展源码包含禁止的符号链接：{item}"
+            raise ValueError(msg)
+        rel = item.relative_to(src_dir)
+        if rel.name in MANIFEST_SOURCE_FILES:
+            continue
+        entries[rel.as_posix()] = item.read_bytes()
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for rel_posix in sorted(entries):
+            info = zipfile.ZipInfo(rel_posix, date_time=ZIP_FIXED_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, entries[rel_posix])
     return zip_path
 
 
@@ -202,13 +217,13 @@ def resolve_safari_zip(
         scratch_path = Path(scratch)
         out_dir = scratch_path / "dist"
         if extension_dir is not None:
-            built_zip = _build_safari_zip_from_repo(extension_dir, out_dir)
+            built_zip = build_safari_zip_from_repo(extension_dir, out_dir)
         else:
             archive_url = f"https://github.com/{lock.repo}/archive/{lock.commit}.tar.gz"
             archive_path = scratch_path / f"{lock.commit}.tar.gz"
             archive_path.write_bytes(_download_bytes(archive_url))
             extracted_repo = _safe_extract_tar_gz(archive_path, scratch_path / "src")
-            built_zip = _build_safari_zip_from_repo(extracted_repo, out_dir)
+            built_zip = build_safari_zip_from_repo(extracted_repo, out_dir)
 
         _verify_zip_digest(built_zip, lock.safari_zip_sha256)
         tmp_cache = cache_dir / f".{cached_zip.name}.{os.getpid()}.tmp"
@@ -447,11 +462,17 @@ def embed_safari_appex(app_bundle: Path, options: EmbedOptions | None = None) ->
 
 
 def main(argv: list[str] | None = None) -> int:
-    """命令行入口：`embed <Solen.app>` 或 `verify-lock`。"""
+    """命令行入口：`verify-lock`、`prepare` 或 `embed <Solen.app>`。"""
     parser = argparse.ArgumentParser(description="构建并嵌入 Solen macOS Safari Web Extension (.appex)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("verify-lock", help="校验 lock.json 与 entitlements 结构合法性")
+
+    prepare_p = sub.add_parser("prepare", help="提前拉取并按 SHA-256 强校验缓存 Safari 扩展静态资源包")
+    prepare_p.add_argument("--extension-dir", type=Path, default=None, help="可选：本地 solen-app/extension 仓库路径")
+    prepare_p.add_argument(
+        "--safari-zip", type=Path, default=None, help="可选：已构建的 solen-extension-safari.zip 路径"
+    )
 
     embed_p = sub.add_parser("embed", help="编译并嵌入 SolenSafariExtension.appex 到指定 .app 包")
     embed_p.add_argument("app", type=Path, help="目标 Solen.app 路径")
@@ -480,6 +501,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             + "\n"
         )
+        return 0
+    if args.cmd == "prepare":
+        lock = load_lock()
+        cached = resolve_safari_zip(
+            lock,
+            extension_dir=args.extension_dir,
+            safari_zip=args.safari_zip,
+        )
+        sys.stdout.write(f"macos_safari_appex: 已校验并缓存 {cached}\n")
         return 0
     if args.cmd == "embed":
         appex = embed_safari_appex(

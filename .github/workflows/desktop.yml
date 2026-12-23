@@ -88,6 +88,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
+      # 在导入与解锁 Apple Developer ID 签名钥匙串之前完成外网拉取与 SHA-256 强验签缓存（零远程脚本执行）
+      - name: 拉取并校验 Safari 扩展静态资源包（macOS）
+        if: runner.os == 'macOS'
+        run: |
+          uv run --no-project --python 3.12 python -I scripts/macos_safari_appex.py verify-lock
+          uv run --no-project --python 3.12 python -I scripts/macos_safari_appex.py prepare
+
       # macOS：导入 Developer ID Application 证书至临时钥匙串并存储 notarytool API 凭据（见 scripts/macos_sign.py）。
       # 任一 Secret 缺失即报错终止，不出未签名公证的 macOS 安装包。
       - name: 配置 Apple Developer ID 签名与公证凭据（macOS）
@@ -151,10 +158,6 @@ jobs:
       - name: cargo-packager
         if: runner.os != 'Windows'
         run: cargo install cargo-packager --locked --version 0.11.8
-
-      - name: 校验 Safari 扩展锁定清单与 Entitlements（macOS）
-        if: runner.os == 'macOS'
-        run: uv run --no-project --python 3.12 python -I scripts/macos_safari_appex.py verify-lock
 
       - name: 打包（macOS / Linux）
         if: runner.os != 'Windows'

@@ -82,3 +82,35 @@ def test_resolve_safari_zip_rejects_sha256_mismatch(tmp_path: Path) -> None:
     lock = macos_safari_appex.load_lock()
     with pytest.raises(ValueError, match="SHA-256 校验失败"):
         macos_safari_appex.resolve_safari_zip(lock, cache_dir=tmp_path / "cache", safari_zip=fake_zip)
+
+
+def test_resolve_safari_zip_never_executes_remote_scripts(tmp_path: Path) -> None:
+    # 在模拟扩展仓中放置会写入标记的脚本，验证打包只读取 src/ 静态文件且绝不执行归档内任何代码
+    fake_repo = tmp_path / "fake-ext-repo"
+    marker = tmp_path / "executed.marker"
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "scripts" / "browser_ext.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "src").mkdir(parents=True)
+    (fake_repo / "src" / "manifest.safari.json").write_text(
+        json.dumps({"manifest_version": 3, "name": "Solen", "version": "1.0.3"}) + "\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "src" / "background.js").write_text("console.log('ok');\n", encoding="utf-8")
+
+    expected_zip = macos_safari_appex.resolve_safari_zip(
+        macos_safari_appex.ExtensionLock(
+            repo="solen-app/extension",
+            version="1.0.3",
+            commit="0" * macos_safari_appex.GIT_SHA_HEX_LEN,
+            safari_zip_sha256=macos_safari_appex.sha256_file(
+                macos_safari_appex.build_safari_zip_from_repo(fake_repo, tmp_path / "pre")
+            ),
+        ),
+        cache_dir=tmp_path / "cache",
+        extension_dir=fake_repo,
+    )
+    assert expected_zip.is_file()
+    assert not marker.exists()

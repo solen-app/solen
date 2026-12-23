@@ -177,7 +177,7 @@ def sign_app_bundle(app: Path, identity: str, *, runtime: bool) -> None:
 
 
 def _check_appex_entitlements(appex: Path) -> None:
-    raw_xml = run("codesign", "--display", "--entitlements", ":-", str(appex)).stdout
+    raw_xml = run("codesign", "--display", "--entitlements", "-", "--xml", str(appex)).stdout
     if not raw_xml.strip():
         fail(f"{appex.name} 缺少嵌入的 entitlements")
     try:

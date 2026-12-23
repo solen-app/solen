@@ -23,6 +23,10 @@ use tokio::sync::{mpsc, oneshot};
 pub const MAX_BRIDGE_MESSAGE: usize = 1024 * 1024;
 /// 本机 IPC 线缆帧上限：在业务负载 1 MiB 之上预留鉴权信封（256-bit token 与外层 JSON 键）开销。
 const MAX_BRIDGE_WIRE: usize = MAX_BRIDGE_MESSAGE + 512;
+/// 单个桥接监听器允许的最大并发活跃连接数（防止未鉴权本地连接耗尽 FD 或内存）。
+const MAX_CONCURRENT_BRIDGE_CONNECTIONS: usize = 32;
+/// 未鉴权读帧的初始小容量预分配上限，避免对端仅发 4 字节大长度即触发大块内存分配。
+const INITIAL_FRAME_CAPACITY: usize = 8 * 1024;
 /// 连接与单次读写超时。
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 主实例处理单条扩展请求的上限（留足创建任务与规则读取时间，避免卡死浏览器端口）。
@@ -279,6 +283,9 @@ async fn accept_bridge_loop(
 ) {
     let endpoint = std::sync::Arc::new(endpoint);
     let expected_token = std::sync::Arc::new(expected_token);
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_BRIDGE_CONNECTIONS,
+    ));
     loop {
         tokio::select! {
             _ = &mut stop_rx => break,
@@ -288,10 +295,15 @@ async fn accept_bridge_loop(
                 }
                 match accepted {
                     Ok(stream) => {
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let ep = endpoint.clone();
                         let tok = expected_token.clone();
                         let tx = sender.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let _ = serve_bridge_connection(&ep, stream, &tok, &tx).await;
                         });
                     }
@@ -323,6 +335,9 @@ async fn accept_loopback_loop(
     mut stop_rx: oneshot::Receiver<()>,
 ) {
     let expected_token = std::sync::Arc::new(expected_token);
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_BRIDGE_CONNECTIONS,
+    ));
     loop {
         tokio::select! {
             _ = &mut stop_rx => break,
@@ -335,9 +350,14 @@ async fn accept_loopback_loop(
                         if !addr.ip().is_loopback() {
                             continue;
                         }
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let tok = expected_token.clone();
                         let tx = sender.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let (mut reader, mut writer) = stream.into_split();
                             let _ = serve_framed_connection(
                                 &mut reader,
@@ -377,8 +397,15 @@ where
                 "请求长度超出范围",
             ));
         }
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).await?;
+        // 严禁按未鉴权对端声明的 len 一次预分配 1 MiB，改为增量读取并校验实际收满 len 字节
+        let mut buf = Vec::with_capacity(len.min(INITIAL_FRAME_CAPACITY));
+        reader.take(len as u64).read_to_end(&mut buf).await?;
+        if buf.len() != len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "请求帧不完整",
+            ));
+        }
         Ok(buf)
     };
     let raw = tokio::time::timeout(IO_TIMEOUT, read_req)
