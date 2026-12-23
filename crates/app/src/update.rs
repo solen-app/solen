@@ -410,17 +410,27 @@ fn mirror_asset_url(base: Option<&Url>, asset_name: &str) -> Option<Url> {
     joined.join(asset_name).ok()
 }
 
-/// 构造用于元数据条件请求的受控 `reqwest::Client`（尊重设置中的代理）。
+/// 构造用于元数据条件请求的受控 `reqwest::Client`（禁止跨源重定向，完整复用系统/手动代理）。
 fn build_check_client(proxy: &Proxy) -> Result<reqwest::Client, Error> {
     let mut builder = reqwest::Client::builder()
         .timeout(CHECK_TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("Solen");
     match proxy {
         Proxy::Direct => {
             builder = builder.no_proxy();
         }
-        Proxy::System => {}
+        Proxy::System => {
+            let system = hs_m3u8_core::system_proxy()
+                .map_err(|error| Error::Update(format!("读取系统代理失败：{error}")))?;
+            builder = match system {
+                Some(system) => builder.proxy(reqwest::Proxy::custom(move |url| {
+                    system.proxy_for(url).cloned()
+                })),
+                None => builder.no_proxy(),
+            };
+        }
         Proxy::Url(url) => {
             let p = reqwest::Proxy::all(url.as_str())
                 .map_err(|error| Error::Update(format!("代理配置无效：{error}")))?;
@@ -701,35 +711,31 @@ async fn fetch_and_parse_signature(
     signed_for(&text, version, package_name)
 }
 
-/// 取安装包的签名（优先试官网边缘镜像，超时或签名无效时自动回退 GitHub 官方直链），用 `public_key` 解出并核对它是
-/// `release` 的 `package` 的（可信注释）：返回解出的签名，下载完再验内容。
-pub(crate) async fn signature(
+/// 从指定地址拉取并解析 `.minisig` 签名（带可选超时），核对公钥与 `solen <version> <name>` 可信注释。
+pub(crate) async fn signature_from(
     engine: &Engine,
     proxy: &Proxy,
     public_key: &str,
-    release: &Release,
-    package: &Package,
+    version: Version,
+    package_name: &str,
+    sig_url: &Url,
+    timeout: Option<Duration>,
 ) -> Result<(minisign_verify::PublicKey, minisign_verify::Signature), Error> {
     let key = minisign_verify::PublicKey::from_base64(public_key)
         .map_err(|error| Error::Update(format!("更新的公钥认不出：{error}")))?;
-    if let Some(mirror_sig) = &package.mirror_signature
-        && let Ok(Ok(sig)) = tokio::time::timeout(
-            MIRROR_SIGNATURE_TIMEOUT,
-            fetch_and_parse_signature(engine, proxy, mirror_sig, release.version, &package.name),
-        )
-        .await
-    {
-        return Ok((key, sig));
-    }
-    let sig = fetch_and_parse_signature(
-        engine,
-        proxy,
-        &package.signature,
-        release.version,
-        &package.name,
-    )
-    .await?;
+    let fetch = fetch_and_parse_signature(engine, proxy, sig_url, version, package_name);
+    let sig = match timeout {
+        Some(limit) => tokio::time::timeout(limit, fetch)
+            .await
+            .map_err(|_| Error::Update(format!("取不到 {package_name} 的签名：请求超时")))??,
+        None => fetch.await?,
+    };
     Ok((key, sig))
+}
+
+/// 边缘镜像 `.minisig` 拉取超时，供服务层按候选源独立拉取签名时使用。
+pub(crate) fn mirror_signature_timeout() -> Duration {
+    MIRROR_SIGNATURE_TIMEOUT
 }
 
 /// 解出签名并核对可信注释为 `solen <version> <name>`。

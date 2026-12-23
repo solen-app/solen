@@ -38,6 +38,7 @@ tempfile = "3.27.0"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls.workspace = true
+tokio-socks = "0.5.3"
 tokio-tungstenite = "0.29.0"
 tokio-util = { workspace = true, features = ["rt"] }
 zip.workspace = true

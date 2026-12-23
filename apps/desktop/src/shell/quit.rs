@@ -238,8 +238,10 @@ impl Shell {
         }
     }
 
-    /// 窗口没了：还在问的算取消；若舞台上有活跃登录流则通知服务释放。
+    /// 窗口没了：还在问的算取消；断开前台更新实时广播；若舞台上有活跃登录流则通知服务释放。
     pub(super) fn released(&mut self, cx: &mut gpui_kit::App) {
+        self.updates
+            .update(cx, |updates, cx| updates.set_window_visible(false, cx));
         if let Some(prev) = self.stage_login.take() {
             drop(
                 self.tasks

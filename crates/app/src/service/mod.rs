@@ -190,13 +190,20 @@ pub struct UpdateDownload {
     pub done: AbortOnDropHandle<Result<Downloaded, Error>>,
 }
 
-/// 下完并验过签名的安装包。
-#[derive(Debug)]
+/// 已下载并通过 `minisign` 离线验签的安装包，交给 [`Handle::install_update`] 完成安装与重启。
+#[derive(Debug, Clone)]
 pub struct Downloaded {
     pub version: Version,
     path: PathBuf,
     /// 下载目录（[`UpdateFeed::dir`]）
     dir: PathBuf,
+}
+
+impl Downloaded {
+    /// 已验签的安装包文件是否仍存在于磁盘上（供安装失败重试时决定是否复用）。
+    pub fn is_present(&self) -> bool {
+        self.path.is_file()
+    }
 }
 
 /// 服务发给各订阅方（[`Handle::subscribe`]）的事件。同一任务的事件按发生的先后到。
@@ -2606,27 +2613,51 @@ impl Handle {
         );
         let (progress, received) = watch::channel(0);
         let handle = self.runtime().spawn(async move {
-            let (key, signature) =
-                update::signature(&engine, &proxy, &key, &release, &package).await?;
-            let mut candidates: Vec<Url> = Vec::with_capacity(2);
+            // 每个候选源独立绑定其对应的 (安装包 URL, .minisig URL, 签名拉取超时)：
+            // 边缘镜像若下载中断、签名损坏或验签不符，清理其工作目录并彻底切换到 GitHub 官方安装包 + 官方 .minisig，
+            // 杜绝被篡改的镜像 .minisig 毒化官方直链回退。
+            let mut candidates: Vec<(Url, Url, Option<Duration>)> = Vec::with_capacity(2);
             if let Some(mirror) = package.mirror_url.clone() {
-                candidates.push(mirror);
+                let mirror_sig = package
+                    .mirror_signature
+                    .clone()
+                    .unwrap_or_else(|| package.signature.clone());
+                candidates.push((mirror, mirror_sig, Some(update::mirror_signature_timeout())));
             }
-            candidates.push(package.url.clone());
+            candidates.push((package.url.clone(), package.signature.clone(), None));
 
             let mut last_error = None;
-            for (idx, candidate_url) in candidates.iter().enumerate() {
+            for (idx, (candidate_url, candidate_sig_url, sig_timeout)) in
+                candidates.iter().enumerate()
+            {
                 if idx > 0 {
                     progress.send_replace(0);
                     remove_partial_update_files(&dir, &package.name);
                 }
+                let (pub_key, signature) = match update::signature_from(
+                    &engine,
+                    &proxy,
+                    &key,
+                    release.version,
+                    &package.name,
+                    candidate_sig_url,
+                    *sig_timeout,
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
                 let transfer = UpdateTransfer {
                     engine: &engine,
                     proxy: &proxy,
                     url: candidate_url,
                     dir: &dir,
                     name: &package.name,
-                    key: &key,
+                    key: &pub_key,
                     signature: &signature,
                     progress: &progress,
                 };
@@ -7700,13 +7731,22 @@ fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
     }
 }
 
-/// 清理更新下载目录中的残留安装包与续传元数据，避免验签失败或换源时复用脏字节。
+/// 更新安装包下载的显式工作目录路径。
+fn update_work_dir(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.hsdl"))
+}
+
+/// 清理更新下载目录中的残留安装包与 `.hsdl` 续传工作目录，避免验签失败或换源时复用脏字节。
 fn remove_partial_update_files(dir: &Path, name: &str) {
     let path = dir.join(name);
     let _ = std::fs::remove_file(&path);
-    let mut hsdl = path.as_os_str().to_os_string();
-    hsdl.push(".hsdl");
-    let _ = std::fs::remove_file(PathBuf::from(hsdl));
+    let _ = std::fs::remove_dir_all(update_work_dir(dir, name));
+    // 兼容清理早期未显式指定 work_dir 时基于去扩展名生成的 `<stem>.hsdl` 目录
+    if let Some(stem) = Path::new(name).file_stem() {
+        let mut legacy = stem.to_os_string();
+        legacy.push(".hsdl");
+        let _ = std::fs::remove_dir_all(dir.join(legacy));
+    }
 }
 
 struct UpdateTransfer<'a> {
@@ -7725,6 +7765,7 @@ async fn download_and_verify_update(transfer: UpdateTransfer<'_>) -> Result<Path
     let path = transfer.dir.join(transfer.name);
     let mut output = FileOutputOptions::new(path.clone());
     output.overwrite = true;
+    output.work_dir = Some(update_work_dir(transfer.dir, transfer.name));
     let mut source = Source::new(transfer.url.clone());
     source.http.proxy = transfer.proxy.clone();
     let failed =

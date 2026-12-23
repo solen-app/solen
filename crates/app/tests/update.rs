@@ -244,7 +244,13 @@ fn conditional_etag_mirror_fallback_and_live_ws_subscription() {
             let sig_name = format!("{name}.minisig");
             let sig = std::fs::read(Path::new(FIXTURES).join(&sig_name)).unwrap();
             origin_files.insert(sig_name.clone(), sig.clone());
-            tampered_mirror_files.insert(sig_name, sig);
+            // 镜像同时提供被篡改签名体的 .minisig（保留合法 trusted comment），验证不会毒化 GitHub 官方回退
+            let sig_text = String::from_utf8(sig).unwrap();
+            let mut sig_lines: Vec<String> = sig_text.lines().map(str::to_owned).collect();
+            let mut line1: Vec<u8> = sig_lines[1].as_bytes().to_vec();
+            line1[20] = if line1[20] == b'A' { b'B' } else { b'A' };
+            sig_lines[1] = String::from_utf8(line1).unwrap();
+            tampered_mirror_files.insert(sig_name, (sig_lines.join("\n") + "\n").into_bytes());
         }
         let origin_files: Files = Arc::new(origin_files);
         let mirror_files: Files = Arc::new(tampered_mirror_files);
@@ -375,8 +381,11 @@ fn conditional_etag_mirror_fallback_and_live_ws_subscription() {
         }
     ));
 
-    // 3. 边缘镜像单字节篡改时自动清理并回退官方直链完成验签（仅支持自更新平台执行）
+    // 3. 边缘镜像提供损坏 .minisig + 篡改安装包，且预留残缺 .hsdl 目录时，自动清理并回退官方直链与官方 .minisig 完成验签
     if let Some(pkg) = release.package.as_mut() {
+        let stale_work = live_feed.dir.join(format!("{}.hsdl", pkg.name));
+        std::fs::create_dir_all(&stale_work).unwrap();
+        std::fs::write(stale_work.join("job.json"), b"{\"stale\":true}").unwrap();
         pkg.mirror_url = Some(mirror_base.join(&pkg.name).unwrap());
         pkg.mirror_signature = Some(mirror_base.join(&format!("{}.minisig", pkg.name)).unwrap());
         pkg.url = origin_base.join(&pkg.name).unwrap();
@@ -385,6 +394,7 @@ fn conditional_etag_mirror_fallback_and_live_ws_subscription() {
         let dl = service.download_update(&live_feed, &release).unwrap();
         let downloaded = wait(&rt, dl.done).unwrap();
         assert_eq!(downloaded.version.to_string(), "99.0.0");
+        assert!(!stale_work.exists(), "回退官方源后不应残留脏 .hsdl 目录");
     }
 
     // 4. 启动本地 WebSocket 广播服务端，验证首帧即时到达与二次广播推送

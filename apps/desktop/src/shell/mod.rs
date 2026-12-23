@@ -432,6 +432,8 @@ impl Shell {
                             this.backdrop.set_suspended(false, cx);
                             this.list
                                 .update(cx, |list, cx| list.set_suspended(false, cx));
+                            this.updates
+                                .update(cx, |updates, cx| updates.set_window_visible(true, cx));
                             this.schedule_backdrop(window, cx);
                             cx.notify();
                         }

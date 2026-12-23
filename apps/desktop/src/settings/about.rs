@@ -294,8 +294,9 @@ impl SettingsView {
                             Kind::Secondary,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.updates
-                                .update(cx, |updates, cx| updates.apply_ready_and_restart(cx));
+                            this.updates.update(cx, |updates, cx| {
+                                updates.pause_tasks_and_restart_ready(cx)
+                            });
                         }))
                         .into_any_element(),
                     );

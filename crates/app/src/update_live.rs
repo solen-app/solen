@@ -3,6 +3,7 @@
 //! - 仅在主窗口前台可见且更新策略非 `Manual` 时由上层创建；释放 [`UpdateSubscription`] 即立刻断连。
 //! - 匿名只读：不发送任何设备 ID、账号、Cookie 或遥测标识；空闲期间每 4 分钟发送轻量文本 `"ping"`
 //!   （由 Cloudflare WebSocket Hibernation 边缘层直接回 `"pong"`，零 DO 计算时长唤醒）。
+//! - 完整支持直连、系统代理（含 `NO_PROXY`）、HTTP/HTTPS `CONNECT` 与 SOCKS5/SOCKS5h 代理，绝不静默绕过代理直连。
 //! - 断网或服务端关闭后严格采用指数退避 + 随机抖动重连（5s → 300s 上限），绝不紧循环高频重试。
 
 use std::pin::Pin;
@@ -19,6 +20,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::update::{Release, UpdateFeed, Version, release_of_live_frame};
@@ -31,11 +33,13 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const STABLE_SESSION: Duration = Duration::from_secs(60);
 /// 握手与代理建连超时。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 单次心跳/关闭写入超时，避免半开连接卡死写缓冲。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 休眠保活心跳间隔（4 分钟，低于常见 NAT 5 分钟回收阈值；边缘层零唤醒回复 pong）。
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(240);
 /// 等待心跳回复的超时窗口。
 const PONG_TIMEOUT: Duration = Duration::from_secs(20);
-/// 单条广播帧字节上限（与 `RELEASE_LIMIT` 对齐，防止恶意巨帧消耗内存）。
+/// 协议层与业务层统一的单条广播帧/消息字节上限（256 KiB），防止恶意巨帧消耗内存。
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 /// 代理 CONNECT 响应头上限。
 const MAX_PROXY_REPLY: usize = 16 * 1024;
@@ -139,9 +143,13 @@ async fn run_once(
             .insert(tokio_tungstenite::tungstenite::http::header::USER_AGENT, ua);
     }
 
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
+
     let Ok(Ok((mut ws, _))) = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        tokio_tungstenite::client_async(req, stream),
+        tokio_tungstenite::client_async_with_config(req, stream, Some(ws_config)),
     )
     .await
     else {
@@ -158,14 +166,17 @@ async fn run_once(
         let pong_deadline = awaiting_pong_since.map(|since| since + PONG_TIMEOUT);
         tokio::select! {
             _ = tx.closed() => {
-                let _ = ws.close(None).await;
+                let _ = tokio::time::timeout(WRITE_TIMEOUT, ws.close(None)).await;
                 break;
             }
             _ = heartbeat.tick() => {
                 if awaiting_pong_since.is_some() {
                     break;
                 }
-                if ws.send(Message::Text("ping".into())).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(WRITE_TIMEOUT, ws.send(Message::Text("ping".into()))).await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
                 awaiting_pong_since = Some(Instant::now());
@@ -176,8 +187,7 @@ async fn run_once(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                // 心跳超时：判定连接已僵死，退出走退避重连
-                let _ = ws.close(None).await;
+                // 心跳超时：判定连接已僵死，直接丢弃套接字走退避重连，避免在半开连接上阻塞写 Close
                 break;
             }
             next = ws.next() => {
@@ -194,23 +204,26 @@ async fn run_once(
                         if let Ok(release) = release_of_live_frame(s.as_bytes(), current, mirror_base)
                             && tx.send(LiveUpdateEvent::Snapshot(release)).is_err()
                         {
-                            let _ = ws.close(None).await;
+                            let _ = tokio::time::timeout(WRITE_TIMEOUT, ws.close(None)).await;
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         awaiting_pong_since = None;
-                        if ws.send(Message::Pong(payload)).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(WRITE_TIMEOUT, ws.send(Message::Pong(payload))).await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {
                         awaiting_pong_since = None;
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                    Some(Ok(Message::Binary(_) | Message::Close(_))) | Some(Err(_)) | None => {
                         break;
                     }
-                    Some(Ok(Message::Binary(_) | Message::Frame(_))) => {}
+                    Some(Ok(Message::Frame(_))) => {}
                 }
             }
         }
@@ -219,49 +232,39 @@ async fn run_once(
     SessionOutcome { connected: true }
 }
 
-/// 统一承载明文 TCP（本地测试 `ws://`）与 TLS 流（生产 `wss://`）。
-enum WsTransport {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-}
+/// 统一承载直连/SOCKS/HTTP(S) 代理后的明文或 TLS 传输流。
+type BoxedStream = Pin<Box<dyn AsyncStream>>;
+
+trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncStream for T {}
+
+struct WsTransport(BoxedStream);
 
 impl AsyncRead for WsTransport {
     fn poll_read(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            WsTransport::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            WsTransport::Tls(s) => Pin::new(s).poll_read(cx, buf),
-        }
+        self.0.as_mut().poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for WsTransport {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            WsTransport::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            WsTransport::Tls(s) => Pin::new(s).poll_write(cx, buf),
-        }
+        self.0.as_mut().poll_write(cx, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            WsTransport::Plain(s) => Pin::new(s).poll_flush(cx),
-            WsTransport::Tls(s) => Pin::new(s).poll_flush(cx),
-        }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            WsTransport::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            WsTransport::Tls(s) => Pin::new(s).poll_shutdown(cx),
-        }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().poll_shutdown(cx)
     }
 }
 
@@ -276,13 +279,12 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
         .clone()
 }
 
-fn resolve_http_proxy(ws_url: &Url, proxy: &Proxy) -> Option<Url> {
+/// 解析目标 WebSocket 地址实际应走的代理；配置了代理或读取系统代理失败时绝不静默绕过直连。
+fn resolve_proxy(ws_url: &Url, proxy: &Proxy) -> Result<Option<Url>, String> {
     match proxy {
-        Proxy::Direct => None,
-        Proxy::Url(url) if matches!(url.scheme(), "http" | "https") => Some(url.clone()),
-        Proxy::Url(_) => None,
+        Proxy::Direct => Ok(None),
+        Proxy::Url(url) => Ok(Some(url.clone())),
         Proxy::System => {
-            // 仅将 ws/wss 映射为 http/https 供系统代理规则匹配
             let mut probe = ws_url.clone();
             let mapped = if ws_url.scheme() == "wss" {
                 "https"
@@ -290,20 +292,9 @@ fn resolve_http_proxy(ws_url: &Url, proxy: &Proxy) -> Option<Url> {
                 "http"
             };
             let _ = probe.set_scheme(mapped);
-            let env_keys = if mapped == "https" {
-                ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-            } else {
-                ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-            };
-            for key in env_keys {
-                if let Ok(raw) = std::env::var(key)
-                    && let Ok(parsed) = Url::parse(raw.trim())
-                    && matches!(parsed.scheme(), "http" | "https")
-                {
-                    return Some(parsed);
-                }
-            }
-            None
+            let system = hs_m3u8_core::system_proxy()
+                .map_err(|error| format!("读取系统代理失败：{error}"))?;
+            Ok(system.and_then(|s| s.proxy_for(&probe).cloned()))
         }
     }
 }
@@ -321,42 +312,114 @@ async fn open_stream(ws_url: &Url, proxy: &Proxy) -> Result<WsTransport, String>
         .port_or_known_default()
         .unwrap_or(if is_tls { 443 } else { 80 });
 
-    let tcp = if let Some(proxy_url) = resolve_http_proxy(ws_url, proxy)
-        && proxy_url.scheme() == "http"
-    {
-        connect_via_http_proxy(&proxy_url, host, port).await?
-    } else {
-        TcpStream::connect((host, port))
-            .await
-            .map_err(|error| format!("连接 {host}:{port} 失败：{error}"))?
+    let base_stream: BoxedStream = match resolve_proxy(ws_url, proxy)? {
+        None => {
+            let tcp = TcpStream::connect((host, port))
+                .await
+                .map_err(|error| format!("连接 {host}:{port} 失败：{error}"))?;
+            Box::pin(tcp)
+        }
+        Some(proxy_url) => connect_via_proxy(&proxy_url, host, port).await?,
     };
 
     if !is_tls {
-        return Ok(WsTransport::Plain(tcp));
+        return Ok(WsTransport(base_stream));
     }
 
     let config = tls_config()?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| format!("无效的 TLS 主机名：{host}"))?;
     let tls = tokio_rustls::TlsConnector::from(config)
-        .connect(server_name, tcp)
+        .connect(server_name, WsTransport(base_stream))
         .await
         .map_err(|error| format!("TLS 握手失败：{error}"))?;
-    Ok(WsTransport::Tls(Box::new(tls)))
+    Ok(WsTransport(Box::pin(tls)))
+}
+
+async fn connect_via_proxy(
+    proxy_url: &Url,
+    target_host: &str,
+    target_port: u16,
+) -> Result<BoxedStream, String> {
+    match proxy_url.scheme() {
+        "http" | "https" => connect_via_http_proxy(proxy_url, target_host, target_port).await,
+        "socks5" | "socks5h" => connect_via_socks5_proxy(proxy_url, target_host, target_port).await,
+        other => Err(format!("WebSocket 暂不支持 {other} 代理协议")),
+    }
+}
+
+async fn connect_via_socks5_proxy(
+    proxy_url: &Url,
+    target_host: &str,
+    target_port: u16,
+) -> Result<BoxedStream, String> {
+    let proxy_host = proxy_url
+        .host_str()
+        .ok_or_else(|| "代理地址缺少主机名".to_owned())?;
+    let proxy_port = proxy_url.port_or_known_default().unwrap_or(1080);
+    let stream = if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        let user = percent_encoding::percent_decode_str(proxy_url.username())
+            .decode_utf8_lossy()
+            .into_owned();
+        let pass = proxy_url
+            .password()
+            .map(|p| {
+                percent_encoding::percent_decode_str(p)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        tokio_socks::tcp::Socks5Stream::connect_with_password(
+            (proxy_host, proxy_port),
+            (target_host, target_port),
+            &user,
+            &pass,
+        )
+        .await
+        .map_err(|error| format!("SOCKS5 代理建连失败：{error}"))?
+    } else {
+        tokio_socks::tcp::Socks5Stream::connect(
+            (proxy_host, proxy_port),
+            (target_host, target_port),
+        )
+        .await
+        .map_err(|error| format!("SOCKS5 代理建连失败：{error}"))?
+    };
+    Ok(Box::pin(stream))
 }
 
 async fn connect_via_http_proxy(
     proxy_url: &Url,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream, String> {
+) -> Result<BoxedStream, String> {
     let proxy_host = proxy_url
         .host_str()
         .ok_or_else(|| "代理地址缺少主机名".to_owned())?;
-    let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
-    let mut stream = TcpStream::connect((proxy_host, proxy_port))
+    let proxy_port =
+        proxy_url
+            .port_or_known_default()
+            .unwrap_or(if proxy_url.scheme() == "https" {
+                443
+            } else {
+                8080
+            });
+    let tcp = TcpStream::connect((proxy_host, proxy_port))
         .await
         .map_err(|error| format!("连接代理失败：{error}"))?;
+
+    let mut stream: BoxedStream = if proxy_url.scheme() == "https" {
+        let config = tls_config()?;
+        let server_name = rustls::pki_types::ServerName::try_from(proxy_host.to_owned())
+            .map_err(|_| format!("代理主机名无效：{proxy_host}"))?;
+        let tls = tokio_rustls::TlsConnector::from(config)
+            .connect(server_name, tcp)
+            .await
+            .map_err(|error| format!("与 HTTPS 代理建立 TLS 失败：{error}"))?;
+        Box::pin(tls)
+    } else {
+        Box::pin(tcp)
+    };
 
     let authority = if target_host.contains(':') {
         format!("[{target_host}]:{target_port}")

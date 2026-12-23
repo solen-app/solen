@@ -1386,6 +1386,14 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         call::UpdateMode::NotifyOnly => solen_app::UpdateMode::NotifyOnly,
         call::UpdateMode::Manual => solen_app::UpdateMode::Manual,
     });
+    if let (Some(check), Some(mode)) = (check_updates, update_mode)
+        && check != mode.checks_automatically()
+    {
+        return Err(
+            Fault::invalid_params("checkUpdates conflicts with updateMode")
+                .with_parameters(json!({"field": "updateMode"})),
+        );
+    }
     let stream_player = stream_player.map(|mode| match mode {
         call::StreamPlayerMode::BuiltIn => solen_app::StreamPlayerMode::BuiltIn,
         call::StreamPlayerMode::External => solen_app::StreamPlayerMode::External,

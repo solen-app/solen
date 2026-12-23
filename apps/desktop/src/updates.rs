@@ -441,10 +441,15 @@ impl Updates {
 
     /// 接纳新发现的正式版本：高于已知版本时更新状态，并在「自动预下载」且队列空闲时触发静默预下载。
     fn adopt_discovered_release(&mut self, release: Release, cx: &mut Context<Self>) {
-        if matches!(
-            self.state,
-            UpdateState::Installing(_) | UpdateState::Stranded(_)
-        ) {
+        if self.restarting.is_some()
+            || matches!(
+                self.state,
+                UpdateState::Installing(_)
+                    | UpdateState::Installed(_)
+                    | UpdateState::Stranded(_)
+                    | UpdateState::Downloading { silent: false, .. }
+            )
+        {
             return;
         }
         let known = self.known_version();
@@ -555,6 +560,8 @@ impl Updates {
                         }
                     }
                 }
+                // 兜底检查期间若队列刚好变为空闲，清零 `_work` 后补触发一次静默预下载
+                this.maybe_start_silent_prepare(cx);
                 cx.notify();
             });
         }));
@@ -722,6 +729,14 @@ impl Updates {
             } => release.clone(),
             _ => return,
         };
+        // 若此前已预下载并通过离线验签且安装包仍在磁盘上，直接复用免重下
+        if let Some(staged) = self.staged.clone()
+            && staged.version == release.version
+            && staged.is_present()
+        {
+            self.install_downloaded(release, staged, cx);
+            return;
+        }
         let download = match self
             .tasks
             .read(cx)
@@ -793,18 +808,21 @@ impl Updates {
         cx: &mut Context<Self>,
     ) {
         let version = downloaded.version;
+        self.staged = Some(downloaded.clone());
         self.state = UpdateState::Installing(version);
         let installing = self.tasks.read(cx).service().install_update(downloaded);
         self._work = Some(cx.spawn(async move |this, cx| {
             let installed = installing.await;
             let _closed = this.update(cx, |this, cx| match installed {
                 Ok(Ok(restart)) => {
+                    this.staged = None;
                     this.state = UpdateState::Installed(version);
                     this.restart = Some(restart);
                     this._work = None;
                     this.restart_now(cx);
                 }
                 Ok(Err(solen_app::Error::UpdateStranded(reason))) => {
+                    this.staged = None;
                     this.tasks.update(cx, |tasks, cx| {
                         tasks.tell(
                             tr_format!(
@@ -830,7 +848,9 @@ impl Updates {
         cx.notify();
     }
 
-    /// 将已预下载就绪（或已安装）的新版本立即应用并重启；存在在途任务时由 [`crate::main_window::quit`] 安全询问暂停。
+    /// 将已预下载就绪（或已安装）的新版本立即应用并重启；仅在无在途任务时立刻安装，
+    /// 存在在途任务时请优先使用 [`Updates::set_restart_after_queue`] 或 [`Updates::pause_tasks_and_restart_ready`]，
+    /// 避免在任务未安全停下前提前覆写运行中应用。
     pub fn apply_ready_and_restart(&mut self, cx: &mut Context<Self>) {
         self.restart_after_queue = false;
         if self.restart.is_some() {
@@ -838,10 +858,49 @@ impl Updates {
             return;
         }
         if let UpdateState::Ready(release) = self.state.clone()
-            && let Some(downloaded) = self.staged.take()
+            && let Some(downloaded) = self.staged.clone()
         {
             self.install_downloaded(release, downloaded, cx);
         }
+    }
+
+    /// 先安全暂停排队与进行中的下载任务（直播录制调用安全停止并写出），待所有任务彻底落盘空闲后再执行安装并重启，
+    /// 绝不强杀正在写盘或录制的任务，也不在任务未停下前提前覆写磁盘上的应用包。
+    pub fn pause_tasks_and_restart_ready(&mut self, cx: &mut Context<Self>) {
+        if self.ready_version().is_none() {
+            return;
+        }
+        let busy = self.tasks.read(cx).busy();
+        if busy == 0 {
+            self.apply_ready_and_restart(cx);
+            return;
+        }
+        self.restart_after_queue = true;
+        self.tasks.update(cx, |tasks, _| {
+            let service = tasks.service().clone();
+            let mut to_pause = Vec::new();
+            let mut to_stop = Vec::new();
+            for row in tasks.rows() {
+                match row.task.status {
+                    solen_app::Status::Queued => to_pause.push(row.task.id),
+                    solen_app::Status::Running | solen_app::Status::Preparing => {
+                        if row.stoppable() {
+                            to_stop.push(row.task.id);
+                        } else {
+                            to_pause.push(row.task.id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for id in to_pause {
+                service.pause(id);
+            }
+            for id in to_stop {
+                service.stop(id);
+            }
+        });
+        cx.notify();
     }
 
     /// 设置/取消「当前队列完成后自动重启更新」；开启时若队列已经空闲且无直播录制，立即触发重启更新。

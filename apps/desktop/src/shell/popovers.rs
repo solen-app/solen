@@ -1470,7 +1470,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.popover = None;
                         this.updates
-                            .update(cx, |updates, cx| updates.apply_ready_and_restart(cx));
+                            .update(cx, |updates, cx| updates.pause_tasks_and_restart_ready(cx));
                         cx.notify();
                     })),
                 );
