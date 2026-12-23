@@ -40,6 +40,48 @@ pub(super) struct BatchProberHandle {
     failures: HashMap<Option<BatchItemId>, String>,
 }
 
+pub(super) struct PluginBatchOrigin<'a> {
+    pub(super) source_browser: Option<crate::BrowserKind>,
+    pub(super) source_page: Option<String>,
+    pub(super) folder: &'a Path,
+    pub(super) auto_categorize: bool,
+    pub(super) incognito: bool,
+    pub(super) proxy: crate::TaskProxy,
+    pub(super) created_at: i64,
+}
+
+pub(super) struct PreparedBatchDraft {
+    title: String,
+    source: BatchSource,
+    folder: PathBuf,
+    auto_categorize: bool,
+    pub(super) incognito: bool,
+    proxy: crate::TaskProxy,
+    original_count: usize,
+    created_at: i64,
+    items: Vec<BatchItem>,
+    sentinel_secrets: HashMap<BatchItemId, Vec<(String, String)>>,
+}
+
+pub(super) struct InsertedBatch {
+    pub(super) batch: Batch,
+    pub(super) kept_secrets: Vec<Option<Vec<(String, String)>>>,
+}
+
+struct ProbeItemContext<'a> {
+    prefs: &'a BatchPreferences,
+    overrides: &'a BatchItemOverride,
+    proxy: &'a crate::TaskProxy,
+    plugin_binding: Option<(&'a str, Option<&'a str>)>,
+}
+
+struct HttpProbeOptions<'a> {
+    effective_cap: Option<NonZeroU32>,
+    effective_audio: bool,
+    web_preference: crate::web::Preference,
+    proxy: &'a crate::TaskProxy,
+}
+
 /// 粘贴、导入文本或拖入文件的分流结果。
 #[derive(Debug)]
 pub enum SubmitOutcome {
@@ -751,18 +793,27 @@ impl Shared {
             folder,
             auto_categorize,
             incognito: false,
+            proxy: Default::default(),
             created_at,
         })?;
         Ok(SubmitOutcome::Batch(Box::new(batch)))
     }
 
-    pub(super) fn create_batch_from_browse(
-        self: &Arc<Self>,
+    pub(super) fn resolve_plugin_source_name(&self, plugin_id: &str, explicit: &str) -> String {
+        if explicit.trim().is_empty() {
+            let (name, name_i18n) = self.plugins.name(plugin_id);
+            let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+            name_i18n.get(lang.tag()).unwrap_or(&name).to_owned()
+        } else {
+            explicit.to_owned()
+        }
+    }
+
+    pub(super) fn plugin_batch_draft(
+        &self,
         outcome: crate::BrowseOutcome,
-        folder: &Path,
-        auto_categorize: bool,
-        created_at: i64,
-    ) -> Result<Batch, Error> {
+        origin: PluginBatchOrigin<'_>,
+    ) -> Result<BatchDraft, Error> {
         if outcome.entries.is_empty() {
             return Err(intake::InputError::Empty.into());
         }
@@ -778,7 +829,7 @@ impl Shared {
                     return BatchEntryInput {
                         raw_text,
                         parsed: Err(BatchUnusable::InvalidLink {
-                            detail: format!("browse 条目仅支持 http 或 https 地址：{}", item.url),
+                            detail: format!("插件条目仅支持 http 或 https 地址：{}", item.url),
                         }),
                     };
                 }
@@ -804,26 +855,44 @@ impl Shared {
                 }
             })
             .collect();
-        let source_name = if outcome.source_name.trim().is_empty() {
-            let (name, name_i18n) = self.plugins.name(&outcome.plugin_id);
-            let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
-            name_i18n.get(lang.tag()).unwrap_or(&name).to_owned()
-        } else {
-            outcome.source_name
-        };
-        let draft = BatchDraft {
+        let source_name = self.resolve_plugin_source_name(&outcome.plugin_id, &outcome.source_name);
+        Ok(BatchDraft {
             title: outcome.title,
             source: BatchSource::Plugin {
                 plugin_id: outcome.plugin_id,
                 source_name,
                 account_id: outcome.account_id,
+                source_browser: origin.source_browser,
+                source_page: origin.source_page,
             },
             entries,
-            folder: folder.to_path_buf(),
-            auto_categorize,
-            incognito: false,
-            created_at,
-        };
+            folder: origin.folder.to_path_buf(),
+            auto_categorize: origin.auto_categorize,
+            incognito: origin.incognito,
+            proxy: origin.proxy,
+            created_at: origin.created_at,
+        })
+    }
+
+    pub(super) fn create_batch_from_browse(
+        self: &Arc<Self>,
+        outcome: crate::BrowseOutcome,
+        folder: &Path,
+        auto_categorize: bool,
+        created_at: i64,
+    ) -> Result<Batch, Error> {
+        let draft = self.plugin_batch_draft(
+            outcome,
+            PluginBatchOrigin {
+                source_browser: None,
+                source_page: None,
+                folder,
+                auto_categorize,
+                incognito: false,
+                proxy: Default::default(),
+                created_at,
+            },
+        )?;
         self.create_batch(draft)
     }
 
@@ -985,7 +1054,10 @@ impl Shared {
         ids
     }
 
-    pub(super) fn create_batch(self: &Arc<Self>, draft: BatchDraft) -> Result<Batch, Error> {
+    pub(super) fn prepare_batch_draft(
+        &self,
+        draft: BatchDraft,
+    ) -> Result<PreparedBatchDraft, Error> {
         if draft.entries.is_empty() {
             return Err(intake::InputError::Empty.into());
         }
@@ -1099,7 +1171,110 @@ impl Shared {
                 }
             }
         }
+        Ok(PreparedBatchDraft {
+            title,
+            source: draft.source,
+            folder,
+            auto_categorize: draft.auto_categorize,
+            incognito,
+            proxy: draft.proxy,
+            original_count,
+            created_at: draft.created_at,
+            items,
+            sentinel_secrets,
+        })
+    }
 
+    pub(super) fn insert_prepared_batch_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        tasks: &[Task],
+        discarding: &HashSet<TaskId>,
+        mut prepared: PreparedBatchDraft,
+    ) -> Result<InsertedBatch, Error> {
+        let settings = store::settings(tx)?;
+        let mut batch = Batch {
+            id: BatchId(0),
+            title: prepared.title,
+            source: prepared.source,
+            phase: BatchPhase::Previewing,
+            preferences: BatchPreferences {
+                max_height: settings.max_height,
+                web_preference: settings.web_preference,
+                audio_only: false,
+                folder: prepared.folder,
+                auto_categorize: prepared.auto_categorize,
+                naming_template: String::new(),
+            },
+            explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: prepared.proxy,
+            original_count: prepared.original_count,
+            created_at: prepared.created_at,
+            started_at: None,
+            items: prepared.items,
+        };
+        let task_ephemeral = lock(&self.ephemeral_headers).clone();
+        let item_scopes = self.batch_item_account_scopes(&batch);
+        let outcome = reconcile_preview_batch_with_ephemeral(
+            &mut batch,
+            tasks,
+            discarding,
+            &prepared.sentinel_secrets,
+            &task_ephemeral,
+            &item_scopes,
+        );
+        // 若批内初始合并中代表项缺少敏感头而被合并项有，迁移给代表项
+        if prepared.incognito {
+            for (removed_sentinel, rep_sentinel) in outcome.merged_into {
+                if let Some(secret) = prepared.sentinel_secrets.remove(&removed_sentinel)
+                    && !secret.is_empty()
+                {
+                    prepared
+                        .sentinel_secrets
+                        .entry(rep_sentinel)
+                        .or_insert(secret);
+                }
+            }
+        }
+        let kept_secrets: Vec<Option<Vec<(String, String)>>> = if prepared.incognito {
+            batch
+                .items
+                .iter()
+                .map(|item| prepared.sentinel_secrets.remove(&item.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        batch_store::insert_batch(tx, &mut batch)?;
+        Ok(InsertedBatch {
+            batch,
+            kept_secrets,
+        })
+    }
+
+    pub(super) fn record_incognito_batch_in_lock(&self, inserted: &InsertedBatch) {
+        lock(&self.incognito_batches).insert(inserted.batch.id);
+        let mut eph = lock(&self.ephemeral_batch_headers);
+        for (item, secret) in inserted.batch.items.iter().zip(&inserted.kept_secrets) {
+            if let Some(headers) = secret {
+                eph.insert(item.id, headers.clone());
+            }
+        }
+    }
+
+    pub(super) fn maybe_spawn_batch_prober(self: &Arc<Self>, batch: &Batch) {
+        if batch
+            .items
+            .iter()
+            .any(|i| matches!(i.probe_state, BatchProbeState::Probing))
+        {
+            self.spawn_batch_prober(batch.id);
+        }
+    }
+
+    pub(super) fn create_batch(self: &Arc<Self>, draft: BatchDraft) -> Result<Batch, Error> {
+        let prepared = self.prepare_batch_draft(draft)?;
+        let incognito = prepared.incognito;
         let batch = {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
@@ -1109,79 +1284,19 @@ impl Shared {
             let discarding = lock(&self.discarding).clone();
             let tx = store.transaction()?;
             let applied = self.apply_unsaved(&tx)?;
-            let settings = store::settings(&tx)?;
-            let mut batch = Batch {
-                id: BatchId(0),
-                title,
-                source: draft.source,
-                phase: BatchPhase::Previewing,
-                preferences: BatchPreferences {
-                    max_height: settings.max_height,
-                    web_preference: settings.web_preference,
-                    audio_only: false,
-                    folder,
-                    auto_categorize: draft.auto_categorize,
-                    naming_template: String::new(),
-                },
-                explicit_prefs: crate::BatchPreferenceMask::default(),
-                original_count,
-                created_at: draft.created_at,
-                started_at: None,
-                items,
-            };
-            let task_ephemeral = lock(&self.ephemeral_headers).clone();
-            let item_scopes = self.batch_item_account_scopes(&batch);
-            let outcome = reconcile_preview_batch_with_ephemeral(
-                &mut batch,
-                &tasks,
-                &discarding,
-                &sentinel_secrets,
-                &task_ephemeral,
-                &item_scopes,
-            );
-            // 若批内初始合并中代表项缺少敏感头而被合并项有，迁移给代表项
-            if incognito {
-                for (removed_sentinel, rep_sentinel) in outcome.merged_into {
-                    if let Some(secret) = sentinel_secrets.remove(&removed_sentinel)
-                        && !secret.is_empty()
-                    {
-                        sentinel_secrets.entry(rep_sentinel).or_insert(secret);
-                    }
-                }
-            }
-            let kept_secrets: Vec<Option<Vec<(String, String)>>> = if incognito {
-                batch
-                    .items
-                    .iter()
-                    .map(|item| sentinel_secrets.remove(&item.id))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            batch_store::insert_batch(&tx, &mut batch)?;
+            let inserted = self.insert_prepared_batch_in_tx(&tx, &tasks, &discarding, prepared)?;
             self.commit(tx, applied)?;
             if incognito {
-                lock(&self.incognito_batches).insert(batch.id);
-                let mut eph = lock(&self.ephemeral_batch_headers);
-                for (item, secret) in batch.items.iter().zip(kept_secrets) {
-                    if let Some(headers) = secret {
-                        eph.insert(item.id, headers);
-                    }
-                }
+                self.record_incognito_batch_in_lock(&inserted);
             }
+            let batch = inserted.batch;
             self.events.send(Event::BatchAdded {
                 batch: Box::new(batch.clone()),
+                replaced_task: None,
             });
             batch
         };
-
-        if batch
-            .items
-            .iter()
-            .any(|i| matches!(i.probe_state, BatchProbeState::Probing))
-        {
-            self.spawn_batch_prober(batch.id);
-        }
+        self.maybe_spawn_batch_prober(&batch);
         Ok(batch)
     }
 
@@ -1238,6 +1353,7 @@ impl Shared {
                 };
                 let headers = shared.effective_batch_item_headers(item.id, &item.headers);
                 let prefs = batch.preferences.clone();
+                let proxy = batch.proxy.clone();
                 let plugin_binding = plugin_binding.clone();
                 let shared_c = shared.clone();
                 let cancel_c = cancel.clone();
@@ -1250,17 +1366,16 @@ impl Shared {
                     if cancel_c.is_cancelled() {
                         return None;
                     }
+                    let ctx = ProbeItemContext {
+                        prefs: &prefs,
+                        overrides: &item.overrides,
+                        proxy: &proxy,
+                        plugin_binding: plugin_binding
+                            .as_ref()
+                            .map(|(p, a)| (p.as_str(), a.as_deref())),
+                    };
                     let result = shared_c
-                        .probe_batch_item(
-                            &url,
-                            &headers,
-                            &prefs,
-                            &item.overrides,
-                            plugin_binding
-                                .as_ref()
-                                .map(|(p, a)| (p.as_str(), a.as_deref())),
-                            &cancel_c,
-                        )
+                        .probe_batch_item(&url, &headers, &ctx, &cancel_c)
                         .await?;
                     Some((item.id, result))
                 });
@@ -1386,11 +1501,15 @@ impl Shared {
         self: &Arc<Self>,
         url: &Url,
         headers: &[(String, String)],
-        prefs: &BatchPreferences,
-        overrides: &BatchItemOverride,
-        plugin_binding: Option<(&str, Option<&str>)>,
+        ctx: &ProbeItemContext<'_>,
         cancel: &CancellationToken,
     ) -> Option<(BatchMediaKind, BatchProbeState, BatchProbeMeta)> {
+        let ProbeItemContext {
+            prefs,
+            overrides,
+            proxy,
+            plugin_binding,
+        } = *ctx;
         let effective_cap = overrides.effective_max_height(prefs);
         let effective_audio = overrides.effective_audio_only(prefs);
 
@@ -1590,7 +1709,7 @@ impl Shared {
                         account_id: probe_account,
                         preference: prefs.web_preference,
                         max_height: effective_cap,
-                        route: Default::default(),
+                        route: proxy.clone(),
                     },
                 ) else {
                     return Some((
@@ -1731,15 +1850,14 @@ impl Shared {
                                     headers,
                                     &redirect.headers,
                                 );
+                                let http_opts = HttpProbeOptions {
+                                    effective_cap,
+                                    effective_audio,
+                                    web_preference: prefs.web_preference,
+                                    proxy,
+                                };
                                 let mut probed = self
-                                    .probe_http_resource(
-                                        &target,
-                                        &merged,
-                                        effective_cap,
-                                        effective_audio,
-                                        prefs.web_preference,
-                                        cancel,
-                                    )
+                                    .probe_http_resource(&target, &merged, &http_opts, cancel)
                                     .await;
                                 if let Some((_, _, ref mut meta)) = probed
                                     && meta.expected_checksum.is_none()
@@ -1856,26 +1974,29 @@ impl Shared {
         }
 
         // 2. 直接 HTTP(S) `identify` 探测（不弹交互内置网页，亦供插件 Redirect 在剥离跨源凭据后单次直探，不重入插件认领）
-        self.probe_http_resource(
-            url,
-            headers,
+        let http_opts = HttpProbeOptions {
             effective_cap,
             effective_audio,
-            prefs.web_preference,
-            cancel,
-        )
-        .await
+            web_preference: prefs.web_preference,
+            proxy,
+        };
+        self.probe_http_resource(url, headers, &http_opts, cancel)
+            .await
     }
 
     async fn probe_http_resource(
         self: &Arc<Self>,
         url: &Url,
         headers: &[(String, String)],
-        effective_cap: Option<NonZeroU32>,
-        effective_audio: bool,
-        web_preference: crate::web::Preference,
+        opts: &HttpProbeOptions<'_>,
         cancel: &CancellationToken,
     ) -> Option<(BatchMediaKind, BatchProbeState, BatchProbeMeta)> {
+        let HttpProbeOptions {
+            effective_cap,
+            effective_audio,
+            web_preference,
+            proxy,
+        } = *opts;
         let guess_stream_kind = |u: &Url| {
             let lower = u.path().to_ascii_lowercase();
             if lower.ends_with(".mpd") {
@@ -1897,7 +2018,7 @@ impl Shared {
         let mut source = Source::new(url.clone());
         source.preference = crate::preference::probe_preference(&probe_settings);
         source.http.headers = headers.to_vec();
-        source.http.proxy = settings.proxy.clone();
+        source.http.proxy = proxy.effective(settings.proxy.clone());
         // 预览后台探测使用轻量快速重试策略，避免单条 5xx / 超时链接长时间占用 6 个预览探测槽位
         source.http.retry = hs_m3u8_core::RetryPolicy {
             attempts: std::num::NonZeroU32::new(2).expect("非零尝试次数"),
@@ -2638,6 +2759,17 @@ impl Shared {
                     .and_then(|s| Url::parse(s).ok())
                     .filter(|u| matches!(u.scheme(), "http" | "https")),
             ),
+            BatchSource::Plugin {
+                source_browser,
+                source_page,
+                ..
+            } => (
+                *source_browser,
+                source_page
+                    .as_deref()
+                    .and_then(|s| Url::parse(s).ok())
+                    .filter(|u| matches!(u.scheme(), "http" | "https")),
+            ),
             _ => (None, None),
         };
 
@@ -2704,6 +2836,9 @@ impl Shared {
                 Some(id),
                 started_at,
             )?;
+            if let Some(proxy) = batch.proxy.0.as_ref() {
+                store::set_task_proxy(&tx, tid, Some(proxy))?;
+            }
             let item_secret = lock(&self.ephemeral_batch_headers)
                 .get(&item.id)
                 .cloned()

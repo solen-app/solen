@@ -97,6 +97,44 @@ enum Submission {
     Background,
 }
 
+/// 收到新建预览批次事件时的左侧列表与舞台焦点决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchCreatedFocus {
+    /// 保持现有选中，不抢占用户焦点
+    Keep,
+    /// 在用户正编辑输入时静默切到新批次，避免抢走输入框焦点
+    SelectQuietly,
+    /// 清除可能隐藏目标的筛选，切换舞台并聚焦新批次预览
+    Reveal,
+}
+
+fn batch_created_focus_action(
+    replacing_selected: bool,
+    has_selection: bool,
+    is_multi: bool,
+    busy_editing: bool,
+    matches_filters: bool,
+) -> BatchCreatedFocus {
+    if is_multi {
+        return BatchCreatedFocus::Keep;
+    }
+    if replacing_selected {
+        if busy_editing {
+            if matches_filters {
+                BatchCreatedFocus::SelectQuietly
+            } else {
+                BatchCreatedFocus::Keep
+            }
+        } else {
+            BatchCreatedFocus::Reveal
+        }
+    } else if !has_selection && !busy_editing {
+        BatchCreatedFocus::Reveal
+    } else {
+        BatchCreatedFocus::Keep
+    }
+}
+
 fn pasted_target(pasted: &Pasted) -> Option<TaskId> {
     pasted
         .created
@@ -314,11 +352,31 @@ impl Shell {
                     this.paste.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 }
-                TasksEvent::BatchCreated(id) => {
-                    if this.list.read(cx).selected_item().is_none()
-                        && !this.busy_editing(window, cx)
-                    {
-                        this.reveal_batch(*id, By::Paste, window, cx);
+                TasksEvent::BatchCreated { id, replaced_task } => {
+                    let (replacing_selected, has_selection, is_multi, matches_filters) = {
+                        let list = this.list.read(cx);
+                        (
+                            replaced_task.is_some_and(|tid| list.is_selected_or_wanted_task(tid)),
+                            list.has_selection_or_wanted(),
+                            list.is_multi(),
+                            list.batch_matches_filters(*id, cx),
+                        )
+                    };
+                    match batch_created_focus_action(
+                        replacing_selected,
+                        has_selection,
+                        is_multi,
+                        this.busy_editing(window, cx),
+                        matches_filters,
+                    ) {
+                        BatchCreatedFocus::Reveal => {
+                            this.reveal_batch(*id, By::Paste, window, cx);
+                        }
+                        BatchCreatedFocus::SelectQuietly => {
+                            // 使用 By::Key 保持单栏 viewing 状态不变、不关闭覆层且不抢占输入框焦点
+                            this.select_batch(*id, By::Key, cx);
+                        }
+                        BatchCreatedFocus::Keep => {}
                     }
                 }
                 TasksEvent::HandedOver(_)
@@ -742,8 +800,13 @@ impl Shell {
         });
         if let Some(id) = pasted_target(&pasted) {
             self.ensure_list_unfiltered(window, cx);
-            self.select(id, By::Paste, cx);
-            self.focus_output = Some(id);
+            if let Some(batch_id) = self.tasks.read(cx).expanded_batch(id) {
+                self.viewing = true;
+                self.select_batch(batch_id, By::Paste, cx);
+            } else {
+                self.select(id, By::Paste, cx);
+                self.focus_output = Some(id);
+            }
         }
     }
 
@@ -796,8 +859,12 @@ impl Shell {
         self.select_batch(id, by, cx);
     }
 
-    /// 选中任务 `id`。
+    /// 选中任务 `id`；若该占位单任务已原子转化为预览批次，自动无缝聚焦至对应批次。
     pub fn select(&mut self, id: TaskId, by: By, cx: &mut Context<Self>) {
+        if let Some(batch_id) = self.tasks.read(cx).expanded_batch(id) {
+            self.select_batch(batch_id, by, cx);
+            return;
+        }
         self.list.update(cx, |list, cx| list.select(id, by, cx));
     }
 
@@ -2004,5 +2071,48 @@ mod tests {
         let width = TWO_COLUMNS + 20.;
         assert!(width * 0.41 > COLUMN_MIN + 20.);
         assert!((column_width(width) - (COLUMN_MIN + 20.)).abs() < 0.01);
+    }
+
+    #[test]
+    fn batch_created_focus_follows_replaced_selected_task_without_stealing_other_focus() {
+        // 正选中被替换的占位单任务且未编辑：立即切至新批次预览舞台
+        assert_eq!(
+            batch_created_focus_action(true, true, false, false, true),
+            BatchCreatedFocus::Reveal
+        );
+        // 正选中被替换的占位单任务、正在编辑输入框且新批次可见：静默换选不抢输入焦点
+        assert_eq!(
+            batch_created_focus_action(true, true, false, true, true),
+            BatchCreatedFocus::SelectQuietly
+        );
+        // 正在搜索且新批次不匹配当前筛选条件：不触发会被 sync 覆盖的无效中间选中
+        assert_eq!(
+            batch_created_focus_action(true, true, false, true, false),
+            BatchCreatedFocus::Keep
+        );
+        // 处于多选模式时：绝不清空用户的多选集合
+        assert_eq!(
+            batch_created_focus_action(true, true, true, true, true),
+            BatchCreatedFocus::Keep
+        );
+        assert_eq!(
+            batch_created_focus_action(false, false, true, false, true),
+            BatchCreatedFocus::Keep
+        );
+        // 用户中途已切去查看别的任务（或刚提交了另一条待选中任务）：绝不抢走焦点
+        assert_eq!(
+            batch_created_focus_action(false, true, false, false, true),
+            BatchCreatedFocus::Keep
+        );
+        // 当前无选中且未编辑（首页/空白舞台）：直接展示新批次预览
+        assert_eq!(
+            batch_created_focus_action(false, false, false, false, true),
+            BatchCreatedFocus::Reveal
+        );
+        // 当前无选中但正在编辑输入框：不打断输入
+        assert_eq!(
+            batch_created_focus_action(false, false, false, true, true),
+            BatchCreatedFocus::Keep
+        );
     }
 }

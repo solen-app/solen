@@ -33,6 +33,14 @@ use crate::{
 };
 
 /// 服务内管理全部活跃 `login` 与 `browse` 交互会话的状态表（锁排在 `store` 之后，不与其他锁嵌套）。
+pub(super) struct PluginEntriesMeta<'a> {
+    pub(super) plugin_id: &'a str,
+    pub(super) source_name: &'a str,
+    pub(super) title: Option<String>,
+    pub(super) account_id: Option<&'a str>,
+    pub(super) context: &'a str,
+}
+
 pub(super) struct PluginFlows {
     seq: AtomicU64,
     changes: watch::Sender<u64>,
@@ -1566,12 +1574,16 @@ impl Shared {
                     *guard = None;
                 }
                 match self
-                    .verify_browse_entries(
-                        &flow.plugin_id,
-                        &flow.source_name,
-                        view_title,
-                        flow.account_id.as_deref(),
+                    .verify_plugin_entries(
+                        PluginEntriesMeta {
+                            plugin_id: &flow.plugin_id,
+                            source_name: &flow.source_name,
+                            title: view_title,
+                            account_id: flow.account_id.as_deref(),
+                            context: "browse",
+                        },
                         raw_entries,
+                        &flow.cancel,
                     )
                     .await
                 {
@@ -1720,58 +1732,68 @@ impl Shared {
         });
     }
 
-    async fn verify_browse_entries(
+    pub(super) async fn verify_plugin_entries(
         self: &Arc<Self>,
-        plugin_id: &str,
-        source_name: &str,
-        title: Option<String>,
-        account_id: Option<&str>,
+        meta: PluginEntriesMeta<'_>,
         raw_entries: Vec<RawBrowseEntry>,
+        cancel: &CancellationToken,
     ) -> Result<BrowseOutcome, PluginError> {
+        let PluginEntriesMeta {
+            plugin_id,
+            source_name,
+            title,
+            account_id,
+            context,
+        } = meta;
         if raw_entries.is_empty() {
-            return Err(PluginError::Crashed(
-                "browse 返回的有效条目不能为空".to_owned(),
-            ));
+            return Err(PluginError::Crashed(format!(
+                "{context} 返回的有效条目不能为空"
+            )));
         }
         if raw_entries.len() > crate::intake::MAX_LINES {
             return Err(PluginError::Crashed(format!(
-                "browse 返回的条目数（{}）超过上限 {}",
+                "{context} 返回的条目数（{}）超过上限 {}",
                 raw_entries.len(),
                 crate::intake::MAX_LINES
             )));
         }
         let mut entries = Vec::with_capacity(raw_entries.len());
-        let cancel = CancellationToken::new();
         for raw in raw_entries {
+            if cancel.is_cancelled() {
+                return Err(PluginError::Cancelled);
+            }
             let Some(url_str) = raw.url.as_deref() else {
-                return Err(PluginError::Crashed(
-                    "browse 返回条目缺少必填的 url".to_owned(),
-                ));
+                return Err(PluginError::Crashed(format!(
+                    "{context} 返回条目缺少必填的 url"
+                )));
             };
             let url = Url::parse(url_str).map_err(|err| {
-                PluginError::Crashed(format!("browse 返回条目 url 无效（{url_str}）：{err}"))
+                PluginError::Crashed(format!("{context} 返回条目 url 无效（{url_str}）：{err}"))
             })?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(PluginError::Crashed(format!(
-                    "browse 返回条目仅允许 http/https 地址：{url}"
+                    "{context} 返回条目仅允许 http/https 地址：{url}"
                 )));
             }
             if let Some(d) = raw.duration
                 && (!d.is_finite() || d < 0.0)
             {
                 return Err(PluginError::Crashed(format!(
-                    "browse 返回条目的 duration 无效：{d}"
+                    "{context} 返回条目的 duration 无效：{d}"
                 )));
             }
             // 仅对仍由当前同一插件认领的 url 继承绑定本次 account_id，严禁跨插件携带账号上下文；
             // 重复 URL 交由宿主批量预览统一去重合并（展示 ×N 已合并），不在此静默丢弃。
             let inherited_account_id = match account_id {
-                Some(acc) => match self.claim(&url, &cancel).await {
+                Some(acc) => match self.claim(&url, cancel).await {
                     Claim::Plugin(claimed) if claimed == plugin_id => Some(acc.to_owned()),
                     _ => None,
                 },
                 None => None,
             };
+            if cancel.is_cancelled() {
+                return Err(PluginError::Cancelled);
+            }
             entries.push(BrowseEntryItem {
                 url,
                 id: raw.id,

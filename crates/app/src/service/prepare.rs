@@ -438,6 +438,8 @@ impl Asked {
 pub(super) enum Next {
     Ask(Box<Asked>),
     Settle(Box<Draft>),
+    /// 插件解析返回非空 `Entries` 列表：原子移除原占位单任务并转化为预览态批次。
+    ExpandToBatch(Box<crate::BatchDraft>),
 }
 
 impl Next {
@@ -2014,6 +2016,13 @@ impl Shared {
                     Err(stop) => Err(stop),
                 }
             }
+            Ok(Next::ExpandToBatch(draft)) => match self.expand_to_batch(flow, *draft) {
+                Ok(()) => return,
+                Err((flow, stop)) => {
+                    self.finish_flow(flow, Err(stop));
+                    return;
+                }
+            },
             Err(stop) => Err(stop),
         };
         self.finish_flow(flow, ended);
@@ -2095,6 +2104,78 @@ impl Shared {
         });
         drop(guard);
         self.announce_in(&mut store, id, ending, offer, Vec::new(), saved);
+    }
+
+    /// 将正在准备的占位 `Pending` 单任务在单事务内原子替换为预览态批次，释放运行表与网页名额，
+    /// 先发出带 `replaced_task` 的 [`Event::BatchAdded`] 再发出 [`Event::Removed`]，最后启动后台探测。
+    fn expand_to_batch(
+        self: &Arc<Self>,
+        flow: Flow,
+        draft: crate::BatchDraft,
+    ) -> Result<(), (Flow, Stop)> {
+        let prepared = match self.prepare_batch_draft(draft) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err((flow, Stop::of(&error))),
+        };
+        let incognito = prepared.incognito;
+        let id = flow.id;
+        let batch = {
+            let mut store = lock(&self.store);
+            if !self.current(id, &flow.guard) {
+                let seat = lock(&self.retired).remove(&flow.guard.serial);
+                drop(seat);
+                return Ok(());
+            }
+            if flow.cancel.is_cancelled()
+                || self.closed.load(Ordering::Relaxed)
+                || lock(&self.discarding).contains(&id)
+            {
+                return Err((flow, Stop::Cancelled));
+            }
+            let tasks = match self.tasks_in(&mut store) {
+                Ok(tasks) => tasks,
+                Err(error) => return Err((flow, Stop::of(&error))),
+            };
+            let Some(current) = tasks.iter().find(|t| t.id == id) else {
+                return Err((flow, Stop::Cancelled));
+            };
+            if current.spec.pending().is_none() || current.batch_id.is_some() {
+                return Err((flow, Stop::Cancelled));
+            }
+            let remaining_tasks: Vec<Task> = tasks.into_iter().filter(|t| t.id != id).collect();
+            let discarding = lock(&self.discarding).clone();
+            let committed = (|| -> Result<(super::batches::InsertedBatch, store::TaskDeleteBatchEffects), Error> {
+                let tx = store.transaction()?;
+                let applied = self.apply_unsaved(&tx)?;
+                let effects = self.delete_task_with_batch_cleanup_in_tx(&tx, id, &discarding)?;
+                let inserted = self.insert_prepared_batch_in_tx(
+                    &tx,
+                    &remaining_tasks,
+                    &discarding,
+                    prepared,
+                )?;
+                self.commit(tx, applied)?;
+                Ok((inserted, effects))
+            })();
+            let (inserted, effects) = match committed {
+                Ok(ok) => ok,
+                Err(error) => return Err((flow, Stop::of(&error))),
+            };
+            if incognito {
+                self.record_incognito_batch_in_lock(&inserted);
+            }
+            let batch = inserted.batch;
+            let Flow { guard, .. } = flow;
+            drop(guard);
+            self.events.send(Event::BatchAdded {
+                batch: Box::new(batch.clone()),
+                replaced_task: Some(id),
+            });
+            self.emit_task_deleted(id, effects);
+            batch
+        };
+        self.maybe_spawn_batch_prober(&batch);
+        Ok(())
     }
 
     /// 任务 `id` 在运行表里的登记还是 `guard` 的那一次（没被另一轮或下载顶掉）。
@@ -2639,6 +2720,7 @@ impl Shared {
                 match &mut next {
                     Next::Ask(asked) => asked.origin = Some(origin),
                     Next::Settle(draft) => draft.headers = origin.headers,
+                    Next::ExpandToBatch(_) => unreachable!("web_next 不返回批量展开"),
                 }
                 Ok(next)
             }
@@ -2721,7 +2803,7 @@ impl Shared {
         let mut rejected_accounts: Vec<String> = Vec::new();
         let mut tried_anonymous = false;
         let mut fallback_to_other_active = false;
-        let output = loop {
+        let (output, resolved_account) = loop {
             if self.plugins.state(&plugin).is_some_and(|s| s.busy()) {
                 self.wait_plugin(flow, &plugin).await;
             }
@@ -2862,7 +2944,7 @@ impl Shared {
                 resolving.await
             };
             match outcome {
-                Ok(output) => break output,
+                Ok(output) => break (output, attempt_account),
                 Err(PluginError::Cancelled) => return Err(Stop::Cancelled),
                 Err(PluginError::Unsupported(_)) => {
                     return self
@@ -2985,16 +3067,64 @@ impl Shared {
 
         let resolved = match output {
             PluginResolved::Entries(entries) => {
-                let failure = Failure {
-                    kind: FailureKind::Unsupported,
-                    message: format!(
-                        "暂不支持播放列表（{} 条），请粘贴其中单个视频的网页地址",
-                        entries.len()
-                    ),
-                };
-                return self
-                    .in_page(flow, &task, folder, settings, failure, false)
-                    .await;
+                if task.batch_id.is_some() {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "多条目合集请使用单条媒体地址",
+                    ));
+                }
+                if self.saved_videos(flow.id).is_some() {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "插件返回的是合集列表，而非单个视频",
+                    ));
+                }
+                if entries.is_empty() {
+                    return Err(Stop::failed(FailureKind::Unsupported, "未找到可下载的条目"));
+                }
+                let source_name = self.resolve_plugin_source_name(&plugin, "");
+                let title = Some(task.spec.title.clone()).filter(|t| !t.trim().is_empty());
+                let outcome = self
+                    .verify_plugin_entries(
+                        super::plugin_accounts::PluginEntriesMeta {
+                            plugin_id: &plugin,
+                            source_name: &source_name,
+                            title,
+                            account_id: resolved_account.as_deref(),
+                            context: "resolve",
+                        },
+                        entries,
+                        &flow.cancel,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        PluginError::Cancelled => Stop::Cancelled,
+                        other => Stop::Failed(Failure::of_plugin(&other)),
+                    })?;
+                let source_page = task
+                    .spec
+                    .openable_source_page()
+                    .or_else(|| {
+                        matches!(task.spec.url.scheme(), "http" | "https").then_some(&task.spec.url)
+                    })
+                    .map(crate::task::strip_url_userinfo);
+                let auto_categorize = task.spec.pending().is_some_and(|p| p.auto_categorize);
+                let incognito = self.is_ephemeral(task.id);
+                let draft = self
+                    .plugin_batch_draft(
+                        outcome,
+                        super::batches::PluginBatchOrigin {
+                            source_browser: task.spec.source_browser,
+                            source_page,
+                            folder: &folder,
+                            auto_categorize,
+                            incognito,
+                            proxy: task.proxy.clone(),
+                            created_at: super::unix_now(),
+                        },
+                    )
+                    .map_err(|error| Stop::of(&error))?;
+                return Ok(Next::ExpandToBatch(Box::new(draft)));
             }
             PluginResolved::Redirect(redirect) => {
                 if let Some(previous) = self.saved_videos(flow.id) {

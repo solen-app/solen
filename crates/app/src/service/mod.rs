@@ -312,8 +312,11 @@ pub enum Event {
         id: TaskId,
         state: crate::ExtensionCookieState,
     },
-    /// 新建了批量预览批次
-    BatchAdded { batch: Box<crate::Batch> },
+    /// 新建了批量预览批次；若由单任务解析返回 `Entries` 原子转化而来，则附带被替换的原占位 `TaskId`
+    BatchAdded {
+        batch: Box<crate::Batch>,
+        replaced_task: Option<TaskId>,
+    },
     /// 批次的探测结果、勾选、偏好或阶段变了
     BatchChanged { batch: Box<crate::Batch> },
     /// 批次已被放弃或所有关联子任务已全部移除

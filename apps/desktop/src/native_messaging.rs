@@ -1319,6 +1319,7 @@ async fn handle_download_batch_request(
         folder,
         auto_categorize: true,
         incognito,
+        proxy: Default::default(),
         created_at: now,
     };
     let svc = Handle::clone(service);

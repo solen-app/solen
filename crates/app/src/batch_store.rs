@@ -95,6 +95,16 @@ pub(crate) fn migrate_v30(tx: &Transaction<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// 第 37 版迁移：为 `batch` 表新增可选 `proxy` 列（与 `task.proxy` 相同约束），用于继承单任务代理至预览探测与子任务。
+pub(crate) fn migrate_v37(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE batch ADD COLUMN proxy TEXT CHECK (
+            proxy IS NULL OR proxy IN ('system','direct') OR proxy GLOB 'url:?*'
+         );",
+    )?;
+    Ok(())
+}
+
 fn utf8_folder(path: &Path) -> Result<&str, Error> {
     if !path.is_absolute() {
         return Err(Error::RelativeFolder(path.to_path_buf()));
@@ -196,8 +206,8 @@ pub(crate) fn insert_batch(tx: &Transaction<'_>, batch: &mut Batch) -> Result<Ba
     tx.execute(
         "INSERT INTO batch (
             title, source, phase, max_height, web_preference, audio_only,
-            folder, auto_categorize, naming_template, original_count, created_at, started_at, explicit_prefs
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            folder, auto_categorize, naming_template, original_count, created_at, started_at, explicit_prefs, proxy
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             title,
             to_json(&batch.source),
@@ -212,6 +222,7 @@ pub(crate) fn insert_batch(tx: &Transaction<'_>, batch: &mut Batch) -> Result<Ba
             batch.created_at,
             batch.started_at,
             to_json(&batch.explicit_prefs),
+            batch.proxy.0.as_ref().map(crate::store::proxy_code),
         ],
     )?;
     let batch_id = BatchId(tx.last_insert_rowid());
@@ -280,6 +291,14 @@ fn read_batch_header(row: &rusqlite::Row<'_>) -> Result<Batch, Error> {
     let explicit_json: String = row.get(13)?;
     let explicit_prefs: BatchPreferenceMask =
         serde_json::from_str(&explicit_json).map_err(|_| corrupt("显式偏好标记"))?;
+    let proxy_raw: Option<String> = row.get(14)?;
+    let proxy = crate::TaskProxy(
+        proxy_raw
+            .as_deref()
+            .map(crate::store::parse_proxy)
+            .transpose()
+            .map_err(|_| corrupt("代理"))?,
+    );
 
     Ok(Batch {
         id: BatchId(id),
@@ -295,6 +314,7 @@ fn read_batch_header(row: &rusqlite::Row<'_>) -> Result<Batch, Error> {
             naming_template,
         },
         explicit_prefs,
+        proxy,
         original_count,
         created_at,
         started_at,
@@ -359,7 +379,7 @@ fn read_batch_item(row: &rusqlite::Row<'_>) -> Result<BatchItem, Error> {
 }
 
 const SELECT_BATCH: &str = "SELECT id, title, source, phase, max_height, web_preference, audio_only, \
-                            folder, auto_categorize, naming_template, original_count, created_at, started_at, explicit_prefs \
+                            folder, auto_categorize, naming_template, original_count, created_at, started_at, explicit_prefs, proxy \
                             FROM batch";
 
 const SELECT_ITEM: &str = "SELECT id, batch_id, ordinal, raw_text, merged_lines, merged_basis, url, headers, \
@@ -924,6 +944,7 @@ mod tests {
                 naming_template: "{序号} {标题}".to_owned(),
             },
             explicit_prefs: BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 2,
             created_at: 100,
             started_at: None,
