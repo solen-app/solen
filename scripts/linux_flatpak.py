@@ -169,7 +169,6 @@ def build_bundle(binary: Path, out_dir: Path, arch: str, version: str) -> Path:
         build_dir = tmp_path / "build"
         repo_dir = tmp_path / "repo"
         (build_dir / "files").mkdir(parents=True)
-        (build_dir / "export").mkdir(parents=True)
         (build_dir / "metadata").write_text(render_flatpak_metadata(manifest, arch), encoding="utf-8")
 
         stage_tree(
@@ -187,15 +186,24 @@ def build_bundle(binary: Path, out_dir: Path, arch: str, version: str) -> Path:
         finish_cmd = [
             flatpak_bin,
             "build-finish",
+            "--no-inherit-permissions",
             f"--command={manifest.command}",
             *manifest.finish_args,
             str(build_dir),
         ]
         subprocess.run(finish_cmd, check=True)
+        final_meta = (build_dir / "metadata").read_text(encoding="utf-8")
+        if re.search(rf"^name={re.escape(manifest.app_id)}$", final_meta, re.MULTILINE) is None:
+            sys.exit(f"Flatpak build-finish 元数据缺少应用 ID：\n{final_meta}")
+        exported_desktop = build_dir / "export" / "share" / "applications" / f"{manifest.app_id}.desktop"
+        if not exported_desktop.is_file():
+            sys.exit(f"Flatpak build-finish 未导出桌面入口：{exported_desktop}")
+
         subprocess.run(
             [
                 flatpak_bin,
                 "build-export",
+                "--disable-sandbox",
                 f"--arch={arch}",
                 "--collection-id=org.solenapp.Solen",
                 str(repo_dir),
@@ -208,6 +216,7 @@ def build_bundle(binary: Path, out_dir: Path, arch: str, version: str) -> Path:
             [
                 flatpak_bin,
                 "build-bundle",
+                "--runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo",
                 f"--arch={arch}",
                 str(repo_dir),
                 str(out_file),
@@ -219,15 +228,6 @@ def build_bundle(binary: Path, out_dir: Path, arch: str, version: str) -> Path:
 
     if not out_file.is_file() or out_file.stat().st_size == 0:
         sys.exit(f"未能生成有效的 Flatpak 包：{out_file}")
-    # 校验生成的 .flatpak 元数据包含目标 App ID 与架构
-    info = subprocess.run(
-        [flatpak_bin, "info", "--show-metadata", str(out_file)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if info.returncode == 0 and re.search(rf"^name={re.escape(manifest.app_id)}$", info.stdout, re.MULTILINE) is None:
-        sys.exit(f"Flatpak bundle 元数据异常：\n{info.stdout}")
     return out_file
 
 

@@ -563,11 +563,9 @@ impl PluginsView {
             .items_center()
             .gap(px(12.))
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
             .tab_index(0)
             .focus_visible(widgets::focus_ring_style)
-            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
-                window.prevent_default();
-            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if single {
                     this.single_viewing = true;

@@ -292,6 +292,9 @@ def build_quickjs_from_source(source_tarball: bytes, target: Target) -> bytes:
         "-G",
         "Ninja",
         "-DCMAKE_BUILD_TYPE=Release",
+        # 静态链接 MSVC CRT（/MT），确保解包到独立插件运行时目录的 qjs.exe 在纯净 Windows 上零运行库依赖
+        "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW",
+        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
         "-DQJS_BUILD_EXAMPLES=OFF",
         "-DQJS_ENABLE_INSTALL=OFF",
     ]

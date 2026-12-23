@@ -4,7 +4,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, canvas, div, px,
 };
 
@@ -69,9 +69,9 @@ impl Shell {
             .text_size(px(12.5))
             .text_color(theme::ink_2())
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
             .tab_index(0)
             .focus_visible(widgets::focus_ring_style)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .hover(|s| {
                 s.bg(theme::alpha(theme::accent(), 0.12))
                     .border_color(theme::alpha(theme::accent(), 0.45))
@@ -279,9 +279,9 @@ impl Shell {
                     .border_1()
                     .border_color(gpui_kit::transparent_black())
                     .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
                     .tab_index(0)
                     .focus_visible(widgets::focus_ring_style)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .hover(|s| s.bg(theme::wash()))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.show_home_stage(false, window, cx);
@@ -364,9 +364,9 @@ impl Shell {
             .rounded(px(10.))
             .border_1()
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
             .tab_index(0)
             .focus_visible(widgets::focus_ring_style)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .map(|button| {
                 if on {
                     button
@@ -412,9 +412,9 @@ impl Shell {
             .rounded(px(10.))
             .border_1()
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
             .tab_index(0)
             .focus_visible(widgets::focus_ring_style)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .map(|button| {
                 if on {
                     button

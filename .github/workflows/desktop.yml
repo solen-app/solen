@@ -72,37 +72,50 @@ jobs:
           $perlCmd = Get-Command perl.exe -ErrorAction SilentlyContinue
           if ($perlCmd) {
             $osName = & $perlCmd.Source -e 'print $^O' 2>$null
-            if ($osName -eq 'MSWin32') { $perlOk = $true }
+            if ($LASTEXITCODE -eq 0 -and $osName -eq 'MSWin32') { $perlOk = $true }
           }
           if (-not $perlOk) {
             choco install -y strawberryperl --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "安装 Strawberry Perl 失败（退出码 $LASTEXITCODE）" }
             $spBin = 'C:\Strawberry\perl\bin'
-            if (Test-Path $spBin) {
-              "$spBin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            if (-not (Test-Path (Join-Path $spBin 'perl.exe'))) {
+              throw "未找到 Strawberry Perl 可执行文件：$spBin\perl.exe"
+            }
+            "$spBin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          # 校验 DLL 为原生 ARM64（PE Machine = 0xAA64），避免 bindgen 进程加载 x64/x86 libclang.dll 报 ERROR_BAD_EXE_FORMAT
+          function Test-Arm64Dll([string]$Path) {
+            if (-not (Test-Path $Path)) { return $false }
+            $fs = [IO.File]::OpenRead($Path)
+            try {
+              $br = New-Object IO.BinaryReader($fs)
+              if ($br.ReadUInt16() -ne 0x5A4D) { return $false }
+              $fs.Seek(0x3C, [IO.SeekOrigin]::Begin) | Out-Null
+              $peOffset = $br.ReadInt32()
+              $fs.Seek($peOffset, [IO.SeekOrigin]::Begin) | Out-Null
+              if ($br.ReadUInt32() -ne 0x00004550) { return $false }
+              $machine = $br.ReadUInt16()
+              return ($machine -eq 0xAA64)
+            } finally {
+              $fs.Dispose()
             }
           }
-          # hs-m3u8-ffmpeg-sys 的 bindgen 需要 libclang.dll（优先用已装 LLVM / VS 自带 LLVM）
-          $clangCandidates = @(
-            'C:\Program Files\LLVM\bin',
-            'C:\Program Files (x86)\LLVM\bin'
-          )
+          $clangCandidates = @()
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (Test-Path $vswhere) {
             $vs = & $vswhere -latest -products * -property installationPath
             if ($vs) {
-              $clangCandidates += @(
-                "$vs\VC\Tools\Llvm\ARM64\bin",
-                "$vs\VC\Tools\Llvm\x64\bin",
-                "$vs\VC\Tools\Llvm\bin"
-              )
+              $clangCandidates += "$vs\VC\Tools\Llvm\ARM64\bin"
             }
           }
-          $libclangDir = $clangCandidates | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          $clangCandidates += 'C:\Program Files\LLVM\bin'
+          $libclangDir = $clangCandidates | Where-Object { Test-Arm64Dll (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
           if (-not $libclangDir) {
-            choco install -y llvm --no-progress
-            $libclangDir = $clangCandidates | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+            winget install --id LLVM.LLVM --architecture arm64 --exact --silent --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -ne 0) { throw "安装 ARM64 LLVM 失败（退出码 $LASTEXITCODE）" }
+            $libclangDir = $clangCandidates | Where-Object { Test-Arm64Dll (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
           }
-          if (-not $libclangDir) { throw '未找到 libclang.dll，无法在 Windows ARM64 上运行 bindgen' }
+          if (-not $libclangDir) { throw '未找到原生 ARM64（0xAA64）libclang.dll，无法运行 bindgen' }
           "LIBCLANG_PATH=$libclangDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       # 与 check.yml 相同的桌面界面系统库（含内置边下边播播放内核依赖 mpv，以及 RPM/Flatpak 打包与元数据校验工具）

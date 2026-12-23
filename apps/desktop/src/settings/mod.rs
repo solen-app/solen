@@ -637,11 +637,9 @@ fn nav_item(
         .rounded(px(widgets::CONTROL_RADIUS))
         .text_size(px(13.5))
         .cursor_pointer()
+        .key_context(widgets::CONTROL_CONTEXT)
         .tab_index(0)
         .focus_visible(widgets::focus_ring_style)
-        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
-            window.prevent_default();
-        })
         .on_click(move |event, window, cx| on_click(event, window, cx))
         .on_key_down(move |event, window, cx| {
             if widgets::is_keyboard_activate(event) {

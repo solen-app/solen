@@ -4,7 +4,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Div, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, Context, Div, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, div,
     px,
 };
@@ -100,11 +100,9 @@ impl Shell {
                                 .text_size(px(11.5))
                                 .text_color(theme::ink_3())
                                 .cursor_pointer()
+                                .key_context(widgets::CONTROL_CONTEXT)
                                 .tab_index(0)
                                 .focus_visible(widgets::focus_ring_style)
-                                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                    window.prevent_default();
-                                })
                                 .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.clear_search(window, cx);
@@ -150,9 +148,9 @@ impl Shell {
                 theme::ink_2()
             })
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
             .tab_index(0)
             .focus_visible(widgets::focus_ring_style)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_popover(Popover::KindFilter, cx);
@@ -241,9 +239,9 @@ impl Shell {
                             theme::ink_2()
                         })
                         .cursor_pointer()
+                        .key_context(widgets::CONTROL_CONTEXT)
                         .tab_index(0)
                         .focus_visible(widgets::focus_ring_style)
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.focus.focus(window, cx);
@@ -305,9 +303,9 @@ impl Shell {
                         theme::ink_2()
                     })
                     .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
                     .tab_index(0)
                     .focus_visible(widgets::focus_ring_style)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.list.update(cx, |list, cx| list.toggle_compact(cx));

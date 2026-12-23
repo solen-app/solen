@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use gpui_kit::{
     App, ClickEvent, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Refineable as _, RenderOnce, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div, px,
+    ParentElement as _, Refineable as _, RenderOnce, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled, Window, div, px,
 };
 
-use super::{CONTROL_RADIUS, focus_ring_style, is_keyboard_activate};
+use super::{CONTROL_CONTEXT, CONTROL_RADIUS, focus_ring_style, is_keyboard_activate};
 use crate::theme;
 
 /// 按钮的种类。
@@ -178,9 +178,9 @@ impl RenderOnce for Button {
                 let on_key = Rc::clone(&on_click);
                 button = button
                     .cursor_pointer()
+                    .key_context(CONTROL_CONTEXT)
                     .tab_index(0)
                     .focus_visible(focus_ring_style)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(move |event, window, cx| on_click(event, window, cx))
                     .on_key_down(move |event, window, cx| {
                         if is_keyboard_activate(event) {

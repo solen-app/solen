@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, ClickEvent, Context, Entity, EventEmitter, FontWeight,
     Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
@@ -863,13 +864,14 @@ impl TaskList {
             .px(px(14.))
             .rounded(px(widgets::CONTROL_RADIUS))
             .cursor_pointer()
+            .when(!selected, |row| row.key_context(widgets::CONTROL_CONTEXT))
             .tab_index(0)
             .focus_visible(widgets::focus_ring_style)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_batch(id, By::Click, cx);
             }))
             .on_key_down(cx.listener(move |this, event, _, cx| {
-                if widgets::is_keyboard_activate(event) {
+                if !selected && widgets::is_keyboard_enter(event) {
                     cx.stop_propagation();
                     this.select_batch(id, By::Key, cx);
                 }
@@ -990,13 +992,14 @@ impl TaskList {
             .px(px(14.))
             .rounded(px(widgets::CONTROL_RADIUS))
             .cursor_pointer()
+            .when(!selected, |row| row.key_context(widgets::CONTROL_CONTEXT))
             .tab_index(0)
             .focus_visible(widgets::focus_ring_style)
             .on_click(cx.listener(move |this, event, _, cx| {
                 this.click_row(id, from_batch, event, cx);
             }))
             .on_key_down(cx.listener(move |this, event, _, cx| {
-                if widgets::is_keyboard_activate(event) {
+                if !selected && widgets::is_keyboard_enter(event) {
                     cx.stop_propagation();
                     this.click_row(id, from_batch, &gpui_kit::ClickEvent::default(), cx);
                 }
