@@ -162,7 +162,9 @@ def _extract_tar_member(tar: tarfile.TarFile, member: tarfile.TarInfo, target_pa
         if extracted is not None:
             target_path.parent.mkdir(parents=True, exist_ok=True)
             target_path.write_bytes(extracted.read())
-            target_path.chmod(member.mode & 0o777)
+            # 保证所有提取出的文件具备用户可写位（如上游 libMoltenVK.dylib 原始权限为 0444），
+            # 防止后续 codesign 重签或清理目录时触发 PermissionError。
+            target_path.chmod((member.mode & 0o777) | 0o600)
 
 
 def extract_macos(archive_bytes: bytes, dest: Path) -> None:
@@ -191,6 +193,9 @@ def extract_macos(archive_bytes: bytes, dest: Path) -> None:
         message = "macOS 播放器包缺少 MacOS/lib/*.dylib"
         raise RuntimeError(message)
     (dest / "MacOS/mpv").chmod(0o755)
+    for dylib in dest.rglob("*.dylib"):
+        if dylib.is_file() and not dylib.is_symlink():
+            dylib.chmod(0o755)
 
 
 def extract_windows(archive_bytes: bytes, dest: Path) -> None:

@@ -514,6 +514,7 @@ impl Shell {
                     | stage::Act::OpenDiskAccessSettings { primary: true }
                     | stage::Act::RecheckDiskAccess { primary: true }
                     | stage::Act::RelaunchForDiskAccess { primary: true }
+                    | stage::Act::DownloadWebView2
             )
         });
         let mut foot_buttons: Vec<AnyElement> = Vec::with_capacity(acts.len() + 1);
@@ -1677,15 +1678,17 @@ impl Shell {
         cx.notify();
     }
 
-    /// 正在播放当前任务时，在主舞台顶部展示实时联动播控卡片；非播放状态仅在有报错提示时显示反馈。
+    /// 正在播放当前任务时，在主舞台顶部展示实时联动播控卡片；非播放状态仅在有启动失败或报错提示时显示反馈与回退引导。
     pub(super) fn stream_play_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
         let id = row.task.id;
+        let is_done = row.task.status == Status::Done;
         let playing_this = self
             .player
             .read(cx)
             .snapshot()
             .filter(|snap| snap.task_id == id)
             .cloned();
+        let startup_failure = self.player.read(cx).startup_failure_for(id).cloned();
         let feedback = self
             .stream_feedback
             .as_ref()
@@ -1696,6 +1699,125 @@ impl Shell {
             });
 
         let Some(snap) = playing_this else {
+            if let Some(report) = startup_failure {
+                let message =
+                    crate::player::format_startup_failure(&report.failure, crate::i18n::current());
+                let local_file = is_done
+                    .then(|| {
+                        row.present
+                            .as_ref()
+                            .filter(|p| p.playable)
+                            .and_then(|p| p.playable_path.clone())
+                    })
+                    .flatten();
+                let mut actions = div().flex().flex_wrap().items_center().gap(px(8.));
+                let has_external = report.fallback_external.is_some();
+                if let Some(ext) = report.fallback_external {
+                    let ext_name = ext.name;
+                    actions = actions.child(
+                        Button::new(
+                            "player-fallback-external",
+                            tr_format!(
+                                "改用 {ext_name} 打开",
+                                "改用 {ext_name} 開啟",
+                                "Open in {ext_name}"
+                            ),
+                            Kind::Primary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.player.update(cx, |p, cx| p.clear_startup_failure(cx));
+                            this.play_task_external(id, is_done, ext.clone(), cx);
+                        })),
+                    );
+                }
+                if let Some(path) = local_file {
+                    actions = actions.child(
+                        Button::new(
+                            "player-fallback-system",
+                            tr!(
+                                "用系统播放器打开",
+                                "用系統播放器開啟",
+                                "Open in system player"
+                            ),
+                            if has_external {
+                                Kind::Secondary
+                            } else {
+                                Kind::Primary
+                            },
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.player.update(cx, |p, cx| p.clear_startup_failure(cx));
+                            this.play_media_file(path.clone(), cx);
+                        })),
+                    );
+                }
+                actions = actions
+                    .child(
+                        Button::new(
+                            "player-fallback-settings",
+                            tr!("切换默认播放器", "切換預設播放器", "Player settings"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.player.update(cx, |p, cx| p.clear_startup_failure(cx));
+                            this.open_settings_at(crate::settings::Section::Download, window, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            "player-fallback-dismiss",
+                            tr!("关闭", "關閉", "Dismiss"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.player.update(cx, |p, cx| p.clear_startup_failure(cx));
+                        })),
+                    );
+                let card = div()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(theme::alpha(theme::warn(), 0.1))
+                    .border_1()
+                    .border_color(theme::alpha(theme::warn(), 0.35))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::warn())
+                            .child(tr!(
+                                "内置播放器启动失败",
+                                "內建播放器啟動失敗",
+                                "Built-in player failed to start"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .line_height(px(18.))
+                            .text_color(theme::ink_2())
+                            .child(message),
+                    )
+                    .child(actions);
+                return Some(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(card)
+                        .children(feedback),
+                );
+            }
             return feedback.map(|fb| div().w_full().child(fb));
         };
         let status_label = if snap.buffering && !snap.paused {
@@ -1974,7 +2096,7 @@ impl Shell {
                 row.present
                     .as_ref()
                     .filter(|p| p.playable)
-                    .and_then(|p| p.shown.clone())
+                    .and_then(|p| p.playable_path.clone())
             })
             .flatten();
         let supports_stream_url = supports_stream_service(row);
@@ -2107,7 +2229,7 @@ impl Shell {
                         .row(id)
                         .and_then(|r| r.present.as_ref())
                         .filter(|p| p.playable)
-                        .and_then(|p| p.shown.clone())
+                        .and_then(|p| p.playable_path.clone())
                 {
                     self.play_media_file(path, cx);
                 } else {
@@ -2134,7 +2256,7 @@ impl Shell {
                     row.present
                         .as_ref()
                         .filter(|p| p.playable)
-                        .and_then(|p| p.shown.clone())
+                        .and_then(|p| p.playable_path.clone())
                 })
                 .flatten();
             (title, is_hls_running, local_fallback)
@@ -2190,7 +2312,7 @@ impl Shell {
                     .row(id)
                     .and_then(|r| r.present.as_ref())
                     .filter(|p| p.playable)
-                    .and_then(|p| p.shown.clone())
+                    .and_then(|p| p.playable_path.clone())
             })
             .flatten()
             .filter(|p| p.exists());

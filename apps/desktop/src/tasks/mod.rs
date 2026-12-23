@@ -97,6 +97,10 @@ pub struct Activity {
 pub enum NoticeAction {
     /// 打开「设置 · 下载」以修改默认保存目录
     OpenDownloadSettings,
+    /// 打开「设置 · 下载」以切换默认播放器
+    OpenPlayerSettings,
+    /// 使用系统浏览器打开微软官方 WebView2 Runtime 下载页
+    OpenWebView2Download,
 }
 
 /// 提示正文：面向固定文本的通用提示，以及随界面语言即时刷新正文的结构化提示。
@@ -113,6 +117,10 @@ pub enum NoticeContent {
     },
     /// 全库首单无歧义自动开始后的默认目录提示
     FirstAutoStartFolder(PathBuf),
+    /// Windows 缺少 Microsoft Edge WebView2 运行时
+    WebView2Missing,
+    /// 内置播放器在建立 IPC 前启动失败
+    PlayerStartupFailed(crate::player::ipc::StartupFailure),
 }
 
 /// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西，或首单默认目录非阻塞提示）。
@@ -172,6 +180,34 @@ impl Notice {
                         Language::Hans => format!("首个任务已开始下载，默认保存至 {shown}"),
                         Language::Hant => format!("首個任務已開始下載，預設儲存至 {shown}"),
                         Language::English => format!("First download started · Saving to {shown}"),
+                    }
+                }
+            }
+            NoticeContent::WebView2Missing => match language {
+                Language::Hans => {
+                    "当前系统未安装 Microsoft Edge WebView2 运行时，无法打开内置网页。请安装常青版运行库后重试。"
+                }
+                Language::Hant => {
+                    "目前系統未安裝 Microsoft Edge WebView2 執行階段，無法開啟內建網頁。請安裝常青版執行階段後重試。"
+                }
+                Language::English => {
+                    "Microsoft Edge WebView2 Runtime is not installed, so the built-in browser cannot open. Install the Evergreen Runtime and try again."
+                }
+            }
+            .to_owned(),
+            NoticeContent::PlayerStartupFailed(failure) => {
+                let detail = crate::player::format_startup_failure(failure, language);
+                match language {
+                    Language::Hans => {
+                        format!("{detail}。可在「设置 → 下载」切换为外部或系统播放器。")
+                    }
+                    Language::Hant => {
+                        format!("{detail}。可在「設定 → 下載」切換為外部或系統播放器。")
+                    }
+                    Language::English => {
+                        format!(
+                            "{detail}. You can switch to an external or system player in Settings → Download."
+                        )
                     }
                 }
             }
@@ -1590,6 +1626,37 @@ impl Tasks {
             return;
         }
         self.add_notice_content(NoticeContent::BackdropUnavailable { reason }, None);
+        cx.notify();
+    }
+
+    /// 报告 Windows 缺少 Microsoft Edge WebView2 运行时，提供一键前往微软官方下载页的引导（同类型已存在时不重复追加）。
+    pub fn tell_webview2_missing(&mut self, cx: &mut Context<Self>) {
+        if self
+            .notices
+            .iter()
+            .any(|n| matches!(n.content, NoticeContent::WebView2Missing))
+        {
+            return;
+        }
+        self.add_notice_content(
+            NoticeContent::WebView2Missing,
+            Some(NoticeAction::OpenWebView2Download),
+        );
+        cx.notify();
+    }
+
+    /// 报告内置播放器在建立 IPC 前崩溃或超时（用户切离任务舞台时仍可见，支持一键前往下载设置切换播放器）。
+    pub fn tell_player_startup_failed(
+        &mut self,
+        failure: crate::player::ipc::StartupFailure,
+        cx: &mut Context<Self>,
+    ) {
+        self.notices
+            .retain(|n| !matches!(n.content, NoticeContent::PlayerStartupFailed(_)));
+        self.add_notice_content(
+            NoticeContent::PlayerStartupFailed(failure),
+            Some(NoticeAction::OpenPlayerSettings),
+        );
         cx.notify();
     }
 

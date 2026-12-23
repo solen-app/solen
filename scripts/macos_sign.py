@@ -32,6 +32,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SAFARI_APPEX_NAME = "SolenSafariExtension.appex"
 SAFARI_ENTITLEMENTS_PATH = ROOT / "packaging" / "macos" / "safari-extension" / "SolenSafariExtension.entitlements"
 SAFARI_APPEX_SCRIPT = Path(__file__).resolve().parent / "macos_safari_appex.py"
+MPV_REL_PATH = Path("Contents") / "Resources" / "player" / "MacOS" / "mpv"
+MPV_ENTITLEMENTS_PATH = ROOT / "packaging" / "macos" / "mpv.entitlements"
+MPV_SMOKE_EXPECTED = "59998"
 
 # 一条命令的时限（秒）：签名、核对、挂载都在几秒内
 STEP_TIMEOUT = 300
@@ -56,6 +59,11 @@ FORBIDDEN_APPEX_ENTITLEMENTS = (
     "com.apple.security.get-task-allow",
     "com.apple.security.application-groups",
 )
+# 内置 mpv 链接 libluajit 运行 solen_osc.lua，在 Hardened Runtime 下必须声明最小 JIT 权限
+REQUIRED_MPV_ENTITLEMENTS = (
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+)
 
 
 def fail(message: str) -> NoReturn:
@@ -64,10 +72,14 @@ def fail(message: str) -> NoReturn:
     sys.exit(1)
 
 
-def run(*args: str, timeout: int = STEP_TIMEOUT) -> subprocess.CompletedProcess[str]:
+def run(
+    *args: str,
+    timeout: int = STEP_TIMEOUT,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     """跑 `args`（`timeout` 秒为限）；退出码不为 0 或超时时带上它的输出报错退出。"""
     try:
-        done = subprocess.run(args, capture_output=True, text=True, check=False, timeout=timeout)
+        done = subprocess.run(args, capture_output=True, text=True, check=False, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         fail(f"{' '.join(args)} 超过 {timeout} 秒没完成")
     if done.returncode != 0:
@@ -153,15 +165,33 @@ def _embed_safari_appex(app: Path) -> Path:
     return result
 
 
+def entitlements_for_mpv() -> Path:
+    """返回内置 mpv 对应的 entitlements 文件路径。"""
+    if not MPV_ENTITLEMENTS_PATH.is_file():
+        fail(f"缺少内置 mpv 的 entitlements 文件：{MPV_ENTITLEMENTS_PATH}")
+    return MPV_ENTITLEMENTS_PATH
+
+
+def _ensure_user_writable(path: Path) -> None:
+    """确保 Mach-O 文件具备用户写权限，避免上游 0444 动态库导致 codesign 失败。"""
+    if path.is_file() and not path.is_symlink():
+        mode = path.stat().st_mode & 0o777
+        if not (mode & 0o200):
+            path.chmod(mode | 0o200)
+
+
 def sign_app_bundle(app: Path, identity: str, *, runtime: bool) -> None:
     """严格按 Apple 嵌套 Bundle 规范由里到外签名 `app`（含 `Contents/PlugIns/*.appex`）。"""
     appexes = nested_appex_bundles(app)
     # 1. 签主包内除 `.appex` 外的 Mach-O（深度降序），跳过外层主可执行文件以免重复封签或与 bundle 签名冲突
     main_exe = app / "Contents" / "MacOS" / "solen"
+    mpv_exe = app / MPV_REL_PATH
     for path in machos(app, exclude_dirs=appexes):
         if path == main_exe:
             continue
-        sign(path, identity, runtime=runtime)
+        _ensure_user_writable(path)
+        ent = entitlements_for_mpv() if path == mpv_exe else None
+        sign(path, identity, runtime=runtime, entitlements=ent)
 
     # 2. 由里到外签每个嵌套 `.appex`：先签其内部辅助 Mach-O，再用独立 entitlements 签 `.appex` bundle 本身
     for appex in appexes:
@@ -176,23 +206,74 @@ def sign_app_bundle(app: Path, identity: str, *, runtime: bool) -> None:
     sign(app, identity, runtime=runtime)
 
 
-def _check_appex_entitlements(appex: Path) -> None:
-    raw_xml = run("codesign", "--display", "--entitlements", "-", "--xml", str(appex)).stdout
+def _check_entitlements(
+    target: Path,
+    *,
+    required: tuple[str, ...],
+    forbidden: tuple[str, ...] = (),
+) -> None:
+    raw_xml = run("codesign", "--display", "--entitlements", "-", "--xml", str(target)).stdout
     if not raw_xml.strip():
-        fail(f"{appex.name} 缺少嵌入的 entitlements")
+        fail(f"{target.name} 缺少嵌入的 entitlements")
     try:
         parsed: Any = plistlib.loads(raw_xml.encode("utf-8"))
     except (plistlib.InvalidFileException, ValueError, TypeError) as error:
-        fail(f"解析 {appex.name} entitlements 失败：{error}")
+        fail(f"解析 {target.name} entitlements 失败：{error}")
     if not isinstance(parsed, dict):
-        fail(f"{appex.name} entitlements 顶层必须是字典")
+        fail(f"{target.name} entitlements 顶层必须是字典")
     ent_map = cast("dict[str, Any]", parsed)
-    for required in REQUIRED_APPEX_ENTITLEMENTS:
-        if ent_map.get(required) is not True:
-            fail(f"{appex.name} 缺少必需 entitlement {required}=true")
-    for forbidden in FORBIDDEN_APPEX_ENTITLEMENTS:
-        if forbidden in ent_map:
-            fail(f"{appex.name} 包含禁止的 entitlement {forbidden}（会导致公证或 amfid 失败）")
+    for key in required:
+        if ent_map.get(key) is not True:
+            fail(f"{target.name} 缺少必需 entitlement {key}=true")
+    for key in forbidden:
+        if key in ent_map:
+            fail(f"{target.name} 包含禁止的 entitlement {key}（会导致公证或 amfid 失败）")
+
+
+def _check_appex_entitlements(appex: Path) -> None:
+    _check_entitlements(
+        appex,
+        required=REQUIRED_APPEX_ENTITLEMENTS,
+        forbidden=FORBIDDEN_APPEX_ENTITLEMENTS,
+    )
+
+
+def _smoke_test_mpv(app: Path) -> None:
+    """签后真实运行内置 mpv 并加载 LuaJIT 脚本，捕获 Hardened Runtime / 动态库签名失效导致的崩溃。"""
+    mpv_exe = app / MPV_REL_PATH
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch_dir = Path(scratch)
+        sentinel = scratch_dir / "smoke.out"
+        lua_script = scratch_dir / "smoke.lua"
+        # 哨兵路径经环境变量传递，避免非 ASCII TMPDIR 下 JSON \uXXXX 转义与 LuaJIT（Lua 5.1）语法不兼容
+        lua_script.write_text(
+            'local mp = require("mp")\n'
+            "local acc = 0\n"
+            "for i = 1, 20000 do acc = acc + (i % 7) end\n"
+            'local f = assert(io.open(assert(os.getenv("SOLEN_MPV_SMOKE_OUT")), "w"))\n'
+            "f:write(tostring(acc))\n"
+            "f:close()\n"
+            'mp.command("quit 0")\n',
+            encoding="utf-8",
+        )
+        smoke_env = {**os.environ, "SOLEN_MPV_SMOKE_OUT": str(sentinel)}
+        run(
+            str(mpv_exe),
+            "--no-config",
+            "--load-scripts=no",
+            "--osc=no",
+            "--ytdl=no",
+            "--no-terminal",
+            "--vo=null",
+            "--ao=null",
+            "--idle=yes",
+            "--force-window=no",
+            f"--script={lua_script}",
+            timeout=STEP_TIMEOUT,
+            env=smoke_env,
+        )
+        if not sentinel.is_file() or sentinel.read_text(encoding="utf-8").strip() != MPV_SMOKE_EXPECTED:
+            fail(f"{mpv_exe} 签后冒烟未按预期执行 LuaJIT 脚本")
 
 
 def notarize(path: Path, profile: str, keychain: str | None) -> None:
@@ -233,6 +314,20 @@ def notarize(path: Path, profile: str, keychain: str | None) -> None:
     run("xcrun", "stapler", "staple", str(path))
 
 
+def _check_mpv(app: Path, *, require_runtime: bool) -> None:
+    """核对内置 mpv 的签名、Hardened Runtime、JIT entitlements 及签后运行冒烟。"""
+    mpv_exe = app / MPV_REL_PATH
+    if not mpv_exe.is_file():
+        fail(f"{app.name} 缺少内置播放器：{mpv_exe}")
+    run("codesign", "--verify", "--strict", str(mpv_exe))
+    if require_runtime:
+        mpv_shown = said("codesign", "--display", "--verbose=2", str(mpv_exe))
+        if "(runtime)" not in mpv_shown:
+            fail(f"{mpv_exe.name} 没开 hardened runtime：{mpv_shown}")
+    _check_entitlements(mpv_exe, required=REQUIRED_MPV_ENTITLEMENTS)
+    _smoke_test_mpv(app)
+
+
 def check_app(app: Path, *, notarized: bool, require_runtime: bool = True) -> None:
     """核对 `app` 与嵌套 `.appex`：签名完整、开了 hardened runtime、`notarized` 时另核对票据与 Gatekeeper。"""
     run("codesign", "--verify", "--strict", "--deep", str(app))
@@ -249,6 +344,7 @@ def check_app(app: Path, *, notarized: bool, require_runtime: bool = True) -> No
         if "(runtime)" not in appex_shown:
             fail(f"{safari_appex.name} 没开 hardened runtime：{appex_shown}")
     _check_appex_entitlements(safari_appex)
+    _check_mpv(app, require_runtime=require_runtime)
     if notarized:
         run("xcrun", "stapler", "validate", str(app))
         assessed = said("spctl", "--assess", "--type", "execute", "--verbose=2", str(app))

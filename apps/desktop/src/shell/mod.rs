@@ -256,6 +256,8 @@ pub struct Shell {
     torrent_options_error: Option<(TaskId, String)>,
     /// 本地 HTTP Range 边下边播最近生成的流地址或报错
     stream_feedback: Option<(TaskId, Result<String, String>)>,
+    /// 已向全局提示区汇报过的最近一条内置播放器启动失败序号，防止重复推送
+    reported_player_failure: u64,
     /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
     reannounce_at: HashMap<TaskId, Instant>,
     reannounce_error: Option<(TaskId, String)>,
@@ -288,7 +290,21 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let updated = cx.observe(&updates, |_, _, cx| cx.notify());
-        let played = cx.observe(&player, |_, _, cx| cx.notify());
+        let played = cx.observe(&player, |this, player, cx| {
+            if let Some(report) = player.read(cx).startup_failure().cloned()
+                && report.seq > this.reported_player_failure
+            {
+                this.reported_player_failure = report.seq;
+                let viewing_task =
+                    this.list.read(cx).selected() == Some(report.task_id) && this.overlay.is_none();
+                if !viewing_task {
+                    this.tasks.update(cx, |tasks, cx| {
+                        tasks.tell_player_startup_failed(report.failure, cx);
+                    });
+                }
+            }
+            cx.notify();
+        });
         let pages = cx.new(|cx| Pages::new(pages, &tasks, window, cx));
         let paged = cx.observe(&pages, |_, _, cx| cx.notify());
         let paste = cx.new(|cx| PasteBar::new(tasks.clone(), window, cx));
@@ -456,6 +472,7 @@ impl Shell {
             torrent_files: None,
             torrent_options_error: None,
             stream_feedback: None,
+            reported_player_failure: 0,
             reannounce_at: HashMap::new(),
             reannounce_error: None,
             _reannounce_tick: None,

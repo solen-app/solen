@@ -648,10 +648,12 @@ impl Watch<'_> {
                 }
             }
             PageEvent::Unbuilt(reason) => {
-                return Err(Stop::failed(
-                    FailureKind::Network,
-                    format!("无法创建网页：{reason}"),
-                ));
+                let message = if reason.trim().is_empty() {
+                    "无法创建网页".to_owned()
+                } else {
+                    reason
+                };
+                return Err(Stop::failed(FailureKind::Network, message));
             }
             // 网页显示给用户了：宿主写着原因，由用户刷新
             PageEvent::Failed(_) if self.asking.is_some() => {}

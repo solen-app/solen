@@ -718,10 +718,18 @@ impl Tasks {
         };
         let spec = &row.task.spec;
         let paths: Vec<_> = spec.outputs().into_iter().map(PathBuf::from).collect();
-        let video = match &spec.kind {
-            Kind::Hls(hls) => hls.output.options().target.file().is_some(),
-            Kind::Web(_) => true,
-            Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
+        let playable = match &spec.kind {
+            Kind::Hls(hls) => match &hls.output {
+                solen_app::OutputSpec::Mp4(_) | solen_app::OutputSpec::Matroska(_) => {
+                    PlayableOutput::File
+                }
+                solen_app::OutputSpec::Hls(_) => PlayableOutput::HlsDir,
+                solen_app::OutputSpec::Both { .. } => PlayableOutput::FileOrHlsDir,
+            },
+            Kind::Web(_) => PlayableOutput::File,
+            Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => {
+                PlayableOutput::None
+            }
         };
         let expected = row.task.checksums.sha256.clone();
         // BT、云离线与本地 HLS 的字节数是文件总和，不能与根目录的大小比较。
@@ -729,14 +737,16 @@ impl Tasks {
             .task
             .result
             .as_ref()
-            .filter(|res| !res.segment_bytes && (video || spec.file().is_some()))
+            .filter(|res| {
+                !res.segment_bytes && (playable.expects_primary_file() || spec.file().is_some())
+            })
             .map(|res| res.bytes);
         row.reading += 1;
         let reading = row.reading;
         row.present = None;
-        let checking = cx
-            .background_executor()
-            .spawn(async move { check_paths(&paths, video, located, expected.as_deref(), size) });
+        let checking = cx.background_executor().spawn(async move {
+            check_paths(&paths, playable, located, expected.as_deref(), size)
+        });
         cx.spawn(async move |this, cx| {
             let result = checking.await;
             let _closed = this.update(cx, |this, cx| {
@@ -750,6 +760,7 @@ impl Tasks {
                     Ok(present) => present,
                     Err(reason) => Present {
                         playable: false,
+                        playable_path: None,
                         shown: None,
                         issue: Some(reason),
                     },
@@ -1614,9 +1625,40 @@ impl Tasks {
     }
 }
 
+/// 已完成任务的输出在播放时的预期磁盘形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayableOutput {
+    /// 非可直接播放的音视频成品（通用文件、BT、云离线等）
+    None,
+    /// 单文件音视频成品（MP4 / MKV / 网页视频）
+    File,
+    /// 本地 HLS 成品目录（存在非空 `index.m3u8` 即可直接播放）
+    HlsDir,
+    /// 主输出为单文件，备选输出为本地 HLS 目录（`OutputSpec::Both`）
+    FileOrHlsDir,
+}
+
+impl PlayableOutput {
+    fn expects_primary_file(self) -> bool {
+        matches!(self, Self::File | Self::FileOrHlsDir)
+    }
+
+    fn allows_hls_dir(self) -> bool {
+        matches!(self, Self::HlsDir | Self::FileOrHlsDir)
+    }
+}
+
+/// 若本地 HLS 目录 `dir` 下存在非符号链接且非空的主播放列表 `index.m3u8`，返回该文件路径。
+/// 与 `solen_app::stream_hls` 保持一致，不跟随符号链接。
+fn local_hls_playlist(dir: &std::path::Path) -> Option<PathBuf> {
+    let playlist = dir.join("index.m3u8");
+    let meta = std::fs::symlink_metadata(&playlist).ok()?;
+    (meta.file_type().is_file() && meta.len() > 0).then_some(playlist)
+}
+
 fn check_paths(
     outputs: &[PathBuf],
-    video: bool,
+    expected_playable: PlayableOutput,
     located: Option<PathBuf>,
     digest: Option<&str>,
     size: Option<u64>,
@@ -1685,8 +1727,10 @@ fn check_paths(
                 "Only the name and size match · Using this location for this session"
             )
         };
+        let can_play = expected_playable.expects_primary_file();
         return Ok(Present {
-            playable: video,
+            playable: can_play,
+            playable_path: can_play.then(|| path.clone()),
             shown: Some(path),
             issue: Some(issue.to_owned()),
         });
@@ -1696,15 +1740,28 @@ fn check_paths(
         match path.metadata() {
             Ok(meta)
                 if index == 0
-                    && ((video || size.is_some()) && !meta.is_file()
+                    && ((expected_playable == PlayableOutput::HlsDir && !meta.is_dir())
+                        || ((expected_playable.expects_primary_file() || size.is_some())
+                            && !meta.is_file())
                         || size.is_some_and(|n| n != meta.len())) =>
             {
                 mismatch = true;
             }
             Ok(meta) if index > 0 && !meta.is_dir() => continue,
             Ok(meta) => {
+                let playable_path = if meta.is_file() {
+                    (expected_playable.expects_primary_file() && index == 0).then(|| path.clone())
+                } else if meta.is_dir() {
+                    expected_playable
+                        .allows_hls_dir()
+                        .then(|| local_hls_playlist(path))
+                        .flatten()
+                } else {
+                    None
+                };
                 return Ok(Present {
-                    playable: video && index == 0 && meta.is_file(),
+                    playable: playable_path.is_some(),
+                    playable_path,
                     shown: Some(path.clone()),
                     issue: (index > 0).then(|| {
                         tr!(
@@ -1748,27 +1805,32 @@ fn check_paths(
 
 #[cfg(test)]
 mod output_tests {
-    use super::check_paths;
+    use super::{PlayableOutput, check_paths, local_hls_playlist};
     #[test]
     fn a_relocated_file_must_match_the_saved_checksum() {
-        let root = std::env::temp_dir().join(format!("solen-relocate-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let src = root.join("source.mp4");
-        let dst = root.join("moved.mp4");
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("source.mp4");
+        let dst = root.path().join("moved.mp4");
         std::fs::write(&src, b"original").unwrap();
         let expected = solen_app::sha256_hex(b"original");
         let paths = std::slice::from_ref(&src);
-        let check = |path| check_paths(paths, true, path, Some(&expected), Some(8));
+        let check = |path| check_paths(paths, PlayableOutput::File, path, Some(&expected), Some(8));
         assert!(check(None).unwrap().playable);
         std::fs::rename(&src, &dst).unwrap();
         assert!(check(None).is_err());
         assert_eq!(check(Some(dst.clone())).unwrap().shown.as_ref(), Some(&dst));
         assert!(
-            check_paths(paths, true, Some(dst.clone()), Some(&expected), None)
-                .unwrap()
-                .playable
+            check_paths(
+                paths,
+                PlayableOutput::File,
+                Some(dst.clone()),
+                Some(&expected),
+                None
+            )
+            .unwrap()
+            .playable
         );
-        assert!(check_paths(paths, true, Some(dst.clone()), None, None).is_err());
+        assert!(check_paths(paths, PlayableOutput::File, Some(dst.clone()), None, None).is_err());
         std::fs::write(&dst, b"mismatch").unwrap();
         assert!(check(Some(dst)).is_err());
         std::fs::write(&src, b"short").unwrap();
@@ -1776,12 +1838,58 @@ mod output_tests {
         std::fs::remove_file(&src).unwrap();
         std::fs::create_dir(&src).unwrap();
         assert!(check(None).is_err());
-        assert!(check_paths(paths, true, None, None, None).is_err());
-        let secondary = root.join("hls");
+        assert!(check_paths(paths, PlayableOutput::File, None, None, None).is_err());
+        let secondary = root.path().join("hls");
         std::fs::create_dir(&secondary).unwrap();
-        let fallback = check_paths(&[src, secondary.clone()], true, None, None, Some(8)).unwrap();
-        assert_eq!(fallback.shown, Some(secondary));
+        let fallback = check_paths(
+            &[src.clone(), secondary.clone()],
+            PlayableOutput::FileOrHlsDir,
+            None,
+            None,
+            Some(8),
+        )
+        .unwrap();
+        assert_eq!(fallback.shown, Some(secondary.clone()));
+        // 空 HLS 目录缺少 index.m3u8 时不可直接播放
         assert!(!fallback.playable);
-        std::fs::remove_dir_all(root).unwrap();
+        // 写入有效主播放列表后，本地 HLS 目录与 Both 回退目录均可直接播放
+        std::fs::write(secondary.join("index.m3u8"), b"#EXTM3U\n#EXT-X-ENDLIST\n").unwrap();
+        assert_eq!(
+            local_hls_playlist(&secondary),
+            Some(secondary.join("index.m3u8"))
+        );
+        let hls_only = check_paths(
+            std::slice::from_ref(&secondary),
+            PlayableOutput::HlsDir,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(hls_only.playable);
+        assert_eq!(hls_only.playable_path, Some(secondary.join("index.m3u8")));
+        assert_eq!(hls_only.shown, Some(secondary.clone()));
+        let fallback_ready = check_paths(
+            &[src, secondary.clone()],
+            PlayableOutput::FileOrHlsDir,
+            None,
+            None,
+            Some(8),
+        )
+        .unwrap();
+        assert!(fallback_ready.playable);
+        assert_eq!(
+            fallback_ready.playable_path,
+            Some(secondary.join("index.m3u8"))
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dir = root.path().join("hls-symlink");
+            std::fs::create_dir(&link_dir).unwrap();
+            std::os::unix::fs::symlink(secondary.join("index.m3u8"), link_dir.join("index.m3u8"))
+                .unwrap();
+            assert_eq!(local_hls_playlist(&link_dir), None);
+        }
     }
 }

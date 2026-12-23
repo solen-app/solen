@@ -11,6 +11,13 @@ use crate::tasks::{Amount, Disk, FileAmount, Row};
 use crate::widgets::{Stat, Step};
 use crate::{format, theme};
 
+/// 判断该失败是否源于 Windows 缺少 Microsoft Edge WebView2 运行时。
+pub(super) fn is_webview2_missing(failure: &Failure) -> bool {
+    failure
+        .message
+        .contains(solen_webview::WEBVIEW2_DOWNLOAD_URL)
+}
+
 pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let kept = kept(row);
     let line = match &row.task.spec.kind {
@@ -53,6 +60,33 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 } else {
                     source_trouble(row, around)
                 }
+            }),
+        ),
+        Status::Failed(failure) if is_webview2_missing(failure) => (
+            Readout {
+                state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
+                tone: theme::warn(),
+                big: Big::Phrase("WebView2".to_owned()),
+                line,
+            },
+            Mode::Failed {
+                progress: kept.share.filter(|share| *share > 0.),
+            },
+            Step::Stopped,
+            Some(Trouble {
+                reason: tr!(
+                    "缺少 Microsoft Edge WebView2 运行时",
+                    "缺少 Microsoft Edge WebView2 執行階段",
+                    "Microsoft Edge WebView2 Runtime is required"
+                ),
+                advice: tr!(
+                    "当前系统未安装 WebView2 运行时，无法打开内置网页。请点击下方按钮前往微软官方页面安装常青版运行库（Evergreen Bootstrapper），安装完成后点击「重试」。",
+                    "目前系統未安裝 WebView2 執行階段，無法開啟內建網頁。請點擊下方按鈕前往微軟官方頁面安裝常青版執行階段（Evergreen Bootstrapper），安裝完成後點擊「重試」。",
+                    "The built-in browser requires Microsoft Edge WebView2 Runtime. Download and install the Evergreen Bootstrapper from Microsoft below, then retry."
+                )
+                .to_owned(),
+                warning: None,
+                plugin: None,
             }),
         ),
         Status::Failed(failure) => {
@@ -663,5 +697,20 @@ mod tests {
         let warning = rechecked.warning.unwrap();
         assert!(warning.contains("仍无法读取：系统拒绝访问 Chrome 的数据目录"));
         assert!(warning.contains("重新打开 Solen"));
+    }
+
+    #[test]
+    fn webview2_missing_failure_renders_runtime_guidance_instead_of_network_error() {
+        let missing = Failure {
+            kind: FailureKind::Network,
+            message: crate::pages::engine::webview2_missing_message(),
+        };
+        let failed = row(Status::Failed(missing), false, None);
+        let seen = crate::stage::scene(&failed, &around(), None);
+        assert!(matches!(&seen.readout.big, Big::Phrase(text) if text == "WebView2"));
+        let trouble = seen.trouble.unwrap();
+        assert_eq!(trouble.reason, "缺少 Microsoft Edge WebView2 运行时");
+        assert!(trouble.advice.contains("Evergreen Bootstrapper"));
+        assert_eq!(seen.acts.last(), Some(&crate::stage::Act::DownloadWebView2));
     }
 }

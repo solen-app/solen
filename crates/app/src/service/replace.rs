@@ -2524,10 +2524,12 @@ impl Shared {
             tokio::select! {
                 event = session.events.recv() => match event {
                     Some(PageEvent::Unbuilt(reason)) => {
-                        return Err(Stop::failed(
-                            FailureKind::Network,
-                            format!("无法创建网页：{reason}"),
-                        ));
+                        let message = if reason.trim().is_empty() {
+                            "无法创建网页".to_owned()
+                        } else {
+                            reason
+                        };
+                        return Err(Stop::failed(FailureKind::Network, message));
                     }
                     Some(PageEvent::Closed) => {
                         self.host_away(flow, order, since, true)?;

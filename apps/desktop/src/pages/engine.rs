@@ -5,11 +5,29 @@ use std::rc::Rc;
 
 use gpui_kit::{App, AppContext as _, Entity, Window};
 use hs_m3u8_core::Url;
-use solen_webview::{WebProxy, WebView};
+use solen_webview::{WEBVIEW2_DOWNLOAD_URL, WebProxy, WebView, WebViewError};
 use tokio::sync::mpsc;
 
 use super::inbox::{Engine, Inbox};
 use super::script;
+
+/// 创建内置网页失败的分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+    /// Windows 未安装 Microsoft Edge WebView2 运行时
+    RuntimeMissing,
+    /// 其他可本地化展示的建页失败原因
+    Other(String),
+}
+
+/// 生成缺少 Microsoft Edge WebView2 运行时的三语产品提示（内含微软官方下载页地址，供界面与持久化失败页识别）。
+pub fn webview2_missing_message() -> String {
+    tr_format!(
+        "当前系统未安装 Microsoft Edge WebView2 运行时，无法打开内置网页。请前往 {WEBVIEW2_DOWNLOAD_URL} 安装常青版运行库后重试。",
+        "目前系統未安裝 Microsoft Edge WebView2 執行階段，無法開啟內建網頁。請前往 {WEBVIEW2_DOWNLOAD_URL} 安裝常青版執行階段後重試。",
+        "Microsoft Edge WebView2 Runtime is not installed, so the built-in browser cannot open. Install the Evergreen Runtime from {WEBVIEW2_DOWNLOAD_URL} and try again."
+    )
+}
 
 /// 建好的网页与它报来的事。
 pub struct Built {
@@ -19,26 +37,26 @@ pub struct Built {
 }
 
 /// 在 `window` 里建网页、经 `proxy` 加载 `url`，不显示；`data_dir` 为自定义网页数据目录（Windows 上放进应用数据根
-/// 目录）；建不出时为原因。
+/// 目录）；建不出时为结构化原因。
 pub fn build(
     data_dir: Option<PathBuf>,
     url: &Url,
     proxy: &WebProxy,
     window: &mut Window,
     cx: &mut App,
-) -> Result<Built, String> {
+) -> Result<Built, BuildError> {
     if let Some(dir) = &data_dir {
         std::fs::create_dir_all(dir).map_err(|error| {
-            tr_format!(
+            BuildError::Other(tr_format!(
                 "无法创建内置网页数据目录 {}：{error}",
                 "無法建立內建網頁資料目錄 {}：{error}",
                 "Could not create web data folder {}. {error}",
                 dir.display()
-            )
+            ))
         })?;
     }
     // 每个网页视图独立生成随机前缀，只接收本视图注入脚本发来的事件。
-    let prefix = solen_control::new_token()?;
+    let prefix = solen_control::new_token().map_err(BuildError::Other)?;
     let init = script::SCRIPT.replace("@channel@", &prefix);
     let (inbox, events) = Inbox::new();
     let on_event = {
@@ -134,12 +152,13 @@ pub fn build(
         window,
         cx,
     )
-    .map_err(|error| {
-        tr_format!(
+    .map_err(|error| match error {
+        WebViewError::RuntimeMissing { .. } => BuildError::RuntimeMissing,
+        WebViewError::Other(error) => BuildError::Other(tr_format!(
             "无法创建网页：{error}",
             "無法建立網頁：{error}",
             "Could not open the browser. {error}"
-        )
+        )),
     })?;
     Ok(Built {
         webview: cx.new(|_| webview),
