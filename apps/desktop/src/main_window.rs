@@ -222,11 +222,35 @@ fn poll_notifications(tasks_entity: &Entity<Tasks>, cx: &mut App) {
     }
 }
 
-/// 当任务被移除、进入放弃中/放弃未完成，或经桌面端/控制协议取消勾选了当前播放的 BT 文件导致流令牌被吊销时，优雅关闭内置播放窗。
+/// 同步内置播放窗与任务状态：
+/// 1. 若动态 HLS 边下边播期间任务刚完成，自动保留进度无缝切流到成品 Range 流；
+/// 2. 当任务被移除、进入放弃中/放弃未完成，或经桌面端/控制协议取消勾选了当前播放的 BT 文件导致流令牌被吊销时，优雅关闭内置播放窗。
 fn sync_player_with_tasks(tasks_entity: &Entity<Tasks>, player: &Entity<Player>, cx: &mut App) {
     let Some(snap) = player.read(cx).snapshot().cloned() else {
         return;
     };
+    let upgrade = {
+        let tasks_read = tasks_entity.read(cx);
+        if snap.is_dynamic_hls
+            && let Some(row) = tasks_read.row(snap.task_id)
+            && !row.discarding
+            && row.task.status == solen_app::Status::Done
+            && let Ok(target) = tasks_read.service().stream_url(snap.task_id, None)
+        {
+            let title = if !row.task.spec.title.trim().is_empty() {
+                row.task.spec.title.clone()
+            } else {
+                row.file_name.clone()
+            };
+            Some((target.url, title))
+        } else {
+            None
+        }
+    };
+    if let Some((url, title)) = upgrade {
+        player.update(cx, |p, cx| p.upgrade_to_finished_stream(url, title, cx));
+        return;
+    }
     let invalid = {
         let tasks_read = tasks_entity.read(cx);
         match tasks_read.row(snap.task_id) {
@@ -234,9 +258,10 @@ fn sync_player_with_tasks(tasks_entity: &Entity<Tasks>, player: &Entity<Player>,
             Some(row) => {
                 row.discarding
                     || row.task.status == solen_app::Status::DiscardUnfinished
-                    || !tasks_read
-                        .service()
-                        .is_stream_active(snap.task_id, snap.file_index)
+                    || (snap.uses_stream_token
+                        && !tasks_read
+                            .service()
+                            .is_stream_active(snap.task_id, snap.file_index))
             }
         }
     };

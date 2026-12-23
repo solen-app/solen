@@ -116,6 +116,15 @@ impl Shell {
     pub(super) fn act(&self, row: &Row, act: Act, cx: &Context<Self>) -> AnyElement {
         let id = row.task.id;
         let button = match &act {
+            Act::Do(Action::Play, rank) => {
+                return self.render_play_split_button(
+                    row,
+                    true,
+                    *rank == Rank::Primary,
+                    *rank == Rank::Primary,
+                    cx,
+                );
+            }
             Act::Do(action, rank) => {
                 return self.action(row, *action, *rank, cx).into_any_element();
             }
@@ -327,6 +336,7 @@ impl Shell {
         match act {
             Act::Do(action, _) => self.perform(id, action, window, cx),
             Act::More(_) => {
+                self.play_menu = None;
                 self.more = if self.more == Some(id) {
                     None
                 } else {
@@ -781,6 +791,7 @@ impl Shell {
     /// 对任务 `id` 做服务排定的一个操作；它已不在了时什么也不做。
     fn perform(&mut self, id: TaskId, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.more = None;
+        self.play_menu = None;
         cx.notify();
         let Some(row) = self.tasks.read(cx).row(id) else {
             return;
@@ -827,14 +838,7 @@ impl Shell {
                 .tasks
                 .update(cx, |tasks, cx| tasks.stop_seeding(id, cx)),
             Action::Play => {
-                if let Some(path) = row
-                    .present
-                    .as_ref()
-                    .filter(|p| p.playable)
-                    .and_then(|p| p.shown.as_deref())
-                {
-                    self.play_media_file(path.to_path_buf(), cx);
-                }
+                self.play_task_default(id, true, cx);
             }
             Action::Reveal => {
                 let shown = row
@@ -849,7 +853,7 @@ impl Shell {
         }
     }
 
-    fn play_media_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn play_media_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
         if !path.exists() {
             self.tell(
                 tr!(

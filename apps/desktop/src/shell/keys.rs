@@ -134,7 +134,10 @@ impl Shell {
             self.cancel_leaving(window, cx);
         } else if self.confirm_bulk.take().is_some() {
             self.focus.focus(window, cx);
-        } else if self.popover.take().is_some() || self.more.take().is_some() {
+        } else if self.popover.take().is_some()
+            || self.more.take().is_some()
+            || self.play_menu.take().is_some()
+        {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);

@@ -801,6 +801,8 @@ impl Ending {
 /// 自己有锁，同样排在 `store` 之后、不与别的嵌套）。
 struct Shared {
     engine: Engine,
+    /// 引擎 HTTP 全局最大请求数（同时约束单 HLS 任务分片并发上限，避免待调度分片过早脱离 `Fetcher::pending` 削弱快进提权响应）
+    max_requests: NonZeroUsize,
     store: Mutex<Store>,
     /// 关闭了（[`Service::close`]）：不再开始任务。在 `store` 锁内置上与查看（释放服务时独占，不用锁），关闭之后开始的
     /// 任务不会漏取消
@@ -1093,6 +1095,7 @@ impl Service {
         let public_cache = data_root.map(|dir| dir.join("public_trackers.txt"));
         let shared = Arc::new(Shared {
             engine,
+            max_requests,
             store: Mutex::new(store),
             closed: AtomicBool::new(false),
             running: Mutex::new(HashMap::new()),
@@ -2327,8 +2330,135 @@ impl Handle {
                     },
                 )
             }
+            Kind::Hls(hls) => {
+                let (final_file, final_hls_dir) = match &hls.output {
+                    OutputSpec::Mp4(p) | OutputSpec::Matroska(p) => (Some(p.clone()), None),
+                    OutputSpec::Hls(dir) => (None, Some(dir.clone())),
+                    OutputSpec::Both { mp4, hls } => (Some(mp4.clone()), Some(hls.clone())),
+                };
+                // 已完成且成品单文件存在：直接走标准 HTTP Range 流，秒开且全片任意拖动
+                if task.status == Status::Done
+                    && let Some(path) = &final_file
+                    && let Ok(meta) = std::fs::symlink_metadata(path)
+                    && meta.file_type().is_file()
+                    && meta.len() > 0
+                {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("video.mp4");
+                    let work_dir = task
+                        .work_dir
+                        .clone()
+                        .unwrap_or_else(|| path.parent().unwrap_or(path).to_path_buf());
+                    return self.shared.stream.register(
+                        id,
+                        None,
+                        filename,
+                        crate::stream::StreamSource::DirectFile {
+                            final_path: path.clone(),
+                            work_dir,
+                            url: task.spec.url.clone(),
+                            headers: Vec::new(),
+                            proxy: Proxy::Direct,
+                            total_bytes: meta.len(),
+                            accepts_ranges: false,
+                            if_range: None,
+                        },
+                    );
+                }
+                let work_dir = match &task.work_dir {
+                    Some(wd) => wd.clone(),
+                    None => match &final_hls_dir {
+                        Some(dir) => dir.clone(),
+                        None => {
+                            return Err(Error::InvalidInput(
+                                "HLS 任务尚未开始下载，暂无法边下边播".to_owned(),
+                            ));
+                        }
+                    },
+                };
+                if !matches!(task.status, Status::Running | Status::Done) && !work_dir.exists() {
+                    return Err(Error::InvalidInput(
+                        "HLS 任务尚未写入分片，请稍后再试".to_owned(),
+                    ));
+                }
+                let shared_for_done = Arc::downgrade(&self.shared);
+                let is_task_done: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                    let Some(shared) = shared_for_done.upgrade() else {
+                        return false;
+                    };
+                    let mut store = lock(&shared.store);
+                    let Ok(tx) = store.transaction() else {
+                        return false;
+                    };
+                    let Ok(Some(mut t)) = store::get(&tx, id) else {
+                        return false;
+                    };
+                    if let Some(ending) = lock(&shared.unsaved).get(&id) {
+                        ending.overlay(&mut t);
+                    }
+                    t.status == Status::Done
+                });
+                let shared_for_ctl = Arc::downgrade(&self.shared);
+                let vod_control: Arc<dyn Fn() -> Option<JobControl> + Send + Sync> =
+                    Arc::new(move || {
+                        let shared = shared_for_ctl.upgrade()?;
+                        let running = lock(&shared.running);
+                        match &running.get(&id)?.control {
+                            Control::Hls(ctl) => Some(ctl.clone()),
+                            _ => None,
+                        }
+                    });
+                self.shared.stream.register(
+                    id,
+                    None,
+                    "index.m3u8",
+                    crate::stream::StreamSource::Hls(crate::stream_hls::HlsStreamSource {
+                        work_dir,
+                        final_hls_dir,
+                        is_task_done,
+                        vod_control,
+                        live: hls.live,
+                        state: Arc::new(Mutex::new(crate::stream_hls::HlsStreamState::default())),
+                    }),
+                )
+            }
+            Kind::Web(web) => {
+                if task.status != Status::Done {
+                    return Err(Error::InvalidInput(
+                        "网页视频任务下载完成后可使用内置播放器播放".to_owned(),
+                    ));
+                }
+                let meta = std::fs::symlink_metadata(&web.path)
+                    .map_err(|_| Error::InvalidInput("成品文件不存在，无法播放".to_owned()))?;
+                if !meta.file_type().is_file() || meta.len() == 0 {
+                    return Err(Error::InvalidInput("成品文件为空或不可读".to_owned()));
+                }
+                let filename = web
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("video.mp4");
+                let work_dir = web.path.parent().map(Path::to_path_buf).unwrap_or_default();
+                self.shared.stream.register(
+                    id,
+                    None,
+                    filename,
+                    crate::stream::StreamSource::DirectFile {
+                        final_path: web.path.clone(),
+                        work_dir,
+                        url: task.spec.url.clone(),
+                        headers: Vec::new(),
+                        proxy: Proxy::Direct,
+                        total_bytes: meta.len(),
+                        accepts_ranges: false,
+                        if_range: None,
+                    },
+                )
+            }
             _ => Err(Error::InvalidInput(
-                "仅 BT 任务与直链文件支持边下边播".to_owned(),
+                "仅 HLS、BT、直链文件与已完成网页视频支持本地播放流".to_owned(),
             )),
         }
     }
@@ -5219,9 +5349,12 @@ impl Shared {
         };
         Ok(match &task.spec.kind {
             Kind::Pending(_) => unreachable!("还没定下的任务不下载：继续时重新准备"),
-            Kind::Hls(_) => {
-                Launched::Hls(self.engine.start(request(task, proxy()?, &headers())?)?)
-            }
+            Kind::Hls(_) => Launched::Hls(self.engine.start(request(
+                task,
+                proxy()?,
+                &headers(),
+                self.max_requests,
+            )?)?),
             Kind::File(file) => {
                 Launched::File(self.launch_file(task, file, proxy()?, &headers())?)
             }
@@ -7381,13 +7514,19 @@ fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), 
 
 /// 照 HLS 任务建请求，经代理 `proxy`（设置里的）：任务目录照 [`Task::work_dir`] 指定，没有时报 [`Error::NoWorkDir`]；
 /// 不是直播时不开录制，来源是直播就报 [`hs_m3u8_core::Error::LiveNotEnabled`]。不是 HLS 任务时报 [`Error::NotHls`]。
-fn request(task: &Task, proxy: Proxy, headers: &[(String, String)]) -> Result<JobRequest, Error> {
+fn request(
+    task: &Task,
+    proxy: Proxy,
+    headers: &[(String, String)],
+    max_requests: NonZeroUsize,
+) -> Result<JobRequest, Error> {
     let hls = task.spec.hls().ok_or(Error::NotHls(task.id))?;
     let mut source = Source::new(task.spec.url.clone());
     source.preference = Preference::from(&hls.preference);
     source.http.headers = headers.to_vec();
     source.http.proxy = proxy;
     let mut request = JobRequest::new(source, output_options(task)?);
+    request.concurrency = JobRequest::DEFAULT_CONCURRENCY.min(max_requests);
     request.audio_only = hls.audio_only;
     if !hls.live {
         request.live = None;
