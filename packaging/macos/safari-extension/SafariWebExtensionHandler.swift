@@ -97,12 +97,17 @@ public final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandli
         var pw = passwd()
         var result: UnsafeMutablePointer<passwd>?
         var buffer = [CChar](repeating: 0, count: bufSize)
-        let status = getpwuid_r(getuid(), &pw, &buffer, bufSize, &result)
-        guard status == 0, let found = result, let homeCString = found.pointee.pw_dir else {
-            return nil
+        let realHome: String? = buffer.withUnsafeMutableBufferPointer { bufPtr in
+            guard let base = bufPtr.baseAddress else {
+                return nil
+            }
+            let status = getpwuid_r(getuid(), &pw, base, bufPtr.count, &result)
+            guard status == 0, let found = result, let homeCString = found.pointee.pw_dir else {
+                return nil
+            }
+            return String(cString: homeCString)
         }
-        let realHome = String(cString: homeCString)
-        guard !realHome.isEmpty else {
+        guard let realHome, !realHome.isEmpty else {
             return nil
         }
         return URL(fileURLWithPath: realHome, isDirectory: true)
