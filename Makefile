@@ -45,10 +45,11 @@ icons: py_env
 installer_bg:
 	cargo run -p solen-scene --example installer_bg -- packaging/windows/installer-bg.png
 
-# 桌面应用的安装包：macOS 出 .app 与 .dmg、Linux 出 deb（cargo-packager，配置见 apps/desktop/Cargo.toml）；Windows 由
-# Inno Setup 7 编译 packaging/windows/solen.iss（scripts/windows_installer.py）。产物放在 target/release。各平台的
-# 格式与 .github/workflows/desktop.yml 的矩阵一致：Linux 只打 deb，不打 AppImage（它带上打包机器的 WebKitGTK，在别的
-# 发行版上网页起不来）。
+# 桌面应用的安装包：macOS 出 .app 与 .dmg、Linux 出 .deb（cargo-packager，配置见 apps/desktop/Cargo.toml）以及
+# .rpm（scripts/linux_rpm.py）与 .flatpak（scripts/linux_flatpak.py）；Windows 由 Inno Setup 7 编译
+# packaging/windows/solen.iss（scripts/windows_installer.py，支持 x64 与 arm64）。产物放在 target/release。各平台的
+# 格式与 .github/workflows/desktop.yml 的矩阵一致：Linux 不打 AppImage（它带上打包机器的 WebKitGTK，在别的发行版上
+# 网页起不来；跨发行版分发改由 Flatpak 承载）。
 # macOS 上设了 SOLEN_SIGN_IDENTITY（签名身份）时签名、按 SOLEN_NOTARY_PROFILE（notarytool 存进钥匙串的凭据名）公证
 # 并钉上票据，见 scripts/macos_sign.py：.app 在打 dmg 之前（packager 的 before-each-package-command），dmg 在打完之后
 ifeq ($(OS),Windows_NT)
@@ -58,13 +59,17 @@ else
 ifeq ($(shell uname -s),Darwin)
 PACKAGE_FORMATS := app,dmg
 PACKAGE_SIGN := uv run --no-project --python 3.12 python -I scripts/macos_sign.py dmg target/release
+PACKAGE_EXTRA :=
 else
 PACKAGE_FORMATS := deb
+PACKAGE_SIGN :=
+PACKAGE_EXTRA := uv run --no-sync python scripts/linux_rpm.py --skip-build && uv run --no-sync python scripts/linux_flatpak.py bundle --skip-build
 endif
-package: libtorrent_present runtime_present player_present
+package: libtorrent_present runtime_present player_present py_env
 	@cargo packager --version >/dev/null 2>&1 || { echo "缺少 cargo-packager，版本见 .github/workflows/desktop.yml"; exit 1; }
 	cd apps/desktop && cargo packager --release --formats $(PACKAGE_FORMATS)
 	$(PACKAGE_SIGN)
+	$(PACKAGE_EXTRA)
 endif
 
 rs_clippy: libtorrent_present runtime_present

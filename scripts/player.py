@@ -4,9 +4,10 @@
 放到 third_party/player/dist/ 供桌面端开发态直接调用与各平台打包器随包分发：
 - macOS（aarch64-apple-darwin）：提取官方 mpv.app 中的 MacOS/mpv、MacOS/lib/*.dylib、Frameworks/libMoltenVK.dylib 与
   Resources/vulkan/icd.d/MoltenVK_icd.json（不嵌套 .app bundle，由 scripts/macos_sign.py 自动逐个签名与公证）；
-- Windows（x86_64-pc-windows-msvc）：提取官方自包含的 mpv.exe 与 vulkan-1.dll，随安装包与便携 ZIP 落盘至 player/；
-- Linux（x86_64-unknown-linux-gnu）：.deb 软件包直接声明依赖发行版原生 mpv（匹配宿主图形、音频与硬件解码），
-  dist/ 中仅写入标记文件供 cargo-packager 资源列表统一打包。
+- Windows（x86_64-pc-windows-msvc、aarch64-pc-windows-msvc）：提取官方自包含的 mpv.exe 与 vulkan-1.dll，
+  随安装包与便携 ZIP 落盘至 player/；
+- Linux（x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu）：.deb / .rpm 软件包声明依赖或推荐发行版原生 mpv
+  （匹配宿主图形、音频与硬件解码），dist/ 中仅写入标记文件供打包资源列表统一打包。
 
 只备本机（rustc 的 host）这个目标。下载缓存放在 third_party/player/build/，随附许可证原文在
 third_party/player/licenses/。
@@ -65,7 +66,19 @@ TARGETS: dict[str, Target] = {
         sha256="8dd69cbab079086765fa5d873c09513b2834b85d146c1301718a757e8c0595ef",
         executable="mpv.exe",
     ),
+    "aarch64-pc-windows-msvc": Target(
+        mode="bundled",
+        asset=f"mpv-{MPV_RELEASE_TAG}-aarch64-pc-windows-msvc.zip",
+        sha256="8e7d12a532dea783d891ee97eeee2c3c052be71e5644abad6dffb615396c035d",
+        executable="mpv.exe",
+    ),
     "x86_64-unknown-linux-gnu": Target(
+        mode="system",
+        asset=None,
+        sha256=None,
+        executable=None,
+    ),
+    "aarch64-unknown-linux-gnu": Target(
         mode="system",
         asset=None,
         sha256=None,
@@ -259,7 +272,7 @@ def main() -> None:
         archive_bytes = fetch(url, target.sha256, BUILD / target.asset)
         if triple == "aarch64-apple-darwin":
             extract_macos(archive_bytes, DIST)
-        elif triple == "x86_64-pc-windows-msvc":
+        elif triple in {"x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"}:
             extract_windows(archive_bytes, DIST)
         else:
             message = f"未实现的打包提取逻辑：{triple}"

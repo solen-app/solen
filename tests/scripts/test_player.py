@@ -19,7 +19,13 @@ SHA256_HEX_LEN = 64
 
 
 def test_targets_cover_all_release_triples_with_valid_hashes() -> None:
-    expected = {"aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"}
+    expected = {
+        "aarch64-apple-darwin",
+        "aarch64-pc-windows-msvc",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+    }
     assert set(player.TARGETS) == expected
     for triple, target in player.TARGETS.items():
         if target.mode == "bundled":

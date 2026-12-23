@@ -1,14 +1,41 @@
 name: MSVC 环境
-description: 找到带 VC 工具的 Visual Studio，执行 vcvarsall（x64）后把环境变量传给后续步骤
+description: 找到带 VC 工具的 Visual Studio，执行 vcvarsall（x64 或 arm64）后把环境变量传给后续步骤
+
+inputs:
+  arch:
+    description: 目标架构（x64 或 arm64；留空时按 runner.arch 自动选择）
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
     - shell: pwsh
+      env:
+        TARGET_ARCH: ${{ inputs.arch }}
       run: |
+        $arch = $env:TARGET_ARCH
+        if (-not $arch) {
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+        }
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if (-not $vs) { throw "找不到带 VC 工具的 Visual Studio" }
-        $vars = cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 >nul && set"
-        if ($LASTEXITCODE -ne 0) { throw "vcvarsall.bat 执行失败（退出码 $LASTEXITCODE）" }
+        $component = if ($arch -eq 'arm64') {
+          'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+        } else {
+          'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+        }
+        $vs = & $vswhere -latest -products * -requires $component -property installationPath
+        if (-not $vs) {
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        }
+        if (-not $vs) { throw "找不到带 VC 工具（$arch）的 Visual Studio" }
+        $vcvarsArg = if ($arch -eq 'arm64') {
+          if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'amd64_arm64' }
+        } else {
+          'x64'
+        }
+        $vars = cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $vcvarsArg >nul && set"
+        if ($LASTEXITCODE -ne 0) { throw "vcvarsall.bat $vcvarsArg 执行失败（退出码 $LASTEXITCODE）" }
         $vars | Where-Object { $_ -match '^[^=]+=' } | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        # 显式导出规范架构，避免 MSYS2 x64 模拟进程掩盖目标架构
+        "VSCMD_ARG_TGT_ARCH=$arch" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

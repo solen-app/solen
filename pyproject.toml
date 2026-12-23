@@ -58,6 +58,10 @@ ignore = [
 "scripts/macos_safari_appex.py" = ["S310", "S603", "S607"]
 # 运行 PATH 里的 cargo 与核对过版本的 Inno Setup ISCC.exe
 "scripts/windows_installer.py" = ["S603", "S607"]
+# 运行 PATH 里的 cargo 与 rpmbuild 打包 Linux .rpm
+"scripts/linux_rpm.py" = ["S603", "S607"]
+# 运行 PATH 里的 cargo、flatpak、appstreamcli 与 desktop-file-validate 校验并打包 Flatpak
+"scripts/linux_flatpak.py" = ["S603", "S607"]
 # 下载写死的 https 地址（锁定版本的 GitHub 发布）；运行 PATH 里的 rustc 与刚核对、解开的 Python 与 QuickJS-NG
 "scripts/runtime.py" = ["S310", "S603", "S607"]
 # 下载写死的 https 地址（锁定版本的官方 mpv 发布）；运行 PATH 里的 rustc 与刚核对、提取出的 mpv

@@ -1,12 +1,14 @@
 //! 按钮：四种（[`Kind`]）、三种高（[`Size`]）。
 
+use std::rc::Rc;
+
 use gpui_kit::{
     App, ClickEvent, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Refineable as _, RenderOnce, SharedString, StatefulInteractiveElement as _,
     StyleRefinement, Styled, Window, div, px,
 };
 
-use super::CONTROL_RADIUS;
+use super::{CONTROL_CONTEXT, CONTROL_RADIUS, focus_ring_style, is_keyboard_activate};
 use crate::theme;
 
 /// 按钮的种类。
@@ -31,7 +33,7 @@ pub enum Size {
     Large,
 }
 
-type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type OnClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// 按钮。外面可以再加布局的样式（`flex_1`、`w_full` 等）。
 #[derive(IntoElement)]
@@ -89,7 +91,7 @@ impl Button {
         mut self,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Button {
-        self.on_click = Some(Box::new(on_click));
+        self.on_click = Some(Rc::new(on_click));
         self
     }
 }
@@ -146,6 +148,8 @@ impl RenderOnce for Button {
             button = match self.kind {
                 Kind::Primary => button
                     .bg(fill)
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
                     .text_color(theme::on())
                     .font_weight(FontWeight::SEMIBOLD),
                 Kind::Secondary => button
@@ -153,7 +157,10 @@ impl RenderOnce for Button {
                     .border_1()
                     .border_color(theme::outline())
                     .text_color(theme::ink()),
-                Kind::Text => button.text_color(theme::ink_2()),
+                Kind::Text => button
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .text_color(theme::ink_2()),
                 Kind::Warn => button
                     .bg(theme::alpha(theme::warn(), 0.1))
                     .border_1()
@@ -168,7 +175,19 @@ impl RenderOnce for Button {
                 Kind::Warn => s.bg(theme::alpha(theme::warn(), 0.16)),
             });
             if let Some(on_click) = self.on_click {
-                button = button.cursor_pointer().on_click(on_click);
+                let on_key = Rc::clone(&on_click);
+                button = button
+                    .cursor_pointer()
+                    .key_context(CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(focus_ring_style)
+                    .on_click(move |event, window, cx| on_click(event, window, cx))
+                    .on_key_down(move |event, window, cx| {
+                        if is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            on_key(&ClickEvent::default(), window, cx);
+                        }
+                    });
             }
         }
         button.style().refine(&self.style);

@@ -28,8 +28,10 @@ actions!(
 pub(super) const SHELL: &str = "Shell";
 pub(super) const SHELL_AND_TASKS: &str = "Shell Tasks";
 pub(super) const LEAVING: &str = "Leaving";
-/// 能对选中的任务操作，且焦点不在输入框里。
-const TASKS: &str = "Tasks && !Input && !TaskProxy";
+/// 能对选中的任务操作，且焦点不在输入框、任务代理面板或可激活按钮/选项控件上。
+const TASKS: &str = "Tasks && !Input && !TaskProxy && !Control";
+/// 退出或批量确认弹窗的回车默认操作：焦点落在具体按钮上时让按钮自己响应 `Enter`。
+const LEAVING_DEFAULT: &str = "Leaving && !Control";
 
 /// 主窗口的按键。
 pub fn key_bindings() -> [KeyBinding; 13] {
@@ -47,7 +49,7 @@ pub fn key_bindings() -> [KeyBinding; 13] {
         KeyBinding::new(select_all, SelectAll, Some(TASKS)),
         KeyBinding::new("escape", Dismiss, Some(SHELL)),
         KeyBinding::new("escape", Dismiss, Some(LEAVING)),
-        KeyBinding::new("enter", Primary, Some(LEAVING)),
+        KeyBinding::new("enter", Primary, Some(LEAVING_DEFAULT)),
         KeyBinding::new("enter", Primary, Some(TASKS)),
         KeyBinding::new("up", Previous, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),

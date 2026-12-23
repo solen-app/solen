@@ -11,7 +11,7 @@ use gpui_kit::{
 use super::Shell;
 use crate::tasks::Tasks;
 use crate::ui::TITLE_HEIGHT;
-use crate::widgets::ring;
+use crate::widgets::{self, ring};
 use crate::{format, theme};
 
 /// 标志的小环（画到 [`ring::LOGO_ARC`]）的边长与环宽。
@@ -69,6 +69,9 @@ impl Shell {
             .text_size(px(12.5))
             .text_color(theme::ink_2())
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
             .hover(|s| {
                 s.bg(theme::alpha(theme::accent(), 0.12))
                     .border_color(theme::alpha(theme::accent(), 0.45))
@@ -76,6 +79,12 @@ impl Shell {
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_global_speed_popover(window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_global_speed_popover(window, cx);
+                }
             }))
             .when(active && !single, |pill| {
                 pill.child(crate::widgets::dot(theme::accent(), 6.))
@@ -173,6 +182,9 @@ impl Shell {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::ink())
                     .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
                     .hover(|s| {
                         s.bg(theme::alpha(theme::accent(), 0.22))
                             .border_color(theme::alpha(theme::accent(), 0.65))
@@ -186,6 +198,18 @@ impl Shell {
                             this.toggle_popover(super::Popover::UpdateReady, cx);
                         }
                     }))
+                    .on_key_down(cx.listener(move |this, event, _window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            let waiting = this.updates.read(cx).restart_after_queue();
+                            if busy_tasks == 0 && !waiting {
+                                this.updates
+                                    .update(cx, |updates, cx| updates.apply_ready_and_restart(cx));
+                            } else {
+                                this.toggle_popover(super::Popover::UpdateReady, cx);
+                            }
+                        }
+                    }))
                     .child(crate::widgets::dot(theme::accent(), 6.))
                     .child(label)
                     .into_any_element(),
@@ -195,12 +219,26 @@ impl Shell {
                 div()
                     .id("update-pending")
                     .occlude()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
                     .text_size(px(13.))
                     .text_color(theme::accent())
                     .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
                     .hover(|s| s.text_color(theme::ink()))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_updates(window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.open_updates(window, cx);
+                        }
                     }))
                     .child(tr_format!(
                         "新版本 {version}",
@@ -238,10 +276,21 @@ impl Shell {
                     .px(px(4.))
                     .py(px(2.))
                     .rounded(px(6.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
                     .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
                     .hover(|s| s.bg(theme::wash()))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.show_home_stage(false, window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.show_home_stage(false, window, cx);
+                        }
                     }))
                     .child(
                         canvas(
@@ -315,6 +364,9 @@ impl Shell {
             .rounded(px(10.))
             .border_1()
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
             .map(|button| {
                 if on {
                     button
@@ -329,6 +381,12 @@ impl Shell {
                 }
             })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_plugins(window, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_plugins(window, cx);
+                }
+            }))
             .child(Icon::new(gpui_kit::assets::IconName::Blocks).size(px(17.)))
             .when(updates > 0, |button| {
                 button.child(
@@ -354,6 +412,9 @@ impl Shell {
             .rounded(px(10.))
             .border_1()
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
             .map(|button| {
                 if on {
                     button
@@ -368,6 +429,12 @@ impl Shell {
                 }
             })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_settings(window, cx);
+                }
+            }))
             .child(Icon::new(IconName::Settings).size(px(17.)))
     }
 }

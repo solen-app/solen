@@ -12,13 +12,49 @@ mod stats;
 mod steps;
 mod text;
 
+use gpui_kit::{KeyDownEvent, StyleRefinement, Styled as _};
+
+use crate::theme;
+
 pub use button::{Button, Kind, Size};
 pub use choice::{Toward, chip, chip_disabled, lit};
-pub use field::{caption, field, input_frame, kbd, pastes_over};
+pub use field::{caption, field, input_frame, input_frame_focused, kbd, pastes_over};
 pub use record::{Line, record};
 pub use stats::{Stat, stats, stats_with_limit};
 pub use steps::{Step, steps};
 pub use text::{check_line, copy_link, dot, error_text, mono, note, typeset};
+
+/// 键盘可激活控件（按钮、选项芯片、导航项）的键盘上下文：用于在 `Shell` 全局 `Enter`/`Space` 快捷键中排除，
+/// 避免聚焦到按钮或次级控件按 `Enter`/`Space` 时被外层 `Primary`/`TogglePause` 抢先吞掉。
+pub const CONTROL_CONTEXT: &str = "Control";
+
+/// 键盘焦点环样式（仅由 `focus_visible` 在键盘 `Tab`/`Shift+Tab` 导航时应用，鼠标点击不常亮）：
+/// 遵循单一光源原则，无外发光与内发光，仅以 2px 主题高光色描边保证日蚀与血月双主题高对比度。
+pub fn focus_ring_style(style: StyleRefinement) -> StyleRefinement {
+    style.border_2().border_color(theme::focus_ring())
+}
+
+/// 判断按键事件是否为无修饰键的键盘激活键（`enter` 或 `space`）。
+pub fn is_keyboard_activate(event: &KeyDownEvent) -> bool {
+    let mods = &event.keystroke.modifiers;
+    !mods.control
+        && !mods.alt
+        && !mods.platform
+        && !mods.function
+        && !mods.shift
+        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+}
+
+/// 判断按键事件是否为无修饰键的 `enter` 键（供任务行选中等不占用 `space` 的场景使用）。
+pub fn is_keyboard_enter(event: &KeyDownEvent) -> bool {
+    let mods = &event.keystroke.modifiers;
+    !mods.control
+        && !mods.alt
+        && !mods.platform
+        && !mods.function
+        && !mods.shift
+        && event.keystroke.key == "enter"
+}
 
 /// 控件的圆角：按钮、输入框、列表行、选项。
 pub const CONTROL_RADIUS: f32 = 10.;

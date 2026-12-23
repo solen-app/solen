@@ -20,7 +20,12 @@ pub fn caption(text: impl Into<SharedString>) -> Div {
 
 /// 输入框的外框（里面放 `Input`，或只读的字，见 [`field`]）：比窗口底色凹下去的底、细边。
 pub fn input_frame() -> Div {
-    div()
+    input_frame_focused(false)
+}
+
+/// 带键盘聚焦高对比描边的输入框外框：`focused` 为真时使用 2px 主题高光色描边。
+pub fn input_frame_focused(focused: bool) -> Div {
+    let frame = div()
         .min_w_0()
         .h(px(FIELD_HEIGHT))
         .px(px(12.))
@@ -28,9 +33,12 @@ pub fn input_frame() -> Div {
         .items_center()
         .rounded(px(CONTROL_RADIUS))
         .bg(theme::sunken())
-        .border_1()
-        .border_color(theme::rule())
-        .text_size(px(12.5))
+        .text_size(px(12.5));
+    if focused {
+        frame.border_2().border_color(theme::focus_ring())
+    } else {
+        frame.border_1().border_color(theme::rule())
+    }
 }
 
 /// 只读的一格（保存位置、代理地址）：与输入框同样的外框，等宽字，放不下时截断。

@@ -599,11 +599,12 @@ windows-sys 0.61.2  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows-targets 0.52.6  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows-threading 0.2.1  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows-version 0.1.7  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows_aarch64_msvc 0.52.6  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows_x86_64_msvc 0.52.6  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 winnow 1.0.4  MIT  https://github.com/winnow-rs/winnow
 winreg 0.56.0  MIT  https://github.com/gentoo90/winreg-rs
 writeable 0.6.4  Unicode-3.0  https://github.com/unicode-org/icu4x
-wry 0.57.2  Apache-2.0 OR MIT  https://github.com/tauri-apps/wry
+wry 0.57.4  Apache-2.0 OR MIT  https://github.com/tauri-apps/wry
 x11 2.21.0  MIT  https://github.com/AltF02/x11-rs.git
 x11-dl 2.21.0  MIT  https://github.com/AltF02/x11-rs.git
 x11rb 0.13.2  MIT OR Apache-2.0  https://github.com/psychon/x11rb
@@ -1152,7 +1153,7 @@ url 2.5.9：LICENSE-APACHE
 uuid 1.29.2：LICENSE-APACHE
 waker-fn 1.2.0：LICENSE-APACHE
 weezl 0.1.12：LICENSE-APACHE
-wry 0.57.2：LICENSE-APACHE
+wry 0.57.4：LICENSE-APACHE
 xml5ever 0.18.1：LICENSE-APACHE
 yazi 0.2.2：LICENSE-APACHE
 zed-font-kit 0.14.1-zed：LICENSE-APACHE
@@ -22390,6 +22391,7 @@ windows-sys 0.61.2：license-apache-2.0
 windows-targets 0.52.6：license-apache-2.0
 windows-threading 0.2.1：license-apache-2.0
 windows-version 0.1.7：license-apache-2.0
+windows_aarch64_msvc 0.52.6：license-apache-2.0
 windows_x86_64_msvc 0.52.6：license-apache-2.0
 --------------------------------------------------------------------------------
 
@@ -22613,6 +22615,7 @@ windows-sys 0.61.2：license-mit
 windows-targets 0.52.6：license-mit
 windows-threading 0.2.1：license-mit
 windows-version 0.1.7：license-mit
+windows_aarch64_msvc 0.52.6：license-mit
 windows_x86_64_msvc 0.52.6：license-mit
 --------------------------------------------------------------------------------
 
@@ -22686,7 +22689,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-wry 0.57.2：LICENSE-MIT
+wry 0.57.4：LICENSE-MIT
 --------------------------------------------------------------------------------
 
 MIT License
@@ -22712,7 +22715,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
-wry 0.57.2：LICENSE.spdx
+wry 0.57.4：LICENSE.spdx
 --------------------------------------------------------------------------------
 
 SPDXVersion: SPDX-2.1

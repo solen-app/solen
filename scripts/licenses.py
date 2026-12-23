@@ -445,19 +445,20 @@ Solen 桌面应用静态链接或随带了以下软件：
    pip 按 MIT 授权，许可证随它在包里。
 
 9. QuickJS-NG {QUICKJS_VERSION}（https://github.com/quickjs-ng/quickjs，© Fabrice Bellard、Charlie Gordon、
-   Ben Noordhuis 等），按 MIT 许可证授权；随带的可执行文件取自它的发布，未作修改，供声明了 quickjs 运行时的插件执行
-   JavaScript 脚本。它静态链入的 mimalloc（MIT）、musl（Linux 版，MIT）、mingw-w64 运行时（Windows 版）的许可证全文与
-   QuickJS-NG 的一起见 QuickJS-NG-LICENSES.txt。
+   Ben Noordhuis 等），按 MIT 许可证授权；随带的可执行文件取自它的官方发布（Windows ARM64 由同版本官方源码经 MSVC
+   原生编译），未作修改，供声明了 quickjs 运行时的插件执行 JavaScript 脚本。它静态链入的 mimalloc（MIT）、musl（Linux
+   版，MIT）、mingw-w64 运行时（Windows x64 版）的许可证全文与 QuickJS-NG 的一起见 QuickJS-NG-LICENSES.txt。
 
-10. Microsoft Visual C++ 可再发行运行库（仅 Windows 安装包与便携版随带 `vcruntime140.dll`、`vcruntime140_1.dll` 与
-    `msvcp140.dll`，© Microsoft Corporation），按 Microsoft Visual Studio 可再发行代码条款随应用本地分发，未作修改。
+10. Microsoft Visual C++ 可再发行运行库（仅 Windows x64/ARM64 安装包与便携版随带 `vcruntime140.dll`、
+    `vcruntime140_1.dll` 与 `msvcp140.dll`，© Microsoft Corporation），按 Microsoft Visual Studio 可再发行代码条款
+    随应用本地分发，未作修改。
 
 11. mpv {MPV_VERSION}（https://mpv.io，官方发布见
     https://github.com/mpv-player/mpv/releases/tag/{MPV_RELEASE_TAG}），按 GNU General Public License Version 2
     或更高版本（及部分组件 GNU Lesser General Public License Version 2.1 或更高版本）授权，版权声明与许可证全文见
-    mpv-LICENSES.txt。macOS 与 Windows 安装包/便携版随带上游官方发布的未修改独立可执行子进程，Linux .deb 软件包声明依赖
-    系统发行版提供的 `mpv` 包；Solen 主程序不链接 libmpv，仅通过本机 IPC 协议控制该独立播放子进程。完整对应源码与上游
-    构建清单可从上述官方发布页获取。
+    mpv-LICENSES.txt。macOS 与 Windows（x64/ARM64）安装包/便携版随带上游官方发布的未修改独立可执行子进程，Linux
+    `.deb`/`.rpm` 软件包声明依赖或推荐系统发行版提供的 `mpv` 包；Solen 主程序不链接 libmpv，仅通过本机 IPC 协议控制该
+    独立播放子进程。完整对应源码与上游构建清单可从上述官方发布页获取。
 """
 
 
