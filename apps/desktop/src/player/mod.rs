@@ -125,6 +125,7 @@ pub struct Player {
     runtime_base: PathBuf,
     next_gen: u64,
     active: Option<ActiveSession>,
+    reapers: Vec<std::thread::JoinHandle<()>>,
     last_failure: Option<PlayerStartupFailure>,
     next_failure_seq: u64,
     last_theme: Theme,
@@ -137,10 +138,18 @@ impl Player {
             runtime_base: data_dir.join("player-run"),
             next_gen: 1,
             active: None,
+            reapers: Vec::new(),
             last_failure: None,
             next_failure_seq: 1,
             last_theme: theme,
             last_language: language,
+        }
+    }
+
+    fn retire_session(&mut self, session: ActiveSession) {
+        self.reapers.retain(|h| !h.is_finished());
+        if let Some(handle) = terminate_in_background(session) {
+            self.reapers.push(handle);
         }
     }
 
@@ -231,7 +240,7 @@ impl Player {
                 }
                 // IPC 通道已断但断连事件尚未消费：清理旧会话并重新拉起播放窗
                 if let Some(stale) = self.active.take() {
-                    terminate_in_background(stale);
+                    self.retire_session(stale);
                 }
             } else {
                 // 无缝切流：复用已打开的窗口并通过私有 IPC 替换流地址与标题；通道已断时自动重建
@@ -265,7 +274,7 @@ impl Player {
                     return Ok(None);
                 }
                 if let Some(stale) = self.active.take() {
-                    terminate_in_background(stale);
+                    self.retire_session(stale);
                 }
             }
         }
@@ -530,7 +539,7 @@ impl Player {
             }
             MpvEvent::Closed => {
                 if let Some(session) = self.active.take() {
-                    terminate_in_background(session);
+                    self.retire_session(session);
                 }
                 cx.notify();
                 return false;
@@ -538,7 +547,7 @@ impl Player {
             MpvEvent::StartupFailed(failure) => {
                 let task_id = active.snapshot.task_id;
                 if let Some(session) = self.active.take() {
-                    terminate_in_background(session);
+                    self.retire_session(session);
                 }
                 let seq = self.next_failure_seq;
                 self.next_failure_seq = self.next_failure_seq.wrapping_add(1);
@@ -566,7 +575,7 @@ impl Player {
                 .is_some()
         });
         if exited && let Some(session) = self.active.take() {
-            terminate_in_background(session);
+            self.retire_session(session);
             cx.notify();
         }
     }
@@ -634,7 +643,7 @@ impl Player {
     /// 主动停止播放并关闭播放窗。
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.active.take() {
-            terminate_in_background(session);
+            self.retire_session(session);
             cx.notify();
         }
     }
@@ -664,10 +673,13 @@ impl Player {
         }
     }
 
-    /// 应用退出时同步优雅关闭播放窗并回收子进程（零残留）。
+    /// 应用退出时同步优雅关闭播放窗并回收全部后台回收线程（零残留）。
     pub fn shutdown_blocking(&mut self) {
         if let Some(session) = self.active.take() {
             terminate_and_clean(session);
+        }
+        for handle in self.reapers.drain(..) {
+            let _ = handle.join();
         }
     }
 }
@@ -678,7 +690,7 @@ impl Drop for Player {
     }
 }
 
-fn terminate_in_background(session: ActiveSession) {
+fn terminate_in_background(session: ActiveSession) -> Option<std::thread::JoinHandle<()>> {
     struct FallbackGuard(Option<ActiveSession>);
     impl Drop for FallbackGuard {
         fn drop(&mut self) {
@@ -691,13 +703,14 @@ fn terminate_in_background(session: ActiveSession) {
     let mut guard = FallbackGuard(Some(session));
     // 交互期关闭放到后台线程执行，避免 `kill/wait/join` 或优雅退出等待阻塞 GPUI 主线程；
     // 若系统线程创建失败，由 `FallbackGuard::drop` 同步兜底回收子进程与临时目录。
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("solen-player-reap".to_owned())
         .spawn(move || {
             if let Some(session) = guard.0.take() {
                 terminate_and_clean(session);
             }
-        });
+        })
+        .ok()
 }
 
 fn terminate_and_clean(mut session: ActiveSession) {
