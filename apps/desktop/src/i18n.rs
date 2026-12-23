@@ -16,8 +16,12 @@ pub fn current() -> Language {
 pub struct LocaleChanged;
 impl Global for LocaleChanged {}
 
-pub fn set(language: Language, cx: &mut App) {
+pub fn set_default(language: Language) {
     CURRENT.store(language as u8, Ordering::Relaxed);
+}
+
+pub fn set(language: Language, cx: &mut App) {
+    set_default(language);
     gpui_kit::component::set_locale(match language {
         Language::Hans => "zh-CN",
         Language::Hant => "zh-TW",

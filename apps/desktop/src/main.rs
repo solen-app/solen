@@ -39,10 +39,16 @@ mod web_route;
 mod widgets;
 
 use std::borrow::Cow;
+#[cfg(target_os = "windows")]
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
+#[cfg(any(target_os = "windows", test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
@@ -185,18 +191,50 @@ fn main() {
     if let Some(caller) = native_messaging::detect_invocation(&raw_args) {
         std::process::exit(native_messaging::run_stdio_bridge(caller));
     }
+    i18n::set_default(solen_app::Language::system());
+    // 尽早注册已知的便携版崩溃日志目录（绝不创建目录或认领陌生 data/），确保 GPUI 平台与 DirectX
+    // 初始化阶段发生 panic 时也能落盘到便携 data/crashes/；待完整解析数据目录后会再次更新。
+    #[cfg(target_os = "windows")]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent().and_then(early_portable_crash_dir)
+    {
+        solen_app::set_crash_dir(dir);
+    }
+    // 自动化控制模式（--control-port）或 CI 环境禁止弹出模态系统对话框，避免无人值守测试卡死。
+    let allow_native_dialogs =
+        !raw_args.iter().any(|arg| arg == CONTROL_PORT) && std::env::var_os("CI").is_none();
     // panic 是不变量被破坏：照常打印后中止进程，不让界面带着坏掉的状态继续，也不让任务服务里的任务悄悄消失；存储里
-    // 还标着运行中的任务下次打开时按暂停处理。背景渲染器等 GPU 画完与释放的那一刻除外：wgpu 把设备丢失等外部故障当 panic
-    // 报，渲染器收住后只停掉背景（见 solen_scene::panics_contained）
+    // 还标着运行中的任务下次打开时按暂停处理。背景渲染器等 GPU 初始化、画帧与释放的那一刻除外：wgpu 把设备丢失等外部
+    // 故障当 panic 报，渲染器收住后只停掉背景（见 solen_scene::panics_contained）
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if !solen_scene::panics_contained() {
-            let _logged = solen_app::write_crash_log(env!("CARGO_PKG_VERSION"), info);
-        }
-        report(info);
-        if !solen_scene::panics_contained() {
+            let logged = solen_app::write_crash_log(env!("CARGO_PKG_VERSION"), info);
+            report(info);
+            #[cfg(target_os = "windows")]
+            if allow_native_dialogs {
+                let payload = info
+                    .payload()
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| info.payload().downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown internal error");
+                let title = if STARTUP_COMPLETE.load(Ordering::Acquire) {
+                    tr!(
+                        "Solen 遇到严重错误",
+                        "Solen 遇到嚴重錯誤",
+                        "Solen encountered a fatal error"
+                    )
+                } else {
+                    tr!("Solen 启动失败", "Solen 啟動失敗", "Solen failed to start")
+                };
+                show_windows_fatal_dialog(title, payload, logged.as_deref());
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = (&logged, allow_native_dialogs);
             std::process::abort();
         }
+        report(info);
     }));
     // 程序坞、注销、关机时先问：在 GPUI 设好应用代理之前给它加上询问的方法（回调见 main_window）
     #[cfg(target_os = "macos")]
@@ -206,7 +244,7 @@ fn main() {
     app.on_reopen(main_window::reopen);
     // 拖入程序坞图标或系统协议打开的 URL / 种子文件：统一转交主窗口建单
     app.on_open_urls(main_window::queue_external_urls);
-    app.run(|cx| {
+    app.run(move |cx| {
             gpui_kit::init(cx);
             i18n::set(solen_app::Language::system(), cx);
             cx.text_system()
@@ -224,6 +262,20 @@ fn main() {
             let started = arguments(std::env::args_os().skip(1))
                 .map_err(|reason| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), reason))
                 .and_then(|arguments| {
+                    #[cfg(target_os = "windows")]
+                    if let Ok(exe) = std::env::current_exe()
+                        && let Some(exe_dir) = exe.parent()
+                        && is_windows_zip_preview_dir(exe_dir, &std::env::temp_dir())
+                    {
+                        return Err(Failure::new(
+                            tr!("请先解压后再运行", "請先解壓縮後再執行", "Extract before running"),
+                            tr!(
+                                "检测到 Solen 正从压缩包临时预览目录直接启动，缺少随附运行库与数据目录。请先将压缩包完整解压到独立文件夹，再运行 solen.exe。",
+                                "偵測到 Solen 正從壓縮檔暫存預覽目錄直接啟動，缺少隨附執行庫與資料目錄。請先將壓縮檔完整解壓縮到獨立資料夾，再執行 solen.exe。",
+                                "Solen was launched directly from a temporary archive preview folder without its bundled runtime files. Extract the full ZIP archive to a separate folder first, then run solen.exe."
+                            ),
+                        ));
+                    }
                     let data_dir = resolve_data_dir().map_err(|error| {
                         let detail = if error.kind() == std::io::ErrorKind::InvalidData {
                             tr_format!(
@@ -388,13 +440,26 @@ fn main() {
                             tasks.tell(problem, cx);
                         }
                     });
-                    main_window::show(link, cx)
-                        .expect("任务状态刚装上")
-                        .expect("开不了窗口");
+                    if let Err(error) = main_window::show(link, cx).expect("任务状态刚装上") {
+                        report_fatal_startup(
+                            tr!("启动失败", "啟動失敗", "Startup failed"),
+                            &tr_format!(
+                                "无法创建应用窗口：{error}",
+                                "無法建立應用程式視窗：{error}",
+                                "Could not create the application window. {error}"
+                            ),
+                            allow_native_dialogs,
+                        );
+                        std::process::exit(1);
+                    }
+                    #[cfg(target_os = "windows")]
+                    STARTUP_COMPLETE.store(true, Ordering::Release);
                     disk_access::DiskAccessGuide::consume_relaunch_retry(cx);
                 }
                 Err(failure) => {
                     cx.set_quit_mode(QuitMode::LastWindowClosed);
+                    let title = failure.title.clone();
+                    let detail = failure.detail.clone();
                     let options = WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                             None,
@@ -404,11 +469,161 @@ fn main() {
                         window_min_size: None,
                         ..main_window::options(cx)
                     };
-                    gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| failure))
-                        .expect("开不了窗口");
+                    if let Err(error) =
+                        gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| failure))
+                    {
+                        report_fatal_startup(
+                            &title,
+                            &format!("{detail}\n\n({error})"),
+                            allow_native_dialogs,
+                        );
+                        std::process::exit(1);
+                    }
                 }
             }
         });
+}
+
+/// 仅在已确认归属 Solen 的便携 `data/` 目录旁提前返回 `crashes/` 路径；不创建文件，不触碰陌生目录。
+#[cfg(any(target_os = "windows", test))]
+fn early_portable_crash_dir(exe_dir: &Path) -> Option<PathBuf> {
+    let data = exe_dir.join("data");
+    if data.join(".solen-data").is_file() || data.join("tasks.sqlite").is_file() {
+        Some(data.join("crashes"))
+    } else {
+        None
+    }
+}
+
+/// 判断是否正从 Windows 资源管理器的 `.zip` 临时预览目录（`%TEMP%\Temp<数字>_*.zip`）直接运行单文件：
+/// 此类目录未解压随附的 `data/`、`.solen-managed-by` 与播放内核。
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_zip_preview_dir(exe_dir: &Path, temp_dir: &Path) -> bool {
+    if exe_dir.join("data").exists() || exe_dir.join(solen_app::MANAGED_BY_FILE).exists() {
+        return false;
+    }
+    let exe_norm = std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
+    let temp_norm = std::fs::canonicalize(temp_dir).unwrap_or_else(|_| temp_dir.to_path_buf());
+    let exe_parts = normalized_path_components(&exe_norm);
+    let temp_parts = normalized_path_components(&temp_norm);
+    if temp_parts.is_empty() || exe_parts.len() <= temp_parts.len() {
+        return false;
+    }
+    if !exe_parts
+        .iter()
+        .zip(&temp_parts)
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return false;
+    }
+    exe_parts[temp_parts.len()..].iter().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("temp") else {
+            return false;
+        };
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with('_') && lower.ends_with(".zip")
+    })
+}
+
+/// 剥离 Windows verbatim 前缀（`\\?\`）并按路径分隔符拆段，消除单边 `canonicalize` 成功与大小写差异。
+#[cfg(any(target_os = "windows", test))]
+fn normalized_path_components(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .unwrap_or(&raw);
+    trimmed
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 主窗口是否已成功打开（用于区分致命错误弹窗标题是「启动失败」还是运行期「严重错误」）。
+#[cfg(target_os = "windows")]
+static STARTUP_COMPLETE: AtomicBool = AtomicBool::new(false);
+
+/// 防止多线程同时触发致命崩溃时连续弹出多个系统对话框，或后到线程抢先 `abort()` 销毁正在显示的对话框。
+#[cfg(target_os = "windows")]
+static FATAL_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static IN_FATAL_DIALOG: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_fatal_dialog(title: &str, detail: &str, log_path: Option<&Path>) {
+    // 同一线程弹窗期间重入时直接返回，避免自死锁；其他并发崩溃线程在此驻留，等待首个弹窗线程在用户确认后统一结束进程。
+    if IN_FATAL_DIALOG.get() {
+        return;
+    }
+    if FATAL_DIALOG_SHOWN.swap(true, Ordering::AcqRel) {
+        loop {
+            std::thread::park();
+        }
+    }
+    IN_FATAL_DIALOG.set(true);
+    let body = format_fatal_dialog_message(detail, log_path);
+    solen_webview::show_error_dialog(title, &body);
+}
+
+/// 组装面向用户的致命错误弹窗正文（对敏感片段脱敏，识别图形/DirectX 故障并附带排查指引与日志路径）。
+#[cfg(any(target_os = "windows", test))]
+fn format_fatal_dialog_message(detail: &str, log_path: Option<&Path>) -> String {
+    let safe_detail = solen_app::redact::redact_text(detail);
+    let lower = safe_detail.to_ascii_lowercase();
+    let graphics_hint = [
+        "directx",
+        "directwrite",
+        "directcomposition",
+        "direct manipulation",
+        "d3d11",
+        "dxgi",
+        "swap chain",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+
+    let mut lines = vec![safe_detail];
+    if graphics_hint {
+        lines.push(
+            tr!(
+                "提示：请确认系统为 Windows 10 1809 及以上版本并更新显卡驱动；若在远程桌面或老旧显卡环境下仍无法打开，可尝试设置环境变量 GPUI_DISABLE_DIRECT_COMPOSITION=1 后重试。",
+                "提示：請確認系統為 Windows 10 1809 及以上版本並更新顯示卡驅動；若在遠端桌面或老舊顯示卡環境下仍無法開啟，可嘗試設定環境變數 GPUI_DISABLE_DIRECT_COMPOSITION=1 後重試。",
+                "Tip: Ensure Windows 10 1809 or newer with up-to-date graphics drivers. On remote desktop or older GPUs, try setting GPUI_DISABLE_DIRECT_COMPOSITION=1 and relaunching."
+            )
+            .to_owned(),
+        );
+    }
+    if let Some(path) = log_path {
+        lines.push(tr_format!(
+            "错误日志：{}",
+            "錯誤日誌：{}",
+            "Crash log: {}",
+            path.display()
+        ));
+    }
+    lines.join("\n\n")
+}
+
+/// 当界面窗口（含启动失败窗口自身）无法打开时，将错误落盘、输出到 stderr，并在 Windows 交互桌面弹出原生提示框。
+fn report_fatal_startup(title: &str, detail: &str, allow_native_dialogs: bool) {
+    let logged = solen_app::write_startup_error_log(env!("CARGO_PKG_VERSION"), title, detail);
+    let safe_detail = solen_app::redact::redact_text(detail);
+    if let Some(path) = &logged {
+        eprintln!("{title}: {safe_detail} (log: {})", path.display());
+    } else {
+        eprintln!("{title}: {safe_detail}");
+    }
+    #[cfg(target_os = "windows")]
+    if allow_native_dialogs {
+        show_windows_fatal_dialog(title, detail, logged.as_deref());
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = allow_native_dialogs;
 }
 
 /// 启动失败时的窗口：一句标题与原因。
@@ -507,5 +722,75 @@ mod tests {
         assert_eq!(read(&[]), Ok(Arguments::default()));
         assert!(read(&["--control-port"]).is_err());
         assert!(read(&["--control-port", "65536"]).is_err());
+    }
+
+    #[test]
+    fn early_portable_crash_dir_only_uses_known_solen_data() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(early_portable_crash_dir(dir.path()), None);
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        // 空目录或陌生文件目录不提前认领，避免在校验前污染目录
+        assert_eq!(early_portable_crash_dir(dir.path()), None);
+        std::fs::write(data.join("other.txt"), b"x").unwrap();
+        assert_eq!(early_portable_crash_dir(dir.path()), None);
+        // 已有 .solen-data 标记或 tasks.sqlite 时立即指向 data/crashes
+        std::fs::write(data.join(".solen-data"), b"").unwrap();
+        assert_eq!(
+            early_portable_crash_dir(dir.path()),
+            Some(data.join("crashes"))
+        );
+    }
+
+    #[test]
+    fn windows_zip_preview_dir_detection_matches_only_unextracted_explorer_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let preview = temp.path().join("Temp1_solen_0.7.8_x64.zip");
+        std::fs::create_dir_all(&preview).unwrap();
+        assert!(is_windows_zip_preview_dir(&preview, temp.path()));
+
+        let nested = preview.join("solen");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(is_windows_zip_preview_dir(&nested, temp.path()));
+
+        // 已完整解压（含 data/ 或 .solen-managed-by）不应拦截
+        let extracted_in_temp = temp.path().join("Temp2_solen_0.7.8_x64.zip");
+        std::fs::create_dir_all(extracted_in_temp.join("data")).unwrap();
+        assert!(!is_windows_zip_preview_dir(&extracted_in_temp, temp.path()));
+
+        // 普通临时测试目录不应误报
+        let normal_temp = temp.path().join("solen-audit-078");
+        std::fs::create_dir_all(&normal_temp).unwrap();
+        assert!(!is_windows_zip_preview_dir(&normal_temp, temp.path()));
+
+        // 不在 temp 目录下的任意路径不应误报
+        let outside = tempfile::tempdir().unwrap();
+        let outside_named = outside.path().join("Temp1_solen_0.7.8_x64.zip");
+        std::fs::create_dir_all(&outside_named).unwrap();
+        assert!(!is_windows_zip_preview_dir(&outside_named, temp.path()));
+
+        // Windows verbatim `\\?\` 前缀与盘符/目录大小写差异仍应准确识别
+        assert!(is_windows_zip_preview_dir(
+            Path::new(r"\\?\C:\Users\Alice\AppData\Local\Temp\Temp3_Solen_0.7.8_x64.ZIP"),
+            Path::new(r"c:\users\alice\appdata\local\temp"),
+        ));
+    }
+
+    #[test]
+    fn fatal_dialog_message_adds_graphics_hint_and_redacts_secrets() {
+        let log = PathBuf::from("/tmp/solen-crash-1.log");
+        let msg = format_fatal_dialog_message(
+            "failed to initialize DirectX: token=secret123",
+            Some(&log),
+        );
+        assert!(!msg.contains("secret123"), "{msg}");
+        assert!(msg.contains("GPUI_DISABLE_DIRECT_COMPOSITION=1"), "{msg}");
+        assert!(msg.contains("/tmp/solen-crash-1.log"), "{msg}");
+
+        let plain = format_fatal_dialog_message("some other failure", None);
+        assert!(
+            !plain.contains("GPUI_DISABLE_DIRECT_COMPOSITION"),
+            "{plain}"
+        );
     }
 }

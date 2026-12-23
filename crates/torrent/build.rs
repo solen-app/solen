@@ -37,6 +37,9 @@ fn main() {
         // C++ 异常：cc 默认不开，Boost 随之定义 BOOST_NO_EXCEPTIONS，libtorrent 就不声明会抛异常的那些重载
         // （add_torrent(params) 等）；cxx 的 Result 也靠异常把错误交回 Rust
         build.flag("/EHsc");
+        // 与 third_party/libtorrent/build.sh 保持一致：禁用 VS 2022 17.10+ 的 constexpr std::mutex 构造函数，
+        // 避免落回旧版系统 msvcp140.dll（< 14.40）时在 _Mtx_lock 触发空指针崩溃（0xC0000005）。
+        build.define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None);
     }
     for define in property(&cmake, "INTERFACE_COMPILE_DEFINITIONS") {
         if debug_only(&define) {

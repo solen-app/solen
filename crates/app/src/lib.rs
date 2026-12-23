@@ -69,7 +69,7 @@ pub use checksum::{
     ChecksumAlgorithm, ChecksumMatch, ChecksumMode, Checksums, compare as compare_checksum,
     compute as compute_checksum, parse_expected as parse_expected_checksum, sha256_hex,
 };
-pub use crash::{set_crash_dir, write_crash_log};
+pub use crash::{set_crash_dir, write_crash_log, write_startup_error_log};
 pub use data_dir::{DataDir, clear_relaunch_retry, take_relaunch_retry, write_relaunch_retry};
 pub use diagnosis::{Check, CheckItem, CheckLevel};
 pub use diagnostics::{
