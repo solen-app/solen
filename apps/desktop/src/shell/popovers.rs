@@ -1501,6 +1501,20 @@ impl Shell {
                     })),
                 )
             })
+            .when(summary.redownloadable > 0, |card| {
+                card.child(
+                    Button::new(
+                        "multi-more-redownload",
+                        tr!("重新下载", "重新下載", "Redownload"),
+                        Kind::Text,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.multi_redownload(window, cx);
+                        this.close_popover(cx);
+                    })),
+                )
+            })
             .when(summary.queued > 0, |card| {
                 card.child(
                     Button::new(

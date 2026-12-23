@@ -811,6 +811,8 @@ struct Shared {
     running: Mutex<HashMap<TaskId, Running>>,
     /// 正在放弃的任务：放弃做完（成功或失败）之前不能继续或移除
     discarding: Mutex<HashSet<TaskId>>,
+    /// 正在执行通用「重新下载」流程的任务集合（覆盖全流程含 Done 非 BT 分支，防并发重复建单）
+    pub(super) redownloading: Mutex<HashSet<TaskId>>,
     /// 停下了、但状态没能写进存储的任务：下一次写存储时补写
     unsaved: Mutex<HashMap<TaskId, Ending>>,
     /// 完成后算出但没能写进存储的校验值：下一次写存储时补写，读取时叠加返回
@@ -1100,6 +1102,7 @@ impl Service {
             closed: AtomicBool::new(false),
             running: Mutex::new(HashMap::new()),
             discarding: Mutex::new(HashSet::new()),
+            redownloading: Mutex::new(HashSet::new()),
             unsaved: Mutex::new(HashMap::new()),
             unsaved_checksums: Mutex::new(HashMap::new()),
             tracker: TaskTracker::new(),
@@ -4771,6 +4774,83 @@ impl Shared {
         self.forget_inner(id, false)
     }
 
+    /// 通用重下前安全放弃已停止的未完成任务（`Failed`/`Paused`）：与 [`Handle::discard`] 共享同一套 `discarding` 锁与清理路径。
+    pub(super) async fn discard_stopped_for_redownload(
+        self: &Arc<Self>,
+        id: TaskId,
+    ) -> Result<(), Error> {
+        self.stream.revoke_task(id);
+        let guard = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if lock(&self.running).contains_key(&id) {
+                return Err(Error::Running(id));
+            }
+            let task = self.task_in(&mut store, id)?;
+            if !matches!(task.status, Status::Failed(_) | Status::Paused) {
+                return Err(Error::InvalidInput(format!("{id}状态已变化，无法重新下载")));
+            }
+            if !lock(&self.discarding).insert(id) {
+                return Err(Error::Discarding(id));
+            }
+            self.events.send(Event::Discarding { id });
+            DiscardGuard {
+                id,
+                shared: Arc::clone(self),
+            }
+        };
+        let discarding = run_discard(id, self, None);
+        let result = tokio::time::timeout(DISCARD_TIMEOUT, discarding)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::TimedOut {
+                    action: crate::TimeoutAction::Discard(id),
+                    after: DISCARD_TIMEOUT,
+                })
+            });
+        let _store = lock(&self.store);
+        drop(guard);
+        self.events.send(Event::Discarded {
+            id,
+            result: result.as_ref().cloned().map_err(ToString::to_string),
+        });
+        result.map(|_| ())
+    }
+
+    /// 通用重下前移除已完成任务记录（仅删库与 `.parts`，绝不触碰磁盘上的成品文件）。
+    pub(super) async fn forget_done_for_redownload(
+        self: &Arc<Self>,
+        id: TaskId,
+    ) -> Result<(), Error> {
+        self.stream.revoke_task(id);
+        let _guard = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if lock(&self.running).contains_key(&id) {
+                return Err(Error::Running(id));
+            }
+            let task = self.task_in(&mut store, id)?;
+            if task.status != Status::Done {
+                return Err(Error::InvalidInput(format!("{id}状态已变化，无法重新下载")));
+            }
+            if !lock(&self.discarding).insert(id) {
+                return Err(Error::Discarding(id));
+            }
+            DiscardGuard {
+                id,
+                shared: Arc::clone(self),
+            }
+        };
+        if let Some(mut ended) = self.stop_seeding(id)? {
+            let _ended = ended.wait_for(|done| *done).await;
+        }
+        self.forget_inner(id, true)
+    }
+
     fn forget_inner(&self, id: TaskId, allow_discarding: bool) -> Result<(), Error> {
         let mut store = lock(&self.store);
         let discarding_snapshot = lock(&self.discarding).clone();
@@ -4934,7 +5014,7 @@ impl Shared {
             };
             let ask_duplicate = !draft.overwrite
                 && !draft.auto_number
-                && on_duplicate == crate::DuplicatePolicy::Ask;
+                && (draft.ask_duplicate || on_duplicate == crate::DuplicatePolicy::Ask);
             let (folder, base) = (folder.clone(), base.clone());
             let (title, work_dir, resume, kind, renamed_from) = match &draft.kind {
                 DraftKind::Hls {

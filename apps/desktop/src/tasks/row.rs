@@ -117,6 +117,8 @@ pub struct Row {
     pub resuming: bool,
     /// 正在后台核对替换的新下载来源：操作都不可用
     pub replacing_source: bool,
+    /// 正在后台准备重新下载（放弃旧任务或建新单）：操作都不可用
+    pub redownloading: bool,
     /// 换源身份核对未通过时的差异快照；换源通过、放弃未确认或重新开始运行时清掉
     pub unconfirmed_source: Option<solen_app::UnconfirmedSource>,
     /// 正在放弃（不论由谁放弃）：操作都不可用
@@ -190,6 +192,7 @@ impl Row {
             file_name,
             resuming: false,
             replacing_source: false,
+            redownloading: false,
             unconfirmed_source: None,
             discarding: false,
             forgetting: false,
@@ -246,9 +249,13 @@ impl Row {
             )
     }
 
-    /// 能不能操作：正在继续、换源核对、放弃或从列表移除时不能。
+    /// 能不能操作：正在继续、换源核对、重新下载、放弃或从列表移除时不能。
     pub fn idle(&self) -> bool {
-        !self.resuming && !self.replacing_source && !self.discarding && !self.forgetting
+        !self.resuming
+            && !self.replacing_source
+            && !self.redownloading
+            && !self.discarding
+            && !self.forgetting
     }
 
     /// 圆盘大字已给出大小时，说明行只需标明输出类型、分辨率和大小的统计范围。
