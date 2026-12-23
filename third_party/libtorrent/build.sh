@@ -4,18 +4,18 @@
 #   装过的目录。
 # - 工作目录放源码包与解开的源码，默认 third_party/libtorrent/build；源码包已在其中且核对一致时不再下载，解开的源码
 #   每次删掉重解。
-# 支持 macOS（arm64、x86_64）、Linux（x86_64、aarch64）与 Windows（x86_64），编出本机架构的库。Windows：在已加载 MSVC
-# 环境的 MSYS2 bash 中运行，OpenSSL 的配置要 Windows 原生的 perl（Strawberry Perl），产物为 MSVC 静态库（*.lib）。
+# 支持 macOS（arm64、x86_64）、Linux（x86_64、aarch64）与 Windows（x86_64、aarch64），编出本机架构的库。Windows：在已加载
+# MSVC 环境的 MSYS2 bash 中运行，OpenSSL 的配置要 Windows 原生的 perl（Strawberry Perl），产物为 MSVC 静态库（*.lib）。
 # 只用这里下载的 Boost 与 OpenSSL：会让编译器或 CMake 找到别处的头文件与库的环境变量先清掉，配置完核对 CMake 找到的
 # 路径。
 set -euo pipefail
 
-LIBTORRENT=2.1.2
+LIBTORRENT=2.1.3
 OPENSSL=3.5.9
 BOOST=1.92.0
 # 各源码包的 SHA-256：libtorrent 与 Boost 取自 GitHub 发布页给出的摘要（Boost 另与发布的 .txt 核对），OpenSSL 与发布的
 # .sha256 文件核对
-LIBTORRENT_SHA256=3362546d9cd71b9e49ee6cac7d3f1f914ce9cdb217c86b63d5b22cbed0334dbc
+LIBTORRENT_SHA256=de05681acc564651211b4351af7d633a7a225587f0604611d657729dec299ae6
 OPENSSL_SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
 BOOST_SHA256=ea7b982002cc9dfbe59b0b217b206f470dc75f3de0bb2973d844118934d82411
 
@@ -34,6 +34,13 @@ case "$(uname -s)" in
   *) echo "不支持的平台: $(uname -s)" >&2; exit 1 ;;
 esac
 ARCH=$(uname -m)
+# Windows 上 MSYS2 bash 自身可能是 x64 模拟进程（uname -m 报 x86_64），优先以 MSVC 目标架构环境变量为准。
+if [[ $PLATFORM == windows ]]; then
+  case "${VSCMD_ARG_TGT_ARCH:-${PROCESSOR_ARCHITECTURE:-$ARCH}}" in
+    arm64 | ARM64 | aarch64) ARCH=aarch64 ;;
+    x64 | AMD64 | x86_64) ARCH=x86_64 ;;
+  esac
+fi
 
 # 编译器与 CMake 会从这些变量里找头文件与库：系统里另装的 Boost、OpenSSL（Homebrew、发行版的包）混进来时编译与链接
 # 都不报错，类型布局对不上，运行时才出错。只用这里下载的
@@ -107,6 +114,7 @@ case "$PLATFORM-$ARCH" in
   linux-aarch64) openssl_target=linux-aarch64 ;;
   # 汇编要另装 NASM，不用
   windows-x86_64) openssl_target=VC-WIN64A; openssl_flags+=(no-asm) ;;
+  windows-aarch64) openssl_target=VC-WIN64-ARM; openssl_flags+=(no-asm) ;;
   *) echo "不支持的平台与架构: $PLATFORM $ARCH" >&2; exit 1 ;;
 esac
 if [[ $PLATFORM == windows && "$(perl -e 'print $^O')" != MSWin32 ]]; then

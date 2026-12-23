@@ -55,6 +55,7 @@ pub enum ManagedBy {
     Homebrew,
     Deb,
     Rpm,
+    Flatpak,
     Unknown,
     Other(String),
 }
@@ -82,6 +83,7 @@ impl ManagedBy {
             "homebrew" | "brew" => ManagedBy::Homebrew,
             "deb" | "apt" => ManagedBy::Deb,
             "rpm" | "dnf" => ManagedBy::Rpm,
+            "flatpak" => ManagedBy::Flatpak,
             _ => ManagedBy::Other(cleaned.to_owned()),
         })
     }
@@ -94,6 +96,7 @@ impl ManagedBy {
             ManagedBy::Homebrew => "homebrew",
             ManagedBy::Deb => "deb",
             ManagedBy::Rpm => "rpm",
+            ManagedBy::Flatpak => "flatpak",
             ManagedBy::Unknown => "unknown",
             ManagedBy::Other(name) => name.as_str(),
         }
@@ -107,6 +110,7 @@ impl ManagedBy {
             ManagedBy::Homebrew => "Homebrew",
             ManagedBy::Deb => ".deb 软件包",
             ManagedBy::Rpm => ".rpm 软件包",
+            ManagedBy::Flatpak => "Flatpak",
             ManagedBy::Unknown => "外部包管理器",
             ManagedBy::Other(name) => name.as_str(),
         }
@@ -117,6 +121,7 @@ impl ManagedBy {
         match self {
             ManagedBy::Scoop => Some("scoop update solen"),
             ManagedBy::Homebrew => Some("brew upgrade --cask solen"),
+            ManagedBy::Flatpak => Some("flatpak update org.solenapp.Solen"),
             ManagedBy::Portable
             | ManagedBy::Deb
             | ManagedBy::Rpm
@@ -143,6 +148,9 @@ impl ManagedBy {
             ManagedBy::Rpm => {
                 "由系统 .rpm 软件包安装，请下载新版软件包或通过系统包管理器升级".to_owned()
             }
+            ManagedBy::Flatpak => {
+                "由 Flatpak 安装，请运行 flatpak update org.solenapp.Solen 或安装新版 .flatpak 包升级".to_owned()
+            }
             ManagedBy::Unknown => "请通过安装来源更新".to_owned(),
             ManagedBy::Other(name) => {
                 format!("由 {name} 管理安装与升级，请通过该渠道更新（已禁用应用内覆盖安装）")
@@ -151,10 +159,27 @@ impl ManagedBy {
     }
 }
 
-/// 检查当前可执行文件所在目录是否带有 [`.solen-managed-by`](MANAGED_BY_FILE) 标记。
+/// 检查当前可执行文件所在目录是否带有 [`.solen-managed-by`](MANAGED_BY_FILE) 标记，
+/// 或在 Linux Flatpak 沙盒（`/.flatpak-info`）内运行。
 pub fn detect_managed_by() -> Option<ManagedBy> {
+    if cfg!(target_os = "linux") && Path::new("/.flatpak-info").is_file() {
+        return Some(ManagedBy::Flatpak);
+    }
     let exe = std::env::current_exe().ok()?;
-    detect_managed_by_in(exe.parent())
+    detect_managed_by_for_exe(&exe)
+}
+
+/// 按可执行文件路径查找 `.solen-managed-by` 标记（Linux 支持 `/usr/bin/solen` 对应的 `../lib/solen/.solen-managed-by`）。
+pub fn detect_managed_by_for_exe(exe: &Path) -> Option<ManagedBy> {
+    if let Some(found) = detect_managed_by_in(exe.parent()) {
+        return Some(found);
+    }
+    if cfg!(target_os = "linux")
+        && let (Some(dir), Some(name)) = (exe.parent(), exe.file_name())
+    {
+        return detect_managed_by_in(Some(&dir.join("../lib").join(name)));
+    }
+    None
 }
 
 /// 判断 `dir` 是否为 macOS `.app/Contents/MacOS` 目录结构。
@@ -340,26 +365,38 @@ pub struct Package {
     pub size: u64,
 }
 
-/// 本平台的安装包的文件名在版本号前后的部分（macOS `.dmg` 为 cargo-packager 的 `product-name`，Windows 为 Inno Setup
-/// 产出的 `solen_<版本>_x64-setup.exe`）；None 为本平台不能自动装。
+/// 按目标平台与架构返回可自动安装的官方安装包文件名前后缀（macOS `.dmg` 为 cargo-packager 的 `product-name`，
+/// Windows 为 Inno Setup 产出的 `solen_<版本>_<x64|arm64>-setup.exe`）；Linux 系统包由外部包管理器或下载页安装，返回 `None`。
+pub(crate) const fn package_shape_for(
+    os: &str,
+    arch: &str,
+) -> Option<(&'static str, &'static str)> {
+    match (os.as_bytes(), arch.as_bytes()) {
+        (b"macos", b"aarch64") => Some(("Solen_", "_aarch64.dmg")),
+        (b"windows", b"x86_64") => Some(("solen_", "_x64-setup.exe")),
+        (b"windows", b"aarch64") => Some(("solen_", "_arm64-setup.exe")),
+        _ => None,
+    }
+}
+
+/// 本平台的安装包的文件名在版本号前后的部分；None 为本平台不能自动装。
 const PACKAGE_SHAPE: Option<(&str, &str)> =
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some(("Solen_", "_aarch64.dmg"))
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some(("solen_", "_x64-setup.exe"))
-    } else {
-        None
-    };
+    package_shape_for(std::env::consts::OS, std::env::consts::ARCH);
+
+/// 按目标平台与架构返回官网 `release.json` / 实时广播帧 `files` 映射中的键名；不支持自动更新的平台为 None。
+/// 当官网快照尚未包含某架构键（如 `windows-arm64`）时，解析失败会自动回退至 GitHub Releases API 精确匹配安装包。
+pub(crate) const fn package_platform_key_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os.as_bytes(), arch.as_bytes()) {
+        (b"macos", b"aarch64") => Some("macos"),
+        (b"windows", b"x86_64") => Some("windows"),
+        (b"windows", b"aarch64") => Some("windows-arm64"),
+        _ => None,
+    }
+}
 
 /// 本平台在官网 `release.json` / 实时广播帧 `files` 映射中的键名；不支持自动更新的平台为 None。
 const PACKAGE_PLATFORM_KEY: Option<&str> =
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("macos")
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some("windows")
-    } else {
-        None
-    };
+    package_platform_key_for(std::env::consts::OS, std::env::consts::ARCH);
 
 /// 官网 `release.json` 及 `wss://solenapp.org/updates/live` 广播帧结构。
 #[derive(Deserialize)]
@@ -1255,9 +1292,11 @@ mod tests {
                 "Solen_0.3.0_aarch64.dmg",
                 "Solen_0.3.0_aarch64.dmg.minisig",
                 "solen_0.3.0_x64-setup.exe",
+                "solen_0.3.0_arm64-setup.exe",
+                "solen_0.3.0_arm64-setup.exe.minisig",
             ],
         );
-        let release = release_of(&body, current, Some(("Solen_", "_aarch64.dmg")), None)
+        let release = release_of(&body, current, package_shape_for("macos", "aarch64"), None)
             .unwrap()
             .unwrap();
         assert_eq!(release.version.to_string(), "0.3.0");
@@ -1267,9 +1306,33 @@ mod tests {
             package.signature.as_str(),
             "https://example.test/Solen_0.3.0_aarch64.dmg.minisig"
         );
+        // Windows ARM64 精确匹配 arm64-setup.exe 与其 .minisig
+        let win_arm64 = release_of(
+            &body,
+            current,
+            package_shape_for("windows", "aarch64"),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .package
+        .unwrap();
+        assert_eq!(win_arm64.name, "solen_0.3.0_arm64-setup.exe");
+        assert_eq!(
+            win_arm64.signature.as_str(),
+            "https://example.test/solen_0.3.0_arm64-setup.exe.minisig"
+        );
+        assert_eq!(
+            package_platform_key_for("windows", "aarch64"),
+            Some("windows-arm64")
+        );
+        // Linux x86_64 与 aarch64 均交由下载页/系统包管理器
+        assert_eq!(package_shape_for("linux", "x86_64"), None);
+        assert_eq!(package_shape_for("linux", "aarch64"), None);
+        assert_eq!(package_platform_key_for("linux", "aarch64"), None);
         // 没有签名的安装包不用
         let missing =
-            release_of(&body, current, Some(("solen_", "_x64-setup.exe")), None).unwrap_err();
+            release_of(&body, current, package_shape_for("windows", "x86_64"), None).unwrap_err();
         assert!(
             missing
                 .to_string()
@@ -1451,6 +1514,11 @@ mod tests {
         assert_eq!(ManagedBy::parse("brew"), Some(ManagedBy::Homebrew));
         assert_eq!(ManagedBy::parse("deb"), Some(ManagedBy::Deb));
         assert_eq!(ManagedBy::parse("rpm"), Some(ManagedBy::Rpm));
+        assert_eq!(ManagedBy::parse("flatpak"), Some(ManagedBy::Flatpak));
+        assert_eq!(
+            ManagedBy::Flatpak.upgrade_command(),
+            Some("flatpak update org.solenapp.Solen")
+        );
         assert_eq!(
             ManagedBy::parse("Nix"),
             Some(ManagedBy::Other("Nix".to_owned()))

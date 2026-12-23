@@ -7,8 +7,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// 应用发布的平台（与 scripts/runtime.py 的 TARGETS 一致）。
-const RELEASED: [&str; 3] = [
+const RELEASED: [&str; 5] = [
     "aarch64-apple-darwin",
+    "aarch64-pc-windows-msvc",
+    "aarch64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
     "x86_64-unknown-linux-gnu",
 ];

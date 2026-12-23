@@ -271,8 +271,6 @@ impl Shell {
                     }
                 }),
             )
-            .tab_index(0)
-            .focus_visible(|style| style.border_color(theme::accent()))
         };
         Some(
             div()

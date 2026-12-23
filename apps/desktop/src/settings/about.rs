@@ -697,6 +697,7 @@ fn source_name(managed: &solen_app::ManagedBy) -> &str {
         ManagedBy::Portable => tr!("便携版", "可攜版", "Portable"),
         ManagedBy::Deb => tr!(".deb 软件包", ".deb 套件", ".deb package"),
         ManagedBy::Rpm => tr!(".rpm 软件包", ".rpm 套件", ".rpm package"),
+        ManagedBy::Flatpak => "Flatpak",
         ManagedBy::Unknown => tr!(
             "外部包管理器",
             "外部套件管理員",

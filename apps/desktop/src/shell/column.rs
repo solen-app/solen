@@ -4,8 +4,9 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, div, px,
+    AnyElement, Context, Div, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, div,
+    px,
 };
 
 use super::list::KindFilter;
@@ -16,7 +17,13 @@ use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size};
 
 impl Shell {
     /// 列表一栏，宽 `width`。
-    pub(super) fn render_column(&self, width: f32, single: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn render_column(
+        &self,
+        width: f32,
+        single: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let tasks = self.tasks.read(cx);
         let has_tasks = !tasks.rows().is_empty() || !tasks.batches().is_empty();
         div()
@@ -29,7 +36,9 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .when(has_tasks, |col| col.child(self.render_tools(single, cx)))
+            .when(has_tasks, |col| {
+                col.child(self.render_tools(single, window, cx))
+            })
             // 撑满一栏剩下的高
             .child(
                 self.list
@@ -39,7 +48,7 @@ impl Shell {
     }
 
     /// 粘贴栏下方的工具行（高 32）：搜索框 + 结果数/多选计数 + 类型筛选按钮（2.2、2.11）。
-    fn render_tools(&self, single: bool, cx: &Context<Self>) -> Div {
+    fn render_tools(&self, single: bool, window: &Window, cx: &Context<Self>) -> Div {
         let list = self.list.read(cx);
         let multi_count = if list.is_multi() {
             list.multi_selected().len()
@@ -86,12 +95,25 @@ impl Shell {
                                 .px(px(4.))
                                 .py(px(1.))
                                 .rounded(px(4.))
+                                .border_1()
+                                .border_color(gpui_kit::transparent_black())
                                 .text_size(px(11.5))
                                 .text_color(theme::ink_3())
                                 .cursor_pointer()
+                                .tab_index(0)
+                                .focus_visible(widgets::focus_ring_style)
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default();
+                                })
                                 .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.clear_search(window, cx);
+                                }))
+                                .on_key_down(cx.listener(|this, event, window, cx| {
+                                    if widgets::is_keyboard_activate(event) {
+                                        cx.stop_propagation();
+                                        this.clear_search(window, cx);
+                                    }
                                 }))
                                 .child("×"),
                         )
@@ -128,9 +150,18 @@ impl Shell {
                 theme::ink_2()
             })
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_popover(Popover::KindFilter, cx);
+            }))
+            .on_key_down(cx.listener(|this, event, _, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_popover(Popover::KindFilter, cx);
+                }
             }))
             .when(single && !filter_active, |el| {
                 el.child(Icon::new(gpui_kit::assets::IconName::ListFilter).size(px(14.)))
@@ -139,6 +170,11 @@ impl Shell {
                 el.child(format!("{} ▾", kind_filter.label()))
             });
 
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         div()
             .h(px(32.))
             .flex()
@@ -156,8 +192,12 @@ impl Shell {
                     .gap(px(8.))
                     .rounded(px(CONTROL_RADIUS))
                     .bg(theme::sunken())
-                    .border_1()
-                    .border_color(theme::rule())
+                    .when(search_focused, |d| {
+                        d.border_2().border_color(theme::focus_ring())
+                    })
+                    .when(!search_focused, |d| {
+                        d.border_1().border_color(theme::rule())
+                    })
                     .child(
                         Icon::new(IconName::Search)
                             .size(px(13.))
@@ -201,6 +241,9 @@ impl Shell {
                             theme::ink_2()
                         })
                         .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.focus.focus(window, cx);
@@ -212,6 +255,20 @@ impl Shell {
                                 }
                             });
                             cx.notify();
+                        }))
+                        .on_key_down(cx.listener(|this, event, window, cx| {
+                            if widgets::is_keyboard_activate(event) {
+                                cx.stop_propagation();
+                                this.focus.focus(window, cx);
+                                this.list.update(cx, |list, cx| {
+                                    if list.is_multi() {
+                                        list.clear_multi(cx)
+                                    } else {
+                                        list.select_all_visible(cx)
+                                    }
+                                });
+                                cx.notify();
+                            }
                         }))
                         .child(if selecting {
                             tr!("取消", "取消", "Cancel")
@@ -248,9 +305,18 @@ impl Shell {
                         theme::ink_2()
                     })
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.list.update(cx, |list, cx| list.toggle_compact(cx));
+                    }))
+                    .on_key_down(cx.listener(|this, event, _, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.list.update(cx, |list, cx| list.toggle_compact(cx));
+                        }
                     }))
                     .child(if compact {
                         tr!("标准", "標準", "Roomy")

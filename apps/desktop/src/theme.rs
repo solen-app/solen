@@ -156,6 +156,12 @@ pub fn core() -> Hsla {
     color(palette().core)
 }
 
+/// 键盘焦点环颜色（仅在键盘 `Tab`/`Shift+Tab` 导航时由 `focus_visible` 显示）：
+/// 复用单一光源最亮色 [`fn@core`]，在日蚀/血月深底与实底主按钮上均具备高对比度且不引入外发光。
+pub fn focus_ring() -> Hsla {
+    core()
+}
+
 /// 警告色：重试、失败、等用户处理；血月下为琥珀黄，与火红的主色分开
 pub fn warn() -> Hsla {
     color(palette().warn)
@@ -174,4 +180,49 @@ pub fn live() -> Hsla {
 /// `color` 换成透明度 `alpha`（0 到 1）。
 pub fn alpha(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let to_linear = |channel: u8| {
+            let s = f64::from(channel) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let r = to_linear(((hex >> 16) & 0xFF) as u8);
+        let g = to_linear(((hex >> 8) & 0xFF) as u8);
+        let b = to_linear((hex & 0xFF) as u8);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn focus_ring_meets_high_contrast_in_both_themes() {
+        for (name, palette) in [("eclipse", &ECLIPSE), ("blood_moon", &BLOOD_MOON)] {
+            let against_bg = contrast_ratio(palette.core, palette.bg);
+            let against_moon = contrast_ratio(palette.core, palette.moon);
+            assert!(
+                against_bg >= 12.0,
+                "{name} 焦点环对主背景对比度过低：{against_bg:.2}"
+            );
+            assert!(
+                against_moon >= 12.0,
+                "{name} 焦点环对暗月盘底对比度过低：{against_moon:.2}"
+            );
+            // 与实底主按钮色值显著分离，避免焦点环融入按钮边框
+            assert_ne!(palette.core, palette.accent, "{name} 焦点环不得与主色相同");
+        }
+    }
 }

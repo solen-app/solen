@@ -551,6 +551,8 @@ impl PluginsView {
 
         let click_id = id;
         let click_repo = item.repository.map(str::to_owned);
+        let key_id = click_id.clone();
+        let key_repo = click_repo.clone();
         let row = div()
             .id(SharedString::from(format!("plugin-row-{row_key}")))
             .w_full()
@@ -561,11 +563,25 @@ impl PluginsView {
             .items_center()
             .gap(px(12.))
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if single {
                     this.single_viewing = true;
                 }
                 this.pick_selected(click_id.clone(), click_repo.clone(), window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    if single {
+                        this.single_viewing = true;
+                    }
+                    this.pick_selected(key_id.clone(), key_repo.clone(), window, cx);
+                }
             }))
             .child(
                 div()

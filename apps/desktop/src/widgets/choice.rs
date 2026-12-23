@@ -1,12 +1,14 @@
 //! 「选中」的画法与选项。
 
+use std::rc::Rc;
+
 use gpui_kit::{
-    App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div,
+    App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, MouseButton,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div,
     linear_color_stop, linear_gradient, px,
 };
 
-use super::CONTROL_RADIUS;
+use super::{CONTROL_RADIUS, focus_ring_style, is_keyboard_activate};
 use crate::theme;
 
 /// 选中的那一项朝着圆盘的哪条边（光从那边来）。
@@ -56,6 +58,8 @@ pub fn chip(
     toward: Toward,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let on_click = Rc::new(on_click);
+    let on_key = Rc::clone(&on_click);
     let chip = div()
         .id(id)
         .h(px(30.))
@@ -66,7 +70,16 @@ pub fn chip(
         .rounded(px(CONTROL_RADIUS))
         .text_size(px(12.5))
         .cursor_pointer()
-        .on_click(on_click)
+        .tab_index(0)
+        .focus_visible(focus_ring_style)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(move |event, window, cx| on_click(event, window, cx))
+        .on_key_down(move |event, window, cx| {
+            if is_keyboard_activate(event) {
+                cx.stop_propagation();
+                on_key(&ClickEvent::default(), window, cx);
+            }
+        })
         .child(label.into());
     if selected {
         lit(chip, toward, theme::accent())

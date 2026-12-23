@@ -1,0 +1,32 @@
+name: ffmpeg-arm64
+description: 为尚未提供上游预编译包的 Windows ARM64 目标构建并缓存 LGPL 2.1 精简静态 FFmpeg 9.1，并设置 FFMPEG_DIR
+
+inputs:
+  cache-key:
+    description: 缓存键里区分构建环境的部分
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: 缓存静态 FFmpeg（Windows ARM64）
+      id: cache
+      if: inputs.cache-key != ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: third_party/ffmpeg/dist
+        key: ffmpeg-src-${{ inputs.cache-key }}-${{ hashFiles('third_party/ffmpeg/build.sh') }}
+
+    - name: 编译静态 LGPL FFmpeg（Windows ARM64）
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: msys2 {0}
+      run: |
+        # MSYS2 coreutils 的 link.exe 会遮住 MSVC 的链接器
+        if [ -f /usr/bin/link.exe ]; then mv /usr/bin/link.exe /usr/bin/link.exe.msys; fi
+        bash third_party/ffmpeg/build.sh third_party/ffmpeg/dist third_party/ffmpeg/build
+
+    - name: 导出 FFMPEG_DIR（Windows ARM64）
+      shell: pwsh
+      run: |
+        $dir = (Resolve-Path 'third_party/ffmpeg/dist').Path
+        "FFMPEG_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

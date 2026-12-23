@@ -35,10 +35,10 @@ jobs:
           install: xz
 
       # 桌面应用（GPUI）链接的系统库：fontconfig（构建脚本经 pkg-config 找，连带 freetype）、xkbcommon 与它的 X11 部分；
-      # 内置网页（wry）要 WebKitGTK 4.1 与 GTK 3
+      # 内置网页（wry）要 WebKitGTK 4.1 与 GTK 3；appstream 与 desktop-file-utils 用于校验 Linux 元数据
       - name: 桌面界面的系统库（Linux）
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv appstream desktop-file-utils
 
       # 仓库里 Python 脚本（第三方声明、图标、运行时）的开发工具；uv 的版本取 pyproject.toml 的
       # required-version
@@ -81,7 +81,9 @@ jobs:
 
       - name: 全部检查（Linux）
         if: runner.os == 'Linux'
-        run: make check
+        run: |
+          make check
+          uv run --no-sync python scripts/linux_flatpak.py validate --strict-tools
 
       - name: 模糊测试（Linux）
         if: runner.os == 'Linux'
@@ -127,6 +129,65 @@ jobs:
         run: cargo test --workspace
 
       - name: 清理测试临时目录（避免 rust-cache 归档 target/tmp）
+        if: always()
+        shell: bash
+        run: rm -rf target/tmp
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 桌面界面的系统库与打包工具（Linux ARM64）
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv rpm flatpak appstream desktop-file-utils
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+
+      - name: 缓存 FFmpeg 预编译包
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/hs-m3u8-ffmpeg
+          key: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: libtorrent
+        uses: ./.github/actions/libtorrent
+        with:
+          cache-key: ${{ runner.os }}-${{ runner.arch }}
+
+      - name: 随应用带的 Python 与 QuickJS-NG
+        uses: ./.github/actions/runtime
+        with:
+          cache-key: ${{ runner.os }}-${{ runner.arch }}
+
+      - name: 随应用带的内置播放器内核
+        uses: ./.github/actions/player
+        with:
+          cache-key: ${{ runner.os }}-${{ runner.arch }}
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: 编译与测试（Linux ARM64）
+        run: make rs_clippy rs_test
+
+      - name: 打包并验证 .rpm / Flatpak 与 Fedora 容器安装（Linux ARM64）
+        run: |
+          cargo build --release --locked -p solen
+          uv run --no-sync python scripts/linux_rpm.py --arch aarch64 --skip-build
+          uv run --no-sync python scripts/linux_flatpak.py validate --strict-tools
+          uv run --no-sync python scripts/linux_flatpak.py bundle --arch aarch64 --skip-build
+          rpm_file=$(ls target/release/solen_*_aarch64.rpm)
+          docker run --rm -v "${{ github.workspace }}:/work:ro" fedora:41 bash -euo pipefail -c "
+            dnf install -y --setopt=install_weak_deps=False /work/${rpm_file}
+            test -x /usr/bin/solen
+            test -f /usr/lib/solen/LICENSES/NOTICE.txt
+            test \"\$(cat /usr/lib/solen/.solen-managed-by)\" = 'rpm'
+            ldd /usr/bin/solen
+            ! ldd /usr/bin/solen | grep -F 'not found'
+          "
+
+      - name: 清理测试临时目录
         if: always()
         shell: bash
         run: rm -rf target/tmp

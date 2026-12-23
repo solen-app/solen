@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.solenapp.Solen</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Solen</name>
+  <summary>Native desktop downloader for streams, torrents, and files</summary>
+  <summary xml:lang="zh-Hans">围绕视频打造的跨平台原生桌面下载器</summary>
+  <summary xml:lang="zh-Hant">圍繞影片打造的跨平台原生桌面下載器</summary>
+  <description>
+    <p>
+      Solen is a cross-platform native desktop downloader built with Rust and GPUI.
+      It handles HLS/DASH streaming media, BitTorrent and magnet links, multi-connection
+      HTTP downloads, and sandboxed plugins for web video extraction.
+    </p>
+    <p xml:lang="zh-Hans">
+      Solen 是一款使用 Rust 与 GPUI 构建的原生桌面下载器，支持 HLS/DASH 流媒体、BT 种子与磁力、
+      多线程 HTTP 直链以及沙盒隔离的网页视频解析插件。
+    </p>
+    <p xml:lang="zh-Hant">
+      Solen 是一款使用 Rust 與 GPUI 建構的原生桌面下載器，支援 HLS/DASH 串流媒體、BT 種子與磁力、
+      多連線 HTTP 直鏈以及沙盒隔離的網頁影片解析外掛。
+    </p>
+  </description>
+  <launchable type="desktop-id">org.solenapp.Solen.desktop</launchable>
+  <developer id="org.solenapp">
+    <name>Solen Maintainers</name>
+  </developer>
+  <url type="homepage">https://solenapp.org</url>
+  <url type="bugtracker">https://github.com/solen-app/solen/issues</url>
+  <url type="vcs-browser">https://github.com/solen-app/solen</url>
+  <categories>
+    <category>Network</category>
+    <category>AudioVideo</category>
+  </categories>
+  <provides>
+    <binary>solen</binary>
+    <mediatype>x-scheme-handler/magnet</mediatype>
+    <mediatype>application/x-bittorrent</mediatype>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.7.9" date="2026-12-23" />
+  </releases>
+</component>

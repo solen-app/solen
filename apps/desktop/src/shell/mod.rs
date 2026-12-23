@@ -1891,7 +1891,8 @@ impl Render for Shell {
         } else if single && staged {
             div().into_any_element()
         } else {
-            self.render_column(column, single, cx).into_any_element()
+            self.render_column(column, single, window, cx)
+                .into_any_element()
         };
         let corner = self
             .overlay

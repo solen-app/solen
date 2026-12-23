@@ -863,8 +863,16 @@ impl TaskList {
             .px(px(14.))
             .rounded(px(widgets::CONTROL_RADIUS))
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_batch(id, By::Click, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.select_batch(id, By::Key, cx);
+                }
             }));
         let item = if selected {
             widgets::lit(item, Toward::Right, color)
@@ -982,8 +990,16 @@ impl TaskList {
             .px(px(14.))
             .rounded(px(widgets::CONTROL_RADIUS))
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
             .on_click(cx.listener(move |this, event, _, cx| {
                 this.click_row(id, from_batch, event, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.click_row(id, from_batch, &gpui_kit::ClickEvent::default(), cx);
+                }
             }));
         let item = if group == Group::Queued {
             let drag_title = row.task.spec.title.clone();

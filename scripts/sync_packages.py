@@ -21,17 +21,24 @@ WINGET_SCHEMA_VERSION = "1.28.0"
 
 @dataclass(frozen=True)
 class ReleaseHashes:
-    """一次正式发布四份核心产物的 SHA-256（小写十六进制）。"""
+    """一次正式发布核心产物（及可选扩展平台产物）的 SHA-256（小写十六进制）。"""
 
     version: str
     macos_dmg: str
     windows_setup: str
     windows_zip: str
     linux_deb: str
+    windows_arm64_setup: str | None = None
+    windows_arm64_zip: str | None = None
+    linux_arm64_deb: str | None = None
+    linux_x64_rpm: str | None = None
+    linux_arm64_rpm: str | None = None
+    linux_x64_flatpak: str | None = None
+    linux_arm64_flatpak: str | None = None
 
 
 def expected_asset_names(version: str) -> dict[str, str]:
-    """返回指定版本号对应的四份预期发布产物文件名。"""
+    """返回指定版本号对应的四份基础必需发布产物文件名。"""
     if VERSION_RE.fullmatch(version) is None:
         message = f"版本号格式不合法：{version!r}"
         raise SystemExit(message)
@@ -43,8 +50,29 @@ def expected_asset_names(version: str) -> dict[str, str]:
     }
 
 
-def parse_sha256sums(text: str, version: str) -> ReleaseHashes:
-    """解析 `sha256sum` 输出文本并校验四份发布产物全部存在。"""
+def optional_asset_names(version: str) -> dict[str, str]:
+    """返回全矩阵新增的可选发布产物文件名（ARM64 / RPM / Flatpak）。"""
+    if VERSION_RE.fullmatch(version) is None:
+        message = f"版本号格式不合法：{version!r}"
+        raise SystemExit(message)
+    return {
+        "windows_arm64_setup": f"solen_{version}_arm64-setup.exe",
+        "windows_arm64_zip": f"solen_{version}_arm64.zip",
+        "linux_arm64_deb": f"solen_{version}_arm64.deb",
+        "linux_x64_rpm": f"solen_{version}_x86_64.rpm",
+        "linux_arm64_rpm": f"solen_{version}_aarch64.rpm",
+        "linux_x64_flatpak": f"solen_{version}_x86_64.flatpak",
+        "linux_arm64_flatpak": f"solen_{version}_aarch64.flatpak",
+    }
+
+
+def full_matrix_asset_names(version: str) -> dict[str, str]:
+    """返回一次完整多架构发版应产出的全部安装包文件名。"""
+    return {**expected_asset_names(version), **optional_asset_names(version)}
+
+
+def parse_sha256sums(text: str, version: str, *, require_full_matrix: bool = False) -> ReleaseHashes:
+    """解析 `sha256sum` 输出文本并校验发布产物完整存在。"""
     found: dict[str, str] = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -65,18 +93,27 @@ def parse_sha256sums(text: str, version: str) -> ReleaseHashes:
             raise SystemExit(message)
         found[filename] = digest
 
-    expected = expected_asset_names(version)
-    missing = [name for name in expected.values() if name not in found]
+    required = full_matrix_asset_names(version) if require_full_matrix else expected_asset_names(version)
+    missing = [name for name in required.values() if name not in found]
     if missing:
         message = f"SHA256SUMS 缺少预期产物：{', '.join(missing)}"
         raise SystemExit(message)
 
+    expected = expected_asset_names(version)
+    optional = optional_asset_names(version)
     return ReleaseHashes(
         version=version,
         macos_dmg=found[expected["macos_dmg"]],
         windows_setup=found[expected["windows_setup"]],
         windows_zip=found[expected["windows_zip"]],
         linux_deb=found[expected["linux_deb"]],
+        windows_arm64_setup=found.get(optional["windows_arm64_setup"]),
+        windows_arm64_zip=found.get(optional["windows_arm64_zip"]),
+        linux_arm64_deb=found.get(optional["linux_arm64_deb"]),
+        linux_x64_rpm=found.get(optional["linux_x64_rpm"]),
+        linux_arm64_rpm=found.get(optional["linux_arm64_rpm"]),
+        linux_x64_flatpak=found.get(optional["linux_x64_flatpak"]),
+        linux_arm64_flatpak=found.get(optional["linux_arm64_flatpak"]),
     )
 
 
@@ -124,17 +161,37 @@ def render_scoop_manifest(hashes: ReleaseHashes) -> str:
     使用官方便携 ZIP（已随带 App-Local MSVC 运行库 DLL），`persist` 持久化 `data` 目录，
     并在 `post_install` 将 `.solen-managed-by` 置为 `scoop` 防止应用内覆盖安装破坏 Scoop 目录结构。
     """
+    architecture: dict[str, dict[str, str]] = {
+        "64bit": {
+            "url": f"https://github.com/{REPO}/releases/download/v{hashes.version}/solen_{hashes.version}_x64.zip",
+            "hash": hashes.windows_zip,
+        },
+    }
+    autoupdate_arch: dict[str, dict[str, object]] = {
+        "64bit": {
+            "url": f"https://github.com/{REPO}/releases/download/v$version/solen_$version_x64.zip",
+            "hash": {
+                "url": "$baseurl/SHA256SUMS",
+            },
+        },
+    }
+    if hashes.windows_arm64_zip is not None:
+        architecture["arm64"] = {
+            "url": f"https://github.com/{REPO}/releases/download/v{hashes.version}/solen_{hashes.version}_arm64.zip",
+            "hash": hashes.windows_arm64_zip,
+        }
+        autoupdate_arch["arm64"] = {
+            "url": f"https://github.com/{REPO}/releases/download/v$version/solen_$version_arm64.zip",
+            "hash": {
+                "url": "$baseurl/SHA256SUMS",
+            },
+        }
     manifest = {
         "version": hashes.version,
         "description": "Video-first native desktop downloader built with Rust and GPUI",
         "homepage": f"https://github.com/{REPO}",
         "license": "MIT",
-        "architecture": {
-            "64bit": {
-                "url": f"https://github.com/{REPO}/releases/download/v{hashes.version}/solen_{hashes.version}_x64.zip",
-                "hash": hashes.windows_zip,
-            },
-        },
+        "architecture": architecture,
         "bin": "solen.exe",
         "shortcuts": [["solen.exe", "Solen"]],
         "persist": "data",
@@ -143,14 +200,7 @@ def render_scoop_manifest(hashes: ReleaseHashes) -> str:
         ],
         "checkver": "github",
         "autoupdate": {
-            "architecture": {
-                "64bit": {
-                    "url": f"https://github.com/{REPO}/releases/download/v$version/solen_$version_x64.zip",
-                    "hash": {
-                        "url": "$baseurl/SHA256SUMS",
-                    },
-                },
-            },
+            "architecture": autoupdate_arch,
         },
     }
     return json.dumps(manifest, indent=4, ensure_ascii=False) + "\n"
@@ -173,6 +223,14 @@ def render_winget_manifests(hashes: ReleaseHashes) -> dict[str, str]:
         f"ManifestVersion: {WINGET_SCHEMA_VERSION}\n"
     )
 
+    installers_block = f"- Architecture: x64\n  InstallerUrl: {installer_url}\n  InstallerSha256: {sha_upper}\n"
+    if hashes.windows_arm64_setup is not None:
+        arm64_url = f"https://github.com/{REPO}/releases/download/v{ver}/solen_{ver}_arm64-setup.exe"
+        arm64_sha_upper = hashes.windows_arm64_setup.upper()
+        installers_block += (
+            f"- Architecture: arm64\n  InstallerUrl: {arm64_url}\n  InstallerSha256: {arm64_sha_upper}\n"
+        )
+
     installer_yaml = (
         f"# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.{WINGET_SCHEMA_VERSION}.schema.json\n"
         "\n"
@@ -194,9 +252,7 @@ def render_winget_manifests(hashes: ReleaseHashes) -> dict[str, str]:
         "  ProductCode: io.github.solen-app.solen_is1\n"
         "  InstallerType: inno\n"
         "Installers:\n"
-        "- Architecture: x64\n"
-        f"  InstallerUrl: {installer_url}\n"
-        f"  InstallerSha256: {sha_upper}\n"
+        f"{installers_block}"
         "ManifestType: installer\n"
         f"ManifestVersion: {WINGET_SCHEMA_VERSION}\n"
     )
@@ -281,11 +337,16 @@ def main(argv: list[str] | None = None) -> int:
     render_cmd.add_argument("--version", required=True, help="正式版本号（如 0.6.1）")
     render_cmd.add_argument("--sums", type=Path, required=True, help="SHA256SUMS 文件路径")
     render_cmd.add_argument("--out", type=Path, required=True, help="输出根目录")
+    render_cmd.add_argument(
+        "--require-full-matrix",
+        action="store_true",
+        help="要求 SHA256SUMS 包含全部多架构/多格式发版产物（含 ARM64、RPM、Flatpak）",
+    )
     args = parser.parse_args(argv)
 
     if args.command == "render":
         text = args.sums.read_text(encoding="utf-8")
-        hashes = parse_sha256sums(text, args.version)
+        hashes = parse_sha256sums(text, args.version, require_full_matrix=args.require_full_matrix)
         written = write_all(hashes, args.out)
         for path in written:
             sys.stdout.write(f"{path}\n")

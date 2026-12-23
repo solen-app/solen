@@ -135,15 +135,16 @@ jobs:
           merge-multiple: true
           path: dist
 
-      # 四份发布产物（macOS dmg、Windows setup.exe、Windows 便携 zip、Linux deb），少了就是打包产物的名字或格式变了
+      # 全矩阵 11 份发布产物（macOS dmg、Win x64/arm64 setup+zip、Linux x86_64/aarch64 deb+rpm+flatpak），
+      # 任一缺失或文件名不符均在 sync_packages.py --require-full-matrix 中失败拦截
       - name: 校验和
         if: steps.gate.outputs.go == 'true'
         working-directory: dist
         run: |
           count=$(find . -maxdepth 1 -type f | wc -l)
-          if [ "$count" -ne 4 ]; then echo "::error::发布产物应为 4 个，实有 $count 个"; ls -la; exit 1; fi
+          if [ "$count" -ne 11 ]; then echo "::error::发布产物应为 11 个，实有 $count 个"; ls -la; exit 1; fi
           sha256sum -- * > SHA256SUMS
-          python3 "$GITHUB_WORKSPACE/scripts/sync_packages.py" render --version "$VERSION" --sums SHA256SUMS --out "$RUNNER_TEMP/packages-check"
+          python3 "$GITHUB_WORKSPACE/scripts/sync_packages.py" render --version "$VERSION" --sums SHA256SUMS --out "$RUNNER_TEMP/packages-check" --require-full-matrix
           cat SHA256SUMS
 
       # 给每个安装包签名（minisign，可信注释为「solen <版本> <文件名>」，应用更新时逐字核对，见

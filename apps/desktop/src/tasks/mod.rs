@@ -122,26 +122,40 @@ pub struct Notice {
 impl Notice {
     /// 按当前界面语言即时生成提示正文（切换语言时无需重建通知）。
     pub fn display_text(&self, home: Option<&std::path::Path>) -> String {
+        self.display_text_for(crate::i18n::current(), home)
+    }
+
+    /// 按指定语言生成提示正文（无全局状态依赖，供界面切换与并行测试复用）。
+    pub fn display_text_for(
+        &self,
+        language: solen_app::Language,
+        home: Option<&std::path::Path>,
+    ) -> String {
+        use solen_app::Language;
         match &self.content {
             NoticeContent::Plain(text) => text.clone(),
-            NoticeContent::SoftwareRendering { .. } => tr!(
-                "当前环境未启用硬件加速，已自动切换为静态背景。",
-                "目前環境未啟用硬體加速，已自動切換為靜態背景。",
-                "Hardware acceleration is unavailable. Using a static background."
-            )
+            NoticeContent::SoftwareRendering { .. } => match language {
+                Language::Hans => "当前环境未启用硬件加速，已自动切换为静态背景。",
+                Language::Hant => "目前環境未啟用硬體加速，已自動切換為靜態背景。",
+                Language::English => {
+                    "Hardware acceleration is unavailable. Using a static background."
+                }
+            }
             .to_owned(),
-            NoticeContent::BackdropUnavailable { reason } => tr_format!(
-                "动态背景暂不可用，已切换为静态背景：{reason}",
-                "動態背景暫不可用，已切換為靜態背景：{reason}",
-                "Dynamic background unavailable. Using a static background. {reason}"
-            ),
+            NoticeContent::BackdropUnavailable { reason } => match language {
+                Language::Hans => format!("动态背景暂不可用，已切换为静态背景：{reason}"),
+                Language::Hant => format!("動態背景暫不可用，已切換為靜態背景：{reason}"),
+                Language::English => {
+                    format!("Dynamic background unavailable. Using a static background. {reason}")
+                }
+            },
             NoticeContent::FirstAutoStartFolder(folder) => {
                 let shown = crate::format::path(folder, home);
-                tr_format!(
-                    "首个任务已开始下载，默认保存至 {shown}",
-                    "首個任務已開始下載，預設儲存至 {shown}",
-                    "First download started · Saving to {shown}"
-                )
+                match language {
+                    Language::Hans => format!("首个任务已开始下载，默认保存至 {shown}"),
+                    Language::Hant => format!("首個任務已開始下載，預設儲存至 {shown}"),
+                    Language::English => format!("First download started · Saving to {shown}"),
+                }
             }
         }
     }
@@ -1649,8 +1663,20 @@ mod notice_tests {
             },
             action: None,
         };
-        let text = notice.display_text(None);
-        assert!(!text.contains("llvmpipe"));
-        assert!(!text.is_empty());
+        for (lang, expected_fragment) in [
+            (solen_app::Language::Hans, "静态背景"),
+            (solen_app::Language::Hant, "靜態背景"),
+            (solen_app::Language::English, "static background"),
+        ] {
+            let text = notice.display_text_for(lang, None);
+            assert!(
+                !text.contains("llvmpipe"),
+                "非阻断提示条不应暴露底层渲染器原始字符串：{text}"
+            );
+            assert!(
+                text.contains(expected_fragment),
+                "{lang:?} 下软件渲染提示文案不符：{text}"
+            );
+        }
     }
 }

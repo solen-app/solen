@@ -20,6 +20,20 @@ dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  solen_0.6.1_am
 """
 
 
+SAMPLE_FULL_SUMS = (
+    SAMPLE_SUMS
+    + """\
+eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee  solen_0.6.1_arm64-setup.exe
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  solen_0.6.1_arm64.zip
+1111111111111111111111111111111111111111111111111111111111111111  solen_0.6.1_arm64.deb
+2222222222222222222222222222222222222222222222222222222222222222  solen_0.6.1_x86_64.rpm
+3333333333333333333333333333333333333333333333333333333333333333  solen_0.6.1_aarch64.rpm
+4444444444444444444444444444444444444444444444444444444444444444  solen_0.6.1_x86_64.flatpak
+5555555555555555555555555555555555555555555555555555555555555555  solen_0.6.1_aarch64.flatpak
+"""
+)
+
+
 def test_parse_sha256sums_validates_all_four_assets() -> None:
     hashes = sp.parse_sha256sums(SAMPLE_SUMS, "0.6.1")
     assert hashes.version == "0.6.1"
@@ -27,6 +41,42 @@ def test_parse_sha256sums_validates_all_four_assets() -> None:
     assert hashes.windows_setup == "b" * 64
     assert hashes.windows_zip == "c" * 64
     assert hashes.linux_deb == "d" * 64
+    assert hashes.windows_arm64_setup is None
+
+
+def test_parse_sha256sums_validates_full_matrix_and_renders_arm64_entries(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="缺少预期产物"):
+        sp.parse_sha256sums(SAMPLE_SUMS, "0.6.1", require_full_matrix=True)
+
+    sums_path = tmp_path / "SHA256SUMS"
+    sums_path.write_text(SAMPLE_FULL_SUMS, encoding="utf-8")
+    out_dir = tmp_path / "out"
+    assert (
+        sp.main(
+            [
+                "render",
+                "--version",
+                "0.6.1",
+                "--sums",
+                str(sums_path),
+                "--out",
+                str(out_dir),
+                "--require-full-matrix",
+            ]
+        )
+        == 0
+    )
+
+    scoop = json.loads((out_dir / "scoop" / "bucket" / "solen.json").read_text(encoding="utf-8"))
+    assert scoop["architecture"]["arm64"]["url"].endswith("/v0.6.1/solen_0.6.1_arm64.zip")
+    assert scoop["architecture"]["arm64"]["hash"] == "f" * 64
+    assert scoop["autoupdate"]["architecture"]["arm64"]["url"].endswith("/v$version/solen_$version_arm64.zip")
+
+    winget_dir = out_dir / "winget" / "manifests" / "s" / "Solen" / "Solen" / "0.6.1"
+    installer_yaml = (winget_dir / "Solen.Solen.installer.yaml").read_text(encoding="utf-8")
+    assert "- Architecture: arm64\n" in installer_yaml
+    assert "solen_0.6.1_arm64-setup.exe" in installer_yaml
+    assert f"InstallerSha256: {'E' * 64}" in installer_yaml
 
 
 def test_parse_sha256sums_rejects_missing_or_malformed() -> None:
