@@ -1507,7 +1507,7 @@ mp.register_event("file-loaded", function()
     if pending_resume_at and pending_resume_at > 0.5 then
         local target = pending_resume_at
         pending_resume_at = nil
-        mp.commandv("seek", tostring(target), "absolute", "exact")
+        mp.commandv("seek", tostring(target), "absolute+exact")
     end
     wake_ui()
     render()
