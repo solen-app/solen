@@ -470,8 +470,8 @@ fn missing_local_torrent_file_falls_back_to_magnet_on_redownload() {
     let paused = service.task(added.id).unwrap();
     let info_hash = paused.spec.torrent().unwrap().info_hash.clone();
 
-    // 删除原始本地 .torrent 文件后重下：应自动回退为标准 magnet:?xt=urn:btih:<info_hash>&dn=...
-    std::fs::remove_file(&torrent_path).unwrap();
+    // 损坏本地 .torrent 文件后重下：在清理旧任务前校验失败并自动回退为标准 magnet:?xt=urn:btih:<info_hash>&dn=...
+    std::fs::write(&torrent_path, b"corrupted-not-bencode").unwrap();
     let redownloaded = rt
         .block_on(service.redownload(added.id, 20))
         .unwrap()

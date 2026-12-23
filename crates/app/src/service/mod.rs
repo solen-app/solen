@@ -811,6 +811,8 @@ struct Shared {
     running: Mutex<HashMap<TaskId, Running>>,
     /// 正在放弃的任务：放弃做完（成功或失败）之前不能继续或移除
     discarding: Mutex<HashSet<TaskId>>,
+    /// 正在执行通用「重新下载」流程的任务集合（覆盖全流程含 Done 非 BT 分支，防并发重复建单）
+    pub(super) redownloading: Mutex<HashSet<TaskId>>,
     /// 停下了、但状态没能写进存储的任务：下一次写存储时补写
     unsaved: Mutex<HashMap<TaskId, Ending>>,
     /// 完成后算出但没能写进存储的校验值：下一次写存储时补写，读取时叠加返回
@@ -1100,6 +1102,7 @@ impl Service {
             closed: AtomicBool::new(false),
             running: Mutex::new(HashMap::new()),
             discarding: Mutex::new(HashSet::new()),
+            redownloading: Mutex::new(HashSet::new()),
             unsaved: Mutex::new(HashMap::new()),
             unsaved_checksums: Mutex::new(HashMap::new()),
             tracker: TaskTracker::new(),

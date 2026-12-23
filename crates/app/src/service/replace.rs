@@ -236,7 +236,18 @@ pub(super) struct UnconfirmedRecord {
     pub is_ephemeral: bool,
 }
 
-/// 重下新建任务时的重名处理模式。
+struct RedownloadGuard {
+    id: TaskId,
+    shared: Arc<Shared>,
+}
+
+impl Drop for RedownloadGuard {
+    fn drop(&mut self) {
+        lock(&self.shared.redownloading).remove(&self.id);
+    }
+}
+
+/// 「重新下载 · 另存」与通用重下共享的新建任务重名处理模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RedownloadDuplicate {
     /// 遵循全局 `on_duplicate` 设置
@@ -560,7 +571,16 @@ impl Shared {
     }
 
     pub(super) async fn redownload(self: &Arc<Self>, id: TaskId, at: i64) -> Result<Task, Error> {
-        let (task, headers, is_ephemeral, inherited_account, folder, outputs, proxy) = {
+        let (
+            _redownload_guard,
+            task,
+            headers,
+            is_ephemeral,
+            inherited_account,
+            folder,
+            outputs,
+            proxy,
+        ) = {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
@@ -586,6 +606,9 @@ impl Shared {
             } else {
                 self.persistent_base_headers(id, &task.spec.headers)
             };
+            for (name, value) in &headers {
+                check_option_header(name, value).map_err(Error::InvalidInput)?;
+            }
             let inherited_account = if let (Kind::Web(web), Some(bound)) =
                 (&task.spec.kind, task.plugin_account.as_ref())
             {
@@ -614,13 +637,27 @@ impl Shared {
                     return Err(Error::InvalidInput(format!("{id}没有可用的保存目录")));
                 }
             };
+            if !folder.is_absolute() {
+                return Err(Error::RelativeFolder(folder));
+            }
             let proxy = if is_bt_like {
                 crate::TaskProxy::default()
             } else {
+                if let Some(value) = &task.proxy.0 {
+                    super::Setting::Proxy(value.clone()).check()?;
+                }
                 task.proxy.clone()
+            };
+            if !lock(&self.redownloading).insert(id) {
+                return Err(Error::InvalidInput(format!("{id}正在重新下载")));
+            }
+            let guard = RedownloadGuard {
+                id,
+                shared: Arc::clone(self),
             };
             self.commit(tx, applied)?;
             (
+                guard,
                 task,
                 headers,
                 is_ephemeral,
@@ -640,11 +677,14 @@ impl Shared {
             let url = if check_url.scheme() == "file"
                 && let Some(info_hash) = check_torrent
             {
-                let file_exists = check_url
+                let valid_torrent_file = check_url
                     .to_file_path()
                     .ok()
-                    .is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()));
-                if file_exists {
+                    .and_then(|p| std::fs::read(p).ok())
+                    .and_then(|bytes| crate::torrent::torrent_from_file(&bytes).ok())
+                    .and_then(|resume| crate::TorrentInfo::of(&resume).ok())
+                    .is_some();
+                if valid_torrent_file {
                     check_url
                 } else if info_hash.len() == 40
                     && info_hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -653,7 +693,9 @@ impl Shared {
                 {
                     parsed
                 } else {
-                    check_url
+                    return Err(Error::InvalidInput(format!(
+                        "{id}的原种子文件已失效且缺少有效的磁力信息哈希，无法重新下载"
+                    )));
                 }
             } else {
                 check_url
@@ -662,10 +704,10 @@ impl Shared {
                 && check_outputs
                     .iter()
                     .any(|p| std::fs::symlink_metadata(p).is_ok());
-            (url, exist)
+            Ok((url, exist))
         })
         .await
-        .expect("检查本地文件存在性不会 panic");
+        .expect("检查本地文件与种子有效性不会 panic")?;
 
         let duplicate = match &task.status {
             Status::Done => {

@@ -772,29 +772,22 @@ impl Shell {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
-        let targets: Vec<TaskId> = {
-            let tasks = self.tasks.read(cx);
-            self.list
-                .read(cx)
-                .multi_selected()
-                .into_iter()
-                .filter(|id| {
-                    tasks.row(*id).is_some_and(|row| {
-                        row.idle() && !row.logging_in() && row.task.can_redownload()
-                    })
-                })
-                .collect()
-        };
+        let selected = self.list.read(cx).multi_selected();
+        let targets = self
+            .tasks
+            .update(cx, |tasks, cx| tasks.reserve_redownload(&selected, cx));
         if targets.is_empty() {
             return;
         }
+        let tasks_entity = self.tasks.clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut created = Vec::new();
             let mut failed = 0usize;
             let mut first_error: Option<String> = None;
-            for id in targets {
+            for (idx, &id) in targets.iter().enumerate() {
                 let rx = match this.update(cx, |this, cx| {
-                    this.tasks.update(cx, |tasks, cx| tasks.redownload(id, cx))
+                    this.tasks
+                        .update(cx, |tasks, cx| tasks.redownload_reserved(id, cx))
                 }) {
                     Ok(Ok(rx)) => rx,
                     Ok(Err(err)) => {
@@ -804,7 +797,12 @@ impl Shell {
                         }
                         continue;
                     }
-                    Err(_) => return,
+                    Err(_) => {
+                        tasks_entity.update(cx, |tasks, cx| {
+                            tasks.release_redownload(&targets[idx..], cx);
+                        });
+                        return;
+                    }
                 };
                 match rx.await {
                     Ok(Ok(new_id)) => created.push(new_id),
