@@ -456,6 +456,28 @@ impl Shell {
             MoreItem::Action(action) => {
                 self.action(row, action, Rank::Minor, cx).into_any_element()
             }
+            MoreItem::CopyDownloadLink => Button::new(
+                "more-copy-download-link",
+                tr!("复制下载链接", "複製下載連結", "Copy download link"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.more = None;
+                this.copy_task_download_link(id, cx);
+                cx.notify();
+            }))
+            .into_any_element(),
+            MoreItem::CopySourcePageLink => Button::new(
+                "more-copy-source-page-link",
+                tr!("复制来源页链接", "複製來源頁連結", "Copy source page link"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.more = None;
+                this.copy_task_source_page_link(id, cx);
+                cx.notify();
+            }))
+            .into_any_element(),
             MoreItem::FindPlugin => Button::new(
                 "more-find-plugin",
                 tr!("查找插件", "尋找外掛", "Find plugin"),
@@ -851,6 +873,43 @@ impl Shell {
                 cx.reveal_path(&path);
             }
         }
+    }
+
+    pub(super) fn copy_task_download_link(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let link = self
+            .tasks
+            .read(cx)
+            .row(id)
+            .and_then(|row| row.task.spec.copyable_download_url());
+        let Some(link) = link else {
+            return;
+        };
+        crate::clipboard::write_text(link, cx);
+        self.tell(
+            tr!("已复制下载链接", "已複製下載連結", "Download link copied").to_owned(),
+            cx,
+        );
+    }
+
+    pub(super) fn copy_task_source_page_link(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let link = self
+            .tasks
+            .read(cx)
+            .row(id)
+            .and_then(|row| row.task.spec.copyable_source_page_url());
+        let Some(link) = link else {
+            return;
+        };
+        crate::clipboard::write_text(link, cx);
+        self.tell(
+            tr!(
+                "已复制来源页链接",
+                "已複製來源頁連結",
+                "Source page link copied"
+            )
+            .to_owned(),
+            cx,
+        );
     }
 
     pub(super) fn play_media_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {

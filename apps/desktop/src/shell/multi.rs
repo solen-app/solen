@@ -37,6 +37,7 @@ pub(super) struct MultiSummary {
     pub paused_resumable: usize,
     pub failed_retryable: usize,
     pub limitable: usize,
+    pub copyable_links: usize,
     pub total_size: u64,
     pub unknown: usize,
     pub downloaded: u64,
@@ -108,6 +109,7 @@ impl Shell {
             paused_resumable: 0,
             failed_retryable: 0,
             limitable: 0,
+            copyable_links: 0,
             total_size: 0,
             unknown: 0,
             downloaded: 0,
@@ -166,6 +168,9 @@ impl Shell {
                 && row.task.spec.pending().is_none()
             {
                 s.limitable += 1;
+            }
+            if row.task.spec.copyable_download_url().is_some() {
+                s.copyable_links += 1;
             }
             if let Some(res) = &row.task.result {
                 s.downloaded += res.bytes;
@@ -423,6 +428,24 @@ impl Shell {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(remove_btn)
+                                    .when(summary.copyable_links > 0, |bar| {
+                                        bar.child(
+                                            Button::new(
+                                                "multi-copy-links",
+                                                tr!(
+                                                    "复制下载链接",
+                                                    "複製下載連結",
+                                                    "Copy download links"
+                                                ),
+                                                ButtonKind::Text,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.multi_copy_links(cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
                                     .when(summary.limitable > 0, |bar| {
                                         bar.child(
                                             Button::new(
@@ -508,7 +531,10 @@ impl Shell {
     pub(super) fn render_single_multi_bar(&self, cx: &Context<Self>) -> Stateful<Div> {
         let summary = self.multi_summary(cx);
         let count = summary.ids.len();
-        let has_more = summary.queued > 0 || summary.failed_retryable > 0 || summary.limitable > 0;
+        let has_more = summary.queued > 0
+            || summary.failed_retryable > 0
+            || summary.limitable > 0
+            || summary.copyable_links > 0;
         div()
             .id("single-multi-bar")
             .occlude()
@@ -692,6 +718,32 @@ impl Shell {
                 }
             }
         });
+        cx.notify();
+    }
+
+    pub(super) fn multi_copy_links(&mut self, cx: &mut Context<Self>) {
+        let ids = self.list.read(cx).multi_selected();
+        let links: Vec<String> = {
+            let tasks = self.tasks.read(cx);
+            ids.into_iter()
+                .filter_map(|id| tasks.row(id)?.task.spec.copyable_download_url())
+                .collect()
+        };
+        let count = links.len();
+        if count == 0 {
+            return;
+        }
+        crate::clipboard::write_text(links.join("\n"), cx);
+        let notice = if count == 1 {
+            tr!("已复制下载链接", "已複製下載連結", "Download link copied").to_owned()
+        } else {
+            tr_format!(
+                "已复制 {count} 条下载链接",
+                "已複製 {count} 條下載連結",
+                "Copied {count} download links"
+            )
+        };
+        self.tell(notice, cx);
         cx.notify();
     }
 

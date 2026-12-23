@@ -1922,6 +1922,7 @@ impl Render for Shell {
             .key_context(self.key_context())
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste_link))
+            .on_action(cx.listener(Self::copy_link_key))
             .on_action(cx.listener(Self::new_task_key))
             .on_action(cx.listener(Self::open_settings_key))
             .on_action(cx.listener(Self::focus_search_key))
