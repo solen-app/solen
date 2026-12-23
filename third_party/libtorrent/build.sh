@@ -148,7 +148,8 @@ if [[ $PLATFORM == windows ]]; then
   # VS 2022 17.10+ 默认把 std::mutex 构造函数设为 constexpr，不再调 _Mtx_init_in_situ；
   # 若未随同目录 msvcp140.dll 启动而落回系统旧版（< 14.40）msvcp140.dll，首次加锁会空指针崩溃（0xC0000005）。
   # 禁用该变更以兼容全版本系统 VC++ 运行库，并与 crates/torrent/build.rs 保持一致。
-  libtorrent_flags+=(-DCMAKE_CXX_FLAGS_INIT=/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+  # 使用 `-D` 而非 `/D`，避免 MSYS2 调用原生 cmake.exe 时将 `=/...` 误转为 POSIX 绝对路径。
+  libtorrent_flags+=(-DCMAKE_CXX_FLAGS_INIT=-D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 fi
 cmake -S "$WORK/libtorrent-rasterbar-$LIBTORRENT" -B "$WORK/libtorrent-cmake" "${libtorrent_flags[@]}"
 # 核对 CMake 找到的 Boost 与 OpenSSL 是这里下载、编译的那份。Windows 上 CMake 按文本写缓存（行尾为 CRLF），去掉 \r
@@ -173,8 +174,12 @@ expect_cache OPENSSL_INCLUDE_DIR:PATH "$PREFIX/include"
 if [[ $PLATFORM == windows ]]; then
   expect_cache SSL_EAY_RELEASE:FILEPATH "$PREFIX/lib/libssl.lib"
   expect_cache LIB_EAY_RELEASE:FILEPATH "$PREFIX/lib/libcrypto.lib"
-  if ! grep -q '^CMAKE_CXX_FLAGS:STRING=.*_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR' "$cache"; then
-    echo "CMake 的 CMAKE_CXX_FLAGS 缺少 _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR" >&2
+  if ! grep -Eq '^CMAKE_CXX_FLAGS:STRING=.*([[:space:]]|=)[-/]D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR([[:space:]]|$)' "$cache"; then
+    echo "CMake 的 CMAKE_CXX_FLAGS 缺少 _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR：$(grep '^CMAKE_CXX_FLAGS:' "$cache" || echo 没有)" >&2
+    exit 1
+  fi
+  if ! grep -Eq '^CMAKE_CXX_FLAGS:STRING=.*([[:space:]]|=)[-/]EHsc([[:space:]]|$)' "$cache"; then
+    echo "CMake 的 CMAKE_CXX_FLAGS 缺少默认 /EHsc：$(grep '^CMAKE_CXX_FLAGS:' "$cache" || echo 没有)" >&2
     exit 1
   fi
 else

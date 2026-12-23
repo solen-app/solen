@@ -298,6 +298,16 @@ mod tests {
 
     #[test]
     fn set_crash_dir_updates_target_and_writes_redacted_startup_error() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        struct ResetCrashDir;
+        impl Drop for ResetCrashDir {
+            fn drop(&mut self) {
+                let mut slot = CRASH_DIR.lock().unwrap_or_else(PoisonError::into_inner);
+                *slot = None;
+            }
+        }
+        let _serial = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _reset = ResetCrashDir;
         let dir1 = tempfile::tempdir().unwrap();
         let dir2 = tempfile::tempdir().unwrap();
         set_crash_dir(dir1.path().to_path_buf());

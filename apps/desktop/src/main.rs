@@ -39,6 +39,8 @@ mod web_route;
 mod widgets;
 
 use std::borrow::Cow;
+#[cfg(target_os = "windows")]
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
 #[cfg(any(target_os = "windows", test))]
@@ -217,11 +219,16 @@ fn main() {
                     .map(String::as_str)
                     .or_else(|| info.payload().downcast_ref::<&str>().copied())
                     .unwrap_or("unknown internal error");
-                show_windows_fatal_dialog(
-                    tr!("Solen 启动失败", "Solen 啟動失敗", "Solen failed to start"),
-                    payload,
-                    logged.as_deref(),
-                );
+                let title = if STARTUP_COMPLETE.load(Ordering::Acquire) {
+                    tr!(
+                        "Solen 遇到严重错误",
+                        "Solen 遇到嚴重錯誤",
+                        "Solen encountered a fatal error"
+                    )
+                } else {
+                    tr!("Solen 启动失败", "Solen 啟動失敗", "Solen failed to start")
+                };
+                show_windows_fatal_dialog(title, payload, logged.as_deref());
             }
             #[cfg(not(target_os = "windows"))]
             let _ = (&logged, allow_native_dialogs);
@@ -445,6 +452,8 @@ fn main() {
                         );
                         std::process::exit(1);
                     }
+                    #[cfg(target_os = "windows")]
+                    STARTUP_COMPLETE.store(true, Ordering::Release);
                     disk_access::DiskAccessGuide::consume_relaunch_retry(cx);
                 }
                 Err(failure) => {
@@ -495,13 +504,19 @@ fn is_windows_zip_preview_dir(exe_dir: &Path, temp_dir: &Path) -> bool {
     }
     let exe_norm = std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
     let temp_norm = std::fs::canonicalize(temp_dir).unwrap_or_else(|_| temp_dir.to_path_buf());
-    let Ok(relative) = exe_norm.strip_prefix(&temp_norm) else {
+    let exe_parts = normalized_path_components(&exe_norm);
+    let temp_parts = normalized_path_components(&temp_norm);
+    if temp_parts.is_empty() || exe_parts.len() <= temp_parts.len() {
         return false;
-    };
-    relative.components().any(|component| {
-        let Some(name) = component.as_os_str().to_str() else {
-            return false;
-        };
+    }
+    if !exe_parts
+        .iter()
+        .zip(&temp_parts)
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return false;
+    }
+    exe_parts[temp_parts.len()..].iter().any(|name| {
         let lower = name.to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix("temp") else {
             return false;
@@ -511,16 +526,48 @@ fn is_windows_zip_preview_dir(exe_dir: &Path, temp_dir: &Path) -> bool {
     })
 }
 
-/// 防止多线程同时触发致命崩溃时连续弹出多个系统对话框。
+/// 剥离 Windows verbatim 前缀（`\\?\`）并按路径分隔符拆段，消除单边 `canonicalize` 成功与大小写差异。
+#[cfg(any(target_os = "windows", test))]
+fn normalized_path_components(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .unwrap_or(&raw);
+    trimmed
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 主窗口是否已成功打开（用于区分致命错误弹窗标题是「启动失败」还是运行期「严重错误」）。
+#[cfg(target_os = "windows")]
+static STARTUP_COMPLETE: AtomicBool = AtomicBool::new(false);
+
+/// 防止多线程同时触发致命崩溃时连续弹出多个系统对话框，或后到线程抢先 `abort()` 销毁正在显示的对话框。
 #[cfg(target_os = "windows")]
 static FATAL_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
+thread_local! {
+    static IN_FATAL_DIALOG: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(target_os = "windows")]
 fn show_windows_fatal_dialog(title: &str, detail: &str, log_path: Option<&Path>) {
-    if !FATAL_DIALOG_SHOWN.swap(true, Ordering::AcqRel) {
-        let body = format_fatal_dialog_message(detail, log_path);
-        solen_webview::show_error_dialog(title, &body);
+    // 同一线程弹窗期间重入时直接返回，避免自死锁；其他并发崩溃线程在此驻留，等待首个弹窗线程在用户确认后统一结束进程。
+    if IN_FATAL_DIALOG.get() {
+        return;
     }
+    if FATAL_DIALOG_SHOWN.swap(true, Ordering::AcqRel) {
+        loop {
+            std::thread::park();
+        }
+    }
+    IN_FATAL_DIALOG.set(true);
+    let body = format_fatal_dialog_message(detail, log_path);
+    solen_webview::show_error_dialog(title, &body);
 }
 
 /// 组装面向用户的致命错误弹窗正文（对敏感片段脱敏，识别图形/DirectX 故障并附带排查指引与日志路径）。
@@ -721,6 +768,12 @@ mod tests {
         let outside_named = outside.path().join("Temp1_solen_0.7.8_x64.zip");
         std::fs::create_dir_all(&outside_named).unwrap();
         assert!(!is_windows_zip_preview_dir(&outside_named, temp.path()));
+
+        // Windows verbatim `\\?\` 前缀与盘符/目录大小写差异仍应准确识别
+        assert!(is_windows_zip_preview_dir(
+            Path::new(r"\\?\C:\Users\Alice\AppData\Local\Temp\Temp3_Solen_0.7.8_x64.ZIP"),
+            Path::new(r"c:\users\alice\appdata\local\temp"),
+        ));
     }
 
     #[test]

@@ -60,7 +60,7 @@ pub enum Error {
     #[error("画面大小 {width}×{height} 不能渲染（最大边长 {max}）")]
     Size { width: u32, height: u32, max: u32 },
     /// GPU 报错（校验错误、显存不足、驱动内部错误）、设备丢失，或等画完、读回超时
-    #[error("等 GPU 画完失败：{0}")]
+    #[error("GPU 出错：{0}")]
     Gpu(String),
 }
 
