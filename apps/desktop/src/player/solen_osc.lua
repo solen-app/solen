@@ -1426,6 +1426,18 @@ mp.register_script_message("solen-ontop", function(val)
     render()
 end)
 
+-- 切流后的待恢复时间点（兼容 mpv 0.35–0.42，避免 loadfile 5 参数签名不兼容）
+local pending_resume_at = nil
+
+mp.register_script_message("solen-resume-at", function(sec_str)
+    local pos = tonumber(sec_str)
+    if pos and pos > 0.5 then
+        pending_resume_at = pos
+    else
+        pending_resume_at = nil
+    end
+end)
+
 mp.register_script_message("solen-focus", function()
     mp.set_property_bool("window-minimized", false)
     wake_ui()
@@ -1490,8 +1502,13 @@ local tick_timer = mp.add_periodic_timer(1 / 30, function()
     end
 end)
 
--- 初始立即渲染一帧（确保打开首帧即见 Solen 顶栏与控制舱）
+-- 初始立即渲染一帧（确保打开首帧即见 Solen 顶栏与控制舱）；若携带接力时间点则立即精确跳转
 mp.register_event("file-loaded", function()
+    if pending_resume_at and pending_resume_at > 0.5 then
+        local target = pending_resume_at
+        pending_resume_at = nil
+        mp.commandv("seek", tostring(target), "absolute", "exact")
+    end
     wake_ui()
     render()
 end)

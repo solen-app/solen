@@ -148,6 +148,20 @@ struct RawRendition {
     forced: bool,
 }
 
+struct DiskFileServe<'a> {
+    path: &'a Path,
+    mime: &'a str,
+    range_header: Option<&'a str>,
+    head_only: bool,
+}
+
+async fn is_task_done_async(is_task_done: &Arc<dyn Fn() -> bool + Send + Sync>) -> bool {
+    let f = Arc::clone(is_task_done);
+    tokio::task::spawn_blocking(move || f())
+        .await
+        .unwrap_or(false)
+}
+
 /// 处理 `/stream/<token>/<rel_path>` 下的全部 HLS 路由（主/媒体 m3u8、分片与 init 段）。
 pub(crate) async fn handle_hls_request(
     socket: &mut TcpStream,
@@ -162,11 +176,20 @@ pub(crate) async fn handle_hls_request(
     let rel = if rel.is_empty() { "index.m3u8" } else { rel };
 
     // 1. 若任务已完成且成品本地 HLS 目录存在，直接只读托管成品目录
-    if (source.is_task_done)()
-        && let Some(dir) = &source.final_hls_dir
+    if let Some(dir) = &source.final_hls_dir
+        && is_task_done_async(&source.is_task_done).await
         && dir.join("index.m3u8").is_file()
     {
-        return serve_static_hls_file(socket, dir, rel, range_header, head_only).await;
+        return serve_static_hls_file(
+            socket,
+            dir,
+            rel,
+            range_header,
+            head_only,
+            shutdown,
+            token_cancel,
+        )
+        .await;
     }
 
     // 2. 动态 work_dir 路由：
@@ -201,7 +224,18 @@ pub(crate) async fn handle_hls_request(
         }
         if is_valid_init_name(tail) {
             let path = source.work_dir.join("tracks").join(track_str).join(tail);
-            return serve_disk_file(socket, &path, "video/mp4", range_header, head_only).await;
+            return serve_disk_file(
+                socket,
+                DiskFileServe {
+                    path: &path,
+                    mime: "video/mp4",
+                    range_header,
+                    head_only,
+                },
+                shutdown,
+                token_cancel,
+            )
+            .await;
         }
         if let Some(seg_req) = tail.strip_prefix("seg/") {
             let Some((stem, ext)) = seg_req.rsplit_once('.') else {
@@ -238,7 +272,7 @@ pub(crate) async fn handle_hls_request(
     write_404(socket).await
 }
 
-/// 提供点播/直播分片：磁盘已落盘时 0ms 直读；点播运行中请求尚未落盘的分片时，
+/// 提供点播/直播分片：磁盘已落盘时 0ms 直读；点播运行中请求尚未落盘的计划内分片时，
 /// 立即触发 `JobControl::prioritize_segment` 提权并等待原子落盘，客户端断开或任务暂停时立即退出。
 async fn serve_segment_on_demand(
     socket: &mut TcpStream,
@@ -247,8 +281,14 @@ async fn serve_segment_on_demand(
     shutdown: &CancellationToken,
     token_cancel: &CancellationToken,
 ) -> std::io::Result<()> {
+    let file = DiskFileServe {
+        path: req.path,
+        mime: req.mime,
+        range_header: req.range_header,
+        head_only: req.head_only,
+    };
     if is_regular_file(req.path).await {
-        return serve_disk_file(socket, req.path, req.mime, req.range_header, req.head_only).await;
+        return serve_disk_file(socket, file, shutdown, token_cancel).await;
     }
     if source.live {
         return write_404(socket).await;
@@ -256,15 +296,17 @@ async fn serve_segment_on_demand(
     let Some(ctl) = (source.vod_control)() else {
         return write_404(socket).await;
     };
-    if let Some(manifest) = ctl.vod_manifest() {
-        let planned = manifest.tracks.get(req.track_idx).is_some_and(|t| {
-            t.segments
-                .iter()
-                .any(|s| s.sequence == req.sequence && s.file_name == req.actual_name)
-        });
-        if !planned {
-            return write_404(socket).await;
-        }
+    // 未发布完整点播清单前不可能存在合法未落盘分片 URI，直接拒绝，防止未校验请求覆盖提权槽位或空等
+    let Some(manifest) = ctl.vod_manifest() else {
+        return write_404(socket).await;
+    };
+    let planned = manifest.tracks.get(req.track_idx).is_some_and(|t| {
+        t.segments
+            .iter()
+            .any(|s| s.sequence == req.sequence && s.file_name == req.actual_name)
+    });
+    if !planned {
+        return write_404(socket).await;
     }
 
     ctl.prioritize_segment(req.track_idx, req.sequence);
@@ -272,12 +314,12 @@ async fn serve_segment_on_demand(
     let mut last_assert = Instant::now();
     loop {
         if is_regular_file(req.path).await {
-            return serve_disk_file(socket, req.path, req.mime, req.range_header, req.head_only)
-                .await;
+            return serve_disk_file(socket, file, shutdown, token_cancel).await;
         }
-        if (source.is_task_done)() || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break;
         }
+        // 运行中任务若结束、暂停或失败，`vod_control()` 会立即返回 None，无需在热循环内同步锁库
         let Some(live_ctl) = (source.vod_control)() else {
             break;
         };
@@ -290,7 +332,7 @@ async fn serve_segment_on_demand(
         }
     }
     if is_regular_file(req.path).await {
-        return serve_disk_file(socket, req.path, req.mime, req.range_header, req.head_only).await;
+        return serve_disk_file(socket, file, shutdown, token_cancel).await;
     }
     write_404(socket).await
 }
@@ -317,7 +359,7 @@ async fn serve_root_playlist(
     let Some(body) = playlist else {
         return write_404(socket).await;
     };
-    write_m3u8_response(socket, &body, head_only).await
+    write_m3u8_response(socket, &body, head_only, shutdown, token_cancel).await
 }
 
 async fn serve_track_playlist(
@@ -333,7 +375,7 @@ async fn serve_track_playlist(
     let Some(body) = playlist else {
         return write_404(socket).await;
     };
-    write_m3u8_response(socket, &body, head_only).await
+    write_m3u8_response(socket, &body, head_only, shutdown, token_cancel).await
 }
 
 async fn wait_and_build_playlist(
@@ -371,7 +413,7 @@ async fn wait_and_build_playlist(
             }
         }
         let work_dir = source.work_dir.clone();
-        let done = (source.is_task_done)();
+        let done = is_task_done_async(&source.is_task_done).await;
         let live = source.live;
         let state = source.state.clone();
         let built = tokio::task::spawn_blocking(move || {
@@ -386,7 +428,7 @@ async fn wait_and_build_playlist(
                 if Instant::now() >= until || Instant::now() >= deadline {
                     // 短暂等待已过：锁定当前最早可用分片立即开播
                     let work_dir = source.work_dir.clone();
-                    let done = (source.is_task_done)();
+                    let done = is_task_done_async(&source.is_task_done).await;
                     let state = source.state.clone();
                     let committed = tokio::task::spawn_blocking(move || {
                         build_playlist_snapshot(&work_dir, &state, track_idx, done, true)
@@ -495,14 +537,7 @@ fn render_vod_track_playlist(
     if segments.is_empty() {
         return None;
     }
-    let mut guard = state.lock().expect("HLS 流状态锁不会中毒");
-    let ext = resolve_vod_track_ext(
-        track.kind,
-        &segments,
-        work_dir,
-        &mut guard.ext_cache,
-        track_idx,
-    );
+    let ext = resolve_vod_track_ext(track.kind, &segments, work_dir, state, track_idx);
     Some(render_media_playlist(
         &segments,
         uri_prefix,
@@ -515,7 +550,7 @@ fn resolve_vod_track_ext(
     kind: TrackKind,
     segments: &[ParsedSegment],
     work_dir: &Path,
-    cache: &mut HashMap<usize, &'static str>,
+    state: &Arc<Mutex<HlsStreamState>>,
     track: usize,
 ) -> &'static str {
     if kind == TrackKind::Subtitles {
@@ -524,22 +559,22 @@ fn resolve_vod_track_ext(
     if segments.iter().any(|s| s.init_file.is_some()) {
         return "m4s";
     }
-    if let Some(&ext) = cache.get(&track) {
+    if let Some(&ext) = state
+        .lock()
+        .expect("HLS 流状态锁不会中毒")
+        .ext_cache
+        .get(&track)
+    {
         return ext;
     }
-    let disk_sample = segments
-        .iter()
-        .find(|s| s.path.is_file())
-        .map(|s| s.path.clone())
-        .or_else(|| {
-            scan_track_segments(work_dir, track)
-                .into_iter()
-                .next()
-                .map(|s| s.path)
-        });
-    if let Some(sample) = disk_sample {
-        let ext = sniff_standalone_ext(&sample);
-        cache.insert(track, ext);
+    // 锁外单次目录枚举嗅探（避免持锁对数千片逐一 stat），有已落盘样本则缓存结果
+    if let Some(sample) = scan_track_segments(work_dir, track).into_iter().next() {
+        let ext = sniff_standalone_ext(&sample.path);
+        state
+            .lock()
+            .expect("HLS 流状态锁不会中毒")
+            .ext_cache
+            .insert(track, ext);
         return ext;
     }
     "ts"
@@ -1117,6 +1152,8 @@ async fn serve_static_hls_file(
     rel_path: &str,
     range_header: Option<&str>,
     head_only: bool,
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
 ) -> std::io::Result<()> {
     let Some(safe_path) = resolve_safe_subpath(root, rel_path) else {
         return write_404(socket).await;
@@ -1124,10 +1161,14 @@ async fn serve_static_hls_file(
     let ext = safe_path.extension().and_then(|e| e.to_str()).unwrap_or("");
     serve_disk_file(
         socket,
-        &safe_path,
-        mime_for_hls_ext(ext),
-        range_header,
-        head_only,
+        DiskFileServe {
+            path: &safe_path,
+            mime: mime_for_hls_ext(ext),
+            range_header,
+            head_only,
+        },
+        shutdown,
+        token_cancel,
     )
     .await
 }
@@ -1167,13 +1208,52 @@ fn resolve_safe_subpath(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(joined)
 }
 
+/// 可中断写出：在服务关闭或令牌吊销时立刻中止阻塞写操作，防止慢连接滞留占用并发名额。
+async fn write_all_cancellable(
+    socket: &mut TcpStream,
+    buf: &[u8],
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
+) -> std::io::Result<bool> {
+    if shutdown.is_cancelled() || token_cancel.is_cancelled() {
+        return Ok(false);
+    }
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(false),
+        () = token_cancel.cancelled() => Ok(false),
+        res = socket.write_all(buf) => res.map(|()| true),
+    }
+}
+
+async fn flush_cancellable(
+    socket: &mut TcpStream,
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
+) -> std::io::Result<()> {
+    if shutdown.is_cancelled() || token_cancel.is_cancelled() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(()),
+        () = token_cancel.cancelled() => Ok(()),
+        res = socket.flush() => res,
+    }
+}
+
 async fn serve_disk_file(
     socket: &mut TcpStream,
-    path: &Path,
-    mime: &str,
-    range_header: Option<&str>,
-    head_only: bool,
+    file: DiskFileServe<'_>,
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
 ) -> std::io::Result<()> {
+    let DiskFileServe {
+        path,
+        mime,
+        range_header,
+        head_only,
+    } = file;
     let check_path = path.to_path_buf();
     let meta = tokio::task::spawn_blocking(move || {
         let f = open_no_follow(&check_path)?;
@@ -1200,8 +1280,10 @@ async fn serve_disk_file(
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                 );
-                socket.write_all(head.as_bytes()).await?;
-                return socket.flush().await;
+                if write_all_cancellable(socket, head.as_bytes(), shutdown, token_cancel).await? {
+                    flush_cancellable(socket, shutdown, token_cancel).await?;
+                }
+                return Ok(());
             }
             ("HTTP/1.1 200 OK", 0, total - 1, None)
         }
@@ -1231,12 +1313,17 @@ async fn serve_disk_file(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    socket.write_all(head.as_bytes()).await?;
+    if !write_all_cancellable(socket, head.as_bytes(), shutdown, token_cancel).await? {
+        return Ok(());
+    }
     if head_only {
-        return socket.flush().await;
+        return flush_cancellable(socket, shutdown, token_cancel).await;
     }
     let mut pos = start;
     while pos <= end {
+        if shutdown.is_cancelled() || token_cancel.is_cancelled() {
+            return Ok(());
+        }
         let to_read = (end - pos + 1).min(HLS_CHUNK_BYTES as u64) as usize;
         let read_path = path.to_path_buf();
         let read_pos = pos;
@@ -1251,27 +1338,33 @@ async fn serve_disk_file(
         if bytes.is_empty() {
             return Ok(());
         }
-        socket.write_all(&bytes).await?;
+        if !write_all_cancellable(socket, &bytes, shutdown, token_cancel).await? {
+            return Ok(());
+        }
         pos += bytes.len() as u64;
     }
-    socket.flush().await
+    flush_cancellable(socket, shutdown, token_cancel).await
 }
 
 async fn write_m3u8_response(
     socket: &mut TcpStream,
     body: &str,
     head_only: bool,
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
 ) -> std::io::Result<()> {
     let bytes = body.as_bytes();
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
-    socket.write_all(head.as_bytes()).await?;
-    if !head_only {
-        socket.write_all(bytes).await?;
+    if !write_all_cancellable(socket, head.as_bytes(), shutdown, token_cancel).await? {
+        return Ok(());
     }
-    socket.flush().await
+    if !head_only && !write_all_cancellable(socket, bytes, shutdown, token_cancel).await? {
+        return Ok(());
+    }
+    flush_cancellable(socket, shutdown, token_cancel).await
 }
 
 async fn write_404(socket: &mut TcpStream) -> std::io::Result<()> {

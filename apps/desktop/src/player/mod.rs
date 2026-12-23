@@ -166,6 +166,7 @@ impl Player {
                     encode_command(json!(["script-message", "solen-theme", theme_key(theme)])),
                     encode_command(json!(["script-message", "solen-lang", language.tag()])),
                     encode_command(json!(["script-message", "solen-title", title])),
+                    encode_command(json!(["script-message", "solen-resume-at", "0"])),
                     encode_command(json!(["loadfile", stream_url, "replace"])),
                     encode_command(json!(["set_property", "pause", false])),
                     encode_command(json!(["script-message", "solen-focus"])),
@@ -229,19 +230,15 @@ impl Player {
             return;
         }
         let was_paused = active.snapshot.paused;
-        let load_cmd = match active.snapshot.position_secs {
-            Some(pos) if pos > 0.5 => encode_command(json!([
-                "loadfile",
-                stream_url,
-                "replace",
-                -1,
-                { "start": format!("{pos:.2}") }
-            ])),
-            _ => encode_command(json!(["loadfile", stream_url, "replace"])),
+        // 统一使用 3 参数 loadfile + 脚本消息 solen-resume-at，兼容 Linux 发行版 mpv 0.35–0.37 及内置 0.42+
+        let resume_arg = match active.snapshot.position_secs {
+            Some(pos) if pos > 0.5 => format!("{pos:.3}"),
+            _ => "0".to_owned(),
         };
         let cmds = [
             encode_command(json!(["script-message", "solen-title", title])),
-            load_cmd,
+            encode_command(json!(["script-message", "solen-resume-at", resume_arg])),
+            encode_command(json!(["loadfile", stream_url, "replace"])),
             encode_command(json!(["set_property", "pause", was_paused])),
         ];
         let mut ok = true;

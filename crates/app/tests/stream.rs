@@ -428,7 +428,7 @@ fn direct_file_video_range_stream_preserves_integrity_and_final_hash() {
     service.close().unwrap();
 }
 
-/// 3. HLS（m3u8）点播全片时长与快进按需提权端到端验证：真实驱动 `hs-m3u8` 下载并门控在途分片，
+/// HLS（m3u8）点播全片时长与快进按需提权端到端验证：真实驱动 `hs-m3u8` 下载并门控在途分片，
 /// 核验完整 VOD 列表（全片时长 + `#EXT-X-ENDLIST`）、已落盘分片直读、快进请求未下载分片时触发
 /// `prioritize_segment` 抢先拉取并等待原子落盘返回、路径穿越拒绝、下载完成合并 MP4 后自动切流到成品 Range 流（且旧令牌吊销）以及移除任务后吊销。
 #[test]
