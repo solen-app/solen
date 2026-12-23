@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hs_m3u8_core::{JobControl, TrackKind, VodManifest, VodTrackManifest};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
@@ -22,8 +23,12 @@ use crate::stream::{
     write_simple_response,
 };
 
-/// 首次请求动态播放列表但尚无分片落盘时最多等待时长。
+/// 首次请求动态播放列表但尚无清单/分片落盘时最多等待时长。
 const INITIAL_SEGMENT_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+/// 点播快进请求尚未落盘分片时按需提权等待上限。
+const WAIT_SEGMENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// 等待未落盘分片期间重新确认提权的周期，防止并发探针覆盖提权槽位。
+const REASSERT_PRIORITY_INTERVAL: Duration = Duration::from_secs(1);
 /// 点播首片并发乱序（如第 1 片比第 0 片早几毫秒落盘）时短暂等待前序片的窗口。
 const HEAD_ORDER_GRACE: Duration = Duration::from_millis(250);
 /// 静态/动态分片写出单块大小（64 KiB）。
@@ -46,6 +51,8 @@ pub(crate) struct HlsStreamSource {
     pub final_hls_dir: Option<PathBuf>,
     /// 查询任务是否已确认完成（`Status::Done`）。
     pub is_task_done: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// 查询运行中 HLS 任务的 [`JobControl`]，用于读取完整点播清单与快进按需提权。
+    pub vod_control: Arc<dyn Fn() -> Option<JobControl> + Send + Sync>,
     pub live: bool,
     pub state: Arc<Mutex<HlsStreamState>>,
 }
@@ -56,11 +63,28 @@ struct ParsedSegment {
     session: u32,
     sequence: u64,
     discontinuity: u64,
-    init: Option<String>,
+    /// init 段文件名（如 `init-0123456789abcdef.mp4`），无 init 段为 `None`
+    init_file: Option<String>,
     duration_us: u64,
     /// 去掉 `.seg` 后的文件主干（用于构造带真实媒体后缀的只读 URI）
     stem: String,
     path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaylistMode {
+    Vod,
+    Event { ended: bool },
+}
+
+struct SegmentRequest<'a> {
+    track_idx: usize,
+    sequence: u64,
+    actual_name: &'a str,
+    path: &'a Path,
+    mime: &'a str,
+    range_header: Option<&'a str>,
+    head_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,26 +208,102 @@ pub(crate) async fn handle_hls_request(
                 return write_404(socket).await;
             };
             let actual_name = format!("{stem}.seg");
-            if parse_segment_name(&actual_name, PathBuf::new()).is_none() {
+            let Some(parsed) = parse_segment_name(&actual_name, PathBuf::new()) else {
                 return write_404(socket).await;
-            }
+            };
             let path = source
                 .work_dir
                 .join("tracks")
                 .join(track_str)
                 .join(&actual_name);
-            return serve_disk_file(
+            return serve_segment_on_demand(
                 socket,
-                &path,
-                mime_for_hls_ext(ext),
-                range_header,
-                head_only,
+                source,
+                SegmentRequest {
+                    track_idx,
+                    sequence: parsed.sequence,
+                    actual_name: &actual_name,
+                    path: &path,
+                    mime: mime_for_hls_ext(ext),
+                    range_header,
+                    head_only,
+                },
+                shutdown,
+                token_cancel,
             )
             .await;
         }
     }
 
     write_404(socket).await
+}
+
+/// 提供点播/直播分片：磁盘已落盘时 0ms 直读；点播运行中请求尚未落盘的分片时，
+/// 立即触发 `JobControl::prioritize_segment` 提权并等待原子落盘，客户端断开或任务暂停时立即退出。
+async fn serve_segment_on_demand(
+    socket: &mut TcpStream,
+    source: &HlsStreamSource,
+    req: SegmentRequest<'_>,
+    shutdown: &CancellationToken,
+    token_cancel: &CancellationToken,
+) -> std::io::Result<()> {
+    if is_regular_file(req.path).await {
+        return serve_disk_file(socket, req.path, req.mime, req.range_header, req.head_only).await;
+    }
+    if source.live {
+        return write_404(socket).await;
+    }
+    let Some(ctl) = (source.vod_control)() else {
+        return write_404(socket).await;
+    };
+    if let Some(manifest) = ctl.vod_manifest() {
+        let planned = manifest.tracks.get(req.track_idx).is_some_and(|t| {
+            t.segments
+                .iter()
+                .any(|s| s.sequence == req.sequence && s.file_name == req.actual_name)
+        });
+        if !planned {
+            return write_404(socket).await;
+        }
+    }
+
+    ctl.prioritize_segment(req.track_idx, req.sequence);
+    let deadline = Instant::now() + WAIT_SEGMENT_TIMEOUT;
+    let mut last_assert = Instant::now();
+    loop {
+        if is_regular_file(req.path).await {
+            return serve_disk_file(socket, req.path, req.mime, req.range_header, req.head_only)
+                .await;
+        }
+        if (source.is_task_done)() || Instant::now() >= deadline {
+            break;
+        }
+        let Some(live_ctl) = (source.vod_control)() else {
+            break;
+        };
+        if last_assert.elapsed() >= REASSERT_PRIORITY_INTERVAL {
+            live_ctl.prioritize_segment(req.track_idx, req.sequence);
+            last_assert = Instant::now();
+        }
+        if !wait_poll_or_disconnect(socket, shutdown, token_cancel).await {
+            return Ok(());
+        }
+    }
+    if is_regular_file(req.path).await {
+        return serve_disk_file(socket, req.path, req.mime, req.range_header, req.head_only).await;
+    }
+    write_404(socket).await
+}
+
+async fn is_regular_file(path: &Path) -> bool {
+    let check_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        open_no_follow(&check_path)
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| m.file_type().is_file())
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn serve_root_playlist(
@@ -249,6 +349,27 @@ async fn wait_and_build_playlist(
         if shutdown.is_cancelled() || token_cancel.is_cancelled() {
             return None;
         }
+        // 点播运行中：优先等待并采用 VodManifest 输出完整片长 VOD 播放列表，支持任意时间点快进按需提权
+        if !source.live
+            && let Some(ctl) = (source.vod_control)()
+        {
+            if let Some(manifest) = ctl.vod_manifest() {
+                let work_dir = source.work_dir.clone();
+                let state = source.state.clone();
+                return tokio::task::spawn_blocking(move || {
+                    build_vod_manifest_playlist(&manifest, &work_dir, &state, track_idx)
+                })
+                .await
+                .ok()
+                .flatten();
+            }
+            if Instant::now() < deadline {
+                if !wait_poll_or_disconnect(socket, shutdown, token_cancel).await {
+                    return None;
+                }
+                continue;
+            }
+        }
         let work_dir = source.work_dir.clone();
         let done = (source.is_task_done)();
         let live = source.live;
@@ -290,6 +411,138 @@ async fn wait_and_build_playlist(
             return None;
         }
     }
+}
+
+/// 基于点播完整计划清单 [`VodManifest`] 渲染全片时长 `#EXT-X-PLAYLIST-TYPE:VOD` 列表或多轨 Master Playlist。
+fn build_vod_manifest_playlist(
+    manifest: &VodManifest,
+    work_dir: &Path,
+    state: &Arc<Mutex<HlsStreamState>>,
+    only_track: Option<usize>,
+) -> Option<String> {
+    let layout = load_job_layout(work_dir);
+    if let Some(t) = only_track {
+        let track = manifest.tracks.get(t)?;
+        return render_vod_track_playlist(work_dir, state, t, track, "");
+    }
+    let active_tracks: Vec<usize> = manifest
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.segments.is_empty())
+        .map(|(idx, _)| idx)
+        .collect();
+    if active_tracks.is_empty() {
+        return None;
+    }
+    if active_tracks.len() == 1 {
+        let t = active_tracks[0];
+        let prefix = format!("track/{t}/");
+        return render_vod_track_playlist(work_dir, state, t, &manifest.tracks[t], &prefix);
+    }
+    let manifest_roles: Vec<(usize, TrackRole)> = manifest
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            let role = if idx == active_tracks[0] {
+                TrackRole::Variant
+            } else {
+                match t.kind {
+                    TrackKind::Video => TrackRole::Variant,
+                    TrackKind::Audio => TrackRole::Audio,
+                    TrackKind::Subtitles => TrackRole::Subtitles,
+                }
+            };
+            (idx, role)
+        })
+        .collect();
+    Some(render_master_playlist(
+        &layout,
+        &active_tracks,
+        None,
+        Some(&manifest_roles),
+    ))
+}
+
+fn render_vod_track_playlist(
+    work_dir: &Path,
+    state: &Arc<Mutex<HlsStreamState>>,
+    track_idx: usize,
+    track: &VodTrackManifest,
+    uri_prefix: &str,
+) -> Option<String> {
+    if track.segments.is_empty() {
+        return None;
+    }
+    let track_dir = work_dir.join("tracks").join(track_idx.to_string());
+    let segments: Vec<ParsedSegment> = track
+        .segments
+        .iter()
+        .filter_map(|seg| {
+            let stem = seg.file_name.strip_suffix(".seg")?;
+            Some(ParsedSegment {
+                session: 0,
+                sequence: seg.sequence,
+                discontinuity: seg.discontinuity,
+                init_file: seg.init_file.clone(),
+                duration_us: seg.duration_us,
+                stem: stem.to_owned(),
+                path: track_dir.join(&seg.file_name),
+            })
+        })
+        .collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let mut guard = state.lock().expect("HLS 流状态锁不会中毒");
+    let ext = resolve_vod_track_ext(
+        track.kind,
+        &segments,
+        work_dir,
+        &mut guard.ext_cache,
+        track_idx,
+    );
+    Some(render_media_playlist(
+        &segments,
+        uri_prefix,
+        ext,
+        PlaylistMode::Vod,
+    ))
+}
+
+fn resolve_vod_track_ext(
+    kind: TrackKind,
+    segments: &[ParsedSegment],
+    work_dir: &Path,
+    cache: &mut HashMap<usize, &'static str>,
+    track: usize,
+) -> &'static str {
+    if kind == TrackKind::Subtitles {
+        return "vtt";
+    }
+    if segments.iter().any(|s| s.init_file.is_some()) {
+        return "m4s";
+    }
+    if let Some(&ext) = cache.get(&track) {
+        return ext;
+    }
+    let disk_sample = segments
+        .iter()
+        .find(|s| s.path.is_file())
+        .map(|s| s.path.clone())
+        .or_else(|| {
+            scan_track_segments(work_dir, track)
+                .into_iter()
+                .next()
+                .map(|s| s.path)
+        });
+    if let Some(sample) = disk_sample {
+        let ext = sniff_standalone_ext(&sample);
+        cache.insert(track, ext);
+        return ext;
+    }
+    "ts"
 }
 
 enum PlaylistOutcome {
@@ -346,10 +599,15 @@ fn build_playlist_snapshot(
         && primary_segs.len() < 4
         && !has_locked_start(state, primary)
     {
-        let master = render_master_playlist(&layout, &track_indices, work_dir);
+        let master = render_master_playlist(&layout, &track_indices, Some(work_dir), None);
         return PlaylistOutcome::WaitHeadOrder(master);
     }
-    PlaylistOutcome::Ready(render_master_playlist(&layout, &track_indices, work_dir))
+    PlaylistOutcome::Ready(render_master_playlist(
+        &layout,
+        &track_indices,
+        Some(work_dir),
+        None,
+    ))
 }
 
 fn has_locked_start(state: &Arc<Mutex<HlsStreamState>>, track: usize) -> bool {
@@ -381,7 +639,8 @@ fn build_single_track_playlist(
         let first = (all[0].session, all[0].sequence);
         if !live_or_commit_now && !done && first.0 == 0 && first.1 > 0 && all.len() < 4 {
             let ext = resolve_track_ext(role, &all, &mut guard.ext_cache, track);
-            let preview = render_media_playlist(&all, uri_prefix, ext, done);
+            let preview =
+                render_media_playlist(&all, uri_prefix, ext, PlaylistMode::Event { ended: done });
             return PlaylistOutcome::WaitHeadOrder(preview);
         }
         guard.locked_start.insert(track, first);
@@ -393,7 +652,12 @@ fn build_single_track_playlist(
         return PlaylistOutcome::Empty;
     }
     let ext = resolve_track_ext(role, &selected, &mut guard.ext_cache, track);
-    PlaylistOutcome::Ready(render_media_playlist(&selected, uri_prefix, ext, done))
+    PlaylistOutcome::Ready(render_media_playlist(
+        &selected,
+        uri_prefix,
+        ext,
+        PlaylistMode::Event { ended: done },
+    ))
 }
 
 /// 从 `locked_start` 起取连续可用分片前缀（防止并发乱序拉片造成空洞跳帧或 `MEDIA-SEQUENCE` 回退）。
@@ -429,7 +693,7 @@ fn resolve_track_ext(
     if role == TrackRole::Subtitles {
         return "vtt";
     }
-    if segments.iter().any(|s| s.init.is_some()) {
+    if segments.iter().any(|s| s.init_file.is_some()) {
         return "m4s";
     }
     if let Some(&ext) = cache.get(&track) {
@@ -447,7 +711,7 @@ fn render_media_playlist(
     segments: &[ParsedSegment],
     prefix: &str,
     default_ext: &str,
-    ended: bool,
+    mode: PlaylistMode,
 ) -> String {
     let target = segments
         .iter()
@@ -456,8 +720,12 @@ fn render_media_playlist(
         .unwrap_or(2)
         .max(1);
     let media_seq = segments.first().map_or(0, |s| s.sequence);
+    let (playlist_type, ended) = match mode {
+        PlaylistMode::Vod => ("VOD", true),
+        PlaylistMode::Event { ended } => ("EVENT", ended),
+    };
     let mut text = format!(
-        "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{media_seq}\n#EXT-X-PLAYLIST-TYPE:EVENT\n"
+        "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{media_seq}\n#EXT-X-PLAYLIST-TYPE:{playlist_type}\n"
     );
     let mut last_group: Option<(u32, u64)> = None;
     let mut last_init: Option<&str> = None;
@@ -470,13 +738,13 @@ fn render_media_playlist(
             last_init = None;
         }
         last_group = Some(group);
-        if let Some(init_fp) = seg.init.as_deref()
-            && last_init != Some(init_fp)
+        if let Some(init_file) = seg.init_file.as_deref()
+            && last_init != Some(init_file)
         {
-            text.push_str(&format!("#EXT-X-MAP:URI=\"{prefix}init-{init_fp}.mp4\"\n"));
-            last_init = Some(init_fp);
+            text.push_str(&format!("#EXT-X-MAP:URI=\"{prefix}{init_file}\"\n"));
+            last_init = Some(init_file);
         }
-        let ext = if seg.init.is_some() {
+        let ext = if seg.init_file.is_some() {
             "m4s"
         } else {
             default_ext
@@ -494,7 +762,12 @@ fn render_media_playlist(
     text
 }
 
-fn render_master_playlist(layout: &JobLayout, tracks: &[usize], work_dir: &Path) -> String {
+fn render_master_playlist(
+    layout: &JobLayout,
+    tracks: &[usize],
+    require_disk_segments_in: Option<&Path>,
+    role_overrides: Option<&[(usize, TrackRole)]>,
+) -> String {
     let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:6\n");
     let mut has_audio = false;
     let mut has_subs = false;
@@ -502,12 +775,17 @@ fn render_master_playlist(layout: &JobLayout, tracks: &[usize], work_dir: &Path)
     let mut subs_n = 0usize;
 
     for &t in tracks.iter().skip(1) {
-        // 尚无分片的附属轨道暂不挂入，避免 mpv 拉取失败拖慢主画面开播
-        if scan_track_segments(work_dir, t).is_empty() {
+        // 磁盘增量模式下，尚无分片的附属轨道暂不挂入，避免播放器拉取空子轨报错
+        if let Some(work_dir) = require_disk_segments_in
+            && scan_track_segments(work_dir, t).is_empty()
+        {
             continue;
         }
         let meta = layout.tracks.iter().find(|m| m.index == t);
-        let role = meta.map_or(TrackRole::Audio, |m| m.role);
+        let role = role_overrides
+            .and_then(|list| list.iter().find(|(idx, _)| *idx == t).map(|(_, r)| *r))
+            .or_else(|| meta.map(|m| m.role))
+            .unwrap_or(TrackRole::Audio);
         let (kind_str, group_id, fallback_name) = match role {
             TrackRole::Audio => {
                 audio_n += 1;
@@ -751,10 +1029,10 @@ fn parse_segment_name(file_name: &str, path: PathBuf) -> Option<ParsedSegment> {
     if discontinuity.to_string() != disc_s {
         return None;
     }
-    let init = if init_s == "none" {
+    let init_file = if init_s == "none" {
         None
     } else if is_16_hex(init_s) {
-        Some(init_s.to_owned())
+        Some(format!("init-{init_s}.mp4"))
     } else {
         return None;
     };
@@ -769,7 +1047,7 @@ fn parse_segment_name(file_name: &str, path: PathBuf) -> Option<ParsedSegment> {
         session,
         sequence,
         discontinuity,
-        init,
+        init_file,
         duration_us,
         stem: stem.to_owned(),
         path,
@@ -1011,7 +1289,7 @@ mod tests {
         assert_eq!(parsed.session, 0);
         assert_eq!(parsed.sequence, 12);
         assert_eq!(parsed.discontinuity, 0);
-        assert_eq!(parsed.init, None);
+        assert_eq!(parsed.init_file, None);
         assert_eq!(parsed.duration_us, 4_004_000);
         assert_eq!(parsed.stem, "0-fresh-12-0-none-4004000-4b609d7c2bbb3db0");
 
@@ -1036,7 +1314,7 @@ mod tests {
             session: 0,
             sequence: seq,
             discontinuity: 0,
-            init: None,
+            init_file: None,
             duration_us: 4_000_000,
             stem: format!("0-fresh-{seq}-0-none-4000000-0123456789abcdef"),
             path: PathBuf::new(),

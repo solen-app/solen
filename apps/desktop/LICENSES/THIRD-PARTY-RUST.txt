@@ -224,13 +224,13 @@ heapless 0.9.4  MIT OR Apache-2.0  https://github.com/rust-embedded/heapless
 hex 0.4.3  MIT OR Apache-2.0  https://github.com/KokaKiwi/rust-hex
 hkdf 0.12.4  MIT OR Apache-2.0  https://github.com/RustCrypto/KDFs/
 hmac 0.12.1  MIT OR Apache-2.0  https://github.com/RustCrypto/MACs
-hs-m3u8-core 0.3.3  MIT  https://github.com/x-haose/hs-m3u8
-hs-m3u8-dash 0.3.3  MIT  https://github.com/x-haose/hs-m3u8
+hs-m3u8-core 0.3.4  MIT  https://github.com/x-haose/hs-m3u8
+hs-m3u8-dash 0.3.4  MIT  https://github.com/x-haose/hs-m3u8
 hs-m3u8-ffmpeg-sys 0.2.0  MIT AND LGPL-2.1-or-later  https://github.com/x-haose/hs-m3u8
-hs-m3u8-hls 0.3.3  MIT  https://github.com/x-haose/hs-m3u8
-hs-m3u8-remux 0.3.3  MIT  https://github.com/x-haose/hs-m3u8
-hs-m3u8-subtitle 0.3.3  MIT  https://github.com/x-haose/hs-m3u8
-hs-m3u8-sysproxy 0.3.3  MIT  https://github.com/x-haose/hs-m3u8
+hs-m3u8-hls 0.3.4  MIT  https://github.com/x-haose/hs-m3u8
+hs-m3u8-remux 0.3.4  MIT  https://github.com/x-haose/hs-m3u8
+hs-m3u8-subtitle 0.3.4  MIT  https://github.com/x-haose/hs-m3u8
+hs-m3u8-sysproxy 0.3.4  MIT  https://github.com/x-haose/hs-m3u8
 html5ever 0.27.0  MIT OR Apache-2.0  https://github.com/servo/html5ever
 http 1.5.0  MIT OR Apache-2.0  https://github.com/hyperium/http
 http-body 1.1.0  MIT  https://github.com/hyperium/http-body
@@ -11300,13 +11300,13 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-hs-m3u8-core 0.3.3：LICENSE
-hs-m3u8-dash 0.3.3：LICENSE
+hs-m3u8-core 0.3.4：LICENSE
+hs-m3u8-dash 0.3.4：LICENSE
 hs-m3u8-ffmpeg-sys 0.2.0：LICENSE
-hs-m3u8-hls 0.3.3：LICENSE
-hs-m3u8-remux 0.3.3：LICENSE
-hs-m3u8-subtitle 0.3.3：LICENSE
-hs-m3u8-sysproxy 0.3.3：LICENSE
+hs-m3u8-hls 0.3.4：LICENSE
+hs-m3u8-remux 0.3.4：LICENSE
+hs-m3u8-subtitle 0.3.4：LICENSE
+hs-m3u8-sysproxy 0.3.4：LICENSE
 --------------------------------------------------------------------------------
 
 MIT License

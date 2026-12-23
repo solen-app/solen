@@ -801,6 +801,8 @@ impl Ending {
 /// 自己有锁，同样排在 `store` 之后、不与别的嵌套）。
 struct Shared {
     engine: Engine,
+    /// 引擎 HTTP 全局最大请求数（同时约束单 HLS 任务分片并发上限，避免待调度分片过早脱离 `Fetcher::pending` 削弱快进提权响应）
+    max_requests: NonZeroUsize,
     store: Mutex<Store>,
     /// 关闭了（[`Service::close`]）：不再开始任务。在 `store` 锁内置上与查看（释放服务时独占，不用锁），关闭之后开始的
     /// 任务不会漏取消
@@ -1093,6 +1095,7 @@ impl Service {
         let public_cache = data_root.map(|dir| dir.join("public_trackers.txt"));
         let shared = Arc::new(Shared {
             engine,
+            max_requests,
             store: Mutex::new(store),
             closed: AtomicBool::new(false),
             running: Mutex::new(HashMap::new()),
@@ -2397,6 +2400,16 @@ impl Handle {
                     }
                     t.status == Status::Done
                 });
+                let shared_for_ctl = Arc::downgrade(&self.shared);
+                let vod_control: Arc<dyn Fn() -> Option<JobControl> + Send + Sync> =
+                    Arc::new(move || {
+                        let shared = shared_for_ctl.upgrade()?;
+                        let running = lock(&shared.running);
+                        match &running.get(&id)?.control {
+                            Control::Hls(ctl) => Some(ctl.clone()),
+                            _ => None,
+                        }
+                    });
                 self.shared.stream.register(
                     id,
                     None,
@@ -2405,6 +2418,7 @@ impl Handle {
                         work_dir,
                         final_hls_dir,
                         is_task_done,
+                        vod_control,
                         live: hls.live,
                         state: Arc::new(Mutex::new(crate::stream_hls::HlsStreamState::default())),
                     }),
@@ -5335,9 +5349,12 @@ impl Shared {
         };
         Ok(match &task.spec.kind {
             Kind::Pending(_) => unreachable!("还没定下的任务不下载：继续时重新准备"),
-            Kind::Hls(_) => {
-                Launched::Hls(self.engine.start(request(task, proxy()?, &headers())?)?)
-            }
+            Kind::Hls(_) => Launched::Hls(self.engine.start(request(
+                task,
+                proxy()?,
+                &headers(),
+                self.max_requests,
+            )?)?),
             Kind::File(file) => {
                 Launched::File(self.launch_file(task, file, proxy()?, &headers())?)
             }
@@ -7497,13 +7514,19 @@ fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), 
 
 /// 照 HLS 任务建请求，经代理 `proxy`（设置里的）：任务目录照 [`Task::work_dir`] 指定，没有时报 [`Error::NoWorkDir`]；
 /// 不是直播时不开录制，来源是直播就报 [`hs_m3u8_core::Error::LiveNotEnabled`]。不是 HLS 任务时报 [`Error::NotHls`]。
-fn request(task: &Task, proxy: Proxy, headers: &[(String, String)]) -> Result<JobRequest, Error> {
+fn request(
+    task: &Task,
+    proxy: Proxy,
+    headers: &[(String, String)],
+    max_requests: NonZeroUsize,
+) -> Result<JobRequest, Error> {
     let hls = task.spec.hls().ok_or(Error::NotHls(task.id))?;
     let mut source = Source::new(task.spec.url.clone());
     source.preference = Preference::from(&hls.preference);
     source.http.headers = headers.to_vec();
     source.http.proxy = proxy;
     let mut request = JobRequest::new(source, output_options(task)?);
+    request.concurrency = JobRequest::DEFAULT_CONCURRENCY.min(max_requests);
     request.audio_only = hls.audio_only;
     if !hls.live {
         request.live = None;

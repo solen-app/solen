@@ -428,9 +428,13 @@ fn direct_file_video_range_stream_preserves_integrity_and_final_hash() {
     service.close().unwrap();
 }
 
-/// 3. HLS（m3u8）边下边播端到端验证：真实驱动 `hs-m3u8` 下载并门控后续分片，核验动态 Event M3U8、`work_dir` 已解密原子分片逐字节直读、路径穿越拒绝、下载完成合并 MP4 后自动切流到成品 Range 流（且旧动态令牌吊销）以及移除任务后吊销。
+/// 3. HLS（m3u8）点播全片时长与快进按需提权端到端验证：真实驱动 `hs-m3u8` 下载并门控在途分片，
+/// 核验完整 VOD 列表（全片时长 + `#EXT-X-ENDLIST`）、已落盘分片直读、快进请求未下载分片时触发
+/// `prioritize_segment` 抢先拉取并等待原子落盘返回、路径穿越拒绝、下载完成合并 MP4 后自动切流到成品 Range 流（且旧令牌吊销）以及移除任务后吊销。
 #[test]
 fn hls_workdir_dynamic_playlist_and_finished_handoff() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
     let dir = test_dir("hls-stream");
     let downloads = dir.join("downloads");
     std::fs::create_dir_all(&downloads).unwrap();
@@ -439,46 +443,98 @@ fn hls_workdir_dynamic_playlist_and_finished_handoff() {
     let seg0 = std::fs::read(fixtures.join("seg0.ts")).unwrap();
     let seg1 = std::fs::read(fixtures.join("seg1.ts")).unwrap();
 
-    let seg1_arrived = Arc::new(tokio::sync::Notify::new());
-    let seg1_release = Arc::new(tokio::sync::Notify::new());
-    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nseg0.ts\n#EXTINF:1.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    // 构造 20 片点播（每 2 片一组）：heads 拉偶数片，rest 并发 4（受 open_service max_requests=4 约束）占满 p1/p3/p5/p7，
+    // p9/p11/p13/p15/p17/p19 留在 pending 队列中
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n");
+    for i in 0..20usize {
+        if i > 0 && i % 2 == 0 {
+            playlist.push_str("#EXT-X-DISCONTINUITY\n");
+        }
+        playlist.push_str(&format!("#EXTINF:1.0,\np{i}.ts\n"));
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+
+    let gated_names: [&str; 4] = ["p1.ts", "p3.ts", "p5.ts", "p7.ts"];
+    let gated_arrived_count = Arc::new(AtomicUsize::new(0));
+    let all_gated_arrived = Arc::new(tokio::sync::Notify::new());
+    let release_p1 = Arc::new(tokio::sync::Notify::new());
+    let p1_released = Arc::new(AtomicBool::new(false));
+    let release_all = Arc::new(tokio::sync::Notify::new());
+    let all_released = Arc::new(AtomicBool::new(false));
+    let p9_hits = Arc::new(AtomicUsize::new(0));
+    let p19_hits = Arc::new(AtomicUsize::new(0));
+    let p9_hits_when_p19_arrived = Arc::new(AtomicUsize::new(usize::MAX));
 
     let rt = Runtime::new().unwrap();
     let base = rt.block_on({
         let seg0 = seg0.clone();
         let seg1 = seg1.clone();
-        let arrived = seg1_arrived.clone();
-        let release = seg1_release.clone();
-        let released = released.clone();
+        let playlist = playlist.clone();
+        let gated_arrived_count = gated_arrived_count.clone();
+        let all_gated_arrived = all_gated_arrived.clone();
+        let release_p1 = release_p1.clone();
+        let p1_released = p1_released.clone();
+        let release_all = release_all.clone();
+        let all_released = all_released.clone();
+        let p9_hits = p9_hits.clone();
+        let p19_hits = p19_hits.clone();
+        let p9_hits_when_p19_arrived = p9_hits_when_p19_arrived.clone();
         async move {
             let app = Router::new().fallback(move |uri: axum::http::Uri| {
                 let path = uri.path().trim_start_matches('/').to_owned();
                 let seg0 = seg0.clone();
                 let seg1 = seg1.clone();
-                let arrived = arrived.clone();
-                let release = release.clone();
-                let released = released.clone();
+                let playlist = playlist.clone();
+                let gated_arrived_count = gated_arrived_count.clone();
+                let all_gated_arrived = all_gated_arrived.clone();
+                let release_p1 = release_p1.clone();
+                let p1_released = p1_released.clone();
+                let release_all = release_all.clone();
+                let all_released = all_released.clone();
+                let p9_hits = p9_hits.clone();
+                let p19_hits = p19_hits.clone();
+                let p9_hits_when_p19_arrived = p9_hits_when_p19_arrived.clone();
                 async move {
-                    match path.as_str() {
-                        "index.m3u8" => (
+                    if path == "index.m3u8" {
+                        return (
                             StatusCode::OK,
                             [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
-                            playlist.as_bytes().to_vec(),
+                            playlist.into_bytes(),
                         )
-                            .into_response(),
-                        "seg0.ts" => (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp2t")], seg0)
-                            .into_response(),
-                        "seg1.ts" => {
-                            if !released.load(Ordering::Acquire) {
-                                arrived.notify_waiters();
-                                release.notified().await;
-                            }
-                            (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp2t")], seg1)
-                                .into_response()
-                        }
-                        _ => StatusCode::NOT_FOUND.into_response(),
+                            .into_response();
                     }
+                    let Some(idx) = path
+                        .strip_prefix('p')
+                        .and_then(|s| s.strip_suffix(".ts"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                    else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    if idx >= 20 {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if path == "p9.ts" {
+                        p9_hits.fetch_add(1, Ordering::AcqRel);
+                    } else if path == "p19.ts" {
+                        p9_hits_when_p19_arrived
+                            .store(p9_hits.load(Ordering::Acquire), Ordering::Release);
+                        p19_hits.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if gated_names.contains(&path.as_str()) {
+                        let n = gated_arrived_count.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n >= gated_names.len() {
+                            all_gated_arrived.notify_waiters();
+                        }
+                        if path == "p1.ts" {
+                            if !p1_released.load(Ordering::Acquire) {
+                                release_p1.notified().await;
+                            }
+                        } else if !all_released.load(Ordering::Acquire) {
+                            release_all.notified().await;
+                        }
+                    }
+                    let body = if idx % 2 == 0 { seg0 } else { seg1 };
+                    (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp2t")], body).into_response()
                 }
             });
             let listener = tokio::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
@@ -496,11 +552,13 @@ fn hls_workdir_dynamic_playlist_and_finished_handoff() {
         .unwrap();
     let task_id = pasted[0].as_ref().unwrap().id;
     rt.block_on(wait_status(&mut events, task_id, Status::Running));
-    // 等待 seg1 请求到达门控且 seg0 已原子落盘
+    // 等待 4 个在途门控全到达（此时 VodManifest 已定稿，p9..p19 均未下载且在 pending 队列中）
     rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(15), seg1_arrived.notified())
-            .await
-            .expect("等待 seg1 门控超时");
+        if gated_arrived_count.load(Ordering::Acquire) < gated_names.len() {
+            tokio::time::timeout(Duration::from_secs(15), all_gated_arrived.notified())
+                .await
+                .expect("等待 4 路并发门控到达超时");
+        }
     });
 
     let live_target = service.stream_url(task_id, None).unwrap();
@@ -510,7 +568,7 @@ fn hls_workdir_dynamic_playlist_and_finished_handoff() {
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     rt.block_on(async {
-        // 1) 下载中应输出动态 EVENT 播放列表，含 seg0（.ts 后缀）且无 ENDLIST
+        // 1) 点播下载中应直接输出完整片长 VOD 列表（含全部 20 片 + ENDLIST）
         let m3u8 = client
             .get(&live_target.url)
             .send()
@@ -519,33 +577,61 @@ fn hls_workdir_dynamic_playlist_and_finished_handoff() {
             .text()
             .await
             .unwrap();
-        assert!(m3u8.contains("#EXT-X-PLAYLIST-TYPE:EVENT"), "{m3u8}");
+        assert!(m3u8.contains("#EXT-X-PLAYLIST-TYPE:VOD"), "{m3u8}");
         assert!(m3u8.contains("#EXT-X-MEDIA-SEQUENCE:0"), "{m3u8}");
-        assert!(!m3u8.contains("#EXT-X-ENDLIST"), "{m3u8}");
-        let seg_uri = m3u8
+        assert!(m3u8.contains("#EXT-X-ENDLIST"), "{m3u8}");
+        let seg_uris: Vec<&str> = m3u8
             .lines()
-            .find(|line| !line.starts_with('#') && line.ends_with(".ts"))
-            .expect("动态 m3u8 应包含至少一个 .ts 分片 URI");
+            .filter(|line| !line.starts_with('#') && line.ends_with(".ts"))
+            .collect();
+        assert_eq!(seg_uris.len(), 20, "点播清单应包含全部 20 片: {m3u8}");
 
-        // 2) 分片字节与原始 seg0.ts 逐字节一致，且路径穿越返回 404
-        let seg_resp = client
-            .get(format!("{base_prefix}{seg_uri}"))
+        // 2) 已落盘的 p0 逐字节直读，路径穿越返回 404
+        let seg0_resp = client
+            .get(format!("{base_prefix}{}", seg_uris[0]))
             .send()
             .await
             .unwrap();
-        assert_eq!(seg_resp.status(), StatusCode::OK);
-        assert_eq!(seg_resp.bytes().await.unwrap().as_ref(), seg0.as_slice());
+        assert_eq!(seg0_resp.status(), StatusCode::OK);
+        assert_eq!(seg0_resp.bytes().await.unwrap().as_ref(), seg0.as_slice());
 
         let bad_seg = format!("{base_prefix}track/0/seg/../../job.json");
         assert_eq!(
             client.get(&bad_seg).send().await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
+
+        // 3) 快进请求尚未下载的最后一片 p19：应自动提权抢在 p13 之前拉取并直接返回逐字节一致内容
+        let p19_url = format!("{base_prefix}{}", seg_uris[19]);
+        let seek_client = client.clone();
+        let seek_req = tokio::spawn(async move {
+            let resp = seek_client.get(p19_url).send().await.unwrap();
+            let status = resp.status();
+            let body = resp.bytes().await.unwrap();
+            (status, body)
+        });
+        // 留出短暂窗口让本地服务处理请求并写入 prioritize_segment(0, 19)，随后放行 p1 腾出 1 个并发槽位
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        p1_released.store(true, Ordering::Release);
+        release_p1.notify_waiters();
+
+        let (status, body) = tokio::time::timeout(Duration::from_secs(15), seek_req)
+            .await
+            .expect("等待快进提权分片 p19 超时")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), seg1.as_slice());
+        assert_eq!(p19_hits.load(Ordering::Acquire), 1, "p19 应仅拉取一次");
+        assert_eq!(
+            p9_hits_when_p19_arrived.load(Ordering::Acquire),
+            0,
+            "提权后 p19 到达服务器时，排队更靠前的 p9 应尚未被拉取"
+        );
     });
 
-    // 3) 放行 seg1 等待下载合并完成（Status::Done）
-    released.store(true, Ordering::Release);
-    seg1_release.notify_waiters();
+    // 4) 放行其余门控，等待下载合并完成（Status::Done）
+    all_released.store(true, Ordering::Release);
+    release_all.notify_waiters();
     rt.block_on(wait_status(&mut events, task_id, Status::Done));
 
     // 4) 完成后再次取流应自动升级为成品 MP4 Range 流（新令牌），旧动态 m3u8 令牌立即失效
