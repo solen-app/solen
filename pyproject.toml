@@ -54,6 +54,8 @@ ignore = [
 "scripts/licenses.py" = ["S603", "S607"]
 # 运行系统的 codesign、xcrun、ditto、hdiutil、spctl，参数是写死的与打包出的路径
 "scripts/macos_sign.py" = ["S603", "S607"]
+# 下载锁定 commit 的官方 solen-app/extension 归档并校验 SHA-256；调用本机 xcrun、swiftc 与 codesign 构建内置 Safari .appex
+"scripts/macos_safari_appex.py" = ["S310", "S603", "S607"]
 # 运行 PATH 里的 cargo 与核对过版本的 Inno Setup ISCC.exe
 "scripts/windows_installer.py" = ["S603", "S607"]
 # 下载写死的 https 地址（锁定版本的 GitHub 发布）；运行 PATH 里的 rustc 与刚核对、解开的 Python 与 QuickJS-NG

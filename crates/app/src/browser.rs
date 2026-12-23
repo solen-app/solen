@@ -43,18 +43,27 @@ pub const MIN_EXTENSION_VERSION: &str = "0.7.1";
 /// 界面统一使用 1000 进制显示，2 MB = 2_000_000 字节；允许 0 表示不限制最小大小）。
 pub const DEFAULT_MIN_SIZE_BYTES: u64 = 2_000_000;
 
-/// 支持的浏览器种类（0.7.0 覆盖 Chrome、Edge、Firefox）。
+/// 支持的浏览器种类（Chrome、Edge、Firefox 与 macOS Safari）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BrowserKind {
     Chrome,
     Edge,
     Firefox,
+    Safari,
 }
 
 impl BrowserKind {
     /// 全部支持的浏览器（按界面展示顺序）。
-    pub const ALL: [BrowserKind; 3] =
+    pub const ALL: [BrowserKind; 4] = [
+        BrowserKind::Chrome,
+        BrowserKind::Edge,
+        BrowserKind::Firefox,
+        BrowserKind::Safari,
+    ];
+
+    /// 使用 Native Messaging 清单文件/注册表注册的浏览器。
+    pub const NATIVE_MANIFEST_BROWSERS: [BrowserKind; 3] =
         [BrowserKind::Chrome, BrowserKind::Edge, BrowserKind::Firefox];
 
     /// 存储与协议中的小写编码。
@@ -63,6 +72,7 @@ impl BrowserKind {
             BrowserKind::Chrome => "chrome",
             BrowserKind::Edge => "edge",
             BrowserKind::Firefox => "firefox",
+            BrowserKind::Safari => "safari",
         }
     }
 
@@ -72,6 +82,7 @@ impl BrowserKind {
             "chrome" => Some(BrowserKind::Chrome),
             "edge" => Some(BrowserKind::Edge),
             "firefox" => Some(BrowserKind::Firefox),
+            "safari" => Some(BrowserKind::Safari),
             _ => None,
         }
     }
@@ -82,21 +93,28 @@ impl BrowserKind {
             BrowserKind::Chrome => "Chrome",
             BrowserKind::Edge => "Edge",
             BrowserKind::Firefox => "Firefox",
+            BrowserKind::Safari => "Safari",
         }
     }
 
-    /// 对应浏览器扩展商店安装页地址。
+    /// 对应浏览器扩展商店安装页地址（Safari 扩展内置于 macOS 安装包，指向官网下载页）。
     pub fn store_url(self) -> &'static str {
         match self {
             BrowserKind::Chrome => "https://solenapp.org/extensions/chrome",
             BrowserKind::Edge => "https://solenapp.org/extensions/edge",
             BrowserKind::Firefox => "https://solenapp.org/extensions/firefox",
+            BrowserKind::Safari => "https://solenapp.org/download",
         }
     }
 
     /// 是否使用 Chromium Native Messaging 清单格式（`allowed_origins`）。
     pub fn is_chromium(self) -> bool {
         matches!(self, BrowserKind::Chrome | BrowserKind::Edge)
+    }
+
+    /// 是否通过系统 Native Messaging 清单文件/注册表注册（Safari 通过 `.app/Contents/PlugIns/*.appex` 内置发现）。
+    pub fn uses_native_messaging_manifest(self) -> bool {
+        !matches!(self, BrowserKind::Safari)
     }
 }
 
@@ -905,6 +923,34 @@ fn same_executable(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// 内置于 macOS `Solen.app/Contents/PlugIns/` 的 Safari Web Extension 包名。
+pub const SAFARI_APPEX_NAME: &str = "SolenSafariExtension.appex";
+
+/// 若 `host_exe` 位于 macOS `.app/Contents/MacOS/<bin>` 内，返回同 bundle 下的内置 Safari `.appex` 路径。
+pub fn bundled_safari_extension_path(host_exe: &Path) -> Option<PathBuf> {
+    let macos_dir = host_exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    Some(contents_dir.join("PlugIns").join(SAFARI_APPEX_NAME))
+}
+
+/// 检查当前可执行文件所在 `.app` bundle 是否包含有效的内置 Safari Web Extension（`.appex`）。
+pub fn inspect_safari_bundle(host_exe: &Path) -> BrowserRegistration {
+    let Some(appex_dir) = bundled_safari_extension_path(host_exe) else {
+        return BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest);
+    };
+    if appex_dir.join("Contents").join("Info.plist").is_file() {
+        BrowserRegistration::Registered
+    } else {
+        BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest)
+    }
+}
+
 /// Unix 平台（macOS / Linux）各浏览器的 Native Messaging 清单文件路径。
 pub fn unix_manifest_path(browser: BrowserKind, home: &Path, macos: bool) -> PathBuf {
     let filename = format!("{NATIVE_HOST_NAME}.json");
@@ -924,6 +970,7 @@ pub fn unix_manifest_path(browser: BrowserKind, home: &Path, macos: bool) -> Pat
                 .join("Mozilla")
                 .join("NativeMessagingHosts")
                 .join(filename),
+            BrowserKind::Safari => PathBuf::new(),
         }
     } else {
         match browser {
@@ -941,6 +988,7 @@ pub fn unix_manifest_path(browser: BrowserKind, home: &Path, macos: bool) -> Pat
                 .join(".mozilla")
                 .join("native-messaging-hosts")
                 .join(filename),
+            BrowserKind::Safari => PathBuf::new(),
         }
     }
 }
@@ -963,6 +1011,7 @@ pub fn windows_registry_subkey(browser: BrowserKind) -> String {
         BrowserKind::Chrome => r"Software\Google\Chrome\NativeMessagingHosts",
         BrowserKind::Edge => r"Software\Microsoft\Edge\NativeMessagingHosts",
         BrowserKind::Firefox => r"Software\Mozilla\NativeMessagingHosts",
+        BrowserKind::Safari => return String::new(),
     };
     format!(r"{prefix}\{NATIVE_HOST_NAME}")
 }
@@ -990,15 +1039,29 @@ pub fn detect_installed_browsers() -> Vec<BrowserKind> {
 pub fn detect_installed_macos(home: Option<&Path>, applications_dir: &Path) -> Vec<BrowserKind> {
     let mut installed = Vec::new();
     for browser in BrowserKind::ALL {
+        if browser == BrowserKind::Safari {
+            let has_safari = applications_dir.join("Safari.app").exists()
+                || (applications_dir == Path::new("/Applications")
+                    && Path::new(
+                        "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+                    )
+                    .exists());
+            if has_safari {
+                installed.push(BrowserKind::Safari);
+            }
+            continue;
+        }
         let app_name = match browser {
             BrowserKind::Chrome => "Google Chrome.app",
             BrowserKind::Edge => "Microsoft Edge.app",
             BrowserKind::Firefox => "Firefox.app",
+            BrowserKind::Safari => unreachable!(),
         };
         let profile_rel = match browser {
             BrowserKind::Chrome => "Library/Application Support/Google/Chrome",
             BrowserKind::Edge => "Library/Application Support/Microsoft Edge",
             BrowserKind::Firefox => "Library/Application Support/Firefox",
+            BrowserKind::Safari => unreachable!(),
         };
         let has_system_app = applications_dir.join(app_name).exists();
         let has_user_app = home.is_some_and(|h| h.join("Applications").join(app_name).exists());
@@ -1023,7 +1086,7 @@ pub fn detect_installed_linux(
         bins.iter()
             .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
     };
-    for browser in BrowserKind::ALL {
+    for browser in BrowserKind::NATIVE_MANIFEST_BROWSERS {
         let (candidates, profile_rel): (&[&str], &str) = match browser {
             BrowserKind::Chrome => (
                 &["google-chrome", "google-chrome-stable"],
@@ -1034,6 +1097,7 @@ pub fn detect_installed_linux(
                 ".config/microsoft-edge",
             ),
             BrowserKind::Firefox => (&["firefox", "firefox-esr"], ".mozilla/firefox"),
+            BrowserKind::Safari => continue,
         };
         let has_profile = home.is_some_and(|h| h.join(profile_rel).exists());
         if has_bin(candidates) || has_profile {
@@ -1064,7 +1128,7 @@ fn detect_installed_windows() -> Vec<BrowserKind> {
         std::env::var_os("PROGRAMFILES(X86)").map(PathBuf::from),
     ];
     let mut installed = Vec::new();
-    for browser in BrowserKind::ALL {
+    for browser in BrowserKind::NATIVE_MANIFEST_BROWSERS {
         let found = match browser {
             BrowserKind::Chrome => {
                 has_app_path("chrome.exe")
@@ -1096,6 +1160,7 @@ fn detect_installed_windows() -> Vec<BrowserKind> {
                         .as_deref()
                         .is_some_and(|dir| dir.join(r"Mozilla\Firefox").is_dir())
             }
+            BrowserKind::Safari => false,
         };
         if found {
             installed.push(browser);
@@ -1110,6 +1175,9 @@ pub fn inspect_registration(
     host_exe: &Path,
     data_dir: &Path,
 ) -> BrowserRegistration {
+    if browser == BrowserKind::Safari {
+        return inspect_safari_bundle(host_exe);
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = data_dir;
@@ -1154,11 +1222,17 @@ pub fn inspect_unix_registration(
 }
 
 /// 为指定浏览器注册用户级 Native Messaging 清单（当前平台）。
+/// Safari 扩展内置于 `Solen.app/Contents/PlugIns/`，无需写 Native Messaging 清单。
 pub fn register_native_host(
     browser: BrowserKind,
     host_exe: &Path,
     data_dir: &Path,
 ) -> Result<PathBuf, Error> {
+    if browser == BrowserKind::Safari {
+        return bundled_safari_extension_path(host_exe)
+            .filter(|appex| appex.join("Contents").join("Info.plist").is_file())
+            .ok_or_else(|| Error::InvalidInput("当前运行实例不含内置 Safari 扩展包".to_owned()));
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = data_dir;
@@ -1305,10 +1379,14 @@ pub fn register_all_installed(
     let installed = detect_installed_browsers();
     let mut results = Vec::with_capacity(installed.len());
     for browser in installed {
-        let reg = match register_native_host(browser, host_exe, data_dir) {
-            Ok(_) => inspect_registration(browser, host_exe, data_dir),
-            Err(error) => {
-                BrowserRegistration::NotRegistered(RegistrationIssue::Io(error.to_string()))
+        let reg = if !browser.uses_native_messaging_manifest() {
+            inspect_registration(browser, host_exe, data_dir)
+        } else {
+            match register_native_host(browser, host_exe, data_dir) {
+                Ok(_) => inspect_registration(browser, host_exe, data_dir),
+                Err(error) => {
+                    BrowserRegistration::NotRegistered(RegistrationIssue::Io(error.to_string()))
+                }
             }
         };
         results.push((browser, reg));
@@ -1343,10 +1421,12 @@ mod tests {
             );
             assert!(kind.store_url().starts_with("https://"));
         }
-        assert_eq!(BrowserKind::parse("safari"), None);
+        assert_eq!(BrowserKind::parse("opera"), None);
         assert!(BrowserKind::Chrome.is_chromium());
         assert!(BrowserKind::Edge.is_chromium());
         assert!(!BrowserKind::Firefox.is_chromium());
+        assert!(!BrowserKind::Safari.is_chromium());
+        assert!(!BrowserKind::Safari.uses_native_messaging_manifest());
     }
 
     #[test]
@@ -1450,7 +1530,7 @@ mod tests {
             BrowserRegistration::NotRegistered(RegistrationIssue::InvalidManifest)
         );
         for macos in [true, false] {
-            for browser in BrowserKind::ALL {
+            for browser in BrowserKind::NATIVE_MANIFEST_BROWSERS {
                 assert_eq!(
                     inspect_unix_registration(browser, &home, macos, &exe),
                     BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest)
@@ -1492,9 +1572,17 @@ mod tests {
         let apps = root.join("Applications");
         let home = root.join("home");
         fs::create_dir_all(apps.join("Google Chrome.app")).unwrap();
+        fs::create_dir_all(apps.join("Safari.app")).unwrap();
         fs::create_dir_all(home.join("Library/Application Support/Firefox")).unwrap();
         let found_mac = detect_installed_macos(Some(&home), &apps);
-        assert_eq!(found_mac, vec![BrowserKind::Chrome, BrowserKind::Firefox]);
+        assert_eq!(
+            found_mac,
+            vec![
+                BrowserKind::Chrome,
+                BrowserKind::Firefox,
+                BrowserKind::Safari
+            ]
+        );
 
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -1502,6 +1590,24 @@ mod tests {
         fs::create_dir_all(home.join(".mozilla/firefox")).unwrap();
         let found_linux = detect_installed_linux(Some(&home), Some(bin.as_os_str()));
         assert_eq!(found_linux, vec![BrowserKind::Edge, BrowserKind::Firefox]);
+
+        // 内置 Safari .appex 探测
+        let fake_exe = root.join("Solen.app/Contents/MacOS/solen");
+        fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        fs::write(&fake_exe, b"bin").unwrap();
+        assert_eq!(
+            inspect_safari_bundle(&fake_exe),
+            BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest)
+        );
+        let appex_plist =
+            root.join("Solen.app/Contents/PlugIns/SolenSafariExtension.appex/Contents/Info.plist");
+        fs::create_dir_all(appex_plist.parent().unwrap()).unwrap();
+        fs::write(&appex_plist, b"<plist/>").unwrap();
+        assert_eq!(
+            inspect_safari_bundle(&fake_exe),
+            BrowserRegistration::Registered
+        );
+
         fs::remove_dir_all(&root).unwrap();
     }
 }
