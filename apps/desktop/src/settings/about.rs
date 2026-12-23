@@ -517,8 +517,40 @@ impl SettingsView {
         )
     }
 
-    /// 「关于」一行：版本与第三方声明。
+    /// 「关于」一行：版本、当前渲染模式（软件渲染或降级时写明渲染器详情）与第三方声明。
     pub(super) fn render_about(&self, cx: &mut Context<Self>) -> Div {
+        let renderer = crate::backdrop::renderer_summary();
+        let renderer_note = if renderer.software {
+            let detail_zh = renderer
+                .detail
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!("（{d}）"))
+                .unwrap_or_default();
+            let detail_en = renderer
+                .detail
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
+            Some(tr_format!(
+                "渲染模式：软件渲染{detail_zh} · 已使用静态背景",
+                "渲染模式：軟體渲染{detail_zh} · 已使用靜態背景",
+                "Renderer: Software{detail_en} · Static background active"
+            ))
+        } else {
+            renderer
+                .detail
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(|detail| {
+                    tr_format!(
+                        "渲染模式：静态背景（{detail}）",
+                        "渲染模式：靜態背景（{detail}）",
+                        "Renderer: Static background ({detail})"
+                    )
+                })
+        };
         row(
             tr!("关于", "關於", "About"),
             None,
@@ -546,6 +578,7 @@ impl SettingsView {
                             .on_click(cx.listener(|this, _, _, cx| this.open_notices(cx))),
                         ),
                 )
+                .children(renderer_note.map(widgets::caption))
                 .children(self.notices_error.clone().map(widgets::error_text)),
         )
     }

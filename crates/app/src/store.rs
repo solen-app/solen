@@ -20,7 +20,8 @@ use crate::web::Container;
 use crate::{
     AccountWait, Ask, CloudFile, CloudProvider, CloudSpec, DuplicatePolicy, Error, Expected,
     Failure, FailureKind, FileSpec, Finished, HlsSpec, Kind, OutputSpec, PendingSpec, Seeding,
-    Settings, Status, Task, TaskId, TaskSpec, Theme, TorrentSpec, WebSpec, naming,
+    Settings, Status, StreamPlayerMode, Task, TaskId, TaskSpec, Theme, TorrentSpec, WebSpec,
+    naming,
 };
 use solen_cloud::pikpak::Account;
 use solen_plugin::{FormatKey, Permission, Track};
@@ -30,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 33] = [
+const MIGRATIONS: [Migration; 35] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -64,7 +65,29 @@ const MIGRATIONS: [Migration; 33] = [
     add_system_notifications,
     add_download_schedule_and_task_scheduled_at,
     add_aria2_rpc_settings,
+    add_torrent_sequential_and_first_last,
+    add_stream_player_mode,
 ];
+
+/// 第 35 版：设置新增边下边播播放器偏好（`builtin` / `external`，默认 `builtin`）。
+fn add_stream_player_mode(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN stream_player TEXT NOT NULL DEFAULT 'builtin'
+            CHECK (stream_player IN ('builtin', 'external'));",
+    )?;
+    Ok(())
+}
+
+/// 第 34 版：BT 任务新增顺序下载与首尾块优先开关列。
+fn add_torrent_sequential_and_first_last(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN torrent_sequential INTEGER NOT NULL DEFAULT 0
+            CHECK (torrent_sequential IN (0, 1));
+         ALTER TABLE task ADD COLUMN torrent_first_last INTEGER NOT NULL DEFAULT 0
+            CHECK (torrent_first_last IN (0, 1));",
+    )?;
+    Ok(())
+}
 
 /// 第 33 版：设置新增本机 aria2 JSON-RPC 2.0 兼容层开关、监听端口与鉴权密钥。
 fn add_aria2_rpc_settings(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1857,7 +1880,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
                        plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
-                       hls_container, hls_subtitles, media_summary, scheduled_at";
+                       hls_container, hls_subtitles, media_summary, scheduled_at, torrent_sequential, torrent_first_last";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -3646,6 +3669,45 @@ pub fn set_torrent_resume(tx: &Transaction<'_>, id: TaskId, resume: &Resume) -> 
     Ok(())
 }
 
+/// 更新 BT 任务的顺序下载与首尾块优先开关并返回更新后的任务；没有这个 BT 任务时报 [`Error::NotFound`]。
+pub fn set_torrent_options(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    sequential: Option<bool>,
+    prioritize_first_last: Option<bool>,
+) -> Result<Task, Error> {
+    let changed = tx.execute(
+        "UPDATE task
+         SET torrent_sequential = COALESCE(?2, torrent_sequential),
+             torrent_first_last = COALESCE(?3, torrent_first_last)
+         WHERE id = ?1 AND kind = 'torrent'",
+        params![id.0, sequential, prioritize_first_last],
+    )?;
+    if changed == 0 {
+        return Err(Error::NotFound(id));
+    }
+    get(tx, id)?.ok_or(Error::NotFound(id))
+}
+
+/// 已完成的非做种 BT 任务新增了未下完的文件时，更新续传数据并将状态切回 `Paused`（清除完成时刻与成品结果），供用户继续补下。
+pub fn reopen_done_torrent(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    resume: &Resume,
+) -> Result<Task, Error> {
+    let changed = tx.execute(
+        "UPDATE task
+         SET torrent_resume = ?2, torrent_trusted = ?3, status = 'paused',
+             finished_at = NULL, duration_ms = NULL, bytes = NULL, width = NULL, height = NULL
+         WHERE id = ?1 AND kind = 'torrent' AND status = 'done' AND torrent_seeding = 0",
+        params![id.0, resume.data, resume.trusted],
+    )?;
+    if changed == 0 {
+        return Err(Error::NotFound(id));
+    }
+    get(tx, id)?.ok_or(Error::NotFound(id))
+}
+
 /// 上次关闭时存下的 BT 会话状态；没存过的为空（端口为 None、DHT 状态为空）。
 pub fn torrent_session(tx: &Transaction<'_>) -> Result<SessionState, Error> {
     let (port, dht): (Option<u16>, Option<Vec<u8>>) = tx.query_row(
@@ -4098,6 +4160,8 @@ struct Row {
     hls_subtitles: String,
     media_summary: Option<String>,
     scheduled_at: Option<i64>,
+    torrent_sequential: bool,
+    torrent_first_last: bool,
 }
 
 impl Row {
@@ -4175,6 +4239,8 @@ impl Row {
             hls_subtitles: row.get(69)?,
             media_summary: row.get(70)?,
             scheduled_at: row.get(71)?,
+            torrent_sequential: row.get(72)?,
+            torrent_first_last: row.get(73)?,
         })
     }
 
@@ -4344,7 +4410,12 @@ impl Row {
                 if !named_absolute(&root) {
                     return Err(corrupt("内容的根"));
                 }
-                Kind::Torrent(TorrentSpec { info_hash, root })
+                Kind::Torrent(TorrentSpec {
+                    info_hash,
+                    root,
+                    sequential: self.torrent_sequential,
+                    prioritize_first_last: self.torrent_first_last,
+                })
             }
             ("cloud", None, None, None, None, None, None, None) if web.is_none() => {
                 Kind::Cloud(cloud.ok_or_else(|| corrupt("云离线的各列"))?)
@@ -4648,13 +4719,14 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         schedule: Option<String>,
         aria2_enabled: bool,
         aria2_port: Option<u16>,
+        stream_player: String,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                 torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
-                clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port
+                clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port, stream_player
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -4689,6 +4761,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 schedule: row.get(27)?,
                 aria2_enabled: row.get(28)?,
                 aria2_port: row.get(29)?,
+                stream_player: row.get(30)?,
             })
         },
     )?;
@@ -4723,6 +4796,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         schedule,
         aria2_enabled,
         aria2_port,
+        stream_player,
     } = row;
     let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
@@ -4842,6 +4916,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 parsed
             }
         },
+        stream_player: StreamPlayerMode::parse(&stream_player)
+            .ok_or_else(|| Error::Corrupt("设置里的边下边播播放器".to_owned()))?,
     })
 }
 
@@ -4930,6 +5006,15 @@ pub fn set_schedule(tx: &Transaction<'_>, schedule: &crate::DownloadSchedule) ->
     tx.execute(
         "UPDATE settings SET schedule = ?1 WHERE id = 1",
         params![encoded],
+    )?;
+    Ok(())
+}
+
+/// 记下边下边播使用的播放器偏好。
+pub fn set_stream_player(tx: &Transaction<'_>, mode: StreamPlayerMode) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET stream_player = ?1 WHERE id = 1",
+        [mode.code()],
     )?;
     Ok(())
 }
@@ -5713,7 +5798,9 @@ mod tests {
             task.spec.torrent().unwrap(),
             &TorrentSpec {
                 info_hash: hash.into(),
-                root: m("专辑")
+                root: m("专辑"),
+                sequential: false,
+                prioritize_first_last: false,
             }
         );
         assert_eq!(
@@ -5808,6 +5895,8 @@ mod tests {
             kind: Kind::Torrent(TorrentSpec {
                 info_hash: info_hash.into(),
                 root,
+                sequential: false,
+                prioritize_first_last: false,
             }),
         }
     }

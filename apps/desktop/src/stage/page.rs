@@ -68,7 +68,7 @@ pub fn heading(row: &Row, offer: &Offer) -> Option<Heading> {
             can_continue_login: *ask == PageAsk::Login && !separate_source_refresh,
         }),
         Offer::Browsing(streams) => Some(Heading {
-            title: tr!("选择视频流", "選擇影音串流", "Choose stream"),
+            title: tr!("选择视频", "選擇影片", "Choose video"),
             detail: format!("{title} · {}", found(streams)),
             steps: steps::waiting(row, Ask::Stream, &[tr!("下载", "下載", "Download")]),
             usable: Some(streams.iter().filter(|one| one.probed.is_ok()).count()),
@@ -92,7 +92,7 @@ pub(super) fn folded(row: &Row, offer: &Offer) -> Scene {
             Ask::Page(*ask),
         ),
         Offer::Browsing(streams) => (
-            tr!("选择视频流", "選擇影音串流", "Choose stream"),
+            tr!("选择视频", "選擇影片", "Choose video"),
             tr_format!(
                 "网页已收起 · {}",
                 "網頁已收起 · {}",

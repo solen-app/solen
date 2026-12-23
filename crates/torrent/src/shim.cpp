@@ -151,6 +151,68 @@ Alert alert_of(AlertKind kind, lt::alert const& alert, std::string const& torren
 	return out;
 }
 
+// 按已选文件计算并设置首尾块优先级（每个已选非空文件首尾各优先约 2 MiB，至少首尾各 1 块，最多占该文件块数的 1/4）
+void apply_first_last(lt::torrent_handle const& h, bool enabled) {
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	if (!info) return;
+	lt::file_storage const& layout = info->layout();
+	int const num_pieces = layout.num_pieces();
+	if (num_pieces <= 0) return;
+	int const piece_len = layout.piece_length();
+	std::vector<lt::download_priority_t> const file_prios = h.get_file_priorities();
+	std::vector<lt::download_priority_t> piece_prios(std::size_t(num_pieces), lt::dont_download);
+	auto const file_wanted = [&](lt::file_index_t const i) {
+		if (layout.pad_file_at(i)) return false;
+		auto const idx = std::size_t(static_cast<int>(i));
+		return idx >= file_prios.size() || file_prios[idx] != lt::dont_download;
+	};
+	for (lt::file_index_t const i : layout.file_range()) {
+		if (!file_wanted(i) || layout.file_size(i) <= 0) continue;
+		int const first = static_cast<int>(layout.piece_index_at_file(i));
+		int const last = static_cast<int>(layout.last_piece_index_at_file(i));
+		for (int p = first; p <= last && p < num_pieces; ++p) {
+			if (piece_prios[std::size_t(p)] == lt::dont_download) {
+				piece_prios[std::size_t(p)] = lt::default_priority;
+			}
+		}
+	}
+	if (enabled) {
+		constexpr std::int64_t TARGET_EDGE_BYTES = 2 * 1024 * 1024;
+		int const by_bytes = piece_len > 0
+			? static_cast<int>((TARGET_EDGE_BYTES + piece_len - 1) / piece_len)
+			: 1;
+		for (lt::file_index_t const i : layout.file_range()) {
+			if (!file_wanted(i) || layout.file_size(i) <= 0) continue;
+			int const first = static_cast<int>(layout.piece_index_at_file(i));
+			int const last = static_cast<int>(layout.last_piece_index_at_file(i));
+			int const count = last - first + 1;
+			int const edge = std::max(1, std::min(by_bytes, std::max(1, count / 4)));
+			int const head_end = std::min(last, first + edge - 1);
+			int const tail_start = std::max(first, last - edge + 1);
+			for (int p = first; p <= head_end && p < num_pieces; ++p) {
+				piece_prios[std::size_t(p)] = lt::top_priority;
+			}
+			for (int p = tail_start; p <= last && p < num_pieces; ++p) {
+				piece_prios[std::size_t(p)] = lt::top_priority;
+			}
+		}
+	}
+	h.prioritize_pieces(piece_prios);
+}
+
+std::vector<lt::download_priority_t> build_file_priorities(
+	lt::file_storage const& layout, rust::Slice<std::int32_t const> wanted) {
+	if (wanted.empty()) throw std::invalid_argument("至少选择一个要下载的文件");
+	std::vector<lt::download_priority_t> priorities(std::size_t(layout.num_files()), lt::dont_download);
+	for (std::int32_t const index : wanted) {
+		if (index < 0 || index >= layout.num_files() || layout.pad_file_at(lt::file_index_t(index))) {
+			throw std::invalid_argument("没有这个文件：" + std::to_string(index));
+		}
+		priorities[std::size_t(index)] = lt::default_priority;
+	}
+	return priorities;
+}
+
 } // namespace
 
 namespace {
@@ -258,11 +320,24 @@ rust::String Session::add_resume(rust::Slice<std::uint8_t const> resume, rust::S
 	} else {
 		params.flags &= ~lt::torrent_flags::paused;
 	}
+	if (options.sequential) {
+		params.flags |= lt::torrent_flags::sequential_download;
+	} else {
+		params.flags &= ~lt::torrent_flags::sequential_download;
+	}
+	if (!options.prioritize_first_last) {
+		// 关闭首尾块优先时清除续传数据中残留的 piece_priorities，让 libtorrent 按 file_priorities 重建默认优先级
+		params.piece_priorities.clear();
+	}
 	// 私有种子严格禁用 DHT / PEX / LSD，防止从非官方渠道泄露或拉取节点
 	if (params.ti && params.ti->priv()) {
 		params.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_pex | lt::torrent_flags::disable_lsd;
 	}
-	return add(std::move(params), expected, save_path);
+	rust::String added = add(std::move(params), expected, save_path);
+	if (options.prioritize_first_last) {
+		apply_first_last(handle(id), true);
+	}
+	return added;
 }
 
 bool Session::removing(rust::Str id) const {
@@ -328,6 +403,7 @@ Status Session::status(rust::Str id) const {
 	out.has_metadata = s.has_metadata;
 	out.paused = static_cast<bool>(s.flags & lt::torrent_flags::paused);
 	out.held = static_cast<bool>(s.flags & lt::torrent_flags::upload_mode);
+	out.sequential = static_cast<bool>(s.flags & lt::torrent_flags::sequential_download);
 	out.name = text_of(s.name);
 	out.total_wanted = s.total_wanted;
 	out.total_wanted_done = s.total_wanted_done;
@@ -424,9 +500,11 @@ NetworkStatus Session::network() const {
 		combined += entry.second;
 	}
 	out.listen_error = text_of(combined);
-	out.upnp_port = m_network.upnp_port;
+	out.upnp_tcp_port = m_network.upnp_tcp_port;
+	out.upnp_udp_port = m_network.upnp_udp_port;
 	out.upnp_error = text_of(m_network.upnp_error);
-	out.natpmp_port = m_network.natpmp_port;
+	out.natpmp_tcp_port = m_network.natpmp_tcp_port;
+	out.natpmp_udp_port = m_network.natpmp_udp_port;
 	out.natpmp_error = text_of(m_network.natpmp_error);
 	out.dht_nodes = m_network.dht_nodes;
 	out.incoming = m_network.incoming;
@@ -503,6 +581,120 @@ std::uint32_t Session::add_trackers(rust::Str id, rust::Slice<rust::String const
 	return count;
 }
 
+rust::Vec<FileEntry> Session::files(rust::Str id) const {
+	lt::torrent_handle const h = handle(id);
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	if (!info) throw std::invalid_argument("还没有种子信息");
+	lt::file_storage const& layout = info->layout();
+	std::vector<std::int64_t> progress;
+	h.file_progress(progress, lt::torrent_handle::piece_granularity);
+	std::vector<lt::download_priority_t> const prios = h.get_file_priorities();
+	rust::Vec<FileEntry> out;
+	std::optional<lt::piece_index_t> previous_end;
+	for (lt::file_index_t const i : layout.file_range()) {
+		if (layout.pad_file_at(i)) continue;
+		auto const idx = std::size_t(static_cast<int>(i));
+		FileEntry entry;
+		entry.index = static_cast<std::int32_t>(i);
+		entry.path = text_of(layout.file_path(i));
+		entry.size = layout.file_size(i);
+		entry.done = idx < progress.size() ? progress[idx] : 0;
+		entry.wanted = idx >= prios.size() || prios[idx] != lt::dont_download;
+		entry.shares_previous_piece = entry.size > 0 && previous_end == layout.piece_index_at_file(i);
+		if (entry.size > 0) previous_end = layout.last_piece_index_at_file(i);
+		out.push_back(std::move(entry));
+	}
+	return out;
+}
+
+void Session::set_wanted_files(rust::Str id, rust::Slice<std::int32_t const> wanted) const {
+	lt::torrent_handle const h = handle(id);
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	if (!info) throw std::invalid_argument("还没有种子信息");
+	std::vector<lt::download_priority_t> priorities = build_file_priorities(info->layout(), wanted);
+	h.prioritize_files(priorities);
+}
+
+void Session::set_sequential(rust::Str id, bool enabled) const {
+	lt::torrent_handle const h = handle(id);
+	if (enabled) {
+		h.set_flags(lt::torrent_flags::sequential_download);
+	} else {
+		h.unset_flags(lt::torrent_flags::sequential_download);
+	}
+}
+
+void Session::set_prioritize_first_last(rust::Str id, bool enabled) const {
+	apply_first_last(handle(id), enabled);
+}
+
+FilePieceSpan Session::file_piece_span(rust::Str id, std::int32_t file_index) const {
+	lt::torrent_handle const h = handle(id);
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	if (!info) throw std::invalid_argument("还没有种子信息");
+	lt::file_storage const& layout = info->layout();
+	if (file_index < 0 || file_index >= layout.num_files() || layout.pad_file_at(lt::file_index_t(file_index))) {
+		throw std::invalid_argument("没有这个文件：" + std::to_string(file_index));
+	}
+	lt::file_index_t const idx(file_index);
+	FilePieceSpan out;
+	out.piece_length = layout.piece_length();
+	out.file_offset = layout.file_offset(idx);
+	out.file_size = layout.file_size(idx);
+	out.first_piece = static_cast<std::int32_t>(layout.piece_index_at_file(idx));
+	out.last_piece = static_cast<std::int32_t>(layout.last_piece_index_at_file(idx));
+	out.path = text_of(layout.file_path(idx));
+	return out;
+}
+
+bool Session::have_piece(rust::Str id, std::int32_t piece) const {
+	if (piece < 0) return false;
+	lt::torrent_handle const h = handle(id);
+	lt::piece_index_t const pi(piece);
+	if (!h.have_piece(pi)) return false;
+	// libtorrent 的 have_piece 在分片通过哈希校验时即置真，在 pread_disk_io 下其 block 可能仍在内存写暂存区尚未落盘；
+	// 尚未 piece_flushed 的分片仍留在 piece_picker 下载队列中。直接读盘前须确认已移出队列，再复查一次 have_piece
+	// 以排除写盘失败回滚的窗口。仅读取按值拷贝的 piece_index，不解引用会话共享的 block_info 指针。
+	std::vector<lt::partial_piece_info> queue;
+	h.get_download_queue(queue);
+	for (lt::partial_piece_info const& entry : queue) {
+		if (entry.piece_index == pi) return false;
+	}
+	return h.have_piece(pi);
+}
+
+void Session::prioritize_range(
+	rust::Str id, std::int32_t file_index, std::int64_t byte_offset, std::int64_t byte_len) const {
+	if (byte_offset < 0 || byte_len <= 0) return;
+	lt::torrent_handle const h = handle(id);
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	if (!info) return;
+	lt::file_storage const& layout = info->layout();
+	if (file_index < 0 || file_index >= layout.num_files() || layout.pad_file_at(lt::file_index_t(file_index))) {
+		return;
+	}
+	lt::file_index_t const idx(file_index);
+	std::int64_t const size = layout.file_size(idx);
+	if (size <= 0 || byte_offset >= size) return;
+	std::int64_t const piece_len = layout.piece_length();
+	if (piece_len <= 0) return;
+	std::int64_t const abs_start = layout.file_offset(idx) + byte_offset;
+	std::int64_t const clamped_len = std::min(byte_len, size - byte_offset);
+	std::int64_t const abs_end = abs_start + clamped_len - 1;
+	int const num_pieces = layout.num_pieces();
+	int const start_piece = static_cast<int>(abs_start / piece_len);
+	int const end_piece = std::min(num_pieces - 1, static_cast<int>(abs_end / piece_len));
+	// 对当前读取窗口设置递增时间紧迫度 deadline（最多 32 块），触发 libtorrent time-critical 优先拉取
+	int const limit = std::min(end_piece, start_piece + 31);
+	for (int p = start_piece; p <= limit; ++p) {
+		lt::piece_index_t const pi(p);
+		if (h.have_piece(pi)) continue;
+		if (h.piece_priority(pi) == lt::dont_download) continue;
+		int const deadline_ms = (p - start_piece) * 100;
+		h.set_piece_deadline(pi, deadline_ms);
+	}
+}
+
 bool Session::added_tracker(std::string const& id, std::string const& url) const {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	auto found = m_added_trackers.find(id);
@@ -573,6 +765,16 @@ void Session::set_listen_interfaces(rust::Str interfaces) const {
 	m_session.apply_settings(std::move(pack));
 	std::lock_guard<std::mutex> net(m_network_mutex);
 	m_network.listen_errors.clear();
+	m_network.upnp_tcp_port = 0;
+	m_network.upnp_udp_port = 0;
+	m_network.upnp_tcp_mapping.reset();
+	m_network.upnp_udp_mapping.reset();
+	m_network.upnp_error.clear();
+	m_network.natpmp_tcp_port = 0;
+	m_network.natpmp_udp_port = 0;
+	m_network.natpmp_tcp_mapping.reset();
+	m_network.natpmp_udp_mapping.reset();
+	m_network.natpmp_error.clear();
 }
 
 void Session::set_dht_bootstrap_nodes(rust::Str nodes) const {
@@ -629,6 +831,10 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 				out.push_back(alert_of(AlertKind::Added, *a, id_of(added->handle)));
 			}
 		} else if (auto* t = lt::alert_cast<lt::metadata_received_alert>(a)) {
+			if (auto const info = t->handle.torrent_file(); info && info->priv()) {
+				t->handle.set_flags(lt::torrent_flags::disable_dht | lt::torrent_flags::disable_pex
+					| lt::torrent_flags::disable_lsd);
+			}
 			out.push_back(alert_of(AlertKind::Metadata, *a, id_of(t->handle)));
 		} else if (auto* t = lt::alert_cast<lt::torrent_finished_alert>(a)) {
 			out.push_back(alert_of(AlertKind::Finished, *a, id_of(t->handle)));
@@ -644,6 +850,8 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			// libtorrent 在种子下完时也自己释放文件、发这个事件：只转出 flush 要的
 			std::string const id = id_of(t->handle);
 			if (flush_requested(id)) out.push_back(alert_of(AlertKind::CacheFlushed, *a, id));
+		} else if (auto* t = lt::alert_cast<lt::file_prio_alert>(a)) {
+			out.push_back(alert_of(AlertKind::FilePrio, *a, id_of(t->handle)));
 		} else if (auto* t = lt::alert_cast<lt::fastresume_rejected_alert>(a)) {
 			out.push_back(alert_of(AlertKind::ResumeRejected, *a, id_of(t->handle)));
 		} else if (auto* t = lt::alert_cast<lt::torrent_error_alert>(a)) {
@@ -689,10 +897,10 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			mark_lost();
 			out.push_back(alert_of(AlertKind::AlertsDropped, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::listen_succeeded_alert>(a)) {
-			// 仅按 (协议族, socket_type) 清除对应通道的监听错误，避免回环成功或另一协议族/传输协议成功抹除真实端口冲突
-			if (!t->address.is_loopback()) {
+			// 按 (是否回环, 协议族, socket_type) 精准清除对应通道的监听错误，既不让回环成功抹除公网端口冲突，也不让回环重试后残留旧错
+			{
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_errors.erase({t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)});
+				m_network.listen_errors.erase({t->address.is_loopback(), t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)});
 			}
 			out.push_back(alert_of(AlertKind::ListenSucceeded, *a, std::string()));
 		} else if (lt::alert_cast<lt::socks5_alert>(a)) {
@@ -701,37 +909,77 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			std::lock_guard<std::mutex> net(m_network_mutex);
 			m_network.proxy_error = a->message();
 		} else if (auto* t = lt::alert_cast<lt::listen_failed_alert>(a)) {
-			// 主机未启用 IPv6 协议栈时忽略 IPv6 的 EAFNOSUPPORT / EADDRNOTAVAIL，其余真实绑定错误按协议族与传输类型独立记录
+			// 主机未启用 IPv6 协议栈时忽略 IPv6 的 EAFNOSUPPORT / EADDRNOTAVAIL，其余真实绑定错误按回环、协议族与传输类型独立记录
 			bool const no_ipv6_stack = t->address.is_v6()
 				&& (t->error == boost::system::errc::address_family_not_supported
 					|| t->error == boost::system::errc::address_not_available);
 			if (!no_ipv6_stack) {
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_errors[{t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)}] = a->message();
+				m_network.listen_errors[{t->address.is_loopback(), t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)}] = a->message();
 			}
 			out.push_back(alert_of(AlertKind::ListenFailed, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::portmap_alert>(a)) {
 			{
 				std::lock_guard<std::mutex> net(m_network_mutex);
 				auto const port = static_cast<std::uint16_t>(t->external_port);
+				bool const is_udp = t->map_protocol == lt::portmap_protocol::udp;
 				if (t->map_transport == lt::portmap_transport::upnp) {
-					m_network.upnp_port = port;
-					m_network.upnp_error.clear();
+					if (is_udp) {
+						m_network.upnp_udp_port = port;
+						m_network.upnp_udp_mapping = t->mapping;
+					} else {
+						m_network.upnp_tcp_port = port;
+						m_network.upnp_tcp_mapping = t->mapping;
+					}
+					if (m_network.upnp_tcp_port != 0 && m_network.upnp_udp_port != 0) {
+						m_network.upnp_error.clear();
+					}
 				} else {
-					m_network.natpmp_port = port;
-					m_network.natpmp_error.clear();
+					if (is_udp) {
+						m_network.natpmp_udp_port = port;
+						m_network.natpmp_udp_mapping = t->mapping;
+					} else {
+						m_network.natpmp_tcp_port = port;
+						m_network.natpmp_tcp_mapping = t->mapping;
+					}
+					if (m_network.natpmp_tcp_port != 0 && m_network.natpmp_udp_port != 0) {
+						m_network.natpmp_error.clear();
+					}
 				}
 			}
 			out.push_back(alert_of(AlertKind::PortMapped, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::portmap_error_alert>(a)) {
 			{
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				// 映射失效（租期到了没续上、路由器重启）也报这个：之前映射到的端口不再算
+				// 映射失效（租期到了没续上、路由器重启）也报这个：按 mapping 句柄精确清零对应协议端口；
+				// 仅网关级/整体故障（mapping == -1）清零该传输层双协议旧端口，避免单协议首次失败误清另一协议已成功的映射
 				if (t->map_transport == lt::portmap_transport::upnp) {
-					m_network.upnp_port = 0;
+					if (m_network.upnp_tcp_mapping && *m_network.upnp_tcp_mapping == t->mapping) {
+						m_network.upnp_tcp_port = 0;
+						m_network.upnp_tcp_mapping.reset();
+					} else if (m_network.upnp_udp_mapping && *m_network.upnp_udp_mapping == t->mapping) {
+						m_network.upnp_udp_port = 0;
+						m_network.upnp_udp_mapping.reset();
+					} else if (t->mapping == lt::port_mapping_t{-1}) {
+						m_network.upnp_tcp_port = 0;
+						m_network.upnp_udp_port = 0;
+						m_network.upnp_tcp_mapping.reset();
+						m_network.upnp_udp_mapping.reset();
+					}
 					m_network.upnp_error = t->error.message();
 				} else {
-					m_network.natpmp_port = 0;
+					if (m_network.natpmp_tcp_mapping && *m_network.natpmp_tcp_mapping == t->mapping) {
+						m_network.natpmp_tcp_port = 0;
+						m_network.natpmp_tcp_mapping.reset();
+					} else if (m_network.natpmp_udp_mapping && *m_network.natpmp_udp_mapping == t->mapping) {
+						m_network.natpmp_udp_port = 0;
+						m_network.natpmp_udp_mapping.reset();
+					} else if (t->mapping == lt::port_mapping_t{-1}) {
+						m_network.natpmp_tcp_port = 0;
+						m_network.natpmp_udp_port = 0;
+						m_network.natpmp_tcp_mapping.reset();
+						m_network.natpmp_udp_mapping.reset();
+					}
 					m_network.natpmp_error = t->error.message();
 				}
 			}
@@ -829,26 +1077,31 @@ Described describe(rust::Slice<std::uint8_t const> resume) {
 	out.private_torrent = params.ti->priv();
 	// 与 libtorrent 的存储起的名字相同（mmap_storage.cpp、pread_storage.cpp：按 info_hashes().get_best()）
 	out.part_file = rust::String("." + lt::aux::to_hex(params.ti->info_hashes().get_best()) + ".parts");
+	std::vector<std::int64_t> file_done(std::size_t(layout.num_files()), 0);
+	out.done = 0;
+	for (lt::piece_index_t const piece : layout.piece_range()) {
+		if (piece >= params.have_pieces.end_index() || !params.have_pieces[piece]) continue;
+		for (lt::file_slice const& slice : layout.map_block(piece, 0, layout.piece_size(piece))) {
+			auto const idx = std::size_t(static_cast<int>(slice.file_index));
+			if (idx < file_done.size()) file_done[idx] += slice.size;
+			if (wanted(slice.file_index)) out.done += slice.size;
+		}
+	}
 	std::optional<lt::piece_index_t> previous_end;
 	for (lt::file_index_t const i : layout.file_range()) {
 		// 对齐用的填充文件不是内容，不下载、不列出
 		if (layout.pad_file_at(i)) continue;
 		auto const renamed = params.renamed_files.find(i);
+		auto const idx = std::size_t(static_cast<int>(i));
 		FileEntry entry;
 		entry.index = static_cast<std::int32_t>(i);
 		entry.path = text_of(renamed == params.renamed_files.end() ? layout.file_path(i) : renamed->second);
 		entry.size = layout.file_size(i);
+		entry.done = idx < file_done.size() ? file_done[idx] : 0;
 		entry.wanted = wanted(i);
 		entry.shares_previous_piece = entry.size > 0 && previous_end == layout.piece_index_at_file(i);
 		if (entry.size > 0) previous_end = layout.last_piece_index_at_file(i);
 		out.files.push_back(std::move(entry));
-	}
-	out.done = 0;
-	for (lt::piece_index_t const piece : layout.piece_range()) {
-		if (piece >= params.have_pieces.end_index() || !params.have_pieces[piece]) continue;
-		for (lt::file_slice const& slice : layout.map_block(piece, 0, layout.piece_size(piece))) {
-			if (wanted(slice.file_index)) out.done += slice.size;
-		}
 	}
 	return out;
 }
@@ -877,13 +1130,8 @@ rust::Vec<std::uint8_t> place(rust::Slice<std::uint8_t const> resume, rust::Str 
 			}
 		}
 	}
-	std::vector<lt::download_priority_t> priorities(std::size_t(layout.num_files()), lt::dont_download);
-	for (std::int32_t index : wanted) {
-		if (index < 0 || index >= layout.num_files() || layout.pad_file_at(lt::file_index_t(index)))
-			throw std::invalid_argument("没有这个文件：" + std::to_string(index));
-		priorities[std::size_t(index)] = lt::default_priority;
-	}
-	params.file_priorities = std::move(priorities);
+	params.file_priorities = build_file_priorities(layout, wanted);
+	params.piece_priorities.clear();
 	params.flags &= ~(lt::torrent_flags::upload_mode | lt::torrent_flags::paused | lt::torrent_flags::seed_mode
 		| lt::torrent_flags::auto_managed);
 	return bytes_out(lt::write_resume_data_buf(params));

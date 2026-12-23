@@ -40,15 +40,94 @@ fn upload_choices() -> [(&'static str, &'static str, Option<u32>); 4] {
 
 impl SettingsView {
     /// 换做种的设置：存进了才选中，在做种的随即照它判停不停。
-    fn pick_seeding(&mut self, picked: Seeding, cx: &mut Context<Self>) {
+    fn pick_seeding(&mut self, picked: Seeding, window: &mut Window, cx: &mut Context<Self>) {
         match self.tasks.read(cx).service().set_seeding(picked) {
             Ok(()) => {
                 self.seeding = picked;
                 self.seeding_error = None;
+                let (ratio_text, minutes_text) = match picked {
+                    Seeding::Until {
+                        ratio_percent,
+                        minutes,
+                    } => (
+                        ratio_percent
+                            .map(|p| {
+                                format!("{:.2}", f64::from(p.get()) / 100.0)
+                                    .trim_end_matches('0')
+                                    .trim_end_matches('.')
+                                    .to_owned()
+                            })
+                            .unwrap_or_default(),
+                        minutes.map(|m| m.get().to_string()).unwrap_or_default(),
+                    ),
+                    Seeding::Off => (String::new(), String::new()),
+                };
+                self.seeding_ratio_input
+                    .update(cx, |input, cx| input.set_value(ratio_text, window, cx));
+                self.seeding_minutes_input
+                    .update(cx, |input, cx| input.set_value(minutes_text, window, cx));
             }
             Err(error) => self.seeding_error = Some(crate::i18n::error(&error)),
         }
         cx.notify();
+    }
+
+    /// 保存自定义做种分享率上限与做种时长上限（任一达标即自动停种，留空表示不限该项）。
+    fn save_custom_seeding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ratio_raw = self.seeding_ratio_input.read(cx).value().trim().to_owned();
+        let minutes_raw = self
+            .seeding_minutes_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let ratio_percent = if ratio_raw.is_empty() {
+            None
+        } else {
+            let parsed = ratio_raw
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0);
+            let Some(value) = parsed else {
+                self.seeding_error = Some(
+                    tr!(
+                        "分享率应为大于 0 的数字（如 1.0 或 2.5）",
+                        "分享率應為大於 0 的數字（如 1.0 或 2.5）",
+                        "Ratio must be a positive number (e.g. 1.0 or 2.5)"
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+                return;
+            };
+            let pct = (value * 100.0).round() as u32;
+            NonZeroU32::new(pct.max(1))
+        };
+        let minutes = if minutes_raw.is_empty() {
+            None
+        } else {
+            let Some(m) = minutes_raw.parse::<u32>().ok().and_then(NonZeroU32::new) else {
+                self.seeding_error = Some(
+                    tr!(
+                        "做种时长应为大于 0 的整数分钟数",
+                        "做種時長應為大於 0 的整數分鐘數",
+                        "Seeding duration must be a positive integer in minutes"
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+                return;
+            };
+            Some(m)
+        };
+        self.pick_seeding(
+            Seeding::Until {
+                ratio_percent,
+                minutes,
+            },
+            window,
+            cx,
+        );
     }
 
     /// 换上传限速：存进了才选中。
@@ -56,9 +135,9 @@ impl SettingsView {
         match self.tasks.read(cx).service().set_upload_limit(picked) {
             Ok(()) => {
                 self.upload_limit = picked;
-                self.seeding_error = None;
+                self.upload_limit_error = None;
             }
-            Err(error) => self.seeding_error = Some(crate::i18n::error(&error)),
+            Err(error) => self.upload_limit_error = Some(crate::i18n::error(&error)),
         }
         cx.notify();
     }
@@ -82,7 +161,7 @@ impl SettingsView {
                     label,
                     self.seeding == value,
                     Toward::Right,
-                    cx.listener(move |this, _, _, cx| this.pick_seeding(value, cx)),
+                    cx.listener(move |this, _, window, cx| this.pick_seeding(value, window, cx)),
                 )
             });
         let upload = upload_choices().into_iter().map(|(id, label, limit)| {
@@ -108,6 +187,46 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(12.))
                     .child(div().flex().flex_wrap().gap(px(8.)).children(seeding))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(widgets::caption(tr!(
+                                "分享率上限",
+                                "分享率上限",
+                                "Max ratio"
+                            )))
+                            .child(
+                                widgets::input_frame()
+                                    .px(px(6.))
+                                    .w(px(76.))
+                                    .child(Input::new(&self.seeding_ratio_input).appearance(false)),
+                            )
+                            .child(widgets::caption(tr!(
+                                "做种时长（分钟）",
+                                "做種時長（分鐘）",
+                                "Max duration (min)"
+                            )))
+                            .child(
+                                widgets::input_frame().px(px(6.)).w(px(86.)).child(
+                                    Input::new(&self.seeding_minutes_input).appearance(false),
+                                ),
+                            )
+                            .child(
+                                Button::new(
+                                    "save-custom-seeding",
+                                    tr!("保存", "儲存", "Save"),
+                                    Kind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.save_custom_seeding(window, cx);
+                                    },
+                                )),
+                            ),
+                    )
                     .children(self.seeding_error.clone().map(widgets::error_text)),
             ),
             row(
@@ -117,7 +236,12 @@ impl SettingsView {
                     "BT 所有任務合計",
                     "Shared by all BT tasks"
                 )),
-                div().flex().flex_wrap().gap(px(8.)).children(upload),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().flex().flex_wrap().gap(px(8.)).children(upload))
+                    .children(self.upload_limit_error.clone().map(widgets::error_text)),
             ),
         ]
     }

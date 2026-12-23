@@ -18,12 +18,16 @@ const TRUSTED: AddOptions = AddOptions {
     trust_pieces: true,
     paused: false,
     upload_only: false,
+    sequential: false,
+    prioritize_first_last: false,
 };
 /// 不信续传数据里的已有块（磁盘上有文件就整体校验），加入后就运行。
 const CHECKED: AddOptions = AddOptions {
     trust_pieces: false,
     paused: false,
     upload_only: false,
+    sequential: false,
+    prioritize_first_last: false,
 };
 
 /// 测试用的空目录，名字带进程号。
@@ -261,6 +265,8 @@ fn placed_files_download_and_resume_without_peers() {
                 trust_pieces: true,
                 paused: true,
                 upload_only: false,
+                sequential: false,
+                prioritize_first_last: false,
             },
         )
         .unwrap();
@@ -499,7 +505,15 @@ fn a_magnet_link_downloads_from_a_local_seed() {
         assert!(Instant::now() < deadline, "没等到统计");
     }
     assert_eq!(fetcher.network().dht_nodes, 0);
-    assert_eq!((network.upnp_port, network.natpmp_port), (0, 0));
+    assert_eq!(
+        (
+            network.upnp_tcp_port,
+            network.upnp_udp_port,
+            network.natpmp_tcp_port,
+            network.natpmp_udp_port
+        ),
+        (0, 0, 0, 0)
+    );
     assert!(fetcher.trackers(&fetching).unwrap().is_empty());
     assert_eq!(status.swarm_seeds, -1);
     // 做种的一方累计上传了全部内容（libtorrent 每秒统计一次）
@@ -941,6 +955,213 @@ fn multi_megabyte_transfer_completes_with_bounded_disk_io() {
     fetcher.remove(&id, Removal::Keep).unwrap();
     removed(&fetcher, &id, false);
     assert!(!fetcher.removing(&id));
+    drop(fetcher);
+    drop(seeder);
+    let _ = std::fs::remove_dir_all(&seed_dir);
+    let _ = std::fs::remove_dir_all(&fetch_dir);
+}
+
+/// 共享边界块（v1_only）的多文件种子：下载途中动态新增文件（.parts 边界数据直接复用、已校验分片零重复拉取）
+/// 与离线 update_wanted_files 后重启恢复，均保证零重复下载且最终所选文件内容 100% 准确。
+#[test]
+fn dynamic_file_selection_preserves_partfile_and_zero_redownload() {
+    let seed_dir = scratch("dyn-files-seed");
+    let fetch_dir = scratch("dyn-files-fetch");
+    let pack = seed_dir.join("pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    // 16 KiB 分片，非对齐长度使 a/b 与 b/c 必然共享边界块
+    let a_data = content(25_000, 11);
+    let b_data = content(25_000, 22);
+    let c_data = content(30_000, 33);
+    std::fs::write(pack.join("a.bin"), &a_data).unwrap();
+    std::fs::write(pack.join("b.bin"), &b_data).unwrap();
+    std::fs::write(pack.join("c.bin"), &c_data).unwrap();
+
+    let torrent = create_torrent(
+        path_str(&pack),
+        &CreateOptions {
+            piece_size: 16 << 10,
+            v1_only: true,
+            private_torrent: false,
+            tracker: String::new(),
+        },
+    )
+    .unwrap();
+    let resume = resume_from_torrent_file(&torrent).unwrap();
+    let meta = describe(&resume).unwrap();
+    assert!(
+        meta.files.iter().any(|f| f.shares_previous_piece),
+        "v1_only 非对齐多文件应共享边界块"
+    );
+    let idx = |name: &str| {
+        meta.files
+            .iter()
+            .find(|f| f.path.ends_with(name))
+            .unwrap()
+            .index
+    };
+    let (idx_a, idx_b, idx_c) = (idx("a.bin"), idx("b.bin"), idx("c.bin"));
+
+    let seeder = local_session();
+    seeder
+        .add_resume(&resume, &meta.id, path_str(&seed_dir), CHECKED)
+        .unwrap();
+    wait_until(&seeder, Duration::from_secs(20), |s| {
+        s.status(&meta.id).unwrap().state() == Some(State::Seeding) && s.listen_port() != 0
+    });
+
+    // 1. 仅选 a.bin 下载完成（会拉取 piece 0 与共享边界块 piece 1，后者落入 .parts）
+    let placed = place(&resume, "pack", &[idx_a]).unwrap();
+    let fetcher = local_session();
+    fetcher
+        .add_resume(&placed, &meta.id, path_str(&fetch_dir), TRUSTED)
+        .unwrap();
+    fetcher
+        .connect_peer(&meta.id, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+    wait_until(&fetcher, Duration::from_secs(30), |s| done(s, &meta.id));
+    flushed(&fetcher, &meta.id);
+    let downloaded_after_a = fetcher.status(&meta.id).unwrap().downloaded;
+    assert!(
+        (25_000..=32 * 1024).contains(&downloaded_after_a),
+        "a.bin 仅应拉取覆盖自身（含共享边界块）的分片，实际 {downloaded_after_a}"
+    );
+    assert!(
+        fetch_dir.join(&meta.part_file).exists(),
+        "共享边界块应生成 .parts"
+    );
+    let live_files = fetcher.files(&meta.id).unwrap();
+    assert_eq!(
+        live_files.iter().find(|f| f.index == idx_a).unwrap().done,
+        25_000
+    );
+    assert!(!live_files.iter().find(|f| f.index == idx_b).unwrap().wanted);
+
+    // 2. 运行中动态新增 b.bin（已校验共享边界块直接从 .parts 复用，零重复拉取）
+    assert!(
+        fetcher.set_wanted_files(&meta.id, &[]).is_err(),
+        "空选择应被拒绝"
+    );
+    fetcher.set_wanted_files(&meta.id, &[idx_a, idx_b]).unwrap();
+    // prioritize_files 在 libtorrent 磁盘线程异步生效，等它退出 Finished 再重连本地 seeder
+    wait_until(&fetcher, Duration::from_secs(10), |s| {
+        s.files(&meta.id)
+            .unwrap()
+            .iter()
+            .find(|f| f.index == idx_b)
+            .unwrap()
+            .wanted
+            && !s.status(&meta.id).unwrap().finished
+    });
+    fetcher
+        .connect_peer(&meta.id, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+    wait_until(&fetcher, Duration::from_secs(30), |s| {
+        let files = s.files(&meta.id).unwrap();
+        let a_done = files.iter().find(|f| f.index == idx_a).unwrap().done == 25_000;
+        let b_done = files.iter().find(|f| f.index == idx_b).unwrap().done == 25_000;
+        a_done && b_done && done(s, &meta.id)
+    });
+    let downloaded_after_b = fetcher.status(&meta.id).unwrap().downloaded;
+    assert!(
+        (50_000..80_000).contains(&downloaded_after_b),
+        "新增 b.bin 后累计拉取应严格小于全种子大小，实际 {downloaded_after_b}"
+    );
+    flushed(&fetcher, &meta.id);
+    let saved = resume_data(&fetcher, &meta.id);
+    assert_file(&fetch_dir, "pack/a.bin", &a_data);
+    assert_file(&fetch_dir, "pack/b.bin", &b_data);
+    assert!(!fetch_dir.join("pack/c.bin").exists());
+    drop(fetcher);
+
+    // 3. 暂停态加载旧 resume（保留 .parts 映射）再 set_wanted_files 新增 c.bin，触发 libtorrent export_file
+    // 导出 .parts 中的共享边界块，验证三阶段总计拉取精确等于全种子 80_000B（真正 0 字节重复拉取）
+    let restored = local_session();
+    restored
+        .add_resume(
+            &saved,
+            &meta.id,
+            path_str(&fetch_dir),
+            AddOptions {
+                paused: true,
+                ..TRUSTED
+            },
+        )
+        .unwrap();
+    restored
+        .set_wanted_files(&meta.id, &[idx_a, idx_b, idx_c])
+        .unwrap();
+    wait_until(&restored, Duration::from_secs(10), |s| {
+        s.files(&meta.id)
+            .unwrap()
+            .iter()
+            .find(|f| f.index == idx_c)
+            .unwrap()
+            .wanted
+    });
+    restored.resume(&meta.id).unwrap();
+    restored
+        .connect_peer(&meta.id, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+    wait_until(&restored, Duration::from_secs(30), |s| {
+        let st = s.status(&meta.id).unwrap();
+        st.total_wanted == 80_000 && st.total_wanted_done == 80_000
+    });
+    let restored_downloaded = restored.status(&meta.id).unwrap().downloaded;
+    assert_eq!(
+        downloaded_after_b + restored_downloaded,
+        80_000,
+        "三阶段（初始只选 a -> 运行中加选 b -> 暂停态加选 c 重启恢复）累计拉取应精确等于全种子总长，已校验分片零重复拉取"
+    );
+    flushed(&restored, &meta.id);
+    assert_file(&fetch_dir, "pack/a.bin", &a_data);
+    assert_file(&fetch_dir, "pack/b.bin", &b_data);
+    assert_file(&fetch_dir, "pack/c.bin", &c_data);
+
+    drop(restored);
+    drop(seeder);
+    let _ = std::fs::remove_dir_all(&seed_dir);
+    let _ = std::fs::remove_dir_all(&fetch_dir);
+}
+
+/// 顺序下载与首尾块优先开关支持加入时设定与运行中动态切换，且不破坏下载完整性。
+#[test]
+fn sequential_and_first_last_priority_toggle_works() {
+    let seed_dir = scratch("seq-seed");
+    let fetch_dir = scratch("seq-fetch");
+    let video = seed_dir.join("movie.mp4");
+    let payload = content(512 * 1024, 77);
+    std::fs::write(&video, &payload).unwrap();
+
+    let (seeder, id, resume) = seed(&seed_dir, &video, 16 << 10);
+    let fetcher = local_session();
+    fetcher
+        .add_resume(
+            &resume,
+            &id,
+            path_str(&fetch_dir),
+            AddOptions {
+                sequential: true,
+                prioritize_first_last: true,
+                ..TRUSTED
+            },
+        )
+        .unwrap();
+    assert!(fetcher.status(&id).unwrap().sequential);
+    fetcher.set_sequential(&id, false).unwrap();
+    assert!(!fetcher.status(&id).unwrap().sequential);
+    fetcher.set_sequential(&id, true).unwrap();
+    assert!(fetcher.status(&id).unwrap().sequential);
+    fetcher.set_prioritize_first_last(&id, false).unwrap();
+    fetcher.set_prioritize_first_last(&id, true).unwrap();
+
+    fetcher
+        .connect_peer(&id, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+    wait_until(&fetcher, Duration::from_secs(30), |s| done(s, &id));
+    flushed(&fetcher, &id);
+    assert_file(&fetch_dir, "movie.mp4", &payload);
+
     drop(fetcher);
     drop(seeder);
     let _ = std::fs::remove_dir_all(&seed_dir);

@@ -246,10 +246,23 @@ pub struct TorrentFile {
     pub path: String,
     /// 字节数
     pub size: u64,
+    /// 已下载并校验通过落在此文件内的字节数
+    pub done: u64,
     /// 要下载
     pub wanted: bool,
     /// 与前一个非空内容文件共用同一块。空文件不占块。
     pub shares_previous_piece: bool,
+}
+
+fn torrent_file_of(file: solen_torrent::FileEntry) -> TorrentFile {
+    TorrentFile {
+        index: file.index,
+        path: file.path,
+        size: u64::try_from(file.size).expect("libtorrent 的文件大小不为负"),
+        done: u64::try_from(file.done).expect("libtorrent 的已下字节数不为负"),
+        wanted: file.wanted,
+        shares_previous_piece: file.shares_previous_piece,
+    }
 }
 
 /// 续传数据里的种子信息。
@@ -277,17 +290,7 @@ impl TorrentInfo {
             info_hash: metadata.id.as_str().to_owned(),
             name: metadata.name,
             private: metadata.private,
-            files: metadata
-                .files
-                .into_iter()
-                .map(|file| TorrentFile {
-                    index: file.index,
-                    path: file.path,
-                    size: u64::try_from(file.size).expect("libtorrent 的文件大小不为负"),
-                    wanted: file.wanted,
-                    shares_previous_piece: file.shares_previous_piece,
-                })
-                .collect(),
+            files: metadata.files.into_iter().map(torrent_file_of).collect(),
             done: metadata.done,
             part_file: metadata.part_file,
         })
@@ -538,11 +541,109 @@ impl Engine {
         }
     }
 
-    /// 监听、端口映射（UPnP 或 NAT-PMP 映射到的外部端口；都没结果时为还没有结果）与有没有节点从外面连进来过。
-    pub(crate) fn session_facts(&self) -> crate::netcheck::Session {
+    /// 查运行中种子各文件的实时进度与选中状态。
+    pub(crate) fn files(&self, info_hash: &str) -> Result<Vec<TorrentFile>, Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .files(&id)
+            .map(|files| files.into_iter().map(torrent_file_of).collect())
+            .map_err(|error| Error::Torrent(format!("读取种子文件列表失败（种子 {id}）：{error}")))
+    }
+
+    /// 运行中动态修改种子的要下文件集合；若开启了首尾块优先则同步刷新首尾块优先级。
+    pub(crate) fn set_wanted_files(
+        &self,
+        info_hash: &str,
+        wanted: &[i32],
+        prioritize_first_last: bool,
+    ) -> Result<(), Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .set_wanted_files(&id, wanted)
+            .map_err(|error| Error::InvalidInput(format!("更新所选文件失败：{error}")))?;
+        if prioritize_first_last {
+            self.session
+                .set_prioritize_first_last(&id, true)
+                .map_err(|error| {
+                    Error::Torrent(format!("刷新首尾块优先失败（种子 {id}）：{error}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// 运行中动态开关顺序下载。
+    pub(crate) fn set_sequential(&self, info_hash: &str, enabled: bool) -> Result<(), Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .set_sequential(&id, enabled)
+            .map_err(|error| Error::Torrent(format!("设置顺序下载失败（种子 {id}）：{error}")))
+    }
+
+    /// 运行中动态开关首尾块优先。
+    pub(crate) fn set_prioritize_first_last(
+        &self,
+        info_hash: &str,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .set_prioritize_first_last(&id, enabled)
+            .map_err(|error| Error::Torrent(format!("设置首尾块优先失败（种子 {id}）：{error}")))
+    }
+
+    /// 查指定文件在种子中的字节偏移与分片范围（用于边下边播）。
+    pub(crate) fn file_piece_span(
+        &self,
+        info_hash: &str,
+        file_index: i32,
+    ) -> Result<solen_torrent::FilePieceSpan, Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .file_piece_span(&id, file_index)
+            .map_err(|error| {
+                Error::Torrent(format!("读取种子文件分片映射失败（种子 {id}）：{error}"))
+            })
+    }
+
+    /// 查指定分片是否已校验通过。
+    pub(crate) fn have_piece(&self, info_hash: &str, piece: i32) -> Result<bool, Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .have_piece(&id, piece)
+            .map_err(|error| Error::Torrent(format!("查分片状态失败（种子 {id}）：{error}")))
+    }
+
+    /// 实时提升指定文件字节区间对应分片的下载紧迫度。
+    pub(crate) fn prioritize_range(
+        &self,
+        info_hash: &str,
+        file_index: i32,
+        byte_offset: i64,
+        byte_len: i64,
+    ) -> Result<(), Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .prioritize_range(&id, file_index, byte_offset, byte_len)
+            .map_err(|error| {
+                Error::Torrent(format!("提升边下边播分片优先级失败（种子 {id}）：{error}"))
+            })
+    }
+
+    /// 监听、端口映射（区分 TCP 与 UDP）与有没有节点从外面连进来过。
+    pub(crate) fn session_facts(&self, cgnat_local: bool) -> crate::netcheck::Session {
         use crate::netcheck::Mapping;
         let network = self.session.network();
-        let mapped = [network.upnp_port, network.natpmp_port]
+        let tcp = [network.upnp_tcp_port, network.natpmp_tcp_port]
+            .into_iter()
+            .find(|&port| port != 0);
+        let udp = [network.upnp_udp_port, network.natpmp_udp_port]
             .into_iter()
             .find(|&port| port != 0);
         let errors: Vec<String> = [
@@ -553,22 +654,41 @@ impl Engine {
         .filter(|(_, error)| !error.is_empty())
         .map(|(via, error)| format!("{via}：{error}"))
         .collect();
-        let mapping = match mapped {
-            Some(port) => Mapping::Mapped(port),
-            None if errors.is_empty() => Mapping::Pending,
-            None => Mapping::Failed(errors.join("；")),
+        let error_text = (!errors.is_empty()).then(|| errors.join("；"));
+        let mapping = match (tcp, udp) {
+            (Some(tcp), Some(udp)) => Mapping::Mapped { tcp, udp },
+            (Some(tcp), None) => Mapping::Partial {
+                tcp: Some(tcp),
+                udp: None,
+                error: error_text,
+            },
+            (None, Some(udp)) => Mapping::Partial {
+                tcp: None,
+                udp: Some(udp),
+                error: error_text,
+            },
+            (None, None) => match error_text {
+                Some(why) => Mapping::Failed(why),
+                None => Mapping::Pending,
+            },
         };
-        let listen_error = (network.listen_port == 0).then(|| {
-            if network.listen_error.is_empty() {
+        let listen_error = if network.listen_port == 0 {
+            Some(if network.listen_error.is_empty() {
                 "还没监听上".to_owned()
             } else {
                 network.listen_error.clone()
-            }
-        });
+            })
+        } else if !network.listen_error.is_empty() {
+            Some(network.listen_error.clone())
+        } else {
+            None
+        };
         crate::netcheck::Session {
+            listen_port: network.listen_port,
             listen_error,
             mapping,
             incoming: network.incoming,
+            cgnat_local,
         }
     }
 
@@ -1628,6 +1748,9 @@ pub(crate) struct RunControls {
     pub seeding: watch::Receiver<Seeding>,
     pub speed_limit: watch::Receiver<Option<std::num::NonZeroU64>>,
     pub cancel: CancellationToken,
+    pub sequential: bool,
+    pub prioritize_first_last: bool,
+    pub save_resume: Arc<Notify>,
 }
 
 /// 运行一个 BT 任务：由续传数据 `resume`（`trusted` 见 [`Resume::trusted`]）加入种子 `info_hash`，下到 `save_path`，进度
@@ -1640,6 +1763,7 @@ pub(crate) async fn run(
     save_path: PathBuf,
     mut controls: RunControls,
     mut each: impl FnMut(TorrentProgress),
+    mut on_save: impl FnMut(Resume),
 ) -> Ended {
     let failed = |error: Error| Ended {
         outcome: Outcome::Failed(Failure {
@@ -1674,6 +1798,8 @@ pub(crate) async fn run(
         trust_pieces: resume.trusted,
         paused: false,
         upload_only: false,
+        sequential: controls.sequential,
+        prioritize_first_last: controls.prioritize_first_last,
     };
     let added = utf8(&save_path).and_then(|path| {
         owner
@@ -1699,11 +1825,11 @@ pub(crate) async fn run(
     }
     let outcome = drive(
         &mut owner,
-        &mut controls.speed_limit,
-        &controls.cancel,
+        &mut controls,
         part_path.as_deref(),
         &mut part_hidden,
         &mut each,
+        &mut on_save,
     )
     .await;
     if let Some(part) = &part_path {
@@ -1793,6 +1919,8 @@ pub(crate) async fn start_seeding(
         trust_pieces: resume.trusted,
         paused: false,
         upload_only: true,
+        sequential: false,
+        prioritize_first_last: false,
     };
     owner
         .session()
@@ -1897,8 +2025,8 @@ pub(crate) async fn seed(
     Seeded { end, resume }
 }
 
-/// 仅在 Windows 且种子存在未选文件（libtorrent 才会生成 `.<info_hash>.parts`）时返回需加隐藏属性的 `.parts` 路径；
-/// 非 Windows 或全选/单文件种子返回 `None`，避免每 500ms 对不存在路径执行同步 `stat`。
+/// 仅在 Windows 且为多文件种子（运行中或动态改选未选文件时 libtorrent 会生成 `.<info_hash>.parts`）时返回需加隐藏属性的 `.parts` 路径；
+/// 非 Windows 或单文件种子返回 `None`。
 fn part_file_to_hide(resume: &[u8], save_path: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
@@ -1909,7 +2037,7 @@ fn part_file_to_hide(resume: &[u8], save_path: &Path) -> Option<PathBuf> {
     {
         TorrentInfo::of(resume)
             .ok()
-            .filter(|info| !info.part_file.is_empty() && info.files.iter().any(|file| !file.wanted))
+            .filter(|info| !info.part_file.is_empty() && info.files.len() > 1)
             .map(|info| save_path.join(info.part_file))
     }
 }
@@ -1926,25 +2054,114 @@ fn hide_if_exists(part_path: &Path, hidden: &mut bool) {
     }
 }
 
+/// 停着的（不在会话中）BT 任务更新要下文件集合：以暂停加入会话 → `set_wanted_files`（触发 libtorrent
+/// `.parts` 共享边界块导出，保证已校验分片零重复拉取）→ 等待 `FilePrio` → 写出新续传数据 → 从会话移除。
+pub(crate) async fn update_stopped_files(
+    engine: Arc<Engine>,
+    info_hash: &str,
+    resume: &Resume,
+    save_path: &Path,
+    wanted: &[i32],
+) -> Result<Resume, Error> {
+    let id = TorrentId::parse(info_hash)
+        .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+    let mut owner = engine.own(&id)?;
+    engine.settled(&id).await?;
+    let options = AddOptions {
+        trust_pieces: resume.trusted,
+        paused: true,
+        upload_only: false,
+        sequential: false,
+        prioritize_first_last: false,
+    };
+    owner
+        .session()
+        .add_resume(&resume.data, &id, utf8(save_path)?, options)
+        .map_err(owner.libtorrent("加入"))?;
+    let apply_result: Result<Resume, Error> = async {
+        owner
+            .session()
+            .set_wanted_files(&id, wanted)
+            .map_err(|error| Error::InvalidInput(format!("更新所选文件失败：{error}")))?;
+        owner
+            .step(
+                "更新所选文件",
+                |alert| alert.kind == AlertKind::FilePrio,
+                |_| {},
+            )
+            .await?;
+        if let Some(part) = part_file_to_hide(&resume.data, save_path) {
+            let mut hidden = false;
+            hide_if_exists(&part, &mut hidden);
+        }
+        owner
+            .session()
+            .save_resume_data(&id)
+            .map_err(owner.libtorrent("要续传数据"))?;
+        let alert = owner
+            .step(
+                "续传数据",
+                |alert| {
+                    matches!(
+                        alert.kind,
+                        AlertKind::ResumeData | AlertKind::ResumeDataFailed
+                    )
+                },
+                |_| {},
+            )
+            .await?;
+        if alert.kind == AlertKind::ResumeDataFailed {
+            return Err(Error::Torrent(format!(
+                "更新所选文件后续传数据写不出：{}",
+                alert.message
+            )));
+        }
+        Ok(Resume {
+            data: alert.data,
+            trusted: resume.trusted,
+        })
+    }
+    .await;
+    let removed = owner.remove(Removal::Keep).await;
+    match (apply_result, removed) {
+        (Ok(updated), Ok(())) => Ok(updated),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
 /// 运行到下完、出错或取消。
 async fn drive(
     owner: &mut Owner,
-    speed_limit: &mut watch::Receiver<Option<std::num::NonZeroU64>>,
-    cancel: &CancellationToken,
+    controls: &mut RunControls,
     part_path: Option<&Path>,
     part_hidden: &mut bool,
     each: &mut impl FnMut(TorrentProgress),
+    on_save: &mut impl FnMut(Resume),
 ) -> Outcome {
     let mut public = owner.supplement(public_wanted(owner));
     let mut ticks = tokio::time::interval(STATUS_INTERVAL);
     let mut scarce = ScarceTracker::default();
     let mut trackers = TrackerErrors::default();
     let mut zero_peer = ZeroPeerBackoff::default();
+    let mut pending_save = false;
+    let is_checked = |owner: &Owner| {
+        owner.session().status(&owner.id).is_ok_and(|st| {
+            matches!(
+                st.state(),
+                Some(State::Downloading | State::Finished | State::Seeding)
+            )
+        })
+    };
     loop {
         tokio::select! {
-            () = cancel.cancelled() => return Outcome::Paused,
-            Ok(()) = speed_limit.changed() => {
-                let limit = download_limit_of(*speed_limit.borrow_and_update());
+            () = controls.cancel.cancelled() => return Outcome::Paused,
+            () = controls.save_resume.notified() => {
+                // 动态增删文件后标记待持久化：仅在校验阶段结束且 FilePrio 生效后才保存续传数据，避免将校验中半截 have_pieces 标为 trusted=true
+                pending_save = true;
+            }
+            Ok(()) = controls.speed_limit.changed() => {
+                let limit = download_limit_of(*controls.speed_limit.borrow_and_update());
                 if let Err(error) = owner.session().set_torrent_download_limit(&owner.id, limit) {
                     return Outcome::Failed(Failure {
                         kind: FailureKind::Other,
@@ -1968,6 +2185,22 @@ async fn drive(
                         });
                     }
                     AlertKind::TrackerError => trackers.latest = Some(alert.message),
+                    AlertKind::FilePrio => {
+                        if let Some(part) = part_path {
+                            *part_hidden = false;
+                            hide_if_exists(part, part_hidden);
+                        }
+                        if pending_save && is_checked(owner) {
+                            pending_save = false;
+                            let _ = owner.session().save_resume_data(&owner.id);
+                        }
+                    }
+                    AlertKind::ResumeData if is_checked(owner) => {
+                        on_save(Resume {
+                            data: alert.data,
+                            trusted: true,
+                        });
+                    }
                     // 续传数据与磁盘对不上时 libtorrent 自己改为整体校验，照常运行
                     _ => {}
                 },
@@ -1990,6 +2223,15 @@ async fn drive(
                 Ok(status) => {
                     if let Some(part) = part_path {
                         hide_if_exists(part, part_hidden);
+                    }
+                    if pending_save
+                        && matches!(
+                            status.state(),
+                            Some(State::Downloading | State::Finished | State::Seeding)
+                        )
+                    {
+                        pending_save = false;
+                        let _ = owner.session().save_resume_data(&owner.id);
                     }
                     let mut progress = TorrentProgress::of(&status);
                     if progress.phase == TorrentPhase::Finishing {
@@ -2145,6 +2387,8 @@ pub(crate) async fn delete(
         trust_pieces: true,
         paused: true,
         upload_only: false,
+        sequential: false,
+        prioritize_first_last: false,
     };
     owner
         .session()
@@ -2227,6 +2471,7 @@ pub(crate) async fn diagnose(
     seeding: bool,
     upload_limit: Option<NonZeroU32>,
     proxy: Option<(String, ProxyCheck)>,
+    cgnat_local: bool,
 ) -> Result<Vec<Check>, Error> {
     let id = TorrentId::parse(info_hash)
         .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
@@ -2278,10 +2523,13 @@ pub(crate) async fn diagnose(
         }),
         listen_port: network.listen_port,
         listen_error: network.listen_error,
-        upnp_port: network.upnp_port,
+        upnp_tcp_port: network.upnp_tcp_port,
+        upnp_udp_port: network.upnp_udp_port,
         upnp_error: network.upnp_error,
-        natpmp_port: network.natpmp_port,
+        natpmp_tcp_port: network.natpmp_tcp_port,
+        natpmp_udp_port: network.natpmp_udp_port,
         natpmp_error: network.natpmp_error,
+        cgnat_local,
         dht_nodes: u64::try_from(network.dht_nodes).ok(),
         incoming: network.incoming,
         private: status.private_torrent,

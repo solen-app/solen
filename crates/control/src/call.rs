@@ -33,6 +33,10 @@ pub enum Call {
     SetAfterQueue(SetAfterQueue),
     CancelAfterQueue,
     Diagnose(Id),
+    TorrentFiles(Id),
+    SetTorrentFiles(SetTorrentFiles),
+    SetTorrentOptions(SetTorrentOptions),
+    StreamUrl(StreamUrl),
     CheckNetwork,
     Settings,
     SetSettings(Box<Patch>),
@@ -103,6 +107,10 @@ impl Call {
                 read::<Nothing>(params).map(|_| Call::CancelAfterQueue)?
             }
             "tasks.diagnose" => Call::Diagnose(read(params)?),
+            "tasks.torrentFiles" => Call::TorrentFiles(read(params)?),
+            "tasks.setTorrentFiles" => Call::SetTorrentFiles(read(params)?),
+            "tasks.setTorrentOptions" => Call::SetTorrentOptions(read(params)?),
+            "tasks.streamUrl" => Call::StreamUrl(read(params)?),
             "bt.checkNetwork" => read::<Nothing>(params).map(|_| Call::CheckNetwork)?,
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
             "settings.set" => Call::SetSettings(read(params)?),
@@ -172,6 +180,28 @@ pub struct Auth {
 #[serde(deny_unknown_fields)]
 pub struct Id {
     pub id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetTorrentFiles {
+    pub id: i64,
+    pub wanted: Vec<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetTorrentOptions {
+    pub id: i64,
+    pub sequential: Option<bool>,
+    pub prioritize_first_last: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StreamUrl {
+    pub id: i64,
+    pub file_index: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -476,6 +506,7 @@ pub struct Patch {
     pub schedule: Option<solen_app::DownloadSchedule>,
     pub aria2_enabled: Option<bool>,
     pub aria2_port: Option<std::num::NonZeroU16>,
+    pub stream_player: Option<StreamPlayerMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -509,6 +540,14 @@ pub struct CategoryRulePatch {
     pub extensions: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     pub folder: Option<Option<PathBuf>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StreamPlayerMode {
+    #[serde(rename = "builtin")]
+    BuiltIn,
+    External,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

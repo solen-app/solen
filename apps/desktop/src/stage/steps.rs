@@ -23,7 +23,7 @@ fn label(walked: Walked) -> &'static str {
         Walked::Ask(ask) => match ask {
             Ask::Quality => tr!("选画质", "選畫質", "Choose quality"),
             Ask::Files => tr!("选文件", "選檔案", "Choose files"),
-            Ask::Stream => tr!("选视频流", "選影音串流", "Choose stream"),
+            Ask::Stream => tr!("选择视频", "選擇影片", "Choose video"),
             Ask::Confirm => tr!("确认", "確認", "Confirm"),
             Ask::Components => tr!("确认安装", "確認安裝", "Confirm install"),
             Ask::Duplicate => tr!("重名处理", "重名處理", "File exists"),
@@ -198,10 +198,7 @@ pub fn waiting(row: &Row, ask: Ask, after: &[&'static str]) -> Vec<Item> {
         .filter(|text| *text != stop)
         .map(|text| (text.into(), Step::Done))
         .collect();
-    items.push((
-        tr_format!("{stop} · 待处理", "{stop} · 待處理", "{stop} · Pending").into(),
-        Step::Stopped,
-    ));
+    items.push((stop.into(), Step::Stopped));
     items.extend(
         after
             .iter()

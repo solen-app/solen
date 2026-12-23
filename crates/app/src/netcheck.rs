@@ -128,18 +128,28 @@ impl Dht {
 /// BT 会话报的监听与端口映射。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Session {
-    /// 没在监听时为原因
+    /// 在监听的端口；0 为完全没监听上
+    pub listen_port: u16,
+    /// 监听失败原因（完全未监听，或部分协议如 UDP / IPv6 端口冲突）
     pub listen_error: Option<String>,
     pub mapping: Mapping,
     /// 有过节点从外面连进来
     pub incoming: bool,
+    /// 本机默认出接口 IPv4 位于 RFC 6598 CGNAT（100.64.0.0/10）地址段
+    pub cgnat_local: bool,
 }
 
-/// 路由器的端口映射。
+/// 路由器的端口映射（区分 TCP 与 UDP）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Mapping {
-    /// 映射到的外部端口
-    Mapped(u16),
+    /// TCP 与 UDP 均映射成功（分别记录外部端口）
+    Mapped { tcp: u16, udp: u16 },
+    /// 仅映射成功了其中一种协议
+    Partial {
+        tcp: Option<u16>,
+        udp: Option<u16>,
+        error: Option<String>,
+    },
     /// 路由器回了失败，为说明
     Failed(String),
     /// 还没有结果
@@ -589,28 +599,104 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
             diagnostic!("尚未使用过 BT，未检测端口映射与外部连入", "尚未使用過 BT，未檢測連接埠對應與外部連入", "BT has not run yet. Port mapping and incoming connections were not tested."),
         ),
         (None, Some(session)) => {
-            match (&session.listen_error, session.incoming, &session.mapping) {
-                (Some(why), _, _) => check(
+            match (
+                session.listen_port,
+                &session.listen_error,
+                session.incoming,
+                session.cgnat_local,
+                &session.mapping,
+            ) {
+                (0, Some(why), _, _, _) => check(
                     NetItem::Incoming,
                     CheckLevel::Bad,
                     diagnostic!("BT 未监听端口（{why}），外部节点无法连入", "BT 未監聽連接埠（{why}），外部節點無法連入", "No BT listening port ({why}). Incoming connections are unavailable."),
                 ),
-                (None, true, _) => check(
+                (port, Some(why), _, _, _) => check(
+                    NetItem::Incoming,
+                    CheckLevel::Warn,
+                    diagnostic!(
+                        "BT 已在端口 {port} 监听，但部分协议绑定冲突（{why}），可能影响外部节点连入",
+                        "BT 已在連接埠 {port} 監聽，但部分協定繫結衝突（{why}），可能影響外部節點連入",
+                        "BT is listening on port {port}, but some protocols failed to bind ({why}). Incoming peers may be affected."
+                    ),
+                ),
+                (_, None, true, _, _) => check(
                     NetItem::Incoming,
                     CheckLevel::Ok,
                     diagnostic!("已有外部节点连入", "已有外部節點連入", "Incoming connections detected"),
                 ),
-                (None, false, Mapping::Mapped(port)) => check(
+                (_, None, false, true, _) => check(
                     NetItem::Incoming,
-                    CheckLevel::Ok,
-                    diagnostic!(nat_hint, "路由器已映射端口（外部 {port}），尚无外部节点连入{nat_hint}", "路由器已對應連接埠（外部 {port}），尚無外部節點連入{nat_hint}", "External port {port} mapped. No incoming connections yet{nat_hint}"),
+                    CheckLevel::Warn,
+                    diagnostic!(
+                        "检测到本机处于运营商级 NAT（CGNAT，100.64.0.0/10），IPv4 端口映射无效，外部节点无法经 IPv4 连入；建议开启 IPv6 或使用支持 UDP 的代理",
+                        "偵測到本機處於電信業者級 NAT（CGNAT，100.64.0.0/10），IPv4 連接埠對應無效，外部節點無法經 IPv4 連入；建議開啟 IPv6 或使用支援 UDP 的代理",
+                        "Detected carrier-grade NAT (CGNAT, 100.64.0.0/10). IPv4 port mapping will not allow incoming peers. Enable IPv6 or use a UDP-capable proxy."
+                    ),
                 ),
-                (None, false, Mapping::Pending) => check(
+                (_, None, false, false, Mapping::Mapped { tcp, udp }) => {
+                    if tcp == udp {
+                        check(
+                            NetItem::Incoming,
+                            CheckLevel::Ok,
+                            diagnostic!(nat_hint, "路由器已映射 TCP / UDP 端口（外部 {tcp}），尚无外部节点连入{nat_hint}", "路由器已對應 TCP / UDP 連接埠（外部 {tcp}），尚無外部節點連入{nat_hint}", "External TCP / UDP port {tcp} mapped. No incoming connections yet{nat_hint}"),
+                        )
+                    } else {
+                        check(
+                            NetItem::Incoming,
+                            CheckLevel::Ok,
+                            diagnostic!(nat_hint, "路由器已映射端口（外部 TCP {tcp} / UDP {udp}），尚无外部节点连入{nat_hint}", "路由器已對應連接埠（外部 TCP {tcp} / UDP {udp}），尚無外部節點連入{nat_hint}", "External ports mapped (TCP {tcp} / UDP {udp}). No incoming connections yet{nat_hint}"),
+                        )
+                    }
+                }
+                (_, None, false, false, Mapping::Partial { tcp, udp, error }) => {
+                    let why_zh = error
+                        .as_deref()
+                        .map(|e| format!("（{e}）"))
+                        .unwrap_or_default();
+                    let why_en = error
+                        .as_deref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    match (tcp, udp) {
+                        (Some(p), None) => check(
+                            NetItem::Incoming,
+                            CheckLevel::Warn,
+                            diagnostic!(
+                                nat_hint,
+                                "路由器仅映射了 TCP 端口（外部 {p}），UDP 未映射{why_zh}，建议在路由器手动映射 UDP{nat_hint}",
+                                "路由器僅對應了 TCP 連接埠（外部 {p}），UDP 未對應{why_zh}，建議在路由器手動對應 UDP{nat_hint}",
+                                "Router mapped TCP port {p} only; UDP is not mapped{why_en}. Forward UDP on your router{nat_hint}"
+                            ),
+                        ),
+                        (None, Some(p)) => check(
+                            NetItem::Incoming,
+                            CheckLevel::Warn,
+                            diagnostic!(
+                                nat_hint,
+                                "路由器仅映射了 UDP 端口（外部 {p}），TCP 未映射{why_zh}，建议在路由器手动映射 TCP{nat_hint}",
+                                "路由器僅對應了 UDP 連接埠（外部 {p}），TCP 未對應{why_zh}，建議在路由器手動對應 TCP{nat_hint}",
+                                "Router mapped UDP port {p} only; TCP is not mapped{why_en}. Forward TCP on your router{nat_hint}"
+                            ),
+                        ),
+                        _ => check(
+                            NetItem::Incoming,
+                            CheckLevel::Warn,
+                            diagnostic!(
+                                nat_hint,
+                                "路由器仅完成部分端口映射{why_zh}，建议在路由器手动映射 TCP / UDP{nat_hint}",
+                                "路由器僅完成部分連接埠對應{why_zh}，建議在路由器手動對應 TCP / UDP{nat_hint}",
+                                "Partial port mapping{why_en}. Forward both TCP and UDP on your router{nat_hint}"
+                            ),
+                        ),
+                    }
+                }
+                (_, None, false, false, Mapping::Pending) => check(
                     NetItem::Incoming,
                     CheckLevel::Warn,
                     diagnostic!("路由器尚未响应端口映射", "路由器尚未回應連接埠對應", "No response to the port mapping request yet"),
                 ),
-                (None, false, Mapping::Failed(why)) => check(
+                (_, None, false, false, Mapping::Failed(why)) => check(
                     NetItem::Incoming,
                     CheckLevel::Warn,
                     diagnostic!(nat_hint, "路由器未映射端口（{why}），外部节点无法连入{nat_hint}", "路由器未對應連接埠（{why}），外部節點無法連入{nat_hint}", "Port mapping failed ({why}). Incoming connections are unavailable{nat_hint}"),
@@ -1068,6 +1154,30 @@ pub(crate) async fn udp_trackers(udp: &Udp, trackers: &[String]) -> Result<Ratio
     }
 }
 
+/// 本机默认出接口 IPv4 是否位于 RFC 6598 运营商级 NAT（`100.64.0.0/10`）地址段：仅绑定并 connect UDP 套接字查询本地源地址，不发外网包。
+pub(crate) async fn has_cgnat_ipv4() -> bool {
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
+        return false;
+    };
+    if socket
+        .connect((Ipv4Addr::new(1, 1, 1, 1), 53))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    matches!(
+        socket.local_addr().map(|address| address.ip()),
+        Ok(IpAddr::V4(ip)) if is_cgnat_ipv4(ip)
+    )
+}
+
+/// 判断 IPv4 地址是否属于 RFC 6598 CGNAT 保留段 `100.64.0.0/10`（`100.64.0.0` – `100.127.255.255`）。
+pub(crate) fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (b & 0xc0) == 64
+}
+
 /// 本机有没有公网 IPv6 地址（2000::/3 里的）：向一个公网地址「连接」UDP 套接字（不发包）看系统选的源地址。
 pub(crate) async fn has_public_ipv6() -> bool {
     let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await else {
@@ -1202,9 +1312,14 @@ mod tests {
             ipv6: None,
             proxy: None,
             session: Some(Session {
+                listen_port: 51413,
                 listen_error: None,
-                mapping: Mapping::Mapped(51413),
+                mapping: Mapping::Mapped {
+                    tcp: 51413,
+                    udp: 51413,
+                },
                 incoming: false,
+                cgnat_local: false,
             }),
         }
     }
@@ -1217,9 +1332,11 @@ mod tests {
         measured.trackers = Ok(ratio(17, 4));
         measured.ipv6 = Some(Ok(ratio(2, 0)));
         measured.session = Some(Session {
+            listen_port: 51413,
             listen_error: None,
             mapping: Mapping::Failed("no router".into()),
             incoming: false,
+            cgnat_local: false,
         });
         measured
     }
@@ -1392,11 +1509,27 @@ mod tests {
         fresh.session = None;
         assert!(text(&report(&fresh), NetItem::Incoming).contains("尚未使用过"));
         fresh.session = Some(Session {
+            listen_port: 0,
             listen_error: Some("address in use".into()),
             mapping: Mapping::Pending,
             incoming: false,
+            cgnat_local: false,
         });
         assert_eq!(level(&report(&fresh), NetItem::Incoming), CheckLevel::Bad);
+        // 部分协议端口冲突（TCP 已监听但 UDP 失败）报 Warn
+        fresh.session = Some(Session {
+            listen_port: 51413,
+            listen_error: Some("udp in use".into()),
+            mapping: Mapping::Pending,
+            incoming: false,
+            cgnat_local: false,
+        });
+        assert_eq!(level(&report(&fresh), NetItem::Incoming), CheckLevel::Warn);
+        // CGNAT 地址段识别
+        assert!(is_cgnat_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_cgnat_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_cgnat_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(!is_cgnat_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
     }
 
     #[test]

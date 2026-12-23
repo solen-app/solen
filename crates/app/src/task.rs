@@ -215,6 +215,10 @@ pub struct TorrentSpec {
     /// 内容的根：保存目录下种子的文件（单文件的）或目录（多文件的），以文件名结尾的绝对路径；种子里的文件下到它的
     /// 所在目录
     pub root: PathBuf,
+    /// 顺序下载开关（按分片序号顺序拉取，便于边下边播）
+    pub sequential: bool,
+    /// 视频首尾块（moov/header）优先开关
+    pub prioritize_first_last: bool,
 }
 
 /// 云离线任务特有的内容；各文件的进度另存（见 [`CloudFile`]）。

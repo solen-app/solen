@@ -6,8 +6,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <libtorrent/session.hpp>
@@ -27,6 +29,7 @@ struct NetworkStatus;
 struct TrackerState;
 struct CreateOptions;
 struct SocksProxy;
+struct FilePieceSpan;
 enum class Removal : std::uint8_t;
 
 class Session {
@@ -60,6 +63,13 @@ public:
 	void request_stats() const;
 	rust::Vec<TrackerState> trackers(rust::Str id) const;
 	std::uint32_t add_trackers(rust::Str id, rust::Slice<rust::String const> urls) const;
+	rust::Vec<FileEntry> files(rust::Str id) const;
+	void set_wanted_files(rust::Str id, rust::Slice<std::int32_t const> wanted) const;
+	void set_sequential(rust::Str id, bool enabled) const;
+	void set_prioritize_first_last(rust::Str id, bool enabled) const;
+	FilePieceSpan file_piece_span(rust::Str id, std::int32_t file_index) const;
+	bool have_piece(rust::Str id, std::int32_t piece) const;
+	void prioritize_range(rust::Str id, std::int32_t file_index, std::int64_t byte_offset, std::int64_t byte_len) const;
 	rust::Vec<Alert> pop_alerts(std::uint32_t wait_ms) const;
 
 private:
@@ -120,11 +130,17 @@ private:
 
 	// 取事件时记下的网络状况（见 network()）
 	struct Network {
-		// 按 (是否 IPv6, socket_type) 记录各监听通道的最近失败原因，避免双栈或 TCP/uTP 之间互相抹除
-		std::map<std::pair<bool, std::uint8_t>, std::string> listen_errors;
-		std::uint16_t upnp_port = 0;
+		// 按 (是否回环, 是否 IPv6, socket_type) 记录各监听通道的最近失败原因：既防止回环成功抹除公网端口冲突，又确保回环重试成功后清除旧错
+		std::map<std::tuple<bool, bool, std::uint8_t>, std::string> listen_errors;
+		std::uint16_t upnp_tcp_port = 0;
+		std::uint16_t upnp_udp_port = 0;
+		std::optional<lt::port_mapping_t> upnp_tcp_mapping;
+		std::optional<lt::port_mapping_t> upnp_udp_mapping;
 		std::string upnp_error;
-		std::uint16_t natpmp_port = 0;
+		std::uint16_t natpmp_tcp_port = 0;
+		std::uint16_t natpmp_udp_port = 0;
+		std::optional<lt::port_mapping_t> natpmp_tcp_mapping;
+		std::optional<lt::port_mapping_t> natpmp_udp_mapping;
 		std::string natpmp_error;
 		std::int64_t dht_nodes = -1;
 		bool incoming = false;

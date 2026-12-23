@@ -3506,9 +3506,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-core"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79e210f85bbb6cd829712681aea544529583546e9de35392040aaca2777be861"
+checksum = "a651f308c11197f9bb69fd211fc82395a2eb35a81c54260b067c94bd833427bb"
 dependencies = [
  "aes 0.9.3",
  "cbc 0.2.1",
@@ -3535,9 +3535,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-dash"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a8316cba8d17ad1e89ab444ac2197915557834e5a469282c054753ed0907f80"
+checksum = "c06f4d2b4abea770f6c4f266cdc9453023c564799cc57f6b7fb59e33b89307ec"
 dependencies = [
  "hs-m3u8-hls",
  "roxmltree 0.21.2",
@@ -3560,9 +3560,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-hls"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57216c3276139eb903c0125dab1f4f80041290f7b187eb1a6529f46d4d422924"
+checksum = "c74384dce82b09daff4fca98ef380bb825e1278aa67ee173a246ac71d6c30895"
 dependencies = [
  "thiserror 2.0.21",
  "url",
@@ -3570,9 +3570,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-remux"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8993f68d0e634773333abdc50cfebb3ac0ba15be093e8e4387ac52517e0cfe89"
+checksum = "28753ea40c9d43098bc7f2912267d84b8e07d3d01726b76598e61e42de23ba89"
 dependencies = [
  "hs-m3u8-ffmpeg-sys",
  "hs-m3u8-subtitle",
@@ -3583,9 +3583,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-subtitle"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb33fe8ec631cdd856f0e31115df22b6673c37d1f91c1252197f42a095631314"
+checksum = "5f151925c00b621cce014b41d89795f4eae9453a3651f49f8805a056e8977923"
 dependencies = [
  "roxmltree 0.21.2",
  "thiserror 2.0.21",
@@ -3593,9 +3593,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-sysproxy"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5687dace991d4db546e39bb473e91ce2fdfabd738ca45a7bb692a742584d915"
+checksum = "24d170096eac55866185d3bed5d625c817a28e5424ab3aa07f44e1980b34c5c7"
 dependencies = [
  "system-configuration 0.7.0",
  "windows-registry 0.6.1",
@@ -7466,11 +7466,12 @@ dependencies = [
 
 [[package]]
 name = "solen"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "dirs 7.0.0",
  "embed-resource",
  "fs4",
+ "getrandom 0.4.3",
  "gpui-kit",
  "hs-m3u8-core",
  "image",
@@ -7495,7 +7496,7 @@ dependencies = [
 
 [[package]]
 name = "solen-app"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7531,7 +7532,7 @@ dependencies = [
 
 [[package]]
 name = "solen-cloud"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "axum",
  "getrandom 0.4.3",
@@ -7547,7 +7548,7 @@ dependencies = [
 
 [[package]]
 name = "solen-control"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7567,7 +7568,7 @@ dependencies = [
 
 [[package]]
 name = "solen-fuzz"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "hs-m3u8-core",
  "libfuzzer-sys",
@@ -7578,7 +7579,7 @@ dependencies = [
 
 [[package]]
 name = "solen-instance"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "dirs 7.0.0",
  "getrandom 0.4.3",
@@ -7593,7 +7594,7 @@ dependencies = [
 
 [[package]]
 name = "solen-macos"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -7605,7 +7606,7 @@ dependencies = [
 
 [[package]]
 name = "solen-plugin"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7627,7 +7628,7 @@ dependencies = [
 
 [[package]]
 name = "solen-relay"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "base64 0.23.1",
  "percent-encoding",
@@ -7641,7 +7642,7 @@ dependencies = [
 
 [[package]]
 name = "solen-sandbox"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "landlock",
  "libc",
@@ -7652,7 +7653,7 @@ dependencies = [
 
 [[package]]
 name = "solen-scene"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "image",
  "pollster 1.0.1",
@@ -7662,7 +7663,7 @@ dependencies = [
 
 [[package]]
 name = "solen-torrent"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -7670,7 +7671,7 @@ dependencies = [
 
 [[package]]
 name = "solen-webview"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "block2 0.6.2",
  "gpui-kit",
@@ -7685,6 +7686,7 @@ dependencies = [
  "webview2-com",
  "windows 0.62.2",
  "wry",
+ "x11rb",
 ]
 
 [[package]]

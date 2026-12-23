@@ -599,6 +599,8 @@ mod tests {
             let kind = Kind::Torrent(TorrentSpec {
                 info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
                 root: "/m/iso".into(),
+                sequential: false,
+                prioritize_first_last: false,
             });
             let mut task = task(kind, "magnet:?xt=urn:btih:0123", Status::Done);
             task.work_dir = None;

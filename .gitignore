@@ -28,6 +28,11 @@ third_party/libtorrent/dist
 third_party/runtime/build
 third_party/runtime/dist
 
+# 随应用带的内置播放器内核（mpv），由 make player（scripts/player.py）生成
+third_party/player/build
+third_party/player/dist
+third_party/player/meta
+
 # 模糊测试积累的输入与崩溃的输入
 fuzz/artifacts/
 fuzz/corpus/

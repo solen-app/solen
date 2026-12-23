@@ -37,17 +37,21 @@ impl FlowViewInputs {
             return Some(notice);
         };
         Some(
-            div().child(notice.id("avatar-error").tooltip(move |window, cx| {
-                let reason = reason.clone();
-                Tooltip::element(move |_, _| {
-                    div()
-                        .max_w(px(300.))
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .child(reason.clone())
-                })
-                .build(window, cx)
-            })),
+            div().child(
+                notice
+                    .id(SharedString::from(format!("avatar-error-{}", item.id)))
+                    .tooltip(move |window, cx| {
+                        let reason = reason.clone();
+                        Tooltip::element(move |_, _| {
+                            div()
+                                .max_w(px(300.))
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .child(reason.clone())
+                        })
+                        .build(window, cx)
+                    }),
+            ),
         )
     }
 

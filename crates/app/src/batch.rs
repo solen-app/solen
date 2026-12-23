@@ -1708,6 +1708,8 @@ mod tests {
                 kind: Kind::Torrent(TorrentSpec {
                     info_hash: "f".repeat(40),
                     root: PathBuf::from("/dl/bunny.mp4"),
+                    sequential: false,
+                    prioritize_first_last: false,
                 }),
             },
             status: Status::Running,

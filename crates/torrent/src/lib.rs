@@ -52,6 +52,8 @@ mod ffi {
         /// 只上传、不下载（开始之前对方是做种的会断开，`peers` 与 `reachable_pieces` 因此偏少）：加入后还没 [`Session::start`]，或写文件出错（磁盘满、没权限、只读、文件太大）时 libtorrent
         /// 改成了这样（同时报 [`AlertKind::FileError`]）；处理好后 [`Session::start`] 继续下
         held: bool,
+        /// 是否启用了顺序下载
+        sequential: bool,
         /// 种子名；不是 UTF-8 的字节换成了替换字符，只用于显示
         name: String,
         /// 要下载的字节数（没选的文件不算）；没有种子信息时为 0
@@ -104,6 +106,8 @@ mod ffi {
         /// [`Session::flush`] 的结果，每次调用一条：调用那一刻已下的数据都已交给磁盘写完。写盘出错时这条照样会来，出错
         /// 的在它之前以 [`AlertKind::FileError`] 报来
         CacheFlushed,
+        /// [`Session::set_wanted_files`] 的异步磁盘操作（含 `.parts` 共享边界块导出）已完成
+        FilePrio,
         /// 种子本身出错（种子信息不对、内存不够等）；读写文件出的错报为 [`AlertKind::FileError`]
         TorrentError,
         /// 读写文件出错（磁盘满、没权限、只读、文件太大）
@@ -138,12 +142,14 @@ mod ffi {
         listen_port: u16,
         /// 最近一次监听失败的说明（英文）；没失败过为空
         listen_error: String,
-        /// UPnP 映射到的外部端口；0 为没映射成
-        upnp_port: u16,
+        /// UPnP 映射到的外部 TCP / UDP 端口；0 为没映射成
+        upnp_tcp_port: u16,
+        upnp_udp_port: u16,
         /// UPnP 最近一次映射失败的说明（英文）；没失败过为空
         upnp_error: String,
-        /// NAT-PMP（或 PCP）映射到的外部端口与最近一次失败的说明，同上
-        natpmp_port: u16,
+        /// NAT-PMP（或 PCP）映射到的外部 TCP / UDP 端口与最近一次失败的说明，同上
+        natpmp_tcp_port: u16,
+        natpmp_udp_port: u16,
         natpmp_error: String,
         /// DHT 路由表里的节点数；-1 为还没统计过（[`Session::request_stats`]）
         dht_nodes: i64,
@@ -213,10 +219,23 @@ mod ffi {
         path: String,
         /// 字节数
         size: i64,
+        /// 已下载并校验通过落在此文件内的字节数
+        done: i64,
         /// 要下载（续传数据里的文件优先级不为「不下载」，没记优先级时都要）
         wanted: bool,
         /// 与前一个非空内容文件共用同一块。空文件不占块。
         shares_previous_piece: bool,
+    }
+
+    /// 单个文件在种子中的字节偏移与分片覆盖范围（用于边下边播按 Range 偏移定位与提权分片）。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct FilePieceSpan {
+        piece_length: i32,
+        file_offset: i64,
+        file_size: i64,
+        first_piece: i32,
+        last_piece: i32,
+        path: String,
     }
 
     /// 从会话里去掉种子时连带删什么。
@@ -238,6 +257,10 @@ mod ffi {
         paused: bool,
         /// 只上传、不下载（做种）：缺了块也不补，[`Status::finished`] 为否即文件不全
         upload_only: bool,
+        /// 顺序下载（按分片序号从前到后拉取，便于边下边播）
+        sequential: bool,
+        /// 首尾块优先（提高每个已选文件首尾分片优先级，加速 MP4 moov / MKV 头部索引就绪）
+        prioritize_first_last: bool,
     }
 
     /// 续传数据里的种子信息。
@@ -308,6 +331,19 @@ mod ffi {
         fn request_stats(self: &Session);
         fn trackers(self: &Session, id: &str) -> Result<Vec<TrackerState>>;
         fn add_trackers(self: &Session, id: &str, urls: &[String]) -> Result<u32>;
+        fn files(self: &Session, id: &str) -> Result<Vec<FileEntry>>;
+        fn set_wanted_files(self: &Session, id: &str, wanted: &[i32]) -> Result<()>;
+        fn set_sequential(self: &Session, id: &str, enabled: bool) -> Result<()>;
+        fn set_prioritize_first_last(self: &Session, id: &str, enabled: bool) -> Result<()>;
+        fn file_piece_span(self: &Session, id: &str, file_index: i32) -> Result<FilePieceSpan>;
+        fn have_piece(self: &Session, id: &str, piece: i32) -> Result<bool>;
+        fn prioritize_range(
+            self: &Session,
+            id: &str,
+            file_index: i32,
+            byte_offset: i64,
+            byte_len: i64,
+        ) -> Result<()>;
         fn pop_alerts(self: &Session, wait_ms: u32) -> Result<Vec<Alert>>;
         fn create_torrent(path: &str, options: &CreateOptions) -> Result<Vec<u8>>;
         fn hide_file(path: &str) -> bool;
@@ -319,8 +355,8 @@ mod ffi {
 }
 
 pub use ffi::{
-    AddOptions, Alert, AlertKind, CreateOptions, FileEntry, NetworkStatus, Removal, SessionConfig,
-    SocksProxy, Status, TrackerState,
+    AddOptions, Alert, AlertKind, CreateOptions, FileEntry, FilePieceSpan, NetworkStatus, Removal,
+    SessionConfig, SocksProxy, Status, TrackerState,
 };
 
 // SAFETY: libtorrent 的会话把每个操作作为消息交给它自己的网络线程执行（docs/hacking.rst：「manipulates it by sending
@@ -571,6 +607,51 @@ impl Session {
     /// tracker 能用时补的照样各自通告。
     pub fn add_trackers(&self, id: &TorrentId, urls: &[String]) -> Result<u32, Error> {
         Ok(self.inner().add_trackers(id.as_str(), urls)?)
+    }
+
+    /// 查运行中种子各文件的实时进度与选中状态；没有这个种子或还没有种子信息时报错。
+    pub fn files(&self, id: &TorrentId) -> Result<Vec<FileEntry>, Error> {
+        Ok(self.inner().files(id.as_str())?)
+    }
+
+    /// 动态修改运行中种子的要下文件集合（至少选一个）；libtorrent 保留已校验分片并妥善维护共享边界块 `.parts`。
+    pub fn set_wanted_files(&self, id: &TorrentId, wanted: &[i32]) -> Result<(), Error> {
+        Ok(self.inner().set_wanted_files(id.as_str(), wanted)?)
+    }
+
+    /// 运行中开关顺序下载模式。
+    pub fn set_sequential(&self, id: &TorrentId, enabled: bool) -> Result<(), Error> {
+        Ok(self.inner().set_sequential(id.as_str(), enabled)?)
+    }
+
+    /// 运行中开关首尾块优先（已选非空文件首尾各约 2 MiB 设为最高优先级；关闭时恢复默认优先级，保留未选文件的 `dont_download`）。
+    pub fn set_prioritize_first_last(&self, id: &TorrentId, enabled: bool) -> Result<(), Error> {
+        Ok(self
+            .inner()
+            .set_prioritize_first_last(id.as_str(), enabled)?)
+    }
+
+    /// 查指定文件在种子中的字节偏移与分片范围。
+    pub fn file_piece_span(&self, id: &TorrentId, file_index: i32) -> Result<FilePieceSpan, Error> {
+        Ok(self.inner().file_piece_span(id.as_str(), file_index)?)
+    }
+
+    /// 查指定分片是否已校验通过并完成落盘（可直接从磁盘读取，不会读到未刷盘的稀疏空洞）。
+    pub fn have_piece(&self, id: &TorrentId, piece: i32) -> Result<bool, Error> {
+        Ok(self.inner().have_piece(id.as_str(), piece)?)
+    }
+
+    /// 实时提升指定文件 `[byte_offset, byte_offset + byte_len)` 对应分片的下载紧迫度（libtorrent `set_piece_deadline`）。
+    pub fn prioritize_range(
+        &self,
+        id: &TorrentId,
+        file_index: i32,
+        byte_offset: i64,
+        byte_len: i64,
+    ) -> Result<(), Error> {
+        Ok(self
+            .inner()
+            .prioritize_range(id.as_str(), file_index, byte_offset, byte_len)?)
     }
 
     /// 实际监听的端口；还没监听成功时为 0。

@@ -26,6 +26,10 @@ pub(super) struct SpeedPopoverState {
     pub limited: bool,
     pub unit: SpeedUnit,
     pub input: Entity<InputState>,
+    /// 是否展开精确数值输入框（默认折叠，点击右上角限速值展开）
+    pub exact_open: bool,
+    /// 是否展开低频自动化区（分时段计划、完成后睡眠/关机、新建确认策略）
+    pub advanced_open: bool,
     _sub: Subscription,
 }
 
@@ -101,29 +105,36 @@ impl Shell {
     ) {
         let (initial, unit) = match current {
             Some(bps) => SpeedUnit::split(bps.get()),
-            None => ("8".to_owned(), SpeedUnit::Mbps),
+            None => (String::new(), SpeedUnit::Mbps),
         };
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("8");
-            state.set_value(initial, window, cx);
+            if !initial.is_empty() {
+                state.set_value(initial, window, cx);
+            }
             state
         });
         let sub = cx.subscribe_in(
             &input,
             window,
             |this: &mut Self, _, event: &InputEvent, _, cx| {
+                let global = this.popover == Some(Popover::GlobalSpeed);
                 if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. })
-                    && this.speed_popover.as_ref().is_some_and(|s| s.limited)
+                    && (global || this.speed_popover.as_ref().is_some_and(|s| s.limited))
                 {
                     this.apply_speed_popover_input(cx);
                 }
             },
         );
+        let prev_exact = self.speed_popover.as_ref().is_some_and(|s| s.exact_open);
+        let prev_adv = self.speed_popover.as_ref().is_some_and(|s| s.advanced_open);
         self.popover = Some(kind);
         self.speed_popover = Some(SpeedPopoverState {
             limited: current.is_some(),
             unit,
             input,
+            exact_open: prev_exact,
+            advanced_open: prev_adv,
             _sub: sub,
         });
         cx.notify();
@@ -168,11 +179,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let global = self.popover == Some(Popover::GlobalSpeed);
         let Some(state) = self.speed_popover.as_mut() else {
             return;
         };
         state.limited = limited;
         if !limited {
+            if global {
+                state
+                    .input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            }
             self.apply_speed_limit_target(None, cx);
         } else {
             let text = state.input.read(cx).value().to_string();
@@ -210,7 +227,7 @@ impl Shell {
                 .input
                 .update(cx, |input, cx| input.set_value(converted, window, cx));
         }
-        if limited {
+        if limited || self.popover == Some(Popover::GlobalSpeed) {
             self.apply_speed_popover_input(cx);
         }
         cx.notify();
@@ -234,6 +251,9 @@ impl Shell {
             .as_ref()
             .and_then(|state| SpeedUnit::parse(&state.input.read(cx).value(), state.unit));
         if let Some(bps) = parsed {
+            if let Some(state) = self.speed_popover.as_mut() {
+                state.limited = true;
+            }
             self.apply_speed_limit_target(Some(bps), cx);
         }
     }
@@ -251,8 +271,8 @@ impl Shell {
             Popover::GlobalSpeed => div()
                 .absolute()
                 .top(px(TITLE_HEIGHT + 4.))
-                .right(px(20.))
-                .w(px(376.))
+                .right(px(14.))
+                .w(px(332.))
                 .child(
                     self.render_speed_card(
                         tr!("全局限速", "全域限速", "Global speed limit"),
@@ -389,6 +409,12 @@ impl Shell {
             None
         };
 
+        let exact_open = state.exact_open;
+        let advanced_open = state.advanced_open;
+        let current_readout = match current.map(NonZeroU64::get) {
+            Some(bps) => format::speed_limit(bps),
+            None => tr!("全速不限", "全速不限", "Unlimited").to_owned(),
+        };
         div()
             .id("speed-popover-card")
             .occlude()
@@ -400,43 +426,75 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .when(global, |card| {
-                card.child(self.queue_preset_bar(cx))
-                    .child(self.queue_controls(cx))
-            })
+            .when(global, |card| card.child(self.queue_preset_bar(cx)))
             .child(
                 div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .when(global, |row| {
+                        row.child(
+                            div()
+                                .id("pop-toggle-exact")
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(theme::alpha(theme::accent(), 0.12))
+                                .border_1()
+                                .border_color(theme::alpha(theme::accent(), 0.36))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::core())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::alpha(theme::accent(), 0.20)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(st) = this.speed_popover.as_mut() {
+                                        st.exact_open = !st.exact_open;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(format!(
+                                    "{current_readout} {}",
+                                    if exact_open { "▴" } else { "✎" }
+                                )),
+                        )
+                    }),
             )
             .when(global, |card| {
                 card.child(self.speed_ribbon_slider(current, cx))
             })
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(widgets::chip(
-                        "pop-limit-off",
-                        tr!("不限", "不限", "Unlimited"),
-                        !limited,
-                        Toward::Right,
-                        cx.listener(|this, _, window, cx| {
-                            this.set_speed_popover_mode(false, window, cx);
-                        }),
-                    ))
-                    .child(widgets::chip(
-                        "pop-limit-on",
-                        tr!("限速", "限速", "Limit"),
-                        limited,
-                        Toward::Right,
-                        cx.listener(|this, _, window, cx| {
-                            this.set_speed_popover_mode(true, window, cx);
-                        }),
-                    )),
-            )
-            .when(limited, |card| {
+            .when(!global, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(widgets::chip(
+                            "pop-limit-off",
+                            tr!("不限", "不限", "Unlimited"),
+                            !limited,
+                            Toward::Right,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_speed_popover_mode(false, window, cx);
+                            }),
+                        ))
+                        .child(widgets::chip(
+                            "pop-limit-on",
+                            tr!("限速", "限速", "Limit"),
+                            limited,
+                            Toward::Right,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_speed_popover_mode(true, window, cx);
+                            }),
+                        )),
+                )
+            })
+            .when((!global && limited) || (global && exact_open), |card| {
                 card.child(
                     div()
                         .flex()
@@ -464,98 +522,157 @@ impl Shell {
                             cx.listener(|this, _, window, cx| {
                                 this.set_speed_popover_unit(SpeedUnit::Mbps, window, cx);
                             }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::ink_3())
-                                .child(tr!("常用", "常用", "Presets")),
-                        )
-                        .children(COMMON_LIMITS_MB.into_iter().map(|mb| {
-                            widgets::chip(
-                                ("pop-preset", mb as usize),
-                                format!("{mb} MB/s"),
-                                current_mb == Some(mb),
-                                Toward::Right,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.pick_speed_popover_preset(mb, window, cx);
-                                }),
+                        ))
+                        .when(global && limited, |line| {
+                            line.child(
+                                Button::new(
+                                    "pop-clear-limit",
+                                    tr!("不限", "不限", "Off"),
+                                    Kind::Text,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.set_speed_popover_mode(false, window, cx);
+                                    },
+                                )),
                             )
-                        })),
+                        }),
                 )
+                .when(!global, |inner| {
+                    inner.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::ink_3())
+                                    .child(tr!("常用", "常用", "Presets")),
+                            )
+                            .children(COMMON_LIMITS_MB.into_iter().map(|mb| {
+                                widgets::chip(
+                                    ("pop-preset", mb as usize),
+                                    format!("{mb} MB/s"),
+                                    current_mb == Some(mb),
+                                    Toward::Right,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.pick_speed_popover_preset(mb, window, cx);
+                                    }),
+                                )
+                            })),
+                    )
+                })
             })
+            .when(global, |card| card.child(self.concurrency_bar_compact(cx)))
             .children(live_note.map(|(text, warn)| {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(div().h(px(1.)).bg(theme::rule()))
                     .child(widgets::note(text, warn))
             }))
             .when(global, |card| {
-                card.child(self.schedule_and_power_section(cx))
+                card.child(self.popover_advanced_drawer(advanced_open, cx))
             })
     }
 
-    /// 顶栏「队列与限速」三档单色预设胶囊（docs/design/0.7.8-light-touch.md）：
-    /// 全速（不限 / 并发 3）、日常浏览（5 MB/s / 并发 2）、后台静默（1 MB/s / 并发 1）。
+    /// 顶栏「队列与限速」三档单色预设 Segmented（深凹底槽 + 选中顶缘折光 + 参数副文）。
     fn queue_preset_bar(&self, cx: &Context<Self>) -> gpui_kit::Div {
         let settings = self.tasks.read(cx).settings();
         let limit_bps = settings.download_limit.map(NonZeroU64::get);
         let conc = settings.max_concurrent;
-        let presets: [(&'static str, &'static str, Option<u64>, u8); 3] = [
-            ("preset-full", tr!("全速", "全速", "Full speed"), None, 3),
+        let presets: [(&'static str, &'static str, &'static str, Option<u64>, u8); 3] = [
+            (
+                "preset-full",
+                tr!("全速", "全速", "Full speed"),
+                tr!("不限 · 3 并发", "不限 · 3 並行", "Max · 3 slots"),
+                None,
+                3,
+            ),
             (
                 "preset-browse",
                 tr!("日常浏览", "日常瀏覽", "Browsing"),
+                tr!("5M · 2 并发", "5M · 2 並行", "5M · 2 slots"),
                 Some(5 * 1_000_000),
                 2,
             ),
             (
                 "preset-quiet",
                 tr!("后台静默", "背景靜默", "Background"),
+                tr!("1M · 1 并发", "1M · 1 並行", "1M · 1 slot"),
                 Some(1_000_000),
                 1,
             ),
         ];
-        div().flex().gap(px(6.)).children(presets.into_iter().map(
-            |(id, label, target_bps, target_conc)| {
-                let active = limit_bps == target_bps && conc == target_conc;
+        let active_idx = presets
+            .iter()
+            .position(|(_, _, _, target_bps, target_conc)| {
+                limit_bps == *target_bps && conc == *target_conc
+            });
+        let mut bar = div()
+            .p(px(3.))
+            .rounded(px(CONTROL_RADIUS + 1.))
+            .bg(theme::sunken())
+            .border_1()
+            .border_color(theme::rule())
+            .flex()
+            .items_center()
+            .gap(px(2.));
+        for (idx, (id, label, sub, target_bps, target_conc)) in presets.into_iter().enumerate() {
+            let active = active_idx == Some(idx);
+            let show_sep = idx > 0 && !active && active_idx != Some(idx - 1);
+            if show_sep {
+                bar = bar.child(div().w(px(1.)).h(px(20.)).bg(theme::rule()));
+            }
+            bar = bar.child(
                 div()
                     .id(id)
+                    .relative()
+                    .overflow_hidden()
                     .flex_1()
-                    .h(px(30.))
-                    .rounded(px(CONTROL_RADIUS))
+                    .py(px(6.))
+                    .rounded(px(8.))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.))
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active { theme::ink() } else { theme::ink_2() })
+                    .gap(px(1.))
                     .bg(if active {
-                        theme::alpha(theme::accent(), 0.14)
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(theme::alpha(theme::accent(), 0.24), 0.),
+                            linear_color_stop(theme::alpha(theme::deep(), 0.10), 1.),
+                        )
                     } else {
-                        theme::wash()
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(gpui_kit::transparent_black(), 0.),
+                            linear_color_stop(gpui_kit::transparent_black(), 1.),
+                        )
                     })
                     .border_1()
                     .border_color(if active {
                         theme::alpha(theme::accent(), 0.65)
                     } else {
-                        theme::rule()
+                        gpui_kit::transparent_black()
+                    })
+                    .when(active, |btn| {
+                        btn.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(1.))
+                                .bg(theme::alpha(theme::core(), 0.60)),
+                        )
                     })
                     .cursor_pointer()
-                    .hover(|s| s.text_color(theme::ink()))
+                    .hover(|s| s.bg(theme::wash()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let new_limit = target_bps.and_then(NonZeroU64::new);
                         let res_conc = this
@@ -570,12 +687,33 @@ impl Shell {
                             this.open_speed_popover(Popover::GlobalSpeed, new_limit, window, cx);
                         }
                     }))
-                    .child(label)
-            },
-        ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active { theme::ink() } else { theme::ink_2() })
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(if active {
+                                theme::alpha(theme::core(), 0.85)
+                            } else {
+                                theme::ink_3()
+                            })
+                            .child(sub),
+                    ),
+            );
+        }
+        bar
     }
 
-    /// 单色光带限速推子：凹槽 `sunken` + `rule` 细边，内部 `accent` 渐变（0.12 → 0.34）+ 前端 2px `core` 高光切面。
+    /// 36px 立体单色光带限速推子：轨道与下方刻度分离，三层同色受光渐变 + 顶缘折光 + 前沿 32px 柔光晕散 + 2.5px 灼白亮脊。
     fn speed_ribbon_slider(
         &self,
         current: Option<NonZeroU64>,
@@ -601,39 +739,87 @@ impl Shell {
             }
         };
         let ratio = (active_idx as f32 + 1.0) / STOPS_MB.len() as f32;
-        div().flex().flex_col().gap(px(4.)).child(
-            div()
-                .relative()
-                .h(px(24.))
-                .rounded(px(CONTROL_RADIUS))
-                .bg(theme::sunken())
-                .border_1()
-                .border_color(theme::rule())
-                .overflow_hidden()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .bottom_0()
-                        .w(relative(ratio))
-                        .bg(linear_gradient(
-                            90.,
-                            linear_color_stop(theme::alpha(theme::accent(), 0.12), 0.),
-                            linear_color_stop(theme::alpha(theme::accent(), 0.34), 1.),
-                        ))
-                        .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .relative()
+                    .h(px(36.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(theme::moon())
+                    .border_1()
+                    .border_color(theme::outline())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .bottom_0()
+                            .w(relative(ratio))
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(theme::alpha(theme::deep(), 0.24), 0.),
+                                linear_color_stop(theme::alpha(theme::accent(), 0.56), 1.),
+                            ))
+                            .child(div().absolute().top_0().left_0().size_full().bg(
+                                linear_gradient(
+                                    180.,
+                                    linear_color_stop(theme::alpha(theme::core(), 0.16), 0.),
+                                    linear_color_stop(theme::alpha(theme::moon(), 0.28), 1.),
+                                ),
+                            ))
+                            .child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(
+                                linear_gradient(
+                                    90.,
+                                    linear_color_stop(theme::alpha(theme::accent(), 0.20), 0.),
+                                    linear_color_stop(theme::alpha(theme::core(), 0.80), 1.),
+                                ),
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right(px(2.5))
+                                    .bottom_0()
+                                    .w(px(32.))
+                                    .bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(theme::alpha(theme::accent(), 0.0), 0.),
+                                        linear_color_stop(theme::alpha(theme::core(), 0.56), 1.),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .w(px(2.5))
+                                    .bg(theme::alpha(theme::core(), 0.96)),
+                            ),
+                    )
+                    .child(div().relative().size_full().flex().children(
+                        STOPS_MB.into_iter().enumerate().map(|(idx, stop_mb)| {
                             div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .bottom_0()
-                                .w(px(2.))
-                                .bg(theme::core()),
-                        ),
-                )
-                .child(div().relative().size_full().flex().items_center().children(
-                    STOPS_MB.into_iter().enumerate().map(|(idx, stop_mb)| {
+                                .id(("speed-ribbon-track", idx))
+                                .flex_1()
+                                .h_full()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| match stop_mb {
+                                    Some(mb) => this.pick_speed_popover_preset(mb, window, cx),
+                                    None => this.set_speed_popover_mode(false, window, cx),
+                                }))
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .children(STOPS_MB.into_iter().enumerate().map(|(idx, stop_mb)| {
                         let label = match stop_mb {
                             Some(mb) => format!("{mb}M"),
                             None => tr!("全速", "全速", "Max").to_owned(),
@@ -641,25 +827,410 @@ impl Shell {
                         div()
                             .id(("speed-ribbon-stop", idx))
                             .flex_1()
-                            .h_full()
+                            .py(px(1.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(11.))
+                            .font_weight(if idx == active_idx {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .text_color(if idx == active_idx {
-                                theme::ink()
+                                theme::core()
                             } else {
                                 theme::ink_3()
                             })
                             .cursor_pointer()
+                            .hover(|s| s.text_color(theme::ink()))
                             .on_click(cx.listener(move |this, _, window, cx| match stop_mb {
                                 Some(mb) => this.pick_speed_popover_preset(mb, window, cx),
                                 None => this.set_speed_popover_mode(false, window, cx),
                             }))
                             .child(label)
-                    }),
-                )),
-        )
+                    })),
+            )
+    }
+
+    /// 单行紧凑并发光槽：取代两行 10 颗方框，支持逐格点击与 ± 步进。
+    fn concurrency_bar_compact(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let current = self.tasks.read(cx).settings().max_concurrent;
+        let step_btn = |id: &'static str, label: &'static str, next: u8, disabled: bool| {
+            let mut el = div()
+                .id(id)
+                .size(px(28.))
+                .flex_none()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme::rule())
+                .bg(theme::wash())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(14.))
+                .text_color(theme::ink())
+                .child(label);
+            if disabled {
+                el = el.opacity(0.35);
+            } else {
+                el = el
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this
+                            .tasks
+                            .update(cx, |tasks, cx| tasks.set_max_concurrent(next, cx))
+                        {
+                            this.tell(err, cx);
+                        }
+                    }));
+            }
+            el
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!("最多同时下载", "最多同時下載", "Concurrent downloads")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::accent())
+                            .child(tr_format!(
+                                "{current} 个",
+                                "{current} 個",
+                                "{current} slots"
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(step_btn(
+                        "conc-dec",
+                        "−",
+                        current.saturating_sub(1).max(1),
+                        current <= 1,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(28.))
+                            .p(px(4.))
+                            .rounded(px(8.))
+                            .bg(theme::sunken())
+                            .border_1()
+                            .border_color(theme::rule())
+                            .flex()
+                            .gap(px(4.))
+                            .children(Settings::MAX_CONCURRENT.map(|count| {
+                                let on = count <= current;
+                                div()
+                                    .id(("pop-conc-slot", usize::from(count)))
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(4.))
+                                    .bg(if on {
+                                        linear_gradient(
+                                            180.,
+                                            linear_color_stop(
+                                                theme::alpha(theme::core(), 0.82),
+                                                0.,
+                                            ),
+                                            linear_color_stop(
+                                                theme::alpha(theme::accent(), 0.72),
+                                                1.,
+                                            ),
+                                        )
+                                    } else {
+                                        linear_gradient(
+                                            180.,
+                                            linear_color_stop(theme::alpha(theme::ink(), 0.08), 0.),
+                                            linear_color_stop(theme::alpha(theme::ink(), 0.08), 1.),
+                                        )
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this.tasks.update(cx, |tasks, cx| {
+                                            tasks.set_max_concurrent(count, cx)
+                                        }) {
+                                            this.tell(err, cx);
+                                        }
+                                    }))
+                            })),
+                    )
+                    .child(step_btn(
+                        "conc-inc",
+                        "+",
+                        (current + 1).min(10),
+                        current >= 10,
+                    )),
+            )
+    }
+
+    /// 浮层底部低频策略摘要与按需展开抽屉（分时段计划、完成后动作、新建确认策略、批量暂停/继续）。
+    fn popover_advanced_drawer(&self, open: bool, cx: &Context<Self>) -> gpui_kit::Div {
+        let tasks = self.tasks.read(cx);
+        let schedule_on = tasks.settings().schedule.enabled;
+        let after_action = tasks.after_queue_state().action;
+        let countdown = tasks.after_queue_state().countdown_secs;
+        let confirm = tasks.settings().confirm_before_start;
+        let mut pause = Vec::new();
+        let mut resume = Vec::new();
+        for row in tasks.rows() {
+            if row.recording() || row.task.spec.is_live() || !row.idle() {
+                continue;
+            }
+            let actions = super::multi::row_plan(row).actions;
+            if matches!(
+                row.task.status,
+                Status::Running | Status::Preparing | Status::Queued
+            ) && actions.contains(&Action::Pause)
+            {
+                pause.push(row.task.id);
+            } else if row.task.status == Status::Paused && actions.contains(&Action::Resume) {
+                resume.push(row.task.id);
+            }
+        }
+        let summary_parts = [
+            if schedule_on {
+                tr!("分时段开", "分時段開", "Schedule on")
+            } else {
+                tr!("分时段关", "分時段關", "Schedule off")
+            },
+            match after_action {
+                AfterQueueAction::None => tr!("完成后无动作", "完成後無動作", "No power action"),
+                AfterQueueAction::Sleep => tr!("完成后睡眠", "完成後睡眠", "Sleep after"),
+                AfterQueueAction::Shutdown => tr!("完成后关机", "完成後關機", "Shutdown after"),
+            },
+            if confirm {
+                tr!("先确认", "先確認", "Always confirm")
+            } else {
+                tr!("直接开始", "直接開始", "Start now")
+            },
+        ]
+        .join(" · ");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(div().h(px(1.)).bg(theme::rule()))
+            .when_some(countdown, |col, secs| {
+                let verb = match after_action {
+                    AfterQueueAction::Sleep => tr!("睡眠", "睡眠", "sleep"),
+                    AfterQueueAction::Shutdown => tr!("关机", "關機", "shut down"),
+                    AfterQueueAction::None => "",
+                };
+                col.child(
+                    div()
+                        .p(px(8.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .bg(theme::alpha(theme::warn(), 0.12))
+                        .border_1()
+                        .border_color(theme::alpha(theme::warn(), 0.45))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(div().text_size(px(12.)).text_color(theme::warn()).child(
+                            tr_format!(
+                                "{secs} 秒后系统将{verb}",
+                                "{secs} 秒後系統將{verb}",
+                                "System will {verb} in {secs}s"
+                            ),
+                        ))
+                        .child(
+                            Button::new(
+                                "pop-cancel-power",
+                                tr!("立即取消", "立即取消", "Cancel"),
+                                Kind::Warn,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tasks.update(cx, |tasks, cx| {
+                                    tasks.cancel_after_queue_countdown(cx);
+                                });
+                            })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("pop-advanced-toggle")
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(theme::rule())
+                    .bg(theme::alpha(theme::ink(), 0.025))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::wash()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(st) = this.speed_popover.as_mut() {
+                            st.advanced_open = !st.advanced_open;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(theme::ink_2())
+                            .child(summary_parts),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme::ink_3())
+                            .child(if open {
+                                tr!("收起 ▴", "收起 ▴", "Hide ▴")
+                            } else {
+                                tr!("计划与策略 ▾", "計畫與策略 ▾", "Schedule ▾")
+                            }),
+                    ),
+            )
+            .when(open, |drawer| {
+                let mode = |active: bool, key: &'static str, label: &'static str| {
+                    widgets::chip(
+                        key,
+                        label,
+                        confirm == active,
+                        Toward::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Err(error) = this
+                                .tasks
+                                .read(cx)
+                                .service()
+                                .set_confirm_before_start(active)
+                            {
+                                this.tell(crate::i18n::error(&error), cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                };
+                drawer
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(widgets::caption(tr!("新建任务", "新建任務", "New tasks")))
+                            .child(mode(
+                                false,
+                                "queue-quick",
+                                tr!("直接开始", "直接開始", "Start now"),
+                            ))
+                            .child(mode(
+                                true,
+                                "queue-confirm",
+                                tr!("全部先确认", "全部先確認", "Always confirm"),
+                            )),
+                    )
+                    .child(self.schedule_and_power_section(cx))
+            })
+            .when(!pause.is_empty() || !resume.is_empty(), |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .when(!pause.is_empty(), |d| {
+                            d.child(
+                                Button::new(
+                                    "queue-pause",
+                                    tr_format!(
+                                        "暂停下载 · {}",
+                                        "暫停下載 · {}",
+                                        "Pause · {}",
+                                        pause.len()
+                                    ),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .flex_1()
+                                .min_w(px(120.))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.close_popover(cx);
+                                        let downloads = pause
+                                            .iter()
+                                            .copied()
+                                            .filter(|id| {
+                                                this.tasks.read(cx).row(*id).is_some_and(|r| {
+                                                    r.idle()
+                                                        && !r.recording()
+                                                        && !r.task.spec.is_live()
+                                                        && super::multi::row_plan(r)
+                                                            .actions
+                                                            .contains(&Action::Pause)
+                                                })
+                                            })
+                                            .collect();
+                                        this.pause_group(downloads, window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when(!resume.is_empty(), |d| {
+                            d.child(
+                                Button::new(
+                                    "queue-resume",
+                                    tr_format!(
+                                        "继续下载 · {}",
+                                        "繼續下載 · {}",
+                                        "Resume · {}",
+                                        resume.len()
+                                    ),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .flex_1()
+                                .min_w(px(120.))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.tasks.update(cx, |tasks, cx| {
+                                            for id in &resume {
+                                                if tasks.row(*id).is_some_and(|r| {
+                                                    r.idle()
+                                                        && !r.task.spec.is_live()
+                                                        && r.task.status == Status::Paused
+                                                        && super::multi::row_plan(r)
+                                                            .actions
+                                                            .contains(&Action::Resume)
+                                                }) {
+                                                    tasks.resume(*id, cx);
+                                                }
+                                            }
+                                        });
+                                        this.close_popover(cx);
+                                    },
+                                )),
+                            )
+                        }),
+                )
+            })
     }
 
     /// 分时段并发/限速计划与「全部完成后安全睡眠/关机」区块。
@@ -784,48 +1355,6 @@ impl Shell {
                             )
                         }),
                     ))
-                    .when_some(after_queue.countdown_secs, |sec, secs| {
-                        let verb = match after_queue.action {
-                            AfterQueueAction::Sleep => tr!("睡眠", "睡眠", "sleep"),
-                            AfterQueueAction::Shutdown => tr!("关机", "關機", "shut down"),
-                            AfterQueueAction::None => "",
-                        };
-                        sec.child(
-                            div()
-                                .p(px(8.))
-                                .rounded(px(CONTROL_RADIUS))
-                                .bg(theme::alpha(theme::warn(), 0.12))
-                                .border_1()
-                                .border_color(theme::alpha(theme::warn(), 0.45))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme::warn())
-                                        .child(tr_format!(
-                                            "{secs} 秒后系统将{verb}",
-                                            "{secs} 秒後系統將{verb}",
-                                            "System will {verb} in {secs}s"
-                                        )),
-                                )
-                                .child(
-                                    Button::new(
-                                        "pop-cancel-power",
-                                        tr!("立即取消", "立即取消", "Cancel"),
-                                        Kind::Warn,
-                                    )
-                                    .size(Size::Small)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tasks.update(cx, |tasks, cx| {
-                                            tasks.cancel_after_queue_countdown(cx);
-                                        });
-                                    })),
-                                ),
-                        )
-                    })
                     .child(widgets::caption(tr!(
                         "仅当前会话生效；存在失败、待处理或进行中的直播/校验时严禁触发，执行前提供 60 秒可取消倒计时",
                         "僅目前工作階段生效；存在失敗、待處理或進行中的直播/校驗時嚴禁觸發，執行前提供 60 秒可取消倒數",
@@ -847,147 +1376,6 @@ impl Shell {
             .flex_col()
             .gap(px(12.))
             .child(self.concurrency_controls(cx))
-    }
-
-    fn queue_controls(&self, cx: &Context<Self>) -> gpui_kit::Div {
-        let tasks = self.tasks.read(cx);
-        let mut pause = Vec::new();
-        let mut resume = Vec::new();
-        for row in tasks.rows() {
-            if row.recording() || row.task.spec.is_live() || !row.idle() {
-                continue;
-            }
-            let actions = super::multi::row_plan(row).actions;
-            if matches!(
-                row.task.status,
-                Status::Running | Status::Preparing | Status::Queued
-            ) && actions.contains(&Action::Pause)
-            {
-                pause.push(row.task.id);
-            } else if row.task.status == Status::Paused && actions.contains(&Action::Resume) {
-                resume.push(row.task.id);
-            }
-        }
-        let confirm = tasks.settings().confirm_before_start;
-        let mode = |active: bool, key: &'static str, label: &'static str| {
-            widgets::chip(
-                key,
-                label,
-                confirm == active,
-                Toward::Right,
-                cx.listener(move |this, _, _, cx| {
-                    if let Err(error) = this
-                        .tasks
-                        .read(cx)
-                        .service()
-                        .set_confirm_before_start(active)
-                    {
-                        this.tell(crate::i18n::error(&error), cx);
-                    }
-                    cx.notify();
-                }),
-            )
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(widgets::caption(tr!("新建任务", "新建任務", "New tasks")))
-                    .child(mode(
-                        false,
-                        "queue-quick",
-                        tr!("直接开始", "直接開始", "Start now"),
-                    ))
-                    .child(mode(
-                        true,
-                        "queue-confirm",
-                        tr!("全部先确认", "全部先確認", "Always confirm"),
-                    )),
-            )
-            .child(self.concurrency_controls(cx))
-            .when(!pause.is_empty() || !resume.is_empty(), |col| {
-                col.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .when(!pause.is_empty(), |d| {
-                            d.child(
-                                Button::new(
-                                    "queue-pause",
-                                    tr_format!(
-                                        "暂停下载 · {}",
-                                        "暫停下載 · {}",
-                                        "Pause downloads · {}",
-                                        pause.len()
-                                    ),
-                                    Kind::Secondary,
-                                )
-                                .size(Size::Small)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.close_popover(cx);
-                                        let downloads = pause
-                                            .iter()
-                                            .copied()
-                                            .filter(|id| {
-                                                this.tasks.read(cx).row(*id).is_some_and(|r| {
-                                                    r.idle()
-                                                        && !r.recording()
-                                                        && !r.task.spec.is_live()
-                                                        && super::multi::row_plan(r)
-                                                            .actions
-                                                            .contains(&Action::Pause)
-                                                })
-                                            })
-                                            .collect();
-                                        this.pause_group(downloads, window, cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .when(!resume.is_empty(), |d| {
-                            d.child(
-                                Button::new(
-                                    "queue-resume",
-                                    tr_format!(
-                                        "继续下载 · {}",
-                                        "繼續下載 · {}",
-                                        "Resume downloads · {}",
-                                        resume.len()
-                                    ),
-                                    Kind::Secondary,
-                                )
-                                .size(Size::Small)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.tasks.update(cx, |tasks, cx| {
-                                            for id in &resume {
-                                                if tasks.row(*id).is_some_and(|r| {
-                                                    r.idle()
-                                                        && !r.task.spec.is_live()
-                                                        && r.task.status == Status::Paused
-                                                        && super::multi::row_plan(r)
-                                                            .actions
-                                                            .contains(&Action::Resume)
-                                                }) {
-                                                    tasks.resume(*id, cx);
-                                                }
-                                            }
-                                        });
-                                        this.close_popover(cx);
-                                    },
-                                )),
-                            )
-                        }),
-                )
-            })
-            .child(div().h(px(1.)).bg(theme::rule()))
     }
 
     fn concurrency_controls(&self, cx: &Context<Self>) -> gpui_kit::Div {

@@ -173,61 +173,131 @@ impl Shell {
                     .children(status_hint),
             )
             .when(list.selectable_count() >= 2, |d| {
+                let selecting = multi_count > 0;
                 d.child(
-                    Button::new(
-                        "select-visible",
-                        if multi_count > 0 {
+                    div()
+                        .id("select-visible")
+                        .flex_none()
+                        .h(px(32.))
+                        .px(px(9.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(if selecting {
+                            theme::alpha(theme::accent(), 0.48)
+                        } else {
+                            theme::rule()
+                        })
+                        .bg(if selecting {
+                            theme::alpha(theme::accent(), 0.14)
+                        } else {
+                            theme::wash()
+                        })
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(if selecting {
+                            theme::accent()
+                        } else {
+                            theme::ink_2()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.focus.focus(window, cx);
+                            this.list.update(cx, |list, cx| {
+                                if list.is_multi() {
+                                    list.clear_multi(cx)
+                                } else {
+                                    list.select_all_visible(cx)
+                                }
+                            });
+                            cx.notify();
+                        }))
+                        .child(if selecting {
                             tr!("取消", "取消", "Cancel")
                         } else {
                             tr!("全选", "全選", "Select all")
-                        },
-                        Kind::Text,
-                    )
-                    .size(Size::Small)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.focus.focus(window, cx);
-                        this.list.update(cx, |list, cx| {
-                            if list.is_multi() {
-                                list.clear_multi(cx)
-                            } else {
-                                list.select_all_visible(cx)
-                            }
-                        });
-                        cx.notify();
-                    })),
+                        }),
                 )
             })
-            .child(
-                Button::new(
-                    "toggle-row-density",
-                    if list.compact() {
+            .child({
+                let compact = list.compact();
+                div()
+                    .id("toggle-row-density")
+                    .flex_none()
+                    .h(px(32.))
+                    .px(px(9.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(if compact {
+                        theme::alpha(theme::accent(), 0.48)
+                    } else {
+                        theme::rule()
+                    })
+                    .bg(if compact {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        theme::wash()
+                    })
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(if compact {
+                        theme::accent()
+                    } else {
+                        theme::ink_2()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.list.update(cx, |list, cx| list.toggle_compact(cx));
+                    }))
+                    .child(if compact {
                         tr!("标准", "標準", "Roomy")
                     } else {
                         tr!("紧凑", "緊湊", "Compact")
-                    },
-                    Kind::Text,
-                )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.list.update(cx, |list, cx| list.toggle_compact(cx));
-                })),
-            )
+                    })
+            })
             .child(filter_btn)
-            .child(
-                Button::new(
-                    "new-task-home",
-                    tr!("+ 新建", "+ 新增", "+ New"),
-                    if list.selected_item().is_none() && !single {
-                        Kind::Secondary
+            .child({
+                let at_home = list.selected_item().is_none() && !single;
+                div()
+                    .id("new-task-home")
+                    .flex_none()
+                    .h(px(32.))
+                    .px(px(11.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(if at_home {
+                        theme::outline()
                     } else {
-                        Kind::Primary
-                    },
-                )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.show_home_stage(true, window, cx);
-                })),
-            )
+                        theme::alpha(theme::accent(), 0.50)
+                    })
+                    .bg(if at_home {
+                        theme::wash()
+                    } else {
+                        theme::alpha(theme::accent(), 0.13)
+                    })
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(if at_home {
+                        theme::ink_2()
+                    } else {
+                        theme::ink()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme::alpha(theme::accent(), 0.20))
+                            .border_color(theme::alpha(theme::accent(), 0.72))
+                            .text_color(theme::ink())
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_home_stage(true, window, cx);
+                    }))
+                    .child(tr!("+ 新建", "+ 新增", "+ New"))
+            })
     }
 }
 

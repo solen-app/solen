@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use gpui_kit::{Context, Div, ParentElement as _, Styled as _, div, px};
 use solen_app::web::Preference;
-use solen_app::{Error, Service};
+use solen_app::{Error, Service, StreamPlayerMode};
 
 use super::{SettingsView, row};
 use crate::widgets::{self, Toward};
@@ -14,6 +14,7 @@ pub(super) struct Flow {
     pub confirm: bool,
     pub preference: Preference,
     pub max_height: Option<NonZeroU32>,
+    pub stream_player: StreamPlayerMode,
     /// 哪一行最近一次没存进去与原因
     pub error: Option<(Line, String)>,
 }
@@ -25,6 +26,7 @@ pub(super) enum Line {
     Pages,
     Preference,
     MaxHeight,
+    StreamPlayer,
 }
 
 impl SettingsView {
@@ -94,9 +96,9 @@ impl SettingsView {
         row(
             tr!("开始下载", "開始下載", "Start download"),
             Some(tr!(
-                "直接开始时，单文件与命中偏好的单个视频立即下载，多候选、多文件与重名时仍停下确认；选择全部先确认则所有任务下载前均先确认。",
-                "直接開始時，單一檔案與命中偏好的單部影片立即下載，多候選、多檔案與重名時仍停下確認；選擇全部先確認則所有任務下載前均先確認。",
-                "Auto-start begins single files and single videos matching preferences immediately, while multi-item or duplicate conflicts still pause. Always confirm pauses every task before downloading."
+                "默认无歧义直接开始：单文件及命中画质上限与偏好的单个视频会跳过画质与保存位置确认立即下载；多来源、多文件或重名时仍停下询问。选择全部先确认则每个任务下载前均先停下核对。",
+                "預設無歧義直接開始：單一檔案及命中畫質上限與偏好的單部影片會跳過畫質與儲存位置確認立即下載；多來源、多檔案或重名時仍停下詢問。選擇全部先確認則每個任務下載前均先停下核對。",
+                "Default auto-start begins single files and single videos matching your quality limit immediately without pausing at the quality or folder screen; multiple sources, multi-file torrents, or duplicates still pause. Choose Always confirm first to review every task before downloading."
             )),
             self.flow_choices(Line::Confirm, chips.into()),
         )
@@ -213,6 +215,46 @@ impl SettingsView {
                 "Limits by the shorter video edge. If all options exceed the limit, selects the lowest quality automatically."
             )),
             self.flow_choices(Line::MaxHeight, chips),
+        )
+    }
+
+    pub(super) fn render_stream_player(&self, cx: &mut Context<Self>) -> Div {
+        let chips = [
+            (
+                "stream-player-builtin",
+                tr!("内置播放器", "內建播放器", "Built-in player"),
+                StreamPlayerMode::BuiltIn,
+            ),
+            (
+                "stream-player-external",
+                tr!("本机外部播放器", "本機外部播放器", "External player"),
+                StreamPlayerMode::External,
+            ),
+        ]
+        .map(|(id, label, value)| {
+            widgets::chip(
+                id,
+                label,
+                self.flow.stream_player == value,
+                Toward::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.pick_flow(
+                        Line::StreamPlayer,
+                        |service| service.set_stream_player(value),
+                        |flow| flow.stream_player = value,
+                        cx,
+                    )
+                }),
+            )
+        });
+        row(
+            tr!("边下边播播放器", "邊下邊播播放器", "Stream player"),
+            Some(tr!(
+                "内置播放器支持 MKV、HEVC、AV1 与内封字幕，并随应用主题实时联动；外部播放器自动检测 IINA、PotPlayer、VLC 或 mpv",
+                "內建播放器支援 MKV、HEVC、AV1 與內封字幕，並隨應用程式主題即時聯動；外部播放器自動偵測 IINA、PotPlayer、VLC 或 mpv",
+                "The built-in player supports MKV, HEVC, AV1 and embedded subtitles with live theme sync. External mode auto-detects IINA, PotPlayer, VLC or mpv."
+            )),
+            self.flow_choices(Line::StreamPlayer, chips.into()),
         )
     }
 }

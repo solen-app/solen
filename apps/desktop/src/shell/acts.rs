@@ -13,6 +13,93 @@ use crate::tasks::{Amount, Row, folder, main_output, resume_label};
 use crate::widgets::{Button, CONTAINER_RADIUS, Kind, Size};
 use crate::{format, theme};
 
+/// 在后台线程中用系统默认程序打开媒体文件并检测立即失败（如 Linux 缺少默认 `video/mp4` 关联应用导致 `xdg-open`
+/// 短时内返回非 0 退出码）。
+/// - `stderr` 由独立排空线程持续读取至 EOF（仅留前 4 KiB 供错误首行提取，剩余直接丢弃），避免读端关闭引发
+///   SIGPIPE 误杀子播放器，也避免 64 KiB 管道缓冲写满死锁；
+/// - `child.wait()` 始终由独立回收线程完成，杜绝超时返回后残留 `<defunct>` 僵尸进程；
+/// - 1.5s 观察窗口内未退出视为播放器已正常拉起运行，立即返回 `Ok(())` 不阻塞界面；非 0 退出时最多等 150ms
+///   收集已读 stderr，不被孙进程继承管道永久阻塞。
+#[cfg(not(target_os = "windows"))]
+fn launch_media_file_unix(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(program)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (eof_tx, eof_rx) = mpsc::channel::<()>();
+    if let Some(mut pipe) = child.stderr.take() {
+        let shared = Arc::clone(&stderr_buf);
+        let _ = std::thread::Builder::new()
+            .name("play-stderr-drain".to_owned())
+            .spawn(move || {
+                const MAX_CAPTURE: usize = 4096;
+                let mut chunk = [0u8; 512];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = shared.lock()
+                                && guard.len() < MAX_CAPTURE
+                            {
+                                let take = n.min(MAX_CAPTURE - guard.len());
+                                guard.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+                let _ = eof_tx.send(());
+            });
+    } else {
+        let _ = eof_tx.send(());
+    }
+
+    let (exit_tx, exit_rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("play-reaper".to_owned())
+        .spawn(move || {
+            let status = child.wait();
+            let _ = exit_tx.send(status);
+        });
+
+    match exit_rx.recv_timeout(Duration::from_millis(1500)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        Ok(Err(error)) => Err(format!("{program}: {error}")),
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => {
+            let _ = eof_rx.recv_timeout(Duration::from_millis(150));
+            let captured = stderr_buf
+                .lock()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let detail = captured.lines().next().unwrap_or("").trim();
+            if detail.is_empty() {
+                Err(match status.code() {
+                    Some(code) => format!("{program} exit {code}"),
+                    None => format!("{program} terminated"),
+                })
+            } else {
+                Err(detail.to_owned())
+            }
+        }
+    }
+}
+
 /// 在文件管理器里显示输出，各平台的叫法。
 fn reveal() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -29,6 +116,15 @@ impl Shell {
     pub(super) fn act(&self, row: &Row, act: Act, cx: &Context<Self>) -> AnyElement {
         let id = row.task.id;
         let button = match &act {
+            Act::Do(Action::Play, rank) => {
+                return self.render_play_split_button(
+                    row,
+                    true,
+                    *rank == Rank::Primary,
+                    *rank == Rank::Primary,
+                    cx,
+                );
+            }
             Act::Do(action, rank) => {
                 return self.action(row, *action, *rank, cx).into_any_element();
             }
@@ -240,6 +336,7 @@ impl Shell {
         match act {
             Act::Do(action, _) => self.perform(id, action, window, cx),
             Act::More(_) => {
+                self.play_menu = None;
                 self.more = if self.more == Some(id) {
                     None
                 } else {
@@ -359,6 +456,16 @@ impl Shell {
             MoreItem::Action(action) => {
                 self.action(row, action, Rank::Minor, cx).into_any_element()
             }
+            MoreItem::FindPlugin => Button::new(
+                "more-find-plugin",
+                tr!("查找插件", "尋找外掛", "Find plugin"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.more = None;
+                this.run(id, Act::FindPlugin, window, cx);
+            }))
+            .into_any_element(),
             MoreItem::EditTaskProxy => Button::new(
                 "more-task-proxy",
                 tr!("任务代理…", "任務代理…", "Task proxy…"),
@@ -666,10 +773,17 @@ impl Shell {
             Action::Play => ("play", tr!("播放", "播放", "Play").into()),
             Action::Reveal => ("reveal", reveal().into()),
         };
+        let destructive = matches!(action, Action::DeleteFiles)
+            || (action == Action::Discard
+                && !confirming
+                && row.task.status != Status::DiscardUnfinished);
         let button = Button::new(key, label, kind)
             .when(rank == Rank::Primary, |button| button.size(Size::Large))
             .when_some(detail, |button, detail| button.detail(detail))
-            .when(action == Action::Stop, |button| button.fill(theme::live()));
+            .when(action == Action::Stop, |button| button.fill(theme::live()))
+            .when(destructive && kind == Kind::Text, |button| {
+                button.text_color(theme::alpha(theme::danger(), 0.88))
+            });
         button
             .on_click(cx.listener(move |this, _, window, cx| this.perform(id, action, window, cx)))
     }
@@ -677,6 +791,7 @@ impl Shell {
     /// 对任务 `id` 做服务排定的一个操作；它已不在了时什么也不做。
     fn perform(&mut self, id: TaskId, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.more = None;
+        self.play_menu = None;
         cx.notify();
         let Some(row) = self.tasks.read(cx).row(id) else {
             return;
@@ -723,14 +838,7 @@ impl Shell {
                 .tasks
                 .update(cx, |tasks, cx| tasks.stop_seeding(id, cx)),
             Action::Play => {
-                if let Some(path) = row
-                    .present
-                    .as_ref()
-                    .filter(|p| p.playable)
-                    .and_then(|p| p.shown.as_deref())
-                {
-                    cx.open_with_system(path);
-                }
+                self.play_task_default(id, true, cx);
             }
             Action::Reveal => {
                 let shown = row
@@ -742,6 +850,54 @@ impl Shell {
                 });
                 cx.reveal_path(&path);
             }
+        }
+    }
+
+    pub(super) fn play_media_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if !path.exists() {
+            self.tell(
+                tr!(
+                    "文件已不在原处，无法播放。",
+                    "檔案已不在原處，無法播放。",
+                    "File not found. Cannot play."
+                )
+                .to_owned(),
+                cx,
+            );
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            cx.open_with_system(&path);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let task = cx
+                .background_executor()
+                .spawn(async move { launch_media_file_unix(&path) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                if let Err(detail) = result {
+                    let reveal_name = reveal();
+                    let message = if detail.is_empty() {
+                        tr_format!(
+                            "未找到可用的默认视频播放器或打开失败，可点击「{reveal_name}」查看文件。",
+                            "找不到可用的預設影片播放器或開啟失敗，可點擊「{reveal_name}」查看檔案。",
+                            "No default video player found or failed to open. Use “{reveal_name}” to view the file."
+                        )
+                    } else {
+                        tr_format!(
+                            "未找到可用的默认视频播放器或打开失败（{detail}），可点击「{reveal_name}」查看文件。",
+                            "找不到可用的預設影片播放器或開啟失敗（{detail}），可點擊「{reveal_name}」查看檔案。",
+                            "Could not open a video player ({detail}). Use “{reveal_name}” to view the file."
+                        )
+                    };
+                    let _closed = this.update(cx, |this, cx| {
+                        this.tell(message, cx);
+                    });
+                }
+            })
+            .detach();
         }
     }
 

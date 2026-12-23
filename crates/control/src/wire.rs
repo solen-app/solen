@@ -133,6 +133,8 @@ pub fn task(task: &Task) -> Value {
         "writeOnly": task.write_only,
         "audioOnly": task.spec.hls().is_some_and(|hls| hls.audio_only),
         "seeding": task.seeding,
+        "torrentSequential": task.spec.torrent().map(|t| t.sequential),
+        "torrentPrioritizeFirstLast": task.spec.torrent().map(|t| t.prioritize_first_last),
         "queuePos": task.queue_pos,
         "speedLimit": task.speed_limit,
         "proxy": match task.proxy.0 {
@@ -607,6 +609,7 @@ pub fn settings(settings: &Settings) -> Value {
         "schedule": settings.schedule,
         "aria2Enabled": settings.aria2_enabled,
         "aria2Port": settings.aria2_port,
+        "streamPlayer": settings.stream_player.code(),
     })
 }
 
@@ -677,6 +680,24 @@ pub fn checks(checks: &[solen_app::Check], lang: solen_app::Language) -> Value {
                     "item": item,
                     "level": check_level(check.level),
                     "text": check.text.get(lang),
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+pub fn torrent_files(files: &[solen_app::TorrentFile]) -> Value {
+    json!({
+        "files": files
+            .iter()
+            .map(|file| {
+                json!({
+                    "index": file.index,
+                    "path": file.path,
+                    "size": file.size,
+                    "done": file.done,
+                    "wanted": file.wanted,
+                    "sharesPreviousPiece": file.shares_previous_piece,
                 })
             })
             .collect::<Vec<_>>()

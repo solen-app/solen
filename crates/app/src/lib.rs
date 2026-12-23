@@ -34,6 +34,8 @@ mod settings;
 mod socks;
 pub mod special_link;
 mod store;
+mod stream;
+mod stream_hls;
 mod task;
 mod torrent;
 mod update;
@@ -108,13 +110,14 @@ pub use service::{
     UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
-    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
-    parse_dht_bootstrap_text,
+    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme,
+    normalize_dht_bootstrap_nodes, parse_dht_bootstrap_text,
 };
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;
 pub use store::Store;
+pub use stream::{StreamTarget, is_streamable_media};
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
     Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary, OutputKind, OutputSpec, PageAsk,

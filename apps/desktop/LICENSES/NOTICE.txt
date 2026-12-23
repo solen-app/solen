@@ -48,3 +48,10 @@ Solen 桌面应用静态链接或随带了以下软件：
 
 10. Microsoft Visual C++ 可再发行运行库（仅 Windows 安装包与便携版随带 `vcruntime140.dll`、`vcruntime140_1.dll` 与
     `msvcp140.dll`，© Microsoft Corporation），按 Microsoft Visual Studio 可再发行代码条款随应用本地分发，未作修改。
+
+11. mpv 0.42.0（https://mpv.io，官方发布见
+    https://github.com/mpv-player/mpv/releases/tag/v0.42.0），按 GNU General Public License Version 2
+    或更高版本（及部分组件 GNU Lesser General Public License Version 2.1 或更高版本）授权，版权声明与许可证全文见
+    mpv-LICENSES.txt。macOS 与 Windows 安装包/便携版随带上游官方发布的未修改独立可执行子进程，Linux .deb 软件包声明依赖
+    系统发行版提供的 `mpv` 包；Solen 主程序不链接 libmpv，仅通过本机 IPC 协议控制该独立播放子进程。完整对应源码与上游
+    构建清单可从上述官方发布页获取。

@@ -55,6 +55,7 @@ use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
 use crate::main_window::clipboard_monitor;
 use crate::pages::{Host, Pages};
+use crate::player::Player;
 use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
@@ -142,6 +143,8 @@ pub struct Shell {
     tasks: Entity<Tasks>,
     /// 为任务开着的内置网页
     pages: Entity<Pages>,
+    /// 应用级内置边下边播播放器（全局持有，切任务不中断）
+    player: Entity<Player>,
     in_tray: bool,
     /// 更新：顶栏有新版本时提示，设置页里装
     updates: Entity<Updates>,
@@ -201,11 +204,19 @@ pub struct Shell {
     confirm_discard: Option<TaskId>,
     /// 点开了「更多」的任务
     more: Option<TaskId>,
+    /// 点开了底栏「边下边播 / 播放」分体下拉菜单的任务与该刻探测到的本机外部播放器列表
+    play_menu: Option<(TaskId, Vec<crate::player::locate::ExternalPlayer>)>,
     /// 正在改请求头的停着的任务与编辑框
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
     task_proxy: Option<task_proxy::Editor>,
     /// BT 任务的诊断（见 skeleton 的诊断一节）
     diagnosis: Option<skeleton::Diagnosis>,
+    /// BT 任务动态管理文件面板状态
+    torrent_files: Option<skeleton::TorrentFilesPanel>,
+    /// BT 选项（顺序下载 / 首尾块优先）切换报错
+    torrent_options_error: Option<(TaskId, String)>,
+    /// 本地 HTTP Range 边下边播最近生成的流地址或报错
+    stream_feedback: Option<(TaskId, Result<String, String>)>,
     /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
     reannounce_at: HashMap<TaskId, Instant>,
     reannounce_error: Option<(TaskId, String)>,
@@ -231,12 +242,14 @@ impl Shell {
     pub fn new(
         tasks: Entity<Tasks>,
         pages: &Arc<Host>,
+        player: Entity<Player>,
         updates: Entity<Updates>,
         link: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let updated = cx.observe(&updates, |_, _, cx| cx.notify());
+        let played = cx.observe(&player, |_, _, cx| cx.notify());
         let pages = cx.new(|cx| Pages::new(pages, &tasks, window, cx));
         let paged = cx.observe(&pages, |_, _, cx| cx.notify());
         let paste = cx.new(|cx| PasteBar::new(tasks.clone(), window, cx));
@@ -339,6 +352,7 @@ impl Shell {
         let mut shell = Shell {
             tasks,
             pages,
+            player,
             in_tray: false,
             updates,
             list,
@@ -376,9 +390,13 @@ impl Shell {
             backdrop_timer: None,
             confirm_discard: None,
             more: None,
+            play_menu: None,
             editing_headers: None,
             task_proxy: None,
             diagnosis: None,
+            torrent_files: None,
+            torrent_options_error: None,
+            stream_feedback: None,
             reannounce_at: HashMap::new(),
             reannounce_error: None,
             _reannounce_tick: None,
@@ -400,6 +418,7 @@ impl Shell {
                     focus_lost,
                     released,
                     updated,
+                    played,
                     paged,
                 ];
                 // macOS 通过应用切换器取消隐藏时，不一定经过程序坞的重新打开回调。
@@ -456,20 +475,13 @@ impl Shell {
             Ok(true) => cx.notify(),
             Ok(false) => {}
             Err(backdrop::Stopped { reason, software }) => {
-                let message = if software {
-                    tr_format!(
-                        "检测到软件渲染（{reason}），已切换为纯色背景",
-                        "檢測到軟體渲染（{reason}），已切換為純色背景",
-                        "Software rendering detected ({reason}). Using a solid background."
-                    )
+                if software {
+                    self.tasks
+                        .update(cx, |tasks, cx| tasks.tell_software_rendering(reason, cx));
                 } else {
-                    tr_format!(
-                        "动态背景无法启用，已改用纯色背景：{reason}",
-                        "動態背景無法啟用，已改用純色背景：{reason}",
-                        "Dynamic background unavailable. Using a solid background. {reason}"
-                    )
-                };
-                self.tell(message, cx);
+                    self.tasks
+                        .update(cx, |tasks, cx| tasks.tell_backdrop_unavailable(reason, cx));
+                }
                 cx.notify();
                 return;
             }
@@ -746,6 +758,7 @@ impl Shell {
         self.popover = None;
         self.speed_popover = None;
         self.more = None;
+        self.play_menu = None;
         self.list.update(cx, |list, cx| list.clear_selection(cx));
         self.viewing = single_column(window);
         if focus_input {
@@ -1206,6 +1219,7 @@ impl Shell {
         self.focus_output = None;
         self.confirm_discard = None;
         self.more = None;
+        self.play_menu = None;
         self.editing_headers = None;
         self.diagnosis = None;
         self.folded = None;
@@ -1594,6 +1608,7 @@ impl Shell {
         self.popover = None;
         self.speed_popover = None;
         self.more = None;
+        self.play_menu = None;
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
@@ -1647,6 +1662,7 @@ impl Shell {
         self.popover = None;
         self.speed_popover = None;
         self.more = None;
+        self.play_menu = None;
         if let Some(OpenOverlay {
             kind: Overlay::Plugins(view),
             ..
@@ -1876,10 +1892,32 @@ impl Render for Shell {
             .overlay
             .is_some()
             .then(|| stage::corner_disc(width, height, cx));
+        let divider = (!standby && !single && self.overlay.is_none()).then(|| {
+            let x = COLUMN_LEFT + column + 20.;
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(crate::ui::TITLE_HEIGHT + 10.))
+                .bottom(px(22.))
+                .w(px(1.))
+                .flex()
+                .flex_col()
+                .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                    180.,
+                    gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 0.),
+                    gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.18), 1.),
+                )))
+                .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                    180.,
+                    gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.18), 0.),
+                    gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 1.),
+                )))
+        });
         let single_multi_bar = (multi && single).then(|| self.render_single_multi_bar(cx));
         let popover = self.render_popover(column, layout, cx);
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
+        let standby_empty = tasks.rows().is_empty() && tasks.batches().is_empty();
         widgets::typeset(div())
             .key_context(self.key_context())
             .track_focus(&self.focus)
@@ -1905,10 +1943,11 @@ impl Render for Shell {
             .children(corner)
             .child(self.render_header(tasks, single, cx))
             .child(body)
+            .children(divider)
             .children(stage)
             .children(single_multi_bar)
             .children(popover)
-            .child(self.render_notices(tasks, column, cx))
+            .child(self.render_notices(tasks, column, standby_empty, cx))
             .children(self.bulk_panel(width, height, cx))
             .children(self.render_question(width, height, cx))
     }

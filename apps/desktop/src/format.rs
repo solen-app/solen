@@ -210,16 +210,48 @@ pub fn variant_codec(v: &VariantInfo) -> Option<&'static str> {
     })
 }
 
-/// 路径：在 Unix 上把主目录 `home` 下的路径写成 `~/…`，Windows 上保留完整原生路径。
+/// 路径：在 Unix 上把主目录 `home` 下的子路径写成 `~/…`，但恰好等于主目录本身时直接显示可读完整路径
+/// （避免只露出孤立的 `~`），Windows 上保留完整原生路径。
 pub fn path(path: &Path, home: Option<&Path>) -> String {
     if cfg!(windows) {
         return path.display().to_string();
     }
     match home.and_then(|home| path.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) if rest.as_os_str().is_empty() => path.display().to_string(),
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
+}
+
+/// 展示包含文件名的路径：保留完整文件名，只在父目录较长时对父目录做中间省略。
+pub fn path_keep_filename(file_path: &Path, home: Option<&Path>, max_dir_chars: usize) -> String {
+    let full = path(file_path, home);
+    let Some(file_name) = file_path.file_name().and_then(|n| n.to_str()) else {
+        return full;
+    };
+    let Some(parent) = file_path.parent() else {
+        return full;
+    };
+    if parent.as_os_str().is_empty() {
+        return full;
+    }
+    let dir_display = path(parent, home);
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let dir_trimmed = dir_display.trim_end_matches(['/', '\\']);
+    let dir_chars: Vec<char> = dir_trimmed.chars().collect();
+    if dir_chars.len() <= max_dir_chars || max_dir_chars < 8 {
+        if dir_trimmed.is_empty() {
+            return format!("{sep}{file_name}");
+        }
+        return format!("{dir_trimmed}{sep}{file_name}");
+    }
+    let head = max_dir_chars / 2;
+    let tail = max_dir_chars.saturating_sub(head + 1);
+    let prefix: String = dir_chars[..head].iter().collect();
+    let suffix: String = dir_chars[dir_chars.len().saturating_sub(tail)..]
+        .iter()
+        .collect();
+    format!("{prefix}…{suffix}{sep}{file_name}")
 }
 
 /// 插件安装的这一步在做什么，下载的带字节进度，如「下载依赖库 · 12 MB / 30 MB（40%）」；还没收到字节时为
@@ -783,9 +815,25 @@ mod tests {
         } else {
             let home = Path::new("/Users/a");
             assert_eq!(path(Path::new("/Users/a/Movies"), Some(home)), "~/Movies");
-            assert_eq!(path(Path::new("/Users/a"), Some(home)), "~");
+            assert_eq!(path(Path::new("/Users/a"), Some(home)), "/Users/a");
             assert_eq!(path(Path::new("/Volumes/x"), Some(home)), "/Volumes/x");
             assert_eq!(path(Path::new("/Users/a/Movies"), None), "/Users/a/Movies");
+            assert_eq!(
+                path_keep_filename(
+                    Path::new("/Users/a/very/long/nested/media/archive/Second Contact — Solen.mp4"),
+                    Some(home),
+                    18
+                ),
+                "~/very/lo…/archive/Second Contact — Solen.mp4"
+            );
+            assert_eq!(
+                path_keep_filename(
+                    Path::new("/Users/a/Second Contact — Solen.mp4"),
+                    Some(home),
+                    24
+                ),
+                "/Users/a/Second Contact — Solen.mp4"
+            );
         }
     }
 

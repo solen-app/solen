@@ -28,6 +28,7 @@ struct Palette {
     deep: u32,
     core: u32,
     warn: u32,
+    danger: u32,
     live: u32,
 }
 
@@ -40,6 +41,7 @@ const ECLIPSE: Palette = Palette {
     deep: 0x3A60FF,
     core: 0xE4F9FF,
     warn: 0xFFAC60,
+    danger: 0xFF6B6E,
     live: 0xFF626A,
 };
 
@@ -52,6 +54,7 @@ const BLOOD_MOON: Palette = Palette {
     deep: 0xC42212,
     core: 0xFFE4B8,
     warn: 0xFFD870,
+    danger: 0xFF4D6A,
     live: 0xFF609C,
 };
 
@@ -156,6 +159,11 @@ pub fn core() -> Hsla {
 /// 警告色：重试、失败、等用户处理；血月下为琥珀黄，与火红的主色分开
 pub fn warn() -> Hsla {
     color(palette().warn)
+}
+
+/// 危险色：不可逆或破坏性操作（放弃任务、连同文件删除），在两套主题下均与主色和警告黄清晰区分
+pub fn danger() -> Hsla {
+    color(palette().danger)
 }
 
 /// 直播录制；血月下偏玫红，与火红的主色分开

@@ -53,15 +53,25 @@ pub fn error_text(text: impl Into<SharedString>) -> Div {
     note(text, true)
 }
 
-/// 小字的「复制」：点了把 `text` 原样放进剪贴板。界面上的文字选不中，报告问题时靠它取出完整的说明。
+/// 小字的「复制」：轻量描边微按钮，与静态字段标签清晰区分。点了把 `text` 原样放进剪贴板。
 pub fn copy_link(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
-        .text_size(px(12.))
-        .text_color(theme::ink_3())
+        .px(px(7.))
+        .py(px(1.))
+        .rounded(px(super::KEY_RADIUS))
+        .bg(theme::wash())
+        .border_1()
+        .border_color(theme::rule())
+        .text_size(px(11.5))
+        .text_color(theme::ink_2())
         .cursor_pointer()
-        .hover(|s| s.text_color(theme::ink()))
+        .hover(|s| {
+            s.bg(theme::hover())
+                .border_color(theme::outline())
+                .text_color(theme::ink())
+        })
         .on_click(move |_, _, cx| crate::clipboard::write_text(text.clone(), cx))
         .child(tr!("复制", "複製", "Copy"))
 }

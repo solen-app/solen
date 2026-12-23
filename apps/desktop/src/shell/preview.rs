@@ -51,7 +51,10 @@ impl Preview {
 
 impl Shell {
     fn preview_selection(&self, cx: &Context<Self>) -> Option<Selection> {
-        if self.key_context() != super::keys::SHELL_AND_TASKS || self.more.is_some() || self.in_tray
+        if self.key_context() != super::keys::SHELL_AND_TASKS
+            || self.more.is_some()
+            || self.play_menu.is_some()
+            || self.in_tray
         {
             return None;
         }

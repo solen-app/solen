@@ -119,7 +119,7 @@ pub(super) fn stale(row: &Row) -> Scene {
     let what = match ask {
         Ask::Quality => tr!("选择清晰度", "選擇解析度", "Select quality"),
         Ask::Files => tr!("选择文件", "選擇檔案", "Choose files"),
-        Ask::Stream => tr!("选择视频流", "選擇影音串流", "Choose stream"),
+        Ask::Stream => tr!("选择视频", "選擇影片", "Choose video"),
         Ask::Confirm => tr!("开始前确认", "開始前確認", "Confirm before starting"),
         Ask::Components => tr!("安装插件", "安裝外掛", "Install plugin"),
         Ask::Duplicate => tr!("重名处理", "重名處理", "File exists"),

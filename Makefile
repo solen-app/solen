@@ -1,4 +1,4 @@
-.PHONY: acceptance acceptance_app check fuzz libtorrent libtorrent_present icons installer_bg licenses package \
+.PHONY: acceptance acceptance_app check fuzz libtorrent libtorrent_present player player_present icons installer_bg licenses package \
 	rs_check rs_fmt rs_lint rs_clippy rs_doc rs_test rs_cov py_env py_check py_test
 
 # 仓库里 Python 脚本的开发环境：uv 把开发工具装进 .venv
@@ -52,7 +52,7 @@ installer_bg:
 # macOS 上设了 SOLEN_SIGN_IDENTITY（签名身份）时签名、按 SOLEN_NOTARY_PROFILE（notarytool 存进钥匙串的凭据名）公证
 # 并钉上票据，见 scripts/macos_sign.py：.app 在打 dmg 之前（packager 的 before-each-package-command），dmg 在打完之后
 ifeq ($(OS),Windows_NT)
-package: libtorrent_present runtime_present py_env
+package: libtorrent_present runtime_present player_present py_env
 	uv run --no-sync python -X utf8 scripts/windows_installer.py
 else
 ifeq ($(shell uname -s),Darwin)
@@ -61,7 +61,7 @@ PACKAGE_SIGN := uv run --no-project --python 3.12 python -I scripts/macos_sign.p
 else
 PACKAGE_FORMATS := deb
 endif
-package: libtorrent_present runtime_present
+package: libtorrent_present runtime_present player_present
 	@cargo packager --version >/dev/null 2>&1 || { echo "缺少 cargo-packager，版本见 .github/workflows/desktop.yml"; exit 1; }
 	cd apps/desktop && cargo packager --release --formats $(PACKAGE_FORMATS)
 	$(PACKAGE_SIGN)
@@ -138,6 +138,15 @@ runtime_present: py_env
 
 runtime: py_env
 	uv run --no-sync python -I $(RUNTIME_SCRIPT)
+
+# 随应用带的内置播放器内核（官方 mpv 发布），由 scripts/player.py 下载、核对与裁剪到 third_party/player/dist
+PLAYER_SCRIPT := scripts/player.py
+
+player_present: py_env
+	@uv run --no-sync python -I $(PLAYER_SCRIPT) --present
+
+player: py_env
+	uv run --no-sync python -I $(PLAYER_SCRIPT)
 
 py_env:
 	uv sync --locked

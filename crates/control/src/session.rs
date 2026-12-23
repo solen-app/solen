@@ -442,6 +442,32 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 wire::checks(&checks, lang)
             })
         }
+        Call::TorrentFiles(call::Id { id }) => {
+            later(handle.torrent_files(TaskId(id)), move |files| {
+                wire::torrent_files(&files)
+            })
+        }
+        Call::SetTorrentFiles(call::SetTorrentFiles { id, wanted }) => later(
+            handle.set_torrent_files(TaskId(id), wanted),
+            move |task| json!({ "task": wire::task(&task) }),
+        ),
+        Call::SetTorrentOptions(call::SetTorrentOptions {
+            id,
+            sequential,
+            prioritize_first_last,
+        }) => {
+            let task = handle.set_torrent_options(TaskId(id), sequential, prioritize_first_last)?;
+            Done::Now(json!({ "task": wire::task(&task) }))
+        }
+        Call::StreamUrl(call::StreamUrl { id, file_index }) => {
+            let target = handle.stream_url(TaskId(id), file_index)?;
+            Done::Now(json!({
+                "url": target.url,
+                "mime": target.mime,
+                "totalBytes": target.total_bytes,
+                "filename": target.filename,
+            }))
+        }
         Call::CheckNetwork => {
             let lang = effective_language(handle);
             let task = handle.check_network();
@@ -1270,6 +1296,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         schedule,
         aria2_enabled,
         aria2_port,
+        stream_player,
     } = patch;
     let proxy = proxy.as_deref().map(parse_proxy).transpose()?;
     let torrent_proxy = match torrent_proxy {
@@ -1353,6 +1380,10 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
             Some(current)
         }
     };
+    let stream_player = stream_player.map(|mode| match mode {
+        call::StreamPlayerMode::BuiltIn => solen_app::StreamPlayerMode::BuiltIn,
+        call::StreamPlayerMode::External => solen_app::StreamPlayerMode::External,
+    });
     let changes = [
         folder.map(Setting::Folder),
         proxy.map(Setting::Proxy),
@@ -1380,6 +1411,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         schedule.map(Setting::Schedule),
         aria2_enabled.map(Setting::Aria2Enabled),
         aria2_port.map(Setting::Aria2Port),
+        stream_player.map(Setting::StreamPlayer),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }
