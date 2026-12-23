@@ -3034,6 +3034,8 @@ if __name__ == "__main__":
             plugin_id: "browse-hub".to_owned(),
             source_name: "浏览频道中心".to_owned(),
             account_id: Some("u-alpha".to_owned()),
+            source_browser: None,
+            source_page: None,
         }
     );
     assert_eq!(
@@ -4005,5 +4007,663 @@ plugin.run()
             .expect("切换登录方式或扫码后更新视图超时");
         }
     });
+    service.close().unwrap();
+}
+
+#[test]
+fn single_task_resolve_entries_expands_into_preview_batch_preserving_isolation_and_context() {
+    use sha2::{Digest as _, Sha256};
+    use solen_app::{
+        BatchId, BatchMediaKind, BatchPhase, BatchProbeState, BatchSource, BrowserKind,
+        BrowserSubmission, ChecksumMode, TaskProxy,
+    };
+
+    let dir = test_dir("resolve-entries-126");
+    let out_dir = dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let plugin_asset_bytes = b"solen-release-mac-arm64-dmg-payload-126".to_vec();
+    let direct_asset_bytes = b"hf-model-weights-gguf-payload-126".to_vec();
+    let other_asset_bytes = b"other-plugin-dep-payload-126".to_vec();
+
+    let sha256_of = |bytes: &[u8]| -> String {
+        let digest = Sha256::digest(bytes);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
+    };
+    let plugin_sha256 = sha256_of(&plugin_asset_bytes);
+    let direct_sha256 = sha256_of(&direct_asset_bytes);
+
+    let other_seen_accounts: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let other_seen_c = other_seen_accounts.clone();
+    let direct_bytes_c = direct_asset_bytes.clone();
+
+    let base_url = rt.block_on(async {
+        let app = axum::Router::new()
+            .route(
+                "/index.json",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "version": 1,
+                        "repository": "solen-app/plugins",
+                        "generated_at": "2026-12-24T00:00:00Z",
+                        "plugins": []
+                    }))
+                }),
+            )
+            .route(
+                "/assets/model.gguf",
+                get({
+                    let bytes = direct_bytes_c.clone();
+                    move || {
+                        let bytes = bytes.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                [
+                                    ("content-type", "application/octet-stream"),
+                                    ("etag", "\"model-gguf-v1\""),
+                                ],
+                                bytes,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/assets/private-model.gguf",
+                get(move || {
+                    let bytes = direct_bytes_c.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [
+                                ("content-type", "application/octet-stream"),
+                                ("etag", "\"private-model-gguf-v1\""),
+                            ],
+                            bytes,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/other-seen",
+                post(move |Query(q): Query<BTreeMap<String, String>>| {
+                    let seen = other_seen_c.clone();
+                    async move {
+                        let acc = q.get("account").filter(|s| !s.is_empty()).cloned();
+                        seen.lock().unwrap().push(acc);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    });
+
+    // 插件 1：repo-hub（支持单链接 resolve 返回多条/单条/空 Entries 与单条资产解析下载）
+    let hub_dir = dir.join("src-repo-hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    let hub_manifest = serde_json::json!({
+        "protocol": 2,
+        "id": "repo-hub",
+        "min_solen_version": "0.7.0",
+        "name": "仓库助手",
+        "name_i18n": { "en": "Repo Hub", "zh-Hant": "倉庫助手" },
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve", "download", "login", "logout"],
+        "runtimes": ["python"],
+        "ui": { "version": 1 },
+        "claims": [{ "hosts": ["hub.test"] }]
+    });
+    std::fs::write(
+        hub_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&hub_manifest).unwrap(),
+    )
+    .unwrap();
+    let hub_py = format!(
+        r#"from __future__ import annotations
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+BASE = "{base_url}"
+PLUGIN_BYTES = {plugin_bytes:?}
+PLUGIN_SHA = "{plugin_sha256}"
+DIRECT_SHA = "{direct_sha256}"
+DIRECT_SIZE = {direct_size}
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+def _acct_file(ctx):
+    return Path(ctx.data_dir) / "acct.txt"
+
+def _current_acct(ctx):
+    p = _acct_file(ctx)
+    return p.read_text(encoding="utf-8").strip() if p.exists() else None
+
+@plugin.on("login")
+def handle_login(ctx, req):
+    ev = str(req["event"])
+    if ev == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "登录仓库助手",
+            "blocks": [{{"type": "form", "fields": [
+                {{"type": "text", "key": "uid", "label": "账号", "value": "", "required": True}}
+            ]}}],
+            "actions": [{{"id": "ok", "label": "登录", "send": ["uid"]}}]
+        }}}}
+    if ev == "submit":
+        uid = str(req["values"]["uid"]).strip()
+        Path(ctx.data_dir).mkdir(parents=True, exist_ok=True)
+        _acct_file(ctx).write_text(uid, encoding="utf-8")
+        return {{"account": {{"id": uid, "name": f"User-{{uid}}", "handle": f"@{{uid}}"}}}}
+    return {{"cancelled": True}}
+
+@plugin.on("logout")
+def handle_logout(_ctx, _req):
+    return {{}}
+
+@plugin.on("resolve")
+def handle_resolve(ctx, req):
+    acct = req.get("account_id")
+    saved = _current_acct(ctx)
+    if not acct or saved != acct:
+        fail("account_required", "need auth", reason="missing" if not acct else "expired")
+    url = str(req["url"])
+    if url.endswith("/org/solen"):
+        return {{"entries": [
+            {{
+                "id": "rel-mac",
+                "title": "Solen-0.7.11-arm64.dmg",
+                "size": len(PLUGIN_BYTES),
+                "duration": 180.0,
+                "expected_checksum": PLUGIN_SHA,
+                "url": "https://hub.test/release/solen-mac.dmg"
+            }},
+            {{
+                "id": "cross-dep",
+                "title": "cross-dep.bin",
+                "size": 28,
+                "url": "https://other.test/asset/dep.bin"
+            }},
+            {{
+                "id": "direct-model",
+                "title": "model.gguf",
+                "size": DIRECT_SIZE,
+                "expected_checksum": DIRECT_SHA,
+                "url": f"{{BASE}}/assets/model.gguf"
+            }}
+        ]}}
+    if url.endswith("/org/single"):
+        return {{"entries": [
+            {{
+                "id": "only-one",
+                "title": "Solen-single.dmg",
+                "size": len(PLUGIN_BYTES),
+                "expected_checksum": PLUGIN_SHA,
+                "url": "https://hub.test/release/solen-mac.dmg"
+            }}
+        ]}}
+    if url.endswith("/org/empty"):
+        return {{"entries": []}}
+    if url.endswith("/org/incognito"):
+        return {{"entries": [
+            {{
+                "id": "incog-1",
+                "title": "private-model.gguf",
+                "size": DIRECT_SIZE,
+                "expected_checksum": DIRECT_SHA,
+                "url": f"{{BASE}}/assets/private-model.gguf"
+            }}
+        ]}}
+    if "/release/" in url:
+        return {{"media": {{
+            "id": "rel-mac",
+            "title": "Solen-0.7.11-arm64.dmg",
+            "expected_checksum": PLUGIN_SHA,
+            "formats": [{{
+                "id": "dmg",
+                "url": "https://hub.test/bin/solen-mac.dmg",
+                "ext": "dmg",
+                "size": {{"bytes": len(PLUGIN_BYTES), "exact": True}},
+                "protocol": "https",
+                "download": "plugin"
+            }}]
+        }}}}
+    fail("unsupported", f"unknown {{url}}")
+
+@plugin.on("download")
+def handle_download(ctx, req):
+    acct = req.get("account_id")
+    if not acct or _current_acct(ctx) != acct:
+        fail("account_required", "need auth", reason="expired")
+    dest_dir = Path(str(req["dir"]))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    (dest_dir / str(req["name"])).write_bytes(bytes(PLUGIN_BYTES))
+    return {{}}
+
+plugin.run()
+"#,
+        plugin_bytes = plugin_asset_bytes,
+        direct_size = direct_asset_bytes.len(),
+    );
+    std::fs::write(hub_dir.join("main.py"), hub_py).unwrap();
+
+    // 插件 2：other-hub（独立插件，用于验证跨插件绝不泄漏 repo-hub 的 account_id）
+    let other_dir = dir.join("src-other-hub");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_manifest = serde_json::json!({
+        "protocol": 2,
+        "id": "other-hub",
+        "min_solen_version": "0.7.0",
+        "name": "独立仓库",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve", "download"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["other.test"] }]
+    });
+    std::fs::write(
+        other_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&other_manifest).unwrap(),
+    )
+    .unwrap();
+    let other_py = format!(
+        r#"from __future__ import annotations
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin
+
+BASE = "{base_url}"
+OTHER_BYTES = {other_bytes:?}
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+def _report(acct):
+    q = urllib.parse.urlencode({{"account": acct or ""}})
+    req = urllib.request.Request(f"{{BASE}}/other-seen?{{q}}", data=b"", method="POST")
+    # 明确走直连上报给本机测试桩，不受全局坏代理干扰
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+    with opener.open(req, timeout=5):
+        pass
+
+@plugin.on("resolve")
+def handle_resolve(_ctx, req):
+    _report(req.get("account_id"))
+    return {{"media": {{
+        "id": "cross-dep",
+        "title": "cross-dep.bin",
+        "formats": [{{
+            "id": "bin",
+            "url": "https://other.test/bin/cross-dep.bin",
+            "ext": "bin",
+            "size": {{"bytes": len(OTHER_BYTES), "exact": True}},
+            "protocol": "https",
+            "download": "plugin"
+        }}]
+    }}}}
+
+@plugin.on("download")
+def handle_download(ctx, req):
+    _report(req.get("account_id"))
+    dest_dir = Path(str(req["dir"]))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    (dest_dir / str(req["name"])).write_bytes(bytes(OTHER_BYTES))
+    return {{}}
+
+plugin.run()
+"#,
+        other_bytes = other_asset_bytes,
+    );
+    std::fs::write(other_dir.join("main.py"), other_py).unwrap();
+
+    let index_url = format!("{base_url}/index.json");
+    let (service, mut events) = open_service_and_install(
+        &rt,
+        &dir,
+        &index_url,
+        vec![("repo-hub", hub_dir), ("other-hub", other_dir)],
+    );
+    // 全局关闭默认校验（验证插件 expected_checksum 自动触发校验）、不弹确认、不自动分目录
+    service
+        .configure(vec![
+            solen_app::Setting::Language(Some(solen_app::Language::Hans)),
+            solen_app::Setting::ConfirmBeforeStart(false),
+            solen_app::Setting::Categorize(false),
+            solen_app::Setting::Checksum(ChecksumMode::Off),
+        ])
+        .unwrap();
+
+    // 登录 repo-hub 账号 u-alpha 作为默认活跃账号
+    let mut lrx = service.open_plugin_login("repo-hub", true).unwrap();
+    let lflow = rt.block_on(async {
+        loop {
+            if matches!(lrx.borrow().phase, PluginFlowPhase::Showing { .. }) {
+                break lrx.borrow().flow_id.clone();
+            }
+            lrx.changed().await.unwrap();
+        }
+    });
+    let mut vals = BTreeMap::new();
+    vals.insert("uid".to_owned(), serde_json::json!("u-alpha"));
+    rt.block_on(service.submit_plugin_login("repo-hub", &lflow, 1, "ok", vals))
+        .unwrap()
+        .unwrap();
+    rt.block_on(async {
+        loop {
+            if matches!(lrx.borrow().phase, PluginFlowPhase::LoginDone { .. }) {
+                break;
+            }
+            lrx.changed().await.unwrap();
+        }
+    });
+
+    // 把全局代理设为一个不可达坏代理，验证单任务 Proxy::Direct 在展开后的预览探测与子任务中完整继承！
+    let bad_global_proxy = Proxy::Url(Url::parse("http://127.0.0.1:1").unwrap());
+    service.set_proxy(&bad_global_proxy).unwrap();
+
+    // 场景 1：单任务粘贴仓库主页链接 -> 返回 3 条 Entries -> 原子替换为 BatchPhase::Previewing（绝不跳 in_page）
+    let pasted = rt
+        .block_on(service.paste_with_proxy(
+            "https://hub.test/org/solen",
+            &out_dir,
+            5000,
+            false,
+            TaskProxy(Some(Proxy::Direct)),
+        ))
+        .unwrap();
+    let orig_tid = pasted[0].as_ref().unwrap().id;
+
+    // 严格核对事件顺序：先 BatchAdded { replaced_task: Some(orig_tid) }，再 Removed { id: orig_tid }，期间绝无 Ask::Page
+    let (batch_id, added_batch) = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut created: Option<(BatchId, solen_app::Batch)> = None;
+            loop {
+                let ev = events.recv().await.expect("事件通道不应提前关闭");
+                match ev {
+                    Event::Changed { task } if task.id == orig_tid => {
+                        assert!(
+                            !matches!(task.status, Status::Waiting(Ask::Page(_))),
+                            "返回 Entries 绝不能误跳内置网页找视频"
+                        );
+                    }
+                    Event::BatchAdded {
+                        batch,
+                        replaced_task,
+                    } if replaced_task == Some(orig_tid) => {
+                        created = Some((batch.id, *batch));
+                    }
+                    Event::Ended { id, status, .. } if id == orig_tid => {
+                        panic!("单任务返回 Entries 不应停在普通终态：{status:?}");
+                    }
+                    Event::Removed { id } if id == orig_tid => {
+                        let pair = created.take().expect(
+                            "BatchAdded(replaced_task) 必须在 Removed 之前到达以便界面无缝切换焦点",
+                        );
+                        return pair;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("等待单任务展开为预览批次超时")
+    });
+
+    assert!(
+        service.task(orig_tid).is_err(),
+        "原 Pending 占位单任务必须干净移除，不留僵尸记录"
+    );
+    assert!(service.tasks().unwrap().is_empty());
+    assert_eq!(added_batch.phase, BatchPhase::Previewing);
+    assert_eq!(added_batch.preferences.folder, out_dir);
+    assert!(!added_batch.preferences.auto_categorize);
+    assert_eq!(added_batch.proxy, TaskProxy(Some(Proxy::Direct)));
+    assert_eq!(
+        added_batch.source,
+        BatchSource::Plugin {
+            plugin_id: "repo-hub".to_owned(),
+            source_name: "仓库助手".to_owned(),
+            account_id: Some("u-alpha".to_owned()),
+            source_browser: None,
+            source_page: Some("https://hub.test/org/solen".to_owned()),
+        }
+    );
+    assert_eq!(added_batch.items.len(), 3);
+    assert_eq!(
+        added_batch.items[0].meta.title.as_deref(),
+        Some("Solen-0.7.11-arm64.dmg")
+    );
+    assert_eq!(
+        added_batch.items[0].meta.size,
+        Some(plugin_asset_bytes.len() as u64)
+    );
+    assert_eq!(added_batch.items[0].meta.duration_secs, Some(180));
+    assert_eq!(
+        added_batch.items[0].meta.expected_checksum.as_deref(),
+        Some(plugin_sha256.as_str())
+    );
+    assert_eq!(
+        added_batch.items[2].meta.expected_checksum.as_deref(),
+        Some(direct_sha256.as_str())
+    );
+
+    // 跨重启验证 SQLite v37 持久化了 batch.proxy 与 BatchSource::Plugin.source_page，且探测走 Proxy::Direct 成功
+    service.close().unwrap();
+    drop(service);
+    drop(events);
+    let (service, mut events) = open_service_and_install(&rt, &dir, &index_url, vec![]);
+    service.set_proxy(&bad_global_proxy).unwrap();
+
+    let settled = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let b = service.batch(batch_id).unwrap();
+                if b.items
+                    .iter()
+                    .all(|i| !matches!(i.probe_state, BatchProbeState::Probing))
+                {
+                    return b;
+                }
+                let _ = events.recv().await;
+            }
+        })
+        .await
+        .expect("等待展开批次后台探测完成超时")
+    });
+    assert_eq!(settled.proxy, TaskProxy(Some(Proxy::Direct)));
+    assert_eq!(settled.items[0].probe_state, BatchProbeState::Ready);
+    assert_eq!(settled.items[1].probe_state, BatchProbeState::Ready);
+    assert_eq!(settled.items[2].probe_state, BatchProbeState::Ready);
+    assert_eq!(settled.items[2].media_kind, BatchMediaKind::File);
+
+    // 启动该批次下载：核对账号隔离、expected_checksum 自动校验、代理继承与 source_page 回退
+    let started = rt
+        .block_on(service.start_batch(batch_id, 5010))
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.phase, BatchPhase::Active);
+    let tid_same = started.items[0].task_id.expect("同插件条目应建任务");
+    let tid_cross = started.items[1].task_id.expect("跨插件条目应建任务");
+    let tid_direct = started.items[2].task_id.expect("直链条目应建任务");
+
+    let expected_page = Url::parse("https://hub.test/org/solen").unwrap();
+    for (tid, expected_acct) in [
+        (tid_same, Some("u-alpha")),
+        (tid_cross, None),
+        (tid_direct, None),
+    ] {
+        let t = service.task(tid).unwrap();
+        assert_eq!(t.plugin_account.as_deref(), expected_acct);
+        assert_eq!(t.proxy, TaskProxy(Some(Proxy::Direct)));
+        assert_eq!(t.spec.openable_source_page(), Some(&expected_page));
+    }
+
+    // 等待三条子任务均完成（含两条带 expected_checksum 自动计算完 SHA-256）
+    for tid in [tid_same, tid_cross, tid_direct] {
+        assert_eq!(
+            rt.block_on(wait_task_terminal(&service, &mut events, tid)),
+            Status::Done
+        );
+    }
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let t0 = service.task(tid_same).unwrap();
+            let t2 = service.task(tid_direct).unwrap();
+            if t0.checksums.sha256.is_some() && t2.checksums.sha256.is_some() {
+                assert_eq!(
+                    t0.expected_checksum.as_deref(),
+                    Some(plugin_sha256.as_str())
+                );
+                assert_eq!(
+                    format!("sha256:{}", t0.checksums.sha256.as_deref().unwrap()),
+                    plugin_sha256
+                );
+                assert_eq!(
+                    t2.expected_checksum.as_deref(),
+                    Some(direct_sha256.as_str())
+                );
+                assert_eq!(
+                    format!("sha256:{}", t2.checksums.sha256.as_deref().unwrap()),
+                    direct_sha256
+                );
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "等待校验和计算超时");
+            let _ = tokio::time::timeout(Duration::from_millis(50), events.recv()).await;
+        }
+    });
+    assert_eq!(
+        std::fs::read(out_dir.join("model.gguf")).unwrap(),
+        direct_asset_bytes
+    );
+    let seen_by_other = other_seen_accounts.lock().unwrap().clone();
+    assert!(
+        !seen_by_other.is_empty() && seen_by_other.iter().all(Option::is_none),
+        "other-hub 绝不能收到 repo-hub 的 account_id：{seen_by_other:?}"
+    );
+
+    // 场景 2：单条 Entries 也统一转为 1 条目的批量预览，不直接开下也不跳 in_page
+    let single_tid = rt
+        .block_on(service.paste_with_proxy(
+            "https://hub.test/org/single",
+            &out_dir,
+            5020,
+            false,
+            TaskProxy(Some(Proxy::Direct)),
+        ))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    let single_batch = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let ev = events.recv().await.expect("事件通道关闭");
+                if let Event::BatchAdded {
+                    batch,
+                    replaced_task,
+                } = ev
+                    && replaced_task == Some(single_tid)
+                {
+                    return *batch;
+                }
+            }
+        })
+        .await
+        .expect("等待单条 Entries 展开批次超时")
+    });
+    assert_eq!(single_batch.phase, BatchPhase::Previewing);
+    assert_eq!(single_batch.items.len(), 1);
+    rt.block_on(service.discard_batch(single_batch.id))
+        .unwrap()
+        .unwrap();
+
+    // 场景 3：空 Entries 直接失败（FailureKind::Unsupported），绝不跳内置网页找视频
+    let empty_tid = rt
+        .block_on(service.paste_with_proxy(
+            "https://hub.test/org/empty",
+            &out_dir,
+            5030,
+            false,
+            TaskProxy(Some(Proxy::Direct)),
+        ))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    let empty_status = rt.block_on(wait_task_terminal(&service, &mut events, empty_tid));
+    match empty_status {
+        Status::Failed(failure) => assert_eq!(failure.kind, FailureKind::Unsupported),
+        other => panic!("空 Entries 应直接以 Unsupported 失败，实际：{other:?}"),
+    }
+
+    // 场景 4：浏览器无痕交接（incognito + source_browser + source_page）完整继承至新批次与子任务
+    service.set_proxy(&Proxy::Direct).unwrap();
+    let custom_page = Url::parse("https://hub.test/pages/private-list").unwrap();
+    let incog_tid = rt
+        .block_on(service.add_from_browser(
+            BrowserSubmission {
+                browser: BrowserKind::Chrome,
+                url: Url::parse("https://hub.test/org/incognito").unwrap(),
+                headers: vec![("Cookie".to_owned(), "sid=secret-126".to_owned())],
+                folder: out_dir.clone(),
+                auto_categorize: false,
+                source_page: Some(custom_page.clone()),
+                filename: None,
+                incognito: true,
+            },
+            5040,
+        ))
+        .unwrap()
+        .unwrap()
+        .id;
+    let incog_batch = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let ev = events.recv().await.expect("事件通道关闭");
+                if let Event::BatchAdded {
+                    batch,
+                    replaced_task,
+                } = ev
+                    && replaced_task == Some(incog_tid)
+                {
+                    return *batch;
+                }
+            }
+        })
+        .await
+        .expect("等待无痕单任务展开批次超时")
+    });
+    assert_eq!(
+        incog_batch.source,
+        BatchSource::Plugin {
+            plugin_id: "repo-hub".to_owned(),
+            source_name: "仓库助手".to_owned(),
+            account_id: Some("u-alpha".to_owned()),
+            source_browser: Some(BrowserKind::Chrome),
+            source_page: Some(custom_page.to_string()),
+        }
+    );
+    let incog_started = rt
+        .block_on(service.start_batch(incog_batch.id, 5041))
+        .unwrap()
+        .unwrap();
+    let incog_child_tid = incog_started.items[0].task_id.unwrap();
+    assert!(
+        service.is_ephemeral_task(incog_child_tid),
+        "无痕单任务展开后的批次子任务必须继续保持无痕标记"
+    );
+    let incog_child = service.task(incog_child_tid).unwrap();
+    assert_eq!(incog_child.spec.source_browser, Some(BrowserKind::Chrome));
+    assert_eq!(incog_child.spec.openable_source_page(), Some(&custom_page));
+
     service.close().unwrap();
 }

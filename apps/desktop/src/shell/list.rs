@@ -305,6 +305,13 @@ impl TaskList {
         self.selected
     }
 
+    /// 当前是否正选中单任务 `id`，或已有待同步选中该单任务的请求。
+    pub fn is_selected_or_wanted_task(&self, id: TaskId) -> bool {
+        let target = SelectedItem::Task(id);
+        self.selected == Some(target)
+            || matches!(self.wanted, Some((wanted, _)) if wanted == target)
+    }
+
     /// 当前是否处于多选模式（选中了 2 个及以上任务）。
     pub fn is_multi(&self) -> bool {
         self.multi.len() >= 2
@@ -2763,6 +2770,7 @@ mod tests {
             phase: BatchPhase::Previewing,
             preferences: prefs.clone(),
             explicit_prefs: solen_app::BatchPreferenceMask::default(),
+            proxy: solen_app::TaskProxy::default(),
             original_count: 2,
             created_at: 100,
             started_at: None,
@@ -2783,6 +2791,7 @@ mod tests {
             phase: BatchPhase::Active,
             preferences: prefs,
             explicit_prefs: solen_app::BatchPreferenceMask::default(),
+            proxy: solen_app::TaskProxy::default(),
             original_count: 3,
             created_at: 200,
             started_at: Some(210),

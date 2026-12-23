@@ -31,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 36] = [
+const MIGRATIONS: [Migration; 37] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -68,6 +68,7 @@ const MIGRATIONS: [Migration; 36] = [
     add_torrent_sequential_and_first_last,
     add_stream_player_mode,
     add_update_mode,
+    crate::batch_store::migrate_v37,
 ];
 
 /// 第 36 版：设置新增三档更新策略列 `update_mode`（`auto-prepare` / `notify-only` / `manual`），并按原有 `check_updates` 回填迁移。
@@ -5376,7 +5377,7 @@ fn parse_theme(code: &str) -> Result<Theme, Error> {
 
 /// 代理在存储里的写法：`system`、`direct`，或 `url:<代理地址>`（明文，可带口令，与请求头一样只有本人可读写）。
 /// 存储格式的一部分，表上有 CHECK。
-fn proxy_code(proxy: &Proxy) -> String {
+pub(crate) fn proxy_code(proxy: &Proxy) -> String {
     match proxy {
         Proxy::System => "system".to_owned(),
         Proxy::Direct => "direct".to_owned(),
@@ -5385,7 +5386,7 @@ fn proxy_code(proxy: &Proxy) -> String {
 }
 
 /// 读回 [`proxy_code`] 的写法；认不出时报 [`Error::Corrupt`]。
-fn parse_proxy(code: &str) -> Result<Proxy, Error> {
+pub(crate) fn parse_proxy(code: &str) -> Result<Proxy, Error> {
     match code {
         "system" => Ok(Proxy::System),
         "direct" => Ok(Proxy::Direct),
@@ -8373,6 +8374,89 @@ mod tests {
         let read = settings(&tx).unwrap();
         assert_eq!(read.update_mode, UpdateMode::AutoPrepare);
         assert!(read.check_updates);
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_v37_adds_batch_proxy_and_creates_v36_backup() {
+        let dir = std::env::temp_dir().join(format!("solen-v37-mig-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tasks.sqlite");
+        let legacy_folder = dir.join("downloads").to_string_lossy().into_owned();
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..36] {
+                migration(&tx).unwrap();
+            }
+            // 旧版 BatchSource::Plugin JSON（不含 source_browser / source_page 字段）
+            tx.execute(
+                "INSERT INTO batch (
+                    title, source, phase, max_height, web_preference, audio_only,
+                    folder, auto_categorize, naming_template, original_count, created_at, started_at, explicit_prefs
+                 ) VALUES (
+                    '旧插件批次',
+                    '{\"kind\":\"plugin\",\"plugin_id\":\"hub\",\"source_name\":\"Hub\",\"account_id\":\"u1\"}',
+                    'previewing', NULL, 'compatible', 0, ?1, 1, '', 1, 100, NULL, '{}'
+                 )",
+                params![legacy_folder],
+            )
+            .unwrap();
+            tx.pragma_update(None, "user_version", 36).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            backup_file_path(&path, 36).is_file(),
+            "升级至 v37 前应自动生成 v36 备份"
+        );
+        let tx = store.transaction().unwrap();
+        let batches = crate::batch_store::list_batches(&tx).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].proxy, crate::TaskProxy(None));
+        assert_eq!(
+            batches[0].source,
+            crate::BatchSource::Plugin {
+                plugin_id: "hub".to_owned(),
+                source_name: "Hub".to_owned(),
+                account_id: Some("u1".to_owned()),
+                source_browser: None,
+                source_page: None,
+            }
+        );
+
+        let custom_proxy = crate::TaskProxy(Some(Proxy::Url(
+            Url::parse("http://user:pass@127.0.0.1:8899").unwrap(),
+        )));
+        let mut new_batch = crate::Batch {
+            id: crate::BatchId(0),
+            title: "带代理插件批次".to_owned(),
+            source: crate::BatchSource::Plugin {
+                plugin_id: "hub".to_owned(),
+                source_name: "Hub".to_owned(),
+                account_id: Some("u1".to_owned()),
+                source_browser: Some(crate::BrowserKind::Chrome),
+                source_page: Some("https://hub.test/repo".to_owned()),
+            },
+            phase: crate::BatchPhase::Previewing,
+            preferences: batches[0].preferences.clone(),
+            explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: custom_proxy.clone(),
+            original_count: 0,
+            created_at: 200,
+            started_at: None,
+            items: Vec::new(),
+        };
+        let bid = crate::batch_store::insert_batch(&tx, &mut new_batch).unwrap();
+        let loaded = crate::batch_store::get_batch(&tx, bid).unwrap().unwrap();
+        assert_eq!(loaded.proxy, custom_proxy);
+        assert_eq!(loaded.source, new_batch.source);
 
         drop(tx);
         drop(store);

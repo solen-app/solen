@@ -888,8 +888,15 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             };
             plain(Some(*id), "browser.extensionCookies", payload)
         }
-        Event::BatchAdded { batch } => {
-            plain(None, "batch.added", json!({ "batch": self::batch(batch) }))
+        Event::BatchAdded {
+            batch,
+            replaced_task,
+        } => {
+            let mut payload = json!({ "batch": self::batch(batch) });
+            if let Some(id) = replaced_task {
+                payload["replacedTaskId"] = json!(id.0);
+            }
+            plain(None, "batch.added", payload)
         }
         Event::BatchChanged { batch } => plain(
             None,
@@ -969,12 +976,23 @@ fn batch_source(source: &solen_app::BatchSource) -> Value {
             plugin_id,
             source_name,
             account_id,
-        } => json!({
-            "kind": "plugin",
-            "pluginId": plugin_id,
-            "sourceName": source_name,
-            "accountId": account_id,
-        }),
+            source_browser,
+            source_page,
+        } => {
+            let mut obj = json!({
+                "kind": "plugin",
+                "pluginId": plugin_id,
+                "sourceName": source_name,
+                "accountId": account_id,
+            });
+            if let Some(browser) = source_browser {
+                obj["sourceBrowser"] = json!(browser.code());
+            }
+            if let Some(page) = source_page {
+                obj["sourcePage"] = json!(page);
+            }
+            obj
+        }
         solen_app::BatchSource::Extension {
             browser,
             page_title,
@@ -1723,6 +1741,8 @@ mod tests {
                 plugin_id: "browse-hub".to_owned(),
                 source_name: "浏览频道中心".to_owned(),
                 account_id: Some("u-alpha".to_owned()),
+                source_browser: None,
+                source_page: None,
             },
             phase: solen_app::BatchPhase::Previewing,
             preferences: solen_app::BatchPreferences {
@@ -1734,6 +1754,7 @@ mod tests {
                 naming_template: String::new(),
             },
             explicit_prefs: solen_app::BatchPreferenceMask::default(),
+            proxy: solen_app::TaskProxy::default(),
             original_count: 1,
             created_at: 100,
             started_at: None,
@@ -1776,6 +1797,56 @@ mod tests {
         assert_eq!(encoded["items"][0]["meta"]["size"], 536_870_912u64);
         assert_eq!(encoded["items"][0]["meta"]["exactSize"], true);
         assert_eq!(encoded["items"][0]["meta"]["duration"], 841_000u64);
+    }
+
+    #[test]
+    fn batch_added_event_and_plugin_source_carry_replaced_task_and_origin() {
+        let b = solen_app::Batch {
+            id: solen_app::BatchId(9),
+            title: "solen-app/solen".to_owned(),
+            source: solen_app::BatchSource::Plugin {
+                plugin_id: "github".to_owned(),
+                source_name: "GitHub".to_owned(),
+                account_id: Some("u1".to_owned()),
+                source_browser: Some(solen_app::BrowserKind::Chrome),
+                source_page: Some("https://github.com/solen-app/solen".to_owned()),
+            },
+            phase: solen_app::BatchPhase::Previewing,
+            preferences: solen_app::BatchPreferences {
+                max_height: None,
+                web_preference: Preference::Quality,
+                audio_only: false,
+                folder: std::path::PathBuf::from(if cfg!(windows) { r"C:\dl" } else { "/dl" }),
+                auto_categorize: true,
+                naming_template: String::new(),
+            },
+            explicit_prefs: solen_app::BatchPreferenceMask::default(),
+            proxy: solen_app::TaskProxy(Some(hs_m3u8_core::Proxy::Url(
+                hs_m3u8_core::Url::parse("http://user:secret@127.0.0.1:7890").unwrap(),
+            ))),
+            original_count: 2,
+            created_at: 200,
+            started_at: None,
+            items: Vec::new(),
+        };
+        let Notice::Plain { method, params, .. } = event(
+            &Event::BatchAdded {
+                batch: Box::new(b),
+                replaced_task: Some(solen_app::TaskId(42)),
+            },
+            solen_app::Language::Hans,
+        ) else {
+            panic!("BatchAdded 应编码为 Plain 通知");
+        };
+        let text = params.to_string();
+        assert!(!text.contains("secret"), "控制事件严禁泄露代理口令");
+        assert_eq!(method, "batch.added");
+        assert_eq!(params["replacedTaskId"], 42);
+        assert_eq!(params["batch"]["source"]["sourceBrowser"], "chrome");
+        assert_eq!(
+            params["batch"]["source"]["sourcePage"],
+            "https://github.com/solen-app/solen"
+        );
     }
 
     #[test]

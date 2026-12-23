@@ -69,8 +69,11 @@ pub enum TasksEvent {
     BrowserChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
     BrowserUi(crate::native_messaging::BrowserUiAction),
-    /// 新建了预览态批次
-    BatchCreated(solen_app::BatchId),
+    /// 新建了预览态批次；若由单任务解析返回 `Entries` 转化而来，附带被替换的原占位 `TaskId`
+    BatchCreated {
+        id: solen_app::BatchId,
+        replaced_task: Option<TaskId>,
+    },
 }
 
 /// 任务此刻合起来的样子。
@@ -187,6 +190,8 @@ pub struct Tasks {
     rate_at: Instant,
     /// 全部批次（含预览中与已开始）
     batches: Vec<solen_app::Batch>,
+    /// 单任务解析返回 `Entries` 原子展开为预览批次后的映射（用于极快解析时把延迟到达的单任务选中平滑重定向至新批次）
+    expanded_batches: std::collections::HashMap<TaskId, solen_app::BatchId>,
     /// 下一个进入新状态的行的 [`Row::since`]
     next_since: u64,
     /// 缓存的设置（随 `Event::SettingsChanged` 更新）
@@ -342,6 +347,7 @@ impl Tasks {
             rate_at: now,
             rows,
             batches,
+            expanded_batches: std::collections::HashMap::new(),
             settings,
             folder,
             data_dir: data_dir.root,
@@ -686,14 +692,24 @@ impl Tasks {
                 };
                 self.add_notice(text);
             }
-            Event::BatchAdded { batch } => {
+            Event::BatchAdded {
+                batch,
+                replaced_task,
+            } => {
                 self.first_auto_start_hint_armed = false;
                 let id = batch.id;
                 let previewing = batch.phase == solen_app::BatchPhase::Previewing;
+                if let Some(tid) = replaced_task {
+                    if self.expanded_batches.len() >= 64 {
+                        self.expanded_batches
+                            .retain(|_, bid| self.batches.iter().any(|b| b.id == *bid));
+                    }
+                    self.expanded_batches.insert(tid, id);
+                }
                 if !self.batches.iter().any(|b| b.id == id) {
                     self.batches.push(*batch);
                     if previewing {
-                        cx.emit(TasksEvent::BatchCreated(id));
+                        cx.emit(TasksEvent::BatchCreated { id, replaced_task });
                     }
                 }
             }
@@ -706,6 +722,7 @@ impl Tasks {
             }
             Event::BatchRemoved { id } => {
                 self.batches.retain(|b| b.id != id);
+                self.expanded_batches.retain(|_, bid| *bid != id);
             }
             Event::SourceReplaced { id } => {
                 if let Some(row) = self.row_mut(id) {
@@ -1182,6 +1199,11 @@ impl Tasks {
 
     pub fn batch(&self, id: solen_app::BatchId) -> Option<&solen_app::Batch> {
         self.batches.iter().find(|b| b.id == id)
+    }
+
+    pub fn expanded_batch(&self, id: TaskId) -> Option<solen_app::BatchId> {
+        let bid = *self.expanded_batches.get(&id)?;
+        self.batch(bid).map(|_| bid)
     }
 
     pub fn row(&self, id: TaskId) -> Option<&Row> {

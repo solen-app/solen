@@ -559,6 +559,7 @@ mod tests {
                 naming_template: String::new(),
             },
             explicit_prefs: solen_app::BatchPreferenceMask::default(),
+            proxy: solen_app::TaskProxy::default(),
             original_count: 2,
             created_at: 1,
             started_at: Some(2),
