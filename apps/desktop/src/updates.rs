@@ -878,25 +878,30 @@ impl Updates {
         self.restart_after_queue = true;
         self.tasks.update(cx, |tasks, _| {
             let service = tasks.service().clone();
-            let mut to_pause = Vec::new();
-            let mut to_stop = Vec::new();
+            let mut queued = Vec::new();
+            let mut active_pause = Vec::new();
+            let mut active_stop = Vec::new();
             for row in tasks.rows() {
                 match row.task.status {
-                    solen_app::Status::Queued => to_pause.push(row.task.id),
+                    solen_app::Status::Queued => queued.push(row.task.id),
                     solen_app::Status::Running | solen_app::Status::Preparing => {
                         if row.stoppable() {
-                            to_stop.push(row.task.id);
+                            active_stop.push(row.task.id);
                         } else {
-                            to_pause.push(row.task.id);
+                            active_pause.push(row.task.id);
                         }
                     }
                     _ => {}
                 }
             }
-            for id in to_pause {
+            // 先暂停排队中任务，再停运行/准备中任务，避免释放槽位瞬间拉起排队任务
+            for id in queued {
                 service.pause(id);
             }
-            for id in to_stop {
+            for id in active_pause {
+                service.pause(id);
+            }
+            for id in active_stop {
                 service.stop(id);
             }
         });
