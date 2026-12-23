@@ -568,6 +568,7 @@ fn incognito_batch_probes_and_downloads_with_ephemeral_headers_and_zero_sqlite_l
         folder: download_dir.clone(),
         auto_categorize: false,
         incognito: true,
+        proxy: Default::default(),
         created_at: 1_700_000_500,
     };
 
@@ -604,7 +605,7 @@ fn incognito_batch_probes_and_downloads_with_ephemeral_headers_and_zero_sqlite_l
                     return current;
                 }
                 if let Some(ev) = events.recv().await
-                    && let Event::BatchAdded { batch } | Event::BatchChanged { batch } = ev
+                    && let Event::BatchAdded { batch, .. } | Event::BatchChanged { batch } = ev
                 {
                     for item in &batch.items {
                         for (_, v) in &item.headers {
@@ -696,6 +697,7 @@ fn incognito_batch_probes_and_downloads_with_ephemeral_headers_and_zero_sqlite_l
             folder: download_dir.clone(),
             auto_categorize: false,
             incognito: true,
+            proxy: Default::default(),
             created_at: 1_700_000_515,
         })
         .unwrap();
@@ -743,6 +745,7 @@ fn incognito_batch_probes_and_downloads_with_ephemeral_headers_and_zero_sqlite_l
             folder: download_dir.clone(),
             auto_categorize: false,
             incognito: true,
+            proxy: Default::default(),
             created_at: 1_700_000_520,
         })
         .unwrap();

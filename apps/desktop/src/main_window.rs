@@ -145,7 +145,7 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
         TasksEvent::PluginsChanged
         | TasksEvent::PluginReposChanged
         | TasksEvent::BrowserChanged
-        | TasksEvent::BatchCreated(_) => {}
+        | TasksEvent::BatchCreated { .. } => {}
     })
     .detach();
     let (monitor, initial_proxy) = {

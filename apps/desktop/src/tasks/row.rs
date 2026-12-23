@@ -40,6 +40,8 @@ pub enum Disk {
 pub struct Present {
     /// 能播放的视频还在
     pub playable: bool,
+    /// 可直接交给播放器的本地媒体文件路径（单文件输出或本地 HLS 目录下的 `index.m3u8`），供渲染与点击零 I/O 读取
+    pub playable_path: Option<PathBuf>,
     /// 在文件管理器里显示哪个：主要输出，它不在时为本地 HLS 目录；都不在时为 None
     pub shown: Option<PathBuf>,
     /// 原位置不可用的原因或本次定位的说明。

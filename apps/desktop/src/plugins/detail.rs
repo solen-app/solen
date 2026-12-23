@@ -1372,7 +1372,7 @@ impl PluginsView {
         let (hosts, any_host): (Vec<HostPattern>, bool) = if let Some(info) = installed
             && (!info.hosts.is_empty() || info.any_host)
         {
-            (info.hosts.clone(), info.any_host)
+            (text::visible_hosts(&info.hosts), info.any_host)
         } else if let Some(release) = active_release {
             text::claims_hosts(&release.claims)
         } else if let Some(listing) = listing {
@@ -1384,8 +1384,12 @@ impl PluginsView {
         let overlaps: Vec<&SiteChoice> = self
             .sites
             .iter()
-            .filter(|site| site.plugins.iter().any(|plugin| plugin == id))
+            .filter(|site| {
+                !text::is_internal_host(&site.host)
+                    && site.plugins.iter().any(|plugin| plugin == id)
+            })
             .collect();
+        let has_overlaps = !overlaps.is_empty();
         let overlap_set: BTreeSet<&str> = overlaps.iter().map(|s| s.host.as_str()).collect();
         let normal_hosts: Vec<String> = hosts
             .into_iter()
@@ -1534,21 +1538,13 @@ impl PluginsView {
                     "Also matches URL patterns on any host."
                 )))
             })
-            .when(
-                total_normal == 0
-                    && !any_host
-                    && self
-                        .sites
-                        .iter()
-                        .all(|s| !s.plugins.iter().any(|p| p == id)),
-                |sec| {
-                    sec.child(widgets::caption(tr!(
-                        "未声明特定网站",
-                        "未聲明特定網站",
-                        "No specific sites listed"
-                    )))
-                },
-            )
+            .when(total_normal == 0 && !any_host && !has_overlaps, |sec| {
+                sec.child(widgets::caption(tr!(
+                    "未声明特定网站",
+                    "未聲明特定網站",
+                    "No specific sites listed"
+                )))
+            })
     }
 
     /// 「说明」一节：仓库按提交拉取的 README（只渲染标题、段落、列表、代码，不加载图片与 HTML）。

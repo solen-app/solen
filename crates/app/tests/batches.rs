@@ -696,6 +696,7 @@ fn preview_retries_busy_commit_without_repeating_the_http_probe() {
         folder: dir.join("downloads"),
         auto_categorize: false,
         incognito: false,
+        proxy: Default::default(),
         created_at: 1,
     };
     let preview = service.create_batch(draft()).unwrap();
@@ -1745,6 +1746,7 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
             folder: downloads.clone(),
             auto_categorize: false,
             incognito: false,
+            proxy: Default::default(),
             created_at: 40,
         };
         let created_priv = service.create_batch(draft).unwrap();
@@ -2072,6 +2074,8 @@ fn batch_rules_url_templates_and_expected_checksum_end_to_end() {
                 plugin_id: "github".to_owned(),
                 source_name: "GitHub".to_owned(),
                 account_id: None,
+                source_browser: None,
+                source_page: None,
             },
             entries: vec![solen_app::BatchEntryInput {
                 raw_text: checksum_url.to_string(),
@@ -2085,6 +2089,7 @@ fn batch_rules_url_templates_and_expected_checksum_end_to_end() {
             folder: downloads.clone(),
             auto_categorize: false,
             incognito: false,
+            proxy: Default::default(),
             created_at: 200,
         })
         .unwrap();

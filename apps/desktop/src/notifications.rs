@@ -384,14 +384,17 @@ fn send_platform_notice(
         .status();
 }
 
-#[cfg(target_os = "windows")]
-fn send_platform_notice(
-    notice: &NativeNotice,
-    _activated: &mpsc::UnboundedSender<NotificationTarget>,
-) {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Windows Toast 通知使用的 AppUserModelID（与 `packaging/windows/solen.iss` 快捷方式保持一致）。
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_AUMID: &str = "io.github.solen-app.solen";
+/// Windows 注册表 `AppUserModelId` 条目展示名（免安装便携版无开始菜单快捷方式时兜底）。
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_DISPLAY_NAME: &str = "Solen";
 
+/// 构造 Windows Toast 通知 PowerShell 脚本：幂等注册当前用户 `HKCU\Software\Classes\AppUserModelId`
+/// （同时兼容安装版与便携 ZIP 版）并使用统一的 `io.github.solen-app.solen` 发送通知。
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_toast_script(title: &str, body: &str) -> String {
     let xml_escape = |s: &str| {
         let cleaned: String = s
             .chars()
@@ -405,15 +408,30 @@ fn send_platform_notice(
             .replace('\'', "&apos;")
     };
     let ps_single = |s: &str| s.replace('\'', "''");
-    let title = ps_single(&xml_escape(&notice.title));
-    let body = ps_single(&xml_escape(&notice.body));
-    let script = format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+    let title = ps_single(&xml_escape(title));
+    let body = ps_single(&xml_escape(body));
+    format!(
+        "$aumid = '{WINDOWS_AUMID}'; \
+         $reg = 'HKCU:\\Software\\Classes\\AppUserModelId\\' + $aumid; \
+         if (-not (Test-Path $reg)) {{ New-Item -Path $reg -Force > $null }}; \
+         Set-ItemProperty -Path $reg -Name 'DisplayName' -Value '{WINDOWS_DISPLAY_NAME}' -Type String; \
+         [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
          $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new(); \
          $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text></binding></visual></toast>'); \
          $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Solen').Show($toast)"
-    );
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn send_platform_notice(
+    notice: &NativeNotice,
+    _activated: &mpsc::UnboundedSender<NotificationTarget>,
+) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let script = build_windows_toast_script(&notice.title, &notice.body);
     let _ = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
@@ -559,6 +577,7 @@ mod tests {
                 naming_template: String::new(),
             },
             explicit_prefs: solen_app::BatchPreferenceMask::default(),
+            proxy: solen_app::TaskProxy::default(),
             original_count: 2,
             created_at: 1,
             started_at: Some(2),
@@ -636,5 +655,16 @@ mod tests {
         assert_eq!(notices[0].kind, NotificationKind::BatchDone);
         assert_eq!(notices[0].target, NotificationTarget::Batch(bid));
         batch.phase = BatchPhase::Active;
+    }
+
+    #[test]
+    fn windows_toast_script_uses_installer_aumid_and_registers_hkcu() {
+        let script = build_windows_toast_script("Solen · Done", "a < b & 'c'");
+        assert!(script.contains("$aumid = 'io.github.solen-app.solen'"));
+        assert!(script.contains(r"HKCU:\Software\Classes\AppUserModelId\"));
+        assert!(script.contains("-Name 'DisplayName' -Value 'Solen'"));
+        assert!(script.contains("CreateToastNotifier($aumid).Show($toast)"));
+        assert!(!script.contains("CreateToastNotifier('Solen')"));
+        assert!(script.contains("a &lt; b &amp; &apos;c&apos;"));
     }
 }

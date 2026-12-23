@@ -101,6 +101,8 @@ pub enum Act {
     SwitchToBuiltinLogin {
         rank: Rank,
     },
+    /// Windows 缺少 Edge WebView2 运行时：打开微软官方常青版安装器下载页
+    DownloadWebView2,
 }
 
 /// 一个操作画得多重。
@@ -193,14 +195,40 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     }
     let can_proxy =
         row.idle() && !row.logging_in() && row.task.can_set_proxy() && !around.plugin_multiplex;
+    let headers_front = matches!(
+        &row.task.status,
+        Status::Failed(f) if f.kind.headers_likely_missing()
+    );
+    let mut deferred_more = Vec::new();
+    if !headers_front && let Some(pos) = actions.iter().position(|a| *a == Action::EditHeaders) {
+        actions.remove(pos);
+        deferred_more.push(MoreItem::Action(Action::EditHeaders));
+    }
     let offer_direct_retry = can_proxy
         && !around.effective_proxy_direct
         && matches!(&row.task.status, Status::Failed(f) if f.kind == FailureKind::Status(403));
 
+    let webview2_missing = matches!(
+        &row.task.status,
+        Status::Failed(failure) if super::stopped::is_webview2_missing(failure)
+    );
     if actions.is_empty() {
-        let mut acts = vec![Act::Do(last, Rank::Primary)];
+        let mut acts = vec![Act::Do(
+            last,
+            if webview2_missing {
+                Rank::Minor
+            } else {
+                Rank::Primary
+            },
+        )];
+        for item in deferred_more {
+            push_more(&mut acts, item);
+        }
         if can_proxy {
             push_more(&mut acts, MoreItem::EditTaskProxy);
+        }
+        if webview2_missing {
+            acts.push(Act::DownloadWebView2);
         }
         return acts;
     }
@@ -208,6 +236,7 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     let first = rest.next();
     let second = rest.next();
     let mut more: Vec<MoreItem> = rest.map(MoreItem::Action).collect();
+    more.extend(deferred_more);
 
     // 完成页输出路径与原主输出不一致时，将「定位文件」「重新检查原位置」收归底栏「更多」
     if row.task.status == Status::Done
@@ -215,7 +244,8 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         && let Some(path) = at.shown.as_deref()
         && Some(path) != main_output(&row.task.spec)
     {
-        let fallback = !at.playable
+        // 主文件不在而回退到本地 HLS 目录时（`playable_path` 为 None 或指向目录内的 `index.m3u8`），仍允许重新定位主文件
+        let fallback = at.playable_path.as_deref() != Some(path)
             && row
                 .task
                 .spec
@@ -237,7 +267,8 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     match more.as_slice() {
         [] => {}
         [MoreItem::Action(action)]
-            if !(row.task.status == Status::Done && *action == Action::OpenSourcePage) =>
+            if !(row.task.status == Status::Done && *action == Action::OpenSourcePage)
+                && !(!headers_front && *action == Action::EditHeaders) =>
         {
             acts.push(Act::Do(*action, Rank::Minor));
         }
@@ -248,13 +279,20 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     }
     acts.extend(second.map(|action| Act::Do(action, Rank::Secondary)));
     acts.extend(first.map(|action| {
-        let rank = match action {
-            // 不催着做的：任务照这样留着就好，或做了也不一定有用
-            Action::Pause | Action::StopSeeding | Action::EditHeaders => Rank::Secondary,
-            _ => Rank::Primary,
+        let rank = if webview2_missing {
+            Rank::Secondary
+        } else {
+            match action {
+                // 不催着做的：任务照这样留着就好，或做了也不一定有用
+                Action::Pause | Action::StopSeeding | Action::EditHeaders => Rank::Secondary,
+                _ => Rank::Primary,
+            }
         };
         Act::Do(action, rank)
     }));
+    if webview2_missing {
+        acts.push(Act::DownloadWebView2);
+    }
     acts
 }
 
@@ -410,12 +448,87 @@ mod tests {
     }
 
     #[test]
+    fn http_404_offers_primary_retry_and_demotes_headers_to_more() {
+        let mut pending_404 = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Status(404),
+                message: "HTTP 状态 404".into(),
+            }),
+            false,
+            None,
+        );
+        pending_404.task.spec.kind = solen_app::Kind::Pending(solen_app::PendingSpec {
+            folder: "/m".into(),
+            auto_categorize: true,
+            torrent_info_hash: None,
+        });
+        pending_404.task.work_dir = None;
+        let mut a = around();
+        assert_eq!(
+            planned(&pending_404, &a),
+            [
+                DISCARD,
+                Act::More(vec![
+                    MoreItem::Action(Action::EditHeaders),
+                    MoreItem::EditTaskProxy,
+                ]),
+                Act::Do(Action::Resume, Rank::Primary),
+            ]
+        );
+        // 即使不能设代理，非鉴权失败的请求头操作也留在「更多」而非展回底栏
+        a.plugin_multiplex = true;
+        assert_eq!(
+            planned(&pending_404, &a),
+            [
+                DISCARD,
+                Act::More(vec![MoreItem::Action(Action::EditHeaders)]),
+                Act::Do(Action::Resume, Rank::Primary),
+            ]
+        );
+        // 403 鉴权失败仍将粘贴 curl 与改请求头排在前列
+        let forbidden = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Status(403),
+                message: "HTTP 状态 403".into(),
+            }),
+            false,
+            None,
+        );
+        assert_eq!(
+            planned(&forbidden, &a),
+            [
+                DISCARD,
+                Act::Do(Action::Resume, Rank::Minor),
+                Act::Do(Action::EditHeaders, Rank::Secondary),
+                Act::Do(Action::PasteCurl, Rank::Primary),
+            ]
+        );
+        // 不可恢复失败不给重试，请求头留在「更多」
+        let unrecoverable = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Unrecoverable,
+                message: "bad".into(),
+            }),
+            false,
+            None,
+        );
+        assert_eq!(
+            planned(&unrecoverable, &a),
+            [
+                Act::Do(Action::Discard, Rank::Primary),
+                Act::More(vec![MoreItem::Action(Action::EditHeaders)]),
+            ]
+        );
+    }
+
+    #[test]
     fn missing_outputs_offer_recovery_instead_of_playback() {
         let mut done = row(Status::Done, false, None);
         let a = around();
         assert_eq!(planned(&done, &a), [Act::Do(Action::Forget, Rank::Minor)]);
         done.present = Some(Present {
             playable: false,
+            playable_path: None,
             issue: None,
             shown: None,
         });
@@ -573,5 +686,21 @@ mod tests {
                 Act::RelaunchForDiskAccess { primary: true },
             ]
         );
+    }
+
+    #[test]
+    fn unresumable_webview2_missing_task_still_offers_download_button() {
+        let mut failed = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Network,
+                message: crate::pages::engine::webview2_missing_message(),
+            }),
+            false,
+            None,
+        );
+        failed.task.work_dir = None;
+        let acts = planned(&failed, &around());
+        assert_eq!(acts.first(), Some(&Act::Do(Action::Forget, Rank::Minor)));
+        assert_eq!(acts.last(), Some(&Act::DownloadWebView2));
     }
 }

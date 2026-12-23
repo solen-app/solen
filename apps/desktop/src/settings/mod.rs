@@ -559,7 +559,7 @@ impl Render for SettingsView {
             .flex()
             .items_center()
             .justify_between()
-            .pb(px(20.))
+            .pb(px(if single { 14. } else { 20. }))
             .child(title(self.section.label()))
             .child(
                 div()
@@ -579,7 +579,7 @@ impl Render for SettingsView {
             .min_h_0()
             .flex()
             .flex_col()
-            .pt(px(20.))
+            .pt(px(if single { 12. } else { 20. }))
             .pl(px(if single { SIDE } else { NAV_GAP }))
             .child(head.mr(px(SIDE)))
             .child(
@@ -588,13 +588,14 @@ impl Render for SettingsView {
                     .flex_1()
                     .min_h_0()
                     .pr(px(SIDE))
-                    .pb(px(24.))
+                    .pb(px(48.))
                     .children(rows.into_iter().enumerate().map(|(index, row)| {
                         let styled = row.max_w(px(MAX_WIDTH));
                         if self.section == Section::Browser && index == 0 {
                             styled
                         } else {
-                            styled.border_t_1().border_color(theme::rule())
+                            let styled = styled.border_t_1().border_color(theme::rule());
+                            if single { styled.py(px(18.)) } else { styled }
                         }
                     }))
                     .overflow_y_scrollbar()

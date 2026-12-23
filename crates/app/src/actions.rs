@@ -190,13 +190,10 @@ fn unresumable(task: &Task) -> bool {
     }
 }
 
-/// 输出里有能播放的音视频：HLS 任务写出的 MP4 / MKV、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
+/// 输出里有能播放的音视频：HLS 任务写出的 MP4 / MKV / 本地 HLS 目录、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
 fn playable(task: &Task) -> bool {
     match &task.spec.kind {
-        Kind::Hls(hls) => matches!(
-            hls.output,
-            OutputSpec::Mp4(_) | OutputSpec::Matroska(_) | OutputSpec::Both { .. }
-        ),
+        Kind::Hls(_) => true,
         Kind::Web(web) => {
             web.video
                 .as_ref()
@@ -334,17 +331,11 @@ fn stopped_plan(
     if live_over {
         add(Action::WriteRecorded);
     }
-    if !mp4
-        && (failure.is_none_or(FailureKind::retry_helps)
-            || matches!(
-                failure,
-                Some(
-                    FailureKind::NothingToWrite
-                        | FailureKind::Status(403)
-                        | FailureKind::Certificate
-                )
-            ))
-    {
+    let manual_retry = matches!(
+        failure,
+        Some(FailureKind::NothingToWrite | FailureKind::Certificate)
+    ) || matches!(failure, Some(FailureKind::Status(_)) if !live_over);
+    if !mp4 && (failure.is_none_or(FailureKind::retry_helps) || manual_retry) {
         add(rerun);
     }
     if live && !mp4 && failure != Some(FailureKind::NothingToWrite) {
@@ -400,7 +391,7 @@ mod tests {
     fn the_first_action_fits_the_failure() {
         // 暂停的点播：继续，旁边能改请求头
         assert_eq!(actions(None, false, false), [Resume, EditHeaders]);
-        // 403：先粘贴 curl，其次手动改请求头，保存后重试
+        // 403 / 401：先粘贴 curl，其次手动改请求头，保存后重试
         let forbidden = stopped_plan(
             Some(FailureKind::Status(403)),
             false,
@@ -410,6 +401,24 @@ mod tests {
         );
         assert_eq!(forbidden.actions, [PasteCurl, EditHeaders, Resume]);
         assert!(forbidden.resume_after_headers);
+        let unauthorized = stopped_plan(
+            Some(FailureKind::Status(401)),
+            false,
+            false,
+            true,
+            Instead::MatroskaAndHls,
+        );
+        assert_eq!(unauthorized.actions, [PasteCurl, EditHeaders, Resume]);
+        assert!(unauthorized.resume_after_headers);
+        // 404 / 410 点播：支持手动重试（自动重试策略 retry_helps 仍为 false）
+        assert_eq!(
+            actions(Some(FailureKind::Status(404)), false, false),
+            [Resume, EditHeaders]
+        );
+        assert_eq!(
+            actions(Some(FailureKind::Status(410)), false, false),
+            [Resume, EditHeaders]
+        );
         // 放不进 MP4：先改存 MKV，次选本地 HLS，此前写出、重试都会同样失败
         let mp4 = stopped_plan(
             Some(FailureKind::Mp4Unsupported),
@@ -588,9 +597,24 @@ mod tests {
         let mut bare = hls(Status::Paused);
         bare.work_dir = None;
         assert_eq!(of(&bare, false, false), [Forget]);
-        // 完成：有视频的先播放
+        // 完成：有视频的先播放（含输出为本地 HLS 目录的完成任务）
         assert_eq!(
             of(&hls(Status::Done), false, false),
+            [Play, Reveal, Forget, DeleteFiles]
+        );
+        let local_hls = task(
+            Kind::Hls(HlsSpec {
+                preference: StoredPreference::try_from(&Preference::default()).unwrap(),
+                output: OutputSpec::Hls("/m/talk".into()),
+                live: false,
+                audio_only: false,
+                subtitles: SubtitleDelivery::default(),
+            }),
+            "https://a.example/talk.m3u8",
+            Status::Done,
+        );
+        assert_eq!(
+            of(&local_hls, false, false),
             [Play, Reveal, Forget, DeleteFiles]
         );
         assert_eq!(of(&hls(Status::DiscardUnfinished), false, false), [Discard]);
@@ -656,6 +680,10 @@ mod tests {
         assert_eq!(
             of(&failed(FailureKind::Status(403)), false, false),
             [PasteCurl, EditHeaders, Resume, Discard]
+        );
+        assert_eq!(
+            of(&failed(FailureKind::Status(404)), false, false),
+            [Resume, EditHeaders, Discard]
         );
         assert_eq!(
             of(&failed(FailureKind::Unsupported), false, false),

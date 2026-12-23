@@ -443,7 +443,7 @@ pub(crate) fn magnet_fallback_url(info_hash: &str, title: &str) -> Option<String
     Some(format!("magnet:?xt=urn:btih:{info_hash}&dn={encoded}"))
 }
 
-fn strip_url_userinfo(url: &Url) -> String {
+pub(crate) fn strip_url_userinfo(url: &Url) -> String {
     if url.username().is_empty() && url.password().is_none() {
         return url.as_str().to_owned();
     }

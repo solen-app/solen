@@ -146,6 +146,7 @@ pub struct Pages {
     /// 在屏幕上的网页：同时最多一个
     on_screen: Option<u64>,
     data_dir: Option<PathBuf>,
+    tasks: Entity<Tasks>,
     _relay: Subscription,
     _commands: Task<()>,
 }
@@ -182,6 +183,7 @@ impl Pages {
             tabs: Vec::new(),
             on_screen: None,
             data_dir: host.data_dir.clone(),
+            tasks: tasks.clone(),
             _relay: relay,
             _commands: receiving,
         }
@@ -208,13 +210,20 @@ impl Pages {
         let data_dir = self.data_dir.clone();
         let built = WebRoute::get(cx)
             .update(cx, |route, _| route.acquire(&proxy))
+            .map_err(engine::BuildError::Other)
             .and_then(|lease| {
                 let built = engine::build(data_dir, &url, &lease.proxy, window, cx)?;
                 Ok((lease, built))
             });
         let (lease, built) = match built {
             Ok(built) => built,
-            Err(reason) => {
+            Err(engine::BuildError::RuntimeMissing) => {
+                self.tasks
+                    .update(cx, |tasks, cx| tasks.tell_webview2_missing(cx));
+                reports.send(PageEvent::Unbuilt(engine::webview2_missing_message()));
+                return;
+            }
+            Err(engine::BuildError::Other(reason)) => {
                 reports.send(PageEvent::Unbuilt(reason));
                 return;
             }

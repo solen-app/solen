@@ -48,11 +48,15 @@ pub enum BatchSource {
     TextFile { name: String },
     /// 来自选择或拖入的多个种子文件
     Torrents,
-    /// 来自插件浏览列表（预留供 10b 使用）
+    /// 来自插件浏览列表或单链接解析返回的合集条目
     Plugin {
         plugin_id: String,
         source_name: String,
         account_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_browser: Option<crate::BrowserKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_page: Option<String>,
     },
     /// 来自浏览器扩展本页媒体或选区批量提交
     Extension {
@@ -457,6 +461,8 @@ pub struct Batch {
     pub preferences: BatchPreferences,
     /// 记录当前批次在预览期被用户显式修改过的偏好字段（用于「本批次选择 > 已保存规则」优先级判定）
     pub explicit_prefs: crate::BatchPreferenceMask,
+    /// 批次级连接方式（从单任务转入批量预览时继承单任务 `proxy`，空则跟随应用全局代理）
+    pub proxy: crate::TaskProxy,
     /// 导入时的原始总条数（含已被合并进 `merged_lines` 的批内重复行）
     pub original_count: usize,
     pub created_at: i64,
@@ -497,6 +503,8 @@ pub struct BatchDraft {
     pub auto_categorize: bool,
     /// 是否来自私密/无痕窗口：为真时敏感请求头（Cookie / Authorization 等）仅驻留内存，严禁写入 SQLite、事件或日志
     pub incognito: bool,
+    /// 批次级连接方式（默认为跟随全局设置；单任务转入批量预览时继承原单任务代理）
+    pub proxy: crate::TaskProxy,
     pub created_at: i64,
 }
 
@@ -1583,6 +1591,7 @@ mod tests {
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
             explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 2,
             created_at: 1,
             started_at: None,
@@ -1768,6 +1777,7 @@ mod tests {
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
             explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 3,
             created_at: 1,
             started_at: None,
@@ -1852,6 +1862,7 @@ mod tests {
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
             explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 1,
             created_at: 1,
             started_at: None,
@@ -1909,6 +1920,7 @@ mod tests {
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
             explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 2,
             created_at: 1,
             started_at: None,
@@ -1993,6 +2005,7 @@ mod tests {
             phase: BatchPhase::Previewing,
             preferences: sample_prefs(),
             explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 1,
             created_at: 1,
             started_at: None,
@@ -2079,10 +2092,13 @@ mod tests {
                 plugin_id: "hub".to_owned(),
                 source_name: "Hub".to_owned(),
                 account_id: Some("acc-2".to_owned()),
+                source_browser: None,
+                source_page: None,
             },
             phase: BatchPhase::Previewing,
             preferences: prefs,
             explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 2,
             created_at: 10,
             started_at: None,
@@ -2136,6 +2152,8 @@ mod tests {
             plugin_id: "hub".to_owned(),
             source_name: "Hub".to_owned(),
             account_id: Some("acc-1".to_owned()),
+            source_browser: None,
+            source_page: None,
         };
         reconcile_preview_batch_with_ephemeral(
             &mut batch_other_acc,
@@ -2162,10 +2180,13 @@ mod tests {
                 plugin_id: "plugin-a".to_owned(),
                 source_name: "Plugin A".to_owned(),
                 account_id: Some("acc-a".to_owned()),
+                source_browser: None,
+                source_page: None,
             },
             phase: BatchPhase::Previewing,
             preferences: batch_other_acc.preferences.clone(),
             explicit_prefs: crate::BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 1,
             created_at: 11,
             started_at: None,

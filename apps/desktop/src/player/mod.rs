@@ -8,6 +8,7 @@ pub mod locate;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,9 @@ use serde_json::json;
 use solen_app::{Language, StreamPlayerMode, TaskId, Theme};
 use tokio::sync::mpsc;
 
-use self::ipc::{MpvEvent, RawCommand, SessionFiles, encode_command, encode_observe};
+use self::ipc::{
+    MpvEvent, RawCommand, SessionFiles, StartupFailure, StderrTail, encode_command, encode_observe,
+};
 use self::locate::{ExternalPlayer, detect_external_player, launch_external, locate_builtin};
 
 /// 嵌入编译器的 Solen 双主题无边框播放器皮肤脚本。
@@ -63,10 +66,58 @@ struct ActiveSession {
     generation: u64,
     snapshot: PlayerSnapshot,
     child: Arc<Mutex<Child>>,
+    ipc_connected: Arc<AtomicBool>,
     files: SessionFiles,
     cmd_tx: mpsc::UnboundedSender<RawCommand>,
     ipc_thread: Option<std::thread::JoinHandle<()>>,
     _event_pump: GpuiTask<()>,
+}
+
+/// 内置播放器最近一次启动失败的上下文记录（供主舞台与通知条渲染三语诊断及系统播放器回退）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerStartupFailure {
+    pub seq: u64,
+    pub task_id: TaskId,
+    pub failure: StartupFailure,
+    /// 启动失败发生时探测缓存的首个可用外部播放器（避免 `render` 热路径每帧同步遍历 `PATH`）
+    pub fallback_external: Option<ExternalPlayer>,
+}
+
+/// 将内置播放器启动失败格式化为面向用户的三语说明（保留退出码/信号与截断后的干净 stderr）。
+pub fn format_startup_failure(failure: &StartupFailure, language: Language) -> String {
+    let reason = if let Some(sig) = failure.signal {
+        match language {
+            Language::Hans => format!("内置播放器意外中止（信号 {sig}）"),
+            Language::Hant => format!("內建播放器意外中止（訊號 {sig}）"),
+            Language::English => format!("Built-in player terminated unexpectedly (signal {sig})"),
+        }
+    } else if let Some(code) = failure.exit_code {
+        match language {
+            Language::Hans => format!("内置播放器启动后退出（退出码 {code}）"),
+            Language::Hant => format!("內建播放器啟動後結束（結束碼 {code}）"),
+            Language::English => {
+                format!("Built-in player exited during startup (exit code {code})")
+            }
+        }
+    } else if failure.timed_out {
+        match language {
+            Language::Hans => "内置播放器启动超时，未建立播放连接".to_owned(),
+            Language::Hant => "內建播放器啟動逾時，未建立播放連線".to_owned(),
+            Language::English => "Built-in player timed out before playback was ready".to_owned(),
+        }
+    } else {
+        match language {
+            Language::Hans => "内置播放器未能正常启动".to_owned(),
+            Language::Hant => "內建播放器未能正常啟動".to_owned(),
+            Language::English => "Built-in player could not start".to_owned(),
+        }
+    };
+    let tail = failure.stderr_tail.trim();
+    if tail.is_empty() {
+        reason
+    } else {
+        format!("{reason} · {tail}")
+    }
 }
 
 /// 应用级内置播放器实体（由 `MainWindow` 持有到应用退出）。
@@ -74,6 +125,9 @@ pub struct Player {
     runtime_base: PathBuf,
     next_gen: u64,
     active: Option<ActiveSession>,
+    reapers: Vec<std::thread::JoinHandle<()>>,
+    last_failure: Option<PlayerStartupFailure>,
+    next_failure_seq: u64,
     last_theme: Theme,
     last_language: Language,
 }
@@ -84,14 +138,41 @@ impl Player {
             runtime_base: data_dir.join("player-run"),
             next_gen: 1,
             active: None,
+            reapers: Vec::new(),
+            last_failure: None,
+            next_failure_seq: 1,
             last_theme: theme,
             last_language: language,
+        }
+    }
+
+    fn retire_session(&mut self, session: ActiveSession) {
+        self.reapers.retain(|h| !h.is_finished());
+        if let Some(handle) = terminate_in_background(session) {
+            self.reapers.push(handle);
         }
     }
 
     /// 当前活跃的内置播放状态（未播放时为 `None`）。
     pub fn snapshot(&self) -> Option<&PlayerSnapshot> {
         self.active.as_ref().map(|s| &s.snapshot)
+    }
+
+    /// 最近一次尚未关闭的内置播放器启动失败记录。
+    pub fn startup_failure(&self) -> Option<&PlayerStartupFailure> {
+        self.last_failure.as_ref()
+    }
+
+    /// 指定任务最近一次尚未关闭的内置播放器启动失败记录。
+    pub fn startup_failure_for(&self, task_id: TaskId) -> Option<&PlayerStartupFailure> {
+        self.last_failure.as_ref().filter(|f| f.task_id == task_id)
+    }
+
+    /// 清除最近一次内置播放器启动失败提示。
+    pub fn clear_startup_failure(&mut self, cx: &mut Context<Self>) {
+        if self.last_failure.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// 当前是否正在播放指定任务。
@@ -123,6 +204,7 @@ impl Player {
         } = req;
         self.last_theme = theme;
         self.last_language = language;
+        self.last_failure = None;
 
         if let Some(external) = override_external {
             launch_external(&external, &stream_url)?;
@@ -158,7 +240,7 @@ impl Player {
                 }
                 // IPC 通道已断但断连事件尚未消费：清理旧会话并重新拉起播放窗
                 if let Some(stale) = self.active.take() {
-                    terminate_and_clean(stale);
+                    self.retire_session(stale);
                 }
             } else {
                 // 无缝切流：复用已打开的窗口并通过私有 IPC 替换流地址与标题；通道已断时自动重建
@@ -192,7 +274,7 @@ impl Player {
                     return Ok(None);
                 }
                 if let Some(stale) = self.active.take() {
-                    terminate_and_clean(stale);
+                    self.retire_session(stale);
                 }
             }
         }
@@ -319,10 +401,10 @@ impl Player {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| {
                 files.cleanup();
@@ -332,6 +414,7 @@ impl Player {
                     "Could not start the built-in player. {error}"
                 )
             })?;
+        let stderr_tail = StderrTail::spawn(child.stderr.take());
 
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
@@ -354,6 +437,8 @@ impl Player {
 
         let child_arc = Arc::new(Mutex::new(child));
         let child_for_ipc = child_arc.clone();
+        let ipc_connected = Arc::new(AtomicBool::new(false));
+        let connected_for_ipc = ipc_connected.clone();
         let endpoint = files.ipc_endpoint.clone();
         let ipc_thread = match std::thread::Builder::new()
             .name("solen-player-ipc".to_owned())
@@ -362,13 +447,20 @@ impl Player {
                     .enable_all()
                     .build()
                 else {
-                    let _ = event_tx.send(MpvEvent::Disconnected);
+                    let _ = event_tx.send(MpvEvent::StartupFailed(StartupFailure {
+                        exit_code: None,
+                        signal: None,
+                        timed_out: false,
+                        stderr_tail: String::new(),
+                    }));
                     return;
                 };
                 rt.block_on(ipc::run_ipc_session(
                     endpoint,
                     initial_commands,
                     child_for_ipc,
+                    stderr_tail,
+                    connected_for_ipc,
                     cmd_rx,
                     event_tx,
                 ));
@@ -415,6 +507,7 @@ impl Player {
                 speed: 1.0,
             },
             child: child_arc,
+            ipc_connected,
             files,
             cmd_tx,
             ipc_thread: Some(ipc_thread),
@@ -444,10 +537,26 @@ impl Player {
                     active.snapshot.buffering = false;
                 }
             }
-            MpvEvent::Disconnected => {
+            MpvEvent::Closed => {
                 if let Some(session) = self.active.take() {
-                    terminate_and_clean(session);
+                    self.retire_session(session);
                 }
+                cx.notify();
+                return false;
+            }
+            MpvEvent::StartupFailed(failure) => {
+                let task_id = active.snapshot.task_id;
+                if let Some(session) = self.active.take() {
+                    self.retire_session(session);
+                }
+                let seq = self.next_failure_seq;
+                self.next_failure_seq = self.next_failure_seq.wrapping_add(1);
+                self.last_failure = Some(PlayerStartupFailure {
+                    seq,
+                    task_id,
+                    failure,
+                    fallback_external: detect_external_player(),
+                });
                 cx.notify();
                 return false;
             }
@@ -466,7 +575,7 @@ impl Player {
                 .is_some()
         });
         if exited && let Some(session) = self.active.take() {
-            terminate_and_clean(session);
+            self.retire_session(session);
             cx.notify();
         }
     }
@@ -534,7 +643,7 @@ impl Player {
     /// 主动停止播放并关闭播放窗。
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.active.take() {
-            terminate_and_clean(session);
+            self.retire_session(session);
             cx.notify();
         }
     }
@@ -564,10 +673,13 @@ impl Player {
         }
     }
 
-    /// 应用退出时同步优雅关闭播放窗并回收子进程（零残留）。
+    /// 应用退出时同步优雅关闭播放窗并回收全部后台回收线程（零残留）。
     pub fn shutdown_blocking(&mut self) {
         if let Some(session) = self.active.take() {
             terminate_and_clean(session);
+        }
+        for handle in self.reapers.drain(..) {
+            let _ = handle.join();
         }
     }
 }
@@ -578,23 +690,52 @@ impl Drop for Player {
     }
 }
 
+fn terminate_in_background(session: ActiveSession) -> Option<std::thread::JoinHandle<()>> {
+    struct FallbackGuard(Option<ActiveSession>);
+    impl Drop for FallbackGuard {
+        fn drop(&mut self) {
+            if let Some(session) = self.0.take() {
+                terminate_and_clean(session);
+            }
+        }
+    }
+
+    let mut guard = FallbackGuard(Some(session));
+    // 交互期关闭放到后台线程执行，避免 `kill/wait/join` 或优雅退出等待阻塞 GPUI 主线程；
+    // 若系统线程创建失败，由 `FallbackGuard::drop` 同步兜底回收子进程与临时目录。
+    std::thread::Builder::new()
+        .name("solen-player-reap".to_owned())
+        .spawn(move || {
+            if let Some(session) = guard.0.take() {
+                terminate_and_clean(session);
+            }
+        })
+        .ok()
+}
+
 fn terminate_and_clean(mut session: ActiveSession) {
+    let graceful = session.ipc_connected.load(Ordering::Acquire);
     let _ = session.cmd_tx.send(encode_command(json!(["quit"])));
     drop(session.cmd_tx);
     if let Ok(mut child) = session.child.lock() {
-        let deadline = Instant::now() + GRACEFUL_QUIT_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+        if graceful {
+            let deadline = Instant::now() + GRACEFUL_QUIT_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
                 }
             }
+        } else if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
     if let Some(handle) = session.ipc_thread.take() {

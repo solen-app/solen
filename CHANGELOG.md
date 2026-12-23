@@ -5,6 +5,24 @@
 
 ## [Unreleased]
 
+## [0.7.11] - 2026-12-24
+
+三端实测硬伤修复与跨平台交互精修版本：彻底修复 macOS 正式签名安装包点击内置播放时静默退出的问题并开放已完成本地 HLS 目录的内置播放；单任务粘贴 GitHub 仓库、Hugging Face 模型页等合集链接时直接展开批量文件选择预览；修复 Windows 后台 Toast 通知送达异常、补齐 Edge WebView2 Runtime 缺失三语安装引导并清理双层中英拼接报错；同时为 404 等 HTTP 失败页补齐直接「重试」主操作，过滤插件支持站点中的内部虚拟域名，并完成重名提示、窄窗设置、清晰度列表滚动边缘与完成页文案等多项跨平台界面细节精修。
+
+### 修复
+
+- **macOS 签名包内置播放器修复与本地 HLS 目录播放**（[#124](https://github.com/solen-app/solen/issues/124)、[#129](https://github.com/solen-app/solen/pull/129)）：
+  - 为内置播放内核挂载 Hardened Runtime JIT 授权（`mpv.entitlements`），并在打包签名流程增设签后真实运行冒烟校验，彻底修复正式签名 `.dmg` 点击内置播放静默退出的问题。
+  - 新增播放器异常早退时的明确原因提示与回退系统播放器引导，应用退出时安全回收后台播放器进程；支持对已完成的本地 HLS 目录直接唤起内置播放。
+- **单任务粘贴仓库、模型与合集链接直转批量预览**（[#126](https://github.com/solen-app/solen/issues/126)、[#128](https://github.com/solen-app/solen/pull/128)）：
+  - 修复在主界面粘贴 GitHub 仓库主页、Hugging Face 模型页等返回多条目（`Entries`）的链接时误跳内置网页找视频的问题，现按安全归属规则自动无缝展开进入批量文件选择预览。
+- **Windows 后台通知送达修复、WebView2 缺失引导与国际化错误清理**（[#124](https://github.com/solen-app/solen/issues/124)、[#129](https://github.com/solen-app/solen/pull/129)）：
+  - 统一 Windows 系统通知 `AppUserModelID` 为 `io.github.solen-app.solen`（含便携版 `HKCU` 注册兜底），修复后台 Toast 通知被系统静默丢弃的问题。
+  - 结构化识别 Windows 缺少 Edge WebView2 Runtime 场景并提供三语说明与官方安装引导，消除英文与繁体中文界面下的双层中英拼接报错。
+- **404 失败页手动重试与跨平台界面细节精修**（[#125](https://github.com/solen-app/solen/issues/125)、[#127](https://github.com/solen-app/solen/pull/127)）：
+  - 为 404 等 HTTP 失败页补齐直接「重试」主操作，并将非鉴权失败场景下的「添加请求头」收归至「更多」菜单。
+  - 过滤插件「支持站点」展示中的 `*.solen.invalid` 内部虚拟域名；修复确认页重名提示路径水平截断与 `~/` 格式混用，优化窄窗设置留白、清晰度列表滚动边缘、完成页「下载耗时」文案与空状态按钮对比度。
+
 ## [0.7.10] - 2026-12-23
 
 零轮询实时推送更新与后台静默预就绪、macOS 内置官方 Safari Web Extension、全平台与跨架构原生分发矩阵补齐、高对比度键盘焦点环、任务重新下载与复制下载链接，以及 Windows 10 便携版启动稳定性与原生错误诊断加固版本：前台接入休眠 WebSocket 广播实现发版秒级感知，支持官网边缘加速、内置离线 `minisign` 验签与空闲后台静默预就绪；macOS 正式签名公证安装包随包集成官方 Safari 扩展（`.appex`）；补齐 Windows ARM64、Linux ARM64、Linux `.rpm` 与 Flatpak 全矩阵原生分发，并全面升级双主题高对比度键盘焦点环；新增单条与多选批量「重新下载」（含成品文件丢失一键重下）与「复制下载链接」，并修复 Windows 10 便携版启动闪退、旧系统 DLL 兼容与静默崩溃盲区。

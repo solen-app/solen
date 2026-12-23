@@ -69,8 +69,11 @@ pub enum TasksEvent {
     BrowserChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
     BrowserUi(crate::native_messaging::BrowserUiAction),
-    /// 新建了预览态批次
-    BatchCreated(solen_app::BatchId),
+    /// 新建了预览态批次；若由单任务解析返回 `Entries` 转化而来，附带被替换的原占位 `TaskId`
+    BatchCreated {
+        id: solen_app::BatchId,
+        replaced_task: Option<TaskId>,
+    },
 }
 
 /// 任务此刻合起来的样子。
@@ -94,6 +97,10 @@ pub struct Activity {
 pub enum NoticeAction {
     /// 打开「设置 · 下载」以修改默认保存目录
     OpenDownloadSettings,
+    /// 打开「设置 · 下载」以切换默认播放器
+    OpenPlayerSettings,
+    /// 使用系统浏览器打开微软官方 WebView2 Runtime 下载页
+    OpenWebView2Download,
 }
 
 /// 提示正文：面向固定文本的通用提示，以及随界面语言即时刷新正文的结构化提示。
@@ -110,6 +117,10 @@ pub enum NoticeContent {
     },
     /// 全库首单无歧义自动开始后的默认目录提示
     FirstAutoStartFolder(PathBuf),
+    /// Windows 缺少 Microsoft Edge WebView2 运行时
+    WebView2Missing,
+    /// 内置播放器在建立 IPC 前启动失败
+    PlayerStartupFailed(crate::player::ipc::StartupFailure),
 }
 
 /// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西，或首单默认目录非阻塞提示）。
@@ -151,10 +162,53 @@ impl Notice {
             },
             NoticeContent::FirstAutoStartFolder(folder) => {
                 let shown = crate::format::path(folder, home);
+                let home_fallback = home.is_some_and(|h| h == folder.as_path());
+                if home_fallback {
+                    match language {
+                        Language::Hans => format!(
+                            "未检测到系统的「下载」目录，首个任务已默认保存至主目录 {shown}，可随时更改"
+                        ),
+                        Language::Hant => format!(
+                            "未偵測到系統的「下載」目錄，首個任務已預設儲存至主目錄 {shown}，可隨時更改"
+                        ),
+                        Language::English => format!(
+                            "No Downloads folder detected. First download is saving to your home folder {shown}. You can change it anytime."
+                        ),
+                    }
+                } else {
+                    match language {
+                        Language::Hans => format!("首个任务已开始下载，默认保存至 {shown}"),
+                        Language::Hant => format!("首個任務已開始下載，預設儲存至 {shown}"),
+                        Language::English => format!("First download started · Saving to {shown}"),
+                    }
+                }
+            }
+            NoticeContent::WebView2Missing => match language {
+                Language::Hans => {
+                    "当前系统未安装 Microsoft Edge WebView2 运行时，无法打开内置网页。请安装常青版运行库后重试。"
+                }
+                Language::Hant => {
+                    "目前系統未安裝 Microsoft Edge WebView2 執行階段，無法開啟內建網頁。請安裝常青版執行階段後重試。"
+                }
+                Language::English => {
+                    "Microsoft Edge WebView2 Runtime is not installed, so the built-in browser cannot open. Install the Evergreen Runtime and try again."
+                }
+            }
+            .to_owned(),
+            NoticeContent::PlayerStartupFailed(failure) => {
+                let detail = crate::player::format_startup_failure(failure, language);
                 match language {
-                    Language::Hans => format!("首个任务已开始下载，默认保存至 {shown}"),
-                    Language::Hant => format!("首個任務已開始下載，預設儲存至 {shown}"),
-                    Language::English => format!("First download started · Saving to {shown}"),
+                    Language::Hans => {
+                        format!("{detail}。可在「设置 → 下载」切换为外部或系统播放器。")
+                    }
+                    Language::Hant => {
+                        format!("{detail}。可在「設定 → 下載」切換為外部或系統播放器。")
+                    }
+                    Language::English => {
+                        format!(
+                            "{detail}. You can switch to an external or system player in Settings → Download."
+                        )
+                    }
                 }
             }
         }
@@ -172,6 +226,8 @@ pub struct Tasks {
     rate_at: Instant,
     /// 全部批次（含预览中与已开始）
     batches: Vec<solen_app::Batch>,
+    /// 单任务解析返回 `Entries` 原子展开为预览批次后的映射（用于极快解析时把延迟到达的单任务选中平滑重定向至新批次）
+    expanded_batches: std::collections::HashMap<TaskId, solen_app::BatchId>,
     /// 下一个进入新状态的行的 [`Row::since`]
     next_since: u64,
     /// 缓存的设置（随 `Event::SettingsChanged` 更新）
@@ -327,6 +383,7 @@ impl Tasks {
             rate_at: now,
             rows,
             batches,
+            expanded_batches: std::collections::HashMap::new(),
             settings,
             folder,
             data_dir: data_dir.root,
@@ -671,14 +728,24 @@ impl Tasks {
                 };
                 self.add_notice(text);
             }
-            Event::BatchAdded { batch } => {
+            Event::BatchAdded {
+                batch,
+                replaced_task,
+            } => {
                 self.first_auto_start_hint_armed = false;
                 let id = batch.id;
                 let previewing = batch.phase == solen_app::BatchPhase::Previewing;
+                if let Some(tid) = replaced_task {
+                    if self.expanded_batches.len() >= 64 {
+                        self.expanded_batches
+                            .retain(|_, bid| self.batches.iter().any(|b| b.id == *bid));
+                    }
+                    self.expanded_batches.insert(tid, id);
+                }
                 if !self.batches.iter().any(|b| b.id == id) {
                     self.batches.push(*batch);
                     if previewing {
-                        cx.emit(TasksEvent::BatchCreated(id));
+                        cx.emit(TasksEvent::BatchCreated { id, replaced_task });
                     }
                 }
             }
@@ -691,6 +758,7 @@ impl Tasks {
             }
             Event::BatchRemoved { id } => {
                 self.batches.retain(|b| b.id != id);
+                self.expanded_batches.retain(|_, bid| *bid != id);
             }
             Event::SourceReplaced { id } => {
                 if let Some(row) = self.row_mut(id) {
@@ -1169,6 +1237,11 @@ impl Tasks {
         self.batches.iter().find(|b| b.id == id)
     }
 
+    pub fn expanded_batch(&self, id: TaskId) -> Option<solen_app::BatchId> {
+        let bid = *self.expanded_batches.get(&id)?;
+        self.batch(bid).map(|_| bid)
+    }
+
     pub fn row(&self, id: TaskId) -> Option<&Row> {
         self.rows.iter().find(|row| row.task.id == id)
     }
@@ -1556,6 +1629,37 @@ impl Tasks {
         cx.notify();
     }
 
+    /// 报告 Windows 缺少 Microsoft Edge WebView2 运行时，提供一键前往微软官方下载页的引导（同类型已存在时不重复追加）。
+    pub fn tell_webview2_missing(&mut self, cx: &mut Context<Self>) {
+        if self
+            .notices
+            .iter()
+            .any(|n| matches!(n.content, NoticeContent::WebView2Missing))
+        {
+            return;
+        }
+        self.add_notice_content(
+            NoticeContent::WebView2Missing,
+            Some(NoticeAction::OpenWebView2Download),
+        );
+        cx.notify();
+    }
+
+    /// 报告内置播放器在建立 IPC 前崩溃或超时（用户切离任务舞台时仍可见，支持一键前往下载设置切换播放器）。
+    pub fn tell_player_startup_failed(
+        &mut self,
+        failure: crate::player::ipc::StartupFailure,
+        cx: &mut Context<Self>,
+    ) {
+        self.notices
+            .retain(|n| !matches!(n.content, NoticeContent::PlayerStartupFailed(_)));
+        self.add_notice_content(
+            NoticeContent::PlayerStartupFailed(failure),
+            Some(NoticeAction::OpenPlayerSettings),
+        );
+        cx.notify();
+    }
+
     /// 加一条提示；调用方随后通知窗口重画。
     fn add_notice(&mut self, text: String) {
         self.add_notice_content(NoticeContent::Plain(text), None);
@@ -1676,6 +1780,44 @@ mod notice_tests {
             assert!(
                 text.contains(expected_fragment),
                 "{lang:?} 下软件渲染提示文案不符：{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_auto_start_folder_notice_explains_home_fallback() {
+        let home = PathBuf::from("/home/ubuntu");
+        let downloads = home.join("Downloads");
+        let normal = Notice {
+            id: 2,
+            content: NoticeContent::FirstAutoStartFolder(downloads),
+            action: Some(NoticeAction::OpenDownloadSettings),
+        };
+        assert!(
+            normal
+                .display_text_for(solen_app::Language::Hans, Some(&home))
+                .contains("默认保存至")
+        );
+        assert!(
+            !normal
+                .display_text_for(solen_app::Language::English, Some(&home))
+                .contains("No Downloads folder")
+        );
+
+        let fallback = Notice {
+            id: 3,
+            content: NoticeContent::FirstAutoStartFolder(home.clone()),
+            action: Some(NoticeAction::OpenDownloadSettings),
+        };
+        for (lang, expected) in [
+            (solen_app::Language::Hans, "未检测到系统的「下载」目录"),
+            (solen_app::Language::Hant, "未偵測到系統的「下載」目錄"),
+            (solen_app::Language::English, "No Downloads folder detected"),
+        ] {
+            let text = fallback.display_text_for(lang, Some(&home));
+            assert!(
+                text.contains(expected) && text.contains("/home/ubuntu"),
+                "{lang:?} 下主目录回退提示不符：{text}"
             );
         }
     }

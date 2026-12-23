@@ -836,6 +836,7 @@ mod tests {
                 naming_template: String::new(),
             },
             explicit_prefs: BatchPreferenceMask::default(),
+            proxy: crate::TaskProxy::default(),
             original_count: 4,
             created_at: 1,
             started_at: None,

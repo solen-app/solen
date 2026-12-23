@@ -378,21 +378,24 @@ impl Shell {
             )),
             Some(Err(reason)) => div().child(widgets::note(reason.clone(), true)),
             Some(Ok(preview)) => {
-                let mut target = format::path(&preview.path, self.home.as_deref());
+                let mut target =
+                    format::path_keep_filename(&preview.path, self.home.as_deref(), 28);
                 if let Some(other) = &preview.secondary {
                     target.push_str(" · ");
-                    target.push_str(&format::path(other, self.home.as_deref()))
+                    target.push_str(&format::path_keep_filename(other, self.home.as_deref(), 28));
                 }
                 if preview.conflict {
                     match on_duplicate {
-                        solen_app::DuplicatePolicy::AutoNumber => div().child(widgets::note(
-                            tr_format!(
-                                "已有同名文件，开始后将自动保存为 {target}",
-                                "已有同名檔案，開始後將自動儲存為 {target}",
-                                "File exists. Will save as {target}"
-                            ),
-                            false,
-                        )),
+                        solen_app::DuplicatePolicy::AutoNumber => {
+                            div().min_w_0().child(widgets::note(
+                                tr_format!(
+                                    "已有同名文件，开始后将自动保存为 {target}",
+                                    "已有同名檔案，開始後將自動儲存為 {target}",
+                                    "File exists. Will save as {target}"
+                                ),
+                                false,
+                            ))
+                        }
                         solen_app::DuplicatePolicy::Ask => {
                             let msg = tr_format!(
                                 "名称已占用。可在此改名，或继续后选择覆盖、改名或另存为 {target}",
@@ -400,11 +403,12 @@ impl Shell {
                                 "Name in use. Rename here, or continue to overwrite, rename, or save as {target}"
                             );
                             div()
+                                .min_w_0()
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(widgets::note(msg, true))
+                                .flex_col()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(widgets::note(msg, true).w_full())
                                 .when_some(suggested_stem, |line, stem| {
                                     line.child(
                                         Button::new(
@@ -507,7 +511,7 @@ impl Shell {
                 );
                 col.child(widgets::note(warning, true))
             })
-            .child(div().pl(px(92.)).child(info))
+            .child(div().pl(px(92.)).min_w_0().child(info))
             .when_some(d.free.as_ref(), |col, free| {
                 let note = match free {
                     Ok(n) => {
