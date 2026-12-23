@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::browser::is_sensitive_header_name;
 use crate::file::{open_no_follow, read_local_file_state, strong_etag};
+use crate::stream_hls::{HlsStreamSource, handle_hls_request};
 use crate::torrent::Bt;
 use crate::{Error, TaskId};
 
@@ -93,6 +94,7 @@ pub(crate) enum StreamSource {
         accepts_ranges: bool,
         if_range: Option<String>,
     },
+    Hls(HlsStreamSource),
 }
 
 impl StreamSource {
@@ -100,12 +102,13 @@ impl StreamSource {
         match self {
             StreamSource::Torrent { total_bytes, .. }
             | StreamSource::DirectFile { total_bytes, .. } => *total_bytes,
+            StreamSource::Hls(_) => 0,
         }
     }
 
     fn supports_range_seek(&self) -> bool {
         match self {
-            StreamSource::Torrent { .. } => true,
+            StreamSource::Torrent { .. } | StreamSource::Hls(_) => true,
             StreamSource::DirectFile {
                 final_path,
                 total_bytes,
@@ -113,6 +116,10 @@ impl StreamSource {
                 ..
             } => *accepts_ranges || is_complete_regular_file(final_path, *total_bytes),
         }
+    }
+
+    fn is_hls(&self) -> bool {
+        matches!(self, StreamSource::Hls(_))
     }
 }
 
@@ -157,16 +164,41 @@ impl StreamServer {
     ) -> Result<StreamTarget, Error> {
         let port = self.ensure_started()?;
         let safe_name = sanitize_filename(filename);
-        let mime = mime_for_filename(&safe_name).to_owned();
+        let mime = if source.is_hls() {
+            "application/vnd.apple.mpegurl".to_owned()
+        } else {
+            mime_for_filename(&safe_name).to_owned()
+        };
         let total_bytes = source.total_bytes();
         let mut streams = lock(&self.streams);
         let token = if let Some(existing) = streams
             .iter_mut()
             .find(|s| s.task_id == task_id && s.file_index == file_index)
         {
-            existing.mime = mime.clone();
-            existing.source = source;
-            existing.token.clone()
+            if existing.source.is_hls() == source.is_hls() {
+                // 同类 HLS 流复用原令牌与单调起始序号状态，防止刷新期间序号回退
+                let next_source = match (&existing.source, source) {
+                    (StreamSource::Hls(prev), StreamSource::Hls(mut next))
+                        if prev.work_dir == next.work_dir =>
+                    {
+                        next.state = prev.state.clone();
+                        StreamSource::Hls(next)
+                    }
+                    (_, next) => next,
+                };
+                existing.mime = mime.clone();
+                existing.source = next_source;
+                existing.token.clone()
+            } else {
+                // 源形态变化（如动态 HLS 完成后切换为成品 MP4 Range 流）：签发新令牌并取消旧动态连接
+                existing.cancel.cancel();
+                let token = random_token()?;
+                existing.token = token.clone();
+                existing.mime = mime.clone();
+                existing.source = source;
+                existing.cancel = CancellationToken::new();
+                token
+            }
         } else {
             let token = random_token()?;
             streams.push(RegisteredStream {
@@ -276,11 +308,11 @@ impl StreamServer {
                 tokio::select! {
                     () = loop_shutdown.cancelled() => break,
                     accepted = listener.accept() => {
-                        let Ok((socket, _peer)) = accepted else {
+                        let Ok((mut socket, _peer)) = accepted else {
                             break;
                         };
                         let Ok(permit) = permits.clone().try_acquire_owned() else {
-                            let _ = write_simple_response(socket, 503, "Service Unavailable", &[]).await;
+                            let _ = write_simple_response(&mut socket, 503, "Service Unavailable", &[]).await;
                             continue;
                         };
                         let streams = streams.clone();
@@ -354,6 +386,7 @@ pub(crate) fn mime_for_filename(name: &str) -> &'static str {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
+        Some("m3u8") => "application/vnd.apple.mpegurl",
         Some("mp4" | "m4v") => "video/mp4",
         Some("mkv") => "video/x-matroska",
         Some("webm") => "video/webm",
@@ -379,7 +412,7 @@ pub fn is_streamable_media(name: &str) -> bool {
 
 /// 解析 HTTP `Range: bytes=...` 请求头。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParsedRange {
+pub(crate) enum ParsedRange {
     /// 未携带 `Range` 头，返回完整内容 `0..total`
     Full,
     /// 合法字节范围 `[start, end]`（闭区间）
@@ -388,7 +421,7 @@ enum ParsedRange {
     Unsatisfiable,
 }
 
-fn parse_range_header(header: Option<&str>, total: u64) -> ParsedRange {
+pub(crate) fn parse_range_header(header: Option<&str>, total: u64) -> ParsedRange {
     let Some(raw) = header else {
         return ParsedRange::Full;
     };
@@ -490,8 +523,8 @@ async fn read_http_request(socket: &mut TcpStream) -> Option<ParsedRequest> {
     })
 }
 
-async fn write_simple_response(
-    mut socket: TcpStream,
+pub(crate) async fn write_simple_response(
+    socket: &mut TcpStream,
     status: u16,
     reason: &str,
     extra_headers: &[(&str, String)],
@@ -511,7 +544,7 @@ async fn write_simple_response(
 }
 
 /// 等待一小段时间，同时监听全局关闭、令牌吊销或客户端 TCP 对端断开（EOF），任一发生返回 `false`。
-async fn wait_poll_or_disconnect(
+pub(crate) async fn wait_poll_or_disconnect(
     socket: &TcpStream,
     shutdown: &CancellationToken,
     token_cancel: &CancellationToken,
@@ -551,7 +584,7 @@ async fn handle_connection(
         "HEAD" => true,
         _ => {
             return write_simple_response(
-                socket,
+                &mut socket,
                 405,
                 "Method Not Allowed",
                 &[("Allow", "GET, HEAD".to_owned())],
@@ -559,14 +592,16 @@ async fn handle_connection(
             .await;
         }
     };
-    let token = req
-        .path
-        .strip_prefix("/stream/")
-        .and_then(|rest| rest.split('/').next())
-        .filter(|t| !t.is_empty());
-    let Some(token) = token else {
-        return write_simple_response(socket, 404, "Not Found", &[]).await;
+    let Some(after_prefix) = req.path.strip_prefix("/stream/") else {
+        return write_simple_response(&mut socket, 404, "Not Found", &[]).await;
     };
+    let (token, rel_path) = match after_prefix.split_once('/') {
+        Some((t, rest)) => (t, rest),
+        None => (after_prefix, ""),
+    };
+    if token.is_empty() {
+        return write_simple_response(&mut socket, 404, "Not Found", &[]).await;
+    }
     let entry = {
         let guard = lock(&streams);
         guard
@@ -575,12 +610,24 @@ async fn handle_connection(
             .cloned()
     };
     let Some(entry) = entry else {
-        return write_simple_response(socket, 404, "Not Found", &[]).await;
+        return write_simple_response(&mut socket, 404, "Not Found", &[]).await;
     };
+    let range_header = req.headers.get("range").map(String::as_str);
+    if let StreamSource::Hls(hls) = &entry.source {
+        return handle_hls_request(
+            &mut socket,
+            hls,
+            rel_path,
+            range_header,
+            head_only,
+            &shutdown,
+            &entry.cancel,
+        )
+        .await;
+    }
     let total = entry.source.total_bytes();
     let supports_range = entry.source.supports_range_seek();
     let accept_ranges_val = if supports_range { "bytes" } else { "none" };
-    let range_header = req.headers.get("range").map(String::as_str);
     let parsed_range = if supports_range {
         parse_range_header(range_header, total)
     } else {
@@ -606,7 +653,7 @@ async fn handle_connection(
         ),
         ParsedRange::Unsatisfiable => {
             return write_simple_response(
-                socket,
+                &mut socket,
                 416,
                 "Range Not Satisfiable",
                 &[("Content-Range", format!("bytes */{total}"))],
@@ -689,6 +736,7 @@ async fn handle_connection(
             )
             .await
         }
+        StreamSource::Hls(_) => Ok(()),
     }
 }
 
@@ -1116,7 +1164,7 @@ fn is_complete_regular_file(path: &Path, expected_len: u64) -> bool {
         .is_some_and(|m| m.file_type().is_file() && m.len() >= expected_len)
 }
 
-fn read_file_slice(path: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_file_slice(path: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
     let mut file = open_no_follow(path)?;
     if !file.metadata()?.file_type().is_file() {
         return Err(std::io::Error::new(

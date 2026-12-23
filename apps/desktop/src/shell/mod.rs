@@ -204,6 +204,8 @@ pub struct Shell {
     confirm_discard: Option<TaskId>,
     /// 点开了「更多」的任务
     more: Option<TaskId>,
+    /// 点开了底栏「边下边播 / 播放」分体下拉菜单的任务与该刻探测到的本机外部播放器列表
+    play_menu: Option<(TaskId, Vec<crate::player::locate::ExternalPlayer>)>,
     /// 正在改请求头的停着的任务与编辑框
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
     task_proxy: Option<task_proxy::Editor>,
@@ -388,6 +390,7 @@ impl Shell {
             backdrop_timer: None,
             confirm_discard: None,
             more: None,
+            play_menu: None,
             editing_headers: None,
             task_proxy: None,
             diagnosis: None,
@@ -755,6 +758,7 @@ impl Shell {
         self.popover = None;
         self.speed_popover = None;
         self.more = None;
+        self.play_menu = None;
         self.list.update(cx, |list, cx| list.clear_selection(cx));
         self.viewing = single_column(window);
         if focus_input {
@@ -1215,6 +1219,7 @@ impl Shell {
         self.focus_output = None;
         self.confirm_discard = None;
         self.more = None;
+        self.play_menu = None;
         self.editing_headers = None;
         self.diagnosis = None;
         self.folded = None;
@@ -1603,6 +1608,7 @@ impl Shell {
         self.popover = None;
         self.speed_popover = None;
         self.more = None;
+        self.play_menu = None;
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
@@ -1656,6 +1662,7 @@ impl Shell {
         self.popover = None;
         self.speed_popover = None;
         self.more = None;
+        self.play_menu = None;
         if let Some(OpenOverlay {
             kind: Overlay::Plugins(view),
             ..

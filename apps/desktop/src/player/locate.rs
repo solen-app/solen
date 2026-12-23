@@ -134,23 +134,25 @@ fn probe_player_root(root: &Path) -> Option<BuiltinBinary> {
     }
 }
 
-/// 按平台检测已安装的外部播放器（macOS：IINA → VLC → mpv；Windows：PotPlayer → VLC → mpv；Linux：mpv → VLC）。
-pub fn detect_external_player() -> Option<ExternalPlayer> {
+/// 按平台检测全部已安装的外部播放器（macOS：IINA → VLC → mpv；Windows：PotPlayer → VLC → mpv；Linux：mpv → VLC）。
+pub fn detect_external_players() -> Vec<ExternalPlayer> {
+    let mut found = Vec::new();
     #[cfg(target_os = "macos")]
     {
         let home_apps = dirs::home_dir().map(|h| h.join("Applications"));
         for (name, bundle) in [("IINA", "IINA.app"), ("VLC", "VLC.app")] {
             let sys = PathBuf::from("/Applications").join(bundle);
             if sys.is_dir() {
-                return Some(ExternalPlayer {
+                found.push(ExternalPlayer {
                     name,
                     launch: ExternalLaunch::MacApp(sys),
                 });
+                continue;
             }
             if let Some(user) = home_apps.as_ref().map(|d| d.join(bundle))
                 && user.is_dir()
             {
-                return Some(ExternalPlayer {
+                found.push(ExternalPlayer {
                     name,
                     launch: ExternalLaunch::MacApp(user),
                 });
@@ -166,12 +168,11 @@ pub fn detect_external_player() -> Option<ExternalPlayer> {
                 p.is_file().then_some(p)
             })
         {
-            return Some(ExternalPlayer {
+            found.push(ExternalPlayer {
                 name: "mpv",
                 launch: ExternalLaunch::Executable(mpv),
             });
         }
-        None
     }
     #[cfg(target_os = "windows")]
     {
@@ -186,66 +187,72 @@ pub fn detect_external_player() -> Option<ExternalPlayer> {
             "PotPlayer/PotPlayerMini64.exe",
             "PotPlayer/PotPlayerMini.exe",
         ];
-        for base in program_files.iter().flatten() {
+        let mut pot_path = None;
+        'pot: for base in program_files.iter().flatten() {
             for rel in potplayer_rel {
                 let cand = base.join(rel);
                 if cand.is_file() {
-                    return Some(ExternalPlayer {
-                        name: "PotPlayer",
-                        launch: ExternalLaunch::Executable(cand),
-                    });
+                    pot_path = Some(cand);
+                    break 'pot;
                 }
             }
         }
-        for base in program_files.iter().flatten() {
-            let cand = base.join("VideoLAN/VLC/vlc.exe");
-            if cand.is_file() {
-                return Some(ExternalPlayer {
-                    name: "VLC",
-                    launch: ExternalLaunch::Executable(cand),
-                });
-            }
+        if let Some(p) = pot_path.or_else(|| find_in_path("PotPlayerMini64.exe")) {
+            found.push(ExternalPlayer {
+                name: "PotPlayer",
+                launch: ExternalLaunch::Executable(p),
+            });
         }
-        for (name, bin) in [
-            ("PotPlayer", "PotPlayerMini64.exe"),
-            ("VLC", "vlc.exe"),
-            ("mpv", "mpv.exe"),
-        ] {
-            if let Some(found) = find_in_path(bin) {
-                return Some(ExternalPlayer {
-                    name,
-                    launch: ExternalLaunch::Executable(found),
-                });
-            }
+        let vlc_path = program_files
+            .iter()
+            .flatten()
+            .map(|b| b.join("VideoLAN/VLC/vlc.exe"))
+            .find(|p| p.is_file())
+            .or_else(|| find_in_path("vlc.exe"));
+        if let Some(p) = vlc_path {
+            found.push(ExternalPlayer {
+                name: "VLC",
+                launch: ExternalLaunch::Executable(p),
+            });
         }
-        None
+        if let Some(p) = find_in_path("mpv.exe") {
+            found.push(ExternalPlayer {
+                name: "mpv",
+                launch: ExternalLaunch::Executable(p),
+            });
+        }
     }
     #[cfg(target_os = "linux")]
     {
         for (name, bin) in [("mpv", "mpv"), ("VLC", "vlc")] {
-            if let Some(found) = find_in_path(bin) {
-                return Some(ExternalPlayer {
+            if let Some(p) = find_in_path(bin) {
+                found.push(ExternalPlayer {
                     name,
-                    launch: ExternalLaunch::Executable(found),
+                    launch: ExternalLaunch::Executable(p),
                 });
             }
         }
-        None
     }
+    found
 }
 
-/// 启动检测到的外部播放器打开本机流地址。
-pub fn launch_external(player: &ExternalPlayer, stream_url: &str) -> Result<(), String> {
+/// 按平台优先级返回首个检测到的外部播放器。
+pub fn detect_external_player() -> Option<ExternalPlayer> {
+    detect_external_players().into_iter().next()
+}
+
+/// 启动检测到的外部播放器打开本机流地址或本地媒体文件。
+pub fn launch_external(player: &ExternalPlayer, target: &str) -> Result<(), String> {
     let mut cmd = match &player.launch {
         ExternalLaunch::Executable(path) => {
             let mut c = Command::new(path);
-            c.arg(stream_url);
+            c.arg(target);
             c
         }
         #[cfg(target_os = "macos")]
         ExternalLaunch::MacApp(app_path) => {
             let mut c = Command::new("/usr/bin/open");
-            c.arg("-a").arg(app_path).arg(stream_url);
+            c.arg("-a").arg(app_path).arg(target);
             c
         }
     };

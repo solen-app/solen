@@ -35,6 +35,7 @@ mod socks;
 pub mod special_link;
 mod store;
 mod stream;
+mod stream_hls;
 mod task;
 mod torrent;
 mod update;

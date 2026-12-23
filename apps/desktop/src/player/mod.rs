@@ -17,7 +17,7 @@ use solen_app::{Language, StreamPlayerMode, TaskId, Theme};
 use tokio::sync::mpsc;
 
 use self::ipc::{MpvEvent, RawCommand, SessionFiles, encode_command, encode_observe};
-use self::locate::{detect_external_player, launch_external, locate_builtin};
+use self::locate::{ExternalPlayer, detect_external_player, launch_external, locate_builtin};
 
 /// 嵌入编译器的 Solen 双主题无边框播放器皮肤脚本。
 const SOLEN_OSC_LUA: &str = include_str!("solen_osc.lua");
@@ -25,13 +25,19 @@ const SOLEN_OSC_LUA: &str = include_str!("solen_osc.lua");
 /// 优雅关闭播放窗等待子进程退出的最长时间，超时后强制终止。
 const GRACEFUL_QUIT_TIMEOUT: Duration = Duration::from_millis(450);
 
-/// 发起一次边下边播请求所需的上下文参数。
+/// 发起一次边下边播或媒体播放请求所需的上下文参数。
 pub struct PlayRequest {
     pub task_id: TaskId,
     pub file_index: Option<i32>,
     pub title: String,
     pub stream_url: String,
     pub mode: StreamPlayerMode,
+    /// 若用户从分体下拉菜单显式选择了某个外部播放器，则优先使用该播放器而不改动全局偏好。
+    pub override_external: Option<ExternalPlayer>,
+    /// 当前流是否为下载中的动态 HLS 播放列表（任务完成后需无缝接力到成品 Range 流）。
+    pub is_dynamic_hls: bool,
+    /// 当前播放源是否依赖 `StreamServer` 访问令牌（本地文件路径直播时为 `false`）。
+    pub uses_stream_token: bool,
     pub theme: Theme,
     pub language: Language,
 }
@@ -42,6 +48,8 @@ pub struct PlayerSnapshot {
     pub task_id: TaskId,
     pub file_index: Option<i32>,
     pub title: String,
+    pub is_dynamic_hls: bool,
+    pub uses_stream_token: bool,
     pub paused: bool,
     pub buffering: bool,
     pub ontop: bool,
@@ -107,11 +115,19 @@ impl Player {
             title,
             stream_url,
             mode,
+            override_external,
+            is_dynamic_hls,
+            uses_stream_token,
             theme,
             language,
         } = req;
         self.last_theme = theme;
         self.last_language = language;
+
+        if let Some(external) = override_external {
+            launch_external(&external, &stream_url)?;
+            return Ok(Some(external.name.to_owned()));
+        }
 
         if mode == StreamPlayerMode::External {
             let Some(external) = detect_external_player() else {
@@ -165,6 +181,8 @@ impl Player {
                     active.snapshot.task_id = task_id;
                     active.snapshot.file_index = file_index;
                     active.snapshot.title = title;
+                    active.snapshot.is_dynamic_hls = is_dynamic_hls;
+                    active.snapshot.uses_stream_token = uses_stream_token;
                     active.snapshot.position_secs = None;
                     active.snapshot.duration_secs = None;
                     active.snapshot.paused = false;
@@ -185,12 +203,60 @@ impl Player {
                 title,
                 stream_url,
                 mode,
+                override_external: None,
+                is_dynamic_hls,
+                uses_stream_token,
                 theme,
                 language,
             },
             cx,
         )?;
         Ok(None)
+    }
+
+    /// 动态 HLS 边下边播期间任务完成：保留当前进度与暂停状态，经私有 IPC 无缝接力到完整成品 Range 流，
+    /// 避免 `.hsdl` 任务目录清理中断播放，并立即解锁全片进度条拖动。
+    pub fn upgrade_to_finished_stream(
+        &mut self,
+        stream_url: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if !active.snapshot.is_dynamic_hls {
+            return;
+        }
+        let was_paused = active.snapshot.paused;
+        let load_cmd = match active.snapshot.position_secs {
+            Some(pos) if pos > 0.5 => encode_command(json!([
+                "loadfile",
+                stream_url,
+                "replace",
+                -1,
+                { "start": format!("{pos:.2}") }
+            ])),
+            _ => encode_command(json!(["loadfile", stream_url, "replace"])),
+        };
+        let cmds = [
+            encode_command(json!(["script-message", "solen-title", title])),
+            load_cmd,
+            encode_command(json!(["set_property", "pause", was_paused])),
+        ];
+        let mut ok = true;
+        for cmd in cmds {
+            if active.cmd_tx.send(cmd).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            active.snapshot.title = title;
+            active.snapshot.is_dynamic_hls = false;
+            active.snapshot.uses_stream_token = true;
+            cx.notify();
+        }
     }
 
     fn spawn_builtin(&mut self, req: PlayRequest, cx: &mut Context<Self>) -> Result<(), String> {
@@ -200,6 +266,9 @@ impl Player {
             title,
             stream_url,
             mode: _,
+            override_external: _,
+            is_dynamic_hls,
+            uses_stream_token,
             theme,
             language,
         } = req;
@@ -339,6 +408,8 @@ impl Player {
                 task_id,
                 file_index,
                 title,
+                is_dynamic_hls,
+                uses_stream_token,
                 paused: false,
                 buffering: true,
                 ontop: false,

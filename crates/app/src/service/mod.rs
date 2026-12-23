@@ -2327,8 +2327,124 @@ impl Handle {
                     },
                 )
             }
+            Kind::Hls(hls) => {
+                let (final_file, final_hls_dir) = match &hls.output {
+                    OutputSpec::Mp4(p) | OutputSpec::Matroska(p) => (Some(p.clone()), None),
+                    OutputSpec::Hls(dir) => (None, Some(dir.clone())),
+                    OutputSpec::Both { mp4, hls } => (Some(mp4.clone()), Some(hls.clone())),
+                };
+                // 已完成且成品单文件存在：直接走标准 HTTP Range 流，秒开且全片任意拖动
+                if task.status == Status::Done
+                    && let Some(path) = &final_file
+                    && let Ok(meta) = std::fs::symlink_metadata(path)
+                    && meta.file_type().is_file()
+                    && meta.len() > 0
+                {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("video.mp4");
+                    let work_dir = task
+                        .work_dir
+                        .clone()
+                        .unwrap_or_else(|| path.parent().unwrap_or(path).to_path_buf());
+                    return self.shared.stream.register(
+                        id,
+                        None,
+                        filename,
+                        crate::stream::StreamSource::DirectFile {
+                            final_path: path.clone(),
+                            work_dir,
+                            url: task.spec.url.clone(),
+                            headers: Vec::new(),
+                            proxy: Proxy::Direct,
+                            total_bytes: meta.len(),
+                            accepts_ranges: false,
+                            if_range: None,
+                        },
+                    );
+                }
+                let work_dir = match &task.work_dir {
+                    Some(wd) => wd.clone(),
+                    None => match &final_hls_dir {
+                        Some(dir) => dir.clone(),
+                        None => {
+                            return Err(Error::InvalidInput(
+                                "HLS 任务尚未开始下载，暂无法边下边播".to_owned(),
+                            ));
+                        }
+                    },
+                };
+                if !matches!(task.status, Status::Running | Status::Done) && !work_dir.exists() {
+                    return Err(Error::InvalidInput(
+                        "HLS 任务尚未写入分片，请稍后再试".to_owned(),
+                    ));
+                }
+                let shared_for_done = Arc::downgrade(&self.shared);
+                let is_task_done: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                    let Some(shared) = shared_for_done.upgrade() else {
+                        return false;
+                    };
+                    let mut store = lock(&shared.store);
+                    let Ok(tx) = store.transaction() else {
+                        return false;
+                    };
+                    let Ok(Some(mut t)) = store::get(&tx, id) else {
+                        return false;
+                    };
+                    if let Some(ending) = lock(&shared.unsaved).get(&id) {
+                        ending.overlay(&mut t);
+                    }
+                    t.status == Status::Done
+                });
+                self.shared.stream.register(
+                    id,
+                    None,
+                    "index.m3u8",
+                    crate::stream::StreamSource::Hls(crate::stream_hls::HlsStreamSource {
+                        work_dir,
+                        final_hls_dir,
+                        is_task_done,
+                        live: hls.live,
+                        state: Arc::new(Mutex::new(crate::stream_hls::HlsStreamState::default())),
+                    }),
+                )
+            }
+            Kind::Web(web) => {
+                if task.status != Status::Done {
+                    return Err(Error::InvalidInput(
+                        "网页视频任务下载完成后可使用内置播放器播放".to_owned(),
+                    ));
+                }
+                let meta = std::fs::symlink_metadata(&web.path)
+                    .map_err(|_| Error::InvalidInput("成品文件不存在，无法播放".to_owned()))?;
+                if !meta.file_type().is_file() || meta.len() == 0 {
+                    return Err(Error::InvalidInput("成品文件为空或不可读".to_owned()));
+                }
+                let filename = web
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("video.mp4");
+                let work_dir = web.path.parent().map(Path::to_path_buf).unwrap_or_default();
+                self.shared.stream.register(
+                    id,
+                    None,
+                    filename,
+                    crate::stream::StreamSource::DirectFile {
+                        final_path: web.path.clone(),
+                        work_dir,
+                        url: task.spec.url.clone(),
+                        headers: Vec::new(),
+                        proxy: Proxy::Direct,
+                        total_bytes: meta.len(),
+                        accepts_ranges: false,
+                        if_range: None,
+                    },
+                )
+            }
             _ => Err(Error::InvalidInput(
-                "仅 BT 任务与直链文件支持边下边播".to_owned(),
+                "仅 HLS、BT、直链文件与已完成网页视频支持本地播放流".to_owned(),
             )),
         }
     }
