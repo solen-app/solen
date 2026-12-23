@@ -121,7 +121,7 @@ jobs:
       # 与 check.yml 相同的桌面界面系统库（含内置边下边播播放内核依赖 mpv，以及 RPM/Flatpak 打包与元数据校验工具）
       - name: 桌面界面的系统库与打包工具（Linux）
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv rpm flatpak appstream desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv rpm flatpak appstream desktop-file-utils librsvg2-common
 
       # 随应用带的运行时与 Windows 打包脚本使用 uv；uv 的版本取 pyproject.toml 的 required-version
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0

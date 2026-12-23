@@ -993,14 +993,27 @@ fn dynamic_file_selection_preserves_partfile_and_zero_redownload() {
         meta.files.iter().any(|f| f.shares_previous_piece),
         "v1_only 非对齐多文件应共享边界块"
     );
-    let idx = |name: &str| {
-        meta.files
-            .iter()
-            .find(|f| f.path.ends_with(name))
-            .unwrap()
-            .index
+    // 按种子内实际文件顺序（不假设操作系统 readdir 顺序）取前两个相邻文件与最后一个文件
+    let ordered: Vec<_> = {
+        let mut files = meta.files.clone();
+        files.sort_by_key(|f| f.index);
+        files
     };
-    let (idx_a, idx_b, idx_c) = (idx("a.bin"), idx("b.bin"), idx("c.bin"));
+    assert_eq!(ordered.len(), 3);
+    let data_for = |path: &str| -> &[u8] {
+        if path.ends_with("a.bin") {
+            &a_data
+        } else if path.ends_with("b.bin") {
+            &b_data
+        } else {
+            &c_data
+        }
+    };
+    let (f0, f1, f2) = (&ordered[0], &ordered[1], &ordered[2]);
+    let (idx_a, idx_b, idx_c) = (f0.index, f1.index, f2.index);
+    let (len_a, len_b) = (f0.size, f1.size);
+    let piece_len = 16 * 1024i64;
+    let covered_a = ((len_a + piece_len - 1) / piece_len) * piece_len;
 
     let seeder = local_session();
     seeder
@@ -1010,7 +1023,7 @@ fn dynamic_file_selection_preserves_partfile_and_zero_redownload() {
         s.status(&meta.id).unwrap().state() == Some(State::Seeding) && s.listen_port() != 0
     });
 
-    // 1. 仅选 a.bin 下载完成（会拉取 piece 0 与共享边界块 piece 1，后者落入 .parts）
+    // 1. 仅选首个文件下载完成（会拉取 piece 0 与共享边界块 piece 1，后者落入 .parts）
     let placed = place(&resume, "pack", &[idx_a]).unwrap();
     let fetcher = local_session();
     fetcher
@@ -1023,8 +1036,8 @@ fn dynamic_file_selection_preserves_partfile_and_zero_redownload() {
     flushed(&fetcher, &meta.id);
     let downloaded_after_a = fetcher.status(&meta.id).unwrap().downloaded;
     assert!(
-        (25_000..=32 * 1024).contains(&downloaded_after_a),
-        "a.bin 仅应拉取覆盖自身（含共享边界块）的分片，实际 {downloaded_after_a}"
+        (len_a..=covered_a).contains(&downloaded_after_a),
+        "首个文件仅应拉取覆盖自身（含共享边界块）的分片，实际 {downloaded_after_a}"
     );
     assert!(
         fetch_dir.join(&meta.part_file).exists(),
@@ -1033,11 +1046,11 @@ fn dynamic_file_selection_preserves_partfile_and_zero_redownload() {
     let live_files = fetcher.files(&meta.id).unwrap();
     assert_eq!(
         live_files.iter().find(|f| f.index == idx_a).unwrap().done,
-        25_000
+        len_a
     );
     assert!(!live_files.iter().find(|f| f.index == idx_b).unwrap().wanted);
 
-    // 2. 运行中动态新增 b.bin（已校验共享边界块直接从 .parts 复用，零重复拉取）
+    // 2. 运行中动态新增第二个文件（已校验共享边界块直接从 .parts 复用，零重复拉取）
     assert!(
         fetcher.set_wanted_files(&meta.id, &[]).is_err(),
         "空选择应被拒绝"
@@ -1058,20 +1071,20 @@ fn dynamic_file_selection_preserves_partfile_and_zero_redownload() {
         .unwrap();
     wait_until(&fetcher, Duration::from_secs(30), |s| {
         let files = s.files(&meta.id).unwrap();
-        let a_done = files.iter().find(|f| f.index == idx_a).unwrap().done == 25_000;
-        let b_done = files.iter().find(|f| f.index == idx_b).unwrap().done == 25_000;
+        let a_done = files.iter().find(|f| f.index == idx_a).unwrap().done == len_a;
+        let b_done = files.iter().find(|f| f.index == idx_b).unwrap().done == len_b;
         a_done && b_done && done(s, &meta.id)
     });
     let downloaded_after_b = fetcher.status(&meta.id).unwrap().downloaded;
     assert!(
-        (50_000..80_000).contains(&downloaded_after_b),
-        "新增 b.bin 后累计拉取应严格小于全种子大小，实际 {downloaded_after_b}"
+        ((len_a + len_b)..80_000).contains(&downloaded_after_b),
+        "新增第二个文件后累计拉取应严格小于全种子大小，实际 {downloaded_after_b}"
     );
     flushed(&fetcher, &meta.id);
     let saved = resume_data(&fetcher, &meta.id);
-    assert_file(&fetch_dir, "pack/a.bin", &a_data);
-    assert_file(&fetch_dir, "pack/b.bin", &b_data);
-    assert!(!fetch_dir.join("pack/c.bin").exists());
+    assert_file(&fetch_dir, &f0.path, data_for(&f0.path));
+    assert_file(&fetch_dir, &f1.path, data_for(&f1.path));
+    assert!(!fetch_dir.join(&f2.path).exists());
     drop(fetcher);
 
     // 3. 暂停态加载旧 resume（保留 .parts 映射）再 set_wanted_files 新增 c.bin，触发 libtorrent export_file

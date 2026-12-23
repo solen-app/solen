@@ -90,7 +90,7 @@ def render_desktop_entry(template_text: str | None = None) -> str:
     """将 `apps/desktop/assets/solen.desktop` 模板渲染为标准 `.desktop` 文件内容。"""
     raw = DESKTOP_TEMPLATE.read_text(encoding="utf-8") if template_text is None else template_text
     rendered = raw.replace("{{name}}", "Solen")
-    rendered = rendered.replace("{{categories}}", "Network;AudioVideo;")
+    rendered = rendered.replace("{{categories}}", "Network;FileTransfer;")
     rendered = rendered.replace("{{exec}}", "solen")
     rendered = rendered.replace("{{exec_arg}}", "%u")
     rendered = rendered.replace("{{icon}}", APP_ID)
