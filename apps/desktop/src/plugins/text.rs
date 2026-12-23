@@ -185,12 +185,37 @@ pub fn updated_label(seconds: i64) -> String {
     crate::clock::local(seconds, "%Y-%m-%d").unwrap_or_else(|| "—".to_owned())
 }
 
-/// 从仓库索引条目提取支持的主机模式列表（排除 DRM 拒绝规则，去重保序）以及是否含 `any_host`。
+/// RFC 2606 内部保留虚拟认领域名后缀（如 `gallery.solen.invalid`），仅用于插件内部路由，不向用户展示。
+const INTERNAL_HOST_SUFFIX: &str = ".solen.invalid";
+
+/// 主机名或主机模式是否属于内部保留虚拟域名（不区分大小写）。
+pub fn is_internal_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    let bare = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    bare.eq_ignore_ascii_case("solen.invalid")
+        || bare.to_ascii_lowercase().ends_with(INTERNAL_HOST_SUFFIX)
+}
+
+/// 主机模式是否属于内部保留虚拟域名。
+pub fn is_internal_pattern(pattern: &HostPattern) -> bool {
+    is_internal_host(&pattern.as_pattern_str())
+}
+
+/// 过滤掉内部保留虚拟域名，仅保留面向用户展示的真实站点主机模式。
+pub fn visible_hosts(hosts: &[HostPattern]) -> Vec<HostPattern> {
+    hosts
+        .iter()
+        .filter(|host| !is_internal_pattern(host))
+        .cloned()
+        .collect()
+}
+
+/// 从仓库索引条目提取支持的主机模式列表（排除 DRM 拒绝规则与内部虚拟域名，去重保序）以及是否含 `any_host`。
 pub fn listing_hosts(listing: &Listing) -> (Vec<HostPattern>, bool) {
     claims_hosts(&listing.claims)
 }
 
-/// 从认领规则提取支持的主机模式列表（排除 DRM 拒绝规则，去重保序）以及是否含 `any_host`。
+/// 从认领规则提取支持的主机模式列表（排除 DRM 拒绝规则与内部虚拟域名，去重保序）以及是否含 `any_host`。
 pub fn claims_hosts(claims: &[ClaimRule]) -> (Vec<HostPattern>, bool) {
     let mut hosts = Vec::new();
     let mut seen = BTreeSet::new();
@@ -203,6 +228,9 @@ pub fn claims_hosts(claims: &[ClaimRule]) -> (Vec<HostPattern>, bool) {
             any_host = true;
         }
         for host in &rule.hosts {
+            if is_internal_pattern(host) {
+                continue;
+            }
             if seen.insert(host.clone()) {
                 hosts.push(host.clone());
             }
@@ -287,5 +315,38 @@ mod tests {
         );
         assert_eq!(short_commit("abcdef1234567890"), "abcdef1");
         assert_eq!(short_commit("abc"), "abc");
+    }
+
+    #[test]
+    fn internal_solen_invalid_hosts_are_filtered_from_display() {
+        assert!(is_internal_host("gallery.solen.invalid"));
+        assert!(is_internal_host("TELEGRAM.SOLEN.INVALID"));
+        assert!(is_internal_host("*.solen.invalid"));
+        assert!(is_internal_host("solen.invalid"));
+        assert!(!is_internal_host("example.com"));
+        assert!(!is_internal_host("solen.invalid.example.com"));
+
+        let rule = ClaimRule {
+            hosts: vec![
+                HostPattern::parse("gallery.solen.invalid").unwrap(),
+                HostPattern::parse("*.solen.invalid").unwrap(),
+                HostPattern::parse("example.com").unwrap(),
+                HostPattern::parse("*.example.org").unwrap(),
+            ],
+            any_host: false,
+            pattern: None,
+            ask: false,
+            refuse: None,
+        };
+        let (hosts, any_host) = claims_hosts(std::slice::from_ref(&rule));
+        assert!(!any_host);
+        assert_eq!(
+            hosts
+                .iter()
+                .map(HostPattern::as_pattern_str)
+                .collect::<Vec<_>>(),
+            ["example.com", "*.example.org"]
+        );
+        assert_eq!(visible_hosts(&rule.hosts), hosts);
     }
 }

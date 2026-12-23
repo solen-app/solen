@@ -193,12 +193,24 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     }
     let can_proxy =
         row.idle() && !row.logging_in() && row.task.can_set_proxy() && !around.plugin_multiplex;
+    let headers_front = matches!(
+        &row.task.status,
+        Status::Failed(f) if f.kind.headers_likely_missing()
+    );
+    let mut deferred_more = Vec::new();
+    if !headers_front && let Some(pos) = actions.iter().position(|a| *a == Action::EditHeaders) {
+        actions.remove(pos);
+        deferred_more.push(MoreItem::Action(Action::EditHeaders));
+    }
     let offer_direct_retry = can_proxy
         && !around.effective_proxy_direct
         && matches!(&row.task.status, Status::Failed(f) if f.kind == FailureKind::Status(403));
 
     if actions.is_empty() {
         let mut acts = vec![Act::Do(last, Rank::Primary)];
+        for item in deferred_more {
+            push_more(&mut acts, item);
+        }
         if can_proxy {
             push_more(&mut acts, MoreItem::EditTaskProxy);
         }
@@ -208,6 +220,7 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     let first = rest.next();
     let second = rest.next();
     let mut more: Vec<MoreItem> = rest.map(MoreItem::Action).collect();
+    more.extend(deferred_more);
 
     // 完成页输出路径与原主输出不一致时，将「定位文件」「重新检查原位置」收归底栏「更多」
     if row.task.status == Status::Done
@@ -237,7 +250,8 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     match more.as_slice() {
         [] => {}
         [MoreItem::Action(action)]
-            if !(row.task.status == Status::Done && *action == Action::OpenSourcePage) =>
+            if !(row.task.status == Status::Done && *action == Action::OpenSourcePage)
+                && !(!headers_front && *action == Action::EditHeaders) =>
         {
             acts.push(Act::Do(*action, Rank::Minor));
         }
@@ -406,6 +420,80 @@ mod tests {
         assert_eq!(
             planned(&failed, &a),
             [DISCARD, Act::Do(Action::Pause, Rank::Secondary)]
+        );
+    }
+
+    #[test]
+    fn http_404_offers_primary_retry_and_demotes_headers_to_more() {
+        let mut pending_404 = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Status(404),
+                message: "HTTP 状态 404".into(),
+            }),
+            false,
+            None,
+        );
+        pending_404.task.spec.kind = solen_app::Kind::Pending(solen_app::PendingSpec {
+            folder: "/m".into(),
+            auto_categorize: true,
+            torrent_info_hash: None,
+        });
+        pending_404.task.work_dir = None;
+        let mut a = around();
+        assert_eq!(
+            planned(&pending_404, &a),
+            [
+                DISCARD,
+                Act::More(vec![
+                    MoreItem::Action(Action::EditHeaders),
+                    MoreItem::EditTaskProxy,
+                ]),
+                Act::Do(Action::Resume, Rank::Primary),
+            ]
+        );
+        // 即使不能设代理，非鉴权失败的请求头操作也留在「更多」而非展回底栏
+        a.plugin_multiplex = true;
+        assert_eq!(
+            planned(&pending_404, &a),
+            [
+                DISCARD,
+                Act::More(vec![MoreItem::Action(Action::EditHeaders)]),
+                Act::Do(Action::Resume, Rank::Primary),
+            ]
+        );
+        // 403 鉴权失败仍将粘贴 curl 与改请求头排在前列
+        let forbidden = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Status(403),
+                message: "HTTP 状态 403".into(),
+            }),
+            false,
+            None,
+        );
+        assert_eq!(
+            planned(&forbidden, &a),
+            [
+                DISCARD,
+                Act::Do(Action::Resume, Rank::Minor),
+                Act::Do(Action::EditHeaders, Rank::Secondary),
+                Act::Do(Action::PasteCurl, Rank::Primary),
+            ]
+        );
+        // 不可恢复失败不给重试，请求头留在「更多」
+        let unrecoverable = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Unrecoverable,
+                message: "bad".into(),
+            }),
+            false,
+            None,
+        );
+        assert_eq!(
+            planned(&unrecoverable, &a),
+            [
+                Act::Do(Action::Discard, Rank::Primary),
+                Act::More(vec![MoreItem::Action(Action::EditHeaders)]),
+            ]
         );
     }
 

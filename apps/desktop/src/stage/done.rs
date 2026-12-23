@@ -38,16 +38,29 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     }
     // 存储里没有完成时刻的（0.6.0 之前完成的）不写
     if let Some(at) = row.task.finished_at.and_then(clock::day) {
-        notes.push(Note::plain(if row.task.active.is_zero() {
+        let elapsed_note = if row.task.active.is_zero() {
             tr_format!("{at} 完成", "{at} 完成", "Completed {at}")
         } else {
-            tr_format!(
-                "{at} 完成 · 用时 {}",
-                "{at} 完成 · 用時 {}",
-                "Completed {at} · Took {}",
-                format::duration(row.task.active)
-            )
-        }));
+            let elapsed = format::duration(row.task.active);
+            let live_realtime = row.task.spec.is_live()
+                && result
+                    .and_then(|r| r.duration)
+                    .is_some_and(|media| row.task.active >= media);
+            if live_realtime {
+                tr_format!(
+                    "{at} 完成 · 录制耗时 {elapsed}",
+                    "{at} 完成 · 錄製耗時 {elapsed}",
+                    "Completed {at} · Recorded in {elapsed}"
+                )
+            } else {
+                tr_format!(
+                    "{at} 完成 · 下载耗时 {elapsed}",
+                    "{at} 完成 · 下載耗時 {elapsed}",
+                    "Completed {at} · Downloaded in {elapsed}"
+                )
+            }
+        };
+        notes.push(Note::plain(elapsed_note));
     }
     let skipped = match &row.disk {
         Disk::Cloud(files) => files.iter().filter(|file| file.skipped).count(),
@@ -544,6 +557,47 @@ mod tests {
         let seen = scene(&done, &around());
         assert_eq!(number(&seen), "1.4");
         assert_eq!(seen.readout.line, "MP4 · 1920×1080");
+    }
+
+    #[test]
+    fn finished_elapsed_note_distinguishes_dvr_download_from_realtime_recording() {
+        let mut live = row(Status::Done, true, Some(10));
+        live.task.finished_at = Some(1_700_000_000);
+        live.task.active = Duration::from_secs(16);
+        live.task.result = Some(Finished {
+            duration: Some(Duration::from_secs(10 * 60 + 6)),
+            bytes: 60_000_000,
+            segment_bytes: false,
+            resolution: Some((1280, 720)),
+            media: None,
+        });
+        let dvr = scene(&live, &around());
+        assert!(
+            dvr.notes
+                .iter()
+                .any(|note| note.text.contains("下载耗时 16 秒")),
+            "{:?}",
+            dvr.notes
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        live.task.active = Duration::from_secs(25);
+        live.task.result.as_mut().unwrap().duration = Some(Duration::from_secs(20));
+        let realtime = scene(&live, &around());
+        assert!(
+            realtime
+                .notes
+                .iter()
+                .any(|note| note.text.contains("录制耗时 25 秒")),
+            "{:?}",
+            realtime
+                .notes
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -151,10 +151,25 @@ impl Notice {
             },
             NoticeContent::FirstAutoStartFolder(folder) => {
                 let shown = crate::format::path(folder, home);
-                match language {
-                    Language::Hans => format!("首个任务已开始下载，默认保存至 {shown}"),
-                    Language::Hant => format!("首個任務已開始下載，預設儲存至 {shown}"),
-                    Language::English => format!("First download started · Saving to {shown}"),
+                let home_fallback = home.is_some_and(|h| h == folder.as_path());
+                if home_fallback {
+                    match language {
+                        Language::Hans => format!(
+                            "未检测到系统的「下载」目录，首个任务已默认保存至主目录 {shown}，可随时更改"
+                        ),
+                        Language::Hant => format!(
+                            "未偵測到系統的「下載」目錄，首個任務已預設儲存至主目錄 {shown}，可隨時更改"
+                        ),
+                        Language::English => format!(
+                            "No Downloads folder detected. First download is saving to your home folder {shown}. You can change it anytime."
+                        ),
+                    }
+                } else {
+                    match language {
+                        Language::Hans => format!("首个任务已开始下载，默认保存至 {shown}"),
+                        Language::Hant => format!("首個任務已開始下載，預設儲存至 {shown}"),
+                        Language::English => format!("First download started · Saving to {shown}"),
+                    }
                 }
             }
         }
@@ -1676,6 +1691,44 @@ mod notice_tests {
             assert!(
                 text.contains(expected_fragment),
                 "{lang:?} 下软件渲染提示文案不符：{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_auto_start_folder_notice_explains_home_fallback() {
+        let home = PathBuf::from("/home/ubuntu");
+        let downloads = home.join("Downloads");
+        let normal = Notice {
+            id: 2,
+            content: NoticeContent::FirstAutoStartFolder(downloads),
+            action: Some(NoticeAction::OpenDownloadSettings),
+        };
+        assert!(
+            normal
+                .display_text_for(solen_app::Language::Hans, Some(&home))
+                .contains("默认保存至")
+        );
+        assert!(
+            !normal
+                .display_text_for(solen_app::Language::English, Some(&home))
+                .contains("No Downloads folder")
+        );
+
+        let fallback = Notice {
+            id: 3,
+            content: NoticeContent::FirstAutoStartFolder(home.clone()),
+            action: Some(NoticeAction::OpenDownloadSettings),
+        };
+        for (lang, expected) in [
+            (solen_app::Language::Hans, "未检测到系统的「下载」目录"),
+            (solen_app::Language::Hant, "未偵測到系統的「下載」目錄"),
+            (solen_app::Language::English, "No Downloads folder detected"),
+        ] {
+            let text = fallback.display_text_for(lang, Some(&home));
+            assert!(
+                text.contains(expected) && text.contains("/home/ubuntu"),
+                "{lang:?} 下主目录回退提示不符：{text}"
             );
         }
     }

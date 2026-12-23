@@ -127,10 +127,10 @@ impl RenderOnce for Button {
         if self.disabled {
             button = match self.kind {
                 Kind::Primary => button
-                    .bg(theme::alpha(fill, 0.35))
+                    .bg(theme::alpha(fill, 0.28))
                     .border_1()
-                    .border_color(theme::alpha(fill, 0.4))
-                    .text_color(theme::alpha(theme::ink(), 0.72))
+                    .border_color(theme::alpha(fill, 0.55))
+                    .text_color(theme::alpha(theme::ink(), 0.82))
                     .font_weight(FontWeight::SEMIBOLD),
                 Kind::Secondary => button
                     .bg(theme::alpha(theme::ink(), 0.04))
