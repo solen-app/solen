@@ -5,8 +5,10 @@
 //! - Windows 上使用每会话 128-bit 随机名称的 Named Pipe；
 //! - 含 128-bit 随机令牌的流地址绝不出现在子进程命令行 `argv` 中，启动后一律经此私有 IPC 通道下发 `loadfile`。
 
+use std::collections::VecDeque;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, ChildStderr, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,10 +16,18 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 
-/// 建立 IPC 连接的最大等待时长（等待 mpv 进程完成初始化并监听 IPC 端点）。
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+/// 建立 IPC 连接的最大等待时长（等待 mpv 完成初始化并监听 IPC 端点；首次冷启含系统动态库校验）。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// 每次尝试连接失败后的退避间隔。
 const CONNECT_RETRY: Duration = Duration::from_millis(35);
+/// 环形保留的子进程 stderr 尾部最大字节数（2 KiB），同时持续排空管道避免阻塞子进程。
+const MAX_STDERR_TAIL: usize = 2048;
+/// 子进程早退后等待 stderr 排空线程收敛的最长时间。
+const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(150);
+/// 界面展示的 stderr 尾部最大字符数。
+const MAX_DIAG_CHARS: usize = 360;
+/// 界面展示的 stderr 尾部最多行数。
+const MAX_DIAG_LINES: usize = 4;
 /// macOS / BSD `sockaddr_un.sun_path` 有效字节上限（104 含末尾 NUL，保守取 100 字节）。
 #[cfg(unix)]
 const MAX_UNIX_SOCKET_BYTES: usize = 100;
@@ -143,8 +153,136 @@ fn random_hex_16() -> Result<String, String> {
     Ok(out)
 }
 
+/// 内置播放器在建立 IPC 之前启动失败的诊断信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupFailure {
+    /// 非正常退出时的退出码（被信号终止或超时时为 `None`）
+    pub exit_code: Option<i32>,
+    /// Unix 下被系统信号终止时的信号编号（如 `SIGKILL = 9`、`SIGABRT = 6`）
+    pub signal: Option<i32>,
+    /// 等待建立 IPC 超时仍未就绪
+    pub timed_out: bool,
+    /// 清洗并截断后的尾部 `stderr` 诊断摘要（无输出时为空字符串）
+    pub stderr_tail: String,
+}
+
+/// 后台持续排空子进程 `stderr` 并仅保留末尾 [`MAX_STDERR_TAIL`] 字节，防止管道写满死锁。
+pub struct StderrTail {
+    buf: Arc<Mutex<VecDeque<u8>>>,
+    eof_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl StderrTail {
+    /// 接管子进程 `stderr` 并启动排空线程；无管道时返回空捕获器。
+    pub fn spawn(stderr: Option<ChildStderr>) -> Self {
+        let buf = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL)));
+        let Some(mut pipe) = stderr else {
+            return Self {
+                buf,
+                eof_rx: Mutex::new(None),
+            };
+        };
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        let shared = Arc::clone(&buf);
+        let spawned = std::thread::Builder::new()
+            .name("solen-mpv-stderr".to_owned())
+            .spawn(move || {
+                let mut chunk = [0u8; 512];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = shared.lock() {
+                                push_ring_bytes(&mut guard, &chunk[..n], MAX_STDERR_TAIL);
+                            }
+                        }
+                    }
+                }
+                let _ = eof_tx.send(());
+            });
+        Self {
+            buf,
+            eof_rx: Mutex::new(spawned.ok().map(|_| eof_rx)),
+        }
+    }
+
+    /// 等待至多 `wait` 让排空线程收尾，返回清洗截断后的尾部诊断文本。
+    pub fn snapshot_clean(&self, wait: Duration) -> String {
+        if let Ok(mut slot) = self.eof_rx.lock()
+            && let Some(rx) = slot.take()
+        {
+            let _ = rx.recv_timeout(wait);
+        }
+        let bytes: Vec<u8> = self
+            .buf
+            .lock()
+            .map(|guard| guard.iter().copied().collect())
+            .unwrap_or_default();
+        clean_stderr_tail(&bytes)
+    }
+}
+
+fn push_ring_bytes(ring: &mut VecDeque<u8>, slice: &[u8], limit: usize) {
+    if slice.len() >= limit {
+        ring.clear();
+        ring.extend(&slice[slice.len() - limit..]);
+        return;
+    }
+    let overflow = ring.len().saturating_add(slice.len()).saturating_sub(limit);
+    if overflow > 0 {
+        ring.drain(..overflow);
+    }
+    ring.extend(slice);
+}
+
+/// 剥离 ANSI 转义序列与控制字符，仅保留干净的尾部诊断行供界面展示。
+pub fn clean_stderr_tail(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let stripped = strip_ansi_and_controls(&text);
+    let mut lines: Vec<&str> = stripped
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() > MAX_DIAG_LINES {
+        lines.drain(..lines.len() - MAX_DIAG_LINES);
+    }
+    let joined = lines.join(" | ");
+    let count = joined.chars().count();
+    if count <= MAX_DIAG_CHARS {
+        joined
+    } else {
+        let tail: String = joined.chars().skip(count - MAX_DIAG_CHARS).collect();
+        format!("…{tail}")
+    }
+}
+
+fn strip_ansi_and_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\r' {
+            out.push('\n');
+        } else if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// 从 `mpv` IPC 推回的状态变更事件。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MpvEvent {
     Paused(bool),
     TimePos(Option<f64>),
@@ -153,7 +291,16 @@ pub enum MpvEvent {
     Buffering(bool),
     Speed(f64),
     Eof(bool),
-    Disconnected,
+    /// IPC 建立后正常关闭，或上层主动取消本次会话
+    Closed,
+    /// IPC 建立前子进程崩溃、早退或超时未监听
+    StartupFailed(StartupFailure),
+}
+
+enum ConnectError {
+    Cancelled,
+    Exited(ExitStatus),
+    TimedOut,
 }
 
 /// 发送给 `mpv` 的 JSON-line 指令（封装在字符串中，已带尾部 `\n`）。
@@ -171,34 +318,72 @@ pub fn encode_observe(id: u64, property: &str) -> RawCommand {
     encode_command(json!(["observe_property", id, property]))
 }
 
-/// 异步连接 `mpv` IPC 端点，建立全双工读写循环；连接阶段实时感知子进程早退与上层停止信号。
+/// 异步连接 `mpv` IPC 端点，建立全双工读写循环；连接阶段实时感知子进程早退与上层停止信号，
+/// 区分「IPC 建立前启动失败」与「已建立后的正常关闭」。
 pub async fn run_ipc_session(
     endpoint: String,
     initial_commands: Vec<RawCommand>,
     child: Arc<Mutex<Child>>,
+    stderr: StderrTail,
     mut cmd_rx: mpsc::UnboundedReceiver<RawCommand>,
     event_tx: mpsc::UnboundedSender<MpvEvent>,
 ) {
     let mut queued = Vec::new();
     let stream = match connect_with_retry(&endpoint, &child, &mut cmd_rx, &mut queued).await {
         Ok(stream) => stream,
-        Err(_) => {
-            let _ = event_tx.send(MpvEvent::Disconnected);
+        Err(ConnectError::Cancelled) => {
+            let _ = event_tx.send(MpvEvent::Closed);
+            return;
+        }
+        Err(ConnectError::Exited(status)) => {
+            let _ = event_tx.send(MpvEvent::StartupFailed(startup_failure_from_status(
+                status,
+                stderr.snapshot_clean(STDERR_DRAIN_WAIT),
+            )));
+            return;
+        }
+        Err(ConnectError::TimedOut) => {
+            let failure = if let Some(status) = try_child_exit_status(&child) {
+                startup_failure_from_status(status, stderr.snapshot_clean(STDERR_DRAIN_WAIT))
+            } else {
+                StartupFailure {
+                    exit_code: None,
+                    signal: None,
+                    timed_out: true,
+                    stderr_tail: stderr.snapshot_clean(Duration::from_millis(20)),
+                }
+            };
+            let _ = event_tx.send(MpvEvent::StartupFailed(failure));
             return;
         }
     };
     let mut commands = initial_commands;
     commands.extend(queued);
     pump_stream(stream, commands, &mut cmd_rx, &event_tx).await;
-    let _ = event_tx.send(MpvEvent::Disconnected);
+    let _ = event_tx.send(MpvEvent::Closed);
 }
 
-fn child_exited(child: &Arc<Mutex<Child>>) -> bool {
+fn try_child_exit_status(child: &Arc<Mutex<Child>>) -> Option<ExitStatus> {
     child
         .lock()
         .ok()
         .and_then(|mut c| c.try_wait().ok().flatten())
-        .is_some()
+}
+
+fn startup_failure_from_status(status: ExitStatus, stderr_tail: String) -> StartupFailure {
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    StartupFailure {
+        exit_code: status.code(),
+        signal,
+        timed_out: false,
+        stderr_tail,
+    }
 }
 
 /// 在等待重连退避期间同时监听上层命令通道关闭（主动停止），避免停止后线程空转。
@@ -230,26 +415,20 @@ async fn connect_with_retry(
     child: &Arc<Mutex<Child>>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
     queued: &mut Vec<RawCommand>,
-) -> std::io::Result<tokio::net::UnixStream> {
+) -> Result<tokio::net::UnixStream, ConnectError> {
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
-        if child_exited(child) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "player process exited before IPC ready",
-            ));
+        if let Some(status) = try_child_exit_status(child) {
+            return Err(ConnectError::Exited(status));
         }
         match tokio::net::UnixStream::connect(endpoint).await {
             Ok(stream) => return Ok(stream),
-            Err(err) => {
+            Err(_) => {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(err);
+                    return Err(ConnectError::TimedOut);
                 }
                 if !wait_retry_or_cancel(cmd_rx, queued).await {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "player session cancelled",
-                    ));
+                    return Err(ConnectError::Cancelled);
                 }
             }
         }
@@ -262,27 +441,21 @@ async fn connect_with_retry(
     child: &Arc<Mutex<Child>>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
     queued: &mut Vec<RawCommand>,
-) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, ConnectError> {
     use tokio::net::windows::named_pipe::ClientOptions;
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
-        if child_exited(child) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "player process exited before IPC ready",
-            ));
+        if let Some(status) = try_child_exit_status(child) {
+            return Err(ConnectError::Exited(status));
         }
         match ClientOptions::new().open(endpoint) {
             Ok(client) => return Ok(client),
-            Err(err) => {
+            Err(_) => {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(err);
+                    return Err(ConnectError::TimedOut);
                 }
                 if !wait_retry_or_cancel(cmd_rx, queued).await {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "player session cancelled",
-                    ));
+                    return Err(ConnectError::Cancelled);
                 }
             }
         }
@@ -397,5 +570,76 @@ mod tests {
             Some(MpvEvent::Ontop(true))
         ));
         assert!(parse_ipc_line(r#"{"event":"start-file"}"#).is_none());
+    }
+
+    #[test]
+    fn clean_stderr_tail_strips_ansi_controls_and_keeps_recent_lines() {
+        let raw = b"\x1b[31mline1\x1b[0m\r\nline2\nline3\nline4\nline5\x07\nline6\n";
+        let cleaned = clean_stderr_tail(raw);
+        assert_eq!(cleaned, "line3 | line4 | line5 | line6");
+
+        let mut ring = VecDeque::new();
+        push_ring_bytes(&mut ring, b"abcdef", 4);
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), b"cdef");
+        push_ring_bytes(&mut ring, b"gh", 4);
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), b"efgh");
+    }
+
+    #[test]
+    fn early_exit_before_ipc_reports_startup_failed_with_stderr() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir
+            .path()
+            .join("missing.sock")
+            .to_string_lossy()
+            .into_owned();
+
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo 'dyld: library missing' >&2; exit 42"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "echo dyld: library missing 1>&2 & exit /B 42"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let stderr = StderrTail::spawn(child.stderr.take());
+        let child_arc = Arc::new(Mutex::new(child));
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+        rt.block_on(run_ipc_session(
+            endpoint,
+            Vec::new(),
+            child_arc,
+            stderr,
+            cmd_rx,
+            event_tx,
+        ));
+        let ev = event_rx.try_recv().unwrap();
+        match ev {
+            MpvEvent::StartupFailed(failure) => {
+                assert_eq!(failure.exit_code, Some(42));
+                assert!(!failure.timed_out);
+                assert!(
+                    failure.stderr_tail.contains("dyld: library missing"),
+                    "{}",
+                    failure.stderr_tail
+                );
+            }
+            other => panic!("expected StartupFailed, got {other:?}"),
+        }
     }
 }

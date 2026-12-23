@@ -325,6 +325,16 @@ impl Shell {
                     Rank::Minor => Kind::Text,
                 },
             ),
+            Act::DownloadWebView2 => Button::new(
+                "download-webview2",
+                tr!(
+                    "下载 WebView2 运行时",
+                    "下載 WebView2 執行階段",
+                    "Download WebView2 Runtime"
+                ),
+                Kind::Primary,
+            )
+            .size(Size::Large),
         };
         button
             .on_click(cx.listener(move |this, _, window, cx| this.run(id, act.clone(), window, cx)))
@@ -449,6 +459,10 @@ impl Shell {
             Act::SwitchToBuiltinLogin { .. } => {
                 self.more = None;
                 crate::disk_access::DiskAccessGuide::switch_task_to_login(id, cx);
+            }
+            Act::DownloadWebView2 => {
+                self.more = None;
+                cx.open_url(solen_webview::WEBVIEW2_DOWNLOAD_URL);
             }
         }
         cx.notify();

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 
 SHA256_HEX_LEN = 64
+DYLIB_MODE = 0o755
 
 
 def test_targets_cover_all_release_triples_with_valid_hashes() -> None:
@@ -69,7 +70,7 @@ def test_extract_macos_strips_app_chrome_and_keeps_runtime(tmp_path: Path) -> No
             "mpv.app/Contents/MacOS/mpv": (b"macho-mpv", 0o755),
             "mpv.app/Contents/MacOS/.gitkeep": (b"", 0o644),
             "mpv.app/Contents/MacOS/lib/libass.9.dylib": (b"dylib-ass", 0o755),
-            "mpv.app/Contents/Frameworks/libMoltenVK.dylib": (b"dylib-mvk", 0o755),
+            "mpv.app/Contents/Frameworks/libMoltenVK.dylib": (b"dylib-mvk", 0o444),
             "mpv.app/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json": (b"{}", 0o644),
             "mpv.app/Contents/Resources/icon.icns": (b"icns", 0o644),
             "mpv.app/Contents/Resources/Assets.car": (b"car", 0o644),
@@ -95,3 +96,7 @@ def test_extract_macos_strips_app_chrome_and_keeps_runtime(tmp_path: Path) -> No
         "MacOS/mpv",
         "Resources/vulkan/icd.d/MoltenVK_icd.json",
     ]
+    # 原本只读的 libMoltenVK.dylib 提取后必须具备用户可写位，防止 codesign 重签报 PermissionError
+    molten_mode = (dest / "Frameworks/libMoltenVK.dylib").stat().st_mode & 0o777
+    assert molten_mode == DYLIB_MODE
+    assert (dest / "MacOS/lib/libass.9.dylib").stat().st_mode & 0o200 != 0

@@ -190,13 +190,10 @@ fn unresumable(task: &Task) -> bool {
     }
 }
 
-/// 输出里有能播放的音视频：HLS 任务写出的 MP4 / MKV、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
+/// 输出里有能播放的音视频：HLS 任务写出的 MP4 / MKV / 本地 HLS 目录、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
 fn playable(task: &Task) -> bool {
     match &task.spec.kind {
-        Kind::Hls(hls) => matches!(
-            hls.output,
-            OutputSpec::Mp4(_) | OutputSpec::Matroska(_) | OutputSpec::Both { .. }
-        ),
+        Kind::Hls(_) => true,
         Kind::Web(web) => {
             web.video
                 .as_ref()
@@ -600,9 +597,24 @@ mod tests {
         let mut bare = hls(Status::Paused);
         bare.work_dir = None;
         assert_eq!(of(&bare, false, false), [Forget]);
-        // 完成：有视频的先播放
+        // 完成：有视频的先播放（含输出为本地 HLS 目录的完成任务）
         assert_eq!(
             of(&hls(Status::Done), false, false),
+            [Play, Reveal, Forget, DeleteFiles]
+        );
+        let local_hls = task(
+            Kind::Hls(HlsSpec {
+                preference: StoredPreference::try_from(&Preference::default()).unwrap(),
+                output: OutputSpec::Hls("/m/talk".into()),
+                live: false,
+                audio_only: false,
+                subtitles: SubtitleDelivery::default(),
+            }),
+            "https://a.example/talk.m3u8",
+            Status::Done,
+        );
+        assert_eq!(
+            of(&local_hls, false, false),
             [Play, Reveal, Forget, DeleteFiles]
         );
         assert_eq!(of(&hls(Status::DiscardUnfinished), false, false), [Discard]);

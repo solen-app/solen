@@ -63,7 +63,10 @@ def test_sign_app_bundle_signs_inside_out_with_appex_entitlements(
         assert "runtime" in cmd
         assert "--deep" not in cmd
 
-    # `.appex` 必须携带专属沙盒 entitlements，外层 `.app` 不携带该 entitlements
+    # 内置 mpv 必须携带最小 JIT entitlements，`.appex` 必须携带专属沙盒 entitlements，外层 `.app` 不携带它们
+    mpv_cmd = recorded[0]
+    assert "--entitlements" in mpv_cmd
+    assert str(macos_sign.MPV_ENTITLEMENTS_PATH) in mpv_cmd
     appex_cmd = recorded[2]
     assert "--entitlements" in appex_cmd
     assert str(macos_safari_appex.ENTITLEMENTS_PATH) in appex_cmd
@@ -71,7 +74,7 @@ def test_sign_app_bundle_signs_inside_out_with_appex_entitlements(
 
 
 def test_sign_app_bundle_ad_hoc_omits_timestamp_and_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    app, _, appex, _ = _make_fake_app(tmp_path)
+    app, helper_bin, appex, _ = _make_fake_app(tmp_path)
     recorded: list[tuple[str, ...]] = []
 
     def fake_run(*args: str, timeout: int = macos_sign.STEP_TIMEOUT) -> subprocess.CompletedProcess[str]:
@@ -82,12 +85,95 @@ def test_sign_app_bundle_ad_hoc_omits_timestamp_and_runtime(tmp_path: Path, monk
     monkeypatch.setattr(macos_sign, "run", fake_run)
     macos_sign.sign_app_bundle(app, macos_sign.AD_HOC_IDENTITY, runtime=False)
 
+    assert recorded[0][-1] == str(helper_bin)
+    assert "--entitlements" in recorded[0]
+    assert str(macos_sign.MPV_ENTITLEMENTS_PATH) in recorded[0]
     assert recorded[-2][-1] == str(appex)
     assert "--entitlements" in recorded[-2]
     assert recorded[-1][-1] == str(app)
     for cmd in recorded:
         assert "--timestamp" not in cmd
         assert "--options" not in cmd
+
+
+def test_check_app_rejects_mpv_missing_jit_entitlements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, helper_bin, _, _ = _make_fake_app(tmp_path)
+    good_appex = plistlib.dumps(
+        {
+            "com.apple.security.app-sandbox": True,
+            "com.apple.security.network.client": True,
+        }
+    ).decode("utf-8")
+    bad_mpv = plistlib.dumps({"com.apple.security.cs.allow-jit": True}).decode("utf-8")
+
+    def fake_run(*args: str, timeout: int = macos_sign.STEP_TIMEOUT) -> subprocess.CompletedProcess[str]:
+        assert timeout > 0
+        if "--entitlements" in args:
+            return subprocess.CompletedProcess(args, 0, bad_mpv if args[-1] == str(helper_bin) else good_appex, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def fake_said(*args: str) -> str:
+        assert args
+        return "flags=0x10000(runtime)"
+
+    monkeypatch.setattr(macos_sign, "run", fake_run)
+    monkeypatch.setattr(macos_sign, "said", fake_said)
+    with pytest.raises(SystemExit) as exc:
+        macos_sign.check_app(app, notarized=False, require_runtime=True)
+    assert exc.value.code == 1
+
+
+def test_check_app_runs_post_sign_mpv_smoke_and_fails_if_lua_not_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, helper_bin, _, _ = _make_fake_app(tmp_path)
+    good_appex = plistlib.dumps(
+        {
+            "com.apple.security.app-sandbox": True,
+            "com.apple.security.network.client": True,
+        }
+    ).decode("utf-8")
+    good_mpv = plistlib.dumps(
+        {
+            "com.apple.security.cs.allow-jit": True,
+            "com.apple.security.cs.allow-unsigned-executable-memory": True,
+        }
+    ).decode("utf-8")
+    smoke_calls: list[tuple[str, ...]] = []
+
+    def fake_run(*args: str, timeout: int = macos_sign.STEP_TIMEOUT) -> subprocess.CompletedProcess[str]:
+        assert timeout > 0
+        if args[0] == str(helper_bin):
+            smoke_calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if "--entitlements" in args:
+            return subprocess.CompletedProcess(args, 0, good_mpv if args[-1] == str(helper_bin) else good_appex, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def fake_said(*args: str) -> str:
+        assert args
+        return "flags=0x10000(runtime)"
+
+    monkeypatch.setattr(macos_sign, "run", fake_run)
+    monkeypatch.setattr(macos_sign, "said", fake_said)
+    # fake_run 返回 0 但没有真正执行 Lua 写出哨兵文件时必须失败
+    with pytest.raises(SystemExit) as exc:
+        macos_sign.check_app(app, notarized=False, require_runtime=True)
+    assert exc.value.code == 1
+    assert len(smoke_calls) == 1
+    assert "--no-config" in smoke_calls[0]
+    assert "--vo=null" in smoke_calls[0]
+    assert "--ao=null" in smoke_calls[0]
+    assert any(arg.startswith("--script=") for arg in smoke_calls[0])
+
+
+def test_mpv_entitlements_plist_contains_only_minimal_jit_keys() -> None:
+    raw = macos_sign.MPV_ENTITLEMENTS_PATH.read_bytes()
+    parsed = plistlib.loads(raw)
+    assert parsed == {
+        "com.apple.security.cs.allow-jit": True,
+        "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    }
 
 
 def test_check_app_rejects_forbidden_appex_entitlements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

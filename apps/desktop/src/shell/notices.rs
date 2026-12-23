@@ -71,11 +71,11 @@ impl Shell {
             .rev()
             .map(|notice| {
                 let id = notice.id;
-                let border = if notice.action.is_some()
-                    || matches!(
-                        notice.content,
-                        crate::tasks::NoticeContent::SoftwareRendering { .. }
-                    ) {
+                let border = if matches!(
+                    notice.content,
+                    crate::tasks::NoticeContent::FirstAutoStartFolder(_)
+                        | crate::tasks::NoticeContent::SoftwareRendering { .. }
+                ) {
                     theme::outline()
                 } else {
                     theme::alpha(theme::warn(), 0.35)
@@ -110,6 +110,88 @@ impl Shell {
                                     Button::new(
                                         ("dismiss", id),
                                         tr!("知道了", "知道了", "Got it"),
+                                        Kind::Text,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.tasks.update(cx, |tasks, cx| {
+                                                tasks.dismiss_notice(id, cx);
+                                            });
+                                        },
+                                    )),
+                                ),
+                        ),
+                    Some(NoticeAction::OpenPlayerSettings) => ui::card(border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(SharedString::from(text))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new(
+                                        ("notice-player-settings", id),
+                                        tr!("前往下载设置", "前往下載設定", "Download settings"),
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.tasks.update(cx, |tasks, cx| {
+                                                tasks.dismiss_notice(id, cx);
+                                            });
+                                            this.open_settings_at(Section::Download, window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new(
+                                        ("dismiss", id),
+                                        tr!("关闭", "關閉", "Close"),
+                                        Kind::Text,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.tasks.update(cx, |tasks, cx| {
+                                                tasks.dismiss_notice(id, cx);
+                                            });
+                                        },
+                                    )),
+                                ),
+                        ),
+                    Some(NoticeAction::OpenWebView2Download) => ui::card(border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(SharedString::from(text))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new(
+                                        ("notice-webview2", id),
+                                        tr!(
+                                            "下载 WebView2 运行时",
+                                            "下載 WebView2 執行階段",
+                                            "Download WebView2"
+                                        ),
+                                        Kind::Primary,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.open_url(solen_webview::WEBVIEW2_DOWNLOAD_URL);
+                                            this.tasks.update(cx, |tasks, cx| {
+                                                tasks.dismiss_notice(id, cx);
+                                            });
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new(
+                                        ("dismiss", id),
+                                        tr!("关闭", "關閉", "Close"),
                                         Kind::Text,
                                     )
                                     .on_click(cx.listener(

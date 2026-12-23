@@ -114,6 +114,66 @@ pub fn show_error_dialog(title: &str, message: &str) {
     };
 }
 
+/// 微软官方 Microsoft Edge WebView2 Runtime 下载页（含常青版引导安装器与独立安装包）。
+pub const WEBVIEW2_DOWNLOAD_URL: &str =
+    "https://developer.microsoft.com/microsoft-edge/webview2/#download-section";
+
+/// 创建原生网页视图失败时的结构化错误。
+#[derive(Debug)]
+pub enum WebViewError {
+    /// Windows 未安装 Microsoft Edge WebView2 Runtime（如 `HRESULT(0x80070002)` 找不到文件或 COM 类未注册）。
+    RuntimeMissing { detail: String },
+    /// 其他底层 `wry` 错误。
+    Other(wry::Error),
+}
+
+impl std::fmt::Display for WebViewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WebViewError::RuntimeMissing { detail } => {
+                write!(f, "WebView2 Runtime missing: {detail}")
+            }
+            WebViewError::Other(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for WebViewError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            WebViewError::RuntimeMissing { .. } => None,
+            WebViewError::Other(error) => Some(error),
+        }
+    }
+}
+
+impl From<wry::Error> for WebViewError {
+    fn from(error: wry::Error) -> Self {
+        #[cfg(target_os = "windows")]
+        if let wry::Error::WebView2Error(webview2_com::Error::WindowsError(ref win_err)) = error
+            && is_webview2_runtime_missing_hresult(win_err.code().0)
+        {
+            return WebViewError::RuntimeMissing {
+                detail: error.to_string(),
+            };
+        }
+        WebViewError::Other(error)
+    }
+}
+
+/// 判断 Windows `HRESULT` 是否对应缺少 WebView2 Runtime（`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` /
+/// `REGDB_E_CLASSNOTREG`）。
+#[cfg(any(target_os = "windows", test))]
+fn is_webview2_runtime_missing_hresult(code: i32) -> bool {
+    const ERROR_FILE_NOT_FOUND: u32 = 0x8007_0002;
+    const ERROR_PATH_NOT_FOUND: u32 = 0x8007_0003;
+    const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
+    matches!(
+        code as u32,
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | REGDB_E_CLASSNOTREG
+    )
+}
+
 /// 摆放网页时几件事各自最近一次没做成的原因，做成后清掉；各记各的，一件做成了不清掉另一件的原因。
 #[derive(Default)]
 struct Troubles {
@@ -167,7 +227,7 @@ impl WebView {
         on_event: impl Fn(Event) + 'static,
         window: &mut Window,
         cx: &mut App,
-    ) -> wry::Result<Self> {
+    ) -> Result<Self, WebViewError> {
         if let Err(reason) = proxy::supported(proxy) {
             panic!("调用方要先确认网页代理受支持：{reason}");
         }
@@ -399,5 +459,19 @@ impl Element for WebViewElement {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_webview2_runtime_missing_hresult;
+
+    #[test]
+    fn recognizes_windows_webview2_runtime_missing_hresults() {
+        assert!(is_webview2_runtime_missing_hresult(0x8007_0002_u32 as i32));
+        assert!(is_webview2_runtime_missing_hresult(0x8007_0003_u32 as i32));
+        assert!(is_webview2_runtime_missing_hresult(0x8004_0154_u32 as i32));
+        assert!(!is_webview2_runtime_missing_hresult(0));
+        assert!(!is_webview2_runtime_missing_hresult(0x8007_0005_u32 as i32));
     }
 }

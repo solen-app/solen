@@ -101,6 +101,8 @@ pub enum Act {
     SwitchToBuiltinLogin {
         rank: Rank,
     },
+    /// Windows 缺少 Edge WebView2 运行时：打开微软官方常青版安装器下载页
+    DownloadWebView2,
 }
 
 /// 一个操作画得多重。
@@ -228,7 +230,7 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         && let Some(path) = at.shown.as_deref()
         && Some(path) != main_output(&row.task.spec)
     {
-        let fallback = !at.playable
+        let fallback = !path.is_file()
             && row
                 .task
                 .spec
@@ -260,15 +262,26 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     if offer_direct_retry {
         acts.push(Act::RetryDirectProxy);
     }
+    let webview2_missing = matches!(
+        &row.task.status,
+        Status::Failed(failure) if super::stopped::is_webview2_missing(failure)
+    );
     acts.extend(second.map(|action| Act::Do(action, Rank::Secondary)));
     acts.extend(first.map(|action| {
-        let rank = match action {
-            // 不催着做的：任务照这样留着就好，或做了也不一定有用
-            Action::Pause | Action::StopSeeding | Action::EditHeaders => Rank::Secondary,
-            _ => Rank::Primary,
+        let rank = if webview2_missing {
+            Rank::Secondary
+        } else {
+            match action {
+                // 不催着做的：任务照这样留着就好，或做了也不一定有用
+                Action::Pause | Action::StopSeeding | Action::EditHeaders => Rank::Secondary,
+                _ => Rank::Primary,
+            }
         };
         Act::Do(action, rank)
     }));
+    if webview2_missing {
+        acts.push(Act::DownloadWebView2);
+    }
     acts
 }
 

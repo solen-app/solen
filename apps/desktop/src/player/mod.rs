@@ -16,7 +16,9 @@ use serde_json::json;
 use solen_app::{Language, StreamPlayerMode, TaskId, Theme};
 use tokio::sync::mpsc;
 
-use self::ipc::{MpvEvent, RawCommand, SessionFiles, encode_command, encode_observe};
+use self::ipc::{
+    MpvEvent, RawCommand, SessionFiles, StartupFailure, StderrTail, encode_command, encode_observe,
+};
 use self::locate::{ExternalPlayer, detect_external_player, launch_external, locate_builtin};
 
 /// 嵌入编译器的 Solen 双主题无边框播放器皮肤脚本。
@@ -69,11 +71,58 @@ struct ActiveSession {
     _event_pump: GpuiTask<()>,
 }
 
+/// 内置播放器最近一次启动失败的上下文记录（供主舞台与通知条渲染三语诊断及系统播放器回退）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerStartupFailure {
+    pub seq: u64,
+    pub task_id: TaskId,
+    pub failure: StartupFailure,
+}
+
+/// 将内置播放器启动失败格式化为面向用户的三语说明（保留退出码/信号与截断后的干净 stderr）。
+pub fn format_startup_failure(failure: &StartupFailure, language: Language) -> String {
+    let reason = if let Some(sig) = failure.signal {
+        match language {
+            Language::Hans => format!("内置播放器意外中止（信号 {sig}）"),
+            Language::Hant => format!("內建播放器意外中止（訊號 {sig}）"),
+            Language::English => format!("Built-in player terminated unexpectedly (signal {sig})"),
+        }
+    } else if let Some(code) = failure.exit_code {
+        match language {
+            Language::Hans => format!("内置播放器启动后退出（退出码 {code}）"),
+            Language::Hant => format!("內建播放器啟動後結束（結束碼 {code}）"),
+            Language::English => {
+                format!("Built-in player exited during startup (exit code {code})")
+            }
+        }
+    } else if failure.timed_out {
+        match language {
+            Language::Hans => "内置播放器启动超时，未建立播放连接".to_owned(),
+            Language::Hant => "內建播放器啟動逾時，未建立播放連線".to_owned(),
+            Language::English => "Built-in player timed out before playback was ready".to_owned(),
+        }
+    } else {
+        match language {
+            Language::Hans => "内置播放器未能正常启动".to_owned(),
+            Language::Hant => "內建播放器未能正常啟動".to_owned(),
+            Language::English => "Built-in player could not start".to_owned(),
+        }
+    };
+    let tail = failure.stderr_tail.trim();
+    if tail.is_empty() {
+        reason
+    } else {
+        format!("{reason} · {tail}")
+    }
+}
+
 /// 应用级内置播放器实体（由 `MainWindow` 持有到应用退出）。
 pub struct Player {
     runtime_base: PathBuf,
     next_gen: u64,
     active: Option<ActiveSession>,
+    last_failure: Option<PlayerStartupFailure>,
+    next_failure_seq: u64,
     last_theme: Theme,
     last_language: Language,
 }
@@ -84,6 +133,8 @@ impl Player {
             runtime_base: data_dir.join("player-run"),
             next_gen: 1,
             active: None,
+            last_failure: None,
+            next_failure_seq: 1,
             last_theme: theme,
             last_language: language,
         }
@@ -92,6 +143,23 @@ impl Player {
     /// 当前活跃的内置播放状态（未播放时为 `None`）。
     pub fn snapshot(&self) -> Option<&PlayerSnapshot> {
         self.active.as_ref().map(|s| &s.snapshot)
+    }
+
+    /// 最近一次尚未关闭的内置播放器启动失败记录。
+    pub fn startup_failure(&self) -> Option<&PlayerStartupFailure> {
+        self.last_failure.as_ref()
+    }
+
+    /// 指定任务最近一次尚未关闭的内置播放器启动失败记录。
+    pub fn startup_failure_for(&self, task_id: TaskId) -> Option<&PlayerStartupFailure> {
+        self.last_failure.as_ref().filter(|f| f.task_id == task_id)
+    }
+
+    /// 清除最近一次内置播放器启动失败提示。
+    pub fn clear_startup_failure(&mut self, cx: &mut Context<Self>) {
+        if self.last_failure.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// 当前是否正在播放指定任务。
@@ -123,6 +191,7 @@ impl Player {
         } = req;
         self.last_theme = theme;
         self.last_language = language;
+        self.last_failure = None;
 
         if let Some(external) = override_external {
             launch_external(&external, &stream_url)?;
@@ -319,10 +388,10 @@ impl Player {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| {
                 files.cleanup();
@@ -332,6 +401,7 @@ impl Player {
                     "Could not start the built-in player. {error}"
                 )
             })?;
+        let stderr_tail = StderrTail::spawn(child.stderr.take());
 
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
@@ -362,13 +432,19 @@ impl Player {
                     .enable_all()
                     .build()
                 else {
-                    let _ = event_tx.send(MpvEvent::Disconnected);
+                    let _ = event_tx.send(MpvEvent::StartupFailed(StartupFailure {
+                        exit_code: None,
+                        signal: None,
+                        timed_out: false,
+                        stderr_tail: String::new(),
+                    }));
                     return;
                 };
                 rt.block_on(ipc::run_ipc_session(
                     endpoint,
                     initial_commands,
                     child_for_ipc,
+                    stderr_tail,
                     cmd_rx,
                     event_tx,
                 ));
@@ -444,10 +520,25 @@ impl Player {
                     active.snapshot.buffering = false;
                 }
             }
-            MpvEvent::Disconnected => {
+            MpvEvent::Closed => {
                 if let Some(session) = self.active.take() {
                     terminate_and_clean(session);
                 }
+                cx.notify();
+                return false;
+            }
+            MpvEvent::StartupFailed(failure) => {
+                let task_id = active.snapshot.task_id;
+                if let Some(session) = self.active.take() {
+                    terminate_and_clean(session);
+                }
+                let seq = self.next_failure_seq;
+                self.next_failure_seq = self.next_failure_seq.wrapping_add(1);
+                self.last_failure = Some(PlayerStartupFailure {
+                    seq,
+                    task_id,
+                    failure,
+                });
                 cx.notify();
                 return false;
             }
