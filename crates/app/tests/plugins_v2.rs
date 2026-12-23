@@ -4212,6 +4212,20 @@ def handle_resolve(ctx, req):
         ]}}
     if url.endswith("/org/empty"):
         return {{"entries": []}}
+    if url.endswith("/org/early-active"):
+        marker = Path(ctx.data_dir) / "early-active-once"
+        if not marker.exists():
+            Path(ctx.data_dir).mkdir(parents=True, exist_ok=True)
+            marker.write_text("1", encoding="utf-8")
+            fail("network", "transient probe timeout")
+        return {{"entries": [
+            {{
+                "id": "early-1",
+                "title": "Solen-early.dmg",
+                "size": len(PLUGIN_BYTES),
+                "url": "https://hub.test/release/solen-mac.dmg"
+            }}
+        ]}}
     if url.endswith("/org/incognito"):
         return {{"entries": [
             {{
@@ -4664,6 +4678,60 @@ plugin.run()
     let incog_child = service.task(incog_child_tid).unwrap();
     assert_eq!(incog_child.spec.source_browser, Some(BrowserKind::Chrome));
     assert_eq!(incog_child.spec.openable_source_page(), Some(&custom_page));
+
+    // 场景 5：已属于活跃批次的子任务（预览期暂态失败保持勾选，开始后 resolve 返回 Entries）：必须保留在原批次并标为 Unsupported 失败，绝不删原批次建孤立新批
+    let batches_before = service.batches().unwrap().len();
+    let active_draft = solen_app::BatchDraft {
+        title: Some("提前开始含合集批次".to_owned()),
+        source: BatchSource::Paste,
+        entries: vec![solen_app::BatchEntryInput {
+            raw_text: "https://hub.test/org/early-active".to_owned(),
+            parsed: Ok(solen_app::BatchParsedInput::plain(
+                Url::parse("https://hub.test/org/early-active").unwrap(),
+                Vec::new(),
+            )),
+        }],
+        folder: out_dir.clone(),
+        auto_categorize: false,
+        incognito: false,
+        proxy: TaskProxy(Some(Proxy::Direct)),
+        created_at: 5050,
+    };
+    let early_batch = service.create_batch(active_draft).unwrap();
+    // 等待预览探测完成（进入 NeedsAttention::Transient 且仍勾选）
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let b = service.batch(early_batch.id).unwrap();
+                if !matches!(b.items[0].probe_state, BatchProbeState::Probing) {
+                    assert!(b.items[0].checked);
+                    return;
+                }
+                let _ = events.recv().await;
+            }
+        })
+        .await
+        .expect("等待预览暂态探测完成超时");
+    });
+    let early_started = rt
+        .block_on(service.start_batch(early_batch.id, 5051))
+        .unwrap()
+        .unwrap();
+    let early_child_tid = early_started.items[0].task_id.expect("应建出批次子任务");
+    let early_status = rt.block_on(wait_task_terminal(&service, &mut events, early_child_tid));
+    match early_status {
+        Status::Failed(failure) => assert_eq!(failure.kind, FailureKind::Unsupported),
+        other => panic!("活跃批次子任务返回 Entries 应以 Unsupported 失败，实际：{other:?}"),
+    }
+    assert!(
+        service.batch(early_batch.id).is_ok(),
+        "原活跃批次绝不应被删除"
+    );
+    assert_eq!(
+        service.batches().unwrap().len(),
+        batches_before + 1,
+        "活跃批次子任务返回 Entries 绝不应派生孤立的新预览批次"
+    );
 
     service.close().unwrap();
 }

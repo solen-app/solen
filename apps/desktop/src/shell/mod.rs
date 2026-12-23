@@ -111,11 +111,20 @@ enum BatchCreatedFocus {
 fn batch_created_focus_action(
     replacing_selected: bool,
     has_selection: bool,
+    is_multi: bool,
     busy_editing: bool,
+    matches_filters: bool,
 ) -> BatchCreatedFocus {
+    if is_multi {
+        return BatchCreatedFocus::Keep;
+    }
     if replacing_selected {
         if busy_editing {
-            BatchCreatedFocus::SelectQuietly
+            if matches_filters {
+                BatchCreatedFocus::SelectQuietly
+            } else {
+                BatchCreatedFocus::Keep
+            }
         } else {
             BatchCreatedFocus::Reveal
         }
@@ -344,20 +353,28 @@ impl Shell {
                     cx.notify();
                 }
                 TasksEvent::BatchCreated { id, replaced_task } => {
-                    let list = this.list.read(cx);
-                    let replacing_selected =
-                        replaced_task.is_some_and(|tid| list.is_selected_or_wanted_task(tid));
-                    let has_selection = list.selected_item().is_some();
+                    let (replacing_selected, has_selection, is_multi, matches_filters) = {
+                        let list = this.list.read(cx);
+                        (
+                            replaced_task.is_some_and(|tid| list.is_selected_or_wanted_task(tid)),
+                            list.has_selection_or_wanted(),
+                            list.is_multi(),
+                            list.batch_matches_filters(*id, cx),
+                        )
+                    };
                     match batch_created_focus_action(
                         replacing_selected,
                         has_selection,
+                        is_multi,
                         this.busy_editing(window, cx),
+                        matches_filters,
                     ) {
                         BatchCreatedFocus::Reveal => {
                             this.reveal_batch(*id, By::Paste, window, cx);
                         }
                         BatchCreatedFocus::SelectQuietly => {
-                            this.select_batch(*id, By::List, cx);
+                            // 使用 By::Key 保持单栏 viewing 状态不变、不关闭覆层且不抢占输入框焦点
+                            this.select_batch(*id, By::Key, cx);
                         }
                         BatchCreatedFocus::Keep => {}
                     }
@@ -2060,27 +2077,41 @@ mod tests {
     fn batch_created_focus_follows_replaced_selected_task_without_stealing_other_focus() {
         // 正选中被替换的占位单任务且未编辑：立即切至新批次预览舞台
         assert_eq!(
-            batch_created_focus_action(true, true, false),
+            batch_created_focus_action(true, true, false, false, true),
             BatchCreatedFocus::Reveal
         );
-        // 正选中被替换的占位单任务但用户正在编辑输入框：静默换选不抢输入焦点
+        // 正选中被替换的占位单任务、正在编辑输入框且新批次可见：静默换选不抢输入焦点
         assert_eq!(
-            batch_created_focus_action(true, true, true),
+            batch_created_focus_action(true, true, false, true, true),
             BatchCreatedFocus::SelectQuietly
         );
-        // 用户中途已切去查看别的任务：绝不抢走焦点
+        // 正在搜索且新批次不匹配当前筛选条件：不触发会被 sync 覆盖的无效中间选中
         assert_eq!(
-            batch_created_focus_action(false, true, false),
+            batch_created_focus_action(true, true, false, true, false),
+            BatchCreatedFocus::Keep
+        );
+        // 处于多选模式时：绝不清空用户的多选集合
+        assert_eq!(
+            batch_created_focus_action(true, true, true, true, true),
+            BatchCreatedFocus::Keep
+        );
+        assert_eq!(
+            batch_created_focus_action(false, false, true, false, true),
+            BatchCreatedFocus::Keep
+        );
+        // 用户中途已切去查看别的任务（或刚提交了另一条待选中任务）：绝不抢走焦点
+        assert_eq!(
+            batch_created_focus_action(false, true, false, false, true),
             BatchCreatedFocus::Keep
         );
         // 当前无选中且未编辑（首页/空白舞台）：直接展示新批次预览
         assert_eq!(
-            batch_created_focus_action(false, false, false),
+            batch_created_focus_action(false, false, false, false, true),
             BatchCreatedFocus::Reveal
         );
         // 当前无选中但正在编辑输入框：不打断输入
         assert_eq!(
-            batch_created_focus_action(false, false, true),
+            batch_created_focus_action(false, false, false, true, true),
             BatchCreatedFocus::Keep
         );
     }

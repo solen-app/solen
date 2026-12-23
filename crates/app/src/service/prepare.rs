@@ -2139,7 +2139,7 @@ impl Shared {
             let Some(current) = tasks.iter().find(|t| t.id == id) else {
                 return Err((flow, Stop::Cancelled));
             };
-            if current.spec.pending().is_none() {
+            if current.spec.pending().is_none() || current.batch_id.is_some() {
                 return Err((flow, Stop::Cancelled));
             }
             let remaining_tasks: Vec<Task> = tasks.into_iter().filter(|t| t.id != id).collect();
@@ -3067,6 +3067,12 @@ impl Shared {
 
         let resolved = match output {
             PluginResolved::Entries(entries) => {
+                if task.batch_id.is_some() {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "多条目合集请使用单条媒体地址",
+                    ));
+                }
                 if self.saved_videos(flow.id).is_some() {
                     return Err(Stop::failed(
                         FailureKind::Unsupported,

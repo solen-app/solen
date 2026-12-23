@@ -312,6 +312,23 @@ impl TaskList {
             || matches!(self.wanted, Some((wanted, _)) if wanted == target)
     }
 
+    /// 当前是否已有选中项或待同步的选中目标。
+    pub fn has_selection_or_wanted(&self) -> bool {
+        self.selected.is_some() || self.wanted.is_some()
+    }
+
+    /// 批次 `id` 在当前搜索词与类型筛选下是否可见（不修改现有筛选条件）。
+    pub fn batch_matches_filters(&self, id: BatchId, cx: &gpui_kit::App) -> bool {
+        let q = self.search.trim().to_lowercase();
+        if self.kind_filter == KindFilter::All && q.is_empty() {
+            return true;
+        }
+        let tasks = self.tasks.read(cx);
+        arrange_all(tasks.rows(), tasks.batches(), self.kind_filter, &q)
+            .iter()
+            .any(|entry| matches!(entry, Entry::Batch(bid, _) if *bid == id))
+    }
+
     /// 当前是否处于多选模式（选中了 2 个及以上任务）。
     pub fn is_multi(&self) -> bool {
         self.multi.len() >= 2
