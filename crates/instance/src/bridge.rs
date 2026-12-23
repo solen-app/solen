@@ -36,6 +36,13 @@ struct BridgeRecord {
     endpoint: String,
     token: String,
     pid: u32,
+    /// macOS 沙盒内 Safari App Extension（`.appex`）使用的本机回环端口（仅绑 `127.0.0.1` + 256-bit token 鉴权）。
+    #[serde(
+        default,
+        rename = "loopbackPort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    loopback_port: Option<u16>,
 }
 
 /// 桥接客户端发给主实例的带鉴权信封。
@@ -49,6 +56,8 @@ struct AuthenticatedRequest {
 #[derive(Debug)]
 pub struct BridgeRequest {
     pub payload: serde_json::Value,
+    /// 是否经由 macOS 本机 `127.0.0.1` 回环鉴权通道（供沙盒内 Safari `.appex` 使用）送达。
+    pub via_loopback: bool,
     reply: oneshot::Sender<serde_json::Value>,
 }
 
@@ -121,8 +130,32 @@ pub fn listen_bridge(record_path: &Path) -> Result<(BridgeRequests, BridgeListen
                 }
             };
             runtime.block_on(async move {
+                #[cfg(target_os = "macos")]
+                let loopback = match tokio::net::TcpListener::bind((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0u16,
+                ))
+                .await
+                {
+                    Ok(tcp) => match tcp.local_addr() {
+                        Ok(addr) => Some((tcp, addr.port())),
+                        Err(error) => {
+                            let _ = ready.send(Err(format!("读不出本机回环桥接端口：{error}")));
+                            return;
+                        }
+                    },
+                    Err(error) => {
+                        let _ = ready.send(Err(format!("建不起本机回环桥接监听：{error}")));
+                        return;
+                    }
+                };
+                #[cfg(target_os = "macos")]
+                let loopback_port = loopback.as_ref().map(|(_, port)| *port);
+                #[cfg(not(target_os = "macos"))]
+                let loopback_port: Option<u16> = None;
+
                 let listener = match endpoint.listen().and_then(|listener| {
-                    write_record(&record_file, &endpoint.path, &expected_token)?;
+                    write_record(&record_file, &endpoint.path, &expected_token, loopback_port)?;
                     Ok(listener)
                 }) {
                     Ok(listener) => {
@@ -134,6 +167,20 @@ pub fn listen_bridge(record_path: &Path) -> Result<(BridgeRequests, BridgeListen
                         return;
                     }
                 };
+                #[cfg(target_os = "macos")]
+                {
+                    let (loopback_stop_tx, loopback_stop_rx) = oneshot::channel();
+                    if let Some((tcp_listener, _)) = loopback {
+                        let tok = expected_token.clone();
+                        let tx = sender.clone();
+                        tokio::spawn(async move {
+                            accept_loopback_loop(tcp_listener, tok, tx, loopback_stop_rx).await;
+                        });
+                    }
+                    accept_bridge_loop(endpoint, listener, expected_token, sender, stop_rx).await;
+                    let _ = loopback_stop_tx.send(());
+                }
+                #[cfg(not(target_os = "macos"))]
                 accept_bridge_loop(endpoint, listener, expected_token, sender, stop_rx).await;
             });
         })
@@ -264,9 +311,66 @@ async fn serve_bridge_connection(
     sender: &mpsc::UnboundedSender<BridgeRequest>,
 ) -> Result<(), String> {
     endpoint.check_peer(&stream)?;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    serve_framed_connection(&mut reader, &mut writer, expected_token, false, sender).await
+}
+
+#[cfg(target_os = "macos")]
+async fn accept_loopback_loop(
+    listener: tokio::net::TcpListener,
+    expected_token: String,
+    sender: mpsc::UnboundedSender<BridgeRequest>,
+    mut stop_rx: oneshot::Receiver<()>,
+) {
+    let expected_token = std::sync::Arc::new(expected_token);
+    loop {
+        tokio::select! {
+            _ = &mut stop_rx => break,
+            accepted = listener.accept() => {
+                if sender.is_closed() {
+                    break;
+                }
+                match accepted {
+                    Ok((stream, addr)) => {
+                        if !addr.ip().is_loopback() {
+                            continue;
+                        }
+                        let tok = expected_token.clone();
+                        let tx = sender.clone();
+                        tokio::spawn(async move {
+                            let (mut reader, mut writer) = stream.into_split();
+                            let _ = serve_framed_connection(
+                                &mut reader,
+                                &mut writer,
+                                &tok,
+                                true,
+                                &tx,
+                            )
+                            .await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn serve_framed_connection<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    expected_token: &str,
+    via_loopback: bool,
+    sender: &mpsc::UnboundedSender<BridgeRequest>,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let read_req = async {
-        let mut s = &stream;
-        let len = s.read_u32_le().await? as usize;
+        let len = reader.read_u32_le().await? as usize;
         if len == 0 || len > MAX_BRIDGE_WIRE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -274,7 +378,7 @@ async fn serve_bridge_connection(
             ));
         }
         let mut buf = vec![0u8; len];
-        s.read_exact(&mut buf).await?;
+        reader.read_exact(&mut buf).await?;
         Ok(buf)
     };
     let raw = tokio::time::timeout(IO_TIMEOUT, read_req)
@@ -290,6 +394,7 @@ async fn serve_bridge_connection(
     if sender
         .send(BridgeRequest {
             payload: auth.payload,
+            via_loopback,
             reply: reply_tx,
         })
         .is_err()
@@ -310,11 +415,10 @@ async fn serve_bridge_connection(
         return Err("响应超过上限".to_owned());
     }
     let write_resp = async {
-        let mut s = &stream;
         let len = u32::try_from(encoded.len()).expect("响应长度不超过线缆上限");
-        s.write_u32_le(len).await?;
-        s.write_all(&encoded).await?;
-        s.flush().await
+        writer.write_u32_le(len).await?;
+        writer.write_all(&encoded).await?;
+        writer.flush().await
     };
     tokio::time::timeout(IO_TIMEOUT, write_resp)
         .await
@@ -344,7 +448,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn write_record(record_path: &Path, endpoint: &Path, token: &str) -> Result<(), String> {
+fn write_record(
+    record_path: &Path,
+    endpoint: &Path,
+    token: &str,
+    loopback_port: Option<u16>,
+) -> Result<(), String> {
     let endpoint_str = endpoint
         .to_str()
         .ok_or_else(|| format!("桥接地址 {} 不是 UTF-8", endpoint.display()))?;
@@ -352,6 +461,7 @@ fn write_record(record_path: &Path, endpoint: &Path, token: &str) -> Result<(), 
         endpoint: endpoint_str.to_owned(),
         token: token.to_owned(),
         pid: std::process::id(),
+        loopback_port,
     };
     let bytes =
         serde_json::to_vec(&record).map_err(|error| format!("序列化桥接记录失败：{error}"))?;
@@ -521,6 +631,67 @@ mod tests {
             call_bridge(&record, serde_json::json!({ "type": "hello" })),
             Err(BridgeError::NotRunning(_))
         ));
+        let _ = std::fs::remove_dir_all(record.parent().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_loopback_bridge_roundtrip_and_token_rejection() {
+        use std::io::{Read as _, Write as _};
+
+        let record = temp_record("macos-loopback");
+        let (mut rx, listener) = listen_bridge(&record).unwrap();
+        let parsed: BridgeRecord =
+            serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        let port = parsed
+            .loopback_port
+            .expect("macOS 桥接记录应写入 loopbackPort");
+        assert!(port > 0);
+
+        let server = std::thread::spawn(move || {
+            let rt = crate::runtime().unwrap();
+            rt.block_on(async move {
+                if let Some(req) = rx.recv().await {
+                    assert!(req.via_loopback);
+                    let typ = req.payload["type"].as_str().unwrap_or("").to_owned();
+                    req.respond(serde_json::json!({ "ok": true, "echo": typ }));
+                }
+            });
+        });
+
+        let send_frame = |token: &str,
+                          payload: serde_json::Value|
+         -> std::io::Result<serde_json::Value> {
+            let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+            let body = serde_json::to_vec(&AuthenticatedRequest {
+                token: token.to_owned(),
+                payload,
+            })
+            .unwrap();
+            let len = u32::try_from(body.len()).unwrap();
+            stream.write_all(&len.to_le_bytes())?;
+            stream.write_all(&body)?;
+            stream.flush()?;
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header)?;
+            let resp_len = u32::from_le_bytes(header) as usize;
+            let mut buf = vec![0u8; resp_len];
+            stream.read_exact(&mut buf)?;
+            Ok(serde_json::from_slice(&buf).unwrap())
+        };
+
+        // 错误 token 必须被立即断开拒绝
+        assert!(send_frame(&"0".repeat(64), serde_json::json!({ "type": "hello" })).is_err());
+
+        // 正确 token 往返成功
+        let reply = send_frame(&parsed.token, serde_json::json!({ "type": "hello" })).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["echo"], "hello");
+
+        drop(listener);
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(record.parent().unwrap());
     }
 }

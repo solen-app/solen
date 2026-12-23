@@ -443,10 +443,16 @@ async fn handle_bridge_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let trusted_extension = payload
-        .get("_trustedExtension")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let trusted_extension = if request.via_loopback {
+        // macOS 本机 127.0.0.1 + 0600 256-bit token 通道仅供内置沙盒 Safari App Extension 使用，
+        // 严禁信任客户端在 payload 中自填的 `_trustedExtension` 标记。
+        browser == Some(BrowserKind::Safari)
+    } else {
+        payload
+            .get("_trustedExtension")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
     let protocol_version = payload
         .get("protocolVersion")
         .and_then(Value::as_u64)
@@ -516,7 +522,13 @@ async fn handle_bridge_request(
                                 })
                             })
                             .collect();
-                        obj.insert("_inlineCookieQueries".to_owned(), Value::Array(list));
+                        let field_name =
+                            if request.via_loopback || browser == Some(BrowserKind::Safari) {
+                                "cookieRequests"
+                            } else {
+                                "_inlineCookieQueries"
+                            };
+                        obj.insert(field_name.to_owned(), Value::Array(list));
                     }
                 }
                 (reply, hinted_version)
@@ -1342,6 +1354,7 @@ fn parse_request_browser(payload: &Value) -> Option<BrowserKind> {
     match payload.get("_caller").and_then(Value::as_str) {
         Some("firefox") => Some(BrowserKind::Firefox),
         Some("chromium") => Some(BrowserKind::Chrome),
+        Some("safari") => Some(BrowserKind::Safari),
         _ => None,
     }
 }
