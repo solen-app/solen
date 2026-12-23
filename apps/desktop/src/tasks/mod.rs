@@ -18,7 +18,6 @@ use solen_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, Tas
 use solen_instance::{Handoff, Handoffs, Received};
 
 pub use self::breaks::{hour_share, this_hour};
-pub(crate) use self::operations::local_hls_playlist;
 pub use self::operations::{Pasted, Refusal, Submitted, resume_label};
 pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};

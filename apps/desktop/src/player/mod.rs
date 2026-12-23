@@ -8,6 +8,7 @@ pub mod locate;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,7 @@ struct ActiveSession {
     generation: u64,
     snapshot: PlayerSnapshot,
     child: Arc<Mutex<Child>>,
+    ipc_connected: Arc<AtomicBool>,
     files: SessionFiles,
     cmd_tx: mpsc::UnboundedSender<RawCommand>,
     ipc_thread: Option<std::thread::JoinHandle<()>>,
@@ -77,6 +79,8 @@ pub struct PlayerStartupFailure {
     pub seq: u64,
     pub task_id: TaskId,
     pub failure: StartupFailure,
+    /// 启动失败发生时探测缓存的首个可用外部播放器（避免 `render` 热路径每帧同步遍历 `PATH`）
+    pub fallback_external: Option<ExternalPlayer>,
 }
 
 /// 将内置播放器启动失败格式化为面向用户的三语说明（保留退出码/信号与截断后的干净 stderr）。
@@ -227,7 +231,7 @@ impl Player {
                 }
                 // IPC 通道已断但断连事件尚未消费：清理旧会话并重新拉起播放窗
                 if let Some(stale) = self.active.take() {
-                    terminate_and_clean(stale);
+                    terminate_in_background(stale);
                 }
             } else {
                 // 无缝切流：复用已打开的窗口并通过私有 IPC 替换流地址与标题；通道已断时自动重建
@@ -261,7 +265,7 @@ impl Player {
                     return Ok(None);
                 }
                 if let Some(stale) = self.active.take() {
-                    terminate_and_clean(stale);
+                    terminate_in_background(stale);
                 }
             }
         }
@@ -424,6 +428,8 @@ impl Player {
 
         let child_arc = Arc::new(Mutex::new(child));
         let child_for_ipc = child_arc.clone();
+        let ipc_connected = Arc::new(AtomicBool::new(false));
+        let connected_for_ipc = ipc_connected.clone();
         let endpoint = files.ipc_endpoint.clone();
         let ipc_thread = match std::thread::Builder::new()
             .name("solen-player-ipc".to_owned())
@@ -445,6 +451,7 @@ impl Player {
                     initial_commands,
                     child_for_ipc,
                     stderr_tail,
+                    connected_for_ipc,
                     cmd_rx,
                     event_tx,
                 ));
@@ -491,6 +498,7 @@ impl Player {
                 speed: 1.0,
             },
             child: child_arc,
+            ipc_connected,
             files,
             cmd_tx,
             ipc_thread: Some(ipc_thread),
@@ -522,7 +530,7 @@ impl Player {
             }
             MpvEvent::Closed => {
                 if let Some(session) = self.active.take() {
-                    terminate_and_clean(session);
+                    terminate_in_background(session);
                 }
                 cx.notify();
                 return false;
@@ -530,7 +538,7 @@ impl Player {
             MpvEvent::StartupFailed(failure) => {
                 let task_id = active.snapshot.task_id;
                 if let Some(session) = self.active.take() {
-                    terminate_and_clean(session);
+                    terminate_in_background(session);
                 }
                 let seq = self.next_failure_seq;
                 self.next_failure_seq = self.next_failure_seq.wrapping_add(1);
@@ -538,6 +546,7 @@ impl Player {
                     seq,
                     task_id,
                     failure,
+                    fallback_external: detect_external_player(),
                 });
                 cx.notify();
                 return false;
@@ -557,7 +566,7 @@ impl Player {
                 .is_some()
         });
         if exited && let Some(session) = self.active.take() {
-            terminate_and_clean(session);
+            terminate_in_background(session);
             cx.notify();
         }
     }
@@ -625,7 +634,7 @@ impl Player {
     /// 主动停止播放并关闭播放窗。
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.active.take() {
-            terminate_and_clean(session);
+            terminate_in_background(session);
             cx.notify();
         }
     }
@@ -669,23 +678,51 @@ impl Drop for Player {
     }
 }
 
+fn terminate_in_background(session: ActiveSession) {
+    struct FallbackGuard(Option<ActiveSession>);
+    impl Drop for FallbackGuard {
+        fn drop(&mut self) {
+            if let Some(session) = self.0.take() {
+                terminate_and_clean(session);
+            }
+        }
+    }
+
+    let mut guard = FallbackGuard(Some(session));
+    // 交互期关闭放到后台线程执行，避免 `kill/wait/join` 或优雅退出等待阻塞 GPUI 主线程；
+    // 若系统线程创建失败，由 `FallbackGuard::drop` 同步兜底回收子进程与临时目录。
+    let _ = std::thread::Builder::new()
+        .name("solen-player-reap".to_owned())
+        .spawn(move || {
+            if let Some(session) = guard.0.take() {
+                terminate_and_clean(session);
+            }
+        });
+}
+
 fn terminate_and_clean(mut session: ActiveSession) {
+    let graceful = session.ipc_connected.load(Ordering::Acquire);
     let _ = session.cmd_tx.send(encode_command(json!(["quit"])));
     drop(session.cmd_tx);
     if let Ok(mut child) = session.child.lock() {
-        let deadline = Instant::now() + GRACEFUL_QUIT_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+        if graceful {
+            let deadline = Instant::now() + GRACEFUL_QUIT_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
                 }
             }
+        } else if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
     if let Some(handle) = session.ipc_thread.take() {

@@ -538,6 +538,7 @@ mod testing {
         let mut done_present = crate::tasks::sample::row(Status::Done, false, None);
         done_present.present = Some(crate::tasks::Present {
             playable: false,
+            playable_path: None,
             issue: None,
             shown: Some(std::path::PathBuf::from("/tmp/demo.mp4")),
         });
@@ -549,6 +550,7 @@ mod testing {
         let mut done_missing = crate::tasks::sample::row(Status::Done, false, None);
         done_missing.present = Some(crate::tasks::Present {
             playable: false,
+            playable_path: None,
             issue: None,
             shown: None,
         });

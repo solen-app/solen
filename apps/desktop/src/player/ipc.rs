@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -319,12 +320,13 @@ pub fn encode_observe(id: u64, property: &str) -> RawCommand {
 }
 
 /// 异步连接 `mpv` IPC 端点，建立全双工读写循环；连接阶段实时感知子进程早退与上层停止信号，
-/// 区分「IPC 建立前启动失败」与「已建立后的正常关闭」。
+/// 区分「IPC 建立前启动失败」与「已建立后的正常关闭」。`connected` 在握手成功后置 `true`。
 pub async fn run_ipc_session(
     endpoint: String,
     initial_commands: Vec<RawCommand>,
     child: Arc<Mutex<Child>>,
     stderr: StderrTail,
+    connected: Arc<AtomicBool>,
     mut cmd_rx: mpsc::UnboundedReceiver<RawCommand>,
     event_tx: mpsc::UnboundedSender<MpvEvent>,
 ) {
@@ -357,6 +359,7 @@ pub async fn run_ipc_session(
             return;
         }
     };
+    connected.store(true, Ordering::Release);
     let mut commands = initial_commands;
     commands.extend(queued);
     pump_stream(stream, commands, &mut cmd_rx, &event_tx).await;
@@ -620,14 +623,17 @@ mod tests {
         let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
 
+        let connected = Arc::new(AtomicBool::new(false));
         rt.block_on(run_ipc_session(
             endpoint,
             Vec::new(),
             child_arc,
             stderr,
+            connected.clone(),
             cmd_rx,
             event_tx,
         ));
+        assert!(!connected.load(Ordering::Acquire));
         let ev = event_rx.try_recv().unwrap();
         match ev {
             MpvEvent::StartupFailed(failure) => {

@@ -1688,11 +1688,7 @@ impl Shell {
             .snapshot()
             .filter(|snap| snap.task_id == id)
             .cloned();
-        let startup_failure = self
-            .player
-            .read(cx)
-            .startup_failure_for(id)
-            .map(|report| report.failure.clone());
+        let startup_failure = self.player.read(cx).startup_failure_for(id).cloned();
         let feedback = self
             .stream_feedback
             .as_ref()
@@ -1703,38 +1699,20 @@ impl Shell {
             });
 
         let Some(snap) = playing_this else {
-            if let Some(failure) = startup_failure {
+            if let Some(report) = startup_failure {
                 let message =
-                    crate::player::format_startup_failure(&failure, crate::i18n::current());
+                    crate::player::format_startup_failure(&report.failure, crate::i18n::current());
                 let local_file = is_done
                     .then(|| {
                         row.present
                             .as_ref()
                             .filter(|p| p.playable)
-                            .and_then(|p| p.shown.as_deref())
-                            .and_then(resolve_playable_path)
+                            .and_then(|p| p.playable_path.clone())
                     })
                     .flatten();
-                let external = crate::player::locate::detect_external_player();
                 let mut actions = div().flex().flex_wrap().items_center().gap(px(8.));
-                if let Some(path) = local_file {
-                    actions = actions.child(
-                        Button::new(
-                            "player-fallback-system",
-                            tr!(
-                                "用系统播放器打开",
-                                "用系統播放器開啟",
-                                "Open in system player"
-                            ),
-                            Kind::Primary,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.player.update(cx, |p, cx| p.clear_startup_failure(cx));
-                            this.play_media_file(path.clone(), cx);
-                        })),
-                    );
-                } else if let Some(ext) = external.clone() {
+                let has_external = report.fallback_external.is_some();
+                if let Some(ext) = report.fallback_external {
                     let ext_name = ext.name;
                     actions = actions.child(
                         Button::new(
@@ -1750,6 +1728,28 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.player.update(cx, |p, cx| p.clear_startup_failure(cx));
                             this.play_task_external(id, is_done, ext.clone(), cx);
+                        })),
+                    );
+                }
+                if let Some(path) = local_file {
+                    actions = actions.child(
+                        Button::new(
+                            "player-fallback-system",
+                            tr!(
+                                "用系统播放器打开",
+                                "用系統播放器開啟",
+                                "Open in system player"
+                            ),
+                            if has_external {
+                                Kind::Secondary
+                            } else {
+                                Kind::Primary
+                            },
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.player.update(cx, |p, cx| p.clear_startup_failure(cx));
+                            this.play_media_file(path.clone(), cx);
                         })),
                     );
                 }
@@ -2096,8 +2096,7 @@ impl Shell {
                 row.present
                     .as_ref()
                     .filter(|p| p.playable)
-                    .and_then(|p| p.shown.as_deref())
-                    .and_then(resolve_playable_path)
+                    .and_then(|p| p.playable_path.clone())
             })
             .flatten();
         let supports_stream_url = supports_stream_service(row);
@@ -2230,8 +2229,7 @@ impl Shell {
                         .row(id)
                         .and_then(|r| r.present.as_ref())
                         .filter(|p| p.playable)
-                        .and_then(|p| p.shown.as_deref())
-                        .and_then(resolve_playable_path)
+                        .and_then(|p| p.playable_path.clone())
                 {
                     self.play_media_file(path, cx);
                 } else {
@@ -2258,8 +2256,7 @@ impl Shell {
                     row.present
                         .as_ref()
                         .filter(|p| p.playable)
-                        .and_then(|p| p.shown.as_deref())
-                        .and_then(resolve_playable_path)
+                        .and_then(|p| p.playable_path.clone())
                 })
                 .flatten();
             (title, is_hls_running, local_fallback)
@@ -2315,10 +2312,10 @@ impl Shell {
                     .row(id)
                     .and_then(|r| r.present.as_ref())
                     .filter(|p| p.playable)
-                    .and_then(|p| p.shown.as_deref())
-                    .and_then(resolve_playable_path)
+                    .and_then(|p| p.playable_path.clone())
             })
-            .flatten();
+            .flatten()
+            .filter(|p| p.exists());
         let target_arg = if let Some(path) = local_path {
             path.to_string_lossy().into_owned()
         } else {
@@ -2856,17 +2853,6 @@ fn supports_stream_service(row: &Row) -> bool {
         }
         solen_app::Kind::Web(_) => row.task.status == Status::Done,
         _ => false,
-    }
-}
-
-/// 将已完成任务的输出路径解析为可直接交给播放器的本地文件：单文件原样返回，本地 HLS 目录解析为其 `index.m3u8`。
-fn resolve_playable_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    if path.is_dir() {
-        crate::tasks::local_hls_playlist(path)
-    } else if path.is_file() {
-        Some(path.to_path_buf())
-    } else {
-        None
     }
 }
 

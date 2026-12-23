@@ -5,6 +5,7 @@ from __future__ import annotations
 import plistlib
 import subprocess
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -13,7 +14,7 @@ import macos_safari_appex
 import macos_sign
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Mapping
 
 MACHO_HEADER = bytes.fromhex("cffaedfe") + b"\x00" * 12
 
@@ -141,9 +142,15 @@ def test_check_app_runs_post_sign_mpv_smoke_and_fails_if_lua_not_executed(
     ).decode("utf-8")
     smoke_calls: list[tuple[str, ...]] = []
 
-    def fake_run(*args: str, timeout: int = macos_sign.STEP_TIMEOUT) -> subprocess.CompletedProcess[str]:
+    def fake_run(
+        *args: str,
+        timeout: int = macos_sign.STEP_TIMEOUT,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         assert timeout > 0
         if args[0] == str(helper_bin):
+            assert env is not None
+            assert "SOLEN_MPV_SMOKE_OUT" in env
             smoke_calls.append(args)
             return subprocess.CompletedProcess(args, 0, "", "")
         if "--entitlements" in args:
@@ -165,6 +172,30 @@ def test_check_app_runs_post_sign_mpv_smoke_and_fails_if_lua_not_executed(
     assert "--vo=null" in smoke_calls[0]
     assert "--ao=null" in smoke_calls[0]
     assert any(arg.startswith("--script=") for arg in smoke_calls[0])
+
+    # 真实写出预期哨兵值时应顺利通过
+    def fake_run_ok(
+        *args: str,
+        timeout: int = macos_sign.STEP_TIMEOUT,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        assert timeout > 0
+        if args[0] == str(helper_bin):
+            assert env is not None
+            Path(env["SOLEN_MPV_SMOKE_OUT"]).write_text(macos_sign.MPV_SMOKE_EXPECTED, encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if "--entitlements" in args:
+            return subprocess.CompletedProcess(args, 0, good_mpv if args[-1] == str(helper_bin) else good_appex, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(macos_sign, "run", fake_run_ok)
+    macos_sign.check_app(app, notarized=False, require_runtime=True)
+
+    # 缺少内置 mpv 时 check_app 必须硬失败而不是静默跳过
+    helper_bin.unlink()
+    with pytest.raises(SystemExit) as exc:
+        macos_sign.check_app(app, notarized=False, require_runtime=True)
+    assert exc.value.code == 1
 
 
 def test_mpv_entitlements_plist_contains_only_minimal_jit_keys() -> None:

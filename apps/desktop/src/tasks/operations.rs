@@ -760,6 +760,7 @@ impl Tasks {
                     Ok(present) => present,
                     Err(reason) => Present {
                         playable: false,
+                        playable_path: None,
                         shown: None,
                         issue: Some(reason),
                     },
@@ -1647,11 +1648,12 @@ impl PlayableOutput {
     }
 }
 
-/// 若本地 HLS 目录 `dir` 下存在非空主播放列表 `index.m3u8`，返回该文件路径。
-pub(crate) fn local_hls_playlist(dir: &std::path::Path) -> Option<PathBuf> {
+/// 若本地 HLS 目录 `dir` 下存在非符号链接且非空的主播放列表 `index.m3u8`，返回该文件路径。
+/// 与 `solen_app::stream_hls` 保持一致，不跟随符号链接。
+fn local_hls_playlist(dir: &std::path::Path) -> Option<PathBuf> {
     let playlist = dir.join("index.m3u8");
-    let meta = playlist.metadata().ok()?;
-    (meta.is_file() && meta.len() > 0).then_some(playlist)
+    let meta = std::fs::symlink_metadata(&playlist).ok()?;
+    (meta.file_type().is_file() && meta.len() > 0).then_some(playlist)
 }
 
 fn check_paths(
@@ -1725,8 +1727,10 @@ fn check_paths(
                 "Only the name and size match · Using this location for this session"
             )
         };
+        let can_play = expected_playable.expects_primary_file();
         return Ok(Present {
-            playable: expected_playable.expects_primary_file(),
+            playable: can_play,
+            playable_path: can_play.then(|| path.clone()),
             shown: Some(path),
             issue: Some(issue.to_owned()),
         });
@@ -1745,15 +1749,19 @@ fn check_paths(
             }
             Ok(meta) if index > 0 && !meta.is_dir() => continue,
             Ok(meta) => {
-                let playable = if meta.is_file() {
-                    expected_playable.expects_primary_file() && index == 0
+                let playable_path = if meta.is_file() {
+                    (expected_playable.expects_primary_file() && index == 0).then(|| path.clone())
                 } else if meta.is_dir() {
-                    expected_playable.allows_hls_dir() && local_hls_playlist(path).is_some()
+                    expected_playable
+                        .allows_hls_dir()
+                        .then(|| local_hls_playlist(path))
+                        .flatten()
                 } else {
-                    false
+                    None
                 };
                 return Ok(Present {
-                    playable,
+                    playable: playable_path.is_some(),
+                    playable_path,
                     shown: Some(path.clone()),
                     issue: (index > 0).then(|| {
                         tr!(
@@ -1859,6 +1867,7 @@ mod output_tests {
         )
         .unwrap();
         assert!(hls_only.playable);
+        assert_eq!(hls_only.playable_path, Some(secondary.join("index.m3u8")));
         assert_eq!(hls_only.shown, Some(secondary.clone()));
         let fallback_ready = check_paths(
             &[src, secondary.clone()],
@@ -1869,5 +1878,18 @@ mod output_tests {
         )
         .unwrap();
         assert!(fallback_ready.playable);
+        assert_eq!(
+            fallback_ready.playable_path,
+            Some(secondary.join("index.m3u8"))
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dir = root.path().join("hls-symlink");
+            std::fs::create_dir(&link_dir).unwrap();
+            std::os::unix::fs::symlink(secondary.join("index.m3u8"), link_dir.join("index.m3u8"))
+                .unwrap();
+            assert_eq!(local_hls_playlist(&link_dir), None);
+        }
     }
 }

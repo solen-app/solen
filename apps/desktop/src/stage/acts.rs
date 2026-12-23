@@ -208,13 +208,27 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         && !around.effective_proxy_direct
         && matches!(&row.task.status, Status::Failed(f) if f.kind == FailureKind::Status(403));
 
+    let webview2_missing = matches!(
+        &row.task.status,
+        Status::Failed(failure) if super::stopped::is_webview2_missing(failure)
+    );
     if actions.is_empty() {
-        let mut acts = vec![Act::Do(last, Rank::Primary)];
+        let mut acts = vec![Act::Do(
+            last,
+            if webview2_missing {
+                Rank::Minor
+            } else {
+                Rank::Primary
+            },
+        )];
         for item in deferred_more {
             push_more(&mut acts, item);
         }
         if can_proxy {
             push_more(&mut acts, MoreItem::EditTaskProxy);
+        }
+        if webview2_missing {
+            acts.push(Act::DownloadWebView2);
         }
         return acts;
     }
@@ -230,7 +244,8 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         && let Some(path) = at.shown.as_deref()
         && Some(path) != main_output(&row.task.spec)
     {
-        let fallback = !path.is_file()
+        // 主文件不在而回退到本地 HLS 目录时（`playable_path` 为 None 或指向目录内的 `index.m3u8`），仍允许重新定位主文件
+        let fallback = at.playable_path.as_deref() != Some(path)
             && row
                 .task
                 .spec
@@ -262,10 +277,6 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     if offer_direct_retry {
         acts.push(Act::RetryDirectProxy);
     }
-    let webview2_missing = matches!(
-        &row.task.status,
-        Status::Failed(failure) if super::stopped::is_webview2_missing(failure)
-    );
     acts.extend(second.map(|action| Act::Do(action, Rank::Secondary)));
     acts.extend(first.map(|action| {
         let rank = if webview2_missing {
@@ -517,6 +528,7 @@ mod tests {
         assert_eq!(planned(&done, &a), [Act::Do(Action::Forget, Rank::Minor)]);
         done.present = Some(Present {
             playable: false,
+            playable_path: None,
             issue: None,
             shown: None,
         });
@@ -674,5 +686,21 @@ mod tests {
                 Act::RelaunchForDiskAccess { primary: true },
             ]
         );
+    }
+
+    #[test]
+    fn unresumable_webview2_missing_task_still_offers_download_button() {
+        let mut failed = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Network,
+                message: crate::pages::engine::webview2_missing_message(),
+            }),
+            false,
+            None,
+        );
+        failed.task.work_dir = None;
+        let acts = planned(&failed, &around());
+        assert_eq!(acts.first(), Some(&Act::Do(Action::Forget, Rank::Minor)));
+        assert_eq!(acts.last(), Some(&Act::DownloadWebView2));
     }
 }

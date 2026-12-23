@@ -72,10 +72,14 @@ def fail(message: str) -> NoReturn:
     sys.exit(1)
 
 
-def run(*args: str, timeout: int = STEP_TIMEOUT) -> subprocess.CompletedProcess[str]:
+def run(
+    *args: str,
+    timeout: int = STEP_TIMEOUT,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     """跑 `args`（`timeout` 秒为限）；退出码不为 0 或超时时带上它的输出报错退出。"""
     try:
-        done = subprocess.run(args, capture_output=True, text=True, check=False, timeout=timeout)
+        done = subprocess.run(args, capture_output=True, text=True, check=False, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         fail(f"{' '.join(args)} 超过 {timeout} 秒没完成")
     if done.returncode != 0:
@@ -237,22 +241,22 @@ def _check_appex_entitlements(appex: Path) -> None:
 def _smoke_test_mpv(app: Path) -> None:
     """签后真实运行内置 mpv 并加载 LuaJIT 脚本，捕获 Hardened Runtime / 动态库签名失效导致的崩溃。"""
     mpv_exe = app / MPV_REL_PATH
-    if not mpv_exe.is_file():
-        return
     with tempfile.TemporaryDirectory() as scratch:
         scratch_dir = Path(scratch)
         sentinel = scratch_dir / "smoke.out"
         lua_script = scratch_dir / "smoke.lua"
+        # 哨兵路径经环境变量传递，避免非 ASCII TMPDIR 下 JSON \uXXXX 转义与 LuaJIT（Lua 5.1）语法不兼容
         lua_script.write_text(
             'local mp = require("mp")\n'
             "local acc = 0\n"
             "for i = 1, 20000 do acc = acc + (i % 7) end\n"
-            f"local f = assert(io.open({json.dumps(str(sentinel))}, 'w'))\n"
+            'local f = assert(io.open(assert(os.getenv("SOLEN_MPV_SMOKE_OUT")), "w"))\n'
             "f:write(tostring(acc))\n"
             "f:close()\n"
             'mp.command("quit 0")\n',
             encoding="utf-8",
         )
+        smoke_env = {**os.environ, "SOLEN_MPV_SMOKE_OUT": str(sentinel)}
         run(
             str(mpv_exe),
             "--no-config",
@@ -266,6 +270,7 @@ def _smoke_test_mpv(app: Path) -> None:
             "--force-window=no",
             f"--script={lua_script}",
             timeout=STEP_TIMEOUT,
+            env=smoke_env,
         )
         if not sentinel.is_file() or sentinel.read_text(encoding="utf-8").strip() != MPV_SMOKE_EXPECTED:
             fail(f"{mpv_exe} 签后冒烟未按预期执行 LuaJIT 脚本")
@@ -313,7 +318,7 @@ def _check_mpv(app: Path, *, require_runtime: bool) -> None:
     """核对内置 mpv 的签名、Hardened Runtime、JIT entitlements 及签后运行冒烟。"""
     mpv_exe = app / MPV_REL_PATH
     if not mpv_exe.is_file():
-        return
+        fail(f"{app.name} 缺少内置播放器：{mpv_exe}")
     run("codesign", "--verify", "--strict", str(mpv_exe))
     if require_runtime:
         mpv_shown = said("codesign", "--display", "--verbose=2", str(mpv_exe))
