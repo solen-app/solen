@@ -10,6 +10,8 @@ use crate::tasks::{Row, main_output};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoreItem {
     Action(Action),
+    CopyDownloadLink,
+    CopySourcePageLink,
     FindPlugin,
     EditTaskProxy,
     LocateOutput,
@@ -122,7 +124,7 @@ pub(super) fn push_more(acts: &mut Vec<Act>, item: MoreItem) {
         .position(|a| {
             matches!(
                 a,
-                Act::Do(Action::Discard | Action::Forget | Action::DeleteFiles, _)
+                Act::Do(Action::Discard | Action::Forget | Action::DeleteFiles, _) | Act::SkipLogin
             )
         })
         .map_or(0, |pos| pos + 1);

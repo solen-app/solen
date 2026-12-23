@@ -302,6 +302,12 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
             );
         }
     }
+    if row.task.spec.copyable_download_url().is_some() {
+        push_more(&mut scene.acts, MoreItem::CopyDownloadLink);
+    }
+    if row.task.spec.copyable_source_page_url().is_some() {
+        push_more(&mut scene.acts, MoreItem::CopySourcePageLink);
+    }
     if row.discarding {
         scene.readout.state = tr!("放弃中", "放棄中", "Discarding").into();
         scene.readout.line = if row.task.spec.pending().is_some() {
@@ -452,5 +458,66 @@ mod testing {
             Big::Figure { number, .. } => number,
             Big::Phrase(text) => panic!("盘里是一句话：{text}"),
         }
+    }
+
+    fn more_items(scene: &Scene) -> Vec<MoreItem> {
+        scene
+            .acts
+            .iter()
+            .find_map(|act| match act {
+                Act::More(items) => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn scene_exposes_copy_links_in_more_menu_across_statuses() {
+        let a = around();
+        for status in [
+            Status::Preparing,
+            Status::Queued,
+            Status::Running,
+            Status::Paused,
+            Status::Done,
+            Status::Waiting(solen_app::Ask::Confirm),
+            Status::Failed(solen_app::Failure {
+                kind: solen_app::FailureKind::Network,
+                message: String::new(),
+            }),
+        ] {
+            let mut r = crate::tasks::sample::row(status, false, None);
+            if matches!(r.task.status, Status::Preparing | Status::Waiting(_)) {
+                r.task.spec.kind = Kind::Pending(solen_app::PendingSpec {
+                    folder: std::path::PathBuf::from("/tmp"),
+                    auto_categorize: false,
+                    torrent_info_hash: None,
+                });
+            }
+            let items = more_items(&scene(&r, &a, None));
+            assert!(
+                items.contains(&MoreItem::CopyDownloadLink),
+                "status {:?} should include CopyDownloadLink",
+                r.task.status
+            );
+            assert!(!items.contains(&MoreItem::CopySourcePageLink));
+
+            r.task.spec.source_page =
+                Some(hs_m3u8_core::Url::parse("https://origin.example/page").unwrap());
+            let items = more_items(&scene(&r, &a, None));
+            assert!(items.contains(&MoreItem::CopyDownloadLink));
+            assert!(items.contains(&MoreItem::CopySourcePageLink));
+        }
+
+        // 本机 .torrent 文件无 info_hash 时不提供无效的复制下载链接
+        let mut local_unknown = crate::tasks::sample::row(Status::Preparing, false, None);
+        local_unknown.task.spec.url = hs_m3u8_core::Url::parse("file:///tmp/demo.torrent").unwrap();
+        local_unknown.task.spec.kind = Kind::Pending(solen_app::PendingSpec {
+            folder: std::path::PathBuf::from("/tmp"),
+            auto_categorize: false,
+            torrent_info_hash: None,
+        });
+        let items = more_items(&scene(&local_unknown, &a, None));
+        assert!(!items.contains(&MoreItem::CopyDownloadLink));
     }
 }

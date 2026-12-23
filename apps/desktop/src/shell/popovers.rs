@@ -1487,6 +1487,20 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(4.))
+            .when(summary.copyable_links > 0, |card| {
+                card.child(
+                    Button::new(
+                        "multi-more-copy-links",
+                        tr!("复制下载链接", "複製下載連結", "Copy download links"),
+                        Kind::Text,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.multi_copy_links(cx);
+                        this.close_popover(cx);
+                    })),
+                )
+            })
             .when(summary.queued > 0, |card| {
                 card.child(
                     Button::new(

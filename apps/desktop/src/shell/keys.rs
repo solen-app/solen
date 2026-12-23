@@ -11,6 +11,7 @@ actions!(
     shell,
     [
         PasteLink,
+        CopyLink,
         NewTask,
         OpenSettings,
         FocusSearch,
@@ -31,14 +32,15 @@ pub(super) const LEAVING: &str = "Leaving";
 const TASKS: &str = "Tasks && !Input && !TaskProxy";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 12] {
-    let (paste, new_task, settings, find, select_all) = if cfg!(target_os = "macos") {
-        ("cmd-v", "cmd-n", "cmd-,", "cmd-f", "cmd-a")
+pub fn key_bindings() -> [KeyBinding; 13] {
+    let (paste, copy, new_task, settings, find, select_all) = if cfg!(target_os = "macos") {
+        ("cmd-v", "cmd-c", "cmd-n", "cmd-,", "cmd-f", "cmd-a")
     } else {
-        ("ctrl-v", "ctrl-n", "ctrl-,", "ctrl-f", "ctrl-a")
+        ("ctrl-v", "ctrl-c", "ctrl-n", "ctrl-,", "ctrl-f", "ctrl-a")
     };
     [
         KeyBinding::new(paste, PasteLink, Some(SHELL)),
+        KeyBinding::new(copy, CopyLink, Some(TASKS)),
         KeyBinding::new(new_task, NewTask, Some(SHELL)),
         KeyBinding::new(settings, OpenSettings, Some(SHELL)),
         KeyBinding::new(find, FocusSearch, Some(SHELL)),
@@ -67,6 +69,21 @@ impl Shell {
             SHELL
         } else {
             SHELL_AND_TASKS
+        }
+    }
+
+    pub(super) fn copy_link_key(&mut self, _: &CopyLink, _: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some()
+            || self.overlay.is_some()
+            || self.popover.is_some()
+            || self.web_page(cx).is_some()
+        {
+            return;
+        }
+        if self.list.read(cx).is_multi() {
+            self.multi_copy_links(cx);
+        } else if let Some(id) = self.selected(cx) {
+            self.copy_task_download_link(id, cx);
         }
     }
 
