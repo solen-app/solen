@@ -99,116 +99,142 @@ struct Surface {
 }
 
 impl Drop for Renderer {
-    /// wgpu 释放队列时等 GPU 空闲，设备已坏（显存不足、驱动出错）时它 panic，与等画完时一样收住（见
+    /// wgpu 释放队列时等 GPU 空闲，设备已坏（显存不足、驱动出错）时它 panic，与初始化、画帧时一样收住（见
     /// [`panics_contained`]）。释放时设备出错不报：渲染器已不再用，没有可报的对象。
     fn drop(&mut self) {
         if let Some(gpu) = self.gpu.take() {
-            let _released = contained(move || drop(gpu));
+            let _released = contained("释放 GPU 资源时设备出错", move || {
+                drop(gpu);
+                Ok(())
+            });
         }
     }
 }
 
 impl Renderer {
-    /// 取一个 GPU 适配器（偏好低功耗的集成显卡）并建设备与管线。
+    /// 取一个 GPU 适配器（偏好低功耗的集成显卡）并建设备与管线。整个初始化过程均在 panic 受控区（见
+    /// [`panics_contained`]）内执行，防止异常驱动或第三方图形注入层导致的 wgpu panic 中止主进程。
     pub fn new() -> Result<Renderer, Error> {
-        // 只画到屏幕外的纹理，不要窗口
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            ..Default::default()
-        }))
-        .map_err(|error| Error::NoAdapter(error.to_string()))?;
-        let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
-            return Err(Error::SoftwareAdapter(info.name));
-        }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("solen-scene"),
-            ..Default::default()
-        }))
-        .map_err(|error| Error::NoDevice(error.to_string()))?;
-        let (pipeline, uniforms, bind_group) = scoped(&device, || {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("scene"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("scene.wgsl"))),
-            });
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("scene"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        contained("初始化 GPU 渲染器时设备出错", || {
+            // 只画到屏幕外的纹理，不要窗口
+            let instance = wgpu::Instance::new(instance_descriptor());
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    ..Default::default()
+                }))
+                .map_err(|error| Error::NoAdapter(error.to_string()))?;
+            let info = adapter.get_info();
+            if info.device_type == wgpu::DeviceType::Cpu {
+                return Err(Error::SoftwareAdapter(info.name));
+            }
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("solen-scene"),
+                    ..Default::default()
+                }))
+                .map_err(|error| Error::NoDevice(error.to_string()))?;
+            let (pipeline, uniforms, bind_group) = scoped(&device, || {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("scene"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("scene.wgsl"))),
+                });
+                let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("scene"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                });
+                let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("scene params"),
+                    size: UNIFORM_SIZE,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("scene"),
+                    layout: &layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.as_entire_binding(),
+                    }],
+                });
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("scene"),
+                        bind_group_layouts: &[Some(&layout)],
+                        ..Default::default()
+                    });
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("scene"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vertex"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
                     },
-                    count: None,
-                }],
-            });
-            let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("scene params"),
-                size: UNIFORM_SIZE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("scene"),
-                layout: &layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.as_entire_binding(),
-                }],
-            });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("scene"),
-                bind_group_layouts: &[Some(&layout)],
-                ..Default::default()
-            });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("scene"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fragment"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fragment"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                Ok((pipeline, uniforms, bind_group))
+            })?;
+            Ok(Renderer {
+                gpu: Some(Gpu {
+                    device,
+                    queue,
+                    pipeline,
+                    uniforms,
+                    bind_group,
+                    surface: None,
                 }),
-                multiview_mask: None,
-                cache: None,
-            });
-            Ok((pipeline, uniforms, bind_group))
-        })?;
-        Ok(Renderer {
-            gpu: Some(Gpu {
-                device,
-                queue,
-                pipeline,
-                uniforms,
-                bind_group,
-                surface: None,
-            }),
+            })
         })
     }
 
     /// 按 `params` 画一帧并读回；阻塞到 GPU 画完，最多等 2 秒（驱动卡住时报 [`Error::Gpu`]）。
+    /// 全程在 panic 受控区（见 [`panics_contained`]）内执行，确保 wgpu 外部设备故障不会中止进程。
     pub fn render(&mut self, params: &Params) -> Result<Frame, Error> {
         let gpu = self.gpu.as_mut().expect("GPU 对象只在释放时取走");
         let device = gpu.device.clone();
-        scoped(&device, || gpu.render(params))
+        contained("等 GPU 画完时设备出错", || {
+            scoped(&device, || gpu.render(params))
+        })
     }
+}
+
+#[cfg(target_os = "windows")]
+fn instance_descriptor() -> wgpu::InstanceDescriptor {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    // Windows 默认仅使用系统内置 DX12，避免启动时探测易受第三方注入层（录屏/性能浮层）或老驱动影响的
+    // Vulkan / OpenGL ICD；需要调试时仍可通过 WGPU_BACKEND 显式覆盖。
+    descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+    descriptor
+}
+
+#[cfg(not(target_os = "windows"))]
+fn instance_descriptor() -> wgpu::InstanceDescriptor {
+    wgpu::InstanceDescriptor::new_without_display_handle()
 }
 
 impl Gpu {
@@ -285,14 +311,12 @@ impl Gpu {
             // 接收端在下面等着，发送失败只会是这个函数已经因超时返回
             let _waited = sender.send(result);
         });
-        let device = &self.device;
-        contained(|| {
-            device.poll(wgpu::PollType::Wait {
+        self.device
+            .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
                 timeout: Some(FRAME_TIMEOUT),
             })
-        })?
-        .map_err(|error| Error::Gpu(error.to_string()))?;
+            .map_err(|error| Error::Gpu(error.to_string()))?;
         receiver
             .recv_timeout(FRAME_TIMEOUT)
             .map_err(|_| Error::Gpu("读回没有完成".to_owned()))?
@@ -353,27 +377,35 @@ thread_local! {
     static CONTAINED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// 当前线程上此刻发生的 panic 会被渲染器收住、转成 [`Error::Gpu`]：只在等 GPU 画完与释放渲染器的那一刻为真。应用把 panic 当不变量
-/// 被破坏、中止进程时，据此放过这一种。
+/// 当前线程上此刻发生的 panic 会被渲染器收住、转成 [`Error::Gpu`]：在初始化 GPU、画帧与释放渲染器期间为真。
+/// 应用把 panic 当不变量被破坏、中止进程时，据此放过这一种。
 pub fn panics_contained() -> bool {
     CONTAINED.get()
 }
 
-/// 做 `work`，期间的 panic 收住、转成 [`Error::Gpu`]。只用在等 GPU 画完与释放渲染器上：这两处 wgpu 遇到设备丢失、显存
-/// 不足等它认为致命的错误时不返回错误而是 panic，那是外部的故障，不是本库的不变量被破坏。panic 时 wgpu 不拿着会中毒的锁（它的锁
-/// 不中毒），收住后这个渲染器的设备照样能用或照样报错。
-fn contained<T>(work: impl FnOnce() -> T) -> Result<T, Error> {
-    CONTAINED.set(true);
-    let result = std::panic::catch_unwind(AssertUnwindSafe(work));
-    CONTAINED.set(false);
-    result.map_err(|panic| {
-        let reason = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("没有说明");
-        Error::Gpu(format!("等 GPU 画完时设备出错：{reason}"))
-    })
+struct ContainedGuard(bool);
+
+impl Drop for ContainedGuard {
+    fn drop(&mut self) {
+        CONTAINED.set(self.0);
+    }
+}
+
+/// 做 `work`，期间的 panic 收住、转成 [`Error::Gpu`]。wgpu 在初始化、画帧、设备丢失与释放资源时可能把外部驱动故障
+/// 以 panic 抛出，收住后允许界面安全降级为静态背景而不中止整个应用。支持嵌套调用并保证退出时恢复原标记。
+fn contained<T>(context: &str, work: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    let _guard = ContainedGuard(CONTAINED.replace(true));
+    match std::panic::catch_unwind(AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(panic) => {
+            let reason = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("没有说明");
+            Err(Error::Gpu(format!("{context}：{reason}")))
+        }
+    }
 }
 
 /// 在错误作用域里做 `work`：期间 GPU 报的校验错误、显存不足与内部错误收下来变成 [`Error::Gpu`]（几个都有时取第一
@@ -434,4 +466,27 @@ fn uniform_bytes(params: &Params) -> Vec<u8> {
         .flatten()
         .flat_map(|value| value.to_ne_bytes())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contained_catches_panics_and_preserves_nested_state() {
+        assert!(!panics_contained());
+        let err = contained::<()>("初始化 GPU 渲染器时设备出错", || {
+            assert!(panics_contained());
+            let inner = contained("内部测试", || {
+                assert!(panics_contained());
+                Ok(42)
+            });
+            assert_eq!(inner.unwrap(), 42);
+            assert!(panics_contained(), "内层退出后外层仍应保持受控状态");
+            panic!("模拟驱动崩溃");
+        })
+        .unwrap_err();
+        assert!(!panics_contained(), "异常展开退出后必须恢复为非受控状态");
+        assert!(err.to_string().contains("模拟驱动崩溃"), "{err}");
+    }
 }

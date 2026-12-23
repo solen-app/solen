@@ -22,6 +22,14 @@ fn main() {
     {
         panic!("{error}");
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // gpui-pre-windows 的 JumpList 代码引用了 Win10 1903+ 才提供的 icuuc.dll!u_strlen；
+        // Solen 在 Windows 上不使用 JumpList，延迟加载该 DLL 以兼容 Win10 1809 LTSC 等旧版本。
+        println!("cargo:rustc-link-lib=delayimp");
+        println!("cargo:rustc-link-arg-bin=solen=/DELAYLOAD:icuuc.dll");
+    }
 }
 
 fn runtime() {
