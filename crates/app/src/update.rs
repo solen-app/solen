@@ -6,13 +6,29 @@
 //! 签名的可信注释为 `solen <版本> <文件名>`（发版时写入，见 .github/workflows/release.yml），逐字核对：别的版本或别的
 //! 文件的有效签名不能拿来冒充。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use hs_m3u8_core::{Engine, Proxy, Source, Url};
 use serde::Deserialize;
 
 use crate::Error;
+
+/// GitHub 官方最新 Release REST API 端点（回退权威源）。
+pub const OFFICIAL_GITHUB_LATEST: &str =
+    "https://api.github.com/repos/solen-app/solen/releases/latest";
+/// 官网最新稳定版元数据端点（优先源，支持 ETag 条件请求）。
+pub const OFFICIAL_SITE_RELEASE: &str = "https://solenapp.org/release.json";
+/// 官网匿名只读休眠 WebSocket 实时更新广播端点。
+pub const OFFICIAL_LIVE_WS: &str = "wss://solenapp.org/updates/live";
+/// 官网安装包与 `.minisig` 边缘镜像前缀。
+pub const OFFICIAL_MIRROR_DL_BASE: &str = "https://solenapp.org/dl/";
+
+const OFFICIAL_RELEASE_TAG_BASE: &str = "https://github.com/solen-app/solen/releases/tag/";
+const OFFICIAL_RELEASE_DOWNLOAD_BASE: &str =
+    "https://github.com/solen-app/solen/releases/download/";
 
 /// 查最新的 Release 时响应体最多多少字节：GitHub 的 Release 说明连同各附件的信息远小于它。
 const RELEASE_LIMIT: u64 = 1 << 20;
@@ -20,6 +36,10 @@ const RELEASE_LIMIT: u64 = 1 << 20;
 const SIGNATURE_LIMIT: u64 = 4 << 10;
 /// 读安装包验签时每次读多少字节。
 const READ_CHUNK: usize = 1 << 20;
+/// 元数据条件检查请求超时。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+/// 边缘镜像拉取 `.minisig` 超时，超时后立即回退 GitHub 直链。
+const MIRROR_SIGNATURE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// 程序旁标记安装来源的文件名（纯文本，第一行有效内容为来源名，如 `scoop`、`portable`、`deb`、`rpm`）。
 /// 存在该文件时禁用应用内原地覆盖更新，改为按来源给出对应的升级方式。
@@ -193,6 +213,12 @@ pub fn detect_managed_by_in(exe_dir: Option<&Path>) -> Option<ManagedBy> {
 pub struct UpdateFeed {
     /// GitHub REST API 的最新 Release（`https://api.github.com/repos/<所有者>/<仓库>/releases/latest`）
     pub latest: Url,
+    /// 官网 `release.json` 元数据地址（支持 ETag 条件请求，优先访问、失败自动回退 `latest`）
+    pub site_release: Option<Url>,
+    /// 官网只读休眠 WebSocket 实时广播地址（如 `wss://solenapp.org/updates/live`）
+    pub live_ws: Option<Url>,
+    /// 官网边缘镜像下载基址（如 `https://solenapp.org/dl/`），下载安装包与 `.minisig` 优先尝试、失败自动回退 GitHub 直链
+    pub mirror_dl_base: Option<Url>,
     /// minisign 公钥（公钥文件的第二行，base64）
     pub public_key: String,
     /// 下载的安装包与 macOS 挂载磁盘映像的目录，每次启动时清掉（[`sweep`]）；退出后没装上的原因写在它旁边的
@@ -200,6 +226,55 @@ pub struct UpdateFeed {
     pub dir: PathBuf,
     /// 外部安装来源标记（见 [`detect_managed_by`]）；为 `Some` 时允许检查更新，禁止下载和原地覆盖安装
     pub managed_by: Option<ManagedBy>,
+}
+
+impl UpdateFeed {
+    /// 构造官方更新源（官网实时广播 + 官网 ETag 条件检查 + 官网 `/dl/` 边缘加速 + GitHub Releases 权威回退）。
+    pub fn official(public_key: String, dir: PathBuf, managed_by: Option<ManagedBy>) -> Self {
+        UpdateFeed {
+            latest: Url::parse(OFFICIAL_GITHUB_LATEST).expect("写死的官方 GitHub 地址有效"),
+            site_release: Some(
+                Url::parse(OFFICIAL_SITE_RELEASE).expect("写死的官网 release.json 地址有效"),
+            ),
+            live_ws: Some(Url::parse(OFFICIAL_LIVE_WS).expect("写死的官网实时广播地址有效")),
+            mirror_dl_base: Some(
+                Url::parse(OFFICIAL_MIRROR_DL_BASE).expect("写死的官网边缘下载前缀有效"),
+            ),
+            public_key,
+            dir,
+            managed_by,
+        }
+    }
+
+    /// 构造仅查单一 GitHub REST API 地址的更新源（用于调试或本地端到端测试）。
+    pub fn github_only(
+        latest: Url,
+        public_key: String,
+        dir: PathBuf,
+        managed_by: Option<ManagedBy>,
+    ) -> Self {
+        UpdateFeed {
+            latest,
+            site_release: None,
+            live_ws: None,
+            mirror_dl_base: None,
+            public_key,
+            dir,
+            managed_by,
+        }
+    }
+}
+
+/// 带 ETag 条件检查的更新结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    /// 服务端返回 HTTP 304 Not Modified，元数据和本地已核验状态一致。
+    NotModified { etag: Option<String> },
+    /// 完成一次完整元数据核验；`release` 为 `None` 表示当前已是最新或更高版本。
+    Checked {
+        release: Option<Box<Release>>,
+        etag: Option<String>,
+    },
 }
 
 /// 版本号 `主.次.修订`。
@@ -253,8 +328,14 @@ pub struct Release {
 pub struct Package {
     /// 文件名，如 `Solen_0.6.0_aarch64.dmg`
     pub name: String,
+    /// 官方 GitHub Releases 权威下载地址（边缘镜像不可用或验签失败时的必选回退）
     pub url: Url,
+    /// 官方 GitHub Releases 权威 `.minisig` 下载地址
     pub signature: Url,
+    /// 官网边缘镜像下载地址（如 `https://solenapp.org/dl/Solen_0.7.9_aarch64.dmg`），优先尝试
+    pub mirror_url: Option<Url>,
+    /// 官网边缘镜像 `.minisig` 下载地址，优先尝试
+    pub mirror_signature: Option<Url>,
     /// 字节数
     pub size: u64,
 }
@@ -269,6 +350,31 @@ const PACKAGE_SHAPE: Option<(&str, &str)> =
     } else {
         None
     };
+
+/// 本平台在官网 `release.json` / 实时广播帧 `files` 映射中的键名；不支持自动更新的平台为 None。
+const PACKAGE_PLATFORM_KEY: Option<&str> =
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("macos")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("windows")
+    } else {
+        None
+    };
+
+/// 官网 `release.json` 及 `wss://solenapp.org/updates/live` 广播帧结构。
+#[derive(Deserialize)]
+struct SiteSnapshot {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    version: String,
+    files: HashMap<String, SiteFile>,
+}
+
+#[derive(Deserialize)]
+struct SiteFile {
+    name: String,
+    bytes: u64,
+}
 
 /// GitHub REST API 的 Release，只取用到的字段。
 #[derive(Deserialize)]
@@ -293,14 +399,127 @@ fn url_of(text: &str) -> Result<Url, Error> {
         .map_err(|error| Error::Update(format!("最新版本的信息里的地址认不出：{text}（{error}）")))
 }
 
-/// 查 `feed` 上最新的 Release，经代理 `proxy`；不比 `current` 新时为 None。取不到时报 [`Error::UpdateCheck`]，不是 GitHub 的 Release、版本号认不出，
-/// 或本平台能自动装而 Release 里没有本平台的安装包与签名时报 [`Error::Update`]。
+/// 按镜像基址与精确资产文件名拼接边缘镜像地址。
+fn mirror_asset_url(base: Option<&Url>, asset_name: &str) -> Option<Url> {
+    let base = base?;
+    let mut joined = base.clone();
+    if !joined.path().ends_with('/') {
+        let with_slash = format!("{}/", joined.path());
+        joined.set_path(&with_slash);
+    }
+    joined.join(asset_name).ok()
+}
+
+/// 构造用于元数据条件请求的受控 `reqwest::Client`（禁止跨源重定向，完整复用系统/手动代理）。
+fn build_check_client(proxy: &Proxy) -> Result<reqwest::Client, Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(CHECK_TIMEOUT)
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Solen");
+    match proxy {
+        Proxy::Direct => {
+            builder = builder.no_proxy();
+        }
+        Proxy::System => {
+            let system = hs_m3u8_core::system_proxy()
+                .map_err(|error| Error::Update(format!("读取系统代理失败：{error}")))?;
+            builder = match system {
+                Some(system) => builder.proxy(reqwest::Proxy::custom(move |url| {
+                    system.proxy_for(url).cloned()
+                })),
+                None => builder.no_proxy(),
+            };
+        }
+        Proxy::Url(url) => {
+            let p = reqwest::Proxy::all(url.as_str())
+                .map_err(|error| Error::Update(format!("代理配置无效：{error}")))?;
+            builder = builder.proxy(p);
+        }
+    }
+    builder
+        .build()
+        .map_err(|error| Error::Update(format!("初始化更新客户端失败：{error}")))
+}
+
+/// 受限字节流读取 HTTP 响应体，防止超限响应占用内存。
+async fn read_limited_response(mut resp: reqwest::Response, limit: u64) -> Result<Vec<u8>, Error> {
+    if resp.content_length().is_some_and(|len| len > limit) {
+        return Err(Error::Update("更新元数据响应超过大小上限".to_owned()));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|error| Error::Update(format!("读取更新元数据失败：{error}")))?
+    {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > limit {
+            return Err(Error::Update("更新元数据响应超过大小上限".to_owned()));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// 查 `feed` 上最新的 Release，经代理 `proxy`；不比 `current` 新时为 None。
 pub(crate) async fn check(
     engine: &Engine,
     feed: &UpdateFeed,
     proxy: &Proxy,
     current: Version,
 ) -> Result<Option<Release>, Error> {
+    match check_conditional(engine, feed, proxy, current, None).await? {
+        UpdateCheckOutcome::NotModified { .. } => Ok(None),
+        UpdateCheckOutcome::Checked { release, .. } => Ok(release.map(|r| *r)),
+    }
+}
+
+/// 带 `If-None-Match` (`ETag`) 条件请求的更新检查：优先访问官网 `release.json`（304 零正文），
+/// 失败或超时时自动回退至 GitHub Releases REST API。
+pub(crate) async fn check_conditional(
+    engine: &Engine,
+    feed: &UpdateFeed,
+    proxy: &Proxy,
+    current: Version,
+    etag: Option<&str>,
+) -> Result<UpdateCheckOutcome, Error> {
+    if let Some(site_url) = &feed.site_release
+        && let Ok(client) = build_check_client(proxy)
+    {
+        let mut req = client.get(site_url.as_str());
+        if let Some(tag) = etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+        if let Ok(resp) = req.send().await {
+            let resp_etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                return Ok(UpdateCheckOutcome::NotModified {
+                    etag: resp_etag.or_else(|| etag.map(str::to_owned)),
+                });
+            }
+            if resp.status() == reqwest::StatusCode::OK
+                && let Ok(body) = read_limited_response(resp, RELEASE_LIMIT).await
+                && let Ok(release) = release_of_site_snapshot(
+                    &body,
+                    current,
+                    PACKAGE_SHAPE,
+                    PACKAGE_PLATFORM_KEY,
+                    feed.mirror_dl_base.as_ref(),
+                )
+            {
+                return Ok(UpdateCheckOutcome::Checked {
+                    release: release.map(Box::new),
+                    etag: resp_etag,
+                });
+            }
+        }
+    }
+
+    // 官网元数据不可用或解析失败时无缝回退 GitHub Releases REST API
     let mut source = Source::new(feed.latest.clone());
     source.http.proxy = proxy.clone();
     source.http.headers = vec![
@@ -314,7 +533,100 @@ pub(crate) async fn check(
         .fetch(&source, RELEASE_LIMIT)
         .await
         .map_err(Error::UpdateCheck)?;
-    release_of(&fetched.body, current, PACKAGE_SHAPE)
+    let release = release_of(
+        &fetched.body,
+        current,
+        PACKAGE_SHAPE,
+        feed.mirror_dl_base.as_ref(),
+    )?;
+    Ok(UpdateCheckOutcome::Checked {
+        release: release.map(Box::new),
+        etag: None,
+    })
+}
+
+/// 解析 `wss://solenapp.org/updates/live` 推送的实时广播帧（要求 `type == "release"`）。
+pub(crate) fn release_of_live_frame(
+    body: &[u8],
+    current: Version,
+    mirror_dl_base: Option<&Url>,
+) -> Result<Option<Release>, Error> {
+    let snapshot: SiteSnapshot = serde_json::from_slice(body)
+        .map_err(|error| Error::Update(format!("实时更新帧格式认不出：{error}")))?;
+    if snapshot.kind.as_deref() != Some("release") {
+        return Err(Error::Update("实时更新帧缺少 release 类型标记".to_owned()));
+    }
+    release_from_site_snapshot(
+        snapshot,
+        current,
+        PACKAGE_SHAPE,
+        PACKAGE_PLATFORM_KEY,
+        mirror_dl_base,
+    )
+}
+
+/// 解析官网 `release.json` 快照（或实时帧），版本 `<= current` 时返回 `Ok(None)`，严格防降级。
+fn release_of_site_snapshot(
+    body: &[u8],
+    current: Version,
+    shape: Option<(&str, &str)>,
+    platform_key: Option<&str>,
+    mirror_dl_base: Option<&Url>,
+) -> Result<Option<Release>, Error> {
+    let snapshot: SiteSnapshot = serde_json::from_slice(body)
+        .map_err(|error| Error::Update(format!("官网版本快照格式认不出：{error}")))?;
+    release_from_site_snapshot(snapshot, current, shape, platform_key, mirror_dl_base)
+}
+
+fn release_from_site_snapshot(
+    snapshot: SiteSnapshot,
+    current: Version,
+    shape: Option<(&str, &str)>,
+    platform_key: Option<&str>,
+    mirror_dl_base: Option<&Url>,
+) -> Result<Option<Release>, Error> {
+    let version = Version::parse(snapshot.version.trim())
+        .ok_or_else(|| Error::Update(format!("官网快照的版本号认不出：{}", snapshot.version)))?;
+    if version <= current {
+        return Ok(None);
+    }
+    let tag = format!("v{version}");
+    let page = url_of(&format!("{OFFICIAL_RELEASE_TAG_BASE}{tag}"))?;
+    let package = match (shape, platform_key) {
+        (Some((prefix, suffix)), Some(key)) => {
+            let expected_name = format!("{prefix}{version}{suffix}");
+            let file = snapshot
+                .files
+                .get(key)
+                .ok_or_else(|| Error::Update(format!("官网快照里没有 {key} 平台安装包")))?;
+            if file.name != expected_name || file.bytes == 0 {
+                return Err(Error::Update(format!(
+                    "官网快照里的 {key} 安装包信息异常（{}）",
+                    file.name
+                )));
+            }
+            let sig_name = format!("{expected_name}.minisig");
+            let official_url = url_of(&format!(
+                "{OFFICIAL_RELEASE_DOWNLOAD_BASE}{tag}/{expected_name}"
+            ))?;
+            let official_sig =
+                url_of(&format!("{OFFICIAL_RELEASE_DOWNLOAD_BASE}{tag}/{sig_name}"))?;
+            Some(Package {
+                name: expected_name.clone(),
+                url: official_url,
+                signature: official_sig,
+                mirror_url: mirror_asset_url(mirror_dl_base, &expected_name),
+                mirror_signature: mirror_asset_url(mirror_dl_base, &sig_name),
+                size: file.bytes,
+            })
+        }
+        _ => None,
+    };
+    Ok(Some(Release {
+        version,
+        page,
+        package,
+    }))
 }
 
 /// 读 GitHub 的 Release（见 [`check`]），本平台的安装包文件名为 `<prefix><版本><suffix>`。
@@ -322,6 +634,7 @@ fn release_of(
     body: &[u8],
     current: Version,
     shape: Option<(&str, &str)>,
+    mirror_dl_base: Option<&Url>,
 ) -> Result<Option<Release>, Error> {
     let release: GitHubRelease = serde_json::from_slice(body)
         .map_err(|error| Error::Update(format!("最新版本的信息认不出：{error}")))?;
@@ -339,10 +652,11 @@ fn release_of(
     if version <= current {
         return Ok(None);
     }
+    let official_prefix = format!("{OFFICIAL_RELEASE_DOWNLOAD_BASE}v{version}/");
     let package = shape
         .map(|(prefix, suffix)| {
             let name = format!("{prefix}{version}{suffix}");
-            let signature = format!("{name}.minisig");
+            let signature_name = format!("{name}.minisig");
             let find = |wanted: &str| {
                 release
                     .assets
@@ -350,11 +664,23 @@ fn release_of(
                     .find(|asset| asset.name == wanted)
                     .ok_or_else(|| Error::Update(format!("{version} 的 Release 里没有 {wanted}")))
             };
-            let (asset, signed) = (find(&name)?, find(&signature)?);
+            let (asset, signed) = (find(&name)?, find(&signature_name)?);
+            let url = url_of(&asset.browser_download_url)?;
+            let signature = url_of(&signed.browser_download_url)?;
+            // 仅当资产来自官方 solen-app/solen 发布路径时才关联官网边缘镜像
+            let is_official = asset.browser_download_url == format!("{official_prefix}{name}");
+            let mirror_url = is_official
+                .then(|| mirror_asset_url(mirror_dl_base, &name))
+                .flatten();
+            let mirror_signature = is_official
+                .then(|| mirror_asset_url(mirror_dl_base, &signature_name))
+                .flatten();
             Ok::<_, Error>(Package {
                 name,
-                url: url_of(&asset.browser_download_url)?,
-                signature: url_of(&signed.browser_download_url)?,
+                url,
+                signature,
+                mirror_url,
+                mirror_signature,
                 size: asset.size,
             })
         })
@@ -366,27 +692,50 @@ fn release_of(
     }))
 }
 
-/// 取安装包的签名，用 `public_key` 解出并核对它是 `release` 的 `package` 的（可信注释）：返回解出的签名，下载完再验
-/// 内容。取不到、认不出、公钥对不上或注释不符时报 [`Error::Update`]。
-pub(crate) async fn signature(
+/// 从给定地址拉取并校验 `.minisig` 文本的可信注释。
+async fn fetch_and_parse_signature(
     engine: &Engine,
     proxy: &Proxy,
-    public_key: &str,
-    release: &Release,
-    package: &Package,
-) -> Result<(minisign_verify::PublicKey, minisign_verify::Signature), Error> {
-    let key = minisign_verify::PublicKey::from_base64(public_key)
-        .map_err(|error| Error::Update(format!("更新的公钥认不出：{error}")))?;
-    let mut source = Source::new(package.signature.clone());
+    url: &Url,
+    version: Version,
+    package_name: &str,
+) -> Result<minisign_verify::Signature, Error> {
+    let mut source = Source::new(url.clone());
     source.http.proxy = proxy.clone();
     let fetched = engine
         .fetch(&source, SIGNATURE_LIMIT)
         .await
-        .map_err(|error| Error::Update(format!("取不到 {} 的签名：{error}", package.name)))?;
+        .map_err(|error| Error::Update(format!("取不到 {package_name} 的签名：{error}")))?;
     let text = String::from_utf8(fetched.body)
-        .map_err(|_| Error::Update(format!("{} 的签名不是 UTF-8 的文字", package.name)))?;
-    let signature = signed_for(&text, release.version, &package.name)?;
-    Ok((key, signature))
+        .map_err(|_| Error::Update(format!("{package_name} 的签名不是 UTF-8 的文字")))?;
+    signed_for(&text, version, package_name)
+}
+
+/// 从指定地址拉取并解析 `.minisig` 签名（带可选超时），核对公钥与 `solen <version> <name>` 可信注释。
+pub(crate) async fn signature_from(
+    engine: &Engine,
+    proxy: &Proxy,
+    public_key: &str,
+    version: Version,
+    package_name: &str,
+    sig_url: &Url,
+    timeout: Option<Duration>,
+) -> Result<(minisign_verify::PublicKey, minisign_verify::Signature), Error> {
+    let key = minisign_verify::PublicKey::from_base64(public_key)
+        .map_err(|error| Error::Update(format!("更新的公钥认不出：{error}")))?;
+    let fetch = fetch_and_parse_signature(engine, proxy, sig_url, version, package_name);
+    let sig = match timeout {
+        Some(limit) => tokio::time::timeout(limit, fetch)
+            .await
+            .map_err(|_| Error::Update(format!("取不到 {package_name} 的签名：请求超时")))??,
+        None => fetch.await?,
+    };
+    Ok((key, sig))
+}
+
+/// 边缘镜像 `.minisig` 拉取超时，供服务层按候选源独立拉取签名时使用。
+pub(crate) fn mirror_signature_timeout() -> Duration {
+    MIRROR_SIGNATURE_TIMEOUT
 }
 
 /// 解出签名并核对可信注释为 `solen <version> <name>`。
@@ -908,7 +1257,7 @@ mod tests {
                 "solen_0.3.0_x64-setup.exe",
             ],
         );
-        let release = release_of(&body, current, Some(("Solen_", "_aarch64.dmg")))
+        let release = release_of(&body, current, Some(("Solen_", "_aarch64.dmg")), None)
             .unwrap()
             .unwrap();
         assert_eq!(release.version.to_string(), "0.3.0");
@@ -919,23 +1268,73 @@ mod tests {
             "https://example.test/Solen_0.3.0_aarch64.dmg.minisig"
         );
         // 没有签名的安装包不用
-        let missing = release_of(&body, current, Some(("solen_", "_x64-setup.exe"))).unwrap_err();
+        let missing =
+            release_of(&body, current, Some(("solen_", "_x64-setup.exe")), None).unwrap_err();
         assert!(
             missing
                 .to_string()
                 .contains("solen_0.3.0_x64-setup.exe.minisig")
         );
         // 不能自动装的平台只给网页
-        let page = release_of(&body, current, None).unwrap().unwrap();
+        let page = release_of(&body, current, None, None).unwrap().unwrap();
         assert_eq!(page.package, None);
         // 不比现在的新
         let same = Version::parse("0.3.0").unwrap();
         assert_eq!(
-            release_of(&body, same, Some(("Solen_", "_aarch64.dmg"))).unwrap(),
+            release_of(&body, same, Some(("Solen_", "_aarch64.dmg")), None).unwrap(),
             None
         );
-        assert!(release_of(&github("0.3.0", &[]), current, None).is_err());
-        assert!(release_of(b"<html>", current, None).is_err());
+        assert!(release_of(&github("0.3.0", &[]), current, None, None).is_err());
+        assert!(release_of(b"<html>", current, None, None).is_err());
+
+        // 官网快照与实时广播帧解析（含边缘镜像路径与防降级）
+        let site_body = serde_json::json!({
+            "type": "release",
+            "version": "0.9.0",
+            "date": "2026-12-23",
+            "files": {
+                "macos": { "name": "Solen_0.9.0_aarch64.dmg", "bytes": 12345 },
+                "windows": { "name": "solen_0.9.0_x64-setup.exe", "bytes": 23456 }
+            }
+        })
+        .to_string();
+        let mirror_base = Url::parse(OFFICIAL_MIRROR_DL_BASE).unwrap();
+        let from_site = release_of_site_snapshot(
+            site_body.as_bytes(),
+            current,
+            Some(("Solen_", "_aarch64.dmg")),
+            Some("macos"),
+            Some(&mirror_base),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_site.version.to_string(), "0.9.0");
+        let site_pkg = from_site.package.unwrap();
+        assert_eq!(
+            site_pkg.mirror_url.as_ref().map(Url::as_str),
+            Some("https://solenapp.org/dl/Solen_0.9.0_aarch64.dmg")
+        );
+        assert_eq!(
+            site_pkg.mirror_signature.as_ref().map(Url::as_str),
+            Some("https://solenapp.org/dl/Solen_0.9.0_aarch64.dmg.minisig")
+        );
+        assert_eq!(
+            site_pkg.url.as_str(),
+            "https://github.com/solen-app/solen/releases/download/v0.9.0/Solen_0.9.0_aarch64.dmg"
+        );
+        // 降级版本被忽略
+        let newer = Version::parse("1.0.0").unwrap();
+        assert_eq!(
+            release_of_site_snapshot(
+                site_body.as_bytes(),
+                newer,
+                Some(("Solen_", "_aarch64.dmg")),
+                Some("macos"),
+                Some(&mirror_base),
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

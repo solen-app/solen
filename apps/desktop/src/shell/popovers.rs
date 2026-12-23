@@ -344,6 +344,13 @@ impl Shell {
                 .right(px(16.))
                 .w(px(184.))
                 .into_any_element(),
+            Popover::UpdateReady => self
+                .render_update_ready_card(cx)
+                .absolute()
+                .top(px(TITLE_HEIGHT + 4.))
+                .right(px(120.))
+                .w(px(320.))
+                .into_any_element(),
         };
         Some(
             div()
@@ -1376,6 +1383,132 @@ impl Shell {
             .flex_col()
             .gap(px(12.))
             .child(self.concurrency_controls(cx))
+    }
+
+    fn render_update_ready_card(&self, cx: &Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let (version, restart_after_queue) = {
+            let updates = self.updates.read(cx);
+            (updates.ready_version(), updates.restart_after_queue())
+        };
+        let (busy, recording) = {
+            let t = self.tasks.read(cx);
+            (t.busy(), t.recording())
+        };
+        let title = match version {
+            Some(v) => tr_format!(
+                "v{v} 已下载并完成离线验签",
+                "v{v} 已下載並完成離線驗簽",
+                "v{v} verified offline"
+            ),
+            None => tr!("新版本已就绪", "新版本已就緒", "Update ready").to_owned(),
+        };
+        let detail = if busy > 0 {
+            if recording {
+                tr_format!(
+                    "当前有 {busy} 个进行中任务（含直播录制）。可等待全部任务安全完成后自动重启，避免中断录制或写盘。",
+                    "目前有 {busy} 個進行中任務（含直播錄製）。可等待全部任務安全完成後自動重新啟動，避免中斷錄製或寫入。",
+                    "{busy} active task(s), including live recording. Wait for the queue to finish safely before restarting."
+                )
+            } else {
+                tr_format!(
+                    "当前有 {busy} 个进行中或排队任务。可等待队列安全完成后自动重启，或立即暂停任务并重启。",
+                    "目前有 {busy} 個進行中或佇列任務。可等待佇列安全完成後自動重新啟動，或立即暫停任務並重新啟動。",
+                    "{busy} active or queued task(s). Restart automatically after the queue finishes, or pause and restart now."
+                )
+            }
+        } else {
+            tr!(
+                "安装包已通过内置公钥 minisign 签名校验，重启即可切换至新版本。",
+                "安裝包已通過內建公鑰 minisign 簽章驗證，重新啟動即可切換至新版本。",
+                "Verified against the embedded minisign public key. Restart to switch to the new version."
+            )
+            .to_owned()
+        };
+        let mut actions = div().flex().flex_col().gap(px(8.));
+        if busy > 0 {
+            actions = actions
+                .child(
+                    Button::new(
+                        "popover-update-after-queue",
+                        if restart_after_queue {
+                            tr!(
+                                "取消「当前队列完成后自动重启」",
+                                "取消「目前佇列完成後自動重新啟動」",
+                                "Cancel restart after queue"
+                            )
+                        } else {
+                            tr!(
+                                "当前队列完成后自动重启更新",
+                                "目前佇列完成後自動重新啟動更新",
+                                "Restart automatically after queue"
+                            )
+                        },
+                        if restart_after_queue {
+                            Kind::Secondary
+                        } else {
+                            Kind::Primary
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.updates.update(cx, |updates, cx| {
+                            updates.set_restart_after_queue(!restart_after_queue, cx);
+                        });
+                        this.popover = None;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    Button::new(
+                        "popover-update-restart-now",
+                        tr!(
+                            "立即暂停任务并重启更新",
+                            "立即暫停任務並重新啟動更新",
+                            "Pause tasks and restart now"
+                        ),
+                        Kind::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.popover = None;
+                        this.updates
+                            .update(cx, |updates, cx| updates.pause_tasks_and_restart_ready(cx));
+                        cx.notify();
+                    })),
+                );
+        } else {
+            actions = actions.child(
+                Button::new(
+                    "popover-update-restart-immediate",
+                    tr!("立即重启更新", "立即重新啟動更新", "Restart to update"),
+                    Kind::Primary,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.popover = None;
+                    this.updates
+                        .update(cx, |updates, cx| updates.apply_ready_and_restart(cx));
+                    cx.notify();
+                })),
+            );
+        }
+        div()
+            .id("update-ready-popover-card")
+            .occlude()
+            .p(px(16.))
+            .rounded(px(CONTAINER_RADIUS))
+            .bg(theme::bg())
+            .border_1()
+            .border_color(theme::outline())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .child(title),
+            )
+            .child(widgets::caption(detail))
+            .child(actions)
     }
 
     fn concurrency_controls(&self, cx: &Context<Self>) -> gpui_kit::Div {

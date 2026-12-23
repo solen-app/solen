@@ -37,6 +37,47 @@ impl DuplicatePolicy {
     }
 }
 
+/// 应用自动更新策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateMode {
+    /// 自动检查更新并趁队列空闲时在后台静默预下载与验签，就绪后顶栏提示重启生效（默认）
+    #[default]
+    AutoPrepare,
+    /// 自动接收新版本通知并提示，不自动下载安装包
+    NotifyOnly,
+    /// 不自动检查，不建立更新广播或条件检查连接
+    Manual,
+}
+
+impl UpdateMode {
+    pub fn code(self) -> &'static str {
+        match self {
+            UpdateMode::AutoPrepare => "auto-prepare",
+            UpdateMode::NotifyOnly => "notify-only",
+            UpdateMode::Manual => "manual",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<UpdateMode> {
+        match code {
+            "auto-prepare" => Some(UpdateMode::AutoPrepare),
+            "notify-only" => Some(UpdateMode::NotifyOnly),
+            "manual" => Some(UpdateMode::Manual),
+            _ => None,
+        }
+    }
+
+    /// 是否允许自动检查更新（`AutoPrepare` 与 `NotifyOnly` 均允许）。
+    pub fn checks_automatically(self) -> bool {
+        !matches!(self, UpdateMode::Manual)
+    }
+
+    /// 是否允许在空闲时后台静默预下载与验签。
+    pub fn auto_prepares(self) -> bool {
+        matches!(self, UpdateMode::AutoPrepare)
+    }
+}
+
 /// 边下边播使用的播放器偏好。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StreamPlayerMode {
@@ -78,8 +119,10 @@ pub struct Settings {
     pub seeding: Seeding,
     /// 整个 BT 会话的上传限速，字节每秒；None 为不限
     pub upload_limit: Option<NonZeroU32>,
-    /// 启动时与之后每天查一次有没有新版本
+    /// 是否自动检查更新（与 `update_mode != UpdateMode::Manual` 保持一致，向后兼容旧接口与插件检查）
     pub check_updates: bool,
+    /// 三档应用更新策略（自动预下载更新 / 仅提示不自动下载 / 不自动检查）
+    pub update_mode: UpdateMode,
     /// BT 的节点连接、tracker 与 DHT 经的 SOCKS5 代理（`socks5://` 或 `socks5h://`，带端口，可带用户名与密码）；None
     /// 为直连。与 `proxy` 无关：那个只管 HTTP 的请求
     pub torrent_proxy: Option<hs_m3u8_core::Url>,
@@ -165,6 +208,7 @@ impl Default for Settings {
             seeding: Seeding::default(),
             upload_limit: None,
             check_updates: true,
+            update_mode: UpdateMode::AutoPrepare,
             torrent_proxy: None,
             torrent_port: None,
             dht_bootstrap_nodes: Vec::new(),

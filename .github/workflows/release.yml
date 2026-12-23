@@ -206,18 +206,13 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
       TAG: v${{ needs.plan.outputs.version }}
       SYNC_TOKEN: ${{ secrets.PACKAGE_SYNC_TOKEN }}
     steps:
-      - name: 触发官网重新部署更新 release.json（solen-app/site）
+      - name: 核对最新公开版本并触发官网同步（solen-app/site）
         id: sync
         run: |
-          if [ -z "$SYNC_TOKEN" ]; then
-            echo "::warning::${GITHUB_JOB} 未配置 secrets.PACKAGE_SYNC_TOKEN，跳过触发官网（solen-app/site）同步部署"
-            echo "status=skipped_config" >> "$GITHUB_OUTPUT"
-            echo "detail=缺少 secrets.PACKAGE_SYNC_TOKEN" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
           if [ -z "$latest" ]; then
             echo "::error::未能获取最新公开版本的标签"
@@ -229,10 +224,54 @@ jobs:
             printf 'detail=最新公开版本已是 %s，跳过 %s\n' "${latest//$'\n'/ }" "$TAG" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::warning::${GITHUB_JOB} 未配置 secrets.PACKAGE_SYNC_TOKEN，跳过触发官网（solen-app/site）同步部署"
+            echo "status=skipped_config" >> "$GITHUB_OUTPUT"
+            echo "detail=缺少 secrets.PACKAGE_SYNC_TOKEN" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           GH_TOKEN="$SYNC_TOKEN" gh api -X POST "repos/solen-app/site/actions/workflows/deploy.yml/dispatches" -f ref=main
           echo "已触发 solen-app/site deploy.yml（main）同步 $TAG"
           echo "status=synced" >> "$GITHUB_OUTPUT"
           echo "detail=已触发 deploy.yml（main）更新 release.json" >> "$GITHUB_OUTPUT"
+
+      - name: 秒级广播实时更新频道（solenapp.org/updates/publish）
+        if: steps.sync.outputs.is_latest == 'true'
+        continue-on-error: true
+        run: |
+          synced=false
+          for attempt in 1 2 3; do
+            headers_file="$RUNNER_TEMP/updates-publish-headers-${attempt}.txt"
+            body_file="$RUNNER_TEMP/updates-publish-body-${attempt}.json"
+            code=$(curl --silent --show-error --max-time 30 \
+              -D "$headers_file" -o "$body_file" -w '%{http_code}' \
+              -X POST "https://solenapp.org/updates/publish" \
+              -H "Content-Type: application/json" \
+              -d "{\"expected_version\":\"${VERSION}\"}" || true)
+            [ -z "$code" ] && code="000"
+            body=$(cat "$body_file" 2>/dev/null || true)
+            echo "Broadcast attempt ${attempt}: HTTP ${code} ${body}"
+            if [ "$code" = "200" ]; then
+              resp_ver=$(jq -r '.version // empty' "$body_file" 2>/dev/null || true)
+              if [ "$resp_ver" = "$VERSION" ]; then
+                synced=true
+                break
+              fi
+              sleep 31
+            elif [ "$code" = "429" ]; then
+              wait_sec=$(awk 'tolower($1)=="retry-after:" {gsub("\r",""); print $2; exit}' "$headers_file")
+              if [[ ! "$wait_sec" =~ ^[0-9]+$ ]] || [ "$wait_sec" -gt 35 ]; then
+                wait_sec=31
+              fi
+              sleep $((wait_sec + 1))
+            else
+              sleep 5
+            fi
+          done
+          if [ "$synced" != "true" ]; then
+            echo "::warning::未能立即触发 https://solenapp.org/updates/publish 广播 ${VERSION}，不影响已发布的 Release（稍后官网 deploy.yml 将自动补同步）。"
+          fi
 
   sync-homebrew:
     needs: [plan, publish]

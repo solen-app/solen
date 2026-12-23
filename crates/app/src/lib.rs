@@ -39,6 +39,7 @@ mod stream_hls;
 mod task;
 mod torrent;
 mod update;
+mod update_live;
 pub mod web;
 
 pub use actions::{Action, Plan, Situation, plan};
@@ -110,7 +111,7 @@ pub use service::{
     UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
-    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme,
+    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme, UpdateMode,
     normalize_dht_bootstrap_nodes, parse_dht_bootstrap_text,
 };
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
@@ -129,7 +130,10 @@ pub use torrent::{
     TorrentPhase, TorrentProgress,
 };
 pub use update::{
-    INSTALLED_BEFORE_RESTART, MANAGED_BY_FILE, ManagedBy, Package, Release, Restart, UpdateFeed,
-    Version, detect_managed_by, detect_managed_by_in, record_failure as record_update_failure,
-    sweep as sweep_update, take_failure as take_update_failure,
+    INSTALLED_BEFORE_RESTART, MANAGED_BY_FILE, ManagedBy, OFFICIAL_GITHUB_LATEST, OFFICIAL_LIVE_WS,
+    OFFICIAL_MIRROR_DL_BASE, OFFICIAL_SITE_RELEASE, Package, Release, Restart, UpdateCheckOutcome,
+    UpdateFeed, Version, detect_managed_by, detect_managed_by_in,
+    record_failure as record_update_failure, sweep as sweep_update,
+    take_failure as take_update_failure,
 };
+pub use update_live::{LiveUpdateEvent, UpdateSubscription};

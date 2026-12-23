@@ -190,13 +190,20 @@ pub struct UpdateDownload {
     pub done: AbortOnDropHandle<Result<Downloaded, Error>>,
 }
 
-/// 下完并验过签名的安装包。
-#[derive(Debug)]
+/// 已下载并通过 `minisign` 离线验签的安装包，交给 [`Handle::install_update`] 完成安装与重启。
+#[derive(Debug, Clone)]
 pub struct Downloaded {
     pub version: Version,
     path: PathBuf,
     /// 下载目录（[`UpdateFeed::dir`]）
     dir: PathBuf,
+}
+
+impl Downloaded {
+    /// 已验签的安装包文件是否仍存在于磁盘上（供安装失败重试时决定是否复用）。
+    pub fn is_present(&self) -> bool {
+        self.path.is_file()
+    }
 }
 
 /// 服务发给各订阅方（[`Handle::subscribe`]）的事件。同一任务的事件按发生的先后到。
@@ -2557,10 +2564,38 @@ impl Handle {
         })))
     }
 
-    /// 下载 `release` 里本平台的安装包（经设置里的代理，放在 `feed.dir`，没下完的再下时接着下），先取签名、核对它是
-    /// 这个版本这个文件的，下完验内容。返回已下的字节数与句柄：句柄的结果为验过的安装包，交给
-    /// [`Handle::install_update`]；释放它即取消。`release` 没有本平台的安装包时报 [`Error::Update`]，读不出设置时直接
-    /// 报错；其余失败（取不到、签名不符等）经句柄报 [`Error::Update`]，签名不符的文件删掉。
+    /// 携带可选 `ETag` (`If-None-Match`) 执行条件检查：优先查官网 `release.json`（304 零正文），失败自动回退 GitHub API。
+    pub fn check_update_conditional(
+        &self,
+        feed: &UpdateFeed,
+        etag: Option<String>,
+    ) -> Result<AbortOnDropHandle<Result<crate::UpdateCheckOutcome, Error>>, Error> {
+        let proxy = self.settings()?.proxy;
+        let (engine, feed) = (self.shared.engine.clone(), feed.clone());
+        Ok(AbortOnDropHandle::new(self.runtime().spawn(async move {
+            update::check_conditional(&engine, &feed, &proxy, Version::current(), etag.as_deref())
+                .await
+        })))
+    }
+
+    /// 订阅官网匿名只读休眠 WebSocket 实时更新广播；`feed.live_ws` 未配置时返回 `Ok(None)`。
+    /// 释放返回的 [`crate::UpdateSubscription`] 即主动断连并停止后台任务。
+    pub fn subscribe_updates(
+        &self,
+        feed: &UpdateFeed,
+    ) -> Result<Option<crate::UpdateSubscription>, Error> {
+        let proxy = self.settings()?.proxy;
+        Ok(crate::update_live::spawn(
+            self.runtime(),
+            feed.clone(),
+            proxy,
+            Version::current(),
+        ))
+    }
+
+    /// 下载 `release` 里本平台的安装包（经设置里的代理，放在 `feed.dir`，没下完的再下时接着下），优先尝试官网边缘镜像，
+    /// 镜像不可用或验签失败时清理临时文件并自动回退 GitHub Releases 官方直链。无论来源，落盘后强制用内置公钥校验
+    /// `minisign` 签名与可信注释，任何篡改硬性拒绝并删掉临时文件。
     pub fn download_update(
         &self,
         feed: &UpdateFeed,
@@ -2581,48 +2616,71 @@ impl Handle {
         );
         let (progress, received) = watch::channel(0);
         let handle = self.runtime().spawn(async move {
-            let (key, signature) =
-                update::signature(&engine, &proxy, &key, &release, &package).await?;
-            let path = dir.join(&package.name);
-            let mut output = FileOutputOptions::new(path.clone());
-            output.overwrite = true;
-            let mut source = Source::new(package.url.clone());
-            source.http.proxy = proxy;
-            let failed = |error: hs_m3u8_core::Error| {
-                Error::Update(format!("下载不了 {}：{error}", package.name))
-            };
-            let job = engine
-                .start_file(FileRequest::new(source, output))
-                .map_err(failed)?;
-            let mut bytes = job.control().progress();
-            let waiting = job.wait();
-            tokio::pin!(waiting);
-            let downloaded = loop {
-                tokio::select! {
-                    result = &mut waiting => break result.map_err(failed)?,
-                    Ok(()) = bytes.changed() => {
-                        progress.send_replace(bytes.borrow_and_update().bytes);
+            // 每个候选源独立绑定其对应的 (安装包 URL, .minisig URL, 签名拉取超时)：
+            // 边缘镜像若下载中断、签名损坏或验签不符，清理其工作目录并彻底切换到 GitHub 官方安装包 + 官方 .minisig，
+            // 杜绝被篡改的镜像 .minisig 毒化官方直链回退。
+            let mut candidates: Vec<(Url, Url, Option<Duration>)> = Vec::with_capacity(2);
+            if let Some(mirror) = package.mirror_url.clone() {
+                let mirror_sig = package
+                    .mirror_signature
+                    .clone()
+                    .unwrap_or_else(|| package.signature.clone());
+                candidates.push((mirror, mirror_sig, Some(update::mirror_signature_timeout())));
+            }
+            candidates.push((package.url.clone(), package.signature.clone(), None));
+
+            let mut last_error = None;
+            for (idx, (candidate_url, candidate_sig_url, sig_timeout)) in
+                candidates.iter().enumerate()
+            {
+                if idx > 0 {
+                    progress.send_replace(0);
+                    remove_partial_update_files(&dir, &package.name);
+                }
+                let (pub_key, signature) = match update::signature_from(
+                    &engine,
+                    &proxy,
+                    &key,
+                    release.version,
+                    &package.name,
+                    candidate_sig_url,
+                    *sig_timeout,
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
+                let transfer = UpdateTransfer {
+                    engine: &engine,
+                    proxy: &proxy,
+                    url: candidate_url,
+                    dir: &dir,
+                    name: &package.name,
+                    key: &pub_key,
+                    signature: &signature,
+                    progress: &progress,
+                };
+                match download_and_verify_update(transfer).await {
+                    Ok(path) => {
+                        return Ok(Downloaded {
+                            version: release.version,
+                            path,
+                            dir,
+                        });
+                    }
+                    Err(error) => {
+                        remove_partial_update_files(&dir, &package.name);
+                        last_error = Some(error);
                     }
                 }
-            };
-            // 下完与最后一次进度同时到时上面可能先选了下完
-            progress.send_replace(downloaded.bytes);
-            let checked = downloaded.path.clone();
-            tokio::task::spawn_blocking(move || {
-                let verified = update::verify(&checked, &key, &signature);
-                if verified.is_err() {
-                    // 不是发布的那个文件：留着下次也只会接着用它
-                    let _gone = std::fs::remove_file(&checked);
-                }
-                verified
-            })
-            .await
-            .expect("验签名不会 panic，运行时关闭时本任务也一起丢弃")?;
-            Ok(Downloaded {
-                version: release.version,
-                path: downloaded.path,
-                dir,
-            })
+            }
+            Err(last_error.unwrap_or_else(|| {
+                Error::Update(format!("下载不了 {}：没有可用的下载地址", package.name))
+            }))
         });
         Ok(UpdateDownload {
             received,
@@ -7751,6 +7809,77 @@ fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
     } else {
         s
     }
+}
+
+/// 更新安装包下载的显式工作目录路径。
+fn update_work_dir(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.hsdl"))
+}
+
+/// 清理更新下载目录中的残留安装包与 `.hsdl` 续传工作目录，避免验签失败或换源时复用脏字节。
+fn remove_partial_update_files(dir: &Path, name: &str) {
+    let path = dir.join(name);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(update_work_dir(dir, name));
+    // 兼容清理早期未显式指定 work_dir 时基于去扩展名生成的 `<stem>.hsdl` 目录
+    if let Some(stem) = Path::new(name).file_stem() {
+        let mut legacy = stem.to_os_string();
+        legacy.push(".hsdl");
+        let _ = std::fs::remove_dir_all(dir.join(legacy));
+    }
+}
+
+struct UpdateTransfer<'a> {
+    engine: &'a hs_m3u8_core::Engine,
+    proxy: &'a Proxy,
+    url: &'a Url,
+    dir: &'a Path,
+    name: &'a str,
+    key: &'a minisign_verify::PublicKey,
+    signature: &'a minisign_verify::Signature,
+    progress: &'a watch::Sender<u64>,
+}
+
+/// 从指定候选地址下载安装包并在阻塞线程强制执行 `minisign` 流式验签。
+async fn download_and_verify_update(transfer: UpdateTransfer<'_>) -> Result<PathBuf, Error> {
+    let path = transfer.dir.join(transfer.name);
+    let mut output = FileOutputOptions::new(path.clone());
+    output.overwrite = true;
+    output.work_dir = Some(update_work_dir(transfer.dir, transfer.name));
+    let mut source = Source::new(transfer.url.clone());
+    source.http.proxy = transfer.proxy.clone();
+    let failed =
+        |error: hs_m3u8_core::Error| Error::Update(format!("下载不了 {}：{error}", transfer.name));
+    let job = transfer
+        .engine
+        .start_file(FileRequest::new(source, output))
+        .map_err(failed)?;
+    let mut bytes = job.control().progress();
+    let waiting = job.wait();
+    tokio::pin!(waiting);
+    let downloaded = loop {
+        tokio::select! {
+            result = &mut waiting => break result.map_err(failed)?,
+            Ok(()) = bytes.changed() => {
+                transfer.progress.send_replace(bytes.borrow_and_update().bytes);
+            }
+        }
+    };
+    // 下完与最后一次进度同时到时上面可能先选了下完
+    transfer.progress.send_replace(downloaded.bytes);
+    let checked = downloaded.path.clone();
+    let key = transfer.key.clone();
+    let signature = transfer.signature.clone();
+    tokio::task::spawn_blocking(move || {
+        let verified = update::verify(&checked, &key, &signature);
+        if verified.is_err() {
+            let _gone = std::fs::remove_file(&checked);
+        }
+        verified
+    })
+    .await
+    .expect("验签名不会 panic，运行时关闭时本任务也一起丢弃")?;
+    Ok(downloaded.path)
 }
 
 /// 加锁；持锁期间只做内存与 SQLite 的读写，不会 panic，锁中毒即不变量被破坏。

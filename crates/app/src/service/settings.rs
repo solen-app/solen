@@ -11,7 +11,7 @@ use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
 use crate::{
     BrowserSettings, CategoryRules, ChecksumMode, DownloadSchedule, DuplicatePolicy, Error,
-    Seeding, Settings, StreamPlayerMode, Theme, store,
+    Seeding, Settings, StreamPlayerMode, Theme, UpdateMode, store,
 };
 
 /// 要改的一项设置，各项说明见 [`Settings`] 与 [`Handle`] 上改它的方法。
@@ -24,6 +24,7 @@ pub enum Setting {
     Seeding(Seeding),
     UploadLimit(Option<NonZeroU32>),
     CheckUpdates(bool),
+    UpdateMode(UpdateMode),
     TorrentProxy(Option<Url>),
     TorrentPort(Option<u16>),
     DhtBootstrapNodes(Vec<String>),
@@ -92,6 +93,7 @@ impl Setting {
             Setting::Seeding(seeding) => store::set_seeding(tx, *seeding),
             Setting::UploadLimit(limit) => store::set_upload_limit(tx, *limit),
             Setting::CheckUpdates(check) => store::set_check_updates(tx, *check),
+            Setting::UpdateMode(mode) => store::set_update_mode(tx, *mode),
             Setting::TorrentProxy(proxy) => store::set_torrent_proxy(tx, proxy.as_ref()),
             Setting::TorrentPort(port) => store::set_torrent_port(tx, *port),
             Setting::DhtBootstrapNodes(nodes) => {
@@ -238,6 +240,7 @@ impl Shared {
                 Setting::Folder(_)
                 | Setting::Theme(_)
                 | Setting::CheckUpdates(_)
+                | Setting::UpdateMode(_)
                 | Setting::WebPreference(_)
                 | Setting::MaxHeight(_)
                 | Setting::ConfirmBeforeStart(_)
@@ -310,6 +313,11 @@ impl Handle {
     /// 记下要不要自动检查更新。
     pub fn set_check_updates(&self, check: bool) -> Result<(), Error> {
         self.configure(vec![Setting::CheckUpdates(check)])
+    }
+
+    /// 记下三档应用更新策略（自动预下载更新 / 仅提示不自动下载 / 不自动检查）。
+    pub fn set_update_mode(&self, mode: UpdateMode) -> Result<(), Error> {
+        self.configure(vec![Setting::UpdateMode(mode)])
     }
 
     /// 记下 BT 经的 SOCKS5 代理（None 为直连），BT 会话已建时随即照它连。不是 `socks5://` 或 `socks5h://` 开头、没写
