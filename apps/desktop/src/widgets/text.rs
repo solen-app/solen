@@ -42,6 +42,7 @@ pub fn mono<E: Styled>(element: E) -> E {
 /// 一段说明；`warn` 时为要处理的，用警告色。
 pub fn note(text: impl Into<SharedString>, warn: bool) -> Div {
     div()
+        .min_w_0()
         .text_size(px(13.))
         .line_height(px(TEXT_LINE))
         .text_color(if warn { theme::warn() } else { theme::ink_2() })

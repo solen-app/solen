@@ -306,21 +306,36 @@ impl Shell {
                     placed.extend(rings_around(&rings, selected, layout, cx));
                     let left = layout.center.0 + layout.radius * extent + TIER_GAP;
                     if left + TIER_WIDTH <= layout.right {
-                        let height = items.len() as f32 * (TIER_HEIGHT + 4.);
-                        let top =
-                            (layout.center.1 - height / 2.).max(TITLE_HEIGHT + ASIDE_LIST_TOP);
+                        const TIER_GAP_Y: f32 = 4.;
+                        const TIER_PAD_Y: f32 = 4.;
+                        let row_step = TIER_HEIGHT + TIER_GAP_Y;
+                        let min_top = TITLE_HEIGHT + ASIDE_LIST_TOP;
                         let bottom = layout.center.1 + layout.radius * extent;
+                        let available = (bottom - min_top).max(TIER_HEIGHT + TIER_PAD_Y * 2.);
+                        let total = (items.len() as f32 * row_step - TIER_GAP_Y).max(TIER_HEIGHT)
+                            + TIER_PAD_Y * 2.;
+                        let viewport_h = if total > available {
+                            let visible = ((available - TIER_PAD_Y * 2. + TIER_GAP_Y) / row_step)
+                                .floor()
+                                .max(1.);
+                            (visible * row_step - TIER_GAP_Y + TIER_PAD_Y * 2.).min(available)
+                        } else {
+                            total
+                        };
+                        let top = (layout.center.1 - viewport_h / 2.)
+                            .clamp(min_top, (bottom - viewport_h).max(min_top));
                         placed.push(
                             div()
                                 .absolute()
                                 .left(px(left))
                                 .top(px(top))
                                 .w(px(TIER_WIDTH))
-                                .max_h(px((bottom - top).max(TIER_HEIGHT)))
+                                .max_h(px(viewport_h))
                                 .flex()
                                 .flex_col()
                                 .child(
                                     self.options_list(id, items, cx)
+                                        .py(px(TIER_PAD_Y))
                                         .h_auto()
                                         .overflow_y_scrollbar()
                                         .id(("tiers", id.0 as u64)),

@@ -507,7 +507,7 @@ impl PluginsView {
         let (hosts_count, any_host) = if let Some(info) = item.installed
             && (!info.hosts.is_empty() || info.any_host)
         {
-            (info.hosts.len(), info.any_host)
+            (text::visible_hosts(&info.hosts).len(), info.any_host)
         } else if let Some(release) = selected_release {
             let (hosts, any_host) = text::claims_hosts(&release.claims);
             (hosts.len(), any_host)

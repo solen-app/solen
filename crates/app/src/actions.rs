@@ -334,17 +334,11 @@ fn stopped_plan(
     if live_over {
         add(Action::WriteRecorded);
     }
-    if !mp4
-        && (failure.is_none_or(FailureKind::retry_helps)
-            || matches!(
-                failure,
-                Some(
-                    FailureKind::NothingToWrite
-                        | FailureKind::Status(403)
-                        | FailureKind::Certificate
-                )
-            ))
-    {
+    let manual_retry = matches!(
+        failure,
+        Some(FailureKind::NothingToWrite | FailureKind::Certificate)
+    ) || matches!(failure, Some(FailureKind::Status(_)) if !live_over);
+    if !mp4 && (failure.is_none_or(FailureKind::retry_helps) || manual_retry) {
         add(rerun);
     }
     if live && !mp4 && failure != Some(FailureKind::NothingToWrite) {
@@ -400,7 +394,7 @@ mod tests {
     fn the_first_action_fits_the_failure() {
         // 暂停的点播：继续，旁边能改请求头
         assert_eq!(actions(None, false, false), [Resume, EditHeaders]);
-        // 403：先粘贴 curl，其次手动改请求头，保存后重试
+        // 403 / 401：先粘贴 curl，其次手动改请求头，保存后重试
         let forbidden = stopped_plan(
             Some(FailureKind::Status(403)),
             false,
@@ -410,6 +404,24 @@ mod tests {
         );
         assert_eq!(forbidden.actions, [PasteCurl, EditHeaders, Resume]);
         assert!(forbidden.resume_after_headers);
+        let unauthorized = stopped_plan(
+            Some(FailureKind::Status(401)),
+            false,
+            false,
+            true,
+            Instead::MatroskaAndHls,
+        );
+        assert_eq!(unauthorized.actions, [PasteCurl, EditHeaders, Resume]);
+        assert!(unauthorized.resume_after_headers);
+        // 404 / 410 点播：支持手动重试（自动重试策略 retry_helps 仍为 false）
+        assert_eq!(
+            actions(Some(FailureKind::Status(404)), false, false),
+            [Resume, EditHeaders]
+        );
+        assert_eq!(
+            actions(Some(FailureKind::Status(410)), false, false),
+            [Resume, EditHeaders]
+        );
         // 放不进 MP4：先改存 MKV，次选本地 HLS，此前写出、重试都会同样失败
         let mp4 = stopped_plan(
             Some(FailureKind::Mp4Unsupported),
@@ -656,6 +668,10 @@ mod tests {
         assert_eq!(
             of(&failed(FailureKind::Status(403)), false, false),
             [PasteCurl, EditHeaders, Resume, Discard]
+        );
+        assert_eq!(
+            of(&failed(FailureKind::Status(404)), false, false),
+            [Resume, EditHeaders, Discard]
         );
         assert_eq!(
             of(&failed(FailureKind::Unsupported), false, false),
