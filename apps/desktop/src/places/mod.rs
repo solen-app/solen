@@ -118,6 +118,8 @@ impl BrowsePluginCategory {
 pub struct OverviewSearchState {
     /// `None` 表示搜全部可搜索插件；`Some(id)` 表示锁定只搜指定插件。
     pub scope_plugin: Option<String>,
+    /// 搜索结果返回后的本地来源过滤（`None` 全部，`Some("__local__")` 常用与最近，`Some(plugin_id)` 仅看该插件结果，零额外请求）。
+    pub result_source_filter: Option<String>,
     pub scope_menu_open: bool,
     pub input: Entity<InputState>,
     pub query: String,
@@ -477,6 +479,7 @@ impl PlacesState {
             route: BrowseRoute::Overview,
             overview: OverviewSearchState {
                 scope_plugin: None,
+                result_source_filter: None,
                 scope_menu_open: false,
                 input: overview_input,
                 query: String::new(),
@@ -4125,6 +4128,7 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) {
         self.overview.scope_plugin = scope_plugin;
+        self.overview.result_source_filter = None;
         self.overview.scope_menu_open = false;
         self.refresh_overview_placeholder(window, cx);
         let q = self.overview.query.clone();
@@ -4141,6 +4145,7 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) {
         self.overview.query = next_query.clone();
+        self.overview.result_source_filter = None;
         self.overview.focused_hit = 0;
         self.overview.inspect_error = None;
 
@@ -4399,12 +4404,36 @@ impl PlacesState {
         out
     }
 
+    pub(super) fn overview_hit_source_key(hit: &CmdKSearchHit) -> &str {
+        match hit {
+            CmdKSearchHit::RemoteGeneric { plugin_id, .. } => plugin_id.as_str(),
+            CmdKSearchHit::Pinned(_)
+            | CmdKSearchHit::Account(_)
+            | CmdKSearchHit::Recent(_)
+            | CmdKSearchHit::StageStorageDir { .. }
+            | CmdKSearchHit::StageStorageFile { .. } => "__local__",
+        }
+    }
+
+    pub(super) fn collect_filtered_overview_hits(&self) -> Vec<CmdKSearchHit> {
+        let all = self.collect_overview_hits();
+        let Some(filter_key) = self.overview.result_source_filter.as_deref() else {
+            return all;
+        };
+        let filtered: Vec<CmdKSearchHit> = all
+            .iter()
+            .filter(|hit| Self::overview_hit_source_key(hit) == filter_key)
+            .cloned()
+            .collect();
+        if filtered.is_empty() { all } else { filtered }
+    }
+
     fn confirm_overview_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(url) = parse_single_http_url(&self.overview.query) {
             self.trigger_overview_url_inspect(url.to_owned(), window, cx);
             return;
         }
-        let hits = self.collect_overview_hits();
+        let hits = self.collect_filtered_overview_hits();
         if let Some(first) = hits
             .get(self.overview.focused_hit.min(hits.len().saturating_sub(1)))
             .cloned()

@@ -549,10 +549,39 @@ impl PlacesState {
                 .child(err.clone());
         }
 
-        let hits = self.collect_overview_hits();
+        let all_hits = self.collect_overview_hits();
         let total = self.overview.total_sources;
         let done = self.overview.done_sources;
         let failed = self.overview.failed_sources.len();
+
+        // 统计本次实际命中结果的来源桶（仅展示有结果的来源，10+ 插件装满时也只列出真正命中的那几个）
+        let mut source_buckets: Vec<(String, String, usize)> = Vec::new();
+        for hit in &all_hits {
+            let key = Self::overview_hit_source_key(hit);
+            if let Some(bucket) = source_buckets.iter_mut().find(|(k, _, _)| k == key) {
+                bucket.2 += 1;
+            } else {
+                let label = match hit {
+                    super::cmdk::CmdKSearchHit::RemoteGeneric { plugin_name, .. } => {
+                        plugin_name.clone()
+                    }
+                    _ => tr!("常用与最近", "常用與最近", "Saved & recent").to_owned(),
+                };
+                source_buckets.push((key.to_owned(), label, 1));
+            }
+        }
+        let active_source = self
+            .overview
+            .result_source_filter
+            .as_deref()
+            .filter(|k| source_buckets.iter().any(|(bk, _, _)| bk == k));
+        let visible_hits: Vec<&super::cmdk::CmdKSearchHit> = match active_source {
+            Some(key) => all_hits
+                .iter()
+                .filter(|hit| Self::overview_hit_source_key(hit) == key)
+                .collect(),
+            None => all_hits.iter().collect(),
+        };
 
         let status = if total == 0 {
             tr!(
@@ -579,16 +608,126 @@ impl PlacesState {
                 "{total} 个插件已返回 · 共 {} 条结果",
                 "{total} 個外掛已回傳 · 共 {} 筆結果",
                 "{total} plugins responded · {} results",
-                hits.len()
+                all_hits.len()
             )
         };
+
+        let source_filter_bar = (source_buckets.len() >= 2
+            || (source_buckets.len() == 1 && self.overview.scope_plugin.is_none()))
+        .then(|| {
+            let mut pills: Vec<AnyElement> = Vec::with_capacity(source_buckets.len() + 1);
+            let all_on = active_source.is_none();
+            pills.push(
+                div()
+                    .id("overview-result-src-all")
+                    .h(px(28.))
+                    .px(px(11.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(if all_on {
+                        theme::alpha(theme::accent(), 0.55)
+                    } else {
+                        theme::rule()
+                    })
+                    .bg(if all_on {
+                        theme::alpha(theme::accent(), 0.16)
+                    } else {
+                        theme::wash()
+                    })
+                    .hover(|s| s.bg(theme::hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .font_weight(if all_on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if all_on { theme::ink() } else { theme::ink_2() })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overview.result_source_filter = None;
+                        this.overview.focused_hit = 0;
+                        cx.notify();
+                    }))
+                    .child(tr!("全部结果", "全部結果", "All results"))
+                    .child(
+                        widgets::mono(div())
+                            .text_size(px(11.))
+                            .text_color(if all_on {
+                                theme::accent()
+                            } else {
+                                theme::ink_3()
+                            })
+                            .child(all_hits.len().to_string()),
+                    )
+                    .into_any_element(),
+            );
+            for (src_key, src_label, cnt) in &source_buckets {
+                let on = active_source == Some(src_key.as_str());
+                let key_click = src_key.clone();
+                pills.push(
+                    div()
+                        .id(SharedString::from(format!("overview-result-src-{src_key}")))
+                        .h(px(28.))
+                        .px(px(11.))
+                        .rounded(px(999.))
+                        .border_1()
+                        .border_color(if on {
+                            theme::alpha(theme::accent(), 0.55)
+                        } else {
+                            theme::rule()
+                        })
+                        .bg(if on {
+                            theme::alpha(theme::accent(), 0.16)
+                        } else {
+                            theme::wash()
+                        })
+                        .hover(|s| s.bg(theme::hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .font_weight(if on {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if on { theme::ink() } else { theme::ink_2() })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.overview.result_source_filter = Some(key_click.clone());
+                            this.overview.focused_hit = 0;
+                            cx.notify();
+                        }))
+                        .child(src_label.clone())
+                        .child(
+                            widgets::mono(div())
+                                .text_size(px(11.))
+                                .text_color(if on { theme::accent() } else { theme::ink_3() })
+                                .child(cnt.to_string()),
+                        )
+                        .into_any_element(),
+                );
+            }
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .children(pills)
+        });
 
         let failure_banners =
             self.render_failed_search_banners(&self.overview.failed_sources, false, cx);
 
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(hits.len());
-        let focus_idx = self.overview.focused_hit.min(hits.len().saturating_sub(1));
-        for (idx, hit) in hits.iter().enumerate() {
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_hits.len());
+        let focus_idx = self
+            .overview
+            .focused_hit
+            .min(visible_hits.len().saturating_sub(1));
+        for (idx, hit) in visible_hits.iter().enumerate() {
             rows.push(self.render_overview_hit_row(idx, hit, idx == focus_idx, cx));
         }
 
@@ -616,6 +755,7 @@ impl PlacesState {
                         })),
                     ),
             )
+            .children(source_filter_bar)
             .children(failure_banners)
             .child(if rows.is_empty() {
                 div()
