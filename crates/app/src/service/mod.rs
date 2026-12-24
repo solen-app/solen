@@ -66,9 +66,9 @@ use crate::task::{Draft, DraftKind};
 use crate::torrent::{self, Bt, Outcome, Resume, SeedEnd, Seeder};
 use crate::update::{self, Release, Restart, UpdateFeed, Version};
 use crate::{
-    CloudSpec, Error, Failure, FileSpec, Finished, HlsSpec, Kind, MetadataProgress, OutputKind,
-    OutputSpec, SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo,
-    TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
+    CloudSpec, Error, Failure, FailureKind, FileSpec, Finished, HlsSpec, Kind, MetadataProgress,
+    OutputKind, OutputSpec, SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec,
+    TorrentInfo, TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
 };
 use solen_cloud::pikpak::{self, Session};
 
@@ -610,6 +610,12 @@ struct Running {
 #[derive(Clone)]
 enum Control {
     Hls(JobControl),
+    /// 续录或重试前先经插件重新解析来源页获取最新直播流，再启动核心录制引擎
+    HlsLive {
+        cancel: CancellationToken,
+        stop: CancellationToken,
+        active: Arc<Mutex<Option<JobControl>>>,
+    },
     File {
         cancel: CancellationToken,
         speed_limit: watch::Sender<Option<NonZeroU64>>,
@@ -644,6 +650,12 @@ impl Control {
     fn cancel(&self) {
         match self {
             Control::Hls(control) => control.cancel(),
+            Control::HlsLive { cancel, active, .. } => {
+                cancel.cancel();
+                if let Some(control) = lock(active).as_ref() {
+                    control.cancel();
+                }
+            }
             Control::File { cancel, .. }
             | Control::Torrent { cancel, .. }
             | Control::Cloud { cancel, .. }
@@ -659,6 +671,12 @@ impl Control {
     fn stop(&self) {
         match self {
             Control::Hls(control) => control.stop(),
+            Control::HlsLive { stop, active, .. } => {
+                stop.cancel();
+                if let Some(control) = lock(active).as_ref() {
+                    control.stop();
+                }
+            }
             Control::File { .. }
             | Control::Torrent { .. }
             | Control::Cloud { .. }
@@ -668,10 +686,11 @@ impl Control {
         }
     }
 
-    /// 运行中实时调整单任务下载限速；准备中的任务忽略。
+    /// 运行中实时调整单任务下载限速；准备中的任务与直播录制忽略。
     fn set_speed_limit(&self, limit: Option<NonZeroU64>) {
         match self {
             Control::Hls(control) => control.set_speed_limit(limit),
+            Control::HlsLive { .. } | Control::Prepare(_) => {}
             Control::File { speed_limit, .. }
             | Control::Torrent { speed_limit, .. }
             | Control::Cloud { speed_limit, .. }
@@ -679,14 +698,16 @@ impl Control {
                 speed_limit.send_replace(limit);
             }
             Control::Replace { limit: rate, .. } => rate.set(limit),
-            Control::Prepare(_) => {}
         }
     }
 
     fn is_core_download(&self) -> bool {
         matches!(
             self,
-            Control::Hls(_) | Control::File { .. } | Control::Cloud { .. }
+            Control::Hls(_)
+                | Control::HlsLive { .. }
+                | Control::File { .. }
+                | Control::Cloud { .. }
         )
     }
 }
@@ -694,13 +715,37 @@ impl Control {
 /// 备好了、还没开始跑的一次运行：登记时（[`Shared::track`]）才跑，它发的事件都在任务开始的 [`Event::Changed`] 之后。
 type Work<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// 备好了的任务：各种任务的结果与进度不同。HLS 已在核心里跑，进度从登记时起转发；文件（含防 HTML 伪装预检）与别的登记时才跑。
+/// 备好了的任务：各种任务的结果与进度不同。HLS 已在核心里跑，进度从登记时起转发；需重解析来源页的直播、文件（含防 HTML 伪装预检）与别的登记时才跑。
 enum Launched {
     Hls(Job),
+    HlsLive(LiveRun),
     File(FileRun),
     Torrent(TorrentRun),
     Cloud(cloud::CloudRun),
     Web(web_task::WebRun),
+}
+
+/// 需先刷新直播流地址再启动录制的运行对象。
+struct LiveRun {
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    active: Arc<Mutex<Option<JobControl>>>,
+    work: Work<LiveRunOutcome>,
+}
+
+struct LiveRunOutcome {
+    ending: Ending,
+    leftovers: Vec<Leftover>,
+}
+
+struct LiveRefreshInput {
+    task: Task,
+    source_page: Url,
+    plugin_id: String,
+    settings: Settings,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    active: Arc<Mutex<Option<JobControl>>>,
 }
 
 /// 备好了的文件任务（预检通过后启动核心文件引擎）。
@@ -722,6 +767,12 @@ impl Launched {
     fn cancel(&self) {
         match self {
             Launched::Hls(job) => job.control().cancel(),
+            Launched::HlsLive(run) => {
+                run.cancel.cancel();
+                if let Some(control) = lock(&run.active).as_ref() {
+                    control.cancel();
+                }
+            }
             Launched::File(run) => run.cancel.cancel(),
             Launched::Torrent(run) => run.cancel.cancel(),
             Launched::Cloud(run) => run.cancel.cancel(),
@@ -2431,6 +2482,7 @@ impl Handle {
                         let running = lock(&shared.running);
                         match &running.get(&id)?.control {
                             Control::Hls(ctl) => Some(ctl.clone()),
+                            Control::HlsLive { active, .. } => lock(active).clone(),
                             _ => None,
                         }
                     });
@@ -4206,6 +4258,9 @@ impl Shared {
             .map(|running| &running.control)
         {
             Some(Control::Hls(control)) => Some(control.progress().borrow().stage),
+            Some(Control::HlsLive { active, .. }) => lock(active)
+                .as_ref()
+                .map(|control| control.progress().borrow().stage),
             _ => None,
         };
         let recording = match (&task.status, stage) {
@@ -5933,7 +5988,19 @@ impl Shared {
             return Ok(task);
         }
         let job = match run {
-            Run::Resume => self.launch(&tx, &task, false, None)?,
+            Run::Resume => {
+                if let Some((source_page, plugin_id)) = self.live_refresh_plugin(&task) {
+                    let settings = store::settings(&tx)?;
+                    Launched::HlsLive(self.launch_live_refresh(
+                        &task,
+                        source_page,
+                        plugin_id,
+                        settings,
+                    ))
+                } else {
+                    self.launch(&tx, &task, false, None)?
+                }
+            }
             Run::WriteRecorded => {
                 Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
             }
@@ -5977,7 +6044,8 @@ impl Shared {
         self.tracker.spawn(async move {
             let written = match job {
                 Launched::Hls(job) => job.wait().await.map(|output| written(&output)),
-                Launched::File(_)
+                Launched::HlsLive(_)
+                | Launched::File(_)
                 | Launched::Torrent(_)
                 | Launched::Cloud(_)
                 | Launched::Web(_) => return,
@@ -6012,6 +6080,7 @@ impl Shared {
         self.speed.notify();
         match job {
             Launched::Hls(job) => self.track_hls(task, job, run, occupies_slot),
+            Launched::HlsLive(live) => self.track_live_refresh(task, live, occupies_slot),
             Launched::File(job) => self.track_file(task, job, occupies_slot),
             Launched::Torrent(job) => self.track_torrent(task, job, occupies_slot),
             Launched::Cloud(run) => self.track_cloud(task, run, occupies_slot),
@@ -6352,6 +6421,694 @@ impl Shared {
             recording: ending.recording,
             leftovers,
             unsaved,
+        });
+    }
+
+    /// 判断直播 HLS 任务在重试或续录时是否应先经认领插件重新解析 `source_page` 获取新鲜直播流地址。
+    fn live_refresh_plugin(&self, task: &Task) -> Option<(Url, String)> {
+        if !task.spec.hls().is_some_and(|hls| hls.live) {
+            return None;
+        }
+        let source_page = task.spec.openable_source_page()?;
+        if source_page == &task.spec.url {
+            return None;
+        }
+        let Ok(solen_plugin::ClaimDecision::Plugin(plugin_id)) =
+            self.plugins.claims().lookup_sync(source_page)
+        else {
+            return None;
+        };
+        if self.plugins.runner(&plugin_id).is_some()
+            || self
+                .plugins
+                .state(&plugin_id)
+                .is_some_and(|state| state.busy())
+        {
+            Some((source_page.clone(), plugin_id))
+        } else {
+            None
+        }
+    }
+
+    /// 备好需先重解析来源页的直播任务：先向插件重新拉取最新直播流并按序探测可用候选，原子更新流地址后再启动核心录制引擎。
+    fn launch_live_refresh(
+        self: &Arc<Self>,
+        task: &Task,
+        source_page: Url,
+        plugin_id: String,
+        settings: Settings,
+    ) -> LiveRun {
+        let cancel = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let active: Arc<Mutex<Option<JobControl>>> = Arc::new(Mutex::new(None));
+        let shared = self.clone();
+        let input = LiveRefreshInput {
+            task: task.clone(),
+            source_page,
+            plugin_id,
+            settings,
+            cancel: cancel.clone(),
+            stop: stop.clone(),
+            active: active.clone(),
+        };
+        let work = Box::pin(async move { shared.run_live_refresh(input).await });
+        LiveRun {
+            cancel,
+            stop,
+            active,
+            work,
+        }
+    }
+
+    async fn run_live_refresh(self: &Arc<Self>, input: LiveRefreshInput) -> LiveRunOutcome {
+        let LiveRefreshInput {
+            task,
+            source_page,
+            plugin_id,
+            settings,
+            cancel,
+            stop,
+            active,
+        } = input;
+        let id = task.id;
+        let run_job = |shared: Arc<Shared>,
+                       current_task: Task,
+                       job: Job,
+                       run: Run,
+                       active: Arc<Mutex<Option<JobControl>>>,
+                       cancel: CancellationToken,
+                       stop: CancellationToken| async move {
+            let control = job.control();
+            *lock(&active) = Some(control.clone());
+            if cancel.is_cancelled() {
+                control.cancel();
+            } else if stop.is_cancelled() {
+                control.stop();
+            }
+            let hls_spec = current_task.spec.hls().cloned();
+            let live = hls_spec.as_ref().is_some_and(|hls| hls.live);
+            let recording = crate::RecordingRun::resume(current_task.recording.clone());
+            let done = CancellationToken::new();
+            let forwarding = tokio::spawn(forward_hls(
+                shared.clone(),
+                id,
+                control.clone(),
+                current_task.total,
+                recording,
+                done.clone(),
+            ));
+            let result = job.wait().await;
+            done.cancel();
+            let mut forwarded = forwarding
+                .await
+                .expect("转发进度的任务不会 panic，运行时关闭时本任务也一起丢弃");
+            shared.speed.clear_live_rate(id);
+            let last = control.progress().borrow().clone();
+            forwarded.recording.observe(&last);
+            let vod = match &result {
+                Ok(output) => output.live.is_none(),
+                Err(_) => {
+                    run == Run::Resume
+                        && matches!(last.stage, JobStage::Downloading | JobStage::Writing)
+                        && !(live && (forwarded.recorded || last.session.is_some()))
+                }
+            };
+            let total = if vod && last.segments.total > 0 {
+                Some(last.segments.total)
+            } else {
+                forwarded.total
+            };
+            let (status, result, leftovers) = match result {
+                Ok(output) => {
+                    shared.events.report_output(id, &output);
+                    match finished_result(hls_spec.as_ref(), &output, last.duration).await {
+                        Ok(result) => (Status::Done, Some(result), output.leftovers),
+                        Err(failure) => (Status::Failed(failure), None, output.leftovers),
+                    }
+                }
+                Err(hs_m3u8_core::Error::Cancelled) => (Status::Paused, None, Vec::new()),
+                Err(error) => (Status::Failed(Failure::of(&error)), None, Vec::new()),
+            };
+            LiveRunOutcome {
+                ending: Ending {
+                    result,
+                    total,
+                    recording: forwarded.recording.finish(),
+                    ..Ending::of(status)
+                },
+                leftovers,
+            }
+        };
+
+        let clear_stage = || {
+            self.events.send(Event::Stage { id, stage: None });
+        };
+
+        let fail_outcome = |kind: FailureKind, message: String| {
+            clear_stage();
+            LiveRunOutcome {
+                ending: Ending::of(Status::Failed(Failure { kind, message })),
+                leftovers: Vec::new(),
+            }
+        };
+
+        let stopped_before_record = || -> Result<Job, Box<LiveRunOutcome>> {
+            clear_stage();
+            let options = output_options(&task)
+                .map_err(|err| Box::new(fail_outcome(FailureKind::Other, err.to_string())))?;
+            self.engine.merge_recorded(options).map_err(|err| {
+                Box::new(LiveRunOutcome {
+                    ending: Ending::of(Status::Failed(Failure::of(&err))),
+                    leftovers: Vec::new(),
+                })
+            })
+        };
+
+        self.events.send(Event::Stage {
+            id,
+            stage: Some(Box::new(prepare::Stage::Working(
+                prepare::Step::Resolving {
+                    plugin: plugin_id.clone(),
+                },
+            ))),
+        });
+
+        // 若插件正在更新/安装，等待其就绪（随时响应取消或停止）
+        let mut changes = self.plugins.changes();
+        loop {
+            if cancel.is_cancelled() {
+                clear_stage();
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Paused),
+                    leftovers: Vec::new(),
+                };
+            }
+            if stop.is_cancelled() {
+                return match stopped_before_record() {
+                    Ok(job) => {
+                        run_job(
+                            self.clone(),
+                            task,
+                            job,
+                            Run::WriteRecorded,
+                            active,
+                            cancel,
+                            stop,
+                        )
+                        .await
+                    }
+                    Err(outcome) => *outcome,
+                };
+            }
+            if !self
+                .plugins
+                .state(&plugin_id)
+                .is_some_and(|state| state.busy())
+            {
+                break;
+            }
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                () = cancel.cancelled() => {
+                    clear_stage();
+                    return LiveRunOutcome {
+                        ending: Ending::of(Status::Paused),
+                        leftovers: Vec::new(),
+                    };
+                }
+                () = stop.cancelled() => {
+                    return match stopped_before_record() {
+                        Ok(job) => {
+                            run_job(
+                                self.clone(),
+                                task,
+                                job,
+                                Run::WriteRecorded,
+                                active,
+                                cancel,
+                                stop,
+                            )
+                            .await
+                        }
+                        Err(outcome) => *outcome,
+                    };
+                }
+            }
+        }
+
+        let Some(runner) = self.plugins.runner(&plugin_id) else {
+            return fail_outcome(
+                FailureKind::Plugin,
+                self.plugins.unavailable_reason(&plugin_id),
+            );
+        };
+
+        // 严格遵守跨源 Cookie 边界：仅当原流地址与来源页同属一个可注册域且无 HTTPS 降级时沿用任务头中的 Cookie；
+        // 扩展授权的内存 Cookie 会由 resolving_with -> effective_plugin_cookies 按 source_page 精准注入。
+        let same_site_page = crate::page::same_site(&task.spec.url, &source_page)
+            && !(task.spec.url.scheme() == "https" && source_page.scheme() == "http");
+        let page_cookie_headers: Vec<(String, String)> = if same_site_page {
+            self.persistent_base_headers(id, &task.spec.headers)
+                .into_iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let resolve_cancel = cancel.child_token();
+        let resolving = match self.resolving_with(
+            runner,
+            source_page.clone(),
+            &page_cookie_headers,
+            resolve_cancel.clone(),
+            resolve::ResolveOptions {
+                task_id: Some(id),
+                account_id: task.plugin_account.clone(),
+                preference: settings.web_preference,
+                max_height: settings.max_height,
+                route: task.proxy.clone(),
+            },
+        ) {
+            Ok(fut) => fut,
+            Err(error) => return fail_outcome(FailureKind::Other, error.to_string()),
+        };
+
+        let resolved = tokio::select! {
+            res = resolving => res,
+            () = stop.cancelled() => {
+                resolve_cancel.cancel();
+                if cancel.is_cancelled() {
+                    clear_stage();
+                    return LiveRunOutcome {
+                        ending: Ending::of(Status::Paused),
+                        leftovers: Vec::new(),
+                    };
+                }
+                return match stopped_before_record() {
+                    Ok(job) => {
+                        run_job(
+                            self.clone(),
+                            task,
+                            job,
+                            Run::WriteRecorded,
+                            active,
+                            cancel,
+                            stop,
+                        )
+                        .await
+                    }
+                    Err(outcome) => *outcome,
+                };
+            }
+        };
+
+        if cancel.is_cancelled() {
+            clear_stage();
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+
+        let proxy = task.proxy.effective(settings.proxy.clone());
+        let probed = match resolved {
+            Ok(resolve::PluginResolved::Media(resolved)) => match resolved.media.live {
+                solen_plugin::Live::Now | solen_plugin::Live::Processing => {
+                    if prepare::live_candidates(&resolved.media.formats, settings.max_height)
+                        .is_empty()
+                    {
+                        return fail_outcome(
+                            FailureKind::Unsupported,
+                            "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                        );
+                    }
+                    self.events.send(Event::Stage {
+                        id,
+                        stage: Some(Box::new(prepare::Stage::Working(prepare::Step::Probing))),
+                    });
+                    let probe_cancel = cancel.child_token();
+                    let probing = self.probe_live_candidates(
+                        &resolved.media.formats,
+                        &proxy,
+                        &settings,
+                        &probe_cancel,
+                    );
+                    let probe_res = tokio::select! {
+                        res = probing => res,
+                        () = stop.cancelled() => {
+                            probe_cancel.cancel();
+                            if cancel.is_cancelled() {
+                                clear_stage();
+                                return LiveRunOutcome {
+                                    ending: Ending::of(Status::Paused),
+                                    leftovers: Vec::new(),
+                                };
+                            }
+                            return match stopped_before_record() {
+                                Ok(job) => {
+                                    run_job(
+                                        self.clone(),
+                                        task,
+                                        job,
+                                        Run::WriteRecorded,
+                                        active,
+                                        cancel,
+                                        stop,
+                                    )
+                                    .await
+                                }
+                                Err(outcome) => *outcome,
+                            };
+                        }
+                    };
+                    match probe_res {
+                        Ok(probed) => probed,
+                        Err(None) => {
+                            clear_stage();
+                            return LiveRunOutcome {
+                                ending: Ending::of(Status::Paused),
+                                leftovers: Vec::new(),
+                            };
+                        }
+                        Err(Some(error)) => {
+                            clear_stage();
+                            return LiveRunOutcome {
+                                ending: Ending::of(Status::Failed(Failure::of(&error))),
+                                leftovers: Vec::new(),
+                            };
+                        }
+                    }
+                }
+                solen_plugin::Live::Upcoming => {
+                    return fail_outcome(
+                        FailureKind::WebGone,
+                        "直播尚未开始，请开播后重试".to_owned(),
+                    );
+                }
+                solen_plugin::Live::No | solen_plugin::Live::Recorded => {
+                    return fail_outcome(
+                        FailureKind::WebGone,
+                        "主播当前未开播或直播已结束".to_owned(),
+                    );
+                }
+            },
+            Ok(resolve::PluginResolved::Redirect(redirect)) => {
+                let Ok(url) = Url::parse(&redirect.url) else {
+                    return fail_outcome(
+                        FailureKind::Plugin,
+                        "插件返回的重定向地址无效".to_owned(),
+                    );
+                };
+                if !matches!(url.scheme(), "http" | "https") {
+                    return fail_outcome(
+                        FailureKind::Plugin,
+                        "插件返回了不支持的直播协议".to_owned(),
+                    );
+                }
+                for (name, value) in &redirect.headers {
+                    if let Err(reason) = hs_m3u8_core::check_option_header(name, value) {
+                        return fail_outcome(
+                            FailureKind::Plugin,
+                            format!("插件返回的请求头无效（{name}）：{reason}"),
+                        );
+                    }
+                }
+                self.events.send(Event::Stage {
+                    id,
+                    stage: Some(Box::new(prepare::Stage::Working(prepare::Step::Probing))),
+                });
+                let mut source = Source::new(url.clone());
+                source.preference = crate::preference::probe_preference(&settings);
+                source.http.headers.clone_from(&redirect.headers);
+                source.http.proxy = proxy.clone();
+                let probe_cancel = cancel.child_token();
+                let probing = probe_cancel.run_until_cancelled(self.engine.probe(&source));
+                let probe_res = tokio::select! {
+                    res = probing => res,
+                    () = stop.cancelled() => {
+                        probe_cancel.cancel();
+                        if cancel.is_cancelled() {
+                            clear_stage();
+                            return LiveRunOutcome {
+                                ending: Ending::of(Status::Paused),
+                                leftovers: Vec::new(),
+                            };
+                        }
+                        return match stopped_before_record() {
+                            Ok(job) => {
+                                run_job(
+                                    self.clone(),
+                                    task,
+                                    job,
+                                    Run::WriteRecorded,
+                                    active,
+                                    cancel,
+                                    stop,
+                                )
+                                .await
+                            }
+                            Err(outcome) => *outcome,
+                        };
+                    }
+                };
+                match probe_res {
+                    Some(Ok(probe)) => prepare::ProbedLiveStream {
+                        url,
+                        headers: redirect.headers,
+                        probe,
+                    },
+                    None => {
+                        clear_stage();
+                        return LiveRunOutcome {
+                            ending: Ending::of(Status::Paused),
+                            leftovers: Vec::new(),
+                        };
+                    }
+                    Some(Err(error)) => {
+                        clear_stage();
+                        return LiveRunOutcome {
+                            ending: Ending::of(Status::Failed(Failure::of(&error))),
+                            leftovers: Vec::new(),
+                        };
+                    }
+                }
+            }
+            Ok(resolve::PluginResolved::Entries(_)) => {
+                return fail_outcome(
+                    FailureKind::WebGone,
+                    "直播间地址未返回可录制的直播流".to_owned(),
+                );
+            }
+            Err(solen_plugin::PluginError::Cancelled) => {
+                clear_stage();
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Paused),
+                    leftovers: Vec::new(),
+                };
+            }
+            Err(solen_plugin::PluginError::Unsupported(_)) => {
+                // 来源页命中了插件的 ask 规则但插件实际不支持（例如原任务由内置网页嗅探建单），沿用原流地址继续录制
+                clear_stage();
+                if cancel.is_cancelled() {
+                    return LiveRunOutcome {
+                        ending: Ending::of(Status::Paused),
+                        leftovers: Vec::new(),
+                    };
+                }
+                if stop.is_cancelled() {
+                    return match stopped_before_record() {
+                        Ok(job) => {
+                            run_job(
+                                self.clone(),
+                                task,
+                                job,
+                                Run::WriteRecorded,
+                                active,
+                                cancel,
+                                stop,
+                            )
+                            .await
+                        }
+                        Err(outcome) => *outcome,
+                    };
+                }
+                let effective_headers =
+                    self.effective_headers(id, &task.spec.url, &task.spec.headers);
+                let req = match request(&task, proxy, &effective_headers, self.max_requests) {
+                    Ok(req) => req,
+                    Err(error) => return fail_outcome(FailureKind::Other, error.to_string()),
+                };
+                let job = match self.engine.start(req) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        return LiveRunOutcome {
+                            ending: Ending::of(Status::Failed(Failure::of(&error))),
+                            leftovers: Vec::new(),
+                        };
+                    }
+                };
+                return run_job(self.clone(), task, job, Run::Resume, active, cancel, stop).await;
+            }
+            Err(error) => {
+                clear_stage();
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Failed(Failure::of_plugin(&error))),
+                    leftovers: Vec::new(),
+                };
+            }
+        };
+
+        clear_stage();
+
+        if cancel.is_cancelled() {
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+
+        // 若任务目录尚无已录分片，同步更新选轨偏好（如上次探测到单变体或更换流形态后避免旧偏好锁死）
+        let has_recorded = match &task.work_dir {
+            Some(dir) => matches!(
+                self.engine.inspect(dir).await,
+                Ok(Some(hs_m3u8_core::Saved::Hls(saved))) if saved.segments > 0
+            ),
+            None => false,
+        };
+        let next_pref = if !has_recorded {
+            StoredPreference::try_from(&prepare::default_preference(&probed.probe)).ok()
+        } else {
+            None
+        };
+
+        let is_ephemeral = self.is_ephemeral(id);
+        let (mut stored_headers, secret_headers) = if is_ephemeral {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&probed.headers);
+            (safe, Some(secret))
+        } else {
+            (probed.headers.clone(), None)
+        };
+        // 防扩展内存 Cookie 落盘：若目标流匹配本任务的扩展授权 Cookie，绝不把 Cookie 写入持久化请求头
+        let ext_matches_stream = !is_ephemeral
+            && lock(&self.extension_cookies).get(&id).is_some_and(|ext| {
+                !crate::browser::filter_extension_cookies_for_url(
+                    &ext.site,
+                    ext.authorized_https,
+                    &probed.url,
+                    &ext.cookies,
+                )
+                .0
+                .is_empty()
+            });
+        if ext_matches_stream {
+            stored_headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+            });
+        }
+
+        if cancel.is_cancelled() {
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+
+        let updated = {
+            let mut store = lock(&self.store);
+            let res = self.write_in(&mut store, |tx| {
+                store::replace_hls_source_and_preference(
+                    tx,
+                    id,
+                    &probed.url,
+                    &stored_headers,
+                    next_pref.as_ref(),
+                )?;
+                store::get(tx, id)?.ok_or(Error::NotFound(id))
+            });
+            match res {
+                Ok(task) => task,
+                Err(error) => return fail_outcome(FailureKind::Disk, error.to_string()),
+            }
+        };
+        if let Some(secret) = secret_headers {
+            lock(&self.ephemeral_headers).insert(id, secret);
+        }
+        self.events.send(Event::Changed {
+            task: Box::new(updated.clone()),
+        });
+
+        if cancel.is_cancelled() {
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+        if stop.is_cancelled() {
+            return match stopped_before_record() {
+                Ok(job) => {
+                    run_job(
+                        self.clone(),
+                        updated,
+                        job,
+                        Run::WriteRecorded,
+                        active,
+                        cancel,
+                        stop,
+                    )
+                    .await
+                }
+                Err(outcome) => *outcome,
+            };
+        }
+
+        let effective_headers =
+            self.effective_headers(id, &updated.spec.url, &updated.spec.headers);
+        let req = match request(&updated, proxy, &effective_headers, self.max_requests) {
+            Ok(req) => req,
+            Err(error) => return fail_outcome(FailureKind::Other, error.to_string()),
+        };
+        let job = match self.engine.start(req) {
+            Ok(job) => job,
+            Err(error) => {
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Failed(Failure::of(&error))),
+                    leftovers: Vec::new(),
+                };
+            }
+        };
+        run_job(
+            self.clone(),
+            updated,
+            job,
+            Run::Resume,
+            active,
+            cancel,
+            stop,
+        )
+        .await
+    }
+
+    /// 需刷新直播流地址任务的 [`Shared::track`]。
+    fn track_live_refresh(self: &Arc<Self>, task: &Task, run: LiveRun, occupies_slot: bool) {
+        let id = task.id;
+        let guard = self.register(
+            id,
+            Control::HlsLive {
+                cancel: run.cancel,
+                stop: run.stop,
+                active: run.active,
+            },
+            occupies_slot,
+        );
+        let shared = self.clone();
+        self.tracker.spawn(async move {
+            let outcome = run.work.await;
+            shared.conclude(id, outcome.ending, outcome.leftovers, guard);
         });
     }
 

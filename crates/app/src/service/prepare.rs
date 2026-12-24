@@ -15,6 +15,7 @@
 //! 能下的格式时到网页里找流；装坏了时停下等用户重装。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -536,26 +537,84 @@ fn maybe_torrent(info: &FileInfo) -> bool {
     (typed || named) && info.length.is_none_or(|length| length <= TORRENT_LIMIT)
 }
 
-/// 直播的格式里交给自己的 HLS 引擎录的那个：能由自己的引擎下且不依赖插件回调或附加查询参数的 HLS 格式里有视频的，取最高的一档
-/// （同高取码率高的）；没有时为 None（带回调的直播转交内置网页）。
-fn live_format(formats: &[Format]) -> Option<&Format> {
-    formats
+/// 经引擎探测可用的直播流候选。
+pub(super) struct ProbedLiveStream {
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub probe: Probe,
+}
+
+/// 格式能否直接交由宿主核心（`hs-m3u8-core`）录制直播：无插件回调与附加查询参数的 HTTP(S) HLS 或自动下载 DASH 清单，且可能包含视频。
+fn is_engine_live_format(format: &Format) -> bool {
+    let url_ok = Url::parse(&format.url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+    if !url_ok
+        || !format.hooks.is_empty()
+        || format.segment_query.is_some()
+        || format.key_query.is_some()
+        || !format.video.maybe()
+    {
+        return false;
+    }
+    match format.protocol {
+        Protocol::Hls => route(format) == Route::Own,
+        Protocol::Dash => format.download == solen_plugin::DownloadBy::Auto,
+        Protocol::Http | Protocol::Other(_) => false,
+    }
+}
+
+fn live_short_side(format: &Format) -> Option<u32> {
+    match (format.width, format.height) {
+        (Some(w), Some(h)) => Some(w.min(h)),
+        (_, h) => h,
+    }
+}
+
+/// 比较两个直播格式在目标画质上限 `max_height` 下的优先级（值更大者优先）。
+fn compare_live_format(
+    a: &Format,
+    b: &Format,
+    max_height: Option<NonZeroU32>,
+) -> std::cmp::Ordering {
+    let rank_height = |f: &Format| -> (u8, u32, u32) {
+        let side = live_short_side(f);
+        match (max_height.map(NonZeroU32::get), side) {
+            // 有上限且不超过上限：短边越大越优先
+            (Some(limit), Some(s)) if s <= limit => (3, s, 0),
+            // 有上限但全部超上限：短边越接近上限（越小）越优先
+            (Some(_), Some(s)) => (2, 0, u32::MAX - s),
+            // 未设上限：短边越大越优先
+            (None, Some(s)) => (3, s, 0),
+            // 未标明分辨率：排在明确分辨率之后，按码率比较
+            (_, None) => (1, 0, 0),
+        }
+    };
+    let proto_rank = |f: &Format| -> u8 {
+        match f.protocol {
+            Protocol::Hls => 2,
+            Protocol::Dash => 1,
+            _ => 0,
+        }
+    };
+    rank_height(a)
+        .cmp(&rank_height(b))
+        .then_with(|| {
+            a.bitrate
+                .unwrap_or(0.0)
+                .total_cmp(&b.bitrate.unwrap_or(0.0))
+        })
+        .then_with(|| proto_rank(a).cmp(&proto_rank(b)))
+}
+
+/// 按画质偏好与可用性排序并按 URL 去重后的直播清单候选列表（HLS 与宿主原生支持的 DASH）。
+pub(super) fn live_candidates(formats: &[Format], max_height: Option<NonZeroU32>) -> Vec<&Format> {
+    let mut ranked: Vec<&Format> = formats
         .iter()
-        .filter(|format| {
-            format.protocol == Protocol::Hls
-                && route(format) == Route::Own
-                && format.hooks.is_empty()
-                && format.segment_query.is_none()
-                && format.key_query.is_none()
-                && format.video.maybe()
-        })
-        .max_by(|a, b| {
-            a.height.cmp(&b.height).then(
-                a.bitrate
-                    .unwrap_or(0.0)
-                    .total_cmp(&b.bitrate.unwrap_or(0.0)),
-            )
-        })
+        .filter(|format| is_engine_live_format(format))
+        .collect();
+    ranked.sort_by(|a, b| compare_live_format(b, a, max_height));
+    let mut seen = BTreeSet::new();
+    ranked.retain(|format| seen.insert(format.url.as_str()));
+    ranked
 }
 
 /// 种子文件取文件主名，其余由地址得出。磁力链接在校验时取显示名或信息哈希。
@@ -574,9 +633,9 @@ pub(super) fn pending_title(url: &Url) -> String {
     }
 }
 
-/// 没让用户选轨时 HLS / DASH 的选轨：锁定探测时按设置偏好与上限选出的变体及其默认独立音轨（按身份）；
-/// 来源本身是媒体播放列表时为最高画质、默认音频。
-fn default_preference(probe: &Probe) -> Preference {
+/// 没让用户选轨时 HLS / DASH 的选轨：多变体时锁定探测按偏好选出的变体及其默认独立音轨（按身份）；
+/// 单变体或媒体播放列表时用 `VariantChoice::Best`，避免单变体直播主清单的实时码率（BANDWIDTH）小幅波动导致重连报变体缺失。
+pub(super) fn default_preference(probe: &Probe) -> Preference {
     let Some(master) = &probe.master else {
         return Preference::default();
     };
@@ -585,8 +644,13 @@ fn default_preference(probe: &Probe) -> Preference {
         [audio] => Renditions::These(vec![audio.choice()]),
         _ => unreachable!("来源默认最多选中一条独立音轨"),
     };
+    let variant = if master.variants.len() <= 1 {
+        VariantChoice::Best
+    } else {
+        master.selected.variant.choice()
+    };
     Preference {
-        variant: master.selected.variant.choice(),
+        variant,
         audio,
         ..Preference::default()
     }
@@ -3235,6 +3299,12 @@ impl Shared {
                 .live_stream(flow, &task, &resolved, folder, settings)
                 .await;
         }
+        if resolved.media.live == Live::Upcoming {
+            return Err(Stop::failed(
+                FailureKind::WebGone,
+                "直播尚未开始，请开播后重试",
+            ));
+        }
         if resolved.choices.is_empty() {
             let failure = Failure {
                 kind: FailureKind::Unsupported,
@@ -3491,8 +3561,55 @@ impl Shared {
         }
     }
 
-    /// 插件解析出的是直播（正在播，或回放还在处理）：取它交给自己的引擎的 HLS 格式（[`live_format`]），带着格式的
-    /// 请求头与 Cookie 探测，照探测到的定（同别的 HLS，任务照视频的标题取名）；没有这样的格式时到网页里找流。
+    /// 按序探测直播清单候选，返回首个探测成功的流；全部失败时返回首个候选的真实错误，取消时返回 `Err(None)`。
+    pub(super) async fn probe_live_candidates(
+        &self,
+        formats: &[Format],
+        proxy: &Proxy,
+        settings: &Settings,
+        cancel: &CancellationToken,
+    ) -> Result<ProbedLiveStream, Option<CoreError>> {
+        let candidates = live_candidates(formats, settings.max_height);
+        let mut first_error: Option<CoreError> = None;
+        for format in candidates {
+            let Ok(url) = Url::parse(&format.url) else {
+                continue;
+            };
+            let mut headers = format.headers.clone();
+            headers.extend(
+                format
+                    .cookie
+                    .as_ref()
+                    .map(|cookie| ("Cookie".to_owned(), cookie.clone())),
+            );
+            let mut source = Source::new(url.clone());
+            source.preference = crate::preference::probe_preference(settings);
+            source.http.headers.clone_from(&headers);
+            source.http.proxy = proxy.clone();
+            let probed = cancel.run_until_cancelled(self.engine.probe(&source)).await;
+            let Some(result) = probed else {
+                return Err(None);
+            };
+            match result {
+                Ok(probe) => {
+                    return Ok(ProbedLiveStream {
+                        url,
+                        headers,
+                        probe,
+                    });
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        Err(first_error)
+    }
+
+    /// 插件解析出的是直播（正在播，或回放还在处理）：按画质偏好依次探测可由宿主引擎录制的 HLS / DASH 直播清单，
+    /// 首个可用流按探测结果定稿；若无可用清单候选（或探测结果疑似网页拦截）则转交内置网页找流。
     async fn live_stream(
         self: &Arc<Self>,
         flow: &Flow,
@@ -3501,33 +3618,34 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
-        let Some(format) = live_format(&resolved.media.formats) else {
+        if live_candidates(&resolved.media.formats, settings.max_height).is_empty() {
             let failure = Failure {
                 kind: FailureKind::Unsupported,
-                message: "直播没有 HLS 格式".to_owned(),
+                message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
             };
             return self
                 .in_page(flow, task, folder, settings, failure, false)
                 .await;
-        };
-        let url = Url::parse(&format.url).expect("交给自己的引擎的格式地址是 http(s) 的");
-        let mut headers = format.headers.clone();
-        headers.extend(
-            format
-                .cookie
-                .as_ref()
-                .map(|cookie| ("Cookie".to_owned(), cookie.clone())),
-        );
+        }
         self.step(flow, Step::Probing);
-        let mut source = Source::new(url.clone());
-        source.preference = crate::preference::probe_preference(settings);
-        source.http.headers.clone_from(&headers);
-        source.http.proxy = settings.proxy.clone();
-        let probe = self
-            .engine
-            .probe(&source)
+        let proxy = task.proxy.effective(settings.proxy.clone());
+        let ProbedLiveStream {
+            url,
+            headers,
+            probe,
+        } = match self
+            .probe_live_candidates(&resolved.media.formats, &proxy, settings, &flow.cancel)
             .await
-            .map_err(|error| Stop::Failed(Failure::of(&error)))?;
+        {
+            Ok(probed) => probed,
+            Err(None) => return Err(Stop::Cancelled),
+            Err(Some(error)) if maybe_a_page(&error) => {
+                return self
+                    .in_page(flow, task, folder, settings, Failure::of(&error), false)
+                    .await;
+            }
+            Err(Some(error)) => return Err(Stop::Failed(Failure::of(&error))),
+        };
         let title = naming::clean_title(&resolved.media.title);
         let origin = Origin {
             url,
@@ -4161,4 +4279,181 @@ pub(super) fn merge_redirect_headers(
         }
     }
     merged
+}
+
+#[cfg(test)]
+mod live_tests {
+    use std::num::NonZeroU32;
+
+    use hs_m3u8_core::{MasterInfo, Probe, Selected, VariantInfo};
+    use solen_plugin::{DownloadBy, Format, Protocol, Track};
+
+    use super::*;
+
+    fn fmt(
+        id: &str,
+        url: &str,
+        protocol: Protocol,
+        height: Option<u32>,
+        bitrate: Option<f64>,
+    ) -> Format {
+        Format {
+            id: id.to_owned(),
+            url: url.to_owned(),
+            protocol,
+            ext: Some("mp4".to_owned()),
+            video: Track::Codec("h264".to_owned()),
+            audio: Track::Unknown,
+            width: None,
+            height,
+            fps: None,
+            bitrate,
+            size: None,
+            note: None,
+            language: None,
+            language_preference: None,
+            dynamic_range: None,
+            headers: Vec::new(),
+            cookie: None,
+            chunk_size: None,
+            available_at: None,
+            download: DownloadBy::Auto,
+            hooks: Vec::new(),
+            segment_query: None,
+            key_query: None,
+        }
+    }
+
+    #[test]
+    fn live_candidates_dedup_rank_and_accept_auto_dash() {
+        let mut plugin_dash = fmt(
+            "dash-plugin",
+            "https://cdn.example/p.mpd",
+            Protocol::Dash,
+            Some(1080),
+            Some(3000.0),
+        );
+        plugin_dash.download = DownloadBy::Plugin;
+        let mut audio_only = fmt(
+            "hls-audio",
+            "https://cdn.example/a.m3u8",
+            Protocol::Hls,
+            None,
+            Some(128.0),
+        );
+        audio_only.video = Track::Absent;
+        let formats = vec![
+            fmt(
+                "flv-hd",
+                "https://cdn.example/hd.flv",
+                Protocol::Http,
+                Some(1080),
+                Some(2000.0),
+            ),
+            fmt(
+                "hls-4k",
+                "https://cdn.example/4k.m3u8",
+                Protocol::Hls,
+                Some(2160),
+                Some(8000.0),
+            ),
+            fmt(
+                "hls-hd-dup",
+                "https://cdn.example/hd.m3u8",
+                Protocol::Hls,
+                Some(720),
+                Some(1000.0),
+            ),
+            fmt(
+                "hls-hd",
+                "https://cdn.example/hd.m3u8",
+                Protocol::Hls,
+                Some(720),
+                Some(1500.0),
+            ),
+            fmt(
+                "dash-hd",
+                "https://cdn.example/hd.mpd",
+                Protocol::Dash,
+                Some(720),
+                Some(1500.0),
+            ),
+            plugin_dash,
+            audio_only,
+        ];
+        // 上限 1080 时：720 HLS -> 720 DASH -> 2160 HLS（同 URL 已去重，FLV / plugin-only / 纯音频已排除）
+        let picked = live_candidates(&formats, NonZeroU32::new(1080));
+        let ids: Vec<&str> = picked.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["hls-hd", "dash-hd", "hls-4k"]);
+
+        // 不设上限时最高清排第一
+        let uncapped = live_candidates(&formats, None);
+        let uncapped_ids: Vec<&str> = uncapped.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(uncapped_ids, vec!["hls-4k", "hls-hd", "dash-hd"]);
+    }
+
+    #[test]
+    fn default_preference_uses_best_for_single_variant_master() {
+        let variant = |index: usize, bandwidth: u64| VariantInfo {
+            index,
+            bandwidth: Some(bandwidth),
+            resolution: None,
+            frame_rate: None,
+            codecs: Vec::new(),
+            video_range: None,
+            audio_group: None,
+            subtitle_group: None,
+            key: hs_m3u8_core::hls::VariantKey::Attributes {
+                bandwidth: Some(bandwidth),
+                resolution: None,
+                codecs: Vec::new(),
+                audio_group: None,
+                occurrence: 0,
+            },
+        };
+        let single_v = variant(0, 1_957_000);
+        let single_probe = Probe {
+            live: true,
+            tracks: Vec::new(),
+            master: Some(MasterInfo {
+                variants: vec![single_v.clone()],
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+                selected: Selected {
+                    variant: single_v,
+                    muxed_audio: true,
+                    audio: Vec::new(),
+                    subtitles: Vec::new(),
+                    skipped_subtitles: Vec::new(),
+                },
+            }),
+        };
+        assert_eq!(
+            default_preference(&single_probe).variant,
+            VariantChoice::Best
+        );
+
+        let v0 = variant(0, 1_000_000);
+        let v1 = variant(1, 2_000_000);
+        let multi_probe = Probe {
+            live: true,
+            tracks: Vec::new(),
+            master: Some(MasterInfo {
+                variants: vec![v0, v1.clone()],
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+                selected: Selected {
+                    variant: v1.clone(),
+                    muxed_audio: true,
+                    audio: Vec::new(),
+                    subtitles: Vec::new(),
+                    skipped_subtitles: Vec::new(),
+                },
+            }),
+        };
+        assert_eq!(
+            default_preference(&multi_probe).variant,
+            VariantChoice::Matching(v1.key)
+        );
+    }
 }

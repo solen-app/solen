@@ -235,6 +235,24 @@ fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, head
         | Kind::Web(_) => Instead::Nothing,
     };
     let mut plan = stopped_plan(failure, live, task.write_only, headers, instead);
+    if let Status::Failed(f) = &task.status
+        && crate::live_offline_state(f).is_some()
+        && !plan.actions.contains(&Action::Resume)
+    {
+        if live {
+            if let Some(pos) = plan
+                .actions
+                .iter()
+                .position(|action| *action == Action::WriteRecorded)
+            {
+                plan.actions.insert(pos + 1, Action::Resume);
+            } else {
+                plan.actions.insert(0, Action::Resume);
+            }
+        } else {
+            plan.actions.insert(0, Action::Resume);
+        }
+    }
     let login = situation.pages
         && ((failure == Some(FailureKind::WebLogin) && matches!(task.spec.kind, Kind::Web(_)))
             || (failure == Some(FailureKind::WebCookiesDenied)
@@ -761,6 +779,27 @@ mod tests {
                 Resume,
                 Discard
             ]
+        );
+
+        // 直播未开播 / 预约中允许手动重试；已定稿直播且可能已有录下分片时优先保留写出已录内容
+        let pending_offline = pending(
+            page,
+            Status::Failed(Failure {
+                kind: FailureKind::WebGone,
+                message: "[tiktok:live] demo: The channel is not currently live".to_owned(),
+            }),
+        );
+        assert_eq!(
+            of(&pending_offline, false, false),
+            [Resume, EditHeaders, Discard]
+        );
+        let live_offline = hls(Status::Failed(Failure {
+            kind: FailureKind::WebGone,
+            message: "主播当前未开播或直播已结束".to_owned(),
+        }));
+        assert_eq!(
+            of(&live_offline, true, false),
+            [WriteRecorded, Resume, EditHeaders, Discard]
         );
     }
 }
