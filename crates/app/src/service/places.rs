@@ -375,6 +375,7 @@ impl Handle {
         plugin_id: &str,
         account_id: Option<String>,
         target: String,
+        query: solen_plugin::GenericListQuery,
         cursor: Option<String>,
     ) -> JoinHandle<Result<GenericPage, Error>> {
         let shared = self.shared.clone();
@@ -385,6 +386,7 @@ impl Handle {
                     &plugin_id,
                     account_id.as_deref(),
                     &target,
+                    &query,
                     cursor.as_deref(),
                 )
                 .await
@@ -883,6 +885,7 @@ impl Shared {
         plugin_id: &str,
         account_id: Option<&str>,
         target: &str,
+        query: &solen_plugin::GenericListQuery,
         cursor: Option<&str>,
     ) -> Result<GenericPage, Error> {
         let (runner, validated_acc) = self.resolve_contract_runner(plugin_id, account_id)?;
@@ -896,6 +899,7 @@ impl Shared {
             .generic_list(
                 validated_acc.as_deref(),
                 target,
+                query,
                 cursor,
                 proxy_url.as_ref(),
                 &cancel,
@@ -1213,10 +1217,12 @@ impl Shared {
                     },
                     None => default_account.map(str::to_owned),
                 };
+                let default_query = solen_plugin::GenericListQuery::default();
                 let preview = match runner
                     .generic_list(
                         effective_account.as_deref(),
                         &g.target,
+                        &default_query,
                         None,
                         proxy_url,
                         cancel,
@@ -1345,6 +1351,7 @@ impl Shared {
                 plugin_id,
                 account_id,
                 target,
+                query,
             } => {
                 let (runner, validated_acc) =
                     self.resolve_contract_runner(&plugin_id, account_id.as_deref())?;
@@ -1359,6 +1366,7 @@ impl Shared {
                         let runner = runner.clone();
                         let acc = validated_acc.clone();
                         let target = target.clone();
+                        let query = query.clone();
                         let proxy = proxy_url.clone();
                         let cancel = cancel.clone();
                         async move {
@@ -1366,6 +1374,7 @@ impl Shared {
                                 .generic_list(
                                     acc.as_deref(),
                                     &target,
+                                    &query,
                                     cursor.as_deref(),
                                     proxy.as_ref(),
                                     &cancel,

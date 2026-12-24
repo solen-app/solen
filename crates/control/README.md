@@ -101,7 +101,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `places.storageRoots` | `pluginId`，`accountId?` | `{ roots }`：调用协议第 3 版 `storage.roots` |
 | `places.storageList` | `pluginId`，`accountId?`，`root`，`path`，`cursor?` | `{ entries, next }`：调用协议第 3 版 `storage.list` |
 | `places.storageResolve` | `pluginId`，`accountId?`，`root`，`path` | `{ url, headers, hasSensitiveHeaders }`：调用协议第 3 版 `storage.resolve`（已剥离敏感鉴权头，仅保留非敏感头与是否含敏感头标记） |
-| `places.genericList` | `pluginId`，`accountId?`，`target`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.list`（下载条目中的敏感鉴权头已剥离并附 `hasSensitiveHeaders`） |
+| `places.genericList` | `pluginId`，`accountId?`，`target`，`tab?`，`filters?`，`sort?`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.list`（下载条目中的敏感鉴权头已剥离并附 `hasSensitiveHeaders`） |
 | `places.genericSearch` | `pluginId`，`accountId?`，`q`，`filters?`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.search`（下载条目中的敏感鉴权头已剥离并附 `hasSensitiveHeaders`） |
 | `places.bulkPrepare` | `source`（`kind`: `"storage-folder"` \| `"generic-target"` \| `"generic-search"` 及对应定位参数） | `{ plan }`：阶段一游标统计结果（`planId`、`sourceTitle`、`fileCount`、`totalBytes`、`hasUnknownSizes`、`truncatedByLimit`），确认前不写任务库 |
 | `places.bulkConfirm` | `planId`，`folder?` | `{ planId, taskIds, enqueuedCount, cancelled }`：阶段二确认后按批保留子目录层级入队 |

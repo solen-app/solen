@@ -147,6 +147,8 @@ pub enum DatasetBody {
     },
     Generic {
         target: String,
+        /// `generic.list` 当前选中的结构化页签、筛选与排序状态（保持 `target` 本身不透明）
+        list_query: solen_app::plugin::GenericListQuery,
         /// 若该页面来自 `generic.search`，记录当时的 `(query, filters)` 以支持游标翻页与筛选器更新
         search_origin: Option<(String, BTreeMap<String, serde_json::Value>)>,
         /// 若该页面是从单插件 `generic.search` 结果下钻打开的子页，继承源搜索 `(query, filters)` 供首段面包屑安全退回
@@ -312,6 +314,7 @@ impl DatasetState {
             is_non_account_paste: false,
             body: DatasetBody::Generic {
                 target,
+                list_query: solen_app::plugin::GenericListQuery::default(),
                 search_origin: None,
                 parent_search: None,
                 history,
@@ -480,6 +483,7 @@ impl DatasetState {
             }
             DatasetBody::Generic {
                 target,
+                list_query,
                 search_origin,
                 page,
                 ..
@@ -513,6 +517,7 @@ impl DatasetState {
                         plugin_id: self.plugin_id.clone(),
                         account_id: self.account_id.clone(),
                         target: target.clone(),
+                        query: list_query.clone(),
                     }
                 };
                 Some((label, src))
@@ -2131,7 +2136,7 @@ impl PlacesState {
                         .text_color(if on { theme::ink() } else { theme::ink_2() })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.navigate_generic_target(host, target_id.clone(), None, window, cx);
+                            this.apply_generic_tab_change(host, target_id.clone(), window, cx);
                         }))
                         .child(label)
                         .when_some(count, |t, c| {
@@ -2202,7 +2207,7 @@ impl PlacesState {
                         .text_color(theme::ink_2())
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.navigate_generic_target(host, next_opt.clone(), None, window, cx);
+                            this.apply_generic_sort_change(host, next_opt.clone(), window, cx);
                         }))
                         .child(
                             div()

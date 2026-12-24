@@ -1152,11 +1152,12 @@ impl Runner {
         parse_generic_page_ok(ok).map_err(PluginError::Crashed)
     }
 
-    /// 调用协议 3 `generic.list` 加载通用列表页。
+    /// 调用协议 3 `generic.list` 加载通用列表页（可选透传结构化 `tab` / `filters` / `sort`，保持 `target` 不透明）。
     pub async fn generic_list(
         &self,
         account_id: Option<&str>,
         target: &str,
+        query: &crate::contracts::GenericListQuery,
         cursor: Option<&str>,
         proxy: Option<&Url>,
         cancel: &CancellationToken,
@@ -1170,7 +1171,7 @@ impl Runner {
             validate_cursor(c, "generic.list.cursor").map_err(PluginError::Other)?;
         }
         let proxy_url = proxy.map_or_else(String::new, Url::to_string);
-        let req = serde_json::json!({
+        let mut req = serde_json::json!({
             "op": Op::GenericList.as_str(),
             "account": account_id,
             "account_id": account_id,
@@ -1178,6 +1179,30 @@ impl Runner {
             "cursor": cursor,
             "proxy": proxy_url,
         });
+        if let Some(obj) = req.as_object_mut() {
+            if let Some(tab) = query
+                .tab
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("tab".to_owned(), serde_json::Value::String(tab.to_owned()));
+            }
+            if !query.filters.is_empty() {
+                obj.insert("filters".to_owned(), serde_json::json!(&query.filters));
+            }
+            if let Some(sort) = query
+                .sort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "sort".to_owned(),
+                    serde_json::Value::String(sort.to_owned()),
+                );
+            }
+        }
         let ok = self
             .call_contract_rpc(
                 Op::GenericList,

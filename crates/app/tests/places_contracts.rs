@@ -522,6 +522,7 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
                 "v3-generic",
                 Some("alpha".to_owned()),
                 "featured".to_owned(),
+                solen_app::plugin::GenericListQuery::default(),
                 None,
             )
             .await

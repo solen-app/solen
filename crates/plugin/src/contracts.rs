@@ -1429,6 +1429,17 @@ pub struct GenericSubscribe {
     pub label: String,
 }
 
+/// `generic.list` 请求中的可选页签、筛选与排序控制参数（`target` 本身保持不透明，不由宿主改写）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericListQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+}
+
 /// `generic.search` / `generic.list` 的页面结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
