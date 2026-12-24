@@ -53,7 +53,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
-| `plugins.list` | | `{ plugins, sites }`（每项插件含 `protocol`、`uiEntries`［`{ key, op, label, label_i18n, requires_account }`］及只读非敏感 `accounts` 元数据列表：`{ accountId, name, handle, detail, detail_i18n, isDefault, state, loggedInAt }`） |
+| `plugins.list` | | `{ plugins, sites }`（每项插件含 `protocol`、`uiEntries`、`provides`［协议第 3 版契约声明或 `null`］及只读非敏感 `accounts` 元数据列表：`{ accountId, name, handle, detail, detail_i18n, isDefault, state, loggedInAt }`） |
 | `plugins.repos` | | `{ repos }`：已配置的插件仓库列表（默认仓库及第三方仓库） |
 | `plugins.addRepo` | `repository` | `{ repo, index }`：拉取校验索引后添加第三方 GitHub 插件仓库 |
 | `plugins.removeRepo` | `repository` | 移除第三方插件仓库（默认仓库不可移除） |
@@ -91,6 +91,21 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batchRules.save` | `id?`，`name`，`host?`，`mediaKind?`，`extension?`，`maxHeight?`，`webPreference?`，`audioOnly?`，`subfolder?`，`autoCategorize?`，`namingTemplate?` | `{ rule }`：新建或更新批量规则（`host` / `mediaKind` / `extension` 至少填一项） |
 | `batchRules.delete` | `id` | 删除指定批量规则 |
 | `diagnostics.export` | `path?`（输出 `.zip` 的绝对路径；省略时写入默认保存目录下的 `solen-diagnostics-<UTC时间戳>.zip`） | `{ path, bytes, entries, crashLogs, failedTasks }`：脱敏后的诊断包归档摘要（绝不包含插件会话数据、原始数据库、凭据或令牌） |
+| `workspace.capabilities` | | `{ hasVideo, hasPlaces, hasSearch, showSectionSwitcher }`：顶层功能区可见性汇总（0 个插件时全为 `false`） |
+| `paste.inspect` | `text`，`pluginId?` | 统一粘贴解析结果（`kind` 为 `"plain"` \| `"drm"` \| `"ambiguous"` \| `"direct-download"` \| `"download-batch"` \| `"open-container"` \| `"legacy-plugin"`；容器结果附带首层预览数据） |
+| `places.sidebar` | | `{ pinned, accounts, recent }`：位置左栏三组状态（常用、按插件多账号分行展开的账户、7 天自动清理的最近打开） |
+| `places.pin` | `pluginId`，`accountId?`，`targetKind`（`"storage"` \| `"generic"`），`root?`，`pathOrTarget`，`title`，`subtitle?`，`iconKind?` | `{ place }`：新增或更新一条「常用」固定位置 |
+| `places.unpin` | `id` | 取消固定指定编号的「常用」位置 |
+| `places.recordRecent` | `pluginId`，`targetKind`，`root?`，`pathOrTarget`，`title`，`subtitle?`，`iconKind?` | `{ place }`：记录非账户「最近打开」（重复打开刷新时间戳，自动清理超过 7 天的条目） |
+| `places.pinRecent` | `id` | `{ place }`：将指定「最近打开」条目一键固定至「常用」 |
+| `places.storageRoots` | `pluginId`，`accountId?` | `{ roots }`：调用协议第 3 版 `storage.roots` |
+| `places.storageList` | `pluginId`，`accountId?`，`root`，`path`，`cursor?` | `{ entries, next }`：调用协议第 3 版 `storage.list` |
+| `places.storageResolve` | `pluginId`，`accountId?`，`root`，`path` | `{ url, headers }`：调用协议第 3 版 `storage.resolve` |
+| `places.genericList` | `pluginId`，`accountId?`，`target`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.list` |
+| `places.genericSearch` | `pluginId`，`accountId?`，`q`，`filters?`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.search` |
+| `places.bulkPrepare` | `source`（`kind`: `"storage-folder"` \| `"generic-target"` \| `"generic-search"` 及对应定位参数） | `{ plan }`：阶段一游标统计结果（`planId`、`sourceTitle`、`fileCount`、`totalBytes`、`hasUnknownSizes`、`truncatedByLimit`），确认前不写任务库 |
+| `places.bulkConfirm` | `planId`，`folder?` | `{ planId, taskIds, enqueuedCount, cancelled }`：阶段二确认后按批保留子目录层级入队 |
+| `places.bulkCancel` | `planId` | `{ cancelled }`：取消统计中或待确认的整文件夹/筛选结果下载计划 |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 | `app.diskAccessGuide` | `action?`（`status` \| `open` \| `close` \| `recheck` \| `switch-to-login` \| `relaunch`），`taskId?`，`openSystemSettings?` | `{ supported, open, taskId, needsRelaunch, deniedReason, draggableAppPath, openedSystemSettings, windowNumber }` |

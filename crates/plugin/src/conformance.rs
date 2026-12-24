@@ -11,9 +11,9 @@ use url::Url;
 
 use crate::claims::{ClaimDecision, ClaimIndex, PluginClaims};
 use crate::compat::SolenVersion;
-use crate::manifest::{LoadedPlugin, Op, RuntimeKind, SettingKind};
+use crate::manifest::{LoadedPlugin, Op, PROTOCOL_V3, RuntimeKind, SettingKind};
 use crate::multiplex::SlotGateRegistry;
-use crate::protocol::HelloAck;
+use crate::protocol::{HelloAck, PluginError};
 use crate::runner::{Runner, RunnerConfig};
 
 /// `claims.tests.json` 中的一条测试样例。
@@ -68,6 +68,8 @@ pub struct CheckReport {
     pub protocol: u32,
     pub min_solen_version: Option<SolenVersion>,
     pub ui_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contracts: BTreeMap<String, u32>,
     pub legacy_compatible: bool,
     pub isolated: bool,
     pub isolation: String,
@@ -150,6 +152,25 @@ async fn check_with_runner(
             .claim(&probe_url, &cancel)
             .await
             .map_err(|e| format!("claim 操作一致性探测失败：{e}"))?;
+    }
+
+    // 对协议 3 声明了 claims.resolve_url 的插件，验证无关网址能安全返回合法契约响应或业务错误（不崩溃、不越界）
+    if plugin.manifest.protocol >= PROTOCOL_V3
+        && plugin.manifest.ops.contains(&Op::ClaimsResolveUrl)
+    {
+        let probe_url = Url::parse("https://conformance-unclaimed.invalid/").expect("常量地址合法");
+        match runner.resolve_url(&probe_url, None, None, &cancel).await {
+            Ok(_)
+            | Err(
+                PluginError::Unsupported(_)
+                | PluginError::AccountRequired { .. }
+                | PluginError::Unavailable(_)
+                | PluginError::Network(_),
+            ) => {}
+            Err(err) => {
+                return Err(format!("claims.resolve_url 契约一致性探测失败：{err}"));
+            }
+        }
     }
 
     // 对所有 choice 类型的设置项，验证 options 操作返回非空且结构合法的可选项
@@ -248,6 +269,7 @@ async fn check_with_runner(
         protocol: plugin.manifest.protocol,
         min_solen_version: plugin.manifest.min_solen_version,
         ui_version: plugin.manifest.ui_version(),
+        contracts: ack.contracts,
         legacy_compatible: plugin.manifest.is_legacy_compatible(),
         isolated: isolation.is_isolated(),
         isolation: isolation.to_string(),

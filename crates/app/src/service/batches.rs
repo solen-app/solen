@@ -2881,7 +2881,7 @@ impl Shared {
     }
 
     /// 在已提交存储且仍持 `store` 锁的前提下，为新插入的 `Preparing` 任务登记准备流并发出 [`Event::Added`]。
-    fn launch_prepared_task_in_lock(self: &Arc<Self>, task: Task) {
+    pub(super) fn launch_prepared_task_in_lock(self: &Arc<Self>, task: Task) {
         let id = task.id;
         let cancel = CancellationToken::new();
         let step = super::prepare::Step::Identifying;

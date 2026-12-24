@@ -31,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 37] = [
+const MIGRATIONS: [Migration; 38] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -69,6 +69,7 @@ const MIGRATIONS: [Migration; 37] = [
     add_stream_player_mode,
     add_update_mode,
     crate::batch_store::migrate_v37,
+    crate::places_store::migrate_v38,
 ];
 
 /// 第 36 版：设置新增三档更新策略列 `update_mode`（`auto-prepare` / `notify-only` / `manual`），并按原有 `check_updates` 回填迁移。
@@ -8457,6 +8458,157 @@ mod tests {
         let loaded = crate::batch_store::get_batch(&tx, bid).unwrap().unwrap();
         assert_eq!(loaded.proxy, custom_proxy);
         assert_eq!(loaded.source, new_batch.source);
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v37_to_v38_migration_creates_backup_persists_places_and_prunes_recent_after_7_days() {
+        let dir = std::env::temp_dir().join(format!("solen-v37-to-v38-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tasks.sqlite");
+
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            let tx = conn.transaction().unwrap();
+            for step in &MIGRATIONS[..37] {
+                step(&tx).unwrap();
+            }
+            tx.execute(
+                "INSERT INTO plugin (id, state, source, path, version, slot, enabled, auto_update, permissions, settings, installed_at)
+                 VALUES ('drive-p', 'installed', 'local', '/tmp/p', '1.0.0', 'v1', 1, 0, '[]', '{}', 100)",
+                [],
+            )
+            .unwrap();
+            tx.pragma_update(None, "user_version", 37).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            backup_file_path(&path, 37).is_file(),
+            "升级至 v38 前应自动生成 tasks.sqlite.bak-v37 备份"
+        );
+
+        let tx = store.transaction().unwrap();
+        // 跨账户固定同一路径互不覆盖
+        let p_a = crate::places_store::upsert_pinned_place(
+            &tx,
+            &crate::NewPinnedPlace {
+                plugin_id: "drive-p".to_owned(),
+                account_id: Some("acct-a".to_owned()),
+                target_kind: crate::PlaceTargetKind::Storage,
+                root: Some("root1".to_owned()),
+                path_or_target: "/films".to_owned(),
+                title: "A 的影片".to_owned(),
+                subtitle: Some("账户 A".to_owned()),
+                icon_kind: crate::PlaceIconKind::Folder,
+            },
+            1_000,
+        )
+        .unwrap();
+        let p_b = crate::places_store::upsert_pinned_place(
+            &tx,
+            &crate::NewPinnedPlace {
+                plugin_id: "drive-p".to_owned(),
+                account_id: Some("acct-b".to_owned()),
+                target_kind: crate::PlaceTargetKind::Storage,
+                root: Some("root1".to_owned()),
+                path_or_target: "/films".to_owned(),
+                title: "B 的影片".to_owned(),
+                subtitle: None,
+                icon_kind: crate::PlaceIconKind::Folder,
+            },
+            1_001,
+        )
+        .unwrap();
+        assert_ne!(p_a.id, p_b.id);
+        assert_eq!(
+            crate::places_store::list_pinned_places(&tx).unwrap().len(),
+            2
+        );
+
+        // 最近打开：重复打开刷新时间戳，超过 7 天自动清理，支持一键固定至常用
+        let r_old = crate::places_store::record_recent_place(
+            &tx,
+            &crate::NewRecentPlace {
+                plugin_id: "drive-p".to_owned(),
+                target_kind: crate::PlaceTargetKind::Generic,
+                root: None,
+                path_or_target: "org/old-repo".to_owned(),
+                title: "旧仓库".to_owned(),
+                subtitle: None,
+                icon_kind: crate::PlaceIconKind::Repo,
+            },
+            1_000,
+        )
+        .unwrap();
+        let now_after_8_days = 1_000 + crate::RECENT_PLACE_TTL_SECS + 3600;
+        let r_fresh = crate::places_store::record_recent_place(
+            &tx,
+            &crate::NewRecentPlace {
+                plugin_id: "drive-p".to_owned(),
+                target_kind: crate::PlaceTargetKind::Generic,
+                root: None,
+                path_or_target: "org/new-repo".to_owned(),
+                title: "新仓库".to_owned(),
+                subtitle: None,
+                icon_kind: crate::PlaceIconKind::Repo,
+            },
+            now_after_8_days,
+        )
+        .unwrap();
+        let recent_list = crate::places_store::list_recent_places(&tx, now_after_8_days).unwrap();
+        assert_eq!(recent_list.len(), 1, "超过 7 天的最近打开记录应自动清理");
+        assert_eq!(recent_list[0].id, r_fresh.id);
+        assert_ne!(recent_list[0].id, r_old.id);
+
+        // 重复打开刷新时间戳与标题
+        let r_refreshed = crate::places_store::record_recent_place(
+            &tx,
+            &crate::NewRecentPlace {
+                plugin_id: "drive-p".to_owned(),
+                target_kind: crate::PlaceTargetKind::Generic,
+                root: None,
+                path_or_target: "org/new-repo".to_owned(),
+                title: "新仓库（已刷新）".to_owned(),
+                subtitle: None,
+                icon_kind: crate::PlaceIconKind::Repo,
+            },
+            now_after_8_days + 60,
+        )
+        .unwrap();
+        assert_eq!(r_refreshed.id, r_fresh.id);
+        assert_eq!(r_refreshed.title, "新仓库（已刷新）");
+        assert_eq!(r_refreshed.opened_at, now_after_8_days + 60);
+
+        // 一键固定最近打开至常用
+        let promoted =
+            crate::places_store::pin_recent_place(&tx, r_refreshed.id, now_after_8_days + 120)
+                .unwrap();
+        assert_eq!(promoted.path_or_target, "org/new-repo");
+        assert_eq!(
+            crate::places_store::list_pinned_places(&tx).unwrap().len(),
+            3
+        );
+
+        // 卸载插件（删除 plugin 行）外键级联清理全部 pinned_place 与 recent_place
+        tx.execute("DELETE FROM plugin WHERE id = 'drive-p'", [])
+            .unwrap();
+        assert!(
+            crate::places_store::list_pinned_places(&tx)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            crate::places_store::list_recent_places(&tx, now_after_8_days + 120)
+                .unwrap()
+                .is_empty()
+        );
 
         drop(tx);
         drop(store);

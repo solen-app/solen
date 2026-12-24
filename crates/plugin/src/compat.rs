@@ -1,15 +1,20 @@
 //! 插件与宿主的兼容要求（Solen 最低版本、插件协议版本、可选界面协议版本与运行时）及其判定。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::manifest::{ManifestError, PROTOCOL_V2, PROTOCOL_VERSION, RuntimeKind, UI_VERSIONS};
+use crate::contracts::{ContractKind, default_supported_contracts};
+use crate::manifest::{
+    ManifestError, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, RuntimeKind, UI_VERSIONS,
+};
 
 /// `min_solen_version` 字段、三语清单与协议 2 等能力引入的最低 Solen 版本。
 pub const MIN_CAPABILITY_SOLEN_VERSION: SolenVersion = SolenVersion::new(0, 7, 0);
+/// 插件协议第 3 版与 `provides` 契约引入的最低 Solen 版本。
+pub const MIN_PROTOCOL_V3_SOLEN_VERSION: SolenVersion = SolenVersion::new(0, 7, 12);
 
 /// Solen 的三段非负整数版本号（`主.次.修订`），用于比较 `min_solen_version`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -70,7 +75,7 @@ impl SolenVersion {
 
     /// 当前宿主实际具备插件兼容能力对应的版本：取编译期版本号与本代码树已实现能力基线的较大值。
     pub fn host_default() -> Self {
-        Self::package_version().max(MIN_CAPABILITY_SOLEN_VERSION)
+        Self::package_version().max(MIN_PROTOCOL_V3_SOLEN_VERSION)
     }
 }
 
@@ -112,6 +117,8 @@ pub struct HostCompat {
     pub ui_versions: Vec<u32>,
     /// 宿主认识并可提供的运行时集合。
     pub runtimes: BTreeSet<RuntimeKind>,
+    /// 宿主支持各契约的版本列表（支持当前版本与上一版本）。
+    pub contracts: BTreeMap<ContractKind, Vec<u32>>,
 }
 
 impl HostCompat {
@@ -119,9 +126,10 @@ impl HostCompat {
     pub fn current() -> Self {
         Self {
             solen_version: SolenVersion::host_default(),
-            protocols: vec![PROTOCOL_VERSION, PROTOCOL_V2],
+            protocols: vec![PROTOCOL_VERSION, PROTOCOL_V2, PROTOCOL_V3],
             ui_versions: UI_VERSIONS.to_vec(),
             runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+            contracts: default_supported_contracts(),
         }
     }
 
@@ -180,6 +188,27 @@ impl HostCompat {
                         runtime: name.clone(),
                     });
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// 核对契约声明版本映射是否全部受当前宿主支持。
+    pub fn check_raw_contracts(
+        &self,
+        declared: &BTreeMap<String, u32>,
+    ) -> Result<(), IncompatReason> {
+        for (name, &version) in declared {
+            let Some(kind) = ContractKind::parse_known(name) else {
+                return Err(IncompatReason::UnsupportedCapability {
+                    detail: format!("契约 {name}"),
+                });
+            };
+            let supported = self.contracts.get(&kind);
+            if !supported.is_some_and(|versions| versions.contains(&version)) {
+                return Err(IncompatReason::UnsupportedCapability {
+                    detail: format!("契约 {name} 第 {version} 版"),
+                });
             }
         }
         Ok(())
@@ -311,6 +340,7 @@ mod tests {
             protocols: vec![1],
             ui_versions: vec![],
             runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+            contracts: BTreeMap::new(),
         };
         assert!(
             host.check_all(

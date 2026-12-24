@@ -31,6 +31,7 @@ mod in_page;
 mod login;
 mod output;
 mod pages;
+mod places;
 mod plugin_accounts;
 mod plugins;
 mod post_download;
@@ -876,6 +877,10 @@ struct Shared {
     plugins: plugins::Plugins,
     /// 插件原生 `login` / `browse` 活跃交互会话表
     plugin_flows: plugin_accounts::PluginFlows,
+    /// 协议 3 整文件夹 / 筛选结果游标分批下载协调器
+    bulk_downloads: places::BulkDownloadRegistry,
+    /// 契约 HTTPS 图片受控代理加载器（无用户凭据、SSRF 防护、内存与磁盘缓存）
+    image_proxy: Arc<crate::image_proxy::ImageProxy>,
     /// 跨引擎速度统计与插件限速中转
     speed: Arc<speed::SpeedManager>,
     /// 跨引擎全局限速分配协程；关闭时取消
@@ -1100,6 +1105,9 @@ impl Service {
                 .map(NonZeroU64::get),
         )?;
         let data_root = store.path().and_then(Path::parent).map(Path::to_path_buf);
+        let image_cache_dir = data_root
+            .as_deref()
+            .map(|dir| dir.join("cache").join("images"));
         let probe_dir = data_root
             .as_deref()
             .map(|dir| dir.join("tmp").join("magnet"))
@@ -1144,6 +1152,8 @@ impl Service {
             pikpak_endpoints: pikpak,
             plugins,
             plugin_flows: plugin_accounts::PluginFlows::new(),
+            bulk_downloads: places::BulkDownloadRegistry::new(),
+            image_proxy: Arc::new(crate::image_proxy::ImageProxy::new(image_cache_dir)),
             speed: Arc::new(speed::SpeedManager::new()),
             speed_task: Mutex::new(None),
             schedule_task: Mutex::new(None),
@@ -1276,6 +1286,7 @@ impl Service {
             }
         }
         self.shared.cancel_all_batch_probers();
+        self.shared.bulk_downloads.cancel_all();
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());

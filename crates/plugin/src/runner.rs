@@ -15,9 +15,14 @@ use tokio::sync::{RwLock, RwLockReadGuard, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::contracts::{
+    GenericPage, ResolveUrlOutput, StorageListOutput, StorageResolveOutput, StorageRoot,
+    parse_generic_page_ok, parse_resolve_url_ok, parse_storage_list_ok, parse_storage_resolve_ok,
+    parse_storage_roots_ok, validate_cursor, validate_path_string,
+};
 use crate::manifest::{
-    Isolation, LoadedPlugin, Op, PROTOCOL_V2, PROTOCOL_VERSION, Permission, RuntimeKind,
-    SessionMode, SessionScope, UiEntryOp,
+    Isolation, LoadedPlugin, Op, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, Permission,
+    RuntimeKind, SessionMode, SessionScope, UiEntryOp,
 };
 use crate::multiplex::{
     BEST_EFFORT_OP_TIMEOUT, CLAIM_TIMEOUT, CallOptions, CallTimeout, FLOW_CANCEL_TIMEOUT,
@@ -975,6 +980,320 @@ impl Runner {
         serde_json::from_value::<OptionsOk>(ok)
             .map(|res| res.options)
             .map_err(|error| PluginError::Crashed(format!("options 响应格式错误：{error}")))
+    }
+
+    /// 调用协议 3 `claims.resolve_url` 解析网址为下载项或带类型容器引用。
+    pub async fn resolve_url(
+        &self,
+        url: &Url,
+        account_id: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<ResolveUrlOutput, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::ClaimsResolveUrl.as_str(),
+            "url": url.as_str(),
+            "account_id": account_id,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::ClaimsResolveUrl,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout,
+                cancel,
+            )
+            .await?;
+        parse_resolve_url_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `storage.roots` 列出指定账号（或公开存储源）的根节点列表。
+    pub async fn storage_roots(
+        &self,
+        account_id: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<StorageRoot>, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::StorageRoots.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::StorageRoots,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_storage_roots_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `storage.list` 分页列出目录或对话条目。
+    pub async fn storage_list(
+        &self,
+        account_id: Option<&str>,
+        root: &str,
+        path: &str,
+        cursor: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<StorageListOutput, PluginError> {
+        if root.trim().is_empty() {
+            return Err(PluginError::Other(
+                "storage.list 的 root 不能为空".to_owned(),
+            ));
+        }
+        validate_path_string(path, "storage.list.path").map_err(PluginError::Other)?;
+        if let Some(c) = cursor {
+            validate_cursor(c, "storage.list.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::StorageList.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "root": root,
+            "path": path,
+            "cursor": cursor,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::StorageList,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_storage_list_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `storage.resolve` 解析单个存储文件的真实下载地址与临时请求头。
+    pub async fn storage_resolve(
+        &self,
+        account_id: Option<&str>,
+        root: &str,
+        path: &str,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<StorageResolveOutput, PluginError> {
+        if root.trim().is_empty() {
+            return Err(PluginError::Other(
+                "storage.resolve 的 root 不能为空".to_owned(),
+            ));
+        }
+        validate_path_string(path, "storage.resolve.path").map_err(PluginError::Other)?;
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::StorageResolve.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "root": root,
+            "path": path,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::StorageResolve,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout,
+                cancel,
+            )
+            .await?;
+        parse_storage_resolve_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `generic.search` 执行通用源搜索。
+    pub async fn generic_search(
+        &self,
+        account_id: Option<&str>,
+        q: &str,
+        filters: &BTreeMap<String, serde_json::Value>,
+        cursor: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<GenericPage, PluginError> {
+        if let Some(c) = cursor {
+            validate_cursor(c, "generic.search.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::GenericSearch.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "q": q,
+            "filters": filters,
+            "cursor": cursor,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::GenericSearch,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_generic_page_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `generic.list` 加载通用列表页。
+    pub async fn generic_list(
+        &self,
+        account_id: Option<&str>,
+        target: &str,
+        cursor: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<GenericPage, PluginError> {
+        if target.trim().is_empty() {
+            return Err(PluginError::Other(
+                "generic.list 的 target 不能为空".to_owned(),
+            ));
+        }
+        if let Some(c) = cursor {
+            validate_cursor(c, "generic.list.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::GenericList.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "target": target,
+            "cursor": cursor,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::GenericList,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_generic_page_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 执行协议 3 契约 RPC（自动适配 `multiplex` 与 `stateless` 双模式）。
+    async fn call_contract_rpc(
+        &self,
+        op: Op,
+        account_id: Option<&str>,
+        mut payload: serde_json::Value,
+        direct: bool,
+        limit: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, PluginError> {
+        if self.config.plugin.manifest.protocol < PROTOCOL_V3 {
+            return Err(PluginError::Unsupported(format!(
+                "插件 {} 为协议第 {} 版，不支持契约操作 {op}",
+                self.id(),
+                self.config.plugin.manifest.protocol
+            )));
+        }
+        self.ensure_op(op)?;
+        if let Some(acc) = account_id {
+            validate_account_id(acc).map_err(PluginError::Other)?;
+        }
+        if self.is_multiplex() {
+            if self.closing.is_cancelled() || self.slots.is_closed() {
+                return Err(PluginError::Replacing);
+            }
+            let slot_key = self.business_slot_key(account_id);
+            let first = self
+                .call_multiplex_json(
+                    slot_key.clone(),
+                    account_id,
+                    payload.clone(),
+                    CallOptions::standard(CallTimeout::Fixed(limit), false),
+                    cancel,
+                )
+                .await;
+            return match first {
+                Err(PluginError::CollateralReset(_)) if !cancel.is_cancelled() => {
+                    self.call_multiplex_json(
+                        slot_key,
+                        account_id,
+                        payload,
+                        CallOptions::standard(CallTimeout::Fixed(limit), false),
+                        cancel,
+                    )
+                    .await
+                }
+                other => other,
+            };
+        }
+
+        let _slot = tokio::select! {
+            slot = self.slots.acquire() => slot.map_err(|_| PluginError::Replacing)?,
+            () = cancel.cancelled() => return Err(PluginError::Cancelled),
+        };
+        let idle = self
+            .idle
+            .lock()
+            .expect("idle 锁不会中毒")
+            .pop_front()
+            .map(|entry| entry.worker);
+        let alive = idle.and_then(|mut w| w.alive().then_some(w));
+        let mut worker = match alive {
+            Some(w) => w,
+            None => self.spawn_and_greet(&[], cancel).await?.0,
+        };
+        if let Some(proxy_str) = payload.get("proxy").and_then(serde_json::Value::as_str) {
+            proxy_str.clone_into(&mut worker.proxy);
+        } else {
+            worker.proxy.clear();
+        }
+        let id = worker.next_id;
+        worker.next_id += 1;
+        payload
+            .as_object_mut()
+            .expect("JSON 对象")
+            .insert("id".to_owned(), serde_json::Value::from(id));
+
+        if let Err(reason) = send_line(&mut worker, &payload).await {
+            await_worker_stderr(&mut worker).await;
+            let detail = with_stderr(&reason, &worker);
+            worker.stop().await;
+            return Err(PluginError::Crashed(detail));
+        }
+        let timeout_secs = limit.as_secs();
+        let (env, worker) = recv_final_envelope(worker, id, limit, cancel, || {
+            PluginError::TimedOut(timeout_secs)
+        })
+        .await?;
+        match (env.ok, env.error) {
+            (Some(ok), None) => {
+                self.park_idle_worker(worker).await;
+                Ok(ok)
+            }
+            (None, Some(err)) => {
+                self.park_idle_worker(worker).await;
+                Err(self.sanitize_wire_error(err, direct))
+            }
+            _ => {
+                let detail = with_stderr("响应须恰好包含 ok 或 error 之一", &worker);
+                worker.stop().await;
+                Err(PluginError::Crashed(detail))
+            }
+        }
     }
 
     /// 尽最大努力通知插件吊销指定账号的服务端会话（5 秒限时）。
@@ -2432,6 +2751,7 @@ impl Runner {
                 )
             };
             build_v2_hello(&V2HelloParams {
+                protocol,
                 session_mode: mode,
                 session_scope: scope,
                 role,

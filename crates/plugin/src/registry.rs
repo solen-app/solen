@@ -8,11 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use url::Url;
 
-use crate::compat::{HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, SolenVersion};
+use crate::compat::{
+    HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, MIN_PROTOCOL_V3_SOLEN_VERSION,
+    SolenVersion,
+};
+use crate::contracts::{CONTRACT_VERSION_1, ProvidesSpec};
 use crate::lock::{is_https_or_loopback, is_sha256, url_field};
 use crate::manifest::{
-    ClaimRule, ManifestError, Op, Permission, RuntimeKind, Translations, validate_claim_rules,
-    validate_identifier, validate_version,
+    ClaimRule, ManifestError, Op, PROTOCOL_V3, Permission, RuntimeKind, Translations,
+    validate_claim_rules, validate_identifier, validate_version,
 };
 
 /// 兼容的旧版索引格式版本（`index.json`）。
@@ -100,6 +104,10 @@ pub struct Release {
     pub claims: Vec<ClaimRule>,
     /// 未来版本的认领结构当前宿主无法解析时的说明
     pub claims_unsupported: Option<String>,
+    /// 协议 3 的 `provides` 契约声明（未声明或解析不兼容时为 None）
+    pub provides: Option<ProvidesSpec>,
+    /// 未来版本的契约结构或契约版本当前宿主不支持时的说明
+    pub provides_unsupported: Option<String>,
     /// 此版本对应的 README 地址（未单列时回退到 `Listing.readme_url`）
     pub readme_url: Option<String>,
     /// 此版本可选覆写的名称/描述/作者（未单列时回退到 `Listing`）
@@ -191,6 +199,19 @@ impl Release {
             return Err(IncompatReason::UnsupportedCapability {
                 detail: detail.clone(),
             });
+        }
+        if let Some(detail) = &self.provides_unsupported {
+            return Err(IncompatReason::UnsupportedCapability {
+                detail: detail.clone(),
+            });
+        }
+        if let Some(provides) = &self.provides {
+            let raw_contracts: BTreeMap<String, u32> = provides
+                .declared_versions()
+                .into_iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v))
+                .collect();
+            host.check_raw_contracts(&raw_contracts)?;
         }
         Ok(())
     }
@@ -544,6 +565,8 @@ fn parse_v1(bytes: &[u8]) -> Result<Index, ManifestError> {
                     has_settings: listing.has_settings,
                     claims: listing.claims.clone(),
                     claims_unsupported: None,
+                    provides: None,
+                    provides_unsupported: None,
                     readme_url: listing.readme_url.clone(),
                     name: None,
                     name_i18n: Translations::default(),
@@ -643,6 +666,8 @@ struct RawReleaseV2 {
     #[serde(default)]
     claims: Vec<serde_json::Value>,
     #[serde(default)]
+    provides: Option<serde_json::Value>,
+    #[serde(default)]
     readme_url: Option<String>,
     #[serde(default)]
     name: Option<String>,
@@ -734,7 +759,23 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                         rel.version
                     ))));
                 }
-                if (rel.protocol >= 2 || rel.ui_version.is_some())
+                if rel.protocol < PROTOCOL_V3 && rel.provides.is_some() {
+                    return Err(at(ManifestError(format!(
+                        "渠道 {channel} 版本 {} 的 protocol < 3 禁止声明 provides",
+                        rel.version
+                    ))));
+                }
+                if rel.protocol >= PROTOCOL_V3 {
+                    match rel.min_solen_version {
+                        Some(v) if v >= MIN_PROTOCOL_V3_SOLEN_VERSION => {}
+                        _ => {
+                            return Err(at(ManifestError(format!(
+                                "渠道 {channel} 版本 {} 使用协议 {}，要求 min_solen_version 不低于 {MIN_PROTOCOL_V3_SOLEN_VERSION}",
+                                rel.version, rel.protocol
+                            ))));
+                        }
+                    }
+                } else if (rel.protocol >= 2 || rel.ui_version.is_some())
                     && rel.min_solen_version.is_none()
                 {
                     return Err(at(ManifestError(format!(
@@ -808,6 +849,57 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                     }
                 };
 
+                // 解析协议 3 的 provides 声明（未来未知契约/版本仅标记本候选不兼容，不拒载整份索引）
+                let (provides, provides_unsupported) = match rel.provides {
+                    None => (None, None),
+                    Some(raw_val) => {
+                        let precheck = extract_raw_provides_compat(&raw_val, host);
+                        match precheck {
+                            Err(reason) => (None, Some(reason)),
+                            Ok(()) => match serde_json::from_value::<ProvidesSpec>(raw_val) {
+                                Ok(spec) => match spec.validate() {
+                                    Ok(()) => (Some(spec), None),
+                                    Err(err) if candidate_known => {
+                                        return Err(at(ManifestError(format!(
+                                            "渠道 {channel} 版本 {} 的 provides 不合法：{}",
+                                            rel.version, err.0
+                                        ))));
+                                    }
+                                    Err(err) => (None, Some(format!("契约声明不兼容：{}", err.0))),
+                                },
+                                Err(err) => {
+                                    if candidate_known {
+                                        return Err(at(ManifestError(format!(
+                                            "渠道 {channel} 版本 {} 的 provides 解析失败：{err}",
+                                            rel.version
+                                        ))));
+                                    }
+                                    (None, Some(format!("契约声明不兼容：{err}")))
+                                }
+                            },
+                        }
+                    }
+                };
+
+                let mut claims = claims;
+                if let Some(claims_spec) = provides.as_ref().and_then(|p| p.claims.as_ref()) {
+                    let expanded = claims_spec.to_claim_rules();
+                    if all_ops_known && all_perms_known {
+                        if let Err(err) = validate_claim_rules(&expanded, &permissions, &ops) {
+                            if candidate_known {
+                                return Err(at(ManifestError(format!(
+                                    "渠道 {channel} 版本 {}：{}",
+                                    rel.version, err.0
+                                ))));
+                            }
+                        } else {
+                            claims.extend(expanded);
+                        }
+                    } else {
+                        claims.extend(expanded);
+                    }
+                }
+
                 releases.push(Release {
                     version: rel.version,
                     package_version: rel.package_version,
@@ -831,6 +923,8 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                     has_settings: rel.has_settings,
                     claims,
                     claims_unsupported,
+                    provides,
+                    provides_unsupported,
                     readme_url: rel.readme_url,
                     name: rel.name,
                     name_i18n: rel.name_i18n,
@@ -944,6 +1038,30 @@ fn parse_permission(raw: &str) -> Option<Permission> {
     Permission::parse_known(raw)
 }
 
+fn extract_raw_provides_compat(value: &serde_json::Value, host: &HostCompat) -> Result<(), String> {
+    let Some(obj) = value.as_object() else {
+        return Err("provides 须为 JSON 对象".to_owned());
+    };
+    let mut versions = BTreeMap::new();
+    for (name, spec) in obj {
+        let Some(spec_obj) = spec.as_object() else {
+            return Err(format!("provides.{name} 须为 JSON 对象"));
+        };
+        let version = match spec_obj.get("version") {
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| format!("provides.{name}.version 不合法"))?,
+            None if name == "claims" => CONTRACT_VERSION_1,
+            None => return Err(format!("provides.{name} 缺少 version")),
+        };
+        versions.insert(name.clone(), version);
+    }
+    host.check_raw_contracts(&versions)
+        .map_err(|reason| reason.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,6 +1093,7 @@ mod tests {
             protocols: vec![1],
             ui_versions: vec![],
             runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+            contracts: BTreeMap::new(),
         }
     }
 

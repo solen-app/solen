@@ -7,12 +7,18 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
-use crate::compat::{HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, SolenVersion};
+use crate::compat::{
+    HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, MIN_PROTOCOL_V3_SOLEN_VERSION,
+    SolenVersion,
+};
+use crate::contracts::{CONTRACT_VERSION_1, ProvidesSpec};
 
 /// 插件协议第 1 版（向后兼容旧版插件）。
 pub const PROTOCOL_VERSION: u32 = 1;
 /// 插件协议第 2 版（支持多路复用会话、原生界面与账号生命周期）。
 pub const PROTOCOL_V2: u32 = 2;
+/// 插件协议第 3 版（支持 `provides` 契约协商、位置与通用列表/搜索能力）。
+pub const PROTOCOL_V3: u32 = 3;
 /// 原生插件界面协议第 1 版。
 pub const UI_PROTOCOL_V1: u32 = 1;
 /// 原生插件界面协议第 2 版，支持资源导航、多选与内嵌头像。
@@ -110,6 +116,18 @@ pub enum Op {
     Browse,
     Logout,
     Cleanup,
+    #[serde(rename = "claims.resolve_url")]
+    ClaimsResolveUrl,
+    #[serde(rename = "storage.roots")]
+    StorageRoots,
+    #[serde(rename = "storage.list")]
+    StorageList,
+    #[serde(rename = "storage.resolve")]
+    StorageResolve,
+    #[serde(rename = "generic.search")]
+    GenericSearch,
+    #[serde(rename = "generic.list")]
+    GenericList,
 }
 
 impl Op {
@@ -127,6 +145,12 @@ impl Op {
             Op::Browse => "browse",
             Op::Logout => "logout",
             Op::Cleanup => "cleanup",
+            Op::ClaimsResolveUrl => "claims.resolve_url",
+            Op::StorageRoots => "storage.roots",
+            Op::StorageList => "storage.list",
+            Op::StorageResolve => "storage.resolve",
+            Op::GenericSearch => "generic.search",
+            Op::GenericList => "generic.list",
         }
     }
 
@@ -144,6 +168,12 @@ impl Op {
             "browse" => Some(Op::Browse),
             "logout" => Some(Op::Logout),
             "cleanup" => Some(Op::Cleanup),
+            "claims.resolve_url" => Some(Op::ClaimsResolveUrl),
+            "storage.roots" => Some(Op::StorageRoots),
+            "storage.list" => Some(Op::StorageList),
+            "storage.resolve" => Some(Op::StorageResolve),
+            "generic.search" => Some(Op::GenericSearch),
+            "generic.list" => Some(Op::GenericList),
             _ => None,
         }
     }
@@ -151,6 +181,19 @@ impl Op {
     /// 是否为仅在 `protocol >= 2` 中可用的操作。
     pub fn requires_protocol_v2(self) -> bool {
         matches!(self, Op::Login | Op::Browse | Op::Logout | Op::Cleanup)
+    }
+
+    /// 是否为仅在 `protocol >= 3` 中可用的契约操作。
+    pub fn requires_protocol_v3(self) -> bool {
+        matches!(
+            self,
+            Op::ClaimsResolveUrl
+                | Op::StorageRoots
+                | Op::StorageList
+                | Op::StorageResolve
+                | Op::GenericSearch
+                | Op::GenericList
+        )
     }
 }
 
@@ -724,6 +767,8 @@ pub struct Manifest {
     pub ui: Option<UiSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provides: Option<ProvidesSpec>,
 }
 
 /// 目录中已读出并完成静态校验（含外部 `claims` 文件与正则编译）的插件定义。
@@ -777,6 +822,12 @@ impl Manifest {
 
     /// 此清单实际用到的能力要求的最低 Solen 版本；纯 0.6.x 兼容的协议 1 清单返回 `None`。
     pub fn required_min_solen_version(&self) -> Option<SolenVersion> {
+        if self.protocol >= PROTOCOL_V3
+            || self.provides.is_some()
+            || self.ops.iter().any(|op| op.requires_protocol_v3())
+        {
+            return Some(MIN_PROTOCOL_V3_SOLEN_VERSION);
+        }
         let uses_i18n = !self.name_i18n.is_empty()
             || !self.description_i18n.is_empty()
             || self.settings.iter().any(|setting| {
@@ -791,7 +842,8 @@ impl Manifest {
             || self
                 .ui
                 .as_ref()
-                .is_some_and(|ui| ui.entries.iter().any(|e| !e.label_i18n.is_empty()));
+                .is_some_and(|ui| ui.entries.iter().any(|e| !e.label_i18n.is_empty()))
+            || self.provides.as_ref().is_some_and(ProvidesSpec::uses_i18n);
         if self.protocol >= 2
             || self.ui.is_some()
             || self.session.is_some()
@@ -811,15 +863,20 @@ impl Manifest {
 
     /// 校验除外部认领文件内容外的清单字段与约束。
     pub fn validate_self(&self) -> Result<(), ManifestError> {
-        if !matches!(self.protocol, PROTOCOL_VERSION | PROTOCOL_V2) {
+        if !matches!(self.protocol, PROTOCOL_VERSION | PROTOCOL_V2 | PROTOCOL_V3) {
             return Err(ManifestError::new(format!(
-                "不支持的插件协议版本 {}（当前支持 {}、{}）",
-                self.protocol, PROTOCOL_VERSION, PROTOCOL_V2
+                "不支持的插件协议版本 {}（当前支持 {}、{}、{}）",
+                self.protocol, PROTOCOL_VERSION, PROTOCOL_V2, PROTOCOL_V3
             )));
         }
         if self.protocol < PROTOCOL_V2 && (self.ui.is_some() || self.session.is_some()) {
             return Err(ManifestError::new(
                 "protocol < 2 的插件清单禁止声明 ui 或 session",
+            ));
+        }
+        if self.protocol < PROTOCOL_V3 && self.provides.is_some() {
+            return Err(ManifestError::new(
+                "protocol < 3 的插件清单禁止声明 provides",
             ));
         }
         if let Some(min_ver) = self.min_solen_version
@@ -878,6 +935,15 @@ impl Manifest {
                 if op.requires_protocol_v2() {
                     return Err(ManifestError::new(format!(
                         "操作 {op} 仅在 protocol >= 2 时可用"
+                    )));
+                }
+            }
+        }
+        if self.protocol < PROTOCOL_V3 {
+            for op in &self.ops {
+                if op.requires_protocol_v3() {
+                    return Err(ManifestError::new(format!(
+                        "操作 {op} 仅在 protocol >= 3 时可用"
                     )));
                 }
             }
@@ -1003,6 +1069,40 @@ impl Manifest {
             return Err(ManifestError::new(
                 "ops 声明 cleanup 时必须同时声明 download",
             ));
+        }
+
+        if let Some(provides) = &self.provides {
+            provides.validate()?;
+            if let Some(claims_spec) = &provides.claims {
+                let expanded = claims_spec.to_claim_rules();
+                validate_claim_rules(&expanded, &self.permissions, &self.ops)?;
+            }
+            if provides.storage.is_some() {
+                for required in [Op::StorageRoots, Op::StorageList, Op::StorageResolve] {
+                    if !self.ops.contains(&required) {
+                        return Err(ManifestError::new(format!(
+                            "provides.storage 要求 ops 包含 {required}"
+                        )));
+                    }
+                }
+            }
+            if let Some(generic) = &provides.generic {
+                if generic.search.is_some() && !self.ops.contains(&Op::GenericSearch) {
+                    return Err(ManifestError::new(
+                        "provides.generic.search 要求 ops 包含 generic.search",
+                    ));
+                }
+                if !generic.lists.is_empty() && !self.ops.contains(&Op::GenericList) {
+                    return Err(ManifestError::new(
+                        "provides.generic.lists 要求 ops 包含 generic.list",
+                    ));
+                }
+                if generic.lists.iter().any(|entry| entry.requires_account) && !has_login {
+                    return Err(ManifestError::new(
+                        "provides.generic.lists 声明 requires_account 时，ops 必须包含 login",
+                    ));
+                }
+            }
         }
 
         for req in &self.requires {
@@ -1184,7 +1284,7 @@ impl LoadedPlugin {
                 ManifestError::new(format!("入口脚本不存在：{}", entry_path.display())).into(),
             );
         }
-        let rules = match &manifest.claims {
+        let mut rules = match &manifest.claims {
             ClaimsSource::Inline(rules) => rules.clone(),
             ClaimsSource::File(rel) => {
                 let claims_path = resolve_rel_path(&dir, rel);
@@ -1199,6 +1299,9 @@ impl LoadedPlugin {
                 })?
             }
         };
+        if let Some(claims_spec) = manifest.provides.as_ref().and_then(|p| p.claims.as_ref()) {
+            rules.extend(claims_spec.to_claim_rules());
+        }
         manifest.validate_rules(&rules)?;
         Ok(LoadedPlugin {
             dir,
@@ -1260,11 +1363,17 @@ pub(crate) fn inspect_raw_manifest(
 
     let has_ui_key = obj.contains_key("ui");
     let has_session_key = obj.contains_key("session");
+    let has_provides_key = obj.contains_key("provides");
     if protocol < PROTOCOL_V2 && (has_ui_key || has_session_key) {
         return Err(
             ManifestError::new("protocol < 2 的插件清单禁止携带 ui 或 session 字段").into(),
         );
     }
+    if protocol < PROTOCOL_V3 && has_provides_key {
+        return Err(ManifestError::new("protocol < 3 的插件清单禁止携带 provides 字段").into());
+    }
+
+    let declared_contracts = extract_provides_versions(obj)?;
 
     let ui_version = match obj.get("ui") {
         None => None,
@@ -1295,7 +1404,23 @@ pub(crate) fn inspect_raw_manifest(
     let raw_permissions = extract_string_array_field(obj, "permissions", false)?;
 
     let uses_i18n = raw_manifest_uses_i18n(obj);
-    if protocol >= 2 && min_solen_version.is_none() {
+    if protocol >= PROTOCOL_V3 {
+        match min_solen_version {
+            Some(declared) if declared >= MIN_PROTOCOL_V3_SOLEN_VERSION => {}
+            Some(declared) => {
+                return Err(ManifestError::new(format!(
+                    "插件协议第 {protocol} 版要求 min_solen_version 不低于 {MIN_PROTOCOL_V3_SOLEN_VERSION}（当前声明 {declared}）"
+                ))
+                .into());
+            }
+            None => {
+                return Err(ManifestError::new(format!(
+                    "插件协议第 {protocol} 版必须声明 min_solen_version（不低于 {MIN_PROTOCOL_V3_SOLEN_VERSION}）"
+                ))
+                .into());
+            }
+        }
+    } else if protocol >= 2 && min_solen_version.is_none() {
         return Err(ManifestError::new(format!(
             "插件协议第 {protocol} 版必须声明 min_solen_version（不低于 {MIN_CAPABILITY_SOLEN_VERSION}）"
         ))
@@ -1321,6 +1446,10 @@ pub(crate) fn inspect_raw_manifest(
         };
         host.check_all(min_solen_version, protocol, ui_version, &raw_runtimes)
             .map_err(LoadError::Incompatible)?;
+        if !declared_contracts.is_empty() {
+            host.check_raw_contracts(&declared_contracts)
+                .map_err(LoadError::Incompatible)?;
+        }
     }
 
     // 阶段一枚举白名单预检：未知操作或权限名称统一归类为不兼容（UnsupportedCapability），
@@ -1344,7 +1473,50 @@ pub(crate) fn inspect_raw_manifest(
         }
     }
 
-    Ok(protocol == 1 && !has_min_key && !has_ui_key && !has_session_key && !uses_i18n)
+    Ok(protocol == 1
+        && !has_min_key
+        && !has_ui_key
+        && !has_session_key
+        && !has_provides_key
+        && !uses_i18n)
+}
+
+fn extract_provides_versions(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<BTreeMap<String, u32>, LoadError> {
+    let Some(value) = obj.get("provides") else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(provides) = value.as_object() else {
+        return Err(ManifestError::new("plugin.json 的 provides 须为 JSON 对象").into());
+    };
+    let mut out = BTreeMap::new();
+    for (name, spec) in provides {
+        let Some(spec_obj) = spec.as_object() else {
+            return Err(ManifestError::new(format!(
+                "plugin.json 的 provides.{name} 须为 JSON 对象"
+            ))
+            .into());
+        };
+        let version = match spec_obj.get("version") {
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| {
+                    ManifestError::new(format!("plugin.json 的 provides.{name}.version 须为正整数"))
+                })?,
+            None if name == "claims" => CONTRACT_VERSION_1,
+            None => {
+                return Err(ManifestError::new(format!(
+                    "plugin.json 的 provides.{name} 缺少必填字段 version"
+                ))
+                .into());
+            }
+        };
+        out.insert(name.clone(), version);
+    }
+    Ok(out)
 }
 
 fn extract_string_array_field(
@@ -1421,7 +1593,7 @@ pub(crate) fn validate_claim_rules(
 ) -> Result<(), ManifestError> {
     let has_any_host = permissions.contains(&Permission::AnyHost);
     let has_claim_op = ops.contains(&Op::Claim);
-    let has_resolve_op = ops.contains(&Op::Resolve);
+    let has_resolve_op = ops.contains(&Op::Resolve) || ops.contains(&Op::ClaimsResolveUrl);
 
     for (index, rule) in rules.iter().enumerate() {
         if rule.any_host {
@@ -1729,6 +1901,7 @@ mod tests {
             protocols: vec![1],
             ui_versions: vec![],
             runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+            contracts: BTreeMap::new(),
         };
         let future_071 = r#"{
             "protocol": 1, "id": "future", "min_solen_version": "0.7.1",
@@ -1748,6 +1921,7 @@ mod tests {
             protocols: vec![1, 2],
             ui_versions: vec![1],
             runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+            contracts: BTreeMap::new(),
         };
         let ui_incompat = r#"{
             "protocol": 2, "id": "ui", "min_solen_version": "0.7.0",

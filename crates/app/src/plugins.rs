@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use hs_m3u8_core::Url;
 use solen_plugin::{
     AccountMeta, AccountReason, HostOverlap, HostPattern, Index, InstallProgress, Isolation, Op,
-    Permission, SettingDef, UiEntry, UiView,
+    Permission, ProvidesSpec, SettingDef, UiEntry, UiView,
 };
 
 use crate::{AccountWaitTarget, Error};
@@ -375,6 +375,8 @@ pub struct PluginInfo {
     pub settings: Vec<SettingValue>,
     /// 清单 `ui.entries` 声明的附加浏览入口
     pub ui_entries: Vec<UiEntry>,
+    /// 协议第 3 版声明的 `provides` 契约能力（存在时上层据此隐藏旧插件管理浏览按钮）
+    pub provides: Option<ProvidesSpec>,
     /// 已登录的账号列表（只读非敏感元数据）
     pub accounts: Vec<PluginAccountInfo>,
     /// 渠道上的新版（只对仓库的插件，取到过索引时）

@@ -2918,6 +2918,91 @@ impl Shared {
                     plugin: plugin.clone(),
                 },
             );
+            // 协议 3 声明了 claims.resolve_url 时优先走新契约：返回容器引用直接中止并引导走位置/浮层，
+            // 绝不将容器链接误塞入下载队列或跌入内置网页变成「网页中未找到视频」假任务。
+            if runner.plugin().manifest.protocol >= solen_plugin::PROTOCOL_V3
+                && runner
+                    .plugin()
+                    .manifest
+                    .ops
+                    .contains(&solen_plugin::Op::ClaimsResolveUrl)
+            {
+                let route_proxy = task.proxy.effective(settings.proxy.clone());
+                let proxy_url = super::resolve::proxy_url_for(&route_proxy, &task.spec.url)
+                    .map_err(|error| Stop::Failed(Failure::of_plugin(&error)))?;
+                let v3_outcome = {
+                    let Some(Ok(_permit)) = flow
+                        .cancel
+                        .run_until_cancelled(self.prepare_permits.acquire())
+                        .await
+                    else {
+                        return Err(Stop::Cancelled);
+                    };
+                    if let Err(err) = self.plugins.ensure_runtimes().await {
+                        Err(err)
+                    } else {
+                        runner
+                            .resolve_url(
+                                &task.spec.url,
+                                attempt_account.as_deref(),
+                                proxy_url.as_ref(),
+                                &flow.cancel,
+                            )
+                            .await
+                    }
+                };
+                match v3_outcome {
+                    Ok(solen_plugin::ResolveUrlOutput::Open(_)) => {
+                        return Err(Stop::failed(
+                            FailureKind::Unsupported,
+                            "此链接指向目录、频道或合集容器，请通过搜索与粘贴浮层打开位置浏览并选择文件",
+                        ));
+                    }
+                    Ok(solen_plugin::ResolveUrlOutput::Download(mut items)) => {
+                        if items.len() == 1 {
+                            let item = items.remove(0);
+                            break (
+                                PluginResolved::Redirect(solen_plugin::Redirect {
+                                    url: item.url,
+                                    headers: item.headers,
+                                    expected_checksum: item.expected_checksum,
+                                }),
+                                attempt_account,
+                            );
+                        }
+                        let entries = items
+                            .into_iter()
+                            .map(|item| solen_plugin::Entry {
+                                url: Some(item.url),
+                                id: item.id,
+                                title: item.title,
+                                duration: item.duration,
+                                size: item.size,
+                                expected_checksum: item.expected_checksum,
+                            })
+                            .collect();
+                        break (PluginResolved::Entries(entries), attempt_account);
+                    }
+                    Err(PluginError::Cancelled) => return Err(Stop::Cancelled),
+                    Err(PluginError::Unsupported(_))
+                        if runner
+                            .plugin()
+                            .manifest
+                            .ops
+                            .contains(&solen_plugin::Op::Resolve) =>
+                    {
+                        // 仅当插件同时声明旧 resolve 时继续回退
+                    }
+                    Err(PluginError::Unsupported(_)) => {
+                        return self
+                            .in_page(flow, &task, folder, settings, not_media(), false)
+                            .await;
+                    }
+                    Err(error) => {
+                        return Err(Stop::Failed(Failure::of_plugin(&error)));
+                    }
+                }
+            }
             let resolving = self
                 .resolving_with(
                     runner,

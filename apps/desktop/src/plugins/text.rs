@@ -49,10 +49,10 @@ impl Category {
     pub fn matches(self, ops: &[Op]) -> bool {
         match self {
             Category::All => true,
-            Category::Resolve => ops.contains(&Op::Resolve),
+            Category::Resolve => ops.contains(&Op::Resolve) || ops.contains(&Op::ClaimsResolveUrl),
             Category::Download => ops.contains(&Op::Download),
             Category::Hooks => ops.contains(&Op::Key) || ops.contains(&Op::Segment),
-            Category::Search => ops.contains(&Op::Search),
+            Category::Search => ops.contains(&Op::Search) || ops.contains(&Op::GenericSearch),
         }
     }
 }
@@ -67,13 +67,16 @@ pub fn ops_summary(ops: &[Op]) -> String {
     };
     for op in ops {
         match op {
-            Op::Resolve => push(tr!("解析", "解析", "Resolve")),
+            Op::Resolve | Op::ClaimsResolveUrl => push(tr!("解析", "解析", "Resolve")),
             Op::Download => push(tr!("下载", "下載", "Download")),
             Op::Login => push(tr!("登录", "登入", "Sign in")),
-            Op::Browse => push(tr!("浏览", "瀏覽", "Browse")),
+            Op::Browse | Op::GenericList => push(tr!("浏览", "瀏覽", "Browse")),
+            Op::StorageRoots | Op::StorageList | Op::StorageResolve => {
+                push(tr!("位置", "位置", "Places"))
+            }
             Op::Key => push(tr!("取密钥", "取金鑰", "Get keys")),
             Op::Segment => push(tr!("处理分片", "處理分片", "Process segments")),
-            Op::Search => push(tr!("搜索", "搜尋", "Search")),
+            Op::Search | Op::GenericSearch => push(tr!("搜索", "搜尋", "Search")),
             Op::Claim | Op::Options | Op::Logout | Op::Cleanup => {}
         }
     }
