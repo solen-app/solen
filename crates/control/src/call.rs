@@ -96,6 +96,7 @@ pub enum Call {
     Info,
     Quit(Quit),
     DiskAccessGuide(DiskAccessGuide),
+    Navigate(WindowNavigate),
 }
 
 impl Call {
@@ -187,6 +188,7 @@ impl Call {
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             "app.diskAccessGuide" => Call::DiskAccessGuide(read(params)?),
+            "app.navigate" => Call::Navigate(read(params)?),
             method => return Err(Fault::unknown_method(method)),
         })
     }
@@ -991,6 +993,21 @@ pub enum DiskAccessGuideOp {
     Recheck,
     SwitchToLogin,
     Relaunch,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowNavigate {
+    pub section: Option<String>,
+    pub plugin_id: Option<String>,
+    pub account_id: Option<String>,
+    pub cmdk_open: Option<bool>,
+    pub cmdk_query: Option<String>,
+    pub plugins_open: Option<bool>,
+    #[serde(default)]
+    pub places_category: bool,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]

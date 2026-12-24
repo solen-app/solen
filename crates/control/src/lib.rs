@@ -44,6 +44,34 @@ pub struct DiskAccessGuideStatus {
     pub window_number: Option<i64>,
 }
 
+/// `app.navigate` 的桌面主窗口视图切换动作（供外部控制客户端与隔离端到端验收使用）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WindowNavigateAction {
+    /// 顶层功能区分段：`"download"` 或 `"places"`
+    pub section: Option<String>,
+    /// 切换到 `"places"` 时定位到的插件编号与可选账户编号
+    pub plugin_id: Option<String>,
+    pub account_id: Option<String>,
+    /// 是否打开（`Some(true)`）或关闭（`Some(false)`）`⌘K` 统一浮层
+    pub cmdk_open: Option<bool>,
+    /// 打开 `⌘K` 时填入的查询词或粘贴网址
+    pub cmdk_query: Option<String>,
+    /// 是否打开（`Some(true)`）插件管理覆层（`places_category` 为 true 时聚焦「位置与存储」分类）
+    pub plugins_open: Option<bool>,
+    pub places_category: bool,
+    /// 可选调整主窗口视口宽高（逻辑像素）
+    pub resize: Option<(f32, f32)>,
+}
+
+/// `app.navigate` 返回的当前主窗口界面快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowNavigateStatus {
+    pub supported: bool,
+    pub section: String,
+    pub cmdk_open: bool,
+    pub overlay: String,
+}
+
 /// 服务之外、由应用做的事。
 pub trait Host: Send + Sync + 'static {
     /// 退出应用；`force` 为有任务在运行时也退出（它们暂停）。结果在应用开始退出之前给出。
@@ -52,6 +80,21 @@ pub trait Host: Send + Sync + 'static {
     /// 导出诊断包时补充的宿主环境信息（便携模式、渲染状态、主目录）；默认返回空上下文。
     fn diagnostics_context(&self) -> solen_app::DiagnosticsContext {
         solen_app::DiagnosticsContext::default()
+    }
+
+    /// 驱动或查询桌面主窗口当前所在功能区、`⌘K` 浮层与插件管理覆层状态；无界面宿主返回 `supported: false`。
+    fn navigate_window(
+        &self,
+        _action: WindowNavigateAction,
+    ) -> oneshot::Receiver<Result<WindowNavigateStatus, String>> {
+        let (reply, receiver) = oneshot::channel();
+        let _ignored = reply.send(Ok(WindowNavigateStatus {
+            supported: false,
+            section: "download".to_owned(),
+            cmdk_open: false,
+            overlay: "none".to_owned(),
+        }));
+        receiver
     }
 
     /// 查询或驱动 macOS「完全磁盘访问权限」原生引导悬浮窗；非 macOS 或无界面宿主返回 `supported: false`。

@@ -264,6 +264,33 @@ pub enum Answer {
     Duplicate(DuplicateChoice),
 }
 
+/// 未定稿任务在准备期绑定的启动约束（仅存内存，随定稿或放弃清理），防止暂停/失败后 `resume` 退回 [`Entry::Fresh`]。
+#[derive(Debug, Clone)]
+pub(super) enum PendingEntryMode {
+    Unclaimed,
+    PreferredPlugin(String),
+    ContractResolved {
+        source_plugin: Option<String>,
+        allow_same_plugin_resolve: bool,
+    },
+}
+
+impl PendingEntryMode {
+    pub(super) fn into_entry(self) -> Entry {
+        match self {
+            Self::Unclaimed => Entry::Unclaimed,
+            Self::PreferredPlugin(pid) => Entry::PreferredPlugin(pid),
+            Self::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            } => Entry::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            },
+        }
+    }
+}
+
 /// 一轮准备从哪里走起。
 pub(super) enum Entry {
     /// 从头：认地址（磁力链接、种子文件为取种子信息）
@@ -271,6 +298,13 @@ pub(super) enum Entry {
     Browser(Vec<BrowserVideo>),
     FindPlugin,
     Authorized(String),
+    /// 粘贴浮层在多插件重叠认领中由用户显式选定的候选插件
+    PreferredPlugin(String),
+    /// 位置与契约下载项入队：已完成契约解析（或带私有头），仅允许在不含外部 HTTP 敏感头且运行时唯一胜出者仍为同一 `source_plugin` 时回交该插件，绝不跨插件转发 Cookie 或 `account_id`
+    ContractResolved {
+        source_plugin: Option<String>,
+        allow_same_plugin_resolve: bool,
+    },
     Headers,
     Return(Box<Asked>),
     /// 先装或重装这个插件，再从头
@@ -1042,7 +1076,8 @@ pub(super) struct AddMeta {
     pub source_browser: Option<crate::BrowserKind>,
     pub suggested_filename: Option<String>,
     pub incognito: bool,
-    pub plugin_account: Option<String>,
+    /// 预绑定的 `(owner_plugin_id, account_id)`，编译期确保所有预绑定调用方显式指明真实源插件
+    pub plugin_account: Option<(String, String)>,
     pub proxy: crate::TaskProxy,
     pub speed_limit: Option<std::num::NonZeroU64>,
     pub start_paused: bool,
@@ -1228,6 +1263,38 @@ impl Shared {
                 plugin_account: None,
                 redownload_preset: None,
             },
+        )
+        .await
+    }
+
+    pub(super) async fn add_with_paste_choice(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        auto_categorize: bool,
+        preferred_plugin: Option<String>,
+    ) -> Result<Task, Error> {
+        let entry = match preferred_plugin {
+            Some(plugin_id) => Entry::PreferredPlugin(plugin_id),
+            None => Entry::Unclaimed,
+        };
+        self.add_starting(
+            intake,
+            created_at,
+            AddMeta {
+                expires_at: None,
+                auto_categorize,
+                source_page: None,
+                source_browser: None,
+                suggested_filename: None,
+                incognito: false,
+                proxy: Default::default(),
+                speed_limit: None,
+                start_paused: false,
+                plugin_account: None,
+                redownload_preset: None,
+            },
+            entry,
         )
         .await
     }
@@ -1573,7 +1640,7 @@ impl Shared {
                 torrent: torrent
                     .as_ref()
                     .map(|(info_hash, resume)| (info_hash.as_str(), resume.as_deref())),
-                plugin_account: plugin_account.as_deref(),
+                plugin_account: plugin_account.as_ref().map(|(_, acc)| acc.as_str()),
             },
             created_at,
         )?;
@@ -1615,6 +1682,10 @@ impl Shared {
         }
         if let Some(preset) = redownload_preset {
             lock(&self.redownload_presets).insert(id, preset);
+        }
+        self.sync_pending_entry_mode(id, &entry);
+        if let Some((owner_pid, _)) = plugin_account {
+            lock(&self.pending_account_owners).insert(id, owner_pid);
         }
         if start_paused {
             self.commit(tx, applied)?;
@@ -1659,12 +1730,17 @@ impl Shared {
             && store::reselect_page(&tx, id)?;
         if matches!(entry, Entry::FindPlugin) && task.plugin_account.take().is_some() {
             store::set_task_plugin_account(&tx, id, None)?;
+            lock(&self.pending_account_owners).remove(&id);
         }
         task.status = Status::Preparing;
         store::set_status(&tx, id, &task.status)?;
         let refetch = matches!(
             entry,
-            Entry::Fresh | Entry::Headers | Entry::Install(_) | Entry::Unclaimed
+            Entry::Fresh
+                | Entry::Headers
+                | Entry::Install(_)
+                | Entry::Unclaimed
+                | Entry::ContractResolved { .. }
         ) && !intake::torrent_source(&task.spec.url);
         if refetch {
             // 之前从这个地址取回的种子作废：这一轮重新取，照取到的再记
@@ -1682,11 +1758,16 @@ impl Shared {
                 videos
             }
         });
+        let saved_mode = lock(&self.pending_entries).get(&id).cloned();
         let restart = || {
             if reopen_page {
                 Entry::Page
+            } else if let Some(videos) = restore {
+                Entry::Browser(videos)
+            } else if let Some(mode) = saved_mode {
+                mode.into_entry()
             } else {
-                restore.map_or(Entry::Fresh, Entry::Browser)
+                Entry::Fresh
             }
         };
         let entry = if matches!(entry, Entry::Headers) {
@@ -1712,6 +1793,7 @@ impl Shared {
         } else {
             entry
         };
+        self.sync_pending_entry_mode(id, &entry);
         if matches!(entry, Entry::Page) {
             lock(&self.browsing_pages).insert(id);
         } else {
@@ -1732,7 +1814,11 @@ impl Shared {
         }
         let step = match &entry {
             Entry::Browser(_) | Entry::Return(_) => Step::Probing,
-            Entry::FindPlugin | Entry::Authorized(_) | Entry::Headers => Step::Identifying,
+            Entry::FindPlugin
+            | Entry::Authorized(_)
+            | Entry::PreferredPlugin(_)
+            | Entry::ContractResolved { .. }
+            | Entry::Headers => Step::Identifying,
             Entry::Fresh if intake::torrent_source(&task.spec.url) => {
                 Step::Metadata(MetadataProgress::default())
             }
@@ -2416,6 +2502,53 @@ impl Shared {
                     )),
                 }
             }
+            Entry::PreferredPlugin(plugin) => {
+                let (task, folder, settings) = self.unsettled(flow)?;
+                if self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "该网站的内容受 DRM 保护，无法下载",
+                    ));
+                }
+                if self
+                    .plugin_claims_url_for_paste(&plugin, &task.spec.url, &flow.cancel)
+                    .await
+                {
+                    self.resolve(flow, &task, folder, &settings, plugin).await
+                } else {
+                    Err(Stop::failed(
+                        FailureKind::Plugin,
+                        "所选插件未认领此网址或已被停用",
+                    ))
+                }
+            }
+            Entry::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            } => {
+                let (mut task, folder, settings) = self.unsettled(flow)?;
+                if self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "该网站的内容受 DRM 保护，无法下载",
+                    ));
+                }
+                if allow_same_plugin_resolve
+                    && let Some(src_pid) = source_plugin
+                    && matches!(
+                        self.claim(&task.spec.url, &flow.cancel).await,
+                        Claim::Plugin(ref winner) if winner == &src_pid
+                    )
+                {
+                    return self.resolve(flow, &task, folder, &settings, src_pid).await;
+                }
+                if task.plugin_account.take().is_some() {
+                    lock(&self.pending_account_owners).remove(&flow.id);
+                    self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
+                        .map_err(|error| Stop::of(&error))?;
+                }
+                self.fresh(flow, false).await
+            }
             Entry::Headers => unreachable!("更换请求头后从头准备"),
             Entry::Settle(draft) => Ok(Next::Settle(draft)),
             Entry::Stream(adopted) => {
@@ -2542,6 +2675,12 @@ impl Shared {
             return self.torrent(flow, &task, folder, &settings).await;
         }
         let mut unasked: Option<String> = None;
+        if !claiming && self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+            return Err(Stop::failed(
+                FailureKind::Unsupported,
+                "该网站的内容受 DRM 保护，无法下载",
+            ));
+        }
         if claiming {
             loop {
                 self.step(flow, Step::Identifying);
@@ -2896,13 +3035,11 @@ impl Shared {
                     self.plugins.unavailable_reason(&plugin),
                 ));
             };
-            // 防跨插件账号上下文泄密：若未定稿任务预绑定了插件账号，核对其来源插件批次是否仍与当前认领插件一致；
+            // 防跨插件账号上下文泄密：若未定稿任务预绑定了插件账号，核对其来源插件批次（或非批次单任务静态归属）是否仍与当前认领插件一致；
             // 一旦站点归属切换或原插件停用/卸载导致由另一插件接管，立即剥离原插件账号并清零落盘。
-            if task.plugin_account.is_some()
-                && let Some(bid) = task.batch_id
-            {
-                let mismatched_source = self
-                    .write(|tx| {
+            if task.plugin_account.is_some() {
+                let mismatched_source = if let Some(bid) = task.batch_id {
+                    self.write(|tx| {
                         let mismatch = match crate::batch_store::get_batch(tx, bid)? {
                             Some(batch) => match &batch.source {
                                 crate::BatchSource::Plugin { plugin_id, .. } => {
@@ -2917,7 +3054,22 @@ impl Shared {
                         }
                         Ok(mismatch)
                     })
-                    .map_err(|error| Stop::of(&error))?;
+                    .map_err(|error| Stop::of(&error))?
+                } else {
+                    let owner_matches = lock(&self.pending_account_owners)
+                        .get(&flow.id)
+                        .is_some_and(|owner| owner == &plugin)
+                        || super::places::is_same_plugin_virtual_url(
+                            Some(plugin.as_str()),
+                            &task.spec.url,
+                        );
+                    if !owner_matches {
+                        lock(&self.pending_account_owners).remove(&flow.id);
+                        self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
+                            .map_err(|error| Stop::of(&error))?;
+                    }
+                    !owner_matches
+                };
                 if mismatched_source {
                     task.plugin_account = None;
                 }
@@ -3190,6 +3342,7 @@ impl Shared {
                                 rejected_accounts.push(acc);
                             }
                             if task.plugin_account.is_some() {
+                                lock(&self.pending_account_owners).remove(&flow.id);
                                 self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
                                     .map_err(|error| Stop::of(&error))?;
                                 task.plugin_account = None;
@@ -3920,6 +4073,8 @@ impl Shared {
                 lock(&self.ephemeral_headers).insert(id, secret);
             }
             lock(&self.video_choices).remove(&id);
+            lock(&self.pending_entries).remove(&id);
+            lock(&self.pending_account_owners).remove(&id);
             if incognito && let Some(pair) = pair {
                 lock(&self.private_pairs).insert(id, pair);
             }

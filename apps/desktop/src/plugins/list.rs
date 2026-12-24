@@ -487,6 +487,10 @@ impl PluginsView {
                     i18n.get(crate::i18n::current().tag()).or(desc)
                 })
             });
+        let provides = item
+            .installed
+            .and_then(|info| info.provides.as_ref())
+            .or_else(|| selected_release.and_then(|r| r.provides.as_ref()));
         let ops = item
             .installed
             .filter(|info| !info.ops.is_empty())
@@ -524,9 +528,9 @@ impl PluginsView {
         {
             meta_parts.push(repo.to_owned());
         }
-        let ops_str = text::ops_summary(ops);
-        if ops_str != "—" {
-            meta_parts.push(ops_str);
+        let caps_str = text::capabilities_summary(provides, ops);
+        if caps_str != "—" {
+            meta_parts.push(caps_str);
         }
         if let Some(hosts_str) = text::hosts_summary(hosts_count, any_host) {
             meta_parts.push(hosts_str);

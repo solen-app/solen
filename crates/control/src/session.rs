@@ -976,6 +976,45 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .boxed(),
             )
         }
+        Call::Navigate(req) => {
+            let resize = match (req.width, req.height) {
+                (Some(w), Some(h)) => {
+                    if !w.is_finite() || !h.is_finite() || w < 360. || h < 360. {
+                        return Err(Fault::invalid_params(
+                            "width 与 height 须为不小于 360 的有限数值",
+                        ));
+                    }
+                    Some((w, h))
+                }
+                (None, None) => None,
+                _ => return Err(Fault::invalid_params("width 与 height 须同时提供")),
+            };
+            let reply = context.host.navigate_window(crate::WindowNavigateAction {
+                section: req.section,
+                plugin_id: req.plugin_id,
+                account_id: req.account_id,
+                cmdk_open: req.cmdk_open,
+                cmdk_query: req.cmdk_query,
+                plugins_open: req.plugins_open,
+                places_category: req.places_category,
+                resize,
+            });
+            Done::Later(
+                async move {
+                    match reply.await {
+                        Ok(Ok(st)) => Ok(json!({
+                            "supported": st.supported,
+                            "section": st.section,
+                            "cmdkOpen": st.cmdk_open,
+                            "overlay": st.overlay,
+                        })),
+                        Ok(Err(reason)) => Err(Fault::invalid_params(reason)),
+                        Err(_) => Err(Fault::internal("应用没有回应窗口导航请求")),
+                    }
+                }
+                .boxed(),
+            )
+        }
     })
 }
 

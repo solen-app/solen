@@ -19,7 +19,8 @@ use crate::batch_rules::validate_relative_subfolder;
 use crate::places::{
     BulkDownloadResult, BulkDownloadSource, BulkDownloadSummary, ContainerPreview, NewPinnedPlace,
     NewRecentPlace, PasteClaimCandidate, PasteResolution, PinnedPlace, PlaceAccountListEntry,
-    PlaceAccountRow, PlacesSidebar, ProxiedImage, RecentPlace, WorkspaceCapabilities,
+    PlaceAccountRow, PlaceDownloadItem, PlacesSidebar, ProxiedImage, RecentPlace,
+    WorkspaceCapabilities,
 };
 use crate::places_store;
 use crate::plugins::PluginAccountState;
@@ -448,9 +449,151 @@ impl Handle {
         self.runtime()
             .spawn(async move { shared.fetch_contract_image(&url).await })
     }
+
+    /// 将位置、通用页或粘贴解析选定的一条或多条契约下载项安全原子入队：
+    /// - `StorageFile` 先调用 `storage.resolve`，返回的私有请求头全部驻留纯内存 `ephemeral_headers`（绝不明文落盘）；
+    /// - `Direct` 拆分敏感请求头入 `ephemeral_headers`，并写入 `expected_checksum` 与建议文件名；
+    /// - 仅当最终下载地址仍由同一插件认领时才继承绑定该插件账号，严禁跨插件透传账号上下文。
+    ///
+    /// 返回新建任务的编号列表（供单文件直下可撤销提示一键回滚）。
+    pub fn enqueue_place_items(
+        &self,
+        plugin_id: Option<String>,
+        account_id: Option<String>,
+        items: Vec<PlaceDownloadItem>,
+        folder: Option<PathBuf>,
+        auto_categorize: bool,
+    ) -> JoinHandle<Result<Vec<TaskId>, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            shared
+                .enqueue_place_items(
+                    plugin_id.as_deref(),
+                    account_id.as_deref(),
+                    items,
+                    folder,
+                    auto_categorize,
+                )
+                .await
+        })
+    }
+
+    /// 按用户在粘贴浮层选定的方式直接创建常规下载任务：
+    /// - `preferred_plugin` 为 `None` 时强制跳过一切插件认领，直接按普通链接下载；
+    /// - `preferred_plugin` 为 `Some(id)` 时在核验该插件确实认领此 URL 后直交该插件解析（解决多插件重叠认领切换）。
+    pub fn add_url_with_paste_choice(
+        &self,
+        raw_url: &str,
+        folder: &std::path::Path,
+        auto_categorize: bool,
+        preferred_plugin: Option<String>,
+        created_at: i64,
+    ) -> JoinHandle<Result<Task, Error>> {
+        let shared = self.shared.clone();
+        let raw_url = raw_url.trim().to_owned();
+        let folder = folder.to_path_buf();
+        self.runtime().spawn(async move {
+            let url = hs_m3u8_core::Url::parse(&raw_url)
+                .map_err(|e| Error::InvalidInput(format!("无效的网址：{e}")))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(Error::InvalidInput("仅支持 http 或 https 网址".to_owned()));
+            }
+            let intake = crate::Intake {
+                url,
+                headers: Vec::new(),
+                post_body: None,
+                folder,
+            };
+            shared
+                .add_with_paste_choice(intake, created_at, auto_categorize, preferred_plugin)
+                .await
+        })
+    }
 }
 
 impl Shared {
+    /// 核对指定 `url` 是否命中任何已启用插件或仓库索引的 DRM 拒绝规则（主机级 DRM 绝对优先，不被其他同域或 `any_host` 插件掩盖）。
+    pub(super) async fn is_url_drm_refused(
+        self: &Arc<Self>,
+        url: &hs_m3u8_core::Url,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let claims = self.plugins.claims();
+        let scan = claims.inspect_candidates_sync(url);
+        if scan.host_drm_plugin.is_some() {
+            return true;
+        }
+        let (host_matched, host_drm) = self
+            .evaluate_paste_candidates(url, &scan.host_matches, scan.host_drm_plugin, cancel)
+            .await;
+        if host_drm.is_some() {
+            return true;
+        }
+        if host_matched.is_empty() {
+            let (any_matched, any_drm) = self
+                .evaluate_paste_candidates(
+                    url,
+                    &scan.any_host_matches,
+                    scan.any_host_drm_plugin,
+                    cancel,
+                )
+                .await;
+            if any_drm.is_some() {
+                return true;
+            }
+            if any_matched.is_empty() && self.plugins.available() {
+                return matches!(
+                    self.suggest(url, cancel).await,
+                    super::plugins::Suggest::Drm
+                );
+            }
+        }
+        false
+    }
+
+    pub(super) async fn plugin_claims_url_for_paste(
+        self: &Arc<Self>,
+        plugin_id: &str,
+        url: &hs_m3u8_core::Url,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let claims = self.plugins.claims();
+        let scan = claims.inspect_candidates_sync(url);
+        if scan.host_drm_plugin.is_some() {
+            return false;
+        }
+        let (host_matched, host_drm) = self
+            .evaluate_paste_candidates(url, &scan.host_matches, scan.host_drm_plugin, cancel)
+            .await;
+        if host_drm.is_some() {
+            return false;
+        }
+        if host_matched.iter().any(|id| id == plugin_id) {
+            return true;
+        }
+        if !host_matched.is_empty() {
+            return false;
+        }
+        if scan.any_host_drm_plugin.is_some() {
+            return false;
+        }
+        let (any_matched, any_drm) = self
+            .evaluate_paste_candidates(
+                url,
+                &scan.any_host_matches,
+                scan.any_host_drm_plugin,
+                cancel,
+            )
+            .await;
+        if any_drm.is_some() {
+            return false;
+        }
+        any_matched.iter().any(|id| id == plugin_id)
+    }
+
     pub(super) fn workspace_capabilities(&self) -> WorkspaceCapabilities {
         let plugins = self.plugins_list();
         let mut has_video = false;
@@ -808,13 +951,11 @@ impl Shared {
         let scan = claims.inspect_candidates_sync(&url);
         let cancel = CancellationToken::new();
 
-        // 分层评估：主机级规则（含 DRM 与 ask: true 异步确认）严格优先于 any_host 规则
+        // 分层评估：主机级规则（含 DRM 与 ask: true 异步确认）严格优先于 any_host 规则；任何同层 DRM 拒绝不被其他插件掩盖
         let (host_matched, host_drm) = self
             .evaluate_paste_candidates(&url, &scan.host_matches, scan.host_drm_plugin, &cancel)
             .await;
-        if host_matched.is_empty()
-            && let Some(drm_plugin) = host_drm
-        {
+        if let Some(drm_plugin) = host_drm {
             return Ok(PasteResolution::Drm {
                 url: url.to_string(),
                 plugin_id: drm_plugin,
@@ -832,6 +973,12 @@ impl Shared {
         } else {
             (Vec::new(), None)
         };
+        if let Some(drm_plugin) = any_drm {
+            return Ok(PasteResolution::Drm {
+                url: url.to_string(),
+                plugin_id: drm_plugin,
+            });
+        }
 
         let matched_ids = if !host_matched.is_empty() {
             host_matched
@@ -840,12 +987,6 @@ impl Shared {
         };
 
         if matched_ids.is_empty() {
-            if let Some(drm_plugin) = any_drm {
-                return Ok(PasteResolution::Drm {
-                    url: url.to_string(),
-                    plugin_id: drm_plugin,
-                });
-            }
             return Ok(PasteResolution::PlainUrl {
                 url: url.to_string(),
             });
@@ -1453,9 +1594,21 @@ impl Shared {
                 }
                 let tx = store.transaction()?;
                 let applied = self.apply_unsaved(&tx)?;
-                let mut batch_tasks = Vec::with_capacity(prepared_batch.len());
+                let mut batch_tasks: Vec<(Task, bool)> = Vec::with_capacity(prepared_batch.len());
                 let mut secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
+                let mut account_owners: Vec<(TaskId, String)> = Vec::new();
                 for entry in &prepared_batch {
+                    let allow_same_plugin = entry.ephemeral_headers.is_empty()
+                        || is_same_plugin_virtual_url(Some(&plan.plugin_id), &entry.url);
+                    let bound_account = allow_same_plugin
+                        .then(|| {
+                            self.bound_account_if_claimed_by(
+                                &plan.plugin_id,
+                                validated_acc.as_deref(),
+                                &entry.url,
+                            )
+                        })
+                        .flatten();
                     let tid = store::insert_pending_with_batch(
                         &tx,
                         &NewPending {
@@ -1467,11 +1620,14 @@ impl Shared {
                             source_page: None,
                             source_browser: None,
                             torrent: None,
-                            plugin_account: None,
+                            plugin_account: bound_account,
                         },
                         None,
                         now,
                     )?;
+                    if bound_account.is_some() {
+                        account_owners.push((tid, plan.plugin_id.clone()));
+                    }
                     if !entry.ephemeral_headers.is_empty() {
                         store::mark_private(&tx, tid)?;
                         secrets.push((tid, entry.ephemeral_headers.clone()));
@@ -1480,7 +1636,7 @@ impl Shared {
                         store::set_expected_checksum(&tx, tid, Some(sum))?;
                     }
                     let task = store::get(&tx, tid)?.expect("刚插入的任务一定存在");
-                    batch_tasks.push(task);
+                    batch_tasks.push((task, allow_same_plugin));
                 }
                 self.commit(tx, applied)?;
                 if !secrets.is_empty() {
@@ -1489,10 +1645,24 @@ impl Shared {
                         eph.insert(tid, hdrs);
                     }
                 }
-                for task in &batch_tasks {
-                    self.launch_prepared_task_in_lock(task.clone());
+                if !account_owners.is_empty() {
+                    let mut owners = lock(&self.pending_account_owners);
+                    for (tid, owner) in account_owners {
+                        owners.insert(tid, owner);
+                    }
                 }
-                batch_tasks
+                let mut out_tasks = Vec::with_capacity(batch_tasks.len());
+                for (task, allow_same_plugin) in batch_tasks {
+                    self.launch_prepared_task_with_entry_in_lock(
+                        task.clone(),
+                        super::prepare::Entry::ContractResolved {
+                            source_plugin: Some(plan.plugin_id.clone()),
+                            allow_same_plugin_resolve: allow_same_plugin,
+                        },
+                    );
+                    out_tasks.push(task);
+                }
+                out_tasks
             };
             all_task_ids.extend(created_tasks.into_iter().map(|t| t.id));
         }
@@ -1511,6 +1681,253 @@ impl Shared {
     ) -> Result<ProxiedImage, Error> {
         let proxy = self.settings()?.proxy;
         self.image_proxy.fetch(url, &proxy).await
+    }
+
+    /// 仅当目标 `url` 在认领索引中的唯一首选归属就是当前 `plugin_id` 时，才继承绑定已校验归属该插件的 `validated_acc`。
+    fn bound_account_if_claimed_by<'a>(
+        &self,
+        plugin_id: &str,
+        validated_acc: Option<&'a str>,
+        url: &Url,
+    ) -> Option<&'a str> {
+        let acc = validated_acc?;
+        let winner_matches = matches!(
+            self.plugins.claims().lookup_sync(url),
+            Ok(solen_plugin::ClaimDecision::Plugin(ref winner)) if winner == plugin_id
+        );
+        winner_matches.then_some(acc)
+    }
+
+    pub(super) async fn enqueue_place_items(
+        self: &Arc<Self>,
+        plugin_id: Option<&str>,
+        account_id: Option<&str>,
+        items: Vec<PlaceDownloadItem>,
+        folder: Option<PathBuf>,
+        auto_categorize: bool,
+    ) -> Result<Vec<TaskId>, Error> {
+        if items.is_empty() {
+            return Err(Error::InvalidInput("请至少选择一项可下载的内容".to_owned()));
+        }
+        let base_folder = match folder {
+            Some(f) if f.is_absolute() => f,
+            Some(f) => return Err(Error::RelativeFolder(f)),
+            None => self
+                .settings()?
+                .folder
+                .ok_or_else(|| Error::InvalidInput("未配置默认保存目录".to_owned()))?,
+        };
+
+        let needs_storage_runner = items
+            .iter()
+            .any(|item| matches!(item, PlaceDownloadItem::StorageFile { .. }));
+        let storage_ctx = if needs_storage_runner {
+            let pid = plugin_id
+                .ok_or_else(|| Error::InvalidInput("存储源下载必须指定所属插件编号".to_owned()))?;
+            let (runner, validated_acc) = self.resolve_contract_runner(pid, account_id)?;
+            let proxy_url = self.proxy_for_plugin(pid)?;
+            self.plugins
+                .ensure_runtimes()
+                .await
+                .map_err(plugin_err_to_app)?;
+            Some((pid.to_owned(), runner, validated_acc, proxy_url))
+        } else if let (Some(pid), Some(acc)) = (plugin_id, account_id) {
+            solen_plugin::validate_account_id(acc).map_err(Error::InvalidInput)?;
+            let owns = self.write(|tx| {
+                Ok(store::plugin_accounts(tx, pid)?
+                    .into_iter()
+                    .any(|a| a.account_id == acc))
+            })?;
+            if !owns {
+                return Err(Error::InvalidInput(format!("账号 {acc} 不属于插件 {pid}")));
+            }
+            None
+        } else {
+            None
+        };
+
+        struct ResolvedEnqueue {
+            title: String,
+            suggested_filename: Option<String>,
+            url: Url,
+            persistent_headers: Vec<(String, String)>,
+            ephemeral_headers: Vec<(String, String)>,
+            expected_checksum: Option<String>,
+        }
+
+        let cancel = CancellationToken::new();
+        let mut resolved_items = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                PlaceDownloadItem::StorageFile { root, path, name } => {
+                    let (_, runner, validated_acc, proxy_url) =
+                        storage_ctx.as_ref().expect("已准备存储运行上下文");
+                    let resolved = runner
+                        .storage_resolve(
+                            validated_acc.as_deref(),
+                            &root,
+                            &path,
+                            proxy_url.as_ref(),
+                            &cancel,
+                        )
+                        .await
+                        .map_err(plugin_err_to_app)?;
+                    solen_plugin::validate_http_url(&resolved.url, "storage.resolve.url")
+                        .map_err(Error::InvalidInput)?;
+                    let url = Url::parse(&resolved.url).map_err(|err| {
+                        Error::InvalidInput(format!("storage.resolve 返回非法地址：{err}"))
+                    })?;
+                    let validated_headers = filter_valid_option_headers(&resolved.headers)?;
+                    let clean_name = crate::naming::clean_title(name.trim());
+                    let title = if clean_name.is_empty() {
+                        crate::naming::task_title(&url, None)
+                    } else {
+                        clean_name.clone()
+                    };
+                    resolved_items.push(ResolvedEnqueue {
+                        title,
+                        suggested_filename: (!clean_name.is_empty()).then_some(clean_name),
+                        url,
+                        persistent_headers: Vec::new(),
+                        ephemeral_headers: validated_headers,
+                        expected_checksum: None,
+                    });
+                }
+                PlaceDownloadItem::Direct {
+                    title,
+                    url: raw_url,
+                    headers,
+                    expected_checksum,
+                } => {
+                    solen_plugin::validate_http_url(&raw_url, "download.url")
+                        .map_err(Error::InvalidInput)?;
+                    let url = Url::parse(&raw_url)
+                        .map_err(|err| Error::InvalidInput(format!("下载地址无效：{err}")))?;
+                    let validated_headers = filter_valid_option_headers(&headers)?;
+                    let (persistent_headers, ephemeral_headers) =
+                        crate::browser::split_sensitive_headers(&validated_headers);
+                    let normalized_checksum = match expected_checksum.as_deref() {
+                        Some(raw_sum) if !raw_sum.trim().is_empty() => {
+                            let (algo, hex) =
+                                crate::checksum::parse_expected(raw_sum).ok_or_else(|| {
+                                    Error::InvalidInput("期望校验值格式不合法".to_owned())
+                                })?;
+                            let prefix = match algo {
+                                crate::ChecksumAlgorithm::Sha256 => "sha256",
+                                crate::ChecksumAlgorithm::Md5 => "md5",
+                            };
+                            Some(format!("{prefix}:{hex}"))
+                        }
+                        _ => None,
+                    };
+                    let clean_title = title
+                        .as_deref()
+                        .map(|t| crate::naming::clean_title(t.trim()))
+                        .filter(|t| !t.is_empty());
+                    let effective_title = clean_title
+                        .clone()
+                        .unwrap_or_else(|| crate::naming::task_title(&url, None));
+                    resolved_items.push(ResolvedEnqueue {
+                        title: effective_title,
+                        suggested_filename: clean_title,
+                        url,
+                        persistent_headers,
+                        ephemeral_headers,
+                        expected_checksum: normalized_checksum,
+                    });
+                }
+            }
+        }
+
+        let now = unix_now();
+        let mut store = lock(&self.store);
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let tx = store.transaction()?;
+        let applied = self.apply_unsaved(&tx)?;
+        let mut created_tasks: Vec<(Task, bool)> = Vec::with_capacity(resolved_items.len());
+        let mut secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
+        let mut filenames: Vec<(TaskId, String)> = Vec::new();
+        let mut account_owners: Vec<(TaskId, String)> = Vec::new();
+
+        for entry in &resolved_items {
+            // StorageFile 已完成 storage.resolve：仅当不含内存敏感头或目标为当前插件专属虚拟地址（<plugin>.solen.invalid）时允许回交同插件二次 resolve/download；
+            // 任何携带内存敏感头的真实外部直链一律直连下载引擎，绝不再交给任何插件进程。
+            let allow_same_plugin = entry.ephemeral_headers.is_empty()
+                || is_same_plugin_virtual_url(plugin_id, &entry.url);
+            let bound_account = allow_same_plugin
+                .then(|| {
+                    plugin_id.and_then(|pid| {
+                        self.bound_account_if_claimed_by(pid, account_id, &entry.url)
+                    })
+                })
+                .flatten();
+            let tid = store::insert_pending_with_batch(
+                &tx,
+                &NewPending {
+                    title: &entry.title,
+                    url: &entry.url,
+                    headers: &entry.persistent_headers,
+                    folder: &base_folder,
+                    auto_categorize,
+                    source_page: None,
+                    source_browser: None,
+                    torrent: None,
+                    plugin_account: bound_account,
+                },
+                None,
+                now,
+            )?;
+            if bound_account.is_some()
+                && let Some(pid) = plugin_id
+            {
+                account_owners.push((tid, pid.to_owned()));
+            }
+            if !entry.ephemeral_headers.is_empty() {
+                store::mark_private(&tx, tid)?;
+                secrets.push((tid, entry.ephemeral_headers.clone()));
+            }
+            if let Some(sum) = &entry.expected_checksum {
+                store::set_expected_checksum(&tx, tid, Some(sum))?;
+            }
+            if let Some(name) = &entry.suggested_filename {
+                filenames.push((tid, name.clone()));
+            }
+            let task = store::get(&tx, tid)?.expect("刚插入的任务一定存在");
+            created_tasks.push((task, allow_same_plugin));
+        }
+        self.commit(tx, applied)?;
+        if !secrets.is_empty() {
+            let mut eph = lock(&self.ephemeral_headers);
+            for (tid, hdrs) in secrets {
+                eph.insert(tid, hdrs);
+            }
+        }
+        if !filenames.is_empty() {
+            let mut names = lock(&self.ephemeral_filenames);
+            for (tid, name) in filenames {
+                names.insert(tid, name);
+            }
+        }
+        if !account_owners.is_empty() {
+            let mut owners = lock(&self.pending_account_owners);
+            for (tid, owner) in account_owners {
+                owners.insert(tid, owner);
+            }
+        }
+        let ids: Vec<TaskId> = created_tasks.iter().map(|(t, _)| t.id).collect();
+        let src_plugin = plugin_id.map(str::to_owned);
+        for (task, allow_same_plugin) in created_tasks {
+            self.launch_prepared_task_with_entry_in_lock(
+                task,
+                super::prepare::Entry::ContractResolved {
+                    source_plugin: src_plugin.clone(),
+                    allow_same_plugin_resolve: allow_same_plugin,
+                },
+            );
+        }
+        Ok(ids)
     }
 }
 
@@ -1628,6 +2045,14 @@ fn join_safe_subfolder(base: &Path, relative_dir: Option<&str>) -> Result<PathBu
         }
     }
     Ok(out)
+}
+
+pub(super) fn is_same_plugin_virtual_url(plugin_id: Option<&str>, url: &Url) -> bool {
+    let (Some(pid), Some(host)) = (plugin_id, url.host_str()) else {
+        return false;
+    };
+    host.strip_suffix(".solen.invalid")
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(pid))
 }
 
 fn plugin_err_to_app(err: PluginError) -> Error {

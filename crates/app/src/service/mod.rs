@@ -982,6 +982,10 @@ struct Shared {
     verified_file_resumes: Mutex<HashMap<(TaskId, PathBuf), crate::file::VerifiedResumeTicket>>,
     /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
     redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
+    /// 未定稿任务在准备期绑定的入口约束（仅存内存，防止暂停/失败后 `resume` 退回 `Entry::Fresh` 跨插件转发凭据或绕回插件）
+    pending_entries: Mutex<HashMap<TaskId, prepare::PendingEntryMode>>,
+    /// 非批次未定稿任务写入 `plugin_account` 时的真实源插件编号（仅存内存，防止站点归属切换后旧账号跨插件透传）
+    pending_account_owners: Mutex<HashMap<TaskId, String>>,
 }
 
 /// 会话级「全部必选任务完成后睡眠/关机」运行态（仅驻留内存，绝不写入数据库）。
@@ -1101,6 +1105,19 @@ impl Service {
             .iter()
             .filter(|task| task.seeding)
             .map(|task| task.id)
+            .collect();
+        let initial_pending_account_owners: HashMap<TaskId, String> = tasks
+            .iter()
+            .filter_map(|task| {
+                if task.spec.pending().is_some()
+                    && task.plugin_account.is_some()
+                    && let Some(wait) = &task.account_wait
+                {
+                    Some((task.id, wait.plugin.clone()))
+                } else {
+                    None
+                }
+            })
             .collect();
         // 完成了的网页视频任务的任务目录与核验目录：完成时写存储没成、事后补写的，或写进后、删之前退出的，留到这里删
         let finished_web: Vec<(TaskId, String, Option<String>, Option<PathBuf>)> = tasks
@@ -1240,6 +1257,8 @@ impl Service {
             unconfirmed_sources: Mutex::new(HashMap::new()),
             verified_file_resumes: Mutex::new(HashMap::new()),
             redownload_presets: Mutex::new(HashMap::new()),
+            pending_entries: Mutex::new(HashMap::new()),
+            pending_account_owners: Mutex::new(initial_pending_account_owners),
         });
         let service = Service {
             handle: Handle { shared },
@@ -1380,6 +1399,8 @@ impl Service {
         lock(&self.shared.unconfirmed_sources).clear();
         lock(&self.shared.verified_file_resumes).clear();
         lock(&self.shared.redownload_presets).clear();
+        lock(&self.shared.pending_entries).clear();
+        lock(&self.shared.pending_account_owners).clear();
         self.shared.stream.close();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
@@ -4152,6 +4173,37 @@ impl Shared {
         lock(&self.unconfirmed_sources).remove(&id);
         lock(&self.verified_file_resumes).retain(|(tid, _), _| *tid != id);
         lock(&self.redownload_presets).remove(&id);
+        lock(&self.pending_entries).remove(&id);
+        lock(&self.pending_account_owners).remove(&id);
+    }
+
+    /// 同步未定稿任务的准备入口约束：粘贴普通直连、显式选定插件与契约直下模式持久保留至定稿或用户主动切换网页/请求头。
+    pub(super) fn sync_pending_entry_mode(&self, id: TaskId, entry: &prepare::Entry) {
+        match entry {
+            prepare::Entry::Unclaimed => {
+                lock(&self.pending_entries).insert(id, prepare::PendingEntryMode::Unclaimed);
+            }
+            prepare::Entry::PreferredPlugin(pid) => {
+                lock(&self.pending_entries)
+                    .insert(id, prepare::PendingEntryMode::PreferredPlugin(pid.clone()));
+            }
+            prepare::Entry::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            } => {
+                lock(&self.pending_entries).insert(
+                    id,
+                    prepare::PendingEntryMode::ContractResolved {
+                        source_plugin: source_plugin.clone(),
+                        allow_same_plugin_resolve: *allow_same_plugin_resolve,
+                    },
+                );
+            }
+            prepare::Entry::FindPlugin | prepare::Entry::Headers | prepare::Entry::Page => {
+                lock(&self.pending_entries).remove(&id);
+            }
+            _ => {}
+        }
     }
 
     /// 持久化任务请求头时遵守私密窗口边界：若该任务是私密任务，仅把非敏感头写进 `tasks.sqlite`，

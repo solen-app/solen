@@ -516,7 +516,7 @@ impl Shared {
                 let alive = store::plugin_accounts(&tx, &web.plugin)?
                     .iter()
                     .any(|a| &a.account_id == bound);
-                alive.then(|| bound.clone())
+                alive.then(|| (web.plugin.clone(), bound.clone()))
             } else {
                 None
             };
@@ -615,7 +615,7 @@ impl Shared {
                 let alive = store::plugin_accounts(&tx, &web.plugin)?
                     .iter()
                     .any(|a| &a.account_id == bound);
-                alive.then(|| bound.clone())
+                alive.then(|| (web.plugin.clone(), bound.clone()))
             } else {
                 None
             };
