@@ -6584,6 +6584,30 @@ impl Shared {
             })
         };
 
+        if cancel.is_cancelled() {
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+        if stop.is_cancelled() {
+            return match stopped_before_record() {
+                Ok(job) => {
+                    run_job(
+                        self.clone(),
+                        task,
+                        job,
+                        Run::WriteRecorded,
+                        active,
+                        cancel,
+                        stop,
+                    )
+                    .await
+                }
+                Err(outcome) => *outcome,
+            };
+        }
+
         self.events.send(Event::Stage {
             id,
             stage: Some(Box::new(prepare::Stage::Working(
@@ -6753,9 +6777,11 @@ impl Shared {
                     });
                     let probe_cancel = cancel.child_token();
                     let probing = self.probe_live_candidates(
+                        id,
                         &resolved.media.formats,
                         &proxy,
                         &settings,
+                        true,
                         &probe_cancel,
                     );
                     let probe_res = tokio::select! {
@@ -6788,19 +6814,34 @@ impl Shared {
                     };
                     match probe_res {
                         Ok(probed) => probed,
-                        Err(None) => {
+                        Err(prepare::LiveProbeError::Cancelled) => {
                             clear_stage();
                             return LiveRunOutcome {
                                 ending: Ending::of(Status::Paused),
                                 leftovers: Vec::new(),
                             };
                         }
-                        Err(Some(error)) => {
+                        Err(prepare::LiveProbeError::Core(error)) => {
                             clear_stage();
                             return LiveRunOutcome {
                                 ending: Ending::of(Status::Failed(Failure::of(&error))),
                                 leftovers: Vec::new(),
                             };
+                        }
+                        Err(prepare::LiveProbeError::InvalidHeaders(reason)) => {
+                            return fail_outcome(FailureKind::Plugin, reason);
+                        }
+                        Err(prepare::LiveProbeError::NotLive) => {
+                            return fail_outcome(
+                                FailureKind::WebGone,
+                                "主播当前未开播或直播已结束".to_owned(),
+                            );
+                        }
+                        Err(prepare::LiveProbeError::Empty) => {
+                            return fail_outcome(
+                                FailureKind::Unsupported,
+                                "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                            );
                         }
                     }
                 }
@@ -6842,9 +6883,23 @@ impl Shared {
                     id,
                     stage: Some(Box::new(prepare::Stage::Working(prepare::Step::Probing))),
                 });
+                let redirect_headers = prepare::merge_redirect_headers(
+                    &source_page,
+                    &url,
+                    &page_cookie_headers,
+                    &redirect.headers,
+                );
+                let probe_headers = if redirect_headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                {
+                    redirect_headers.clone()
+                } else {
+                    self.effective_headers(id, &url, &redirect_headers)
+                };
                 let mut source = Source::new(url.clone());
                 source.preference = crate::preference::probe_preference(&settings);
-                source.http.headers.clone_from(&redirect.headers);
+                source.http.headers = probe_headers;
                 source.http.proxy = proxy.clone();
                 let probe_cancel = cancel.child_token();
                 let probing = probe_cancel.run_until_cancelled(self.engine.probe(&source));
@@ -6877,9 +6932,15 @@ impl Shared {
                     }
                 };
                 match probe_res {
+                    Some(Ok(probe)) if !probe.live => {
+                        return fail_outcome(
+                            FailureKind::WebGone,
+                            "主播当前未开播或直播已结束".to_owned(),
+                        );
+                    }
                     Some(Ok(probe)) => prepare::ProbedLiveStream {
                         url,
-                        headers: redirect.headers,
+                        headers: redirect_headers,
                         probe,
                     },
                     None => {
@@ -6972,54 +7033,85 @@ impl Shared {
             };
         }
 
-        // 若任务目录尚无已录分片，同步更新选轨偏好（如上次探测到单变体或更换流形态后避免旧偏好锁死）
+        // 检查任务目录是否已有任意轨落盘分片（含纯字幕分片）；inspect 失败时保守视为已有分片，绝不覆写选轨偏好以免破坏目录兼容。
         let has_recorded = match &task.work_dir {
-            Some(dir) => matches!(
-                self.engine.inspect(dir).await,
-                Ok(Some(hs_m3u8_core::Saved::Hls(saved))) if saved.segments > 0
-            ),
+            Some(dir) => match self.engine.inspect(dir).await {
+                Ok(Some(hs_m3u8_core::Saved::Hls(saved))) => {
+                    saved.segments > 0 || saved.tracks.iter().any(|track| track.segments > 0)
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            },
             None => false,
         };
-        let next_pref = if !has_recorded {
-            StoredPreference::try_from(&prepare::default_preference(&probed.probe)).ok()
+        // 仅在 0 分片且原偏好与新流不兼容（或旧单变体按码率锁死）时更新偏好，保留用户在多变体选轨中的显式选择。
+        let next_pref = if !has_recorded && let Some(hls) = task.spec.hls() {
+            let current_pref = Preference::from(&hls.preference);
+            let single_variant_locked = probed
+                .probe
+                .master
+                .as_ref()
+                .is_some_and(|master| master.variants.len() <= 1)
+                && current_pref.variant != hs_m3u8_core::hls::VariantChoice::Best
+                && current_pref.audio == hs_m3u8_core::hls::Renditions::Default
+                && current_pref.subtitles == hs_m3u8_core::hls::Renditions::None;
+            if single_variant_locked || !prepare::offered(&probed.probe, &current_pref) {
+                StoredPreference::try_from(&prepare::default_preference(&probed.probe)).ok()
+            } else {
+                None
+            }
         } else {
             None
         };
 
+        // 严格遵守零落盘安全边界：
+        // - 私密任务拆分全部敏感头进内存；
+        // - 持有扩展内存 Cookie 的任务绝不把任何 Cookie/Cookie2 写入 SQLite（防插件将扩展 Cookie 透传落盘），
+        //   本次运行需携带的流 Cookie 仅通过内存请求头传给核心引擎。
         let is_ephemeral = self.is_ephemeral(id);
+        let has_ext_cookies = self.has_extension_cookies(id);
         let (mut stored_headers, secret_headers) = if is_ephemeral {
             let (safe, secret) = crate::browser::split_sensitive_headers(&probed.headers);
             (safe, Some(secret))
         } else {
             (probed.headers.clone(), None)
         };
-        // 防扩展内存 Cookie 落盘：若目标流匹配本任务的扩展授权 Cookie，绝不把 Cookie 写入持久化请求头
-        let ext_matches_stream = !is_ephemeral
-            && lock(&self.extension_cookies).get(&id).is_some_and(|ext| {
-                !crate::browser::filter_extension_cookies_for_url(
-                    &ext.site,
-                    ext.authorized_https,
-                    &probed.url,
-                    &ext.cookies,
-                )
-                .0
-                .is_empty()
-            });
-        if ext_matches_stream {
+        if !is_ephemeral && has_ext_cookies {
             stored_headers.retain(|(name, _)| {
                 !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
             });
         }
 
-        if cancel.is_cancelled() {
-            return LiveRunOutcome {
-                ending: Ending::of(Status::Paused),
-                leftovers: Vec::new(),
-            };
-        }
-
+        // 在 store 锁内二次核对取消、关闭、放弃与停止状态，闭合与 pause/discard/close/stop 的 TOCTOU 竞态窗口。
         let updated = {
             let mut store = lock(&self.store);
+            if cancel.is_cancelled()
+                || self.closed.load(Ordering::Relaxed)
+                || lock(&self.discarding).contains(&id)
+            {
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Paused),
+                    leftovers: Vec::new(),
+                };
+            }
+            if stop.is_cancelled() {
+                drop(store);
+                return match stopped_before_record() {
+                    Ok(job) => {
+                        run_job(
+                            self.clone(),
+                            task,
+                            job,
+                            Run::WriteRecorded,
+                            active,
+                            cancel,
+                            stop,
+                        )
+                        .await
+                    }
+                    Err(outcome) => *outcome,
+                };
+            }
             let res = self.write_in(&mut store, |tx| {
                 store::replace_hls_source_and_preference(
                     tx,
@@ -7031,13 +7123,15 @@ impl Shared {
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             });
             match res {
-                Ok(task) => task,
+                Ok(task) => {
+                    if let Some(secret) = secret_headers {
+                        lock(&self.ephemeral_headers).insert(id, secret);
+                    }
+                    task
+                }
                 Err(error) => return fail_outcome(FailureKind::Disk, error.to_string()),
             }
         };
-        if let Some(secret) = secret_headers {
-            lock(&self.ephemeral_headers).insert(id, secret);
-        }
         self.events.send(Event::Changed {
             task: Box::new(updated.clone()),
         });
@@ -7066,8 +7160,17 @@ impl Shared {
             };
         }
 
-        let effective_headers =
-            self.effective_headers(id, &updated.spec.url, &updated.spec.headers);
+        // 若插件为目标流显式签发了 Cookie（且前文为守卫零落盘未写入 SQLite），本次运行在内存中保留该流 Cookie；
+        // 否则按常规合并任务头与匹配目标流的扩展内存 Cookie。
+        let effective_headers = if probed
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            probed.headers.clone()
+        } else {
+            self.effective_headers(id, &updated.spec.url, &updated.spec.headers)
+        };
         let req = match request(&updated, proxy, &effective_headers, self.max_requests) {
             Ok(req) => req,
             Err(error) => return fail_outcome(FailureKind::Other, error.to_string()),

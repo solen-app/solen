@@ -544,6 +544,20 @@ pub(super) struct ProbedLiveStream {
     pub probe: Probe,
 }
 
+/// 探测直播候选列表全部失败时的归因。
+pub(super) enum LiveProbeError {
+    /// 本次探测被取消
+    Cancelled,
+    /// 没有候选能通过探测，首因来自引擎网络或清单错误
+    Core(CoreError),
+    /// 候选请求头不合法（归因插件故障）
+    InvalidHeaders(String),
+    /// 所有探测成功的候选均为非直播清单（如直播已结束的静态垫片或回放）
+    NotLive,
+    /// 候选列表为空
+    Empty,
+}
+
 /// 格式能否直接交由宿主核心（`hs-m3u8-core`）录制直播：无插件回调与附加查询参数的 HTTP(S) HLS 或自动下载 DASH 清单，且可能包含视频。
 fn is_engine_live_format(format: &Format) -> bool {
     let url_ok = Url::parse(&format.url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
@@ -3561,16 +3575,25 @@ impl Shared {
         }
     }
 
-    /// 按序探测直播清单候选，返回首个探测成功的流；全部失败时返回首个候选的真实错误，取消时返回 `Err(None)`。
+    /// 按序探测直播清单候选，返回首个探测成功的流；
+    /// `require_live` 为真时跳过非直播清单（`!probe.live`），避免静默选到垫片或触发 `KindMismatch`；
+    /// 探测前校验插件给出的请求头合法性，且仅当候选未显式携带 `Cookie` 时补入与目标流匹配的扩展内存 Cookie。
     pub(super) async fn probe_live_candidates(
         &self,
+        task_id: TaskId,
         formats: &[Format],
         proxy: &Proxy,
         settings: &Settings,
+        require_live: bool,
         cancel: &CancellationToken,
-    ) -> Result<ProbedLiveStream, Option<CoreError>> {
+    ) -> Result<ProbedLiveStream, LiveProbeError> {
         let candidates = live_candidates(formats, settings.max_height);
-        let mut first_error: Option<CoreError> = None;
+        if candidates.is_empty() {
+            return Err(LiveProbeError::Empty);
+        }
+        let mut first_core_error: Option<CoreError> = None;
+        let mut first_header_error: Option<String> = None;
+        let mut saw_non_live = false;
         for format in candidates {
             let Ok(url) = Url::parse(&format.url) else {
                 continue;
@@ -3582,15 +3605,37 @@ impl Shared {
                     .as_ref()
                     .map(|cookie| ("Cookie".to_owned(), cookie.clone())),
             );
+            let bad_header = headers.iter().find_map(|(name, value)| {
+                check_option_header(name, value)
+                    .err()
+                    .map(|reason| format!("插件返回的请求头无效（{name}）：{reason}"))
+            });
+            if let Some(reason) = bad_header {
+                if first_header_error.is_none() {
+                    first_header_error = Some(reason);
+                }
+                continue;
+            }
+            let probe_headers = if headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            {
+                headers.clone()
+            } else {
+                self.effective_headers(task_id, &url, &headers)
+            };
             let mut source = Source::new(url.clone());
             source.preference = crate::preference::probe_preference(settings);
-            source.http.headers.clone_from(&headers);
+            source.http.headers = probe_headers;
             source.http.proxy = proxy.clone();
             let probed = cancel.run_until_cancelled(self.engine.probe(&source)).await;
             let Some(result) = probed else {
-                return Err(None);
+                return Err(LiveProbeError::Cancelled);
             };
             match result {
+                Ok(probe) if require_live && !probe.live => {
+                    saw_non_live = true;
+                }
                 Ok(probe) => {
                     return Ok(ProbedLiveStream {
                         url,
@@ -3599,13 +3644,21 @@ impl Shared {
                     });
                 }
                 Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+                    if first_core_error.is_none() {
+                        first_core_error = Some(error);
                     }
                 }
             }
         }
-        Err(first_error)
+        if let Some(error) = first_core_error {
+            Err(LiveProbeError::Core(error))
+        } else if saw_non_live {
+            Err(LiveProbeError::NotLive)
+        } else if let Some(reason) = first_header_error {
+            Err(LiveProbeError::InvalidHeaders(reason))
+        } else {
+            Err(LiveProbeError::Empty)
+        }
     }
 
     /// 插件解析出的是直播（正在播，或回放还在处理）：按画质偏好依次探测可由宿主引擎录制的 HLS / DASH 直播清单，
@@ -3629,22 +3682,48 @@ impl Shared {
         }
         self.step(flow, Step::Probing);
         let proxy = task.proxy.effective(settings.proxy.clone());
+        let require_live = resolved.media.live == Live::Now;
         let ProbedLiveStream {
             url,
             headers,
             probe,
         } = match self
-            .probe_live_candidates(&resolved.media.formats, &proxy, settings, &flow.cancel)
+            .probe_live_candidates(
+                task.id,
+                &resolved.media.formats,
+                &proxy,
+                settings,
+                require_live,
+                &flow.cancel,
+            )
             .await
         {
             Ok(probed) => probed,
-            Err(None) => return Err(Stop::Cancelled),
-            Err(Some(error)) if maybe_a_page(&error) => {
+            Err(LiveProbeError::Cancelled) => return Err(Stop::Cancelled),
+            Err(LiveProbeError::Core(error)) if maybe_a_page(&error) => {
                 return self
                     .in_page(flow, task, folder, settings, Failure::of(&error), false)
                     .await;
             }
-            Err(Some(error)) => return Err(Stop::Failed(Failure::of(&error))),
+            Err(LiveProbeError::Core(error)) => return Err(Stop::Failed(Failure::of(&error))),
+            Err(LiveProbeError::InvalidHeaders(reason)) => {
+                return Err(Stop::failed(FailureKind::Plugin, reason));
+            }
+            Err(LiveProbeError::NotLive) => {
+                return Err(Stop::failed(
+                    FailureKind::WebGone,
+                    "主播当前未开播或直播已结束",
+                ));
+            }
+            Err(LiveProbeError::Empty) => {
+                let failure = Failure {
+                    kind: FailureKind::Unsupported,
+                    message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                };
+                return self
+                    .in_page(flow, task, folder, settings, failure, false)
+                    .await;
+            }
         };
         let title = naming::clean_title(&resolved.media.title);
         let origin = Origin {

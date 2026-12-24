@@ -1837,7 +1837,7 @@ if __name__ == "__main__":
                         guard.0 += 1;
                         let call = guard.0;
                         let payload = if call == 1 {
-                            // 第一次解析：高码率候选 504，第二候选指向 v1（随后会被置为过期）
+                            // 第一次解析：高码率候选 504、次候选为非直播垫片（应跳过）、第三候选指向真正直播流 v1
                             serde_json::json!({
                                 "media": {
                                     "id": "room-1",
@@ -1855,6 +1855,15 @@ if __name__ == "__main__":
                                             "bitrate": 3000.0
                                         },
                                         {
+                                            "id": "hls-vod-bumper",
+                                            "url": format!("{b}/bumper.m3u8"),
+                                            "protocol": "hls",
+                                            "ext": "mp4",
+                                            "video": "h264",
+                                            "height": 1080,
+                                            "bitrate": 2000.0
+                                        },
+                                        {
                                             "id": "hls-v1",
                                             "url": format!("{b}/v1/master.m3u8"),
                                             "protocol": "hls",
@@ -1867,7 +1876,7 @@ if __name__ == "__main__":
                                 }
                             })
                         } else {
-                            // 重试刷新：返回全新的 v2 流地址（动态码率不同，验证单变体 Best 不锁死）
+                            // 重试刷新：返回带流 Cookie 的全新 v2 地址（动态码率不同，验证单变体 Best 不锁死且扩展 Cookie 零落盘）
                             serde_json::json!({
                                 "media": {
                                     "id": "room-1",
@@ -1882,7 +1891,8 @@ if __name__ == "__main__":
                                             "ext": "mp4",
                                             "video": "h264",
                                             "height": 720,
-                                            "bitrate": 1800.0
+                                            "bitrate": 1800.0,
+                                            "cookie": "stream_token=secret-ephemeral"
                                         }
                                     ]
                                 }
@@ -1988,6 +1998,18 @@ if __name__ == "__main__":
         let app = axum::Router::new()
             .route("/room/{name}", get(room_handler))
             .route("/broken.m3u8", get(|| async { StatusCode::GATEWAY_TIMEOUT }))
+            .route(
+                "/bumper.m3u8",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                        .body(Body::from(
+                            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/seg.ts\n#EXT-X-ENDLIST\n",
+                        ))
+                        .unwrap()
+                }),
+            )
             .route("/v1/master.m3u8", get(v1_master))
             .route("/v1/media.m3u8", get(v1_media))
             .route("/v2/master.m3u8", get(v2_master))
@@ -2103,8 +2125,26 @@ if __name__ == "__main__":
         Some(format!("{base}/room/live").as_str())
     );
 
-    // 令旧 v1 地址彻底过期（返回 410），调用 resume 应自动重新解析 source_page 切换到 v2 并录下成品！
+    // 令旧 v1 地址彻底过期（返回 410），并模拟该任务持有扩展内存 Cookie，验证：
+    // 1) 调用 resume 自动重新解析 source_page 切换到 v2 并录下成品；
+    // 2) 扩展内存 Cookie 存在时，插件返回的 Cookie 绝不落盘到 SQLite `headers` 列。
     state.lock().unwrap().1 = true;
+    lock(&service.handle.shared.extension_cookies).insert(
+        live_id,
+        super::ExtensionTaskCookies {
+            site: "ext-origin.example".to_owned(),
+            authorized_https: true,
+            cookies: vec![solen_plugin::Cookie {
+                domain: "ext-origin.example".to_owned(),
+                include_subdomains: false,
+                path: "/".to_owned(),
+                secure: true,
+                expires: None,
+                name: "ext_sid".to_owned(),
+                value: "never-persist".to_owned(),
+            }],
+        },
+    );
     service.resume(live_id).unwrap();
     assert_eq!(runtime.block_on(ended(&mut events, live_id)), Status::Done);
     let after_v2 = service.task(live_id).unwrap();
@@ -2112,6 +2152,16 @@ if __name__ == "__main__":
         after_v2.spec.url.as_str().ends_with("/v2/master.m3u8"),
         "resume should have refreshed live stream URL to v2, got {}",
         after_v2.spec.url
+    );
+    assert!(
+        !after_v2
+            .spec
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie")
+                || name.eq_ignore_ascii_case("cookie2")),
+        "extension-cookie task must never persist Cookie headers to SQLite: {:?}",
+        after_v2.spec.headers
     );
     let mp4 = std::fs::read(out_dir.join("Live Demo.mp4")).unwrap();
     assert_eq!(&mp4[4..8], b"ftyp");
