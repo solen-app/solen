@@ -1972,6 +1972,16 @@ impl PlacesState {
 
         let pad_x = if single { 16. } else { 22. };
 
+        // 多根目录 storage 插件：按 (plugin_id, account_id) 严格匹配，自动展开 276px 自适应中栏
+        let rail_snapshot = (!single && self.inline_login.is_none())
+            .then(|| {
+                self.storage_rail
+                    .as_ref()
+                    .filter(|r| r.plugin_id == plugin_id && r.account_id == current_acc_id)
+                    .cloned()
+            })
+            .flatten();
+
         let account_dropdown = self.account_menu_open.then(|| {
             self.render_plugin_account_dropdown(
                 PluginAccountDropdownCtx {
@@ -1982,6 +1992,7 @@ impl PlacesState {
                     current_acc_id: current_acc_id.as_deref(),
                 },
                 pad_x,
+                rail_snapshot.is_some().then_some(14.),
                 cx,
             )
         });
@@ -2027,16 +2038,6 @@ impl PlacesState {
                 )
                 .children(account_dropdown);
         }
-
-        // 多根目录 storage 插件：自动展开 276px 自适应中栏（Folder 文件夹页签 + 带圆形头像的频道/挂载点列表）
-        let rail_snapshot = (!single)
-            .then(|| {
-                self.storage_rail
-                    .as_ref()
-                    .filter(|r| r.plugin_id == plugin_id)
-                    .cloned()
-            })
-            .flatten();
 
         if let Some(rail) = rail_snapshot {
             let middle_col = self.render_storage_middle_column(
@@ -2717,6 +2718,7 @@ impl PlacesState {
         &self,
         ctx: PluginAccountDropdownCtx<'_>,
         pad_x: f32,
+        align_left_px: Option<f32>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -2854,8 +2856,11 @@ impl PlacesState {
             .id("plugin-page-account-panel")
             .occlude()
             .absolute()
-            .top(px(52.))
-            .right(px(pad_x))
+            .top(px(if align_left_px.is_some() { 46. } else { 52. }))
+            .map(|el| match align_left_px {
+                Some(left) => el.left(px(left)),
+                None => el.right(px(pad_x)),
+            })
             .w(px(250.))
             .rounded(px(CONTAINER_RADIUS))
             .border_1()

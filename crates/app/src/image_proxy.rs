@@ -170,8 +170,21 @@ impl ImageProxy {
         let canonical_root = tokio::fs::canonicalize(cache_dir)
             .await
             .map_err(|_| Error::InvalidInput("插件缓存目录不存在或不可访问".to_owned()))?;
-        let candidate = canonical_root.join(rel);
-        let canonical_file = tokio::fs::canonicalize(&candidate)
+
+        // 逐级检查中间路径分量禁止符号链接，再配合内核级 O_NOFOLLOW 打开文件句柄，消除路径到读取之间的软链 TOCTOU。
+        let mut cursor = canonical_root.clone();
+        for segment in rel.split('/') {
+            cursor.push(segment);
+            let sym_meta = tokio::fs::symlink_metadata(&cursor)
+                .await
+                .map_err(|_| Error::InvalidInput("插件缓存图片不存在或不可访问".to_owned()))?;
+            if sym_meta.file_type().is_symlink() {
+                return Err(Error::InvalidInput(
+                    "插件缓存图片路径包含符号链接，已拒绝读取".to_owned(),
+                ));
+            }
+        }
+        let canonical_file = tokio::fs::canonicalize(&cursor)
             .await
             .map_err(|_| Error::InvalidInput("插件缓存图片不存在或不可访问".to_owned()))?;
         if !canonical_file.starts_with(&canonical_root) || canonical_file == canonical_root {
@@ -180,7 +193,18 @@ impl ImageProxy {
             ));
         }
 
-        let meta = tokio::fs::metadata(&canonical_file)
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+        let file = open_opts
+            .open(&canonical_file)
+            .await
+            .map_err(|_| Error::InvalidInput("打开插件缓存图片失败".to_owned()))?;
+
+        // 仅信任已打开文件描述符上的元数据，杜绝打开前后被替换为目录、设备文件或超大文件。
+        let meta = file
+            .metadata()
             .await
             .map_err(|err| Error::InvalidInput(format!("读取插件缓存图片元数据失败：{err}")))?;
         if !meta.is_file() {
@@ -217,7 +241,11 @@ impl ImageProxy {
             });
         }
 
-        let bytes = tokio::fs::read(&canonical_file)
+        // 严格有界读取（最多 MAX_IMAGE_BYTES + 1 字节），防止并发增长导致无上限内存分配。
+        use tokio::io::AsyncReadExt as _;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        file.take((MAX_IMAGE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
             .await
             .map_err(|err| Error::InvalidInput(format!("读取插件缓存图片失败：{err}")))?;
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {

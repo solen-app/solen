@@ -836,12 +836,29 @@ impl PlacesState {
             self.overview.scope_plugin = None;
             self.refresh_overview_placeholder(window, cx);
         }
+        // 独立核验自适应中栏所属插件及账号是否仍有效，防止登出或禁用后残留私有中栏状态
+        let stale_rail = self.storage_rail.as_ref().is_some_and(|rail| {
+            !active_browse_plugins.contains(&rail.plugin_id)
+                || rail.account_id.as_ref().is_some_and(|aid| {
+                    all_plugins
+                        .iter()
+                        .find(|p| p.id == rail.plugin_id)
+                        .is_none_or(|p| !p.accounts.iter().any(|a| &a.account_id == aid))
+                })
+        });
+        if stale_rail {
+            self.storage_rail = None;
+            self.storage_rail_filter_query.clear();
+            self.storage_rail_filter_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+
         if let BrowseRoute::Plugin { plugin_id } = &self.route.clone() {
             if !active_browse_plugins.contains(plugin_id) {
                 self.return_to_browse_overview(window, cx);
                 return;
             }
-            // 若当前舞台绑定的账号已被登出，清空旧私有数据并刷新当前插件专属页状态
+            // 若当前舞台或中栏绑定的账号已被登出，清空旧私有数据并刷新当前插件专属页状态
             let stale_stage_acc = self.stage_dataset.as_ref().is_some_and(|ds| {
                 ds.plugin_id == *plugin_id
                     && ds.account_id.as_ref().is_some_and(|aid| {
@@ -851,7 +868,7 @@ impl PlacesState {
                             .is_none_or(|p| !p.accounts.iter().any(|a| &a.account_id == aid))
                     })
             });
-            if stale_stage_acc {
+            if stale_stage_acc || stale_rail {
                 self.stage_dataset = None;
                 self.selection = None;
                 if self.browse_visible && self.inline_login.is_none() {
@@ -1562,6 +1579,14 @@ impl PlacesState {
         self.route = BrowseRoute::Plugin {
             plugin_id: ds.plugin_id.clone(),
         };
+        self.last_active_plugin = Some(ds.plugin_id.clone());
+        if self
+            .storage_rail
+            .as_ref()
+            .is_some_and(|r| r.plugin_id != ds.plugin_id || r.account_id != ds.account_id)
+        {
+            self.storage_rail = None;
+        }
         if let Some(aid) = self.valid_plugin_account(&ds.plugin_id, ds.account_id.as_deref(), cx) {
             self.active_accounts.insert(ds.plugin_id.clone(), aid);
         }
@@ -2204,6 +2229,7 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) {
         self.invalidate_plugin_search_async();
+        self.storage_rail = None;
         self.reset_filter_input_for(DatasetHost::PlacesStage, window, cx);
         let seq = self.alloc_seq();
         let list_title = req
@@ -2564,7 +2590,15 @@ impl PlacesState {
         self.route = BrowseRoute::Plugin {
             plugin_id: req.plugin_id.clone(),
         };
+        self.last_active_plugin = Some(req.plugin_id.clone());
         req.account_id = self.valid_plugin_account(&req.plugin_id, req.account_id.as_deref(), cx);
+        if self
+            .storage_rail
+            .as_ref()
+            .is_some_and(|r| r.plugin_id != req.plugin_id || r.account_id != req.account_id)
+        {
+            self.storage_rail = None;
+        }
         if let Some(aid) = &req.account_id {
             self.active_accounts
                 .insert(req.plugin_id.clone(), aid.clone());
@@ -4203,6 +4237,7 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let req_seq = self.alloc_seq();
         let Some(rail) = &mut self.storage_rail else {
             return;
         };
@@ -4210,31 +4245,32 @@ impl PlacesState {
             return;
         }
         rail.active_folder_id = folder_id.clone();
+        rail.folder_req_seq = req_seq;
         let Some(fid) = folder_id else {
             rail.folder_entries = None;
             rail.folder_loading = false;
-            rail.folder_req_seq = rail.folder_req_seq.wrapping_add(1);
             cx.notify();
             return;
         };
         let pid = rail.plugin_id.clone();
         let aid = rail.account_id.clone();
-        rail.folder_req_seq = rail.folder_req_seq.wrapping_add(1);
-        let req_seq = rail.folder_req_seq;
         rail.folder_loading = true;
         rail.folder_entries = None;
-        let handle =
-            self.tasks
-                .read(cx)
-                .service()
-                .storage_list(&pid, aid, fid.clone(), String::new(), None);
+        let handle = self.tasks.read(cx).service().storage_list(
+            &pid,
+            aid.clone(),
+            fid.clone(),
+            String::new(),
+            None,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let res = handle.await;
             let _gone = this.update(cx, move |this, cx| {
                 let Some(rail) = &mut this.storage_rail else {
                     return;
                 };
-                if rail.plugin_id != pid || rail.folder_req_seq != req_seq {
+                if rail.plugin_id != pid || rail.account_id != aid || rail.folder_req_seq != req_seq
+                {
                     return;
                 }
                 rail.folder_loading = false;
