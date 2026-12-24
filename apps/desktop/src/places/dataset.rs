@@ -2090,8 +2090,13 @@ impl PlacesState {
             container = container.child(hdr_el);
         }
 
-        // 2. 可选页签条（tabs <= 12）
-        if let Some(tabs) = &page.tabs {
+        let has_list_target = matches!(
+            &ds.body,
+            DatasetBody::Generic { target, .. } if !target.trim().is_empty()
+        );
+
+        // 2. 可选页签条（tabs <= 12；仅在有明确 list target 时渲染，避免 generic.search 产生无目标死按钮）
+        if has_list_target && let Some(tabs) = &page.tabs {
             let current_val = tabs.value.clone();
             let tabs_bar = div()
                 .flex_none()
@@ -2152,8 +2157,9 @@ impl PlacesState {
         }
 
         // 3. 筛选器（filters <= 4，select / multi / toggle）、排序与即时过滤
-        let has_controls =
-            !page.filters.is_empty() || page.sort.is_some() || host == DatasetHost::PlacesStage;
+        let has_controls = !page.filters.is_empty()
+            || (has_list_target && page.sort.is_some())
+            || host == DatasetHost::PlacesStage;
         if has_controls {
             let mut ctrl_row = div()
                 .flex_none()
@@ -2173,7 +2179,8 @@ impl PlacesState {
                 ));
             }
             ctrl_row = ctrl_row.child(div().flex_1());
-            if let Some(sort) = &page.sort
+            if has_list_target
+                && let Some(sort) = &page.sort
                 && let Some(active_opt) = sort
                     .options
                     .iter()
