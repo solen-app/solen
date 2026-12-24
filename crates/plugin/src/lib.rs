@@ -16,8 +16,8 @@ pub mod runtime;
 pub mod ui;
 
 pub use crate::claims::{
-    ClaimDecision, ClaimIndex, HostOverlap, InvariantViolation, LookupError, PluginClaims,
-    RuleTrace,
+    ClaimCandidateMatch, ClaimDecision, ClaimIndex, HostOverlap, InvariantViolation, LookupError,
+    PasteClaimScan, PluginClaims, RuleTrace,
 };
 pub use crate::compat::{
     HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, MIN_PROTOCOL_V3_SOLEN_VERSION,

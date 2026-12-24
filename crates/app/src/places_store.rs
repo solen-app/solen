@@ -27,7 +27,8 @@ pub(crate) fn migrate_v38(tx: &Transaction<'_>) -> Result<(), Error> {
             icon_kind TEXT NOT NULL DEFAULT 'folder' CHECK (icon_kind IN ('folder', 'chat', 'group', 'topic', 'list', 'repo', 'generic')),
             sort_order INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
-            CHECK ((target_kind = 'storage' AND root IS NOT NULL AND root != '') OR (target_kind = 'generic' AND root IS NULL))
+            CHECK ((target_kind = 'storage' AND root IS NOT NULL AND root != '') OR (target_kind = 'generic' AND root IS NULL)),
+            FOREIGN KEY (plugin_id, account_id) REFERENCES plugin_account (plugin, account_id) ON DELETE CASCADE
         ) STRICT;
 
         CREATE UNIQUE INDEX idx_pinned_place_unique

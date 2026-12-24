@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hs_m3u8_core::{CancellationToken, Url};
 use solen_plugin::{
-    ContainerRef, GenericItemOpen, GenericPage, Op, PROTOCOL_V3, PluginError, ResolveUrlOutput,
-    Runner, StorageListOutput, StorageResolveOutput, StorageRoot,
+    ClaimAnswer, ContainerRef, GenericItemOpen, GenericPage, Op, PROTOCOL_V3, PluginError,
+    ResolveUrlOutput, Runner, StorageListOutput, StorageResolveOutput, StorageRoot,
 };
 use tokio::task::JoinHandle;
 
@@ -31,6 +32,10 @@ const MAX_BULK_FILES: usize = 5000;
 const MAX_BULK_PAGES: usize = 500;
 /// 阶段二确认后每次原子入队的批次大小。
 const BULK_ENQUEUE_BATCH_SIZE: usize = 32;
+/// 未确认批量下载计划的内存保留上限时长（30 分钟），超时自动回收防泄漏。
+const BULK_PLAN_TTL: Duration = Duration::from_secs(30 * 60);
+/// 同时保留在内存中的未确认批量下载计划上限个数。
+const MAX_PENDING_BULK_PLANS: usize = 16;
 
 /// 阶段一收集出的单条待下载计划项（确认前纯内存驻留，绝不落库）。
 #[derive(Debug, Clone)]
@@ -59,21 +64,29 @@ struct PreparedBulkPlan {
     cancel: CancellationToken,
 }
 
-/// 服务内管理整文件夹 / 筛选结果两阶段游标分批计划的注册表。
+enum BulkPlanSlot {
+    /// 阶段一统计进行中。
+    Preparing { cancel: CancellationToken },
+    /// 阶段一完成，等待用户确认（最多保留 [`BULK_PLAN_TTL`]）。
+    Ready {
+        plan: Arc<PreparedBulkPlan>,
+        created_at: Instant,
+    },
+    /// 阶段二确认并正在分批入队（原子独占，防止同一 `plan_id` 并发双确认）。
+    Confirming { cancel: CancellationToken },
+}
+
+/// 服务内管理整文件夹 / 筛选结果两阶段游标分批计划的注册表（单把锁驱动原子状态机）。
 pub(super) struct BulkDownloadRegistry {
     seq: AtomicU64,
-    /// 正在统计（阶段一）的取消令牌，便于中途取消。
-    preparing: Mutex<HashMap<String, CancellationToken>>,
-    /// 统计完成、等待确认或正在分批入队（阶段二）的计划。
-    plans: Mutex<HashMap<String, Arc<PreparedBulkPlan>>>,
+    slots: Mutex<HashMap<String, BulkPlanSlot>>,
 }
 
 impl BulkDownloadRegistry {
     pub(super) fn new() -> Self {
         Self {
             seq: AtomicU64::new(1),
-            preparing: Mutex::new(HashMap::new()),
-            plans: Mutex::new(HashMap::new()),
+            slots: Mutex::new(HashMap::new()),
         }
     }
 
@@ -82,26 +95,159 @@ impl BulkDownloadRegistry {
         format!("bulk-{id}")
     }
 
+    /// 清理超过 TTL 或超出上限的旧 `Ready` 计划。
+    fn prune_stale_locked(slots: &mut HashMap<String, BulkPlanSlot>) {
+        let now = Instant::now();
+        slots.retain(|_, slot| match slot {
+            BulkPlanSlot::Ready { created_at, .. } => {
+                now.saturating_duration_since(*created_at) < BULK_PLAN_TTL
+            }
+            BulkPlanSlot::Preparing { .. } | BulkPlanSlot::Confirming { .. } => true,
+        });
+        let ready_keys: Vec<(Instant, String)> = slots
+            .iter()
+            .filter_map(|(k, v)| match v {
+                BulkPlanSlot::Ready { created_at, .. } => Some((*created_at, k.clone())),
+                _ => None,
+            })
+            .collect();
+        if ready_keys.len() > MAX_PENDING_BULK_PLANS {
+            let mut sorted = ready_keys;
+            sorted.sort_by_key(|(ts, _)| *ts);
+            let excess = sorted.len().saturating_sub(MAX_PENDING_BULK_PLANS);
+            for (_, key) in sorted.into_iter().take(excess) {
+                slots.remove(&key);
+            }
+        }
+    }
+
+    fn start_preparing(&self) -> (String, CancellationToken) {
+        let plan_id = self.next_id();
+        let cancel = CancellationToken::new();
+        let mut slots = lock(&self.slots);
+        Self::prune_stale_locked(&mut slots);
+        slots.insert(
+            plan_id.clone(),
+            BulkPlanSlot::Preparing {
+                cancel: cancel.clone(),
+            },
+        );
+        (plan_id, cancel)
+    }
+
+    /// 阶段一完成时原子校验仍处于未取消的 `Preparing` 状态后切换为 `Ready`；若途中已被取消则丢弃并返回 `false`。
+    fn finish_preparing(&self, plan_id: &str, plan: Arc<PreparedBulkPlan>) -> bool {
+        let mut slots = lock(&self.slots);
+        let still_active = matches!(
+            slots.get(plan_id),
+            Some(BulkPlanSlot::Preparing { cancel }) if !cancel.is_cancelled()
+        );
+        if !still_active {
+            slots.remove(plan_id);
+            return false;
+        }
+        Self::prune_stale_locked(&mut slots);
+        slots.insert(
+            plan_id.to_owned(),
+            BulkPlanSlot::Ready {
+                plan,
+                created_at: Instant::now(),
+            },
+        );
+        true
+    }
+
+    fn abandon_preparing(&self, plan_id: &str) {
+        let mut slots = lock(&self.slots);
+        if matches!(slots.get(plan_id), Some(BulkPlanSlot::Preparing { .. })) {
+            slots.remove(plan_id);
+        }
+    }
+
+    /// 阶段二确认入口：原子将 `Ready` 切换为 `Confirming`，阻断并发双确认重入。
+    fn claim_for_confirm(&self, plan_id: &str) -> Result<Arc<PreparedBulkPlan>, Error> {
+        let mut slots = lock(&self.slots);
+        Self::prune_stale_locked(&mut slots);
+        match slots.remove(plan_id) {
+            Some(BulkPlanSlot::Ready { plan, .. }) => {
+                if plan.cancel.is_cancelled() {
+                    return Err(Error::InvalidInput(format!(
+                        "批量下载计划 {plan_id} 已取消"
+                    )));
+                }
+                slots.insert(
+                    plan_id.to_owned(),
+                    BulkPlanSlot::Confirming {
+                        cancel: plan.cancel.clone(),
+                    },
+                );
+                Ok(plan)
+            }
+            Some(slot @ BulkPlanSlot::Confirming { .. }) => {
+                slots.insert(plan_id.to_owned(), slot);
+                Err(Error::InvalidInput(format!(
+                    "批量下载计划 {plan_id} 正在执行中，请勿重复确认"
+                )))
+            }
+            Some(slot @ BulkPlanSlot::Preparing { .. }) => {
+                slots.insert(plan_id.to_owned(), slot);
+                Err(Error::InvalidInput(format!(
+                    "批量下载计划 {plan_id} 仍在统计中，尚未就绪"
+                )))
+            }
+            None => Err(Error::InvalidInput(format!(
+                "批量下载计划 {plan_id} 不存在或已过期"
+            ))),
+        }
+    }
+
+    fn release_confirming(&self, plan_id: &str) {
+        let mut slots = lock(&self.slots);
+        if matches!(slots.get(plan_id), Some(BulkPlanSlot::Confirming { .. })) {
+            slots.remove(plan_id);
+        }
+    }
+
     pub(super) fn cancel(&self, plan_id: &str) -> bool {
-        let mut cancelled = false;
-        if let Some(tok) = lock(&self.preparing).remove(plan_id) {
-            tok.cancel();
-            cancelled = true;
+        let mut slots = lock(&self.slots);
+        let Some(slot) = slots.remove(plan_id) else {
+            return false;
+        };
+        match slot {
+            BulkPlanSlot::Preparing { cancel } | BulkPlanSlot::Confirming { cancel } => {
+                cancel.cancel();
+            }
+            BulkPlanSlot::Ready { plan, .. } => {
+                plan.cancel.cancel();
+            }
         }
-        if let Some(plan) = lock(&self.plans).remove(plan_id) {
-            plan.cancel.cancel();
-            cancelled = true;
-        }
-        cancelled
+        true
     }
 
     pub(super) fn cancel_all(&self) {
-        for (_, tok) in lock(&self.preparing).drain() {
-            tok.cancel();
+        let mut slots = lock(&self.slots);
+        for (_, slot) in slots.drain() {
+            match slot {
+                BulkPlanSlot::Preparing { cancel } | BulkPlanSlot::Confirming { cancel } => {
+                    cancel.cancel();
+                }
+                BulkPlanSlot::Ready { plan, .. } => {
+                    plan.cancel.cancel();
+                }
+            }
         }
-        for (_, plan) in lock(&self.plans).drain() {
-            plan.cancel.cancel();
-        }
+    }
+}
+
+/// RAII 守卫：保证阶段二无论成功、取消、报错或 panic 均移除 `Confirming` 槽位。
+struct ConfirmSlotGuard {
+    shared: Arc<Shared>,
+    plan_id: String,
+}
+
+impl Drop for ConfirmSlotGuard {
+    fn drop(&mut self) {
+        self.shared.bulk_downloads.release_confirming(&self.plan_id);
     }
 }
 
@@ -647,14 +793,47 @@ impl Shared {
         }
 
         let claims = self.plugins.claims();
-        let (matched_ids, is_drm) = claims.matching_plugins_sync(&url);
-        if matched_ids.is_empty() && is_drm {
+        let scan = claims.inspect_candidates_sync(&url);
+        let cancel = CancellationToken::new();
+
+        // 分层评估：主机级规则（含 DRM 与 ask: true 异步确认）严格优先于 any_host 规则
+        let (host_matched, host_drm) = self
+            .evaluate_paste_candidates(&url, &scan.host_matches, scan.host_drm_plugin, &cancel)
+            .await;
+        if host_matched.is_empty()
+            && let Some(drm_plugin) = host_drm
+        {
             return Ok(PasteResolution::Drm {
                 url: url.to_string(),
-                plugin_id: String::new(),
+                plugin_id: drm_plugin,
             });
         }
+
+        let (any_matched, any_drm) = if host_matched.is_empty() {
+            self.evaluate_paste_candidates(
+                &url,
+                &scan.any_host_matches,
+                scan.any_host_drm_plugin,
+                &cancel,
+            )
+            .await
+        } else {
+            (Vec::new(), None)
+        };
+
+        let matched_ids = if !host_matched.is_empty() {
+            host_matched
+        } else {
+            any_matched
+        };
+
         if matched_ids.is_empty() {
+            if let Some(drm_plugin) = any_drm {
+                return Ok(PasteResolution::Drm {
+                    url: url.to_string(),
+                    plugin_id: drm_plugin,
+                });
+            }
             return Ok(PasteResolution::PlainUrl {
                 url: url.to_string(),
             });
@@ -757,7 +936,7 @@ impl Shared {
                 }
             }
             ResolveUrlOutput::Open(container) => {
-                let preview = self
+                let (effective_account, preview) = self
                     .load_container_first_layer(
                         &runner,
                         &target_plugin_id,
@@ -770,12 +949,46 @@ impl Shared {
                 Ok(PasteResolution::OpenContainer {
                     url: url.to_string(),
                     plugin_id: target_plugin_id,
-                    account_id,
+                    account_id: effective_account,
                     container,
                     preview: Box::new(preview),
                 })
             }
         }
+    }
+
+    /// 对静态候选列表过滤 `ask: true` 动态认领确认，返回 `(有效认领插件列表, 首个 DRM 拒绝插件)`。
+    async fn evaluate_paste_candidates(
+        &self,
+        url: &Url,
+        candidates: &[solen_plugin::ClaimCandidateMatch],
+        initial_drm: Option<String>,
+        cancel: &CancellationToken,
+    ) -> (Vec<String>, Option<String>) {
+        let mut matched = Vec::new();
+        let mut drm = initial_drm;
+        for cand in candidates {
+            if !cand.needs_ask {
+                matched.push(cand.plugin_id.clone());
+                continue;
+            }
+            let Some(runner) = self.plugins.runner(&cand.plugin_id) else {
+                continue;
+            };
+            if self.plugins.ensure_runtimes().await.is_err() {
+                continue;
+            }
+            match runner.claim(url, cancel).await {
+                Ok(ClaimAnswer::Claim) => matched.push(cand.plugin_id.clone()),
+                Ok(ClaimAnswer::Drm) => {
+                    if drm.is_none() {
+                        drm = Some(cand.plugin_id.clone());
+                    }
+                }
+                Ok(ClaimAnswer::None) | Err(_) => {}
+            }
+        }
+        (matched, drm)
     }
 
     async fn load_container_first_layer(
@@ -786,23 +999,29 @@ impl Shared {
         container: &ContainerRef,
         proxy_url: Option<&Url>,
         cancel: &CancellationToken,
-    ) -> ContainerPreview {
+    ) -> (Option<String>, ContainerPreview) {
         match container {
-            ContainerRef::Video(v) => ContainerPreview::Video(v.clone()),
+            ContainerRef::Video(v) => (
+                default_account.map(str::to_owned),
+                ContainerPreview::Video(v.clone()),
+            ),
             ContainerRef::Storage(s) => {
                 let effective_account = match s.account.as_deref() {
                     Some(req_acc) => match self.resolve_contract_runner(plugin_id, Some(req_acc)) {
                         Ok((_, acc)) => acc,
                         Err(err) => {
-                            return ContainerPreview::Error {
-                                message: err.to_string(),
-                                account_required: false,
-                            };
+                            return (
+                                None,
+                                ContainerPreview::Error {
+                                    message: err.to_string(),
+                                    account_required: false,
+                                },
+                            );
                         }
                     },
                     None => default_account.map(str::to_owned),
                 };
-                match runner
+                let preview = match runner
                     .storage_list(
                         effective_account.as_deref(),
                         &s.root,
@@ -822,22 +1041,26 @@ impl Shared {
                         message: err.to_string(),
                         account_required: false,
                     },
-                }
+                };
+                (effective_account, preview)
             }
             ContainerRef::Generic(g) => {
                 let effective_account = match g.account.as_deref() {
                     Some(req_acc) => match self.resolve_contract_runner(plugin_id, Some(req_acc)) {
                         Ok((_, acc)) => acc,
                         Err(err) => {
-                            return ContainerPreview::Error {
-                                message: err.to_string(),
-                                account_required: false,
-                            };
+                            return (
+                                None,
+                                ContainerPreview::Error {
+                                    message: err.to_string(),
+                                    account_required: false,
+                                },
+                            );
                         }
                     },
                     None => default_account.map(str::to_owned),
                 };
-                match runner
+                let preview = match runner
                     .generic_list(
                         effective_account.as_deref(),
                         &g.target,
@@ -856,7 +1079,8 @@ impl Shared {
                         message: err.to_string(),
                         account_required: false,
                     },
-                }
+                };
+                (effective_account, preview)
             }
         }
     }
@@ -866,14 +1090,13 @@ impl Shared {
         self: &Arc<Self>,
         source: BulkDownloadSource,
     ) -> Result<BulkDownloadSummary, Error> {
-        let plan_id = self.bulk_downloads.next_id();
-        let cancel = CancellationToken::new();
-        lock(&self.bulk_downloads.preparing).insert(plan_id.clone(), cancel.clone());
-
+        let (plan_id, cancel) = self.bulk_downloads.start_preparing();
         let result = self
             .prepare_bulk_download_inner(&plan_id, source, &cancel)
             .await;
-        lock(&self.bulk_downloads.preparing).remove(&plan_id);
+        if result.is_err() {
+            self.bulk_downloads.abandon_preparing(&plan_id);
+        }
         result
     }
 
@@ -931,10 +1154,8 @@ impl Shared {
                             .map_err(plugin_err_to_app)?;
                         for entry in page.entries {
                             if entry.dir {
-                                let safe_seg = sanitize_rel_segment(&entry.name);
-                                if let Some(seg) = safe_seg
-                                    && visited_dirs.insert(entry.path.clone())
-                                {
+                                if visited_dirs.insert(entry.path.clone()) {
+                                    let seg = normalize_rel_segment(&entry.name, &entry.path);
                                     let child_rel = match &rel_prefix {
                                         Some(parent) => format!("{parent}/{seg}"),
                                         None => seg,
@@ -1079,7 +1300,9 @@ impl Shared {
             items,
             cancel: CancellationToken::new(),
         });
-        lock(&self.bulk_downloads.plans).insert(plan_id.to_owned(), plan);
+        if !self.bulk_downloads.finish_preparing(plan_id, plan) {
+            return Err(Error::InvalidInput("已取消统计".to_owned()));
+        }
         Ok(summary)
     }
 
@@ -1089,10 +1312,10 @@ impl Shared {
         plan_id: &str,
         folder: Option<PathBuf>,
     ) -> Result<BulkDownloadResult, Error> {
-        let Some(plan) = lock(&self.bulk_downloads.plans).get(plan_id).cloned() else {
-            return Err(Error::InvalidInput(format!(
-                "批量下载计划 {plan_id} 不存在或已取消"
-            )));
+        let plan = self.bulk_downloads.claim_for_confirm(plan_id)?;
+        let _guard = ConfirmSlotGuard {
+            shared: self.clone(),
+            plan_id: plan_id.to_owned(),
         };
         let base_folder = match folder {
             Some(f) if f.is_absolute() => f,
@@ -1122,8 +1345,8 @@ impl Shared {
             struct ResolvedChunkItem {
                 title: String,
                 url: Url,
-                headers: Vec<(String, String)>,
-                private_headers: bool,
+                persistent_headers: Vec<(String, String)>,
+                ephemeral_headers: Vec<(String, String)>,
                 folder: PathBuf,
                 expected_checksum: Option<String>,
             }
@@ -1163,15 +1386,13 @@ impl Shared {
                         })?;
                         let target_folder =
                             join_safe_subfolder(&base_folder, relative_dir.as_deref())?;
-                        let has_sensitive = resolved.headers.iter().any(|(k, _)| {
-                            k.eq_ignore_ascii_case("authorization")
-                                || k.eq_ignore_ascii_case("cookie")
-                        });
+                        let validated_headers = filter_valid_option_headers(&resolved.headers)?;
+                        // storage.resolve 返回的所有私有请求头一律只存内存 ephemeral_headers，严禁落盘明文
                         prepared_batch.push(ResolvedChunkItem {
                             title: name.clone(),
                             url,
-                            headers: resolved.headers,
-                            private_headers: has_sensitive,
+                            persistent_headers: Vec::new(),
+                            ephemeral_headers: validated_headers,
                             folder: target_folder,
                             expected_checksum: None,
                         });
@@ -1186,15 +1407,14 @@ impl Shared {
                     } => {
                         let target_folder =
                             join_safe_subfolder(&base_folder, relative_dir.as_deref())?;
-                        let has_sensitive = headers.iter().any(|(k, _)| {
-                            k.eq_ignore_ascii_case("authorization")
-                                || k.eq_ignore_ascii_case("cookie")
-                        });
+                        let validated_headers = filter_valid_option_headers(headers)?;
+                        let (persistent_headers, ephemeral_headers) =
+                            crate::browser::split_sensitive_headers(&validated_headers);
                         prepared_batch.push(ResolvedChunkItem {
                             title: title.clone(),
                             url: url.clone(),
-                            headers: headers.clone(),
-                            private_headers: has_sensitive,
+                            persistent_headers,
+                            ephemeral_headers,
                             folder: target_folder,
                             expected_checksum: expected_checksum.clone(),
                         });
@@ -1225,17 +1445,12 @@ impl Shared {
                 let mut batch_tasks = Vec::with_capacity(prepared_batch.len());
                 let mut secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
                 for entry in &prepared_batch {
-                    let stored_headers: &[(String, String)] = if entry.private_headers {
-                        &[]
-                    } else {
-                        &entry.headers
-                    };
                     let tid = store::insert_pending_with_batch(
                         &tx,
                         &NewPending {
                             title: &entry.title,
                             url: &entry.url,
-                            headers: stored_headers,
+                            headers: &entry.persistent_headers,
                             folder: &entry.folder,
                             auto_categorize: false,
                             source_page: None,
@@ -1246,9 +1461,9 @@ impl Shared {
                         None,
                         now,
                     )?;
-                    if entry.private_headers {
+                    if !entry.ephemeral_headers.is_empty() {
                         store::mark_private(&tx, tid)?;
-                        secrets.push((tid, entry.headers.clone()));
+                        secrets.push((tid, entry.ephemeral_headers.clone()));
                     }
                     if let Some(sum) = &entry.expected_checksum {
                         store::set_expected_checksum(&tx, tid, Some(sum))?;
@@ -1271,7 +1486,6 @@ impl Shared {
             all_task_ids.extend(created_tasks.into_iter().map(|t| t.id));
         }
 
-        lock(&self.bulk_downloads.plans).remove(plan_id);
         Ok(BulkDownloadResult {
             plan_id: plan_id.to_owned(),
             enqueued_count: all_task_ids.len(),
@@ -1360,19 +1574,34 @@ where
     Ok((page_title, collected, truncated))
 }
 
-fn sanitize_rel_segment(name: &str) -> Option<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains(':')
-        || trimmed.chars().any(char::is_control)
-    {
-        return None;
+/// 对插件返回的附加 HTTP 请求头执行逐项安全校验，拒绝 `Host`/`Content-Length` 等受禁头。
+fn filter_valid_option_headers(
+    headers: &[(String, String)],
+) -> Result<Vec<(String, String)>, Error> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        hs_m3u8_core::check_option_header(name, value).map_err(Error::InvalidInput)?;
+        out.push((name.clone(), value.clone()));
     }
-    Some(trimmed.to_owned())
+    Ok(out)
+}
+
+/// 将存储目录段规整为与 [`validate_relative_subfolder`] 完全兼容的安全单段名（保留含 `:` 等常见标题并替换非法字符，绝不静默丢弃子树）。
+fn normalize_rel_segment(name: &str, full_path: &str) -> String {
+    let replaced = name
+        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+        .trim()
+        .to_owned();
+    let candidate = crate::naming::clean_title(&replaced);
+    if !candidate.is_empty() && validate_relative_subfolder(&candidate).is_ok() {
+        return candidate;
+    }
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(full_path.as_bytes());
+    format!(
+        "dir-{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
 }
 
 fn join_safe_subfolder(base: &Path, relative_dir: Option<&str>) -> Result<PathBuf, Error> {

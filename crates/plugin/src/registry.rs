@@ -849,36 +849,43 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                     }
                 };
 
-                // 解析协议 3 的 provides 声明（未来未知契约/版本仅标记本候选不兼容，不拒载整份索引）
+                // 解析协议 3 的 provides 声明（未来未知契约/版本仅标记本候选不兼容，不拒载整份索引；
+                // 但对当前宿主声称兼容的版本，畸形 provides 结构必须作为索引格式错误拒绝）
                 let (provides, provides_unsupported) = match rel.provides {
                     None => (None, None),
-                    Some(raw_val) => {
-                        let precheck = extract_raw_provides_compat(&raw_val, host);
-                        match precheck {
-                            Err(reason) => (None, Some(reason)),
-                            Ok(()) => match serde_json::from_value::<ProvidesSpec>(raw_val) {
-                                Ok(spec) => match spec.validate() {
-                                    Ok(()) => (Some(spec), None),
-                                    Err(err) if candidate_known => {
-                                        return Err(at(ManifestError(format!(
-                                            "渠道 {channel} 版本 {} 的 provides 不合法：{}",
-                                            rel.version, err.0
-                                        ))));
-                                    }
-                                    Err(err) => (None, Some(format!("契约声明不兼容：{}", err.0))),
-                                },
-                                Err(err) => {
-                                    if candidate_known {
-                                        return Err(at(ManifestError(format!(
-                                            "渠道 {channel} 版本 {} 的 provides 解析失败：{err}",
-                                            rel.version
-                                        ))));
-                                    }
-                                    (None, Some(format!("契约声明不兼容：{err}")))
-                                }
-                            },
+                    Some(raw_val) => match extract_raw_provides_compat(&raw_val, host) {
+                        Err(ProvidesCompatError::Format(reason)) => {
+                            if candidate_known {
+                                return Err(at(ManifestError(format!(
+                                    "渠道 {channel} 版本 {} 的 provides 格式不合法：{reason}",
+                                    rel.version
+                                ))));
+                            }
+                            (None, Some(format!("契约声明不兼容：{reason}")))
                         }
-                    }
+                        Err(ProvidesCompatError::Incompatible(reason)) => (None, Some(reason)),
+                        Ok(()) => match serde_json::from_value::<ProvidesSpec>(raw_val) {
+                            Ok(spec) => match spec.validate() {
+                                Ok(()) => (Some(spec), None),
+                                Err(err) if candidate_known => {
+                                    return Err(at(ManifestError(format!(
+                                        "渠道 {channel} 版本 {} 的 provides 不合法：{}",
+                                        rel.version, err.0
+                                    ))));
+                                }
+                                Err(err) => (None, Some(format!("契约声明不兼容：{}", err.0))),
+                            },
+                            Err(err) => {
+                                if candidate_known {
+                                    return Err(at(ManifestError(format!(
+                                        "渠道 {channel} 版本 {} 的 provides 解析失败：{err}",
+                                        rel.version
+                                    ))));
+                                }
+                                (None, Some(format!("契约声明不兼容：{err}")))
+                            }
+                        },
+                    },
                 };
 
                 let mut claims = claims;
@@ -1038,28 +1045,46 @@ fn parse_permission(raw: &str) -> Option<Permission> {
     Permission::parse_known(raw)
 }
 
-fn extract_raw_provides_compat(value: &serde_json::Value, host: &HostCompat) -> Result<(), String> {
+enum ProvidesCompatError {
+    Format(String),
+    Incompatible(String),
+}
+
+fn extract_raw_provides_compat(
+    value: &serde_json::Value,
+    host: &HostCompat,
+) -> Result<(), ProvidesCompatError> {
     let Some(obj) = value.as_object() else {
-        return Err("provides 须为 JSON 对象".to_owned());
+        return Err(ProvidesCompatError::Format(
+            "provides 须为 JSON 对象".to_owned(),
+        ));
     };
     let mut versions = BTreeMap::new();
     for (name, spec) in obj {
         let Some(spec_obj) = spec.as_object() else {
-            return Err(format!("provides.{name} 须为 JSON 对象"));
+            return Err(ProvidesCompatError::Format(format!(
+                "provides.{name} 须为 JSON 对象"
+            )));
         };
         let version = match spec_obj.get("version") {
             Some(v) => v
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|n| *n >= 1)
-                .ok_or_else(|| format!("provides.{name}.version 不合法"))?,
+                .ok_or_else(|| {
+                    ProvidesCompatError::Format(format!("provides.{name}.version 须为正整数"))
+                })?,
             None if name == "claims" => CONTRACT_VERSION_1,
-            None => return Err(format!("provides.{name} 缺少 version")),
+            None => {
+                return Err(ProvidesCompatError::Format(format!(
+                    "provides.{name} 缺少必填字段 version"
+                )));
+            }
         };
         versions.insert(name.clone(), version);
     }
     host.check_raw_contracts(&versions)
-        .map_err(|reason| reason.to_string())
+        .map_err(|reason| ProvidesCompatError::Incompatible(reason.to_string()))
 }
 
 #[cfg(test)]

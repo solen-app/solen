@@ -2919,7 +2919,9 @@ impl Shared {
                 },
             );
             // 协议 3 声明了 claims.resolve_url 时优先走新契约：返回容器引用直接中止并引导走位置/浮层，
-            // 绝不将容器链接误塞入下载队列或跌入内置网页变成「网页中未找到视频」假任务。
+            // 绝不将容器链接误塞入下载队列或跌入内置网页变成「网页中未找到视频」假任务；
+            // AccountRequired / Broken 等错误统一汇入下方原分支，保留多账号轮转与登录/损坏引导。
+            let mut v3_outcome_override: Option<Result<PluginResolved, PluginError>> = None;
             if runner.plugin().manifest.protocol >= solen_plugin::PROTOCOL_V3
                 && runner
                     .plugin()
@@ -2961,29 +2963,42 @@ impl Shared {
                     Ok(solen_plugin::ResolveUrlOutput::Download(mut items)) => {
                         if items.len() == 1 {
                             let item = items.remove(0);
-                            break (
-                                PluginResolved::Redirect(solen_plugin::Redirect {
+                            let mut validated_headers = Vec::with_capacity(item.headers.len());
+                            for (k, v) in item.headers {
+                                if hs_m3u8_core::check_option_header(&k, &v).is_ok() {
+                                    validated_headers.push((k, v));
+                                }
+                            }
+                            let (safe_headers, secret_headers) =
+                                crate::browser::split_sensitive_headers(&validated_headers);
+                            if !secret_headers.is_empty() {
+                                self.write(|tx| store::mark_private(tx, flow.id))
+                                    .map_err(|error| Stop::of(&error))?;
+                                let mut eph = lock(&self.ephemeral_headers);
+                                let entry = eph.entry(flow.id).or_default();
+                                entry.extend(secret_headers);
+                            }
+                            v3_outcome_override =
+                                Some(Ok(PluginResolved::Redirect(solen_plugin::Redirect {
                                     url: item.url,
-                                    headers: item.headers,
+                                    headers: safe_headers,
                                     expected_checksum: item.expected_checksum,
-                                }),
-                                attempt_account,
-                            );
+                                })));
+                        } else {
+                            let entries = items
+                                .into_iter()
+                                .map(|item| solen_plugin::Entry {
+                                    url: Some(item.url),
+                                    id: item.id,
+                                    title: item.title,
+                                    duration: item.duration,
+                                    size: item.size,
+                                    expected_checksum: item.expected_checksum,
+                                })
+                                .collect();
+                            v3_outcome_override = Some(Ok(PluginResolved::Entries(entries)));
                         }
-                        let entries = items
-                            .into_iter()
-                            .map(|item| solen_plugin::Entry {
-                                url: Some(item.url),
-                                id: item.id,
-                                title: item.title,
-                                duration: item.duration,
-                                size: item.size,
-                                expected_checksum: item.expected_checksum,
-                            })
-                            .collect();
-                        break (PluginResolved::Entries(entries), attempt_account);
                     }
-                    Err(PluginError::Cancelled) => return Err(Stop::Cancelled),
                     Err(PluginError::Unsupported(_))
                         if runner
                             .plugin()
@@ -2993,32 +3008,29 @@ impl Shared {
                     {
                         // 仅当插件同时声明旧 resolve 时继续回退
                     }
-                    Err(PluginError::Unsupported(_)) => {
-                        return self
-                            .in_page(flow, &task, folder, settings, not_media(), false)
-                            .await;
-                    }
                     Err(error) => {
-                        return Err(Stop::Failed(Failure::of_plugin(&error)));
+                        v3_outcome_override = Some(Err(error));
                     }
                 }
             }
-            let resolving = self
-                .resolving_with(
-                    runner,
-                    task.spec.url.clone(),
-                    &effective,
-                    flow.cancel.clone(),
-                    super::resolve::ResolveOptions {
-                        task_id: Some(task.id),
-                        account_id: attempt_account.clone(),
-                        preference: settings.web_preference,
-                        max_height: settings.max_height,
-                        route: task.proxy.clone(),
-                    },
-                )
-                .map_err(|error| Stop::of(&error))?;
-            let outcome = {
+            let outcome = if let Some(v3_res) = v3_outcome_override {
+                v3_res
+            } else {
+                let resolving = self
+                    .resolving_with(
+                        runner,
+                        task.spec.url.clone(),
+                        &effective,
+                        flow.cancel.clone(),
+                        super::resolve::ResolveOptions {
+                            task_id: Some(task.id),
+                            account_id: attempt_account.clone(),
+                            preference: settings.web_preference,
+                            max_height: settings.max_height,
+                            route: task.proxy.clone(),
+                        },
+                    )
+                    .map_err(|error| Stop::of(&error))?;
                 let Some(Ok(_permit)) = flow
                     .cancel
                     .run_until_cancelled(self.prepare_permits.acquire())

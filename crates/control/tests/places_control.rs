@@ -135,7 +135,14 @@ def storage_list(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, obje
 
 @plugin.on_storage_resolve
 def storage_resolve(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
-    return {"url": "https://cdn.example.test/a.txt"}
+    return {
+        "url": "https://cdn.example.test/a.txt",
+        "headers": {
+            "Authorization": "Bearer top-secret-token",
+            "Cookie": "sid=secret",
+            "X-Safe": "ok",
+        },
+    }
 
 
 @plugin.on_generic_list
@@ -316,6 +323,14 @@ if __name__ == "__main__":
             .await
             .unwrap();
         assert_eq!(sres["url"], "https://cdn.example.test/a.txt");
+        assert_eq!(sres["hasSensitiveHeaders"], true);
+        let serialized_sres = sres.to_string();
+        assert!(
+            !serialized_sres.contains("top-secret-token")
+                && !serialized_sres.contains("sid=secret"),
+            "控制协议严禁外泄插件鉴权敏感头：{serialized_sres}"
+        );
+        assert_eq!(sres["headers"], json!([["X-Safe", "ok"]]));
 
         let gsearch = client
             .call(

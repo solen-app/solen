@@ -1847,25 +1847,57 @@ pub fn paste_resolution(res: &solen_app::PasteResolution) -> Value {
             plugin_id,
             account_id,
             item,
-        } => json!({
-            "kind": "direct-download",
-            "url": url,
-            "pluginId": plugin_id,
-            "accountId": account_id,
-            "item": item,
-        }),
+        } => {
+            let (safe_headers, secret_headers) =
+                solen_app::browser::split_sensitive_headers(&item.headers);
+            json!({
+                "kind": "direct-download",
+                "url": url,
+                "pluginId": plugin_id,
+                "accountId": account_id,
+                "item": {
+                    "id": item.id,
+                    "title": item.title,
+                    "url": item.url,
+                    "headers": safe_headers,
+                    "hasSensitiveHeaders": !secret_headers.is_empty(),
+                    "size": item.size,
+                    "duration": item.duration,
+                    "expected_checksum": item.expected_checksum,
+                },
+            })
+        }
         solen_app::PasteResolution::DownloadBatch {
             url,
             plugin_id,
             account_id,
             items,
-        } => json!({
-            "kind": "download-batch",
-            "url": url,
-            "pluginId": plugin_id,
-            "accountId": account_id,
-            "items": items,
-        }),
+        } => {
+            let safe_items: Vec<Value> = items
+                .iter()
+                .map(|item| {
+                    let (safe_headers, secret_headers) =
+                        solen_app::browser::split_sensitive_headers(&item.headers);
+                    json!({
+                        "id": item.id,
+                        "title": item.title,
+                        "url": item.url,
+                        "headers": safe_headers,
+                        "hasSensitiveHeaders": !secret_headers.is_empty(),
+                        "size": item.size,
+                        "duration": item.duration,
+                        "expected_checksum": item.expected_checksum,
+                    })
+                })
+                .collect();
+            json!({
+                "kind": "download-batch",
+                "url": url,
+                "pluginId": plugin_id,
+                "accountId": account_id,
+                "items": safe_items,
+            })
+        }
         solen_app::PasteResolution::OpenContainer {
             url,
             plugin_id,

@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use hs_m3u8_core::{Proxy, Url};
@@ -28,6 +29,10 @@ const MAX_REDIRECTS: usize = 3;
 const MEMORY_CACHE_MAX_ENTRIES: usize = 64;
 /// 内存缓存最大总字节数（32 MiB）。
 const MEMORY_CACHE_MAX_BYTES: usize = 32 << 20;
+/// 磁盘缓存最多保留的图片条目数。
+const DISK_CACHE_MAX_ENTRIES: usize = 256;
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct CachedEntry {
@@ -145,19 +150,39 @@ impl ImageProxy {
     }
 }
 
-/// 严格校验图片 URL 仅允许 `https://`、无 userinfo、有合法主机。
+/// 严格校验图片 URL 仅允许 `https://`、无 userinfo、有合法公网主机（拦截本机/内网域名与私网 IP 字面量）。
 pub fn parse_and_validate_https_url(raw: &str) -> Result<Url, Error> {
     solen_plugin::validate_https_image_url(raw, "image.url").map_err(Error::InvalidInput)?;
     let url = Url::parse(raw).map_err(|err| Error::InvalidInput(format!("图片地址无效：{err}")))?;
-    if let Some(host) = url.host_str()
-        && let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-        && !is_public_ip(ip)
-    {
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidInput("图片 URL 缺少主机名".to_owned()))?;
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(Error::InvalidInput(format!(
+                "图片代理禁止访问私网或本机地址：{host}"
+            )));
+        }
+        return Ok(url);
+    }
+    if is_restricted_hostname(&trimmed) {
         return Err(Error::InvalidInput(format!(
-            "图片代理禁止访问私网或本机地址：{host}"
+            "图片代理禁止访问本机或内网域名：{host}"
         )));
     }
     Ok(url)
+}
+
+fn is_restricted_hostname(lower_host: &str) -> bool {
+    lower_host.is_empty()
+        || !lower_host.contains('.')
+        || lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".home.arpa")
+        || lower_host.ends_with(".localdomain")
 }
 
 /// 判断给定 IP 是否为允许图片代理访问的公网单播地址（严格拦截回环、私网、链路本地、CGNAT、ULA、多播与保留段）。
@@ -199,17 +224,26 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
+    // 0000::/8（含 IPv4-compatible ::/96 与 RFC 2765 ::ffff:0:0:0/96）
+    if (seg0 & 0xff00) == 0x0000 {
+        return false;
+    }
+    // 2001::/32 (Teredo) 与 2002::/16 (6to4) 可能封装任意私网 IPv4
+    if (seg0 == 0x2001 && segs[1] == 0x0000) || seg0 == 0x2002 {
+        return false;
+    }
     // fc00::/7 (Unique Local), fe80::/10 (Link-Local), fec0::/10 (Site-Local), 2001:db8::/32 (Documentation)
     if (seg0 & 0xfe00) == 0xfc00
         || (seg0 & 0xffc0) == 0xfe80
         || (seg0 & 0xffc0) == 0xfec0
-        || (seg0 == 0x2001 && ip.segments()[1] == 0x0db8)
+        || (seg0 == 0x2001 && segs[1] == 0x0db8)
     {
         return false;
     }
     // 64:ff9b::/96 (NAT64) 与 100::/64 (Discard) 同样禁止
-    if (seg0 == 0x0064 && ip.segments()[1] == 0xff9b) || seg0 == 0x0100 {
+    if (seg0 == 0x0064 && segs[1] == 0xff9b) || seg0 == 0x0100 {
         return false;
     }
     true
@@ -230,6 +264,8 @@ async fn read_disk_cache(dir: &Path, key: &str) -> Option<(Vec<u8>, String)> {
     let ct_path = dir.join(format!("{key}.ct"));
     let bytes = tokio::fs::read(&bin_path).await.ok()?;
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        let _ = tokio::fs::remove_file(&bin_path).await;
+        let _ = tokio::fs::remove_file(&ct_path).await;
         return None;
     }
     let ct = tokio::fs::read_to_string(&ct_path).await.ok()?;
@@ -237,25 +273,73 @@ async fn read_disk_cache(dir: &Path, key: &str) -> Option<(Vec<u8>, String)> {
     if ct.is_empty() {
         return None;
     }
-    Some((bytes, ct))
+    match detect_safe_image_type(Some(&ct), &bytes) {
+        Ok(verified_ct) => Some((bytes, verified_ct)),
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&bin_path).await;
+            let _ = tokio::fs::remove_file(&ct_path).await;
+            None
+        }
+    }
 }
 
 async fn write_disk_cache(dir: &Path, key: &str, bytes: &[u8], content_type: &str) {
     if tokio::fs::create_dir_all(dir).await.is_err() {
         return;
     }
-    let bin_tmp = dir.join(format!("{key}.bin.tmp"));
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let bin_tmp = dir.join(format!("{key}.{pid}.{seq}.bin.tmp"));
     let bin_dst = dir.join(format!("{key}.bin"));
-    let ct_tmp = dir.join(format!("{key}.ct.tmp"));
+    let ct_tmp = dir.join(format!("{key}.{pid}.{seq}.ct.tmp"));
     let ct_dst = dir.join(format!("{key}.ct"));
     if tokio::fs::write(&bin_tmp, bytes).await.is_ok() {
-        let _ = tokio::fs::rename(&bin_tmp, &bin_dst).await;
+        if tokio::fs::rename(&bin_tmp, &bin_dst).await.is_err() {
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
+            return;
+        }
+    } else {
+        let _ = tokio::fs::remove_file(&bin_tmp).await;
+        return;
     }
     if tokio::fs::write(&ct_tmp, content_type.as_bytes())
         .await
         .is_ok()
     {
-        let _ = tokio::fs::rename(&ct_tmp, &ct_dst).await;
+        if tokio::fs::rename(&ct_tmp, &ct_dst).await.is_err() {
+            let _ = tokio::fs::remove_file(&ct_tmp).await;
+        }
+    } else {
+        let _ = tokio::fs::remove_file(&ct_tmp).await;
+    }
+    prune_disk_cache_if_needed(dir).await;
+}
+
+async fn prune_disk_cache_if_needed(dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let mut bins: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("bin") {
+            let modified = entry
+                .metadata()
+                .await
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            bins.push((modified, path));
+        }
+    }
+    if bins.len() <= DISK_CACHE_MAX_ENTRIES {
+        return;
+    }
+    bins.sort_by_key(|(ts, _)| *ts);
+    let remove_count = bins.len().saturating_sub(DISK_CACHE_MAX_ENTRIES);
+    for (_, bin_path) in bins.into_iter().take(remove_count) {
+        let ct_path = bin_path.with_extension("ct");
+        let _ = tokio::fs::remove_file(&bin_path).await;
+        let _ = tokio::fs::remove_file(&ct_path).await;
     }
 }
 
@@ -346,6 +430,21 @@ async fn fetch_remote_https(mut current: Url, proxy: &Proxy) -> Result<(Vec<u8>,
             .no_proxy();
 
         if let Some(p_url) = proxy_url {
+            // 代理模式下同样对目标主机执行本地 DNS 预检：一旦本机可解析且命中任意非公网 IP，立即拦截防 SSRF
+            if let Some(host) = current.host_str() {
+                let port = current.port_or_known_default().unwrap_or(443);
+                let lookup_host = host.trim_matches(['[', ']']);
+                if let Ok(addrs) = tokio::net::lookup_host((lookup_host, port)).await {
+                    for addr in addrs {
+                        if !is_public_ip(addr.ip()) {
+                            return Err(Error::InvalidInput(format!(
+                                "图片主机 {host} 解析到受限地址 {}，已阻止经代理请求",
+                                addr.ip()
+                            )));
+                        }
+                    }
+                }
+            }
             let req_proxy = reqwest::Proxy::all(p_url.as_str())
                 .map_err(|err| Error::InvalidInput(format!("图片代理配置无效：{err}")))?;
             builder = builder.proxy(req_proxy);
@@ -449,6 +548,9 @@ mod tests {
             "fe80::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
             "2001:db8::1",
             "64:ff9b::1.1.1.1",
         ] {
@@ -467,6 +569,10 @@ mod tests {
         assert!(parse_and_validate_https_url("https://user:pass@example.org/a.png").is_err());
         assert!(parse_and_validate_https_url("https://127.0.0.1/a.png").is_err());
         assert!(parse_and_validate_https_url("https://[::1]/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://localhost/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://api.localhost/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://nas.local/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://intranet/a.png").is_err());
         assert!(parse_and_validate_https_url("https://cdn.example.org/poster.jpg").is_ok());
 
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";

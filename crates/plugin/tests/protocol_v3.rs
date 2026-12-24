@@ -228,6 +228,103 @@ fn index_v2_parses_v3_provides_and_falls_back_on_old_host() {
     assert_eq!(rel_old.version, "1.0.0");
 }
 
+#[test]
+fn v3_review_regressions_toggle_crlf_and_malformed_index_provides() {
+    use solen_plugin::{GenericPage, validate_and_normalize_generic_page};
+
+    // 1. 规范 3.1 的 instances.fields 支持 "type": "toggle" 且可省略默认 value
+    let toggle_v3 = r#"{
+        "protocol": 3,
+        "min_solen_version": "0.7.12",
+        "id": "video-toggle",
+        "name": "影视切换项",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "provides": {
+            "video": {
+                "version": 1,
+                "search": true,
+                "browse": true,
+                "instances": {
+                    "import": "lines",
+                    "fields": [
+                        { "type": "text", "key": "api", "label": "接口地址", "required": true },
+                        { "type": "toggle", "key": "adult", "label": "成人内容" }
+                    ]
+                }
+            }
+        }
+    }"#;
+    let parsed = Manifest::parse_json_for_host(toggle_v3, &HostCompat::current()).unwrap();
+    let fields = &parsed
+        .provides
+        .as_ref()
+        .unwrap()
+        .video
+        .as_ref()
+        .unwrap()
+        .instances
+        .as_ref()
+        .unwrap()
+        .fields;
+    assert_eq!(fields.len(), 2);
+
+    // 2. generic.header.description 含 \r\n 与 \r 经宿主归一化为 \n 后通过校验
+    let mut page: GenericPage = serde_json::from_value(serde_json::json!({
+        "title": "说明页",
+        "header": {
+            "title": "标题",
+            "description": "第一行\r\n第二行\r第三行"
+        },
+        "view": "rows",
+        "sections": []
+    }))
+    .unwrap();
+    validate_and_normalize_generic_page(&mut page).unwrap();
+    assert_eq!(
+        page.header.unwrap().description.as_deref(),
+        Some("第一行\n第二行\n第三行")
+    );
+
+    // 3. index-v2.json 中面向当前宿主兼容版本的畸形 provides 必须返回格式错误拒载，而非静默标为不兼容
+    let malformed_doc = serde_json::json!({
+        "version": 2,
+        "repository": "solen-app/plugins",
+        "generated_at": 1000,
+        "plugins": [{
+            "id": "bad-provides",
+            "name": "畸形契约",
+            "default_channel": "stable",
+            "channels": {
+                "stable": [
+                    {
+                        "version": "1.0.0",
+                        "commit": "c1",
+                        "url": "https://github.com/solen-app/plugins/releases/download/bad-1.0.0/bad-1.0.0.zip",
+                        "size": 100,
+                        "sha256": "a".repeat(64),
+                        "updated_at": 100,
+                        "protocol": 3,
+                        "min_solen_version": "0.7.12",
+                        "ops": ["storage.roots", "storage.list", "storage.resolve"],
+                        "runtimes": ["python"],
+                        "permissions": [],
+                        "provides": {
+                            "storage": { "accounts": false }
+                        }
+                    }
+                ]
+            }
+        }]
+    });
+    assert!(
+        Index::parse_for_host(malformed_doc.to_string().as_bytes(), &HostCompat::current())
+            .is_err(),
+        "兼容版本的畸形 provides 必须返回错误，不得静默降级为不兼容"
+    );
+}
+
 #[tokio::test]
 async fn v3_real_python_process_contracts_rpc_and_conformance_succeed() {
     let root = temp_dir("real-proc");

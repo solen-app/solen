@@ -92,7 +92,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batchRules.delete` | `id` | 删除指定批量规则 |
 | `diagnostics.export` | `path?`（输出 `.zip` 的绝对路径；省略时写入默认保存目录下的 `solen-diagnostics-<UTC时间戳>.zip`） | `{ path, bytes, entries, crashLogs, failedTasks }`：脱敏后的诊断包归档摘要（绝不包含插件会话数据、原始数据库、凭据或令牌） |
 | `workspace.capabilities` | | `{ hasVideo, hasPlaces, hasSearch, showSectionSwitcher }`：顶层功能区可见性汇总（0 个插件时全为 `false`） |
-| `paste.inspect` | `text`，`pluginId?` | 统一粘贴解析结果（`kind` 为 `"plain"` \| `"drm"` \| `"ambiguous"` \| `"direct-download"` \| `"download-batch"` \| `"open-container"` \| `"legacy-plugin"`；容器结果附带首层预览数据） |
+| `paste.inspect` | `text`，`pluginId?` | 统一粘贴解析结果（`kind` 为 `"plain"` \| `"drm"` \| `"ambiguous"` \| `"direct-download"` \| `"download-batch"` \| `"open-container"` \| `"legacy-plugin"`；容器结果附带首层预览数据；下载项中的敏感鉴权头会剥离并附 `hasSensitiveHeaders` 标记） |
 | `places.sidebar` | | `{ pinned, accounts, recent }`：位置左栏三组状态（常用、按插件多账号分行展开的账户、7 天自动清理的最近打开） |
 | `places.pin` | `pluginId`，`accountId?`，`targetKind`（`"storage"` \| `"generic"`），`root?`，`pathOrTarget`，`title`，`subtitle?`，`iconKind?` | `{ place }`：新增或更新一条「常用」固定位置 |
 | `places.unpin` | `id` | 取消固定指定编号的「常用」位置 |
@@ -100,7 +100,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `places.pinRecent` | `id` | `{ place }`：将指定「最近打开」条目一键固定至「常用」 |
 | `places.storageRoots` | `pluginId`，`accountId?` | `{ roots }`：调用协议第 3 版 `storage.roots` |
 | `places.storageList` | `pluginId`，`accountId?`，`root`，`path`，`cursor?` | `{ entries, next }`：调用协议第 3 版 `storage.list` |
-| `places.storageResolve` | `pluginId`，`accountId?`，`root`，`path` | `{ url, headers }`：调用协议第 3 版 `storage.resolve` |
+| `places.storageResolve` | `pluginId`，`accountId?`，`root`，`path` | `{ url, headers, hasSensitiveHeaders }`：调用协议第 3 版 `storage.resolve`（已剥离敏感鉴权头，仅保留非敏感头与是否含敏感头标记） |
 | `places.genericList` | `pluginId`，`accountId?`，`target`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.list` |
 | `places.genericSearch` | `pluginId`，`accountId?`，`q`，`filters?`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.search` |
 | `places.bulkPrepare` | `source`（`kind`: `"storage-folder"` \| `"generic-target"` \| `"generic-search"` 及对应定位参数） | `{ plan }`：阶段一游标统计结果（`planId`、`sourceTitle`、`fileCount`、`totalBytes`、`hasUnknownSizes`、`truncatedByLimit`），确认前不写任务库 |

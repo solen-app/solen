@@ -8484,6 +8484,13 @@ mod tests {
                 [],
             )
             .unwrap();
+            tx.execute(
+                "INSERT INTO plugin_account (plugin, account_id, name, is_default, state, logged_in_at)
+                 VALUES ('drive-p', 'acct-a', 'A', 1, 'active', 100),
+                        ('drive-p', 'acct-b', 'B', 0, 'active', 101)",
+                [],
+            )
+            .unwrap();
             tx.pragma_update(None, "user_version", 37).unwrap();
             tx.commit().unwrap();
         }
@@ -8586,7 +8593,7 @@ mod tests {
         assert_eq!(r_refreshed.title, "新仓库（已刷新）");
         assert_eq!(r_refreshed.opened_at, now_after_8_days + 60);
 
-        // 一键固定最近打开至常用
+        // 一键固定最近打开至常用（公开位置 account_id IS NULL，受外键 MATCH SIMPLE 放行）
         let promoted =
             crate::places_store::pin_recent_place(&tx, r_refreshed.id, now_after_8_days + 120)
                 .unwrap();
@@ -8596,7 +8603,21 @@ mod tests {
             3
         );
 
-        // 卸载插件（删除 plugin 行）外键级联清理全部 pinned_place 与 recent_place
+        // 退出登录 acct-a 时，外键级联自动清除 acct-a 专属固定位置，保留 acct-b 与公开固定位置
+        tx.execute(
+            "DELETE FROM plugin_account WHERE plugin = 'drive-p' AND account_id = 'acct-a'",
+            [],
+        )
+        .unwrap();
+        let after_logout = crate::places_store::list_pinned_places(&tx).unwrap();
+        assert_eq!(after_logout.len(), 2);
+        assert!(
+            after_logout
+                .iter()
+                .all(|p| p.account_id.as_deref() != Some("acct-a"))
+        );
+
+        // 卸载插件（删除 plugin 行）外键级联清理全部剩余 pinned_place 与 recent_place
         tx.execute("DELETE FROM plugin WHERE id = 'drive-p'", [])
             .unwrap();
         assert!(

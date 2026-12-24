@@ -334,13 +334,64 @@ pub enum InstanceImportMode {
     Json,
 }
 
-/// 多实例站点配置表单（复用 `UiField`）。
+/// 多实例站点配置表单（复用 `UiField`，并兼容契约 3.1 节的 `"type": "toggle"` 与省略默认 `value` 写法）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstancesSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<InstanceImportMode>,
+    #[serde(deserialize_with = "deserialize_instance_fields")]
     pub fields: Vec<UiField>,
+}
+
+fn deserialize_instance_fields<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<UiField>, D::Error> {
+    let raw_items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw_items.len());
+    for mut item in raw_items {
+        if let Some(obj) = item.as_object_mut() {
+            let field_type = obj
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            match field_type.as_deref() {
+                Some("toggle") => {
+                    obj.insert(
+                        "type".to_owned(),
+                        serde_json::Value::String("bool".to_owned()),
+                    );
+                    obj.entry("value".to_owned())
+                        .or_insert(serde_json::Value::Bool(false));
+                }
+                Some("bool") => {
+                    obj.entry("value".to_owned())
+                        .or_insert(serde_json::Value::Bool(false));
+                }
+                Some("text") => {
+                    obj.entry("value".to_owned())
+                        .or_insert_with(|| serde_json::Value::String(String::new()));
+                }
+                Some("enum") => {
+                    if !obj.contains_key("value")
+                        && let Some(first_val) = obj
+                            .get("options")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|opts| opts.first())
+                            .and_then(|opt| opt.get("value"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    {
+                        obj.insert("value".to_owned(), serde_json::Value::String(first_val));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let field: UiField = serde_json::from_value(item).map_err(serde::de::Error::custom)?;
+        out.push(field);
+    }
+    Ok(out)
 }
 
 /// `provides.video`：影视契约声明（清单与类型于 `v0.7.12` 冻结，运行期功能区于 `v0.9.0` 开放）。
@@ -1441,12 +1492,15 @@ pub fn validate_and_normalize_generic_page(page: &mut GenericPage) -> Result<(),
             return Err(format!("page.filters 中 id 重复：{}", filter.id));
         }
     }
-    if let Some(header) = &page.header {
+    if let Some(header) = &mut page.header {
         validate_single_line(&header.title, "page.header.title", 256)?;
         if let Some(sub) = &header.subtitle {
             validate_single_line(sub, "page.header.subtitle", 256)?;
         }
-        if let Some(desc) = &header.description {
+        if let Some(desc) = &mut header.description {
+            if desc.contains('\r') {
+                *desc = desc.replace("\r\n", "\n").replace('\r', "\n");
+            }
             validate_multiline(
                 desc,
                 "page.header.description",

@@ -173,6 +173,8 @@ def logout(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
 @plugin.on_resolve_url
 def resolve_url(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
     url = str(req.get("url") or "")
+    if "/folder-beta" in url:
+        return open_storage("drive-root", "/album", account="beta")
     if "/folder" in url:
         return open_storage("drive-root", "/album")
     if "/single" in url:
@@ -196,6 +198,7 @@ def storage_list(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, objec
                 "entries": [
                     {{"name": "two.bin", "path": "/album/two.bin", "dir": False, "size": 20}},
                     {{"name": "sub", "path": "/album/sub", "dir": True}},
+                    {{"name": "Season 1: Pilot", "path": "/album/Season 1: Pilot", "dir": True}},
                 ]
             }}
         return {{
@@ -210,6 +213,12 @@ def storage_list(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, objec
                 {{"name": "deep.bin", "path": "/album/sub/deep.bin", "dir": False, "size": 30}},
             ]
         }}
+    if path == "/album/Season 1: Pilot":
+        return {{
+            "entries": [
+                {{"name": "ep01.bin", "path": "/album/Season 1: Pilot/ep01.bin", "dir": False, "size": 15}},
+            ]
+        }}
     return {{"entries": []}}
 
 
@@ -219,7 +228,11 @@ def storage_resolve(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, ob
     name = path.rsplit("/", 1)[-1]
     return {{
         "url": f"{{HTTP_BASE}}/files/{{name}}",
-        "headers": {{"X-Plugin": "v3-storage"}},
+        "headers": {{
+            "X-Plugin": "v3-storage",
+            "Authorization": "Bearer secret-storage-token",
+            "X-Api-Key": "secret-storage-key",
+        }},
     }}
 
 
@@ -322,25 +335,36 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
     let downloads = dir.join("downloads");
     std::fs::create_dir_all(&downloads).unwrap();
 
-    // 启动本地 HTTP 文件服务器
+    // 启动本地 HTTP 文件服务器（同时核验 storage.resolve 返回的敏感头经内存 ephemeral_headers 送达）
     let served_count = Arc::new(AtomicUsize::new(0));
+    let auth_header_seen = Arc::new(AtomicUsize::new(0));
     let served_clone = served_count.clone();
+    let auth_clone = auth_header_seen.clone();
     let http_base = rt.block_on(async move {
         let app = Router::new().route(
             "/files/{name}",
-            get(move |AxumPath(name): AxumPath<String>| {
-                let served = served_clone.clone();
-                async move {
-                    served.fetch_add(1, Ordering::Relaxed);
-                    let len = match name.as_str() {
-                        "one.bin" => 10,
-                        "two.bin" => 20,
-                        "deep.bin" => 30,
-                        _ => 8,
-                    };
-                    vec![b'x'; len]
-                }
-            }),
+            get(
+                move |AxumPath(name): AxumPath<String>, headers: axum::http::HeaderMap| {
+                    let served = served_clone.clone();
+                    let auth = auth_clone.clone();
+                    async move {
+                        served.fetch_add(1, Ordering::Relaxed);
+                        if headers.get("authorization").and_then(|v| v.to_str().ok())
+                            == Some("Bearer secret-storage-token")
+                        {
+                            auth.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let len = match name.as_str() {
+                            "one.bin" => 10,
+                            "two.bin" => 20,
+                            "deep.bin" => 30,
+                            "ep01.bin" => 15,
+                            _ => 8,
+                        };
+                        vec![b'x'; len]
+                    }
+                },
+            ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -530,6 +554,26 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
         other => panic!("应返回 OpenContainer(Storage)，实际：{other:?}"),
     }
 
+    // 容器引用显式指定 account="beta" 时，PasteResolution::OpenContainer.account_id 必须回填生效账号
+    let container_beta = rt.block_on(async {
+        service
+            .inspect_paste("https://drive.example.test/folder-beta", None)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    match container_beta {
+        PasteResolution::OpenContainer {
+            account_id,
+            container: ContainerRef::Storage(s),
+            ..
+        } => {
+            assert_eq!(account_id.as_deref(), Some("beta"));
+            assert_eq!(s.account.as_deref(), Some("beta"));
+        }
+        other => panic!("应返回带 beta 账号的 OpenContainer，实际：{other:?}"),
+    }
+
     let direct = rt.block_on(async {
         service
             .inspect_paste("https://drive.example.test/single", None)
@@ -615,8 +659,8 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
             .unwrap()
             .unwrap()
     });
-    assert_eq!(summary.file_count, 3);
-    assert_eq!(summary.total_bytes, 60);
+    assert_eq!(summary.file_count, 4);
+    assert_eq!(summary.total_bytes, 75);
     assert!(!summary.has_unknown_sizes);
     assert_eq!(
         service.tasks().unwrap().len(),
@@ -635,7 +679,7 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
     assert!(after_cancel.is_err());
     assert_eq!(service.tasks().unwrap().len(), 0);
 
-    // 重新统计并确认入队：保留子目录 sub 层级并全部下载完成
+    // 重新统计并并发双确认同一 plan_id：仅一次成功，另一次被拒，零重复入队，且敏感头不落库
     let summary2 = rt.block_on(async {
         service
             .prepare_bulk_download(BulkDownloadSource::StorageFolder {
@@ -648,22 +692,29 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
             .unwrap()
             .unwrap()
     });
-    let confirmed = rt.block_on(async {
-        service
-            .confirm_bulk_download(&summary2.plan_id, Some(downloads.clone()))
-            .await
-            .unwrap()
-            .unwrap()
+    let (res_a, res_b) = rt.block_on(async {
+        let h1 = service.confirm_bulk_download(&summary2.plan_id, Some(downloads.clone()));
+        let h2 = service.confirm_bulk_download(&summary2.plan_id, Some(downloads.clone()));
+        let (r1, r2) = tokio::join!(h1, h2);
+        (r1.unwrap(), r2.unwrap())
     });
-    assert_eq!(confirmed.enqueued_count, 3);
+    let (confirmed, rejected) = match (res_a, res_b) {
+        (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+        other => panic!("同一 plan_id 并发双确认必须恰好一胜一负，实际：{other:?}"),
+    };
+    assert!(
+        rejected.to_string().contains("找不到") || rejected.to_string().contains("确认"),
+        "第二次并发确认应返回明确错误：{rejected}"
+    );
+    assert_eq!(confirmed.enqueued_count, 4);
     assert!(!confirmed.cancelled);
 
-    // 等待全部 3 个文件下载完成并核对子目录层级
+    // 等待全部 4 个文件下载完成并核对子目录层级（含带冒号目录规整）与敏感头脱敏落盘
     rt.block_on(async {
         loop {
             let tasks = service.tasks().unwrap();
             let done_count = tasks.iter().filter(|t| t.status == Status::Done).count();
-            if done_count == 3 {
+            if done_count == 4 {
                 break;
             }
             for t in &tasks {
@@ -679,6 +730,131 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
     assert!(downloads.join("one.bin").is_file());
     assert!(downloads.join("two.bin").is_file());
     assert!(downloads.join("sub").join("deep.bin").is_file());
+    assert!(
+        downloads.join("Season 1_ Pilot").join("ep01.bin").is_file(),
+        "含冒号的目录段应被安全规整而不是静默跳过"
+    );
+
+    // 验证敏感鉴权头经内存 ephemeral_headers 送达下载请求，且绝不落盘到持久化任务头中
+    let persisted = service.tasks().unwrap();
+    assert_eq!(persisted.len(), 4);
+    for t in &persisted {
+        assert!(
+            t.spec.headers.is_empty(),
+            "storage.resolve 的请求头应仅存于内存 ephemeral_headers，不落库：{:?}",
+            t.spec.headers
+        );
+    }
+    assert!(
+        auth_header_seen.load(Ordering::Relaxed) >= 4,
+        "内存 ephemeral_headers 应将 storage.resolve 的敏感头送达全部 4 个下载请求"
+    );
+
+    // 8. 精确主机 DRM 规则不被 any_host 绕过 + ask: true 动态认领过滤
+    let drm_ask_dir = dir.join("pkg-drm-ask");
+    std::fs::create_dir_all(&drm_ask_dir).unwrap();
+    std::fs::write(
+        drm_ask_dir.join("plugin.json"),
+        r#"{
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "drm-and-ask",
+            "name": "DRM与动态认领测试",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["claim", "resolve"],
+            "runtimes": ["python"],
+            "permissions": ["any-host"],
+            "claims": [
+                { "hosts": ["drm.example.test"], "refuse": "drm" },
+                { "any_host": true, "pattern": "^https?://", "ask": true }
+            ]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        drm_ask_dir.join("main.py"),
+        r#"from collections.abc import Mapping
+from pathlib import Path
+from solen_plugin import Context, Plugin
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+
+@plugin.on("claim")
+def on_claim(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    url = str(req.get("url") or "")
+    return {"claim": "claim" if "accepted-by-ask" in url else "none"}
+
+
+@plugin.on("resolve")
+def on_resolve(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+    return {"entries": []}
+
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+    service
+        .install_plugin(
+            "drm-and-ask",
+            InstallFrom::Local(drm_ask_dir),
+            Accept {
+                permissions: vec![solen_app::plugin::Permission::AnyHost],
+                sites: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "drm-and-ask");
+
+    // 精确主机 DRM 必须优先于 any_host 且保留 plugin_id
+    let drm_res = rt.block_on(async {
+        service
+            .inspect_paste("https://drm.example.test/watch/1", None)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(
+        drm_res,
+        PasteResolution::Drm {
+            url: "https://drm.example.test/watch/1".to_owned(),
+            plugin_id: "drm-and-ask".to_owned(),
+        }
+    );
+
+    // ask: true 拒绝的链接应过滤后退回 PlainUrl
+    let ask_rejected = rt.block_on(async {
+        service
+            .inspect_paste("https://random.example.test/no-match", None)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(
+        ask_rejected,
+        PasteResolution::PlainUrl {
+            url: "https://random.example.test/no-match".to_owned(),
+        }
+    );
+
+    // ask: true 接受的链接应交由对应插件（协议 2 为 LegacyPlugin）
+    let ask_accepted = rt.block_on(async {
+        service
+            .inspect_paste("https://random.example.test/accepted-by-ask", None)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(
+        ask_accepted,
+        PasteResolution::LegacyPlugin {
+            url: "https://random.example.test/accepted-by-ask".to_owned(),
+            plugin_id: "drm-and-ask".to_owned(),
+        }
+    );
 
     let roots = rt.block_on(async {
         service

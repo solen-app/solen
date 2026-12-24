@@ -831,7 +831,16 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
         ),
         Call::StorageResolve(req) => later(
             handle.storage_resolve(&req.plugin_id, req.account_id, req.root, req.path),
-            |out| json!({ "url": out.url, "headers": out.headers }),
+            |out| {
+                // 控制协议严禁外泄插件账号私有鉴权头（Cookie / Authorization / Token 等）
+                let (safe_headers, secret_headers) =
+                    solen_app::browser::split_sensitive_headers(&out.headers);
+                json!({
+                    "url": out.url,
+                    "headers": safe_headers,
+                    "hasSensitiveHeaders": !secret_headers.is_empty(),
+                })
+            },
         ),
         Call::GenericList(req) => later(
             handle.generic_list(&req.plugin_id, req.account_id, req.target, req.cursor),
