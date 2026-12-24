@@ -239,7 +239,7 @@ impl BulkDownloadRegistry {
     }
 }
 
-/// RAII 守卫：保证阶段二无论成功、取消、报错或 panic 均移除 `Confirming` 槽位。
+/// RAII 守卫：保证阶段一无论报错、`abort()` 还是 panic 均清理未转正的 `Preparing` 槽位。
 struct PreparingSlotGuard {
     shared: Arc<Shared>,
     plan_id: String,
@@ -251,6 +251,7 @@ impl Drop for PreparingSlotGuard {
     }
 }
 
+/// RAII 守卫：保证阶段二无论成功、取消、报错或 panic 均移除 `Confirming` 槽位。
 struct ConfirmSlotGuard {
     shared: Arc<Shared>,
     plan_id: String,

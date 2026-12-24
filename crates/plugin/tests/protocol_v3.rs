@@ -1,7 +1,7 @@
 //! 插件协议第 3 版（`protocol: 3` + `provides`）契约协商、真实子进程 RPC 调度与 `conformance` 集成测试。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,18 +14,34 @@ use solen_plugin::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-fn find_python() -> PathBuf {
-    for name in ["python3", "python"] {
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
+fn workspace_root() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("SOLEN_TEST_WORKSPACE") {
+        return PathBuf::from(override_dir);
     }
-    PathBuf::from("python3")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn find_python() -> PathBuf {
+    if let Some(override_py) = std::env::var_os("SOLEN_TEST_PYTHON") {
+        let p = PathBuf::from(override_py);
+        assert!(p.is_file(), "SOLEN_TEST_PYTHON 不存在：{}", p.display());
+        return p;
+    }
+    let venv = workspace_root().join(".venv");
+    let candidate = if cfg!(windows) {
+        venv.join("Scripts/python.exe")
+    } else {
+        venv.join("bin/python")
+    };
+    assert!(
+        candidate.is_file(),
+        "缺少 {}，请先运行 uv sync",
+        candidate.display()
+    );
+    candidate
 }
 
 fn temp_dir(label: &str) -> PathBuf {
