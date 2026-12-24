@@ -497,7 +497,9 @@ impl Shell {
             DiscAt::Aside => layout.height - BOTTOM - ASIDE_BELOW,
             DiscAt::Stage { .. } => center.1 + reach + below_disc_gap,
         };
-        let show_stream_split = can_stream_in_progress(row)
+        let show_stream_split = (can_stream_in_progress(row)
+            || (matches!(row.task.status, Status::Running | Status::Paused)
+                && self.player.read(cx).is_playing(row.task.id)))
             && !editing
             && !choosing_stream
             && !acts
@@ -2815,9 +2817,13 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
 }
 
 /// 当前未完成（下载中 / 暂停中）的任务是否支持底栏直达「边下边播」。
+/// HLS / 直播任务须已落盘至少 1 个分片后再展示，避免 0 B 阶段出现无效操作按钮。
 fn can_stream_in_progress(row: &Row) -> bool {
     match &row.task.spec.kind {
-        solen_app::Kind::Hls(_) => matches!(row.task.status, Status::Running | Status::Paused),
+        solen_app::Kind::Hls(_) => {
+            matches!(row.task.status, Status::Running | Status::Paused)
+                && crate::tasks::Amount::of(row).is_some_and(|amount| amount.done > 0)
+        }
         solen_app::Kind::Torrent(_) => row.task.status == Status::Running,
         solen_app::Kind::File(file) => {
             matches!(row.task.status, Status::Running | Status::Paused)

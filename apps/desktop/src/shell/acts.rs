@@ -775,7 +775,12 @@ impl Shell {
                 .into(),
             ),
             Action::Stop => {
-                detail = recorded();
+                let has_segments = Amount::of(row).is_some_and(|amount| amount.done > 0);
+                detail = if has_segments {
+                    recorded()
+                } else {
+                    Some(tr!("尚未录到分片", "尚未錄到分片", "No segments yet").to_owned())
+                };
                 (
                     "stop",
                     tr!("停止并写出", "停止並輸出", "Stop and save").into(),
@@ -830,10 +835,13 @@ impl Shell {
             || (action == Action::Discard
                 && !confirming
                 && row.task.status != Status::DiscardUnfinished);
+        let stop_disabled =
+            action == Action::Stop && Amount::of(row).is_none_or(|amount| amount.done == 0);
         let button = Button::new(key, label, kind)
             .when(rank == Rank::Primary, |button| button.size(Size::Large))
             .when_some(detail, |button, detail| button.detail(detail))
             .when(action == Action::Stop, |button| button.fill(theme::live()))
+            .disabled(stop_disabled)
             .when(destructive && kind == Kind::Text, |button| {
                 button.text_color(theme::alpha(theme::danger(), 0.88))
             });

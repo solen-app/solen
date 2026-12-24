@@ -3311,6 +3311,30 @@ pub fn replace_media_source(
     Ok(())
 }
 
+/// 换掉 HLS 任务的下载地址、请求头，并在提供 `preference` 时同步更新选轨偏好（仅在尚未落盘分片时更新）。
+pub fn replace_hls_source_and_preference(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    url: &Url,
+    headers: &[(String, String)],
+    preference: Option<&StoredPreference>,
+) -> Result<(), Error> {
+    let changed = match preference {
+        Some(pref) => tx.execute(
+            "UPDATE task SET url = ?2, headers = ?3, preference = ?4 WHERE id = ?1 AND kind = 'hls'",
+            params![id.0, url.as_str(), to_json(&headers), to_json(&pref)],
+        )?,
+        None => tx.execute(
+            "UPDATE task SET url = ?2, headers = ?3 WHERE id = ?1 AND kind = 'hls'",
+            params![id.0, url.as_str(), to_json(&headers)],
+        )?,
+    };
+    if changed == 0 {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
 /// 记下 HLS 点播的总片数；没有这个 HLS 任务时报 [`Error::NotFound`]。
 pub fn set_total(tx: &Transaction<'_>, id: TaskId, total: usize) -> Result<(), Error> {
     let total = i64::try_from(total).expect("分片数远小于 i64 的上限");

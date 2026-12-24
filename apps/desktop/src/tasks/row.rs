@@ -408,7 +408,20 @@ impl Amount {
             duration: p.duration,
         };
         if row.task.status == Status::Running {
-            return row.progress.as_ref().map(from_progress);
+            if let Some(progress) = row.progress.as_ref() {
+                return Some(from_progress(progress));
+            }
+            if !row.task.write_only
+                && let Disk::Read(Some(Saved::Hls(saved))) = &row.disk
+            {
+                return Some(Amount {
+                    done: saved.segments,
+                    total: row.task.total.unwrap_or(0),
+                    bytes: saved.bytes,
+                    duration: saved.duration,
+                });
+            }
+            return None;
         }
         match &row.disk {
             Disk::Read(Some(Saved::Hls(saved))) => Some(Amount {

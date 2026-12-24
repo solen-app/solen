@@ -89,6 +89,60 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 plugin: None,
             }),
         ),
+        Status::Failed(failure) if solen_app::live_offline_state(failure).is_some() => {
+            let offline = solen_app::live_offline_state(failure).expect("已由分支守卫确认");
+            let has_recorded = Amount::of(row).is_some_and(|amount| amount.done > 0);
+            let (short, reason, advice) = match offline {
+                solen_app::LiveOfflineState::Upcoming => (
+                    tr!("尚未开播", "尚未開播", "Upcoming"),
+                    tr!("这场直播尚未开始", "這場直播尚未開始", "This live stream has not started yet"),
+                    tr!(
+                        "开播后点击「重试」即可开始录制",
+                        "開播後點擊「重試」即可開始錄製",
+                        "Click Retry once the live stream starts."
+                    ),
+                ),
+                solen_app::LiveOfflineState::Offline => (
+                    tr!("未开播", "未開播", "Offline"),
+                    tr!(
+                        "主播当前未开播或直播已结束",
+                        "主播目前未開播或直播已結束",
+                        "The channel is offline or the live stream has ended"
+                    ),
+                    if has_recorded {
+                        tr!(
+                            "可以写出已录的内容，或在开播后点击「重试」重新获取直播流",
+                            "可以輸出已錄的內容，或在開播後點擊「重試」重新取得直播串流",
+                            "Save the recording so far, or retry once the channel goes live again."
+                        )
+                    } else {
+                        tr!(
+                            "开播后点击「重试」即可开始录制",
+                            "開播後點擊「重試」即可開始錄製",
+                            "Click Retry once the channel goes live."
+                        )
+                    },
+                ),
+            };
+            (
+                Readout {
+                    state: state(tr!("未开播", "未開播", "Offline")).into(),
+                    tone: theme::ink_2(),
+                    big: Big::Phrase(short.to_owned()),
+                    line,
+                },
+                Mode::Failed {
+                    progress: kept.share.filter(|share| *share > 0.),
+                },
+                Step::Stopped,
+                Some(Trouble {
+                    reason,
+                    advice: advice.to_owned(),
+                    warning: None,
+                    plugin: None,
+                }),
+            )
+        }
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
             let line = if line.is_empty() && failure.kind == FailureKind::WebCookiesDenied {
@@ -272,6 +326,15 @@ fn trouble(
             "重試時會開啟網頁供登入；也可以把 Cookie 加入請求標頭，或在外掛設定中選擇已登入的瀏覽器",
             "Retry to open the sign-in page. You can also add a Cookie header or select a signed-in browser in plugin settings."
         )),
+        (Kind::Hls(hls), FailureKind::NothingToWrite)
+            if hls.live && row.task.spec.openable_source_page().is_some() =>
+        {
+            Some(tr!(
+                "尚未录到可合并的分片；点击「重试」将重新从来源页获取最新直播地址",
+                "尚未錄到可合併的分片；點擊「重試」將重新從來源頁取得最新直播位址",
+                "No mergeable segments were recorded yet. Retry to fetch a fresh live stream URL from the source page."
+            ))
+        }
         _ => text.advice,
     };
     let macos_cookies_denied =

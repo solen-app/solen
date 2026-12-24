@@ -81,7 +81,9 @@ pub use diagnostics::{
     default_diagnostics_filename, is_excluded_path,
 };
 pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
-pub use failure::{Failure, FailureKind, is_expired_download, maybe_a_page};
+pub use failure::{
+    Failure, FailureKind, LiveOfflineState, is_expired_download, live_offline_state, maybe_a_page,
+};
 pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
