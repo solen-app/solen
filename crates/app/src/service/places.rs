@@ -444,12 +444,21 @@ impl Handle {
         self.shared.bulk_downloads.cancel(plan_id)
     }
 
-    /// 通过宿主受控代理加载契约 HTTPS 图片（仅允许 `https://`、无用户凭据、SSRF 防护、内存与磁盘缓存）。
-    pub fn fetch_contract_image(&self, url: &str) -> JoinHandle<Result<ProxiedImage, Error>> {
+    /// 通过宿主受控代理加载契约图片：
+    /// - `https://` 走无用户凭据、SSRF 防护的远端代理与内存/磁盘缓存；
+    /// - `cache://` 严格限定在指定 `plugin_id` 自身 `cache/` 沙箱目录内（防穿越与软链逃逸 + 光栅魔数校验）。
+    pub fn fetch_contract_image(
+        &self,
+        plugin_id: Option<String>,
+        url: &str,
+    ) -> JoinHandle<Result<ProxiedImage, Error>> {
         let shared = self.shared.clone();
         let url = url.to_owned();
-        self.runtime()
-            .spawn(async move { shared.fetch_contract_image(&url).await })
+        self.runtime().spawn(async move {
+            shared
+                .fetch_contract_image(plugin_id.as_deref(), &url)
+                .await
+        })
     }
 
     /// 将位置、通用页或粘贴解析选定的一条或多条契约下载项安全原子入队：
@@ -1686,8 +1695,22 @@ impl Shared {
 
     pub(super) async fn fetch_contract_image(
         self: &Arc<Self>,
+        plugin_id: Option<&str>,
         url: &str,
     ) -> Result<ProxiedImage, Error> {
+        if url.starts_with(solen_plugin::PLUGIN_CACHE_IMAGE_PREFIX) {
+            let pid = plugin_id.ok_or_else(|| {
+                Error::InvalidInput("读取插件本地缓存图片时必须提供所属插件编号".to_owned())
+            })?;
+            if self.plugins.runner(pid).is_none() {
+                return Err(Error::InvalidInput(format!("插件 {pid} 未启用或不存在")));
+            }
+            let cache_dir = self.plugins.home().cache_dir(pid);
+            return self
+                .image_proxy
+                .fetch_plugin_cache(pid, &cache_dir, url)
+                .await;
+        }
         let proxy = self.settings()?.proxy;
         self.image_proxy.fetch(url, &proxy).await
     }

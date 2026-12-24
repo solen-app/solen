@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement as _,
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    div, px,
+    StyledImage as _, div, px,
 };
 use solen_app::plugin::{
     AttrKey, ContractDownloadItem, GenericFilter, GenericFilterKind, GenericHeader, GenericItem,
@@ -43,6 +43,13 @@ pub enum DatasetHost {
     PlacesStage,
     /// `⌘K` 统一浮层内的首层容器预览
     CmdKPreview,
+}
+
+/// 存储源目录的展示视图模式（16:9 缩略图画廊 / 紧凑列表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageViewMode {
+    Grid,
+    List,
 }
 
 /// `storage` 文件列表排序字段。
@@ -142,6 +149,7 @@ pub enum DatasetBody {
         loading_more: bool,
         sort_field: StorageSortField,
         sort_asc: bool,
+        view_mode: StorageViewMode,
         checked_paths: BTreeSet<String>,
         last_checked: Option<String>,
     },
@@ -250,6 +258,13 @@ impl DatasetState {
         folder: StorageFolderInit,
         out: StorageListOutput,
     ) -> Self {
+        let has_media_visuals = out.entries.iter().any(|e| {
+            !e.dir
+                && (e.thumb.is_some()
+                    || e.mime
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("video/") || m.starts_with("image/")))
+        });
         Self {
             request_seq: origin.request_seq,
             plugin_id: origin.plugin_id,
@@ -274,6 +289,11 @@ impl DatasetState {
                 loading_more: false,
                 sort_field: StorageSortField::Name,
                 sort_asc: true,
+                view_mode: if has_media_visuals {
+                    StorageViewMode::Grid
+                } else {
+                    StorageViewMode::List
+                },
                 checked_paths: BTreeSet::new(),
                 last_checked: None,
             },
@@ -1161,6 +1181,7 @@ impl PlacesState {
                 loading_more,
                 sort_field,
                 sort_asc,
+                view_mode,
                 checked_paths,
                 ..
             } => self.render_storage_folder_body(
@@ -1177,6 +1198,7 @@ impl PlacesState {
                     loading_more: *loading_more,
                     sort_field: *sort_field,
                     sort_asc: *sort_asc,
+                    view_mode: *view_mode,
                     checked_paths,
                     filter_input,
                     done_names,
@@ -1519,7 +1541,79 @@ impl PlacesState {
         let done_names = view.done_names;
         let sort_field = view.sort_field;
         let sort_asc = view.sort_asc;
+        let view_mode = view.view_mode;
         let sort_arrow = if sort_asc { "↑" } else { "↓" };
+
+        let view_toggle = div()
+            .h(px(30.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::wash())
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id(SharedString::from(format!("storage-view-grid-{host:?}")))
+                    .h_full()
+                    .px(px(10.))
+                    .bg(if view_mode == StorageViewMode::Grid {
+                        theme::hover()
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(if view_mode == StorageViewMode::Grid {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if view_mode == StorageViewMode::Grid {
+                        theme::ink()
+                    } else {
+                        theme::ink_3()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_storage_view_mode(host, StorageViewMode::Grid, cx);
+                    }))
+                    .child(tr!("画廊", "畫廊", "Gallery")),
+            )
+            .child(div().w(px(1.)).h(px(14.)).bg(theme::rule()))
+            .child(
+                div()
+                    .id(SharedString::from(format!("storage-view-list-{host:?}")))
+                    .h_full()
+                    .px(px(10.))
+                    .bg(if view_mode == StorageViewMode::List {
+                        theme::hover()
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(if view_mode == StorageViewMode::List {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if view_mode == StorageViewMode::List {
+                        theme::ink()
+                    } else {
+                        theme::ink_3()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_storage_view_mode(host, StorageViewMode::List, cx);
+                    }))
+                    .child(tr!("列表", "清單", "List")),
+            );
 
         let toolbar = div()
             .flex_none()
@@ -1534,6 +1628,7 @@ impl PlacesState {
                 cx,
             ))
             .child(div().flex_1())
+            .child(view_toggle)
             .child(
                 div()
                     .id(SharedString::from(format!("storage-sort-field-{host:?}")))
@@ -1612,16 +1707,18 @@ impl PlacesState {
                     "No matching items in this folder"
                 )
             })
+        } else if view_mode == StorageViewMode::Grid {
+            self.render_storage_media_grid(&view, &sorted, &ordered_file_paths, cx)
         } else {
             let mut rows_vec: Vec<AnyElement> = Vec::with_capacity(sorted.len());
             for (idx, entry) in sorted.iter().enumerate() {
                 let checked = !entry.dir && view.checked_paths.contains(&entry.path);
                 let focused = idx == ds.focused_row;
                 let is_done = !entry.dir && done_names.contains(&entry.name);
-                let thumb_img = entry
-                    .thumb
-                    .as_deref()
-                    .and_then(|url| self.images.get_or_queue(url));
+                let thumb_img = entry.thumb.as_deref().and_then(|url| {
+                    self.images
+                        .get_or_queue_for_plugin(Some(&ds.plugin_id), url)
+                });
 
                 let icon_cell: AnyElement = if entry.thumb.is_some() {
                     render_artwork(
@@ -2066,6 +2163,408 @@ impl PlacesState {
         )
     }
 
+    /// 方向 A 媒体画廊视图：子目录横向快捷条 + 响应式 3 列/2 列 16:9 缩略图卡片网格。
+    fn render_storage_media_grid(
+        &mut self,
+        view: &StorageFolderRenderCtx<'_>,
+        sorted: &[&StorageEntry],
+        ordered_file_paths: &[String],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let host = view.host;
+        let ds = view.ds;
+        let done_names = view.done_names;
+        let cols = if view.narrow { 2usize } else { 3usize };
+
+        let dirs: Vec<(usize, &StorageEntry)> = sorted
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.dir)
+            .map(|(i, e)| (i, *e))
+            .collect();
+        let files: Vec<(usize, &StorageEntry)> = sorted
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.dir)
+            .map(|(i, e)| (i, *e))
+            .collect();
+
+        let dir_strip = (!dirs.is_empty()).then(|| {
+            let mut chips: Vec<AnyElement> = Vec::with_capacity(dirs.len());
+            for (idx, entry) in dirs {
+                let root_id = view.root.to_owned();
+                let root_name = view.root_name.to_owned();
+                let root_kind = view.root_kind;
+                let entry_path = entry.path.clone();
+                let entry_name = entry.name.clone();
+                chips.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "storage-grid-dir-{host:?}-{idx}"
+                        )))
+                        .h(px(36.))
+                        .px(px(12.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(theme::rule())
+                        .bg(theme::wash())
+                        .hover(|s| s.bg(theme::hover()).border_color(theme::outline()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate_storage_dir(
+                                host,
+                                super::StorageDirNav {
+                                    root: root_id.clone(),
+                                    root_name: root_name.clone(),
+                                    root_kind,
+                                    path: entry_path.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            Icon::new(IconName::Folder)
+                                .size(px(15.))
+                                .text_color(theme::accent()),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(220.))
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::ink())
+                                .child(entry_name),
+                        )
+                        .into_any_element(),
+                );
+            }
+            div().flex().flex_wrap().gap(px(8.)).children(chips)
+        });
+
+        let mut grid_rows: Vec<AnyElement> = Vec::new();
+        for chunk in files.chunks(cols) {
+            let mut row_cells: Vec<AnyElement> = Vec::with_capacity(cols);
+            for &(idx, entry) in chunk {
+                let checked = view.checked_paths.contains(&entry.path);
+                let is_done = done_names.contains(&entry.name);
+                let thumb_img = entry.thumb.as_deref().and_then(|url| {
+                    self.images
+                        .get_or_queue_for_plugin(Some(&ds.plugin_id), url)
+                });
+
+                let entry_path_chk = entry.path.clone();
+                let ordered_for_shift = ordered_file_paths.to_vec();
+
+                let pid = ds.plugin_id.clone();
+                let acc_id = ds.account_id.clone();
+                let root_id = view.root.to_owned();
+                let dl_path = entry.path.clone();
+                let dl_name = entry.name.clone();
+                let dl_size = entry.size;
+
+                let thumb_box = div()
+                    .relative()
+                    .w_full()
+                    .h(px(156.))
+                    .bg(theme::sunken())
+                    .overflow_hidden()
+                    .child(if let Some(decoded) = thumb_img {
+                        gpui_kit::img(decoded)
+                            .size_full()
+                            .object_fit(gpui_kit::ObjectFit::Cover)
+                            .into_any_element()
+                    } else {
+                        render_artwork(
+                            None,
+                            &entry.path,
+                            &entry.name,
+                            ImageAspect::Wide,
+                            360.,
+                            156.,
+                            0.,
+                        )
+                        .w_full()
+                        .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "storage-grid-chk-{host:?}-{idx}"
+                            )))
+                            .absolute()
+                            .top(px(10.))
+                            .left(px(10.))
+                            .p(px(2.))
+                            .rounded(px(6.))
+                            .bg(theme::alpha(theme::moon(), 0.62))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(
+                                move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_storage_check(
+                                        host,
+                                        &entry_path_chk,
+                                        event.modifiers().shift,
+                                        &ordered_for_shift,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(render_checkbox(checked)),
+                    )
+                    .when(
+                        entry.resolution.is_some() || entry.duration.is_some(),
+                        |b| {
+                            b.child(
+                                div()
+                                    .absolute()
+                                    .right(px(8.))
+                                    .bottom(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .when_some(entry.resolution.clone(), |row, res| {
+                                        row.child(
+                                            widgets::mono(div())
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(5.))
+                                                .bg(theme::alpha(theme::moon(), 0.78))
+                                                .border_1()
+                                                .border_color(theme::alpha(theme::ink(), 0.14))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent())
+                                                .child(res),
+                                        )
+                                    })
+                                    .when_some(entry.duration, |row, dur| {
+                                        row.child(
+                                            widgets::mono(div())
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(5.))
+                                                .bg(theme::alpha(theme::moon(), 0.78))
+                                                .border_1()
+                                                .border_color(theme::alpha(theme::ink(), 0.14))
+                                                .text_size(px(10.5))
+                                                .text_color(theme::ink())
+                                                .child(format_duration_secs(dur)),
+                                        )
+                                    }),
+                            )
+                        },
+                    );
+
+                let mut sub_parts: Vec<String> = Vec::new();
+                if let Some(sz) = entry.size {
+                    sub_parts.push(format::bytes(sz));
+                }
+                if let Some(mt) = &entry.mtime {
+                    sub_parts.push(compact_date(mt));
+                }
+                if is_done {
+                    sub_parts.push(tr!("已下载", "已下載", "Downloaded").to_owned());
+                }
+                let sub_text = sub_parts.join(" · ");
+
+                let card_path_toggle = entry.path.clone();
+                let card_ordered = ordered_file_paths.to_vec();
+
+                row_cells.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "storage-grid-card-{host:?}-{idx}"
+                        )))
+                        .group("st-card")
+                        .flex_1()
+                        .min_w_0()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(if checked {
+                            theme::alpha(theme::accent(), 0.52)
+                        } else {
+                            theme::rule()
+                        })
+                        .bg(if checked {
+                            theme::alpha(theme::accent(), 0.06)
+                        } else {
+                            theme::alpha(theme::ink(), 0.025)
+                        })
+                        .hover(|s| {
+                            s.border_color(if checked {
+                                theme::alpha(theme::accent(), 0.65)
+                            } else {
+                                theme::outline()
+                            })
+                            .bg(theme::wash())
+                        })
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .cursor_pointer()
+                        .on_click(
+                            cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                                if let Some(d) = this.dataset_for_mut(host) {
+                                    d.focused_row = idx;
+                                }
+                                this.toggle_storage_check(
+                                    host,
+                                    &card_path_toggle,
+                                    event.modifiers().shift,
+                                    &card_ordered,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(thumb_box)
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::ink())
+                                        .child(entry.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            widgets::mono(div())
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(theme::ink_3())
+                                                .child(sub_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "storage-grid-dl-{host:?}-{idx}"
+                                                )))
+                                                .h(px(24.))
+                                                .px(px(8.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(theme::outline())
+                                                .bg(theme::wash())
+                                                .hover(|s| {
+                                                    s.border_color(theme::alpha(
+                                                        theme::accent(),
+                                                        0.5,
+                                                    ))
+                                                    .bg(theme::alpha(theme::accent(), 0.14))
+                                                    .text_color(theme::ink())
+                                                })
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .text_color(theme::ink_2())
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.enqueue_direct_single(
+                                                            DirectSingleReq {
+                                                                plugin_id: Some(pid.clone()),
+                                                                account_id: acc_id.clone(),
+                                                                item:
+                                                                    PlaceDownloadItem::StorageFile {
+                                                                        root: root_id.clone(),
+                                                                        path: dl_path.clone(),
+                                                                        name: dl_name.clone(),
+                                                                    },
+                                                                display_name: dl_name.clone(),
+                                                                size: dl_size,
+                                                                close_cmdk: host
+                                                                    == DatasetHost::CmdKPreview,
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(tr!("下载", "下載", "Download")),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            while row_cells.len() < cols {
+                row_cells.push(div().flex_1().min_w_0().into_any_element());
+            }
+            grid_rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(14.))
+                    .children(row_cells)
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .pb(px(12.))
+            .children(dir_strip)
+            .children(grid_rows)
+            .when_some(view.next_cursor.map(str::to_owned), |col, cursor| {
+                let loading = view.loading_more;
+                col.child(
+                    div()
+                        .min_h(px(40.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Button::new(
+                                SharedString::from(format!("storage-grid-more-{host:?}")),
+                                if loading {
+                                    tr!("正在加载更多…", "正在載入更多…", "Loading more…")
+                                } else {
+                                    tr!("加载更多", "載入更多", "Load more")
+                                },
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .disabled(loading)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.load_more_storage(host, cursor.clone(), window, cx);
+                                },
+                            )),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_generic_page_body(
         &mut self,
         mut container: Div,
@@ -2086,7 +2585,8 @@ impl PlacesState {
         } = ctx;
         // 1. 可选头部卡片（CmdK 紧凑预览下采用紧凑卡片，位置舞台采用标准头部）
         if let Some(header) = &page.header {
-            let hdr_el = self.render_generic_header(header, host == DatasetHost::CmdKPreview);
+            let hdr_el =
+                self.render_generic_header(&ds.plugin_id, header, host == DatasetHost::CmdKPreview);
             container = container.child(hdr_el);
         }
 
@@ -2422,9 +2922,16 @@ impl PlacesState {
         )
     }
 
-    fn render_generic_header(&mut self, header: &GenericHeader, compact: bool) -> Div {
+    fn render_generic_header(
+        &mut self,
+        plugin_id: &str,
+        header: &GenericHeader,
+        compact: bool,
+    ) -> Div {
         let art = header.image.as_ref().map(|img_spec| {
-            let decoded = self.images.get_or_queue(&img_spec.url);
+            let decoded = self
+                .images
+                .get_or_queue_for_plugin(Some(plugin_id), &img_spec.url);
             let (w, h, r) = match (img_spec.aspect, compact) {
                 (ImageAspect::Poster, true) => (46., 68., 8.),
                 (ImageAspect::Poster, false) => (72., 108., 10.),
@@ -2697,7 +3204,9 @@ impl PlacesState {
             };
 
             let leading_visual: AnyElement = if let Some(img_spec) = &item.image {
-                let decoded = self.images.get_or_queue(&img_spec.url);
+                let decoded = self
+                    .images
+                    .get_or_queue_for_plugin(Some(&ds.plugin_id), &img_spec.url);
                 let (w, h) = match img_spec.aspect {
                     ImageAspect::Wide => (60., 34.),
                     ImageAspect::Poster => (34., 50.),
@@ -3030,10 +3539,10 @@ impl PlacesState {
                 .image
                 .as_ref()
                 .map_or(ImageAspect::Poster, |img| img.aspect);
-            let decoded = item
-                .image
-                .as_ref()
-                .and_then(|img| self.images.get_or_queue(&img.url));
+            let decoded = item.image.as_ref().and_then(|img| {
+                self.images
+                    .get_or_queue_for_plugin(Some(&ds.plugin_id), &img.url)
+            });
             let (card_w, art_h) = match aspect {
                 ImageAspect::Poster => (142., 208.),
                 ImageAspect::Wide => (196., 110.),
@@ -3581,6 +4090,7 @@ struct StorageFolderRenderCtx<'a> {
     loading_more: bool,
     sort_field: StorageSortField,
     sort_asc: bool,
+    view_mode: StorageViewMode,
     checked_paths: &'a BTreeSet<String>,
     filter_input: &'a Entity<InputState>,
     done_names: &'a BTreeSet<String>,
