@@ -1,7 +1,7 @@
 //! 操作一行里的操作：服务排定的（[`solen_app::plan`]）按先后分成主、次与「更多」，最左是放弃或从列表移除；等用户的
 //! 舞台自己列出。
 
-use solen_app::{Action, FailureKind, Situation, Status, plan};
+use solen_app::{Action, DoneTarget, FailureKind, Situation, Status, plan};
 
 use super::Around;
 use crate::tasks::{Row, main_output};
@@ -138,6 +138,14 @@ pub(super) fn push_more(acts: &mut Vec<Act>, item: MoreItem) {
 
 /// 服务给任务 `row` 排定的操作，从左到右。
 pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
+    let done_target = match &row.present {
+        Some(present) if present.playable => DoneTarget::Playable,
+        Some(present) if present.openable => DoneTarget::SingleFile {
+            risky: present.open_risky,
+        },
+        Some(_) => DoneTarget::Directory,
+        None => DoneTarget::Auto,
+    };
     let mut actions = plan(
         &row.task,
         Situation {
@@ -148,6 +156,7 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
             pages: true,
             plugin_installable: around.plugin_installable,
             site_cookie_extension: around.site_cookie_extension,
+            done_target,
         },
     )
     .actions;
@@ -158,6 +167,7 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         if let Some(present) = &row.present {
             actions.retain(|action| match action {
                 Action::Play => present.playable,
+                Action::Open => present.openable,
                 Action::Reveal | Action::Seed => present.shown.is_some(),
                 _ => true,
             });
@@ -529,6 +539,8 @@ mod tests {
         done.present = Some(Present {
             playable: false,
             playable_path: None,
+            openable: false,
+            open_risky: false,
             issue: None,
             shown: None,
         });
@@ -702,5 +714,140 @@ mod tests {
         let acts = planned(&failed, &around());
         assert_eq!(acts.first(), Some(&Act::Do(Action::Forget, Rank::Minor)));
         assert_eq!(acts.last(), Some(&Act::DownloadWebView2));
+    }
+
+    #[test]
+    fn done_stage_orders_play_open_and_reveal_with_executable_safety() {
+        let a = around();
+
+        // 1. 直链 .mp4 完成：主按钮 Play，次按钮 Reveal
+        let mut mp4 = row(Status::Done, false, None);
+        mp4.task.spec.kind = solen_app::Kind::File(solen_app::FileSpec {
+            path: "/m/clip.mp4".into(),
+            expected: solen_app::Expected::default(),
+            chunk_size: None,
+        });
+        mp4.present = Some(Present {
+            playable: true,
+            playable_path: Some("/m/clip.mp4".into()),
+            openable: false,
+            open_risky: false,
+            shown: Some("/m/clip.mp4".into()),
+            issue: None,
+        });
+        assert_eq!(
+            planned(&mp4, &a),
+            [
+                Act::Do(Action::DeleteFiles, Rank::Minor),
+                Act::Do(Action::Forget, Rank::Minor),
+                Act::Do(Action::Reveal, Rank::Secondary),
+                Act::Do(Action::Play, Rank::Primary),
+            ]
+        );
+
+        // 2. 普通 .pdf 单文件：主按钮 Open，次按钮 Reveal
+        let mut pdf = row(Status::Done, false, None);
+        pdf.task.spec.kind = solen_app::Kind::File(solen_app::FileSpec {
+            path: "/m/manual.pdf".into(),
+            expected: solen_app::Expected::default(),
+            chunk_size: None,
+        });
+        pdf.present = Some(Present {
+            playable: false,
+            playable_path: None,
+            openable: true,
+            open_risky: false,
+            shown: Some("/m/manual.pdf".into()),
+            issue: None,
+        });
+        assert_eq!(
+            planned(&pdf, &a),
+            [
+                Act::Do(Action::DeleteFiles, Rank::Minor),
+                Act::Do(Action::Forget, Rank::Minor),
+                Act::Do(Action::Reveal, Rank::Secondary),
+                Act::Do(Action::Open, Rank::Primary),
+            ]
+        );
+
+        // 3. 高风险 .exe 可执行单文件：主按钮保持 Reveal，Open 退为次按钮（底栏同时可见、防误触）
+        let mut exe = row(Status::Done, false, None);
+        exe.task.spec.kind = solen_app::Kind::File(solen_app::FileSpec {
+            path: "/m/setup.exe".into(),
+            expected: solen_app::Expected::default(),
+            chunk_size: None,
+        });
+        exe.present = Some(Present {
+            playable: false,
+            playable_path: None,
+            openable: true,
+            open_risky: true,
+            shown: Some("/m/setup.exe".into()),
+            issue: None,
+        });
+        assert_eq!(
+            planned(&exe, &a),
+            [
+                Act::Do(Action::DeleteFiles, Rank::Minor),
+                Act::Do(Action::Forget, Rank::Minor),
+                Act::Do(Action::Open, Rank::Secondary),
+                Act::Do(Action::Reveal, Rank::Primary),
+            ]
+        );
+
+        // 4. 多集视频种子（目录，playable=false, openable=false）：仅 Reveal（Seed/Forget 收归更多）
+        let mut multi_bt = row(Status::Done, false, None);
+        multi_bt.task.spec.kind = solen_app::Kind::Torrent(solen_app::TorrentSpec {
+            info_hash: "0".repeat(40),
+            root: "/m/Season1".into(),
+            sequential: false,
+            prioritize_first_last: false,
+        });
+        multi_bt.present = Some(Present {
+            playable: false,
+            playable_path: None,
+            openable: false,
+            open_risky: false,
+            shown: Some("/m/Season1".into()),
+            issue: None,
+        });
+        assert_eq!(
+            planned(&multi_bt, &a),
+            [
+                Act::Do(Action::DeleteFiles, Rank::Minor),
+                Act::Do(Action::Forget, Rank::Minor),
+                Act::Do(Action::Seed, Rank::Secondary),
+                Act::Do(Action::Reveal, Rank::Primary),
+            ]
+        );
+
+        // 5. 含唯一视频的种子：主按钮 Play，次按钮 Reveal，Seed/Forget 进更多
+        let mut single_video_bt = row(Status::Done, false, None);
+        single_video_bt.task.spec.kind = solen_app::Kind::Torrent(solen_app::TorrentSpec {
+            info_hash: "0".repeat(40),
+            root: "/m/MovieDir".into(),
+            sequential: false,
+            prioritize_first_last: false,
+        });
+        single_video_bt.present = Some(Present {
+            playable: true,
+            playable_path: Some("/m/MovieDir/movie.mkv".into()),
+            openable: false,
+            open_risky: false,
+            shown: Some("/m/MovieDir".into()),
+            issue: None,
+        });
+        assert_eq!(
+            planned(&single_video_bt, &a),
+            [
+                Act::Do(Action::DeleteFiles, Rank::Minor),
+                Act::More(vec![
+                    MoreItem::Action(Action::Seed),
+                    MoreItem::Action(Action::Forget),
+                ]),
+                Act::Do(Action::Reveal, Rank::Secondary),
+                Act::Do(Action::Play, Rank::Primary),
+            ]
+        );
     }
 }

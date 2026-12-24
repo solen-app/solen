@@ -19,6 +19,7 @@ pub(super) fn resumes_after_headers(row: &Row) -> bool {
             pages: true,
             plugin_installable: false,
             site_cookie_extension: false,
+            done_target: solen_app::DoneTarget::Auto,
         },
     )
     .resume_after_headers

@@ -2242,7 +2242,7 @@ impl Shell {
     }
 
     fn play_task_builtin(&mut self, id: TaskId, is_done: bool, cx: &mut Context<Self>) {
-        let (title, is_hls_running, local_fallback) = {
+        let (title, is_hls_running, local_fallback, relocated) = {
             let tasks = self.tasks.read(cx);
             let Some(row) = tasks.row(id) else {
                 return;
@@ -2261,23 +2261,35 @@ impl Shell {
                         .and_then(|p| p.playable_path.clone())
                 })
                 .flatten();
-            (title, is_hls_running, local_fallback)
+            let relocated = is_done
+                && row
+                    .present
+                    .as_ref()
+                    .and_then(|p| p.shown.as_deref())
+                    .is_some_and(|shown| Some(shown) != crate::tasks::main_output(&row.task.spec));
+            (title, is_hls_running, local_fallback, relocated)
         };
-        let stream_res = self.tasks.read(cx).service().stream_url(id, None);
-        let (stream_url, file_index, is_dynamic_hls, uses_stream_token) = match stream_res {
-            Ok(target) => {
-                let dyn_hls = is_hls_running && target.mime == "application/vnd.apple.mpegurl";
-                (target.url, target.file_index, dyn_hls, true)
-            }
-            Err(err) => {
-                if let Some(path) = local_fallback
-                    && path.exists()
-                {
-                    (path.to_string_lossy().into_owned(), None, false, false)
-                } else {
-                    self.stream_feedback = Some((id, Err(crate::i18n::error(&err))));
-                    cx.notify();
-                    return;
+        let (stream_url, file_index, is_dynamic_hls, uses_stream_token) = if relocated
+            && let Some(path) = local_fallback.as_ref().filter(|p| p.exists())
+        {
+            (path.to_string_lossy().into_owned(), None, false, false)
+        } else {
+            let stream_res = self.tasks.read(cx).service().stream_url(id, None);
+            match stream_res {
+                Ok(target) => {
+                    let dyn_hls = is_hls_running && target.mime == "application/vnd.apple.mpegurl";
+                    (target.url, target.file_index, dyn_hls, true)
+                }
+                Err(err) => {
+                    if let Some(path) = local_fallback
+                        && path.exists()
+                    {
+                        (path.to_string_lossy().into_owned(), None, false, false)
+                    } else {
+                        self.stream_feedback = Some((id, Err(crate::i18n::error(&err))));
+                        cx.notify();
+                        return;
+                    }
                 }
             }
         };

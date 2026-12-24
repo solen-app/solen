@@ -45,7 +45,10 @@ mod update;
 mod update_live;
 pub mod web;
 
-pub use actions::{Action, Plan, Situation, plan};
+pub use actions::{
+    Action, DoneTarget, Plan, Situation, done_target_for_cloud, done_target_for_torrent,
+    is_executable_file, plan,
+};
 pub use batch::{
     Batch, BatchAttention, BatchDraft, BatchDuplicate, BatchEntryInput, BatchId, BatchItem,
     BatchItemId, BatchItemOverride, BatchMediaKind, BatchParsedInput, BatchPhase, BatchPreferences,
@@ -130,7 +133,7 @@ pub use settings::{
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;
 pub use store::Store;
-pub use stream::{StreamTarget, is_streamable_media};
+pub use stream::{StreamTarget, is_playable_media, is_streamable_media};
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
     Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary, OutputKind, OutputSpec, PageAsk,

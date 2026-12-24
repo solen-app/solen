@@ -804,6 +804,13 @@ mod tests {
         assert_eq!(capped.id, 2);
         assert_eq!(capped.limit, NonZeroU64::new(5_000_000));
     }
+
+    #[test]
+    fn tasks_act_rejects_local_shell_open_action() {
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "open"}"#).is_err());
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "play"}"#).is_err());
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "reveal"}"#).is_err());
+    }
 }
 
 #[derive(Debug, Deserialize)]

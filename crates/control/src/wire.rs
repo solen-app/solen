@@ -101,6 +101,7 @@ fn action_code(action: Action) -> Option<&'static str> {
         | Action::LogIn
         | Action::LocalTorrent
         | Action::Play
+        | Action::Open
         | Action::Reveal
         | Action::OpenSourcePage => None,
     }
