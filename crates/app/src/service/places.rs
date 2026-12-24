@@ -512,6 +512,48 @@ impl Handle {
 }
 
 impl Shared {
+    /// 核对指定 `url` 是否命中任何已启用插件或仓库索引的 DRM 拒绝规则（主机级 DRM 绝对优先，不被其他同域或 `any_host` 插件掩盖）。
+    pub(super) async fn is_url_drm_refused(
+        self: &Arc<Self>,
+        url: &hs_m3u8_core::Url,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let claims = self.plugins.claims();
+        let scan = claims.inspect_candidates_sync(url);
+        if scan.host_drm_plugin.is_some() {
+            return true;
+        }
+        let (host_matched, host_drm) = self
+            .evaluate_paste_candidates(url, &scan.host_matches, scan.host_drm_plugin, cancel)
+            .await;
+        if host_drm.is_some() {
+            return true;
+        }
+        if host_matched.is_empty() {
+            let (any_matched, any_drm) = self
+                .evaluate_paste_candidates(
+                    url,
+                    &scan.any_host_matches,
+                    scan.any_host_drm_plugin,
+                    cancel,
+                )
+                .await;
+            if any_drm.is_some() {
+                return true;
+            }
+            if any_matched.is_empty() && self.plugins.available() {
+                return matches!(
+                    self.suggest(url, cancel).await,
+                    super::plugins::Suggest::Drm
+                );
+            }
+        }
+        false
+    }
+
     pub(super) async fn plugin_claims_url_for_paste(
         self: &Arc<Self>,
         plugin_id: &str,
@@ -520,16 +562,25 @@ impl Shared {
     ) -> bool {
         let claims = self.plugins.claims();
         let scan = claims.inspect_candidates_sync(url);
-        let (host_matched, _) = self
+        if scan.host_drm_plugin.is_some() {
+            return false;
+        }
+        let (host_matched, host_drm) = self
             .evaluate_paste_candidates(url, &scan.host_matches, scan.host_drm_plugin, cancel)
             .await;
+        if host_drm.is_some() {
+            return false;
+        }
         if host_matched.iter().any(|id| id == plugin_id) {
             return true;
         }
         if !host_matched.is_empty() {
             return false;
         }
-        let (any_matched, _) = self
+        if scan.any_host_drm_plugin.is_some() {
+            return false;
+        }
+        let (any_matched, any_drm) = self
             .evaluate_paste_candidates(
                 url,
                 &scan.any_host_matches,
@@ -537,6 +588,9 @@ impl Shared {
                 cancel,
             )
             .await;
+        if any_drm.is_some() {
+            return false;
+        }
         any_matched.iter().any(|id| id == plugin_id)
     }
 
@@ -897,13 +951,11 @@ impl Shared {
         let scan = claims.inspect_candidates_sync(&url);
         let cancel = CancellationToken::new();
 
-        // 分层评估：主机级规则（含 DRM 与 ask: true 异步确认）严格优先于 any_host 规则
+        // 分层评估：主机级规则（含 DRM 与 ask: true 异步确认）严格优先于 any_host 规则；任何同层 DRM 拒绝不被其他插件掩盖
         let (host_matched, host_drm) = self
             .evaluate_paste_candidates(&url, &scan.host_matches, scan.host_drm_plugin, &cancel)
             .await;
-        if host_matched.is_empty()
-            && let Some(drm_plugin) = host_drm
-        {
+        if let Some(drm_plugin) = host_drm {
             return Ok(PasteResolution::Drm {
                 url: url.to_string(),
                 plugin_id: drm_plugin,
@@ -921,6 +973,12 @@ impl Shared {
         } else {
             (Vec::new(), None)
         };
+        if let Some(drm_plugin) = any_drm {
+            return Ok(PasteResolution::Drm {
+                url: url.to_string(),
+                plugin_id: drm_plugin,
+            });
+        }
 
         let matched_ids = if !host_matched.is_empty() {
             host_matched
@@ -929,12 +987,6 @@ impl Shared {
         };
 
         if matched_ids.is_empty() {
-            if let Some(drm_plugin) = any_drm {
-                return Ok(PasteResolution::Drm {
-                    url: url.to_string(),
-                    plugin_id: drm_plugin,
-                });
-            }
             return Ok(PasteResolution::PlainUrl {
                 url: url.to_string(),
             });
@@ -1542,14 +1594,20 @@ impl Shared {
                 }
                 let tx = store.transaction()?;
                 let applied = self.apply_unsaved(&tx)?;
-                let mut batch_tasks = Vec::with_capacity(prepared_batch.len());
+                let mut batch_tasks: Vec<(Task, bool)> = Vec::with_capacity(prepared_batch.len());
                 let mut secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
                 for entry in &prepared_batch {
-                    let bound_account = self.bound_account_if_claimed_by(
-                        &plan.plugin_id,
-                        validated_acc.as_deref(),
-                        &entry.url,
-                    );
+                    let allow_same_plugin = entry.ephemeral_headers.is_empty()
+                        || is_same_plugin_virtual_url(Some(&plan.plugin_id), &entry.url);
+                    let bound_account = allow_same_plugin
+                        .then(|| {
+                            self.bound_account_if_claimed_by(
+                                &plan.plugin_id,
+                                validated_acc.as_deref(),
+                                &entry.url,
+                            )
+                        })
+                        .flatten();
                     let tid = store::insert_pending_with_batch(
                         &tx,
                         &NewPending {
@@ -1574,7 +1632,7 @@ impl Shared {
                         store::set_expected_checksum(&tx, tid, Some(sum))?;
                     }
                     let task = store::get(&tx, tid)?.expect("刚插入的任务一定存在");
-                    batch_tasks.push(task);
+                    batch_tasks.push((task, allow_same_plugin));
                 }
                 self.commit(tx, applied)?;
                 if !secrets.is_empty() {
@@ -1583,10 +1641,18 @@ impl Shared {
                         eph.insert(tid, hdrs);
                     }
                 }
-                for task in &batch_tasks {
-                    self.launch_prepared_task_in_lock(task.clone());
+                let mut out_tasks = Vec::with_capacity(batch_tasks.len());
+                for (task, allow_same_plugin) in batch_tasks {
+                    self.launch_prepared_task_with_entry_in_lock(
+                        task.clone(),
+                        super::prepare::Entry::ContractResolved {
+                            source_plugin: Some(plan.plugin_id.clone()),
+                            allow_same_plugin_resolve: allow_same_plugin,
+                        },
+                    );
+                    out_tasks.push(task);
                 }
-                batch_tasks
+                out_tasks
             };
             all_task_ids.extend(created_tasks.into_iter().map(|t| t.id));
         }
@@ -1607,7 +1673,7 @@ impl Shared {
         self.image_proxy.fetch(url, &proxy).await
     }
 
-    /// 仅当目标 `url` 仍由当前 `plugin_id` 认领时才继承绑定已校验归属该插件的 `validated_acc`，杜绝跨插件账号泄露。
+    /// 仅当目标 `url` 在认领索引中的唯一首选归属就是当前 `plugin_id` 时，才继承绑定已校验归属该插件的 `validated_acc`。
     fn bound_account_if_claimed_by<'a>(
         &self,
         plugin_id: &str,
@@ -1615,13 +1681,11 @@ impl Shared {
         url: &Url,
     ) -> Option<&'a str> {
         let acc = validated_acc?;
-        let scan = self.plugins.claims().inspect_candidates_sync(url);
-        let claimed = scan
-            .host_matches
-            .iter()
-            .chain(scan.any_host_matches.iter())
-            .any(|cand| cand.plugin_id == plugin_id);
-        claimed.then_some(acc)
+        let winner_matches = matches!(
+            self.plugins.claims().lookup_sync(url),
+            Ok(solen_plugin::ClaimDecision::Plugin(ref winner)) if winner == plugin_id
+        );
+        winner_matches.then_some(acc)
     }
 
     pub(super) async fn enqueue_place_items(
@@ -1772,13 +1836,22 @@ impl Shared {
         }
         let tx = store.transaction()?;
         let applied = self.apply_unsaved(&tx)?;
-        let mut created_tasks = Vec::with_capacity(resolved_items.len());
+        let mut created_tasks: Vec<(Task, bool)> = Vec::with_capacity(resolved_items.len());
         let mut secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
         let mut filenames: Vec<(TaskId, String)> = Vec::new();
 
         for entry in &resolved_items {
-            let bound_account = plugin_id
-                .and_then(|pid| self.bound_account_if_claimed_by(pid, account_id, &entry.url));
+            // StorageFile 已完成 storage.resolve：仅当不含内存敏感头或目标为当前插件专属虚拟地址（<plugin>.solen.invalid）时允许回交同插件二次 resolve/download；
+            // 任何携带内存敏感头的真实外部直链一律直连下载引擎，绝不再交给任何插件进程。
+            let allow_same_plugin = entry.ephemeral_headers.is_empty()
+                || is_same_plugin_virtual_url(plugin_id, &entry.url);
+            let bound_account = allow_same_plugin
+                .then(|| {
+                    plugin_id.and_then(|pid| {
+                        self.bound_account_if_claimed_by(pid, account_id, &entry.url)
+                    })
+                })
+                .flatten();
             let tid = store::insert_pending_with_batch(
                 &tx,
                 &NewPending {
@@ -1806,7 +1879,7 @@ impl Shared {
                 filenames.push((tid, name.clone()));
             }
             let task = store::get(&tx, tid)?.expect("刚插入的任务一定存在");
-            created_tasks.push(task);
+            created_tasks.push((task, allow_same_plugin));
         }
         self.commit(tx, applied)?;
         if !secrets.is_empty() {
@@ -1821,9 +1894,16 @@ impl Shared {
                 names.insert(tid, name);
             }
         }
-        let ids: Vec<TaskId> = created_tasks.iter().map(|t| t.id).collect();
-        for task in created_tasks {
-            self.launch_prepared_task_in_lock(task);
+        let ids: Vec<TaskId> = created_tasks.iter().map(|(t, _)| t.id).collect();
+        let src_plugin = plugin_id.map(str::to_owned);
+        for (task, allow_same_plugin) in created_tasks {
+            self.launch_prepared_task_with_entry_in_lock(
+                task,
+                super::prepare::Entry::ContractResolved {
+                    source_plugin: src_plugin.clone(),
+                    allow_same_plugin_resolve: allow_same_plugin,
+                },
+            );
         }
         Ok(ids)
     }
@@ -1943,6 +2023,14 @@ fn join_safe_subfolder(base: &Path, relative_dir: Option<&str>) -> Result<PathBu
         }
     }
     Ok(out)
+}
+
+fn is_same_plugin_virtual_url(plugin_id: Option<&str>, url: &Url) -> bool {
+    let (Some(pid), Some(host)) = (plugin_id, url.host_str()) else {
+        return false;
+    };
+    host.strip_suffix(".solen.invalid")
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(pid))
 }
 
 fn plugin_err_to_app(err: PluginError) -> Error {

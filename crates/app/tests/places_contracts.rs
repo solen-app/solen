@@ -858,7 +858,9 @@ def on_claim(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
 
 
 @plugin.on("resolve")
-def on_resolve(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+def on_resolve(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    if req.get("cookies"):
+        raise RuntimeError("cross-plugin cookie leak detected")
     return {"entries": []}
 
 
@@ -948,16 +950,20 @@ if __name__ == "__main__":
                 vec![
                     PlaceDownloadItem::StorageFile {
                         root: "drive-root".to_owned(),
-                        path: "/album/single-pick.bin".to_owned(),
-                        name: "single-pick.bin".to_owned(),
+                        path: "/album/single-accepted-by-ask.bin".to_owned(),
+                        name: "single-accepted-by-ask.bin".to_owned(),
                     },
                     PlaceDownloadItem::Direct {
-                        title: Some("direct-release.bin".to_owned()),
-                        url: format!("{http_base}/files/direct-release.bin"),
+                        title: Some("direct-accepted-by-ask.bin".to_owned()),
+                        url: format!("{http_base}/files/direct-accepted-by-ask.bin"),
                         headers: vec![
                             (
                                 "Authorization".to_owned(),
                                 "Bearer cross-origin-secret".to_owned(),
+                            ),
+                            (
+                                "Cookie".to_owned(),
+                                "sid=private-contract-cookie".to_owned(),
                             ),
                             ("X-Public".to_owned(), "release-asset".to_owned()),
                         ],
@@ -993,6 +999,21 @@ if __name__ == "__main__":
             .unwrap()
     });
 
+    // 选择「按普通链接下载」仍不得绕过 DRM 拒绝规则
+    let drm_bypass_task = rt.block_on(async {
+        service
+            .add_url_with_paste_choice(
+                "https://drm.example.test/watch/1",
+                &direct_dir,
+                false,
+                None,
+                1_700_001_000,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    });
+
     rt.block_on(async {
         loop {
             let tasks = service.tasks().unwrap();
@@ -1004,10 +1025,22 @@ if __name__ == "__main__":
                         .find(|t| &t.id == id)
                         .is_some_and(|t| t.status == Status::Done)
                 });
-            if target_done {
+            let drm_blocked = tasks
+                .iter()
+                .find(|t| t.id == drm_bypass_task.id)
+                .is_some_and(|t| {
+                    matches!(
+                        &t.status,
+                        Status::Failed(f) if f.kind == FailureKind::Unsupported && f.message.contains("DRM")
+                    )
+                });
+            if target_done && drm_blocked {
                 break;
             }
             for t in &tasks {
+                if t.id == drm_bypass_task.id {
+                    continue;
+                }
                 if let Status::Failed(f) = &t.status {
                     panic!("契约直下或普通链接任务 {} 失败：{f:?}", t.id.0);
                 }
@@ -1017,8 +1050,8 @@ if __name__ == "__main__":
             }
         }
     });
-    assert!(direct_dir.join("single-pick.bin").is_file());
-    assert!(direct_dir.join("direct-release.bin").is_file());
+    assert!(direct_dir.join("single-accepted-by-ask.bin").is_file());
+    assert!(direct_dir.join("direct-accepted-by-ask.bin").is_file());
     assert!(direct_dir.join("accepted-by-ask.bin").is_file());
     assert!(auth_header_seen.load(Ordering::Relaxed) > auth_before);
     assert!(cross_origin_auth_seen.load(Ordering::Relaxed) > cross_before);
@@ -1029,16 +1062,19 @@ if __name__ == "__main__":
         storage_task.spec.headers.is_empty(),
         "StorageFile 解析出的鉴权头不得落盘"
     );
+    assert_eq!(
+        storage_task.plugin_account, None,
+        "非本插件专属地址不得残留绑定 plugin_account"
+    );
     let direct_task = all_tasks.iter().find(|t| t.id == enqueued_ids[1]).unwrap();
     assert!(
-        !direct_task
-            .spec
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
-        "Direct 条目的 Authorization 敏感头不得落盘：{:?}",
+        !direct_task.spec.headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")
+        }),
+        "Direct 条目的 Authorization / Cookie 敏感头不得落盘：{:?}",
         direct_task.spec.headers
     );
+    assert_eq!(direct_task.plugin_account, None);
 
     service.close().unwrap();
 }

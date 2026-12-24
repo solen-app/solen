@@ -177,8 +177,10 @@ pub struct DatasetState {
     pub focused_row: usize,
     /// 用户为当前视图显式指定的保存目录（`None` 时走应用默认保存目录）
     pub custom_folder: Option<PathBuf>,
-    /// 是否由外部粘贴的非账户链接打开（在位置中打开时记入「最近打开」）
+    /// 是否由外部粘贴的链接打开
     pub from_pasted_url: Option<String>,
+    /// 该粘贴目标是否为非账户级目标（在位置中打开时应记入无账号 `recent_place`）
+    pub is_non_account_paste: bool,
     pub body: DatasetBody,
 }
 
@@ -227,6 +229,7 @@ impl DatasetState {
             focused_row: 0,
             custom_folder: None,
             from_pasted_url: None,
+            is_non_account_paste: false,
             body: DatasetBody::Loading { title },
         }
     }
@@ -248,6 +251,7 @@ impl DatasetState {
             focused_row: 0,
             custom_folder: None,
             from_pasted_url: None,
+            is_non_account_paste: false,
             body: DatasetBody::StorageFolder {
                 root: folder.root,
                 root_name: folder.root_name,
@@ -296,6 +300,7 @@ impl DatasetState {
             focused_row: 0,
             custom_folder: None,
             from_pasted_url: None,
+            is_non_account_paste: false,
             body: DatasetBody::Generic {
                 target,
                 history,
@@ -328,6 +333,7 @@ impl DatasetState {
             focused_row: 0,
             custom_folder: None,
             from_pasted_url: None,
+            is_non_account_paste: false,
             body: DatasetBody::DownloadBatch {
                 title,
                 subtitle,

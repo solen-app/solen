@@ -272,6 +272,11 @@ pub(super) enum Entry {
     Authorized(String),
     /// 粘贴浮层在多插件重叠认领中由用户显式选定的候选插件
     PreferredPlugin(String),
+    /// 位置与契约下载项入队：已完成契约解析（或带私有头），仅允许在不含外部 HTTP 敏感头且运行时唯一胜出者仍为同一 `source_plugin` 时回交该插件，绝不跨插件转发 Cookie 或 `account_id`
+    ContractResolved {
+        source_plugin: Option<String>,
+        allow_same_plugin_resolve: bool,
+    },
     Headers,
     Return(Box<Asked>),
     /// 先装或重装这个插件，再从头
@@ -1620,7 +1625,11 @@ impl Shared {
         store::set_status(&tx, id, &task.status)?;
         let refetch = matches!(
             entry,
-            Entry::Fresh | Entry::Headers | Entry::Install(_) | Entry::Unclaimed
+            Entry::Fresh
+                | Entry::Headers
+                | Entry::Install(_)
+                | Entry::Unclaimed
+                | Entry::ContractResolved { .. }
         ) && !intake::torrent_source(&task.spec.url);
         if refetch {
             // 之前从这个地址取回的种子作废：这一轮重新取，照取到的再记
@@ -1691,6 +1700,7 @@ impl Shared {
             Entry::FindPlugin
             | Entry::Authorized(_)
             | Entry::PreferredPlugin(_)
+            | Entry::ContractResolved { .. }
             | Entry::Headers => Step::Identifying,
             Entry::Fresh if intake::torrent_source(&task.spec.url) => {
                 Step::Metadata(MetadataProgress::default())
@@ -2377,6 +2387,12 @@ impl Shared {
             }
             Entry::PreferredPlugin(plugin) => {
                 let (task, folder, settings) = self.unsettled(flow)?;
+                if self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "该网站的内容受 DRM 保护，无法下载",
+                    ));
+                }
                 if self
                     .plugin_claims_url_for_paste(&plugin, &task.spec.url, &flow.cancel)
                     .await
@@ -2388,6 +2404,32 @@ impl Shared {
                         "所选插件未认领此网址或已被停用",
                     ))
                 }
+            }
+            Entry::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            } => {
+                let (mut task, folder, settings) = self.unsettled(flow)?;
+                if self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "该网站的内容受 DRM 保护，无法下载",
+                    ));
+                }
+                if allow_same_plugin_resolve
+                    && let Some(src_pid) = source_plugin
+                    && matches!(
+                        self.claim(&task.spec.url, &flow.cancel).await,
+                        Claim::Plugin(ref winner) if winner == &src_pid
+                    )
+                {
+                    return self.resolve(flow, &task, folder, &settings, src_pid).await;
+                }
+                if task.plugin_account.take().is_some() {
+                    self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
+                        .map_err(|error| Stop::of(&error))?;
+                }
+                self.fresh(flow, false).await
             }
             Entry::Headers => unreachable!("更换请求头后从头准备"),
             Entry::Settle(draft) => Ok(Next::Settle(draft)),
@@ -2515,6 +2557,12 @@ impl Shared {
             return self.torrent(flow, &task, folder, &settings).await;
         }
         let mut unasked: Option<String> = None;
+        if !claiming && self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+            return Err(Stop::failed(
+                FailureKind::Unsupported,
+                "该网站的内容受 DRM 保护，无法下载",
+            ));
+        }
         if claiming {
             loop {
                 self.step(flow, Step::Identifying);
@@ -2869,13 +2917,11 @@ impl Shared {
                     self.plugins.unavailable_reason(&plugin),
                 ));
             };
-            // 防跨插件账号上下文泄密：若未定稿任务预绑定了插件账号，核对其来源插件批次是否仍与当前认领插件一致；
+            // 防跨插件账号上下文泄密：若未定稿任务预绑定了插件账号，核对其来源插件批次（或非批次单任务静态归属）是否仍与当前认领插件一致；
             // 一旦站点归属切换或原插件停用/卸载导致由另一插件接管，立即剥离原插件账号并清零落盘。
-            if task.plugin_account.is_some()
-                && let Some(bid) = task.batch_id
-            {
-                let mismatched_source = self
-                    .write(|tx| {
+            if task.plugin_account.is_some() {
+                let mismatched_source = if let Some(bid) = task.batch_id {
+                    self.write(|tx| {
                         let mismatch = match crate::batch_store::get_batch(tx, bid)? {
                             Some(batch) => match &batch.source {
                                 crate::BatchSource::Plugin { plugin_id, .. } => {
@@ -2890,7 +2936,18 @@ impl Shared {
                         }
                         Ok(mismatch)
                     })
-                    .map_err(|error| Stop::of(&error))?;
+                    .map_err(|error| Stop::of(&error))?
+                } else {
+                    let winner_matches = matches!(
+                        self.plugins.claims().lookup_sync(&task.spec.url),
+                        Ok(solen_plugin::ClaimDecision::Plugin(ref winner)) if winner == &plugin
+                    );
+                    if !winner_matches {
+                        self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
+                            .map_err(|error| Stop::of(&error))?;
+                    }
+                    !winner_matches
+                };
                 if mismatched_source {
                     task.plugin_account = None;
                 }

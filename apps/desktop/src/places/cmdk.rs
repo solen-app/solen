@@ -292,9 +292,6 @@ impl PlacesState {
                     }),
                 )
                 .child(panel)
-                .when_some(self.render_bulk_download_modal(cx), |scrim, modal| {
-                    scrim.child(modal)
-                })
                 .into_any_element(),
         )
     }
@@ -426,7 +423,8 @@ impl PlacesState {
                 focused_candidate,
             } => match *resolution {
                 PasteResolution::OpenContainer { url, .. } => {
-                    self.render_cmdk_dataset_preview(url, true, narrow, done_names, cx)
+                    let can_open_places = self.capabilities.has_places;
+                    self.render_cmdk_dataset_preview(url, can_open_places, narrow, done_names, cx)
                 }
                 PasteResolution::DownloadBatch { url, .. } => {
                     self.render_cmdk_dataset_preview(url, false, narrow, done_names, cx)
@@ -1620,20 +1618,21 @@ impl PlacesState {
                 GenericItemOpen::Page { target } | GenericItemOpen::Expand { target } => {
                     let target = target.clone();
                     let title = item.title.clone();
-                    self.close_cmdk(window, cx);
-                    self.single_viewing_stage = true;
-                    self.open_standalone_generic_target(
-                        StandaloneGenericReq {
-                            plugin_id,
-                            plugin_name,
-                            account_id,
-                            target,
-                            title,
-                        },
-                        window,
-                        cx,
-                    );
-                    cx.emit(PlacesEvent::SwitchSection(super::WorkspaceSection::Places));
+                    let req = StandaloneGenericReq {
+                        plugin_id,
+                        plugin_name,
+                        account_id,
+                        target,
+                        title,
+                    };
+                    if self.capabilities.has_places {
+                        self.close_cmdk(window, cx);
+                        self.single_viewing_stage = true;
+                        self.open_standalone_generic_target(req, window, cx);
+                        cx.emit(PlacesEvent::SwitchSection(super::WorkspaceSection::Places));
+                    } else {
+                        self.open_generic_target_in_cmdk(req, window, cx);
+                    }
                 }
                 GenericItemOpen::Download { .. } => {
                     if let Some(dl) = generic_item_to_download(&item) {

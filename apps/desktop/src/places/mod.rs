@@ -534,6 +534,16 @@ impl PlacesState {
         if !self.cmdk.open {
             return;
         }
+        if matches!(
+            self.bulk_modal,
+            Some(
+                BulkModalState::Preparing { .. }
+                    | BulkModalState::Ready { .. }
+                    | BulkModalState::Failed { .. }
+            )
+        ) {
+            self.cancel_bulk_modal(cx);
+        }
         self.cmdk.open = false;
         self.cmdk.paste = None;
         self.cmdk_dataset = None;
@@ -709,8 +719,18 @@ impl PlacesState {
                     }
                     _ => None,
                 };
+                let is_non_account_paste = match container {
+                    ContainerRef::Generic(g) => g.account.is_none(),
+                    ContainerRef::Storage(s) => {
+                        s.account.is_none()
+                            && !self.plugin_storage_requires_account(plugin_id, cx)
+                            && !self.is_public_account_root(plugin_id, &s.path)
+                    }
+                    ContainerRef::Video(_) => false,
+                };
                 if let Some(ds) = &mut built {
                     ds.from_pasted_url = Some(url.clone());
+                    ds.is_non_account_paste = is_non_account_paste;
                 }
                 self.cmdk_dataset = built;
             }
@@ -799,6 +819,32 @@ impl PlacesState {
             .collect();
 
         self.cmdk.search_total_sources = searchable_sources.len();
+        if searchable_sources.is_empty() {
+            return;
+        }
+        // 真正的输入防抖：先等待 160ms 无新按键后再向各插件发起 generic_search RPC，避免连续击键打爆上游配额
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _gone = this.update(cx, move |this, cx| {
+                if !this.cmdk.open || this.cmdk.search_seq != seq {
+                    return;
+                }
+                this.dispatch_debounced_cmdk_searches(seq, trimmed, searchable_sources, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_debounced_cmdk_searches(
+        &mut self,
+        seq: u64,
+        trimmed: String,
+        searchable_sources: Vec<SearchableSource>,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.tasks.read(cx).service().clone();
         for src in searchable_sources {
             let pid = src.plugin_id;
             let pname = src.plugin_name;
@@ -806,10 +852,6 @@ impl PlacesState {
             let handle =
                 service.generic_search(&pid, acc_id.clone(), trimmed.clone(), src.filters, None);
             cx.spawn(async move |this, cx| {
-                // 轻量防抖：若用户在 110ms 内继续输入，则旧 seq 在返回后会被直接丢弃
-                cx.background_executor()
-                    .timer(Duration::from_millis(110))
-                    .await;
                 let res = handle.await;
                 let _gone = this.update(cx, move |this, cx| {
                     if !this.cmdk.open || this.cmdk.search_seq != seq {
@@ -974,24 +1016,21 @@ impl PlacesState {
         });
     }
 
-    /// 在 `⌘K` 容器预览点击「在位置中打开」：零拷贝将预览数据移交位置主舞台，并记入「最近打开」（非已登录账户根时）。
+    /// 在 `⌘K` 容器预览点击「在位置中打开」：零拷贝将预览数据移交位置主舞台，并仅在非账户级粘贴目标时记入「最近打开」。
     pub(super) fn open_cmdk_container_in_places(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.capabilities.has_places {
+            return;
+        }
         let Some(ds) = self.cmdk_dataset.take() else {
             return;
         };
-        let is_signed_in_account = ds.account_id.as_ref().is_some_and(|aid| {
-            self.sidebar
-                .accounts
-                .iter()
-                .any(|row| row.plugin_id == ds.plugin_id && row.account_id.as_ref() == Some(aid))
-        });
 
         let mut new_selection = None;
-        if !is_signed_in_account
+        if ds.is_non_account_paste
             && let Some(desc) = ds.pin_descriptor()
             && let Ok(rec) = self
                 .tasks
@@ -1015,17 +1054,66 @@ impl PlacesState {
         self.reset_filter_input_for(DatasetHost::PlacesStage, window, cx);
         if let Some(sel) = new_selection {
             self.selection = Some(sel);
-        } else if let Some(aid) = &ds.account_id {
+        } else if !ds.is_non_account_paste
+            && self
+                .sidebar
+                .accounts
+                .iter()
+                .any(|row| row.plugin_id == ds.plugin_id && row.account_id == ds.account_id)
+        {
             self.selection = Some(PlacesSelection::Account(
                 ds.plugin_id.clone(),
-                Some(aid.clone()),
+                ds.account_id.clone(),
             ));
+        } else {
+            self.selection = None;
         }
         self.single_viewing_stage = true;
         self.stage_dataset = Some(ds);
         self.close_cmdk(window, cx);
         cx.emit(PlacesEvent::SwitchSection(WorkspaceSection::Places));
         cx.notify();
+    }
+
+    fn plugin_storage_requires_account(&self, plugin_id: &str, cx: &App) -> bool {
+        self.tasks
+            .read(cx)
+            .service()
+            .plugins()
+            .into_iter()
+            .find(|p| p.id == plugin_id)
+            .and_then(|p| p.provides)
+            .and_then(|prov| prov.storage)
+            .is_some_and(|st| st.accounts)
+    }
+
+    fn is_public_account_root(&self, plugin_id: &str, path: &str) -> bool {
+        path.trim_matches('/').is_empty()
+            && self
+                .sidebar
+                .accounts
+                .iter()
+                .any(|row| row.plugin_id == plugin_id && row.account_id.is_none())
+    }
+
+    fn default_active_account_for(&self, plugin_id: &str, cx: &App) -> Option<String> {
+        self.tasks
+            .read(cx)
+            .service()
+            .plugins()
+            .into_iter()
+            .find(|p| p.id == plugin_id)
+            .and_then(|p| {
+                p.accounts
+                    .iter()
+                    .find(|a| a.is_default && a.state == solen_app::PluginAccountState::Active)
+                    .or_else(|| {
+                        p.accounts
+                            .iter()
+                            .find(|a| a.state == solen_app::PluginAccountState::Active)
+                    })
+                    .map(|a| a.account_id.clone())
+            })
     }
 
     /// `⌘K` 中按下 `Enter` 或 `⌘↵`（`force_enqueue = true`）。
@@ -1707,6 +1795,90 @@ impl PlacesState {
         );
     }
 
+    /// 当未安装任何 `Places` 插件（仅启用纯搜索/认领类插件）时，直接在 `⌘K` 内展开 `generic` 页面供浏览与入队。
+    pub(super) fn open_generic_target_in_cmdk(
+        &mut self,
+        req: StandaloneGenericReq,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_filter_input_for(DatasetHost::CmdKPreview, window, cx);
+        let seq = self.alloc_seq();
+        let origin = DatasetOrigin {
+            request_seq: seq,
+            plugin_id: req.plugin_id.clone(),
+            plugin_name: req.plugin_name.clone(),
+            account_id: req.account_id.clone(),
+            account_label: None,
+        };
+        self.cmdk_dataset = Some(DatasetState::new_loading(origin.clone(), req.title.clone()));
+        self.cmdk.paste = Some(CmdKPasteState::Resolved {
+            resolution: Box::new(PasteResolution::OpenContainer {
+                url: req.target.clone(),
+                plugin_id: req.plugin_id.clone(),
+                account_id: req.account_id.clone(),
+                container: ContainerRef::Generic(solen_app::plugin::GenericContainerRef {
+                    account: req.account_id.clone(),
+                    target: req.target.clone(),
+                }),
+                preview: Box::new(ContainerPreview::Error {
+                    message: String::new(),
+                    account_required: false,
+                }),
+            }),
+            focused_candidate: 0,
+        });
+        let handle = self.tasks.read(cx).service().generic_list(
+            &req.plugin_id,
+            req.account_id,
+            req.target.clone(),
+            None,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let res = handle.await;
+            let _gone = this.update(cx, move |this, cx| {
+                if this
+                    .cmdk_dataset
+                    .as_ref()
+                    .is_none_or(|ds| ds.request_seq != seq)
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(page)) => {
+                        this.cmdk_dataset = Some(DatasetState::from_generic_page(
+                            origin,
+                            req.target,
+                            Vec::new(),
+                            page,
+                        ));
+                    }
+                    Ok(Err(error)) => {
+                        if let Some(ds) = &mut this.cmdk_dataset {
+                            ds.body = DatasetBody::Error {
+                                title: req.title,
+                                message: i18n::error(&error),
+                                account_required: is_auth_error(&error),
+                            };
+                        }
+                    }
+                    Err(join_err) => {
+                        if let Some(ds) = &mut this.cmdk_dataset {
+                            ds.body = DatasetBody::Error {
+                                title: req.title,
+                                message: join_err.to_string(),
+                                account_required: false,
+                            };
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn open_recent_place(
         &mut self,
         rec: &RecentPlace,
@@ -1720,10 +1892,14 @@ impl PlacesState {
             PlaceIconKind::Topic => StorageRootKind::Topic,
             _ => StorageRootKind::Folder,
         };
+        let fallback_account = match rec.target_kind {
+            PlaceTargetKind::Generic => self.default_active_account_for(&rec.plugin_id, cx),
+            PlaceTargetKind::Storage => None,
+        };
         self.open_stored_target(
             StoredTargetReq {
                 plugin_id: rec.plugin_id.clone(),
-                account_id: None,
+                account_id: fallback_account,
                 target_kind: rec.target_kind,
                 root: rec.root.clone(),
                 root_kind,
@@ -2862,8 +3038,11 @@ impl PlacesState {
             Some(BulkModalState::Ready { folder, .. }) => folder.clone(),
             _ => None,
         };
+        self.bulk_req_seq = self.bulk_req_seq.wrapping_add(1);
+        let req_seq = self.bulk_req_seq;
         self.active_bulk_plan_id = Some(plan_id.clone());
         self.bulk_modal = Some(BulkModalState::Confirming {
+            req_seq,
             source_title: source_title.clone(),
             file_count,
         });
@@ -2875,12 +3054,20 @@ impl PlacesState {
         cx.spawn_in(window, async move |this, cx| {
             let res = handle.await;
             let _gone = this.update_in(cx, move |this, window, cx| {
-                this.active_bulk_plan_id = None;
+                let is_current_session = matches!(
+                    this.bulk_modal,
+                    Some(BulkModalState::Confirming { req_seq: cur, .. }) if cur == req_seq
+                );
+                if is_current_session {
+                    this.active_bulk_plan_id = None;
+                }
                 match res {
                     Ok(Ok(outcome)) => {
-                        this.bulk_modal = None;
-                        if this.cmdk.open {
-                            this.close_cmdk(window, cx);
+                        if is_current_session {
+                            this.bulk_modal = None;
+                            if this.cmdk.open {
+                                this.close_cmdk(window, cx);
+                            }
                         }
                         if outcome.enqueued_count > 0 {
                             let n = outcome.enqueued_count;
@@ -2900,16 +3087,17 @@ impl PlacesState {
                             this.show_undo_toast(outcome.task_ids, title, String::new(), cx);
                         }
                     }
-                    Ok(Err(error)) => {
+                    Ok(Err(error)) if is_current_session => {
                         this.bulk_modal = Some(BulkModalState::Failed {
                             message: i18n::error(&error),
                         });
                     }
-                    Err(join_err) => {
+                    Err(join_err) if is_current_session => {
                         this.bulk_modal = Some(BulkModalState::Failed {
                             message: join_err.to_string(),
                         });
                     }
+                    Ok(Err(_)) | Err(_) => {}
                 }
                 cx.notify();
             });

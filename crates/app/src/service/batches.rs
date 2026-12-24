@@ -2882,6 +2882,14 @@ impl Shared {
 
     /// 在已提交存储且仍持 `store` 锁的前提下，为新插入的 `Preparing` 任务登记准备流并发出 [`Event::Added`]。
     pub(super) fn launch_prepared_task_in_lock(self: &Arc<Self>, task: Task) {
+        self.launch_prepared_task_with_entry_in_lock(task, Entry::Fresh);
+    }
+
+    pub(super) fn launch_prepared_task_with_entry_in_lock(
+        self: &Arc<Self>,
+        task: Task,
+        entry: Entry,
+    ) {
         let id = task.id;
         let cancel = CancellationToken::new();
         let step = super::prepare::Step::Identifying;
@@ -2895,9 +2903,7 @@ impl Shared {
         });
         let shared = self.clone();
         self.tracker.spawn(async move {
-            shared
-                .run_flow(Flow { id, cancel, guard }, Entry::Fresh)
-                .await;
+            shared.run_flow(Flow { id, cancel, guard }, entry).await;
         });
     }
 

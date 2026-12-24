@@ -143,31 +143,13 @@ fn first_grapheme_upper(text: &str) -> String {
         .unwrap_or_else(|| "•".to_owned())
 }
 
-/// 生成位置左栏与来源行使用的双字符等宽徽标文本（如 `WebDAV` -> `WD`，`Telegram` -> `TG`，`GitHub` -> `GH`）。
+/// 生成位置左栏与来源行使用的通用双字符等宽徽标文本（纯通用字母/词首提取，不含任何特定插件名分支）。
 pub fn place_glyph_code(name: &str) -> String {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return "PL".to_owned();
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("webdav") {
-        return "WD".to_owned();
-    }
-    if lower.contains("openlist") || lower.contains("alist") {
-        return "OL".to_owned();
-    }
-    if lower.contains("telegram") {
-        return "TG".to_owned();
-    }
-    if lower.contains("github") {
-        return "GH".to_owned();
-    }
-    if lower.contains("hugging") {
-        return "HF".to_owned();
-    }
-    if lower.starts_with("s3") || lower.contains(" s3") {
-        return "S3".to_owned();
-    }
+    // 1. 优先提取驼峰/大写字母或数字组合（如 "GitHub" -> "GH", "WebDAV" -> "WD", "OpenList" -> "OL", "S3" -> "S3"）
     let uppers: String = trimmed
         .chars()
         .filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -176,13 +158,26 @@ pub fn place_glyph_code(name: &str) -> String {
     if uppers.len() == 2 {
         return uppers;
     }
+    // 2. 多词名称取前两个词的首个 ASCII 字母数字（如 "hugging face" -> "HF"）
+    let word_initials: String = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| w.chars().find(|c| c.is_ascii_alphanumeric()))
+        .take(2)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if word_initials.len() == 2 {
+        return word_initials;
+    }
+    // 3. 单词取前两个 ASCII 字母数字大写
     let ascii: String = trimmed
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .take(2)
+        .map(|c| c.to_ascii_uppercase())
         .collect();
     if ascii.len() == 2 {
-        return ascii.to_ascii_uppercase();
+        return ascii;
     }
     first_grapheme_upper(trimmed)
 }
@@ -342,4 +337,19 @@ pub fn render_artwork(
                 .truncate()
                 .child(poster_title)
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_glyph_code_extracts_generic_initials_without_plugin_special_cases() {
+        assert_eq!(place_glyph_code("GitHub"), "GH");
+        assert_eq!(place_glyph_code("WebDAV / OpenList"), "WD");
+        assert_eq!(place_glyph_code("Hugging Face"), "HF");
+        assert_eq!(place_glyph_code("S3 Bucket"), "S3");
+        assert_eq!(place_glyph_code("telegram"), "TE");
+        assert_eq!(place_glyph_code("家里的存储"), "家");
+    }
 }

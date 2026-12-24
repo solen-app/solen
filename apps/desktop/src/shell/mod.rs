@@ -2112,6 +2112,20 @@ impl Shell {
         cx.notify();
     }
 
+    /// 当前是否具备唤起 `⌘K` 统一浮层的能力（`0` 个契约/已启用插件时保持纯下载器形态不弹出空壳浮层）。
+    fn cmdk_available(&self, cx: &gpui_kit::App) -> bool {
+        let caps = self.places.read(cx).capabilities();
+        caps.show_section_switcher
+            || caps.has_search
+            || self
+                .tasks
+                .read(cx)
+                .service()
+                .plugins()
+                .iter()
+                .any(|p| p.enabled && p.provides.is_some())
+    }
+
     /// 打开 `⌘K` 粘贴与搜索统一浮层（可带预填查询/链接）。
     pub(super) fn open_cmdk_palette(
         &mut self,
@@ -2119,9 +2133,22 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.question.is_some() {
+        if self.question.is_some()
+            || self.editing_headers.is_some()
+            || self.task_proxy.is_some()
+            || !self.cmdk_available(cx)
+        {
             return;
         }
+        if let Some(OpenOverlay {
+            kind: Overlay::Plugins(view),
+            ..
+        }) = &self.overlay
+            && view.read(cx).has_active_flow_or_modal()
+        {
+            return;
+        }
+        self.close_overlay(window, cx);
         self.popover = None;
         self.speed_popover = None;
         self.more = None;
@@ -2406,6 +2433,9 @@ impl Render for Shell {
         let undo_toast = self
             .places
             .update(cx, |places, cx| places.render_undo_toast(cx));
+        let places_bulk_modal = self
+            .places
+            .update(cx, |places, cx| places.render_bulk_download_modal(cx));
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
         let standby_empty = tasks.rows().is_empty() && tasks.batches().is_empty();
@@ -2446,6 +2476,7 @@ impl Render for Shell {
             .child(self.render_notices(tasks, column, standby_empty, cx))
             .children(undo_toast)
             .children(cmdk_overlay)
+            .children(places_bulk_modal)
             .children(self.bulk_panel(width, height, cx))
             .children(self.render_question(width, height, cx))
     }

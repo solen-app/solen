@@ -36,6 +36,7 @@ pub enum BulkModalState {
     },
     /// 阶段二：正在分批解析并原子入队（中途取消不残留未确认半批）。
     Confirming {
+        req_seq: u64,
         source_title: String,
         file_count: usize,
     },
@@ -74,9 +75,6 @@ impl PlacesState {
             .min_h_0()
             .flex()
             .child(content)
-            .when_some(self.render_bulk_download_modal(cx), |ws, modal| {
-                ws.child(modal)
-            })
     }
 
     /// 渲染位置左栏：严格只有「常用」「账户」「最近打开」三组 + 底部账户统计与管理联动。
@@ -830,8 +828,8 @@ impl PlacesState {
             .children(children)
     }
 
-    /// 渲染两阶段整体下载统计与确认浮层（覆盖在位置舞台或 `⌘K` 浮层上）。
-    pub(super) fn render_bulk_download_modal(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    /// 渲染两阶段整体下载统计与确认浮层（由顶层窗口统一挂载，避免嵌套进 `⌘K` 遮罩产生冒泡误关）。
+    pub fn render_bulk_download_modal(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let modal = self.bulk_modal.as_ref()?;
 
         let panel_body: Div = match modal {
@@ -1052,6 +1050,7 @@ impl PlacesState {
             BulkModalState::Confirming {
                 source_title,
                 file_count,
+                ..
             } => div()
                 .flex()
                 .flex_col()
@@ -1135,8 +1134,11 @@ impl PlacesState {
                 .items_center()
                 .justify_center()
                 .p(px(20.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
+                        .id("places-bulk-panel")
                         .w(px(460.))
                         .max_w_full()
                         .p(px(22.))
@@ -1144,6 +1146,8 @@ impl PlacesState {
                         .border_1()
                         .border_color(theme::outline())
                         .bg(theme::bg())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .child(panel_body),
                 )
                 .into_any_element(),
