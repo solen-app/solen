@@ -157,7 +157,15 @@ def generic_list(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, objec
                         "id": "x1",
                         "title": "pkg.zip",
                         "attrs": {"size": 100},
-                        "open": {"kind": "download", "url": "https://cdn.example.test/pkg.zip"},
+                        "open": {
+                            "kind": "download",
+                            "url": "https://cdn.example.test/pkg.zip",
+                            "headers": {
+                                "Authorization": "Bearer generic-list-secret",
+                                "Cookie": "gsid=secret",
+                                "X-Public": "list-ok",
+                            },
+                        },
                     }
                 ]
             }
@@ -167,7 +175,28 @@ def generic_list(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, objec
 
 @plugin.on_generic_search
 def generic_search(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
-    return {"title": f"q:{req.get('q')}", "view": "rows", "sections": []}
+    return {
+        "title": f"q:{req.get('q')}",
+        "view": "rows",
+        "sections": [
+            {
+                "items": [
+                    {
+                        "id": "s1",
+                        "title": "search.zip",
+                        "open": {
+                            "kind": "download",
+                            "url": "https://cdn.example.test/search.zip",
+                            "headers": {
+                                "Authorization": "Bearer generic-search-secret",
+                                "X-Public": "search-ok",
+                            },
+                        },
+                    }
+                ]
+            }
+        ],
+    }
 
 
 if __name__ == "__main__":
@@ -262,7 +291,7 @@ if __name__ == "__main__":
         assert_eq!(cap1["hasSearch"], true);
         assert_eq!(cap1["showSectionSwitcher"], true);
 
-        // paste.inspect 返回容器与第一层预览
+        // paste.inspect 返回容器与第一层预览，且必须剥离 generic 下载项的敏感头
         let pasted = client
             .call(
                 "paste.inspect",
@@ -273,6 +302,14 @@ if __name__ == "__main__":
         assert_eq!(pasted["kind"], "open-container");
         assert_eq!(pasted["preview"]["kind"], "generic");
         assert_eq!(pasted["preview"]["page"]["title"], "repo/ctrl");
+        let pasted_str = pasted.to_string();
+        assert!(
+            !pasted_str.contains("generic-list-secret") && !pasted_str.contains("gsid=secret"),
+            "paste.inspect 容器预览严禁外泄 generic 敏感头：{pasted_str}"
+        );
+        let preview_open = &pasted["preview"]["page"]["sections"][0]["items"][0]["open"];
+        assert_eq!(preview_open["hasSensitiveHeaders"], true);
+        assert_eq!(preview_open["headers"], json!({ "X-Public": "list-ok" }));
 
         // 位置持久化与契约操作
         let rec = client
@@ -332,6 +369,27 @@ if __name__ == "__main__":
         );
         assert_eq!(sres["headers"], json!([["X-Safe", "ok"]]));
 
+        let glist = client
+            .call(
+                "places.genericList",
+                json!({ "pluginId": "ctrl-v3", "target": "top" }),
+            )
+            .await
+            .unwrap();
+        let glist_str = glist.to_string();
+        assert!(
+            !glist_str.contains("generic-list-secret") && !glist_str.contains("gsid=secret"),
+            "places.genericList 严禁外泄敏感头：{glist_str}"
+        );
+        assert_eq!(
+            glist["page"]["sections"][0]["items"][0]["open"]["hasSensitiveHeaders"],
+            true
+        );
+        assert_eq!(
+            glist["page"]["sections"][0]["items"][0]["open"]["headers"],
+            json!({ "X-Public": "list-ok" })
+        );
+
         let gsearch = client
             .call(
                 "places.genericSearch",
@@ -340,6 +398,19 @@ if __name__ == "__main__":
             .await
             .unwrap();
         assert_eq!(gsearch["page"]["title"], "q:hello");
+        let gsearch_str = gsearch.to_string();
+        assert!(
+            !gsearch_str.contains("generic-search-secret"),
+            "places.genericSearch 严禁外泄敏感头：{gsearch_str}"
+        );
+        assert_eq!(
+            gsearch["page"]["sections"][0]["items"][0]["open"]["hasSensitiveHeaders"],
+            true
+        );
+        assert_eq!(
+            gsearch["page"]["sections"][0]["items"][0]["open"]["headers"],
+            json!({ "X-Public": "search-ok" })
+        );
 
         let plan = client
             .call(

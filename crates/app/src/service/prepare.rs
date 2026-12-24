@@ -2963,25 +2963,19 @@ impl Shared {
                     Ok(solen_plugin::ResolveUrlOutput::Download(mut items)) => {
                         if items.len() == 1 {
                             let item = items.remove(0);
-                            let mut validated_headers = Vec::with_capacity(item.headers.len());
-                            for (k, v) in item.headers {
-                                if hs_m3u8_core::check_option_header(&k, &v).is_ok() {
-                                    validated_headers.push((k, v));
-                                }
-                            }
-                            let (safe_headers, secret_headers) =
-                                crate::browser::split_sensitive_headers(&validated_headers);
+                            let (_, secret_headers) =
+                                crate::browser::split_sensitive_headers(&item.headers);
                             if !secret_headers.is_empty() {
                                 self.write(|tx| store::mark_private(tx, flow.id))
                                     .map_err(|error| Stop::of(&error))?;
-                                let mut eph = lock(&self.ephemeral_headers);
-                                let entry = eph.entry(flow.id).or_default();
-                                entry.extend(secret_headers);
+                                // 仅做内存敏感标记占位，完整头交由 follow_plugin_redirect 在跨源合并后统一拆分入 ephemeral_headers，
+                                // 避免提前剥离导致跨源重定向清空敏感头或未清理旧扩展 Cookie。
+                                lock(&self.ephemeral_headers).entry(flow.id).or_default();
                             }
                             v3_outcome_override =
                                 Some(Ok(PluginResolved::Redirect(solen_plugin::Redirect {
                                     url: item.url,
-                                    headers: safe_headers,
+                                    headers: item.headers,
                                     expected_checksum: item.expected_checksum,
                                 })));
                         } else {

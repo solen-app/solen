@@ -178,7 +178,15 @@ def resolve_url(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object
     if "/folder" in url:
         return open_storage("drive-root", "/album")
     if "/single" in url:
-        return download_items([{{"url": f"{{HTTP_BASE}}/files/one.bin", "title": "one.bin", "size": 10}}])
+        return download_items([{{
+            "url": f"{{HTTP_BASE}}/files/one.bin",
+            "title": "single-cross-origin.bin",
+            "size": 10,
+            "headers": {{
+                "Authorization": "Bearer cross-origin-secret",
+                "X-Safe": "from-resolve-url",
+            }},
+        }}])
     fail("unsupported", "不支持该链接")
 
 
@@ -338,8 +346,10 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
     // 启动本地 HTTP 文件服务器（同时核验 storage.resolve 返回的敏感头经内存 ephemeral_headers 送达）
     let served_count = Arc::new(AtomicUsize::new(0));
     let auth_header_seen = Arc::new(AtomicUsize::new(0));
+    let cross_origin_auth_seen = Arc::new(AtomicUsize::new(0));
     let served_clone = served_count.clone();
     let auth_clone = auth_header_seen.clone();
+    let cross_origin_clone = cross_origin_auth_seen.clone();
     let http_base = rt.block_on(async move {
         let app = Router::new().route(
             "/files/{name}",
@@ -347,12 +357,17 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
                 move |AxumPath(name): AxumPath<String>, headers: axum::http::HeaderMap| {
                     let served = served_clone.clone();
                     let auth = auth_clone.clone();
+                    let cross = cross_origin_clone.clone();
                     async move {
                         served.fetch_add(1, Ordering::Relaxed);
-                        if headers.get("authorization").and_then(|v| v.to_str().ok())
-                            == Some("Bearer secret-storage-token")
-                        {
-                            auth.fetch_add(1, Ordering::Relaxed);
+                        match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                            Some("Bearer secret-storage-token") => {
+                                auth.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Some("Bearer cross-origin-secret") => {
+                                cross.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
                         }
                         let len = match name.as_str() {
                             "one.bin" => 10,
@@ -582,6 +597,61 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
             .unwrap()
     });
     assert!(matches!(direct, PasteResolution::DirectDownload { .. }));
+
+    // 5b. 协议 3 claims.resolve_url 单文件跨源重定向下载：敏感头必须送达跨源目标且绝不落盘到 SQLite
+    let single_task = rt.block_on(async {
+        service
+            .add(
+                Intake {
+                    url: Url::parse("https://drive.example.test/single").unwrap(),
+                    headers: Vec::new(),
+                    post_body: None,
+                    folder: downloads.clone(),
+                },
+                1001,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    rt.block_on(async {
+        loop {
+            if let Ok(t) = service.task(single_task.id) {
+                if t.status == Status::Done {
+                    assert!(
+                        t.spec
+                            .headers
+                            .iter()
+                            .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")),
+                        "单文件跨源重定向敏感头绝不能落盘：{:?}",
+                        t.spec.headers
+                    );
+                    assert!(
+                        t.spec
+                            .headers
+                            .iter()
+                            .any(|(k, v)| k == "X-Safe" && v == "from-resolve-url"),
+                        "非敏感头应正常保留：{:?}",
+                        t.spec.headers
+                    );
+                    break;
+                }
+                if let Status::Failed(f) = &t.status {
+                    panic!("协议 3 单文件跨源重定向任务失败：{f:?}");
+                }
+            }
+            if events.recv().await.is_none() {
+                panic!("等待协议 3 单文件跨源重定向任务完成超时");
+            }
+        }
+    });
+    assert!(
+        cross_origin_auth_seen.load(Ordering::Relaxed) >= 1,
+        "跨源重定向目标必须收到 claims.resolve_url 返回的敏感鉴权头"
+    );
+    rt.block_on(async {
+        service.discard(single_task.id).await.unwrap().unwrap();
+    });
 
     // 直接通过旧 add_url 提交容器链接不得变成「网页中未找到视频」假任务，应明确以容器引导拒绝
     let container_task = rt.block_on(async {

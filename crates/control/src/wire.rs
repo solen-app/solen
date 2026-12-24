@@ -1913,7 +1913,7 @@ pub fn paste_resolution(res: &solen_app::PasteResolution) -> Value {
                 }),
                 solen_app::ContainerPreview::Generic(page) => json!({
                     "kind": "generic",
-                    "page": page,
+                    "page": generic_page(page),
                 }),
                 solen_app::ContainerPreview::Video(v) => json!({
                     "kind": "video",
@@ -1943,6 +1943,50 @@ pub fn paste_resolution(res: &solen_app::PasteResolution) -> Value {
             "pluginId": plugin_id,
         }),
     }
+}
+
+/// 序列化协议第 3 版通用列表 / 搜索页，剥离所有 `open.kind == "download"` 条目中的敏感鉴权头。
+pub fn generic_page(page: &solen_app::plugin::GenericPage) -> Value {
+    let mut sanitized = page.clone();
+    let mut sensitive_flags: Vec<Vec<Option<bool>>> = Vec::with_capacity(sanitized.sections.len());
+    for section in &mut sanitized.sections {
+        let mut row_flags = Vec::with_capacity(section.items.len());
+        for item in &mut section.items {
+            let flag = match &mut item.open {
+                solen_app::plugin::GenericItemOpen::Download { headers, .. } => {
+                    let pairs: Vec<(String, String)> = headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let (safe, secret) = solen_app::browser::split_sensitive_headers(&pairs);
+                    headers.clear();
+                    for (k, v) in safe {
+                        headers.insert(k, v);
+                    }
+                    Some(!secret.is_empty())
+                }
+                _ => None,
+            };
+            row_flags.push(flag);
+        }
+        sensitive_flags.push(row_flags);
+    }
+    let mut val = serde_json::to_value(&sanitized).unwrap_or_else(|_| json!({}));
+    if let Some(sections) = val.get_mut("sections").and_then(Value::as_array_mut) {
+        for (sec_val, flags) in sections.iter_mut().zip(sensitive_flags) {
+            if let Some(items) = sec_val.get_mut("items").and_then(Value::as_array_mut) {
+                for (item_val, flag) in items.iter_mut().zip(flags) {
+                    if let (Some(has_secret), Some(open_obj)) = (
+                        flag,
+                        item_val.get_mut("open").and_then(Value::as_object_mut),
+                    ) {
+                        open_obj.insert("hasSensitiveHeaders".to_owned(), Value::Bool(has_secret));
+                    }
+                }
+            }
+        }
+    }
+    val
 }
 
 pub fn bulk_summary(summary: &solen_app::BulkDownloadSummary) -> Value {

@@ -844,7 +844,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
         ),
         Call::GenericList(req) => later(
             handle.generic_list(&req.plugin_id, req.account_id, req.target, req.cursor),
-            |page| json!({ "page": page }),
+            |page| json!({ "page": wire::generic_page(&page) }),
         ),
         Call::GenericSearch(req) => later(
             handle.generic_search(
@@ -854,7 +854,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 req.filters,
                 req.cursor,
             ),
-            |page| json!({ "page": page }),
+            |page| json!({ "page": wire::generic_page(&page) }),
         ),
         Call::BulkPrepare(req) => {
             let source = match req.source {

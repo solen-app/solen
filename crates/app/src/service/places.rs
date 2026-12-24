@@ -146,7 +146,6 @@ impl BulkDownloadRegistry {
             slots.remove(plan_id);
             return false;
         }
-        Self::prune_stale_locked(&mut slots);
         slots.insert(
             plan_id.to_owned(),
             BulkPlanSlot::Ready {
@@ -154,6 +153,7 @@ impl BulkDownloadRegistry {
                 created_at: Instant::now(),
             },
         );
+        Self::prune_stale_locked(&mut slots);
         true
     }
 
@@ -240,6 +240,17 @@ impl BulkDownloadRegistry {
 }
 
 /// RAII 守卫：保证阶段二无论成功、取消、报错或 panic 均移除 `Confirming` 槽位。
+struct PreparingSlotGuard {
+    shared: Arc<Shared>,
+    plan_id: String,
+}
+
+impl Drop for PreparingSlotGuard {
+    fn drop(&mut self) {
+        self.shared.bulk_downloads.abandon_preparing(&self.plan_id);
+    }
+}
+
 struct ConfirmSlotGuard {
     shared: Arc<Shared>,
     plan_id: String,
@@ -1091,13 +1102,12 @@ impl Shared {
         source: BulkDownloadSource,
     ) -> Result<BulkDownloadSummary, Error> {
         let (plan_id, cancel) = self.bulk_downloads.start_preparing();
-        let result = self
-            .prepare_bulk_download_inner(&plan_id, source, &cancel)
-            .await;
-        if result.is_err() {
-            self.bulk_downloads.abandon_preparing(&plan_id);
-        }
-        result
+        let _guard = PreparingSlotGuard {
+            shared: self.clone(),
+            plan_id: plan_id.clone(),
+        };
+        self.prepare_bulk_download_inner(&plan_id, source, &cancel)
+            .await
     }
 
     async fn prepare_bulk_download_inner(
