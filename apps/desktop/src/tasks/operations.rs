@@ -770,7 +770,10 @@ impl Tasks {
             .result
             .as_ref()
             .filter(|res| {
-                !res.segment_bytes && (playable.expects_primary_file() || spec.file().is_some())
+                !res.segment_bytes
+                    && (playable.expects_primary_file()
+                        || spec.file().is_some()
+                        || spec.web().is_some())
             })
             .map(|res| res.bytes);
         let row = self.row_mut(id).expect("上方已确认任务存在");
