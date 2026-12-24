@@ -711,13 +711,14 @@ impl Tasks {
     /// 不改任务记录和做种路径。手工定位只用于本次会话中的打开和显示。
     pub fn check_output(&mut self, id: TaskId, located: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(row) = self
-            .row_mut(id)
+            .row(id)
             .filter(|r| r.task.status == Status::Done && !r.discarding)
         else {
             return;
         };
         let spec = &row.task.spec;
         let paths: Vec<_> = spec.outputs().into_iter().map(PathBuf::from).collect();
+        let mut torrent_probe = None;
         let playable = match &spec.kind {
             Kind::Hls(hls) => match &hls.output {
                 solen_app::OutputSpec::Mp4(_) | solen_app::OutputSpec::Matroska(_) => {
@@ -726,10 +727,41 @@ impl Tasks {
                 solen_app::OutputSpec::Hls(_) => PlayableOutput::HlsDir,
                 solen_app::OutputSpec::Both { .. } => PlayableOutput::FileOrHlsDir,
             },
-            Kind::Web(_) => PlayableOutput::File,
-            Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => {
+            Kind::Web(web) => {
+                let has_media = web
+                    .video
+                    .as_ref()
+                    .is_some_and(|key| key.video.maybe() || key.audio.maybe())
+                    || web.audio.as_ref().is_some_and(|key| key.audio.maybe());
+                if has_media {
+                    PlayableOutput::File
+                } else {
+                    PlayableOutput::None
+                }
+            }
+            Kind::File(file) => {
+                if solen_app::is_playable_media(&file.path) {
+                    PlayableOutput::File
+                } else {
+                    PlayableOutput::None
+                }
+            }
+            Kind::Torrent(torrent) => {
+                torrent_probe = Some((torrent.root.clone(), self.service.torrent_files(id)));
                 PlayableOutput::None
             }
+            Kind::Cloud(cloud) => {
+                let files = self.service.cloud_files(id).unwrap_or_default();
+                match cloud
+                    .root
+                    .as_deref()
+                    .and_then(|root| solen_app::done_target_for_cloud(root, &files).1)
+                {
+                    Some(media_path) => PlayableOutput::ResolvedFile(media_path),
+                    None => PlayableOutput::None,
+                }
+            }
+            Kind::Pending(_) => PlayableOutput::None,
         };
         let expected = row.task.checksums.sha256.clone();
         // BT、云离线与本地 HLS 的字节数是文件总和，不能与根目录的大小比较。
@@ -741,10 +773,20 @@ impl Tasks {
                 !res.segment_bytes && (playable.expects_primary_file() || spec.file().is_some())
             })
             .map(|res| res.bytes);
+        let row = self.row_mut(id).expect("上方已确认任务存在");
         row.reading += 1;
         let reading = row.reading;
         row.present = None;
         let checking = cx.background_executor().spawn(async move {
+            let playable = if let Some((root, handle)) = torrent_probe {
+                let files = handle.await.ok().and_then(Result::ok).unwrap_or_default();
+                match solen_app::done_target_for_torrent(&root, &files).1 {
+                    Some(media_path) => PlayableOutput::ResolvedFile(media_path),
+                    None => PlayableOutput::None,
+                }
+            } else {
+                playable
+            };
             check_paths(&paths, playable, located, expected.as_deref(), size)
         });
         cx.spawn(async move |this, cx| {
@@ -761,6 +803,8 @@ impl Tasks {
                     Err(reason) => Present {
                         playable: false,
                         playable_path: None,
+                        openable: false,
+                        open_risky: false,
                         shown: None,
                         issue: Some(reason),
                     },
@@ -1626,12 +1670,14 @@ impl Tasks {
 }
 
 /// 已完成任务的输出在播放时的预期磁盘形态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PlayableOutput {
-    /// 非可直接播放的音视频成品（通用文件、BT、云离线等）
+    /// 非可直接播放的音视频成品（单文件时可系统默认打开，目录时仅在文件管理器中显示）
     None,
-    /// 单文件音视频成品（MP4 / MKV / 网页视频）
+    /// 单文件音视频成品（MP4 / MKV / 网页音视频 / 直链音视频）
     File,
+    /// 容器输出（BT / 云离线）中解析出的唯一音视频成品文件路径
+    ResolvedFile(PathBuf),
     /// 本地 HLS 成品目录（存在非空 `index.m3u8` 即可直接播放）
     HlsDir,
     /// 主输出为单文件，备选输出为本地 HLS 目录（`OutputSpec::Both`）
@@ -1639,11 +1685,11 @@ enum PlayableOutput {
 }
 
 impl PlayableOutput {
-    fn expects_primary_file(self) -> bool {
+    fn expects_primary_file(&self) -> bool {
         matches!(self, Self::File | Self::FileOrHlsDir)
     }
 
-    fn allows_hls_dir(self) -> bool {
+    fn allows_hls_dir(&self) -> bool {
         matches!(self, Self::HlsDir | Self::FileOrHlsDir)
     }
 }
@@ -1728,9 +1774,13 @@ fn check_paths(
             )
         };
         let can_play = expected_playable.expects_primary_file();
+        let openable = !can_play;
+        let open_risky = openable && solen_app::is_executable_file(&path);
         return Ok(Present {
             playable: can_play,
             playable_path: can_play.then(|| path.clone()),
+            openable,
+            open_risky,
             shown: Some(path),
             issue: Some(issue.to_owned()),
         });
@@ -1749,19 +1799,28 @@ fn check_paths(
             }
             Ok(meta) if index > 0 && !meta.is_dir() => continue,
             Ok(meta) => {
-                let playable_path = if meta.is_file() {
-                    (expected_playable.expects_primary_file() && index == 0).then(|| path.clone())
-                } else if meta.is_dir() {
-                    expected_playable
+                let playable_path = match &expected_playable {
+                    PlayableOutput::ResolvedFile(media_path) if index == 0 => media_path
+                        .metadata()
+                        .ok()
+                        .is_some_and(|m| m.is_file())
+                        .then(|| media_path.clone()),
+                    _ if meta.is_file() => (expected_playable.expects_primary_file() && index == 0)
+                        .then(|| path.clone()),
+                    _ if meta.is_dir() => expected_playable
                         .allows_hls_dir()
                         .then(|| local_hls_playlist(path))
-                        .flatten()
-                } else {
-                    None
+                        .flatten(),
+                    _ => None,
                 };
+                let playable = playable_path.is_some();
+                let openable = !playable && index == 0 && meta.is_file();
+                let open_risky = openable && solen_app::is_executable_file(path);
                 return Ok(Present {
-                    playable: playable_path.is_some(),
+                    playable,
                     playable_path,
+                    openable,
+                    open_risky,
                     shown: Some(path.clone()),
                     issue: (index > 0).then(|| {
                         tr!(
@@ -1891,5 +1950,88 @@ mod output_tests {
                 .unwrap();
             assert_eq!(local_hls_playlist(&link_dir), None);
         }
+    }
+
+    #[test]
+    fn check_paths_classifies_resolved_media_safe_single_file_executable_and_directory() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. 普通非可执行单文件（.pdf / .zip）
+        let pdf = root.path().join("guide.pdf");
+        std::fs::write(&pdf, b"pdf-bytes").unwrap();
+        let present_pdf = check_paths(
+            std::slice::from_ref(&pdf),
+            PlayableOutput::None,
+            None,
+            None,
+            Some(9),
+        )
+        .unwrap();
+        assert!(!present_pdf.playable);
+        assert!(present_pdf.openable);
+        assert!(!present_pdf.open_risky);
+        assert_eq!(present_pdf.shown, Some(pdf));
+
+        // 2. 可执行单文件（.exe）：openable=true 且 open_risky=true
+        let exe = root.path().join("setup.EXE");
+        std::fs::write(&exe, b"mz").unwrap();
+        let present_exe = check_paths(
+            std::slice::from_ref(&exe),
+            PlayableOutput::None,
+            None,
+            None,
+            Some(2),
+        )
+        .unwrap();
+        assert!(!present_exe.playable);
+        assert!(present_exe.openable);
+        assert!(present_exe.open_risky);
+
+        // 3. 多文件种子目录包含唯一音视频文件（1 个 .mkv + .nfo）：playable=true 且 playable_path 指向 .mkv
+        let movie_dir = root.path().join("MovieDir");
+        std::fs::create_dir(&movie_dir).unwrap();
+        let mkv = movie_dir.join("movie.mkv");
+        std::fs::write(&mkv, b"mkv").unwrap();
+        std::fs::write(movie_dir.join("info.nfo"), b"nfo").unwrap();
+        let present_movie = check_paths(
+            std::slice::from_ref(&movie_dir),
+            PlayableOutput::ResolvedFile(mkv.clone()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(present_movie.playable);
+        assert_eq!(present_movie.playable_path, Some(mkv.clone()));
+        assert!(!present_movie.openable);
+        assert_eq!(present_movie.shown, Some(movie_dir.clone()));
+
+        // 若该唯一媒体文件被移走但目录仍在：playable 回退为 false，不提供无效播放按钮
+        std::fs::remove_file(&mkv).unwrap();
+        let present_missing_media = check_paths(
+            std::slice::from_ref(&movie_dir),
+            PlayableOutput::ResolvedFile(mkv),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!present_missing_media.playable);
+        assert_eq!(present_missing_media.playable_path, None);
+        assert!(!present_missing_media.openable);
+        assert_eq!(present_missing_media.shown, Some(movie_dir.clone()));
+
+        // 4. 多文件目录（无唯一媒体）：既不可播放也不直接打开，仅 Reveal
+        let present_dir = check_paths(
+            std::slice::from_ref(&movie_dir),
+            PlayableOutput::None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!present_dir.playable);
+        assert!(!present_dir.openable);
+        assert_eq!(present_dir.shown, Some(movie_dir));
     }
 }

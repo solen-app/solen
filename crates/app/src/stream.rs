@@ -387,22 +387,45 @@ pub(crate) fn mime_for_filename(name: &str) -> &'static str {
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("m3u8") => "application/vnd.apple.mpegurl",
-        Some("mp4" | "m4v") => "video/mp4",
-        Some("mkv") => "video/x-matroska",
-        Some("webm") => "video/webm",
-        Some("mov") => "video/quicktime",
-        Some("ts" | "m2ts" | "mts") => "video/mp2t",
-        Some("avi") => "video/x-msvideo",
-        Some("flv") => "video/x-flv",
-        Some("wmv") => "video/x-ms-wmv",
-        Some("mpg" | "mpeg") => "video/mpeg",
-        Some("mp3") => "audio/mpeg",
-        Some("m4a") => "audio/mp4",
-        Some("flac") => "audio/flac",
-        Some("ogg" | "oga") => "audio/ogg",
-        Some("wav") => "audio/wav",
-        _ => "application/octet-stream",
+        Some(ext) => media_mime_for_ext(ext).unwrap_or("application/octet-stream"),
+        None => "application/octet-stream",
     }
+}
+
+/// 主流音视频媒体文件扩展名（小写、不含点）对应的 MIME 类型。
+/// 供完成态「播放」入口与本机流式播放共用同一份后缀集合。
+fn media_mime_for_ext(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "avi" => "video/x-msvideo",
+        "flv" => "video/x-flv",
+        "wmv" => "video/x-ms-wmv",
+        "mpg" | "mpeg" => "video/mpeg",
+        "3gp" => "video/3gpp",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" | "alac" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wma" => "audio/x-ms-wma",
+        "aiff" => "audio/aiff",
+        _ => return None,
+    })
+}
+
+/// 判断文件路径或文件名是否命中受支持的主流音视频扩展名（不区分大小写）。
+pub fn is_playable_media(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| media_mime_for_ext(&ext).is_some())
 }
 
 /// 判断文件名或路径扩展名是否属于可边下边播的常见音视频容器。

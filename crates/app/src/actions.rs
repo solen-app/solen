@@ -1,8 +1,11 @@
 //! 任务此刻能做什么、先做什么：按状态、失败的种类、是否直播、是否选了只写出已录的决定。界面、托盘与控制协议都照它
 //! 给出操作（[`crate::Handle::actions`]）。
 
+use std::path::{Component, Path, PathBuf};
+
+use crate::stream::is_playable_media;
 use crate::web::Container;
-use crate::{FailureKind, Kind, OutputSpec, Status, Task};
+use crate::{CloudFile, FailureKind, Kind, OutputSpec, Status, Task, TorrentFile};
 
 /// 对任务能做的一件事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +49,10 @@ pub enum Action {
     Seed,
     /// 停止做种
     StopSeeding,
-    /// 播放写出的视频
+    /// 播放写出的音视频
     Play,
+    /// 用系统默认关联程序打开单个非音视频成品文件（仅桌面 UI 用户显式点击，不经控制协议暴露）
+    Open,
     /// 在文件管理器里显示输出
     Reveal,
     /// 排队中的任务绕过同时下载上限立即开始
@@ -70,6 +75,20 @@ pub struct Plan {
     pub resume_after_headers: bool,
 }
 
+/// 已完成任务在 `Task` 主记录之外的成品形态判定（用于 BT/云离线等多文件任务的唯一音视频文件与单文件识别）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DoneTarget {
+    /// 未提供额外文件列表信息：仅依据 [`crate::TaskSpec`] 自身推导
+    #[default]
+    Auto,
+    /// 存在唯一可播放音视频成品
+    Playable,
+    /// 单个非音视频常规文件（`risky` 为 true 表示高风险可执行程序或脚本，主按钮保持 [`Action::Reveal`]）
+    SingleFile { risky: bool },
+    /// 多文件目录或不可直接播放/打开的输出（仅 [`Action::Reveal`]）
+    Directory,
+}
+
 /// 任务在存储之外的情况，操作要按它定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Situation {
@@ -85,6 +104,8 @@ pub struct Situation {
     pub plugin_installable: bool,
     /// 已连接支持 `site_cookies` 的浏览器扩展且当前任务为非无痕 HTTP(S) 任务
     pub site_cookie_extension: bool,
+    /// 已完成任务的成品形态（由磁盘核验或文件列表解析给出；非完成态忽略）
+    pub done_target: DoneTarget,
 }
 
 /// 任务 `task` 此刻的操作。
@@ -163,10 +184,23 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
             if task.seeding {
                 actions.push(Action::StopSeeding);
             }
-            if playable(task) {
-                actions.push(Action::Play);
+            match effective_done_target(task, situation.done_target) {
+                DoneTarget::Playable => {
+                    actions.push(Action::Play);
+                    actions.push(Action::Reveal);
+                }
+                DoneTarget::SingleFile { risky: false } => {
+                    actions.push(Action::Open);
+                    actions.push(Action::Reveal);
+                }
+                DoneTarget::SingleFile { risky: true } => {
+                    actions.push(Action::Reveal);
+                    actions.push(Action::Open);
+                }
+                DoneTarget::Directory | DoneTarget::Auto => {
+                    actions.push(Action::Reveal);
+                }
             }
-            actions.push(Action::Reveal);
             if task.spec.torrent().is_some() && !task.seeding {
                 actions.push(Action::Seed);
             }
@@ -190,17 +224,175 @@ fn unresumable(task: &Task) -> bool {
     }
 }
 
-/// 输出里有能播放的音视频：HLS 任务写出的 MP4 / MKV / 本地 HLS 目录、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
-fn playable(task: &Task) -> bool {
+/// 高风险可执行程序、安装器与脚本扩展名（小写、不含点）：打开操作退居次按钮，主按钮保持在文件管理器中显示。
+const EXECUTABLE_EXTS: &[&str] = &[
+    "exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "vbs", "vbe", "js", "jse", "wsf",
+    "wsh", "ps1", "psm1", "reg", "hta", "cpl", "jar", "sh", "command", "run", "appimage", "bin",
+    "apk", "pkg", "deb", "rpm", "flatpak",
+];
+
+/// 判断文件路径是否属于高风险可执行文件、安装器或脚本（不区分大小写）。
+pub fn is_executable_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| EXECUTABLE_EXTS.contains(&ext.as_str()))
+}
+
+/// 将相对路径安全拼接到基准目录下；拒绝绝对路径、前缀与 `..` 穿越。
+fn safe_relative_join(base: &Path, rel: &str) -> Option<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    let mut out = base.to_path_buf();
+    let mut pushed = false;
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => {
+                out.push(part);
+                pushed = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    pushed.then_some(out)
+}
+
+/// 根据 BT 任务根目录与文件列表推导完成态成品形态及唯一可播放媒体文件路径。
+/// - 已选定文件中恰好只有 1 个音视频文件时返回 `(DoneTarget::Playable, Some(media_path))`；
+/// - 含 2 个及以上音视频文件时不猜测单集，返回 `(DoneTarget::Directory, None)`；
+/// - 单文件非音视频种子返回 `(DoneTarget::SingleFile { risky }, None)`。
+pub fn done_target_for_torrent(
+    root: &Path,
+    files: &[TorrentFile],
+) -> (DoneTarget, Option<PathBuf>) {
+    let Some(save_dir) = root.parent() else {
+        return (DoneTarget::Directory, None);
+    };
+    if files.is_empty() {
+        return if is_playable_media(root) {
+            (DoneTarget::Playable, Some(root.to_path_buf()))
+        } else {
+            (DoneTarget::Directory, None)
+        };
+    }
+    let wanted: Vec<&TorrentFile> = files.iter().filter(|f| f.wanted).collect();
+    let mut media_paths = wanted
+        .iter()
+        .filter(|f| is_playable_media(Path::new(&f.path)))
+        .filter_map(|f| {
+            let candidate = safe_relative_join(save_dir, &f.path)?;
+            (candidate == root || candidate.starts_with(root)).then_some(candidate)
+        });
+    if let Some(first) = media_paths.next() {
+        if media_paths.next().is_none() {
+            return (DoneTarget::Playable, Some(first));
+        }
+        return (DoneTarget::Directory, None);
+    }
+    if files.len() == 1 && wanted.len() == 1 {
+        let is_single_root = safe_relative_join(save_dir, &wanted[0].path)
+            .is_some_and(|candidate| candidate == root);
+        if is_single_root {
+            return (
+                DoneTarget::SingleFile {
+                    risky: is_executable_file(root),
+                },
+                None,
+            );
+        }
+    }
+    (DoneTarget::Directory, None)
+}
+
+/// 根据云离线任务根目录与文件列表推导完成态成品形态及唯一可播放媒体文件路径。
+/// - 未跳过文件中恰好只有 1 个音视频文件时返回 `(DoneTarget::Playable, Some(media_path))`；
+/// - 含 2 个及以上音视频文件时不猜测单集，返回 `(DoneTarget::Directory, None)`；
+/// - 单文件非音视频任务（`path` 为空串）返回 `(DoneTarget::SingleFile { risky }, None)`。
+pub fn done_target_for_cloud(root: &Path, files: &[CloudFile]) -> (DoneTarget, Option<PathBuf>) {
+    let active: Vec<&CloudFile> = files.iter().filter(|f| !f.skipped).collect();
+    if active.is_empty() {
+        return if is_playable_media(root) {
+            (DoneTarget::Playable, Some(root.to_path_buf()))
+        } else {
+            (DoneTarget::Directory, None)
+        };
+    }
+    let resolve = |f: &CloudFile| -> Option<PathBuf> {
+        if f.path.is_empty() {
+            Some(root.to_path_buf())
+        } else {
+            safe_relative_join(root, &f.path)
+        }
+    };
+    let mut media_paths = active
+        .iter()
+        .filter_map(|f| resolve(f))
+        .filter(|p| is_playable_media(p));
+    if let Some(first) = media_paths.next() {
+        if media_paths.next().is_none() {
+            return (DoneTarget::Playable, Some(first));
+        }
+        return (DoneTarget::Directory, None);
+    }
+    if active.len() == 1 && active[0].path.is_empty() {
+        return (
+            DoneTarget::SingleFile {
+                risky: is_executable_file(root),
+            },
+            None,
+        );
+    }
+    (DoneTarget::Directory, None)
+}
+
+/// 结合任务自身规格与外部提供的 [`DoneTarget`]，确定完成态成品形态。
+fn effective_done_target(task: &Task, hint: DoneTarget) -> DoneTarget {
+    if hint != DoneTarget::Auto {
+        return hint;
+    }
     match &task.spec.kind {
-        Kind::Hls(_) => true,
+        Kind::Hls(_) => DoneTarget::Playable,
         Kind::Web(web) => {
-            web.video
+            let has_media = web
+                .video
                 .as_ref()
                 .is_some_and(|key| key.video.maybe() || key.audio.maybe())
-                || web.audio.as_ref().is_some_and(|key| key.audio.maybe())
+                || web.audio.as_ref().is_some_and(|key| key.audio.maybe());
+            if has_media {
+                DoneTarget::Playable
+            } else {
+                DoneTarget::SingleFile {
+                    risky: is_executable_file(&web.path),
+                }
+            }
         }
-        Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
+        Kind::File(file) => {
+            if is_playable_media(&file.path) {
+                DoneTarget::Playable
+            } else {
+                DoneTarget::SingleFile {
+                    risky: is_executable_file(&file.path),
+                }
+            }
+        }
+        Kind::Torrent(torrent) => {
+            if is_playable_media(&torrent.root) {
+                DoneTarget::Playable
+            } else {
+                DoneTarget::Directory
+            }
+        }
+        Kind::Cloud(cloud) => {
+            if cloud.root.as_deref().is_some_and(is_playable_media) {
+                DoneTarget::Playable
+            } else {
+                DoneTarget::Directory
+            }
+        }
+        Kind::Pending(_) => DoneTarget::Directory,
     }
 }
 
@@ -594,6 +786,7 @@ mod tests {
             pages: true,
             plugin_installable: false,
             site_cookie_extension: false,
+            done_target: DoneTarget::Auto,
         };
         plan(task, situation).actions
     }
@@ -747,6 +940,7 @@ mod tests {
             pages: true,
             plugin_installable: true,
             site_cookie_extension: false,
+            done_target: DoneTarget::Auto,
         };
         assert_eq!(
             plan(&web_failed, installable).actions,
@@ -759,6 +953,7 @@ mod tests {
             pages: true,
             plugin_installable: false,
             site_cookie_extension: true,
+            done_target: DoneTarget::Auto,
         };
         assert_eq!(
             plan(&failed(FailureKind::WebCookiesDenied), with_ext).actions,
@@ -800,6 +995,175 @@ mod tests {
         assert_eq!(
             of(&live_offline, true, false),
             [WriteRecorded, Resume, EditHeaders, Discard]
+        );
+    }
+
+    #[test]
+    fn done_file_tasks_distinguish_media_safe_single_file_and_executable() {
+        let file_task = |path: &str| {
+            task(
+                Kind::File(crate::FileSpec {
+                    path: PathBuf::from(path),
+                    expected: crate::Expected::default(),
+                    chunk_size: None,
+                }),
+                "https://a.example/download",
+                Status::Done,
+            )
+        };
+        // 直链音视频（不区分大小写）主按钮为 Play，次按钮为 Reveal
+        assert_eq!(
+            of(&file_task("/m/video.MP4"), false, false),
+            [Play, Reveal, Forget, DeleteFiles]
+        );
+        assert_eq!(
+            of(&file_task("/m/track.flac"), false, false),
+            [Play, Reveal, Forget, DeleteFiles]
+        );
+        assert_eq!(
+            of(&file_task("/m/clip.opus"), false, false),
+            [Play, Reveal, Forget, DeleteFiles]
+        );
+        // 普通非可执行单文件：主按钮为 Open，次按钮为 Reveal
+        for safe in [
+            "/m/manual.pdf",
+            "/m/archive.zip",
+            "/m/installer.dmg",
+            "/m/ubuntu.iso",
+            "/m/photo.PNG",
+        ] {
+            assert_eq!(
+                of(&file_task(safe), false, false),
+                [Open, Reveal, Forget, DeleteFiles],
+                "expected Open first for {safe}"
+            );
+        }
+        // 高风险可执行文件/脚本：主按钮保持 Reveal，Open 退为次按钮防止误触执行
+        for risky in [
+            "/m/setup.EXE",
+            "/m/install.msi",
+            "/m/run.bat",
+            "/m/script.ps1",
+            "/m/deploy.sh",
+            "/m/app.AppImage",
+            "/m/pkg.apk",
+            "/m/mac.pkg",
+            "/m/tool.jar",
+        ] {
+            assert_eq!(
+                of(&file_task(risky), false, false),
+                [Reveal, Open, Forget, DeleteFiles],
+                "expected Reveal first for {risky}"
+            );
+        }
+    }
+
+    #[test]
+    fn done_target_for_torrent_and_cloud_resolves_unique_media_and_single_files() {
+        let root_dir = Path::new("/m/MovieDir");
+        let tf = |index, path: &str, wanted| TorrentFile {
+            index,
+            path: path.into(),
+            size: 100,
+            done: 100,
+            wanted,
+            shares_previous_piece: false,
+        };
+        // 经典「1 个视频正片 + 字幕 + nfo」种子：定位唯一视频文件
+        let single_video_with_subs = vec![
+            tf(0, "MovieDir/movie.mkv", true),
+            tf(1, "MovieDir/movie.srt", true),
+            tf(2, "MovieDir/info.nfo", true),
+        ];
+        assert_eq!(
+            done_target_for_torrent(root_dir, &single_video_with_subs),
+            (
+                DoneTarget::Playable,
+                Some(PathBuf::from("/m/MovieDir/movie.mkv"))
+            )
+        );
+
+        // 多集视频种子：2 个及以上已选音视频文件不猜测单集
+        let multi_episode = vec![
+            tf(0, "MovieDir/ep01.mp4", true),
+            tf(1, "MovieDir/ep02.mp4", true),
+            tf(2, "MovieDir/ep01.srt", true),
+        ];
+        assert_eq!(
+            done_target_for_torrent(root_dir, &multi_episode),
+            (DoneTarget::Directory, None)
+        );
+
+        // 多集种子中用户仅勾选 1 集：恰好 1 个已选音视频文件可播放
+        let one_wanted_episode = vec![
+            tf(0, "MovieDir/ep01.mp4", true),
+            tf(1, "MovieDir/ep02.mp4", false),
+        ];
+        assert_eq!(
+            done_target_for_torrent(root_dir, &one_wanted_episode),
+            (
+                DoneTarget::Playable,
+                Some(PathBuf::from("/m/MovieDir/ep01.mp4"))
+            )
+        );
+
+        // 单文件非音视频种子（普通文档 vs 可执行安装器）
+        assert_eq!(
+            done_target_for_torrent(Path::new("/m/guide.pdf"), &[tf(0, "guide.pdf", true)]),
+            (DoneTarget::SingleFile { risky: false }, None)
+        );
+        assert_eq!(
+            done_target_for_torrent(Path::new("/m/setup.exe"), &[tf(0, "setup.exe", true)]),
+            (DoneTarget::SingleFile { risky: true }, None)
+        );
+
+        // 云离线：单视频 + 字幕文件夹、双集视频、单文件非音视频
+        let cf = |id: &str, path: &str, skipped: bool| CloudFile {
+            id: id.into(),
+            path: path.into(),
+            size: 100,
+            gcid: "0".repeat(40),
+            fetched: !skipped,
+            done: !skipped,
+            skipped,
+        };
+        assert_eq!(
+            done_target_for_cloud(
+                root_dir,
+                &[
+                    cf("1", "film.mp4", false),
+                    cf("2", "film.srt", false),
+                    cf("3", "extra.mkv", true),
+                ]
+            ),
+            (
+                DoneTarget::Playable,
+                Some(PathBuf::from("/m/MovieDir/film.mp4"))
+            )
+        );
+        assert_eq!(
+            done_target_for_cloud(
+                root_dir,
+                &[cf("1", "ep01.mp4", false), cf("2", "ep02.mp4", false)]
+            ),
+            (DoneTarget::Directory, None)
+        );
+        assert_eq!(
+            done_target_for_cloud(Path::new("/m/pack.zip"), &[cf("1", "", false)]),
+            (DoneTarget::SingleFile { risky: false }, None)
+        );
+        assert_eq!(
+            done_target_for_cloud(Path::new("/m/run.sh"), &[cf("1", "", false)]),
+            (DoneTarget::SingleFile { risky: true }, None)
+        );
+        // 拒绝相对路径穿越
+        assert_eq!(
+            done_target_for_torrent(root_dir, &[tf(0, "../escape.mp4", true)]),
+            (DoneTarget::Directory, None)
+        );
+        assert_eq!(
+            done_target_for_cloud(root_dir, &[cf("1", "../escape.mp4", false)]),
+            (DoneTarget::Directory, None)
         );
     }
 }

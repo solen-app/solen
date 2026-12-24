@@ -73,6 +73,7 @@ pub(super) fn row_plan(row: &Row) -> solen_app::Plan {
             pages: true,
             plugin_installable: false,
             site_cookie_extension: false,
+            done_target: solen_app::DoneTarget::Auto,
         },
     )
 }

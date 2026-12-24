@@ -829,6 +829,7 @@ impl Shell {
                 tr!("停止做种", "停止做種", "Stop seeding").into(),
             ),
             Action::Play => ("play", tr!("播放", "播放", "Play").into()),
+            Action::Open => ("open", tr!("打开", "開啟", "Open").into()),
             Action::Reveal => ("reveal", reveal().into()),
         };
         let destructive = matches!(action, Action::DeleteFiles)
@@ -900,6 +901,28 @@ impl Shell {
                 .update(cx, |tasks, cx| tasks.stop_seeding(id, cx)),
             Action::Play => {
                 self.play_task_default(id, true, cx);
+            }
+            Action::Open => {
+                let shown = row
+                    .present
+                    .as_ref()
+                    .filter(|present| present.openable)
+                    .and_then(|present| present.shown.clone());
+                if let Some(path) = shown {
+                    if path.is_file() {
+                        cx.open_with_system(&path);
+                    } else {
+                        self.tell(
+                            tr!(
+                                "文件已不在原处，无法打开。",
+                                "檔案已不在原處，無法開啟。",
+                                "File not found. Cannot open."
+                            )
+                            .to_owned(),
+                            cx,
+                        );
+                    }
+                }
             }
             Action::Reveal => {
                 let shown = row

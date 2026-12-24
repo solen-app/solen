@@ -4305,6 +4305,7 @@ impl Shared {
             site_cookie_extension: !self.is_ephemeral(task.id)
                 && self.has_site_cookie_extension()
                 && matches!(task.spec.url.scheme(), "http" | "https"),
+            done_target: crate::DoneTarget::Auto,
         };
         crate::plan(task, situation)
     }
