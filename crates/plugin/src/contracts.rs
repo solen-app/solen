@@ -172,13 +172,13 @@ impl ProvidesSpec {
             .collect()
     }
 
-    /// 该插件是否应触发顶层「位置」功能区可见（声明了 `storage`，或声明了含非空 `lists` 的 `generic`）。
+    /// 该插件是否应出现在「浏览」功能区中（声明了 `storage`，或声明了含列表/搜索能力的 `generic`）。
     pub fn contributes_places(&self) -> bool {
         self.storage.is_some()
             || self
                 .generic
                 .as_ref()
-                .is_some_and(|generic| !generic.lists.is_empty())
+                .is_some_and(|generic| !generic.lists.is_empty() || generic.search.is_some())
     }
 
     /// 该插件是否声明了影视能力（`video`）。

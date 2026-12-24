@@ -2186,17 +2186,21 @@ impl Shell {
         if let Some(sec_raw) = action.section.as_deref() {
             let target = match sec_raw {
                 "download" => WorkspaceSection::Download,
-                "places" => WorkspaceSection::Places,
+                "browse" | "places" => WorkspaceSection::Places,
                 other => return Err(format!("未知的 section: {other}")),
             };
             self.switch_workspace_section(target, window, cx);
-            if target == WorkspaceSection::Places
-                && let Some(pid) = action.plugin_id.clone()
-            {
-                let aid = action.account_id.clone();
-                self.places.update(cx, |places, cx| {
-                    places.open_plugin_in_places(pid, aid, window, cx);
-                });
+            if target == WorkspaceSection::Places {
+                if let Some(pid) = action.plugin_id.clone() {
+                    let aid = action.account_id.clone();
+                    self.places.update(cx, |places, cx| {
+                        places.open_plugin_in_places(pid, aid, window, cx);
+                    });
+                } else {
+                    self.places.update(cx, |places, cx| {
+                        places.return_to_browse_overview(window, cx);
+                    });
+                }
             }
         }
         if let Some(plugins_open) = action.plugins_open {
@@ -2388,7 +2392,7 @@ impl Render for Shell {
         } else if !in_download_section {
             self.places
                 .update(cx, |places, cx| {
-                    places.render_places_workspace(single, &done_names, cx)
+                    places.render_places_workspace(width, single, &done_names, cx)
                 })
                 .into_any_element()
         } else if standby {

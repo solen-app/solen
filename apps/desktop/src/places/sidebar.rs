@@ -1,28 +1,34 @@
-//! 「位置」原生功能区布局：固定三组左栏（常用 / 账户 / 最近打开，绝不展开目录树）+ 右侧面包屑舞台 + 两阶段整体下载确认框。
+//! 「浏览」原生功能区布局：
+//! 1. 外层平铺总览页（顶部「范围下拉 + 内容搜索/粘贴网址框」、常用收藏快捷胶囊、已启用可浏览插件响应式平铺卡片网格）；
+//! 2. 内层单插件专属页（点击插件卡片后进入：插件下拉快切、账号切换与原地内嵌登录/服务器连接、页内搜索、本插件收藏与数据列表）；
+//! 3. 两阶段整体下载统计与确认浮层。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
+use solen_app::plugin::Op;
 use solen_app::{
-    BulkDownloadSummary, PinnedPlace, PlaceAccountRow, PluginAccountState, RecentPlace,
+    BulkDownloadSummary, PinnedPlace, PlaceAccountListEntry, PluginAccountState, PluginInfo,
+    PluginState, RecentPlace,
 };
 
 use super::dataset::{BreadcrumbTarget, DatasetBody, DatasetHost, DatasetState};
 use super::image_cache::render_glyph;
-use super::{PlacesEvent, PlacesSelection, PlacesState};
-use crate::widgets::{
-    self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, KEY_RADIUS, Kind, Size, Toward,
-};
-use crate::{format, theme};
+use super::{AccountGenericListReq, BrowsePluginCategory, BrowseRoute, PlacesEvent, PlacesState};
+use crate::widgets::{self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, KEY_RADIUS, Kind, Size};
+use crate::{format, i18n, theme};
 
-/// 双栏模式下「位置」左栏固定宽度（对齐设计稿 `.side.tree { width: 270px }`）。
-const PLACES_SIDEBAR_WIDTH: f32 = 276.;
+/// 平铺总览页与单插件页的最大居中内容宽度。
+const BROWSE_MAX_WIDTH: f32 = 1060.;
 
 /// 两阶段整体下载（文件夹递归 / 频道筛选结果）的确认面板状态。
 #[derive(Debug, Clone)]
@@ -45,27 +51,22 @@ pub enum BulkModalState {
 }
 
 impl PlacesState {
-    /// 渲染完整的「位置」顶层功能区（支持双栏与窄窗单栏自动切换）。
+    /// 渲染完整的「浏览」顶层功能区（平铺总览页 ↔ 单插件专属页）。
     pub fn render_places_workspace(
         &mut self,
+        viewport_width: f32,
         single: bool,
         done_names: &BTreeSet<String>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let content = if single {
-            if self.single_viewing_stage && self.stage_dataset.is_some() {
-                self.render_places_stage(true, done_names, cx)
-            } else {
-                self.render_places_sidebar(None, true, cx)
+        let has_open_dropdown =
+            self.overview.scope_menu_open || self.plugin_switcher_open || self.account_menu_open;
+
+        let main_view = match self.route.clone() {
+            BrowseRoute::Overview => self.render_browse_overview(viewport_width, single, cx),
+            BrowseRoute::Plugin { plugin_id } => {
+                self.render_plugin_exclusive_page(&plugin_id, single, done_names, cx)
             }
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .child(self.render_places_sidebar(Some(PLACES_SIDEBAR_WIDTH), false, cx))
-                .child(self.render_places_stage(false, done_names, cx))
         };
 
         div()
@@ -74,314 +75,1198 @@ impl PlacesState {
             .min_w_0()
             .min_h_0()
             .flex()
-            .child(content)
+            .when(has_open_dropdown, |root| {
+                root.child(
+                    div()
+                        .id("browse-dropdown-backdrop")
+                        .occlude()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.overview.scope_menu_open = false;
+                                this.plugin_switcher_open = false;
+                                this.account_menu_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .child(main_view)
     }
 
-    /// 渲染位置左栏：严格只有「常用」「账户」「最近打开」三组 + 底部账户统计与管理联动。
-    fn render_places_sidebar(
-        &self,
-        fixed_width: Option<f32>,
+    /// 列出所有已启用且正常的可浏览契约插件（`contributes_places()`）。
+    fn active_browse_plugins(&self, cx: &Context<Self>) -> Vec<PluginInfo> {
+        self.tasks
+            .read(cx)
+            .service()
+            .plugins()
+            .into_iter()
+            .filter(|p| {
+                p.enabled
+                    && !matches!(p.state, PluginState::Broken(_))
+                    && p.provides
+                        .as_ref()
+                        .is_some_and(|pr| pr.contributes_places())
+            })
+            .collect()
+    }
+
+    // =========================================================================
+    // 外层：平铺总览页（顶部「下拉选范围 + 搜索/粘网址」+ 常用收藏 + 插件平铺网格）
+    // =========================================================================
+
+    fn render_browse_overview(
+        &mut self,
+        viewport_width: f32,
         single: bool,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Div {
-        let mut groups: Vec<AnyElement> = Vec::new();
+        let all_plugins = self.active_browse_plugins(cx);
+        let searchable_plugins: Vec<PluginInfo> = all_plugins
+            .iter()
+            .filter(|p| {
+                p.provides
+                    .as_ref()
+                    .and_then(|pr| pr.generic.as_ref())
+                    .is_some_and(|g| g.search.is_some())
+            })
+            .cloned()
+            .collect();
 
-        // 1. 常用（Pinned）
-        let has_pins = !self.sidebar.pinned.is_empty();
-        let editing = self.editing_pins;
-        groups.push(
-            div()
-                .mt(px(2.))
-                .mx(px(4.))
-                .mb(px(2.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(11.5))
-                .text_color(theme::ink_3())
-                .child(tr!("常用", "常用", "Pinned"))
-                .when(has_pins, |hdr| {
-                    hdr.child(
-                        div()
-                            .id("places-edit-pins")
-                            .text_color(if editing {
-                                theme::accent()
-                            } else {
-                                theme::ink_2()
-                            })
-                            .hover(|s| s.text_color(theme::ink()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.editing_pins = !this.editing_pins;
-                                cx.notify();
-                            }))
-                            .child(if editing {
-                                tr!("完成", "完成", "Done")
-                            } else {
-                                tr!("编辑", "編輯", "Edit")
-                            }),
-                    )
-                })
-                .into_any_element(),
-        );
+        let pad_x = if single { 18. } else { 28. };
+        let search_bar = self.render_overview_search_bar(&all_plugins, &searchable_plugins, cx);
 
-        if self.sidebar.pinned.is_empty() {
-            groups.push(
-                div()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .text_size(px(12.))
-                    .text_color(theme::ink_3())
-                    .child(tr!(
-                        "在目录或仓库点击「固定到常用」即可快速直达",
-                        "在目錄或儲存庫按一下「釘選至常用」即可快速直達",
-                        "Pin frequently used folders or repositories here"
-                    ))
-                    .into_any_element(),
-            );
+        let has_query = !self.overview.query.trim().is_empty();
+        let content_section = if has_query {
+            self.render_overview_search_results(cx)
         } else {
-            for pin in &self.sidebar.pinned {
-                groups.push(self.render_pinned_sidebar_row(pin, single, cx));
-            }
-        }
+            self.render_overview_tiles_body(&all_plugins, viewport_width, pad_x, cx)
+        };
 
-        // 2. 账户（Accounts）
-        groups.push(
+        // 范围下拉菜单（浮于搜索栏左下方）
+        let scope_dropdown = self
+            .overview
+            .scope_menu_open
+            .then(|| self.render_overview_scope_dropdown(&all_plugins, &searchable_plugins, cx));
+
+        div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
             div()
-                .mt(px(14.))
-                .mx(px(4.))
-                .mb(px(2.))
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .px(px(pad_x))
+                .pt(px(18.))
+                .pb(px(28.))
                 .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(11.5))
-                .text_color(theme::ink_3())
-                .child(tr!("账户", "帳戶", "Accounts"))
+                .flex_col()
                 .child(
                     div()
-                        .id("places-add-account")
-                        .text_color(theme::ink_2())
-                        .hover(|s| s.text_color(theme::ink()))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(PlacesEvent::OpenPluginsForPlaces { add_account: true });
-                        }))
-                        .child(tr!("添加", "新增", "Add")),
+                        .relative()
+                        .w_full()
+                        .max_w(px(BROWSE_MAX_WIDTH))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .gap(px(20.))
+                        .child(search_bar)
+                        .child(content_section)
+                        .children(scope_dropdown),
+                )
+                .overflow_y_scrollbar()
+                .id("browse-overview-scroll"),
+        )
+    }
+
+    fn render_overview_search_bar(
+        &self,
+        all_plugins: &[PluginInfo],
+        searchable_plugins: &[PluginInfo],
+        cx: &Context<Self>,
+    ) -> Div {
+        let scope_label = match &self.overview.scope_plugin {
+            Some(pid) => self.plugin_display_name(pid),
+            None => {
+                let n = searchable_plugins.len();
+                if n > 0 {
+                    tr_format!("全部插件 ({n})", "全部外掛 ({n})", "All plugins ({n})")
+                } else {
+                    tr!("全部插件", "全部外掛", "All plugins").to_owned()
+                }
+            }
+        };
+        let menu_open = self.overview.scope_menu_open;
+        let is_url = super::cmdk::parse_single_http_url(&self.overview.query).is_some();
+        let has_text = !self.overview.query.is_empty();
+        let input_entity = self.overview.input.clone();
+
+        div()
+            .h(px(46.))
+            .rounded(px(CONTAINER_RADIUS))
+            .border_1()
+            .border_color(if menu_open {
+                theme::alpha(theme::accent(), 0.55)
+            } else {
+                theme::outline()
+            })
+            .bg(theme::wash())
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("browse-scope-trigger")
+                    .occlude()
+                    .h_full()
+                    .px(px(14.))
+                    .rounded_l(px(CONTAINER_RADIUS))
+                    .border_r_1()
+                    .border_color(theme::rule())
+                    .bg(if menu_open {
+                        theme::alpha(theme::accent(), 0.13)
+                    } else {
+                        theme::wash()
+                    })
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if self.overview.scope_plugin.is_some() || menu_open {
+                        theme::ink()
+                    } else {
+                        theme::ink_2()
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overview.scope_menu_open = !this.overview.scope_menu_open;
+                        cx.notify();
+                    }))
+                    .child(div().max_w(px(150.)).truncate().child(scope_label))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if menu_open {
+                                theme::accent()
+                            } else {
+                                theme::ink_3()
+                            })
+                            .child(if menu_open { "▴" } else { "▾" }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        Icon::new(if is_url {
+                            IconName::Link
+                        } else {
+                            IconName::Search
+                        })
+                        .size(px(15.))
+                        .text_color(if is_url {
+                            theme::accent()
+                        } else {
+                            theme::ink_3()
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(14.))
+                            .map(|el| if is_url { widgets::mono(el) } else { el })
+                            .child(Input::new(&input_entity).appearance(false)),
+                    )
+                    .when(has_text, |row| {
+                        row.child(
+                            div()
+                                .id("browse-overview-clear")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                                .text_size(px(13.))
+                                .text_color(theme::ink_3())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_overview_query(window, cx);
+                                }))
+                                .child("×"),
+                        )
+                    })
+                    .when(all_plugins.len() > 1 && !has_text, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.5))
+                                .text_color(theme::ink_3())
+                                .child(widgets::kbd(if cfg!(target_os = "macos") {
+                                    "⌘K"
+                                } else {
+                                    "Ctrl+K"
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn render_overview_scope_dropdown(
+        &self,
+        all_plugins: &[PluginInfo],
+        searchable_plugins: &[PluginInfo],
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let all_selected = self.overview.scope_plugin.is_none();
+        let searchable_ids: BTreeSet<&str> =
+            searchable_plugins.iter().map(|p| p.id.as_str()).collect();
+
+        let mut items: Vec<AnyElement> = Vec::new();
+        items.push(
+            div()
+                .id("scope-opt-all")
+                .px(px(11.))
+                .py(px(8.))
+                .rounded(px(CONTROL_RADIUS))
+                .bg(if all_selected {
+                    theme::alpha(theme::accent(), 0.14)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| s.bg(theme::wash()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .text_size(px(13.))
+                .font_weight(if all_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if all_selected {
+                    theme::ink()
+                } else {
+                    theme::ink_2()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_overview_scope_plugin(None, window, cx);
+                }))
+                .child(tr!(
+                    "搜索全部可搜插件",
+                    "搜尋全部可搜外掛",
+                    "Search all searchable plugins"
+                ))
+                .child(
+                    widgets::mono(div())
+                        .text_size(px(11.5))
+                        .text_color(theme::ink_3())
+                        .child(searchable_plugins.len().to_string()),
                 )
                 .into_any_element(),
         );
 
-        if self.sidebar.accounts.is_empty() {
-            groups.push(
+        if !all_plugins.is_empty() {
+            items.push(
                 div()
-                    .mx(px(2.))
-                    .p(px(12.))
+                    .my(px(4.))
+                    .h(px(1.))
+                    .bg(theme::rule())
+                    .into_any_element(),
+            );
+        }
+
+        for info in all_plugins {
+            let pid = info.id.clone();
+            let pid_enter = info.id.clone();
+            let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
+            let is_searchable = searchable_ids.contains(info.id.as_str());
+            let selected = self.overview.scope_plugin.as_deref() == Some(info.id.as_str());
+
+            items.push(
+                div()
+                    .id(SharedString::from(format!("scope-opt-{}", info.id)))
+                    .px(px(10.))
+                    .py(px(7.))
                     .rounded(px(CONTROL_RADIUS))
+                    .bg(if selected {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::wash()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if is_searchable {
+                            this.set_overview_scope_plugin(Some(pid.clone()), window, cx);
+                        } else {
+                            this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(render_glyph(&pname))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::ink())
+                                            .child(pname),
+                                    )
+                                    .child(
+                                        div().text_size(px(11.)).text_color(theme::ink_3()).child(
+                                            if is_searchable {
+                                                tr!(
+                                                    "设为搜索范围",
+                                                    "設為搜尋範圍",
+                                                    "Filter search to this plugin"
+                                                )
+                                            } else {
+                                                tr!(
+                                                    "存储目录插件",
+                                                    "儲存目錄外掛",
+                                                    "Storage plugin"
+                                                )
+                                            },
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("scope-enter-{}", info.id)))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::rule())
+                            .bg(theme::wash())
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .text_color(theme::ink_2())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.enter_plugin_page(pid_enter.clone(), None, false, window, cx);
+                            }))
+                            .child(tr!("打开页面 →", "開啟頁面 →", "Open →")),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .id("browse-scope-menu")
+            .occlude()
+            .absolute()
+            .top(px(52.))
+            .left_0()
+            .w(px(330.))
+            .max_h(px(360.))
+            .p(px(6.))
+            .rounded(px(CONTAINER_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::bg())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .children(items)
+            .overflow_y_scrollbar()
+            .into_any_element()
+    }
+
+    fn render_overview_search_results(&mut self, cx: &mut Context<Self>) -> Div {
+        if let Some(url) = &self.overview.inspecting_url {
+            return div()
+                .p(px(24.))
+                .rounded(px(CONTAINER_RADIUS))
+                .border_1()
+                .border_color(theme::rule())
+                .bg(theme::wash())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink())
+                        .child(tr!("正在解析网址…", "正在解析網址…", "Inspecting URL…")),
+                )
+                .child(
+                    widgets::mono(div())
+                        .max_w(px(520.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(theme::ink_3())
+                        .child(url.clone()),
+                );
+        }
+
+        if let Some(err) = &self.overview.inspect_error {
+            return div()
+                .p(px(18.))
+                .rounded(px(CONTAINER_RADIUS))
+                .border_1()
+                .border_color(theme::alpha(theme::warn(), 0.4))
+                .bg(theme::alpha(theme::warn(), 0.08))
+                .text_size(px(13.))
+                .text_color(theme::warn())
+                .child(err.clone());
+        }
+
+        let hits = self.collect_overview_hits();
+        let total = self.overview.total_sources;
+        let done = self.overview.done_sources;
+        let failed = self.overview.failed_sources.len();
+
+        let status = if total == 0 {
+            tr!(
+                "当前所选范围没有声明搜索能力的插件（可粘贴网址直接打开，或点选下方插件进入浏览）",
+                "目前所選範圍沒有宣告搜尋能力的外掛（可貼上網址直接開啟，或點選下方外掛進入瀏覽）",
+                "No searchable plugins in current scope. Paste a URL or open a plugin below."
+            )
+            .to_owned()
+        } else if done < total {
+            tr_format!(
+                "正在搜索 {done}/{total} 个插件…",
+                "正在搜尋 {done}/{total} 個外掛…",
+                "Searching {done}/{total} plugins…"
+            )
+        } else if failed > 0 {
+            let ok = total.saturating_sub(failed);
+            tr_format!(
+                "{ok} 个插件已返回 · {failed} 个返回错误",
+                "{ok} 個外掛已回傳 · {failed} 個回傳錯誤",
+                "{ok} responded · {failed} returned errors"
+            )
+        } else {
+            tr_format!(
+                "{total} 个插件已返回 · 共 {} 条结果",
+                "{total} 個外掛已回傳 · 共 {} 筆結果",
+                "{total} plugins responded · {} results",
+                hits.len()
+            )
+        };
+
+        let failure_banners =
+            self.render_failed_search_banners(&self.overview.failed_sources, false, cx);
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(hits.len());
+        let focus_idx = self.overview.focused_hit.min(hits.len().saturating_sub(1));
+        for (idx, hit) in hits.iter().enumerate() {
+            rows.push(self.render_overview_hit_row(idx, hit, idx == focus_idx, cx));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .text_color(theme::ink_3())
+                    .child(status)
+                    .child(
+                        Button::new(
+                            "overview-back-tiles",
+                            tr!("返回插件平铺", "返回外掛平鋪", "Back to plugins"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_overview_query(window, cx);
+                        })),
+                    ),
+            )
+            .children(failure_banners)
+            .child(if rows.is_empty() {
+                div()
+                    .p(px(28.))
+                    .rounded(px(CONTAINER_RADIUS))
+                    .border_1()
+                    .border_color(theme::rule())
+                    .bg(theme::wash())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .text_color(theme::ink_3())
+                    .child(if total > 0 && done < total {
+                        tr!("正在搜索…", "正在搜尋…", "Searching…")
+                    } else {
+                        tr!(
+                            "未找到匹配条目",
+                            "找不到相符項目",
+                            "No matching items found"
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .p(px(8.))
+                    .rounded(px(CONTAINER_RADIUS))
                     .border_1()
                     .border_color(theme::rule())
                     .bg(theme::wash())
                     .flex()
                     .flex_col()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(theme::ink_2())
-                            .child(tr!(
-                                "尚未连接存储或列表账户",
-                                "尚未連接儲存或清單帳戶",
-                                "No storage or list accounts connected"
-                            )),
-                    )
-                    .child(
-                        Button::new(
-                            "places-empty-connect",
-                            tr!("连接账户…", "連接帳戶…", "Connect account…"),
-                            Kind::Secondary,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(PlacesEvent::OpenPluginsForPlaces { add_account: true });
-                        })),
-                    )
-                    .into_any_element(),
-            );
-        } else {
-            for (idx, acc) in self.sidebar.accounts.iter().enumerate() {
-                groups.push(self.render_account_sidebar_row(idx, acc, single, cx));
-            }
-        }
-
-        // 3. 最近打开（Recent，7 天后自动清理）
-        if !self.sidebar.recent.is_empty() {
-            groups.push(
-                div()
-                    .mt(px(14.))
-                    .mx(px(4.))
-                    .mb(px(2.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.5))
-                    .text_color(theme::ink_3())
-                    .child(tr!("最近打开", "最近開啟", "Recently opened"))
-                    .child(tr!("7 天后清理", "7 天後清理", "7-day retention"))
-                    .into_any_element(),
-            );
-            for rec in &self.sidebar.recent {
-                groups.push(self.render_recent_sidebar_row(rec, single, cx));
-            }
-        }
-
-        // 底栏统计与管理联动
-        let account_count = self.sidebar.accounts.len();
-        let distinct_plugins: BTreeSet<&str> = self
-            .sidebar
-            .accounts
-            .iter()
-            .map(|a| a.plugin_id.as_str())
-            .collect();
-        let plugin_count = distinct_plugins.len();
-
-        let footer = div()
-            .flex_none()
-            .mt_auto()
-            .pt(px(10.))
-            .border_t_1()
-            .border_color(theme::rule())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .text_size(px(12.))
-            .text_color(theme::ink_3())
-            .child(div().min_w_0().truncate().child(tr_format!(
-                "{account_count} 个入口 · {plugin_count} 个插件",
-                "{account_count} 個入口 · {plugin_count} 個外掛",
-                "{account_count} entries · {plugin_count} plugins"
-            )))
-            .child(
-                div()
-                    .id("places-manage-plugins")
-                    .flex_none()
-                    .text_color(theme::ink_2())
-                    .hover(|s| s.text_color(theme::ink()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(PlacesEvent::OpenPluginsForPlaces { add_account: false });
-                    }))
-                    .child(tr!("管理", "管理", "Manage")),
-            );
-
-        let mut side = div()
-            .min_h_0()
-            .pt(px(12.))
-            .pb(px(14.))
-            .pl(px(18.))
-            .pr(px(if single { 18. } else { 14. }))
-            .when(!single, |d| d.border_r_1().border_color(theme::rule()))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .children(groups)
-                    .overflow_y_scrollbar()
-                    .id("places-sidebar-scroll"),
-            )
-            .child(footer);
-
-        side = match fixed_width {
-            Some(w) => side.w(px(w)).flex_none(),
-            None => side.flex_1().min_w_0(),
-        };
-        side
+                    .gap(px(2.))
+                    .children(rows)
+                    .into_any_element()
+            })
     }
 
-    fn render_pinned_sidebar_row(
-        &self,
-        pin: &PinnedPlace,
-        single: bool,
-        cx: &Context<Self>,
+    fn render_overview_hit_row(
+        &mut self,
+        idx: usize,
+        hit: &super::cmdk::CmdKSearchHit,
+        focused: bool,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selected = self.selection == Some(PlacesSelection::Pinned(pin.id));
-        let pin_clone = pin.clone();
-        let pin_id = pin.id;
-        let show_unpin = self.editing_pins;
-        let subtitle = pin
-            .subtitle
-            .clone()
-            .unwrap_or_else(|| self.plugin_display_name(&pin.plugin_id));
-        let glyph_seed = pin.subtitle.as_deref().unwrap_or(&pin.plugin_id);
+        let hit_clone = hit.clone();
+        let (glyph_seed, title, subtitle, badges, action_label) = match hit {
+            super::cmdk::CmdKSearchHit::Pinned(pin) => {
+                let pname = self.plugin_display_name(&pin.plugin_id);
+                (
+                    pname.clone(),
+                    pin.title.clone(),
+                    format!("{} · {}", tr!("常用", "常用", "Pinned"), pname),
+                    Vec::new(),
+                    tr!("打开", "開啟", "Open"),
+                )
+            }
+            super::cmdk::CmdKSearchHit::Recent(rec) => {
+                let pname = self.plugin_display_name(&rec.plugin_id);
+                (
+                    pname.clone(),
+                    rec.title.clone(),
+                    format!("{} · {}", tr!("最近", "最近", "Recent"), pname),
+                    Vec::new(),
+                    tr!("打开", "開啟", "Open"),
+                )
+            }
+            super::cmdk::CmdKSearchHit::RemoteGeneric {
+                plugin_name, item, ..
+            } => {
+                let mut sub = vec![plugin_name.clone()];
+                if let Some(s) = &item.subtitle
+                    && !s.trim().is_empty()
+                {
+                    sub.push(s.clone());
+                }
+                sub.extend(
+                    super::attr::summarize_header_attrs(&item.attrs)
+                        .into_iter()
+                        .take(3),
+                );
+                let is_dl = super::dataset::generic_item_to_download(item).is_some();
+                (
+                    plugin_name.clone(),
+                    item.title.clone(),
+                    sub.join(" · "),
+                    item.badges.clone(),
+                    if is_dl {
+                        tr!("下载", "下載", "Download")
+                    } else {
+                        tr!("打开 →", "開啟 →", "Open →")
+                    },
+                )
+            }
+            _ => (
+                "S".to_owned(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+                tr!("打开", "開啟", "Open"),
+            ),
+        };
 
-        let row = div()
-            .id(SharedString::from(format!("places-pin-{pin_id}")))
-            .group("pin-row")
-            .h(px(46.))
-            .px(px(10.))
+        div()
+            .id(SharedString::from(format!("overview-hit-{idx}")))
+            .px(px(12.))
+            .py(px(9.))
             .rounded(px(CONTROL_RADIUS))
+            .bg(if focused {
+                theme::wash()
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(|s| s.bg(theme::wash()))
             .flex()
             .items_center()
-            .gap(px(9.))
+            .gap(px(11.))
             .cursor_pointer()
-            .key_context(widgets::CONTROL_CONTEXT)
-            .tab_index(0)
-            .focus_visible(widgets::focus_ring_style)
             .on_click(cx.listener(move |this, _, window, cx| {
-                if single {
-                    this.single_viewing_stage = true;
-                }
-                this.open_pinned_place(&pin_clone, window, cx);
+                this.overview.focused_hit = idx;
+                this.activate_cmdk_hit(hit_clone.clone(), window, cx);
             }))
-            .child(render_glyph(glyph_seed))
+            .child(render_glyph(&glyph_seed))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
+                    .gap(px(2.))
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if selected {
-                                theme::ink()
-                            } else {
-                                theme::ink_2()
-                            })
-                            .child(pin.title.clone()),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink())
+                                    .child(title),
+                            )
+                            .children(
+                                badges
+                                    .into_iter()
+                                    .take(2)
+                                    .map(|b| super::dataset::render_badge(b, false)),
+                            ),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(12.))
                             .text_color(theme::ink_3())
                             .child(subtitle),
                     ),
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("places-unpin-{pin_id}")))
-                    .when(!show_unpin, |btn| {
-                        btn.invisible().group_hover("pin-row", |s| s.visible())
-                    })
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded(px(6.))
-                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                     .flex_none()
+                    .text_size(px(12.))
+                    .text_color(theme::accent())
+                    .child(action_label),
+            )
+            .into_any_element()
+    }
+
+    fn render_overview_tiles_body(
+        &self,
+        all_plugins: &[PluginInfo],
+        viewport_width: f32,
+        pad_x: f32,
+        cx: &Context<Self>,
+    ) -> Div {
+        // 1. 常用收藏快捷胶囊（有收藏时展示，悬停一键取消收藏；无收藏时完全不渲染）
+        let pinned_section = (!self.sidebar.pinned.is_empty()).then(|| {
+            let chips: Vec<AnyElement> = self
+                .sidebar
+                .pinned
+                .iter()
+                .map(|pin| self.render_pinned_quick_pill(pin, true, cx))
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink_3())
+                        .child(tr!("常用", "常用", "Pinned")),
+                )
+                .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
+        });
+
+        // 2. 插件筛选与分类条
+        let active_cat = self.overview.category;
+        let q_filter = self.overview.plugin_filter_query.trim().to_lowercase();
+        let filtered_plugins: Vec<&PluginInfo> = all_plugins
+            .iter()
+            .filter(|p| p.provides.as_ref().is_some_and(|pr| active_cat.matches(pr)))
+            .filter(|p| {
+                if q_filter.is_empty() {
+                    return true;
+                }
+                let pname = i18n::plugin(&p.name, &p.name_i18n).to_lowercase();
+                let desc = p
+                    .description_i18n
+                    .get(i18n::current().tag())
+                    .or(p.description.as_deref())
+                    .unwrap_or("")
+                    .to_lowercase();
+                pname.contains(&q_filter)
+                    || p.id.to_lowercase().contains(&q_filter)
+                    || desc.contains(&q_filter)
+            })
+            .collect();
+
+        let cat_pills: Vec<AnyElement> = BrowsePluginCategory::ALL
+            .into_iter()
+            .map(|cat| {
+                let on = cat == active_cat;
+                div()
+                    .id(SharedString::from(format!("browse-cat-{cat:?}")))
+                    .h(px(28.))
+                    .px(px(11.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if on {
+                        theme::alpha(theme::accent(), 0.48)
+                    } else {
+                        theme::rule()
+                    })
+                    .bg(if on {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        theme::wash()
+                    })
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .text_size(px(12.))
+                    .font_weight(if on {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if on { theme::ink() } else { theme::ink_2() })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.overview.category = cat;
+                        cx.notify();
+                    }))
+                    .child(cat.label())
+                    .into_any_element()
+            })
+            .collect();
+
+        let show_name_filter = all_plugins.len() >= 4 || !q_filter.is_empty();
+        let filter_input = self.overview.plugin_filter_input.clone();
+
+        let header_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(cat_pills),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .when(show_name_filter, |right| {
+                        right.child(
+                            div()
+                                .w(px(190.))
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(CONTROL_RADIUS))
+                                .border_1()
+                                .border_color(theme::rule())
+                                .bg(theme::wash())
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Icon::new(IconName::Search)
+                                        .size(px(12.5))
+                                        .text_color(theme::ink_3()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .child(Input::new(&filter_input).appearance(false)),
+                                ),
+                        )
+                    })
+                    .child(
+                        Button::new(
+                            "browse-open-plugin-mgr",
+                            tr!("管理插件", "管理外掛", "Manage plugins"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(PlacesEvent::OpenPluginsForPlaces { add_account: false });
+                        })),
+                    ),
+            );
+
+        // 3. 响应式平铺卡片网格（1 / 2 / 3 列等宽对齐）
+        let usable_w = (viewport_width - pad_x * 2.).min(BROWSE_MAX_WIDTH);
+        let cols: usize = if usable_w >= 880. {
+            3
+        } else if usable_w >= 560. {
+            2
+        } else {
+            1
+        };
+
+        let grid_el: AnyElement = if filtered_plugins.is_empty() {
+            div()
+                .p(px(32.))
+                .rounded(px(CONTAINER_RADIUS))
+                .border_1()
+                .border_color(theme::rule())
+                .bg(theme::wash())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(theme::ink_3())
+                .child(tr!(
+                    "没有匹配当前筛选条件的插件",
+                    "沒有符合目前篩選條件的外掛",
+                    "No plugins match the current filter"
+                ))
+                .into_any_element()
+        } else {
+            let mut grid_rows: Vec<AnyElement> = Vec::new();
+            for chunk in filtered_plugins.chunks(cols) {
+                let mut row_cells: Vec<AnyElement> = Vec::with_capacity(cols);
+                for info in chunk {
+                    row_cells.push(self.render_plugin_tile(info, cx));
+                }
+                while row_cells.len() < cols {
+                    row_cells.push(div().flex_1().min_w_0().into_any_element());
+                }
+                grid_rows.push(
+                    div()
+                        .flex()
+                        .items_stretch()
+                        .gap(px(12.))
+                        .children(row_cells)
+                        .into_any_element(),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .children(grid_rows)
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .children(pinned_section)
+            .child(header_row)
+            .child(grid_el)
+    }
+
+    fn render_plugin_tile(&self, info: &PluginInfo, cx: &Context<Self>) -> AnyElement {
+        let pid = info.id.clone();
+        let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
+        let desc = info
+            .description_i18n
+            .get(i18n::current().tag())
+            .or(info.description.as_deref())
+            .unwrap_or("");
+
+        let active_acc_count = info
+            .accounts
+            .iter()
+            .filter(|a| a.state == PluginAccountState::Active)
+            .count();
+        let expired_count = info.accounts.len().saturating_sub(active_acc_count);
+        let requires_acc = info.provides.as_ref().is_some_and(|prov| {
+            let storage_anon_ok = prov.storage.as_ref().is_some_and(|s| !s.accounts);
+            let generic_anon_ok = prov
+                .generic
+                .as_ref()
+                .is_some_and(|g| g.search.is_some() || g.lists.iter().any(|l| !l.requires_account));
+            !storage_anon_ok && !generic_anon_ok
+        });
+
+        let (status_text, status_accent, status_warn) = if active_acc_count > 1 {
+            (
+                tr_format!(
+                    "{active_acc_count} 个账号",
+                    "{active_acc_count} 個帳號",
+                    "{active_acc_count} accounts"
+                ),
+                true,
+                false,
+            )
+        } else if active_acc_count == 1 {
+            let label = info
+                .accounts
+                .iter()
+                .find(|a| a.state == PluginAccountState::Active)
+                .and_then(|a| a.handle.clone().or_else(|| Some(a.name.clone())))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tr!("已登录", "已登入", "Signed in").to_owned());
+            (label, true, false)
+        } else if expired_count > 0 {
+            (
+                tr!("账号已过期", "帳號已過期", "Expired").to_owned(),
+                false,
+                true,
+            )
+        } else if requires_acc {
+            (
+                tr!("点击连接", "按一下連接", "Connect").to_owned(),
+                false,
+                false,
+            )
+        } else {
+            (
+                tr!("免登录可用", "免登入可用", "Ready").to_owned(),
+                false,
+                false,
+            )
+        };
+
+        let role_tag = match info.provides.as_ref() {
+            Some(p) if p.storage.is_some() => tr!("存储目录", "儲存目錄", "Storage"),
+            Some(p)
+                if p.generic
+                    .as_ref()
+                    .is_some_and(|g| !g.lists.is_empty() && g.search.is_some()) =>
+            {
+                tr!("列表与搜索", "清單與搜尋", "Lists & search")
+            }
+            Some(p) if p.generic.as_ref().is_some_and(|g| g.search.is_some()) => {
+                tr!("在线搜索", "線上搜尋", "Search")
+            }
+            _ => tr!("通用列表", "通用清單", "Lists"),
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "browse-plugin-tile-{}",
+                info.id
+            )))
+            .flex_1()
+            .min_w_0()
+            .p(px(16.))
+            .rounded(px(CONTAINER_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::wash())
+            .hover(|s| {
+                s.bg(theme::hover())
+                    .border_color(theme::alpha(theme::accent(), 0.48))
+            })
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(12.))
+            .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.enter_plugin_page(pid.clone(), None, false, window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(render_glyph(&pname))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink())
+                                            .child(pname),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(110.))
+                                    .truncate()
+                                    .px(px(8.))
+                                    .py(px(2.5))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(if status_warn {
+                                        theme::alpha(theme::warn(), 0.45)
+                                    } else if status_accent {
+                                        theme::alpha(theme::accent(), 0.42)
+                                    } else {
+                                        theme::rule()
+                                    })
+                                    .bg(if status_warn {
+                                        theme::alpha(theme::warn(), 0.11)
+                                    } else if status_accent {
+                                        theme::alpha(theme::accent(), 0.12)
+                                    } else {
+                                        theme::wash()
+                                    })
+                                    .text_size(px(11.))
+                                    .text_color(if status_warn {
+                                        theme::warn()
+                                    } else if status_accent {
+                                        theme::accent()
+                                    } else {
+                                        theme::ink_2()
+                                    })
+                                    .child(status_text),
+                            ),
+                    )
+                    .when(!desc.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .line_clamp(2)
+                                .text_size(px(12.5))
+                                .line_height(px(18.5))
+                                .text_color(theme::ink_2())
+                                .child(desc.to_owned()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(theme::rule())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.5))
+                    .child(div().text_color(theme::ink_3()).child(role_tag))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::accent())
+                            .child(if requires_acc && active_acc_count == 0 {
+                                tr!("连接 →", "連接 →", "Connect →")
+                            } else {
+                                tr!("打开 →", "開啟 →", "Open →")
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_pinned_quick_pill(
+        &self,
+        pin: &PinnedPlace,
+        show_plugin_sub: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let pin_clone = pin.clone();
+        let pin_id = pin.id;
+        let pname = self.plugin_display_name(&pin.plugin_id);
+
+        div()
+            .id(SharedString::from(format!("browse-pin-pill-{pin_id}")))
+            .group("pin-pill")
+            .h(px(36.))
+            .pl(px(10.))
+            .pr(px(8.))
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::wash())
+            .hover(|s| {
+                s.bg(theme::hover())
+                    .border_color(theme::alpha(theme::accent(), 0.45))
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_pinned_place(&pin_clone, window, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::accent())
+                    .child("★"),
+            )
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink())
+                    .child(pin.title.clone()),
+            )
+            .when(show_plugin_sub, |pill| {
+                pill.child(
+                    div()
+                        .max_w(px(100.))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(theme::ink_3())
+                        .child(pname),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("browse-unpin-pill-{pin_id}")))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(theme::wash()).text_color(theme::warn()))
                     .text_size(px(12.))
                     .text_color(theme::ink_3())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -390,271 +1275,928 @@ impl PlacesState {
                         this.unpin_by_id(pin_id, cx);
                     }))
                     .child("×"),
-            );
-
-        let styled = if selected {
-            widgets::lit(row, Toward::Right, theme::accent())
-        } else {
-            row.border_1()
-                .border_color(gpui_kit::transparent_black())
-                .hover(|s| s.bg(theme::wash()))
-        };
-        div().child(styled).into_any_element()
+            )
+            .into_any_element()
     }
 
-    fn render_account_sidebar_row(
-        &self,
-        idx: usize,
-        acc: &PlaceAccountRow,
-        single: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let key = (acc.plugin_id.clone(), acc.account_id.clone());
-        let selected = self.selection.as_ref().is_some_and(
-            |sel| matches!(sel, PlacesSelection::Account(p, a) if p == &key.0 && a == &key.1),
-        );
-        let plugin_title = crate::i18n::plugin(&acc.plugin_name, &acc.plugin_name_i18n).to_owned();
-        let is_expired = acc.account_state == Some(PluginAccountState::Expired);
+    // =========================================================================
+    // 内层：单插件专属页面（点击某个插件后进入）
+    // =========================================================================
 
-        let (primary, secondary) = match (&acc.account_name, &acc.account_handle) {
-            (Some(name), Some(handle)) if !name.eq_ignore_ascii_case(&plugin_title) => {
-                (name.clone(), format!("{plugin_title} · {handle}"))
-            }
-            (Some(name), None) if !name.eq_ignore_ascii_case(&plugin_title) => {
-                (name.clone(), plugin_title.clone())
-            }
-            (_, Some(handle)) => (plugin_title.clone(), handle.clone()),
-            (Some(name), None) => (plugin_title.clone(), name.clone()),
-            (None, None) => {
-                let sub = if !acc.generic_lists.is_empty() {
-                    acc.generic_lists
-                        .iter()
-                        .map(|l| crate::i18n::plugin(&l.title, &l.title_i18n))
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                } else {
-                    tr!("公开访问", "公開存取", "Public access").to_owned()
-                };
-                (plugin_title.clone(), sub)
-            }
+    fn render_plugin_exclusive_page(
+        &mut self,
+        plugin_id: &str,
+        single: bool,
+        done_names: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let all_plugins = self.active_browse_plugins(cx);
+        let plugin_info = all_plugins.iter().find(|p| p.id == plugin_id).cloned();
+        let pname = plugin_info
+            .as_ref()
+            .map(|p| i18n::plugin(&p.name, &p.name_i18n).to_owned())
+            .unwrap_or_else(|| self.plugin_display_name(plugin_id));
+
+        let supports_login = plugin_info
+            .as_ref()
+            .is_some_and(|p| p.ops.contains(&Op::Login));
+        let has_settings = plugin_info.as_ref().is_some_and(|p| !p.settings.is_empty());
+        let has_search = plugin_info
+            .as_ref()
+            .and_then(|p| p.provides.as_ref())
+            .and_then(|pr| pr.generic.as_ref())
+            .is_some_and(|g| g.search.is_some());
+
+        let accounts = plugin_info
+            .as_ref()
+            .map(|p| p.accounts.clone())
+            .unwrap_or_default();
+        let current_acc_id = self
+            .active_accounts
+            .get(plugin_id)
+            .cloned()
+            .or_else(|| self.default_active_account_for(plugin_id, cx))
+            .or_else(|| accounts.first().map(|a| a.account_id.clone()));
+        let current_acc = current_acc_id
+            .as_ref()
+            .and_then(|aid| accounts.iter().find(|a| &a.account_id == aid));
+
+        // 1. 专属页顶栏：‹ 浏览 | [ 插件下拉切换器 ▾ ] -------- [ 账号下拉 / 原地登录 ] [ 插件设置 ]
+        let header_bar = self.render_plugin_page_header(
+            PluginHeaderCtx {
+                plugin_id,
+                pname: &pname,
+                supports_login,
+                has_settings,
+                accounts: &accounts,
+                current_acc,
+            },
+            cx,
+        );
+
+        let switcher_dropdown = self
+            .plugin_switcher_open
+            .then(|| self.render_plugin_switcher_dropdown(plugin_id, &all_plugins, cx));
+
+        let account_dropdown = self.account_menu_open.then(|| {
+            self.render_plugin_account_dropdown(
+                PluginAccountDropdownCtx {
+                    plugin_id,
+                    supports_login,
+                    has_settings,
+                    accounts: &accounts,
+                    current_acc_id: current_acc_id.as_deref(),
+                },
+                cx,
+            )
+        });
+
+        let pad_x = if single { 18. } else { 26. };
+
+        // 2. 若正在原地登录 / 连接服务器，居中展示内嵌表单卡片
+        if let Some(login_card) = self.render_inline_login_card(cx) {
+            return div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .px(px(pad_x))
+                .pt(px(14.))
+                .pb(px(18.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(header_bar)
+                .when_some(self.inline_login_error.clone(), |col, err| {
+                    col.child(widgets::error_text(err))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(login_card)
+                        .overflow_y_scrollbar()
+                        .id("browse-inline-login-scroll"),
+                )
+                .children(switcher_dropdown)
+                .children(account_dropdown);
+        }
+
+        // 3. 页内专属搜索/网址栏（针对支持 generic.search 的插件常驻）+ 本插件收藏/列表快捷胶囊条
+        let in_page_search_bar =
+            has_search.then(|| self.render_plugin_in_page_search_bar(plugin_id, cx));
+        let shortcuts_bar = self.render_plugin_shortcuts_bar(
+            plugin_id,
+            plugin_info.as_ref(),
+            current_acc_id.as_deref(),
+            cx,
+        );
+
+        // 4. 主体数据视图（面包屑 + 收藏按钮 + 批量下载 + render_dataset_surface + 结算栏）或起始引导
+        let body_area = if let Some(ds_snapshot) = self.stage_dataset.clone() {
+            self.render_plugin_dataset_stage(&ds_snapshot, single, done_names, cx)
+        } else {
+            self.render_plugin_idle_welcome(plugin_id, &pname, has_search, supports_login, cx)
         };
 
-        let acc_clone = acc.clone();
-        let row = div()
-            .id(SharedString::from(format!(
-                "places-acc-{idx}-{}-{}",
-                acc.plugin_id,
-                acc.account_id.as_deref().unwrap_or("anon")
-            )))
-            .h(px(46.))
-            .px(px(10.))
-            .rounded(px(CONTROL_RADIUS))
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .px(px(pad_x))
+            .pt(px(14.))
+            .pb(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(header_bar)
+            .when_some(self.inline_login_error.clone(), |col, err| {
+                col.child(widgets::error_text(err))
+            })
+            .children(in_page_search_bar)
+            .children(shortcuts_bar)
+            .child(body_area)
+            .children(switcher_dropdown)
+            .children(account_dropdown)
+    }
+
+    fn render_plugin_page_header(&self, ctx: PluginHeaderCtx<'_>, cx: &Context<Self>) -> Div {
+        let switcher_open = self.plugin_switcher_open;
+        let account_open = self.account_menu_open;
+        let pid_login = ctx.plugin_id.to_owned();
+        let pid_settings = ctx.plugin_id.to_owned();
+
+        let right_controls = div()
             .flex()
             .items_center()
-            .gap(px(9.))
-            .cursor_pointer()
-            .key_context(widgets::CONTROL_CONTEXT)
-            .tab_index(0)
-            .focus_visible(widgets::focus_ring_style)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if single {
-                    this.single_viewing_stage = true;
-                }
-                this.open_account_row(&acc_clone, window, cx);
-            }))
-            .child(render_glyph(&plugin_title))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if selected {
-                                theme::ink()
-                            } else {
-                                theme::ink_2()
-                            })
-                            .child(primary),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(if is_expired {
+            .gap(px(8.))
+            .when(!ctx.accounts.is_empty(), |row| {
+                let acc_label = ctx
+                    .current_acc
+                    .and_then(|a| a.handle.clone().or_else(|| Some(a.name.clone())))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| tr!("已登录账号", "已登入帳號", "Account").to_owned());
+                let is_expired = ctx
+                    .current_acc
+                    .is_some_and(|a| a.state == PluginAccountState::Expired);
+                row.child(
+                    div()
+                        .id("plugin-page-account-trigger")
+                        .occlude()
+                        .h(px(32.))
+                        .px(px(11.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(if is_expired {
+                            theme::alpha(theme::warn(), 0.5)
+                        } else if account_open {
+                            theme::alpha(theme::accent(), 0.55)
+                        } else {
+                            theme::outline()
+                        })
+                        .bg(if account_open {
+                            theme::alpha(theme::accent(), 0.14)
+                        } else {
+                            theme::wash()
+                        })
+                        .hover(|s| s.bg(theme::hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_expired {
+                            theme::warn()
+                        } else {
+                            theme::ink()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.plugin_switcher_open = false;
+                            this.account_menu_open = !this.account_menu_open;
+                            cx.notify();
+                        }))
+                        .child(widgets::dot(
+                            if is_expired {
                                 theme::warn()
                             } else {
-                                theme::ink_3()
-                            })
-                            .child(if is_expired {
-                                tr_format!(
-                                    "{secondary} · 已过期",
-                                    "{secondary} · 已過期",
-                                    "{secondary} · Expired"
-                                )
-                            } else {
-                                secondary
-                            }),
-                    ),
-            );
+                                theme::accent()
+                            },
+                            6.,
+                        ))
+                        .child(div().max_w(px(160.)).truncate().child(acc_label))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::ink_3())
+                                .child(if account_open { "▴" } else { "▾" }),
+                        ),
+                )
+            })
+            .when(
+                ctx.accounts.is_empty() && ctx.supports_login && self.inline_login.is_none(),
+                |row| {
+                    row.child(
+                        Button::new(
+                            "plugin-page-inline-login",
+                            tr!("登录账号", "登入帳號", "Sign in"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                let req = this.plugin_requires_account_for_browse(&pid_login, cx);
+                                this.start_inline_login(pid_login.clone(), !req, window, cx);
+                            },
+                        )),
+                    )
+                },
+            )
+            .when(ctx.has_settings, |row| {
+                row.child(
+                    Button::new(
+                        "plugin-page-open-settings",
+                        tr!("插件设置", "外掛設定", "Settings"),
+                        Kind::Text,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(PlacesEvent::OpenPluginDetail {
+                            plugin_id: pid_settings.clone(),
+                        });
+                    })),
+                )
+            });
 
-        let styled = if selected {
-            widgets::lit(row, Toward::Right, theme::accent())
-        } else {
-            row.border_1()
-                .border_color(gpui_kit::transparent_black())
-                .hover(|s| s.bg(theme::wash()))
-        };
-        div().child(styled).into_any_element()
-    }
-
-    fn render_recent_sidebar_row(
-        &self,
-        rec: &RecentPlace,
-        single: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let selected = self.selection == Some(PlacesSelection::Recent(rec.id));
-        let rec_clone = rec.clone();
-        let rec_id = rec.id;
-        let day = crate::clock::local(rec.opened_at, "%m-%d").unwrap_or_default();
-        let base_sub = rec
-            .subtitle
-            .clone()
-            .unwrap_or_else(|| tr!("粘贴的链接", "貼上的連結", "Pasted link").to_owned());
-        let sub = if day.is_empty() {
-            base_sub
-        } else {
-            format!("{base_sub} · {day}")
-        };
-        let plugin_name = self.plugin_display_name(&rec.plugin_id);
-
-        let row = div()
-            .id(SharedString::from(format!("places-recent-{rec_id}")))
-            .group("rec-row")
-            .h(px(46.))
-            .px(px(10.))
-            .rounded(px(CONTROL_RADIUS))
+        div()
+            .flex_none()
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(theme::rule())
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(9.))
-            .cursor_pointer()
-            .key_context(widgets::CONTROL_CONTEXT)
-            .tab_index(0)
-            .focus_visible(widgets::focus_ring_style)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if single {
-                    this.single_viewing_stage = true;
-                }
-                this.open_recent_place(&rec_clone, window, cx);
-            }))
-            .child(render_glyph(&plugin_name))
+            .justify_between()
+            .gap(px(10.))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(1.))
+                    .items_center()
+                    .gap(px(10.))
                     .child(
-                        div()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if selected {
-                                theme::ink()
-                            } else {
-                                theme::ink_2()
-                            })
-                            .child(rec.title.clone()),
+                        Button::new(
+                            "plugin-page-back-overview",
+                            tr!("‹ 全部插件", "‹ 全部外掛", "‹ All plugins"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.return_to_browse_overview(window, cx);
+                        })),
                     )
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(theme::ink_3())
-                            .child(sub),
+                            .id("plugin-page-switcher-trigger")
+                            .occlude()
+                            .h(px(34.))
+                            .px(px(11.))
+                            .rounded(px(CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(if switcher_open {
+                                theme::alpha(theme::accent(), 0.55)
+                            } else {
+                                theme::outline()
+                            })
+                            .bg(if switcher_open {
+                                theme::alpha(theme::accent(), 0.14)
+                            } else {
+                                theme::wash()
+                            })
+                            .hover(|s| s.bg(theme::hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.account_menu_open = false;
+                                this.plugin_switcher_open = !this.plugin_switcher_open;
+                                cx.notify();
+                            }))
+                            .child(render_glyph(ctx.pname))
+                            .child(
+                                div()
+                                    .max_w(px(220.))
+                                    .truncate()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink())
+                                    .child(ctx.pname.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(if switcher_open {
+                                        theme::accent()
+                                    } else {
+                                        theme::ink_3()
+                                    })
+                                    .child(if switcher_open { "▴" } else { "▾" }),
+                            ),
                     ),
+            )
+            .child(right_controls)
+    }
+
+    fn render_plugin_switcher_dropdown(
+        &self,
+        current_plugin_id: &str,
+        all_plugins: &[PluginInfo],
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let items: Vec<AnyElement> = all_plugins
+            .iter()
+            .map(|info| {
+                let pid = info.id.clone();
+                let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
+                let active = info.id == current_plugin_id;
+                let acc_count = info
+                    .accounts
+                    .iter()
+                    .filter(|a| a.state == PluginAccountState::Active)
+                    .count();
+                div()
+                    .id(SharedString::from(format!("switcher-opt-{}", info.id)))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(if active {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::wash()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(render_glyph(&pname))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(theme::ink())
+                                    .child(pname),
+                            ),
+                    )
+                    .when(acc_count > 0, |row| {
+                        row.child(div().text_size(px(11.)).text_color(theme::accent()).child(
+                            tr_format!("{acc_count} 账号", "{acc_count} 帳號", "{acc_count} acct"),
+                        ))
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("plugin-page-switcher-menu")
+            .occlude()
+            .absolute()
+            .top(px(54.))
+            .left(px(110.))
+            .w(px(280.))
+            .max_h(px(340.))
+            .p(px(6.))
+            .rounded(px(CONTAINER_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::bg())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .children(items)
+            .overflow_y_scrollbar()
+            .into_any_element()
+    }
+
+    fn render_plugin_account_dropdown(
+        &self,
+        ctx: PluginAccountDropdownCtx<'_>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for acc in ctx.accounts {
+            let pid = ctx.plugin_id.to_owned();
+            let aid = acc.account_id.clone();
+            let on = ctx.current_acc_id == Some(acc.account_id.as_str());
+            let expired = acc.state == PluginAccountState::Expired;
+            let primary = if !acc.name.trim().is_empty() {
+                acc.name.clone()
+            } else {
+                acc.handle.clone().unwrap_or_else(|| acc.account_id.clone())
+            };
+            let secondary = acc.handle.clone().filter(|h| h != &primary);
+
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("acct-opt-{aid}")))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(if on {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::wash()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.account_menu_open = false;
+                        this.enter_plugin_page(pid.clone(), Some(aid.clone()), false, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(if on {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(theme::ink())
+                                    .child(primary),
+                            )
+                            .when_some(secondary, |c, sub| {
+                                c.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::ink_3())
+                                        .child(sub),
+                                )
+                            }),
+                    )
+                    .when(expired, |r| {
+                        r.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::warn())
+                                .child(tr!("已过期", "已過期", "Expired")),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        if ctx.supports_login || ctx.has_settings {
+            rows.push(
+                div()
+                    .my(px(4.))
+                    .h(px(1.))
+                    .bg(theme::rule())
+                    .into_any_element(),
+            );
+        }
+
+        if ctx.supports_login {
+            let pid_add = ctx.plugin_id.to_owned();
+            rows.push(
+                div()
+                    .id("acct-opt-add-new")
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .hover(|s| s.bg(theme::wash()))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::accent())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.account_menu_open = false;
+                        this.start_inline_login(pid_add.clone(), true, window, cx);
+                    }))
+                    .child(tr!("+ 添加新账号…", "+ 新增帳號…", "+ Add account…"))
+                    .into_any_element(),
+            );
+        }
+
+        let pid_manage = ctx.plugin_id.to_owned();
+        rows.push(
+            div()
+                .id("acct-opt-manage-plugin")
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(CONTROL_RADIUS))
+                .hover(|s| s.bg(theme::wash()))
+                .text_size(px(12.5))
+                .text_color(theme::ink_2())
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.account_menu_open = false;
+                    cx.emit(PlacesEvent::OpenPluginDetail {
+                        plugin_id: pid_manage.clone(),
+                    });
+                }))
+                .child(tr!(
+                    "管理账号与插件设置…",
+                    "管理帳號與外掛設定…",
+                    "Manage accounts & settings…"
+                ))
+                .into_any_element(),
+        );
+
+        div()
+            .id("plugin-page-account-menu")
+            .occlude()
+            .absolute()
+            .top(px(54.))
+            .right(px(26.))
+            .w(px(250.))
+            .max_h(px(320.))
+            .p(px(6.))
+            .rounded(px(CONTAINER_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::bg())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .children(rows)
+            .overflow_y_scrollbar()
+            .into_any_element()
+    }
+
+    fn render_plugin_in_page_search_bar(&self, plugin_id: &str, cx: &Context<Self>) -> Div {
+        let is_url = super::cmdk::parse_single_http_url(&self.plugin_search_query).is_some();
+        let has_q = !self.plugin_search_query.is_empty();
+        let input_entity = self.plugin_search_input.clone();
+        let pid_go = plugin_id.to_owned();
+
+        div()
+            .flex_none()
+            .h(px(40.))
+            .px(px(13.))
+            .rounded(px(CONTROL_RADIUS + 2.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::wash())
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                Icon::new(if is_url {
+                    IconName::Link
+                } else {
+                    IconName::Search
+                })
+                .size(px(14.5))
+                .text_color(if is_url {
+                    theme::accent()
+                } else {
+                    theme::ink_3()
+                }),
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("places-pin-recent-{rec_id}")))
-                    .invisible()
-                    .group_hover("rec-row", |s| s.visible())
-                    .px(px(7.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme::outline())
-                    .bg(theme::wash())
-                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                    .text_size(px(11.))
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.5))
+                    .map(|el| if is_url { widgets::mono(el) } else { el })
+                    .child(Input::new(&input_entity).appearance(false)),
+            )
+            .when(has_q, |bar| {
+                bar.child(
+                    div()
+                        .id("plugin-page-search-clear")
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                        .text_size(px(13.))
+                        .text_color(theme::ink_3())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_plugin_search_text("", window, cx);
+                            this.plugin_search_input
+                                .update(cx, |inp, cx| inp.focus(window, cx));
+                            cx.notify();
+                        }))
+                        .child("×"),
+                )
+                .child(
+                    Button::new(
+                        "plugin-page-search-go",
+                        if is_url {
+                            tr!("打开", "開啟", "Open")
+                        } else {
+                            tr!("搜索", "搜尋", "Search")
+                        },
+                        Kind::Secondary,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let q = this.plugin_search_query.clone();
+                        if !q.trim().is_empty() {
+                            this.on_plugin_search_changed(q, true, window, cx);
+                        } else {
+                            let _ = &pid_go;
+                        }
+                    })),
+                )
+            })
+    }
+
+    fn render_plugin_shortcuts_bar(
+        &self,
+        plugin_id: &str,
+        plugin_info: Option<&PluginInfo>,
+        current_acc_id: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let mut items: Vec<AnyElement> = Vec::new();
+
+        // 1. 若已登录（或免登录公开列表），渲染插件声明的 generic.lists 页签胶囊（如「我的星标」「我的仓库」）
+        if let Some(info) = plugin_info
+            && let Some(generic) = info.provides.as_ref().and_then(|p| p.generic.as_ref())
+        {
+            let has_active_acc = current_acc_id.is_some_and(|aid| {
+                info.accounts
+                    .iter()
+                    .any(|a| a.account_id == aid && a.state == PluginAccountState::Active)
+            });
+            let visible_lists: Vec<PlaceAccountListEntry> = generic
+                .lists
+                .iter()
+                .filter(|l| !l.requires_account || has_active_acc)
+                .map(|l| PlaceAccountListEntry {
+                    id: l.id.clone(),
+                    title: l.title.clone(),
+                    title_i18n: l.title_i18n.clone(),
+                    requires_account: l.requires_account,
+                })
+                .collect();
+
+            let active_list_id = self
+                .stage_dataset
+                .as_ref()
+                .and_then(|ds| ds.active_list_id.as_deref());
+            let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
+
+            for entry in &visible_lists {
+                let on = active_list_id == Some(entry.id.as_str());
+                let label = i18n::plugin(&entry.title, &entry.title_i18n).to_owned();
+                let req = AccountGenericListReq {
+                    plugin_id: plugin_id.to_owned(),
+                    plugin_name: pname.clone(),
+                    account_id: current_acc_id.map(str::to_owned),
+                    account_label: None,
+                    lists: visible_lists.clone(),
+                    list_id: entry.id.clone(),
+                };
+                items.push(
+                    div()
+                        .id(SharedString::from(format!("plugin-list-pill-{}", entry.id)))
+                        .h(px(30.))
+                        .px(px(11.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(if on {
+                            theme::alpha(theme::accent(), 0.48)
+                        } else {
+                            theme::rule()
+                        })
+                        .bg(if on {
+                            theme::alpha(theme::accent(), 0.14)
+                        } else {
+                            theme::wash()
+                        })
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .font_weight(if on {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if on { theme::ink() } else { theme::ink_2() })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_account_generic_list(req.clone(), window, cx);
+                        }))
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        // 2. 该插件名下的已收藏目录 / 仓库
+        for pin in self
+            .sidebar
+            .pinned
+            .iter()
+            .filter(|p| p.plugin_id == plugin_id)
+        {
+            items.push(self.render_pinned_quick_pill(pin, false, cx));
+        }
+
+        // 3. 该插件名下最近打开但尚未收藏的目标
+        let pinned_targets: BTreeSet<(&Option<String>, &str)> = self
+            .sidebar
+            .pinned
+            .iter()
+            .filter(|p| p.plugin_id == plugin_id)
+            .map(|p| (&p.root, p.path_or_target.as_str()))
+            .collect();
+        for rec in self
+            .sidebar
+            .recent
+            .iter()
+            .filter(|r| {
+                r.plugin_id == plugin_id
+                    && !pinned_targets.contains(&(&r.root, r.path_or_target.as_str()))
+            })
+            .take(5)
+        {
+            items.push(self.render_recent_quick_pill(rec, cx));
+        }
+
+        (!items.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(7.))
+                .children(items)
+        })
+    }
+
+    fn render_recent_quick_pill(&self, rec: &RecentPlace, cx: &Context<Self>) -> AnyElement {
+        let rec_clone = rec.clone();
+        let rec_id = rec.id;
+
+        div()
+            .id(SharedString::from(format!("plugin-recent-pill-{rec_id}")))
+            .h(px(30.))
+            .pl(px(10.))
+            .pr(px(7.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(theme::rule())
+            .bg(theme::wash())
+            .hover(|s| s.bg(theme::hover()))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_recent_place(&rec_clone, window, cx);
+            }))
+            .child(
+                div()
+                    .max_w(px(170.))
+                    .truncate()
+                    .text_size(px(12.))
                     .text_color(theme::ink_2())
+                    .child(rec.title.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("plugin-pin-rec-{rec_id}")))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(theme::wash()).text_color(theme::accent()))
+                    .text_size(px(11.))
+                    .text_color(theme::ink_3())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.promote_recent_to_pinned(rec_id, cx);
                     }))
-                    .child(tr!("固定", "釘選", "Pin")),
-            );
-
-        let styled = if selected {
-            widgets::lit(row, Toward::Right, theme::accent())
-        } else {
-            row.border_1()
-                .border_color(gpui_kit::transparent_black())
-                .hover(|s| s.bg(theme::wash()))
-        };
-        div().child(styled).into_any_element()
+                    .child("☆"),
+            )
+            .into_any_element()
     }
 
-    /// 渲染右侧位置主舞台（面包屑 + 固定状态 + 整体下载 + 数据视图 + 结算栏）。
-    fn render_places_stage(
+    fn render_plugin_idle_welcome(
+        &self,
+        plugin_id: &str,
+        pname: &str,
+        has_search: bool,
+        supports_login: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let pid_login = plugin_id.to_owned();
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .p(px(28.))
+            .rounded(px(CONTAINER_RADIUS))
+            .border_1()
+            .border_color(theme::rule())
+            .bg(theme::alpha(theme::wash(), 0.65))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .child(render_glyph(pname))
+            .child(
+                div()
+                    .text_size(px(15.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .child(if has_search {
+                        tr_format!("搜索或打开 {pname} 内容", "搜尋或開啟 {pname} 內容", "Search or open {pname}")
+                    } else {
+                        pname.to_owned()
+                    }),
+            )
+            .child(
+                div()
+                    .max_w(px(400.))
+                    .text_center()
+                    .text_size(px(13.))
+                    .line_height(px(19.5))
+                    .text_color(theme::ink_3())
+                    .child(if has_search {
+                        tr!(
+                            "在上方输入框直接输入关键词或粘贴网址即可免登录浏览与下载；登录账号后还可同步个人列表并提升接口配额。",
+                            "在上方輸入框直接輸入關鍵字或貼上網址即可免登入瀏覽與下載；登入帳號後還可同步個人清單並提升介面配額。",
+                            "Type keywords or paste a URL above to browse and download without signing in. Sign in to access personal lists and higher rate limits."
+                        )
+                    } else {
+                        tr!(
+                            "连接账号后即可直接在此浏览目录与批量下载文件。",
+                            "連接帳號後即可直接在此瀏覽目錄與批次下載檔案。",
+                            "Connect an account to browse folders and batch-download files here."
+                        )
+                    }),
+            )
+            .when(supports_login, |col| {
+                col.child(
+                    Button::new(
+                        "plugin-idle-login",
+                        tr!("登录账号", "登入帳號", "Sign in"),
+                        if has_search {
+                            Kind::Secondary
+                        } else {
+                            Kind::Primary
+                        },
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_inline_login(pid_login.clone(), has_search, window, cx);
+                    })),
+                )
+            })
+    }
+
+    /// 渲染单插件页内已打开的数据视图舞台（面包屑 + 常用收藏标记 + 整体下载 + 数据表 + 结算栏）。
+    fn render_plugin_dataset_stage(
         &mut self,
+        ds_snapshot: &DatasetState,
         single: bool,
         done_names: &BTreeSet<String>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(ds_snapshot) = self.stage_dataset.clone() else {
-            return div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .p(px(24.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::ink())
-                        .child(tr!("选择一个位置开始浏览", "選擇一個位置開始瀏覽", "Select a place to browse")),
-                )
-                .child(
-                    div()
-                        .max_w(px(380.))
-                        .text_center()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(theme::ink_3())
-                        .child(tr!(
-                            "可在左侧打开已连接的存储与列表账户，或按 ⌘K 粘贴仓库、网盘目录与频道链接。",
-                            "可在左側開啟已連接的儲存與清單帳戶，或按 ⌘K 貼上儲存庫、網碟目錄與頻道連結。",
-                            "Open a connected account on the left, or press ⌘K to paste a repository, folder, or channel URL."
-                        )),
-                );
-        };
-
-        let breadcrumbs = build_breadcrumbs(&ds_snapshot);
-        let existing_pin_id = self.matching_pin_id(&ds_snapshot);
+        let breadcrumbs = build_breadcrumbs_for(ds_snapshot, &self.last_plugin_search);
+        let existing_pin_id = self.matching_pin_id(ds_snapshot);
         let can_pin = ds_snapshot.pin_descriptor().is_some();
         let bulk_action = ds_snapshot.bulk_download_action();
 
@@ -664,20 +2206,6 @@ impl PlacesState {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .when(single, |row| {
-                row.child(
-                    Button::new(
-                        "places-single-back",
-                        tr!("‹ 位置", "‹ 位置", "‹ Places"),
-                        Kind::Secondary,
-                    )
-                    .size(Size::Small)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.single_viewing_stage = false;
-                        cx.notify();
-                    })),
-                )
-            })
             .child(self.render_breadcrumbs_bar(&breadcrumbs, cx))
             .when(can_pin, |row| {
                 if let Some(pin_id) = existing_pin_id {
@@ -694,13 +2222,13 @@ impl PlacesState {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.unpin_by_id(pin_id, cx);
                             }))
-                            .child(tr!("已固定到常用", "已釘選至常用", "Pinned")),
+                            .child(tr!("★ 已加入常用", "★ 已加入常用", "★ Pinned")),
                     )
                 } else {
                     row.child(
                         Button::new(
                             "places-stage-pin",
-                            tr!("固定到常用", "釘選至常用", "Pin"),
+                            tr!("☆ 加入常用", "☆ 加入常用", "☆ Pin"),
                             Kind::Text,
                         )
                         .size(Size::Small)
@@ -746,12 +2274,9 @@ impl PlacesState {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .px(px(if single { 16. } else { 24. }))
-            .pt(px(16.))
-            .pb(px(14.))
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(12.))
             .child(top_bar)
             .child(surface)
             .children(dock)
@@ -1155,7 +2680,27 @@ impl PlacesState {
     }
 }
 
-fn build_breadcrumbs(ds: &DatasetState) -> Vec<(String, Option<BreadcrumbTarget>)> {
+struct PluginHeaderCtx<'a> {
+    plugin_id: &'a str,
+    pname: &'a str,
+    supports_login: bool,
+    has_settings: bool,
+    accounts: &'a [solen_app::PluginAccountInfo],
+    current_acc: Option<&'a solen_app::PluginAccountInfo>,
+}
+
+struct PluginAccountDropdownCtx<'a> {
+    plugin_id: &'a str,
+    supports_login: bool,
+    has_settings: bool,
+    accounts: &'a [solen_app::PluginAccountInfo],
+    current_acc_id: Option<&'a str>,
+}
+
+pub(super) fn build_breadcrumbs_for(
+    ds: &DatasetState,
+    last_plugin_search: &BTreeMap<String, (String, BTreeMap<String, serde_json::Value>)>,
+) -> Vec<(String, Option<BreadcrumbTarget>)> {
     let mut out: Vec<(String, Option<BreadcrumbTarget>)> = Vec::new();
     match &ds.body {
         DatasetBody::StorageRoots { .. } => {
@@ -1213,11 +2758,26 @@ fn build_breadcrumbs(ds: &DatasetState) -> Vec<(String, Option<BreadcrumbTarget>
                 }
             }
         }
-        DatasetBody::Generic { history, page, .. } => {
+        DatasetBody::Generic {
+            search_origin,
+            history,
+            page,
+            ..
+        } => {
+            if search_origin.is_none()
+                && ds.active_list_id.is_none()
+                && let Some((q, filters)) = last_plugin_search.get(&ds.plugin_id)
+                && !q.trim().is_empty()
+            {
+                out.push((
+                    tr_format!("搜索：{q}", "搜尋：{q}", "Search: {q}"),
+                    Some(BreadcrumbTarget::PluginSearch {
+                        query: q.clone(),
+                        filters: filters.clone(),
+                    }),
+                ));
+            }
             if !page.path.is_empty() {
-                if !page.path[0].label.eq_ignore_ascii_case(&ds.plugin_name) {
-                    out.push((ds.plugin_name.clone(), None));
-                }
                 let last = page.path.len().saturating_sub(1);
                 for (idx, crumb) in page.path.iter().enumerate() {
                     let target = (idx < last).then(|| BreadcrumbTarget::GenericTarget {
