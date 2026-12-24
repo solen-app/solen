@@ -242,6 +242,8 @@ impl Shell {
     pub(super) fn released(&mut self, cx: &mut gpui_kit::App) {
         self.updates
             .update(cx, |updates, cx| updates.set_window_visible(false, cx));
+        self.places
+            .update(cx, |places, cx| places.release_on_window_close(cx));
         if let Some(prev) = self.stage_login.take() {
             drop(
                 self.tasks

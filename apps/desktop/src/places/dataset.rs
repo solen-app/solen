@@ -149,6 +149,8 @@ pub enum DatasetBody {
         target: String,
         /// 若该页面来自 `generic.search`，记录当时的 `(query, filters)` 以支持游标翻页与筛选器更新
         search_origin: Option<(String, BTreeMap<String, serde_json::Value>)>,
+        /// 若该页面是从单插件 `generic.search` 结果下钻打开的子页，继承源搜索 `(query, filters)` 供首段面包屑安全退回
+        parent_search: Option<(String, BTreeMap<String, serde_json::Value>)>,
         /// 当插件未返回 `page.path` 时由宿主维护的层级面包屑 `(标题, target)`
         history: Vec<(String, String)>,
         page: Box<GenericPage>,
@@ -311,6 +313,7 @@ impl DatasetState {
             body: DatasetBody::Generic {
                 target,
                 search_origin: None,
+                parent_search: None,
                 history,
                 page: Box::new(page),
                 next_cursor,

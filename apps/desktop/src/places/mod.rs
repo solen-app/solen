@@ -199,6 +199,7 @@ pub struct PlacesState {
     home: Option<PathBuf>,
     capabilities: WorkspaceCapabilities,
     plugin_names: BTreeMap<String, String>,
+    pub(super) browse_visible: bool,
     pub(super) route: BrowseRoute,
     pub(super) overview: OverviewSearchState,
     suppress_overview_input_change: bool,
@@ -211,6 +212,7 @@ pub struct PlacesState {
     plugin_search_seq: u64,
     pub(super) last_plugin_search: BTreeMap<String, (String, BTreeMap<String, serde_json::Value>)>,
     pub(super) inline_login: Option<InlineLoginState>,
+    pub(super) inline_login_seq: u64,
     pub(super) inline_login_error: Option<String>,
     pub(super) sidebar: PlacesSidebar,
     pub(super) selection: Option<PlacesSelection>,
@@ -470,6 +472,7 @@ impl PlacesState {
             home,
             capabilities,
             plugin_names,
+            browse_visible: false,
             route: BrowseRoute::Overview,
             overview: OverviewSearchState {
                 scope_plugin: None,
@@ -499,6 +502,7 @@ impl PlacesState {
             plugin_search_seq: 0,
             last_plugin_search: BTreeMap::new(),
             inline_login: None,
+            inline_login_seq: 0,
             inline_login_error: None,
             sidebar,
             selection: None,
@@ -590,6 +594,56 @@ impl PlacesState {
                 .is_focused(window)
     }
 
+    /// 由主窗口同步当前是否真正处于无覆层的「浏览」功能区；离开时立即擦除原地登录密码框并作废在途异步任务。
+    pub fn set_browse_visible(
+        &mut self,
+        visible: bool,
+        keep_backend_for_plugin: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browse_visible = visible;
+        if !visible {
+            self.overview.scope_menu_open = false;
+            self.plugin_switcher_open = false;
+            self.account_menu_open = false;
+            self.invalidate_overview_async();
+            self.invalidate_plugin_search_async();
+            self.abort_inline_login(keep_backend_for_plugin, window, cx);
+        }
+    }
+
+    pub(super) fn invalidate_overview_async(&mut self) {
+        self.overview.search_seq = self.overview.search_seq.wrapping_add(1);
+        self.overview.inspect_seq = self.overview.inspect_seq.wrapping_add(1);
+        self.overview.inspecting_url = None;
+    }
+
+    pub(super) fn invalidate_plugin_search_async(&mut self) {
+        self.plugin_search_seq = self.plugin_search_seq.wrapping_add(1);
+    }
+
+    fn valid_plugin_account(
+        &self,
+        plugin_id: &str,
+        candidate: Option<&str>,
+        cx: &App,
+    ) -> Option<String> {
+        let cand = candidate?;
+        self.tasks
+            .read(cx)
+            .service()
+            .plugins()
+            .into_iter()
+            .find(|p| p.id == plugin_id)
+            .and_then(|p| {
+                p.accounts
+                    .iter()
+                    .any(|a| a.account_id == cand)
+                    .then(|| cand.to_owned())
+            })
+    }
+
     /// 刷新功能区能力与浏览快照（在插件安装、启停、账号增删后自动触发）。
     pub fn refresh_capabilities_and_sidebar(
         &mut self,
@@ -605,9 +659,9 @@ impl PlacesState {
         if self.sidebar.pinned.is_empty() {
             self.editing_pins = false;
         }
-        let active_browse_plugins: BTreeSet<String> = service
-            .plugins()
-            .into_iter()
+        let all_plugins = service.plugins();
+        let active_browse_plugins: BTreeSet<String> = all_plugins
+            .iter()
             .filter(|p| {
                 p.enabled
                     && !matches!(p.state, solen_app::PluginState::Broken(_))
@@ -615,8 +669,16 @@ impl PlacesState {
                         .as_ref()
                         .is_some_and(|pr| pr.contributes_places())
             })
-            .map(|p| p.id)
+            .map(|p| p.id.clone())
             .collect();
+
+        // 修剪已被登出或删除的缓存账号映射
+        self.active_accounts.retain(|pid, aid| {
+            all_plugins
+                .iter()
+                .find(|p| &p.id == pid)
+                .is_some_and(|p| p.accounts.iter().any(|a| &a.account_id == aid))
+        });
 
         if let Some(scope_pid) = &self.overview.scope_plugin
             && !active_browse_plugins.contains(scope_pid)
@@ -624,10 +686,29 @@ impl PlacesState {
             self.overview.scope_plugin = None;
             self.refresh_overview_placeholder(window, cx);
         }
-        if let BrowseRoute::Plugin { plugin_id } = &self.route
-            && !active_browse_plugins.contains(plugin_id)
-        {
-            self.return_to_browse_overview(window, cx);
+        if let BrowseRoute::Plugin { plugin_id } = &self.route.clone() {
+            if !active_browse_plugins.contains(plugin_id) {
+                self.return_to_browse_overview(window, cx);
+                return;
+            }
+            // 若当前舞台绑定的账号已被登出，清空旧私有数据并刷新当前插件专属页状态
+            let stale_stage_acc = self.stage_dataset.as_ref().is_some_and(|ds| {
+                ds.plugin_id == *plugin_id
+                    && ds.account_id.as_ref().is_some_and(|aid| {
+                        all_plugins
+                            .iter()
+                            .find(|p| p.id == *plugin_id)
+                            .is_none_or(|p| !p.accounts.iter().any(|a| &a.account_id == aid))
+                    })
+            });
+            if stale_stage_acc {
+                self.stage_dataset = None;
+                self.selection = None;
+                if self.browse_visible && self.inline_login.is_none() {
+                    self.enter_plugin_page(plugin_id.clone(), None, false, window, cx);
+                    return;
+                }
+            }
         }
         cx.notify();
     }
@@ -722,6 +803,9 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        self.abort_inline_login(None, window, cx);
         if !self.cmdk.open {
             self.cmdk_prev_focus = window.focused(cx);
         }
@@ -749,6 +833,9 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        self.abort_inline_login(None, window, cx);
         if !self.cmdk.open {
             self.cmdk_prev_focus = window.focused(cx);
         }
@@ -1283,15 +1370,16 @@ impl PlacesState {
         } else {
             self.selection = None;
         }
-        self.wipe_inline_login_only(window, cx);
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        self.abort_inline_login(None, window, cx);
         self.plugin_switcher_open = false;
         self.account_menu_open = false;
         self.route = BrowseRoute::Plugin {
             plugin_id: ds.plugin_id.clone(),
         };
-        if let Some(aid) = &ds.account_id {
-            self.active_accounts
-                .insert(ds.plugin_id.clone(), aid.clone());
+        if let Some(aid) = self.valid_plugin_account(&ds.plugin_id, ds.account_id.as_deref(), cx) {
+            self.active_accounts.insert(ds.plugin_id.clone(), aid);
         }
         self.refresh_plugin_search_placeholder(window, cx);
         self.single_viewing_stage = true;
@@ -1546,8 +1634,7 @@ impl PlacesState {
                 }
             }
             if let Some(ds_snap) = self.stage_dataset.clone() {
-                let crumbs =
-                    self::sidebar::build_breadcrumbs_for(&ds_snap, &self.last_plugin_search);
+                let crumbs = self::sidebar::build_breadcrumbs_for(&ds_snap);
                 if crumbs.len() >= 2
                     && let Some((_, Some(prev_target))) = crumbs.get(crumbs.len() - 2).cloned()
                 {
@@ -1757,15 +1844,17 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.wipe_inline_login_only(window, cx);
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        self.abort_inline_login(None, window, cx);
         self.plugin_switcher_open = false;
         self.account_menu_open = false;
         self.route = BrowseRoute::Plugin {
             plugin_id: acc.plugin_id.clone(),
         };
-        if let Some(aid) = &acc.account_id {
-            self.active_accounts
-                .insert(acc.plugin_id.clone(), aid.clone());
+        if let Some(aid) = self.valid_plugin_account(&acc.plugin_id, acc.account_id.as_deref(), cx)
+        {
+            self.active_accounts.insert(acc.plugin_id.clone(), aid);
         }
         self.refresh_plugin_search_placeholder(window, cx);
         self.selection = Some(PlacesSelection::Account(
@@ -1874,6 +1963,7 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_plugin_search_async();
         self.reset_filter_input_for(DatasetHost::PlacesStage, window, cx);
         let seq = self.alloc_seq();
         let list_title = req
@@ -1976,15 +2066,17 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.wipe_inline_login_only(window, cx);
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        self.abort_inline_login(None, window, cx);
         self.plugin_switcher_open = false;
         self.account_menu_open = false;
         self.route = BrowseRoute::Plugin {
             plugin_id: req.plugin_id.clone(),
         };
-        if let Some(aid) = &req.account_id {
-            self.active_accounts
-                .insert(req.plugin_id.clone(), aid.clone());
+        if let Some(aid) = self.valid_plugin_account(&req.plugin_id, req.account_id.as_deref(), cx)
+        {
+            self.active_accounts.insert(req.plugin_id.clone(), aid);
         }
         self.refresh_plugin_search_placeholder(window, cx);
         self.reset_filter_input_for(DatasetHost::PlacesStage, window, cx);
@@ -2206,16 +2298,19 @@ impl PlacesState {
 
     fn open_stored_target(
         &mut self,
-        req: StoredTargetReq,
+        mut req: StoredTargetReq,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.wipe_inline_login_only(window, cx);
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        self.abort_inline_login(None, window, cx);
         self.plugin_switcher_open = false;
         self.account_menu_open = false;
         self.route = BrowseRoute::Plugin {
             plugin_id: req.plugin_id.clone(),
         };
+        req.account_id = self.valid_plugin_account(&req.plugin_id, req.account_id.as_deref(), cx);
         if let Some(aid) = &req.account_id {
             self.active_accounts
                 .insert(req.plugin_id.clone(), aid.clone());
@@ -2562,20 +2657,27 @@ impl PlacesState {
         let Some(prev) = self.dataset_for(host).cloned() else {
             return;
         };
-        let mut next_history = match &prev.body {
+        let (mut next_history, inherited_parent_search) = match &prev.body {
             DatasetBody::Generic {
                 target: cur_target,
+                search_origin,
+                parent_search,
                 history,
                 page,
                 ..
             } => {
                 let mut h = history.clone();
-                if crumb_label.is_some() && page.path.is_empty() && cur_target != &target {
+                if crumb_label.is_some()
+                    && page.path.is_empty()
+                    && !cur_target.trim().is_empty()
+                    && cur_target != &target
+                {
                     h.push((page.title.clone(), cur_target.clone()));
                 }
-                h
+                let inherited = search_origin.clone().or_else(|| parent_search.clone());
+                (h, inherited)
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), None),
         };
         if let Some(pos) = next_history.iter().position(|(_, t)| t == &target) {
             next_history.truncate(pos);
@@ -2620,6 +2722,9 @@ impl PlacesState {
                     Ok(Ok(page)) => {
                         let mut next_ds =
                             DatasetState::from_generic_page(origin, target, next_history, page);
+                        if let DatasetBody::Generic { parent_search, .. } = &mut next_ds.body {
+                            *parent_search = inherited_parent_search;
+                        }
                         next_ds.account_lists = prev.account_lists;
                         next_ds.active_list_id = prev.active_list_id;
                         next_ds.custom_folder = prev.custom_folder;
@@ -3650,9 +3755,11 @@ impl PlacesState {
             })
     }
 
-    /// 退回「浏览」外层平铺总览页（安全擦除任何打开的原地登录密码框）。
+    /// 退回「浏览」外层平铺总览页（安全擦除任何打开的原地登录密码框并取消未完成会话）。
     pub fn return_to_browse_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.wipe_inline_login_only(window, cx);
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        self.abort_inline_login(None, window, cx);
         self.inline_login_error = None;
         self.plugin_switcher_open = false;
         self.account_menu_open = false;
@@ -3698,7 +3805,9 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.wipe_inline_login_only(window, cx);
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        self.abort_inline_login(None, window, cx);
         self.inline_login_error = None;
         self.overview.scope_menu_open = false;
         self.plugin_switcher_open = false;
@@ -3716,7 +3825,14 @@ impl PlacesState {
             .into_iter()
             .find(|p| p.id == plugin_id);
 
-        let chosen_account = preferred_account
+        let valid_preferred = preferred_account.and_then(|cand| {
+            plugin_info
+                .as_ref()
+                .is_some_and(|p| p.accounts.iter().any(|a| a.account_id == cand))
+                .then_some(cand)
+        });
+
+        let chosen_account = valid_preferred
             .or_else(|| {
                 let saved = self.active_accounts.get(&plugin_id)?;
                 plugin_info
@@ -3929,7 +4045,11 @@ impl PlacesState {
                 res = service.inspect_paste(&url, None).await;
             }
             let _gone = this.update_in(cx, move |this, window, cx| {
-                if this.overview.inspect_seq != seq {
+                if this.overview.inspect_seq != seq
+                    || !this.browse_visible
+                    || this.cmdk.open
+                    || this.route != BrowseRoute::Overview
+                {
                     return;
                 }
                 this.overview.inspecting_url = None;
@@ -4040,7 +4160,12 @@ impl PlacesState {
                 .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
                 .await;
             let _gone = this.update(cx, move |this, cx| {
-                if this.overview.search_seq != seq || this.overview.inspecting_url.is_some() {
+                if this.overview.search_seq != seq
+                    || !this.browse_visible
+                    || this.cmdk.open
+                    || this.route != BrowseRoute::Overview
+                    || this.overview.inspecting_url.is_some()
+                {
                     return;
                 }
                 let service = this.tasks.read(cx).service().clone();
@@ -4059,7 +4184,11 @@ impl PlacesState {
                     cx.spawn(async move |this, cx| {
                         let res = handle.await;
                         let _gone = this.update(cx, move |this, cx| {
-                            if this.overview.search_seq != seq {
+                            if this.overview.search_seq != seq
+                                || !this.browse_visible
+                                || this.cmdk.open
+                                || this.route != BrowseRoute::Overview
+                            {
                                 return;
                             }
                             this.overview.done_sources += 1;
@@ -4163,6 +4292,18 @@ impl PlacesState {
         self.suppress_plugin_search_change = false;
     }
 
+    pub(super) fn clear_plugin_search_query(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_plugin_search_async();
+        self.set_plugin_search_text("", window, cx);
+        self.plugin_search_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        cx.notify();
+    }
+
     pub(super) fn on_plugin_search_changed(
         &mut self,
         next_query: String,
@@ -4182,18 +4323,24 @@ impl PlacesState {
             let seq = self.plugin_search_seq;
             let pname = self.plugin_display_name(&pid);
             let req_seq = self.alloc_seq();
+            let valid_acc = self.valid_plugin_account(
+                &pid,
+                self.active_accounts.get(&pid).map(String::as_str),
+                cx,
+            );
             self.stage_dataset = Some(DatasetState::new_loading(
                 DatasetOrigin {
                     request_seq: req_seq,
                     plugin_id: pid.clone(),
                     plugin_name: pname,
-                    account_id: self.active_accounts.get(&pid).cloned(),
+                    account_id: valid_acc,
                     account_label: None,
                 },
                 url_owned.clone(),
             ));
             let service = self.tasks.read(cx).service().clone();
             let pid_pref = pid.clone();
+            let pid_guard = pid;
             let u1 = url_owned.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let mut res = service.inspect_paste(&u1, Some(pid_pref)).await;
@@ -4201,7 +4348,18 @@ impl PlacesState {
                     res = service.inspect_paste(&url_owned, None).await;
                 }
                 let _gone = this.update_in(cx, move |this, window, cx| {
-                    if this.plugin_search_seq != seq {
+                    if this.plugin_search_seq != seq
+                        || !this.browse_visible
+                        || this.cmdk.open
+                        || this.route
+                            != (BrowseRoute::Plugin {
+                                plugin_id: pid_guard,
+                            })
+                        || this
+                            .stage_dataset
+                            .as_ref()
+                            .is_none_or(|ds| ds.request_seq != req_seq)
+                    {
                         return;
                     }
                     match res {
@@ -4250,12 +4408,20 @@ impl PlacesState {
             return;
         }
 
+        let pid_guard = pid.clone();
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
                 .await;
             let _gone = this.update_in(cx, move |this, window, cx| {
-                if this.plugin_search_seq != seq {
+                if this.plugin_search_seq != seq
+                    || !this.browse_visible
+                    || this.cmdk.open
+                    || this.route
+                        != (BrowseRoute::Plugin {
+                            plugin_id: pid_guard,
+                        })
+                {
                     return;
                 }
                 this.run_plugin_generic_search(pid, trimmed, None, window, cx);
@@ -4290,9 +4456,11 @@ impl PlacesState {
                 .unwrap_or(src.filters)
         });
         let account_id = self
-            .active_accounts
-            .get(&plugin_id)
-            .cloned()
+            .valid_plugin_account(
+                &plugin_id,
+                self.active_accounts.get(&plugin_id).map(String::as_str),
+                cx,
+            )
             .or(src.account_id);
 
         self.last_plugin_search

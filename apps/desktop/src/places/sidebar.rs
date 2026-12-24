@@ -3,7 +3,7 @@
 //! 2. 内层单插件专属页（点击插件卡片后进入：插件下拉快切、账号切换与原地内嵌登录/服务器连接、页内搜索、本插件收藏与数据列表）；
 //! 3. 两阶段整体下载统计与确认浮层。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -184,19 +184,12 @@ impl PlacesState {
     fn render_overview_search_bar(
         &self,
         all_plugins: &[PluginInfo],
-        searchable_plugins: &[PluginInfo],
+        _searchable_plugins: &[PluginInfo],
         cx: &Context<Self>,
     ) -> Div {
         let scope_label = match &self.overview.scope_plugin {
             Some(pid) => self.plugin_display_name(pid),
-            None => {
-                let n = searchable_plugins.len();
-                if n > 0 {
-                    tr_format!("全部插件 ({n})", "全部外掛 ({n})", "All plugins ({n})")
-                } else {
-                    tr!("全部插件", "全部外掛", "All plugins").to_owned()
-                }
-            }
+            None => tr!("全部插件", "全部外掛", "All plugins").to_owned(),
         };
         let menu_open = self.overview.scope_menu_open;
         let is_url = super::cmdk::parse_single_http_url(&self.overview.query).is_some();
@@ -1314,6 +1307,7 @@ impl PlacesState {
         let current_acc_id = self
             .active_accounts
             .get(plugin_id)
+            .filter(|aid| accounts.iter().any(|a| &a.account_id == *aid))
             .cloned()
             .or_else(|| self.default_active_account_for(plugin_id, cx))
             .or_else(|| accounts.first().map(|a| a.account_id.clone()));
@@ -1354,7 +1348,7 @@ impl PlacesState {
         let pad_x = if single { 18. } else { 26. };
 
         // 2. 若正在原地登录 / 连接服务器，居中展示内嵌表单卡片
-        if let Some(login_card) = self.render_inline_login_card(cx) {
+        if let Some(login_card) = self.render_inline_login_card(plugin_id, cx) {
             return div()
                 .relative()
                 .flex_1()
@@ -1908,10 +1902,7 @@ impl PlacesState {
                         .text_color(theme::ink_3())
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_plugin_search_text("", window, cx);
-                            this.plugin_search_input
-                                .update(cx, |inp, cx| inp.focus(window, cx));
-                            cx.notify();
+                            this.clear_plugin_search_query(window, cx);
                         }))
                         .child("×"),
                 )
@@ -2129,7 +2120,7 @@ impl PlacesState {
             .rounded(px(CONTAINER_RADIUS))
             .border_1()
             .border_color(theme::rule())
-            .bg(theme::alpha(theme::wash(), 0.65))
+            .bg(theme::wash())
             .flex()
             .flex_col()
             .items_center()
@@ -2195,7 +2186,7 @@ impl PlacesState {
         done_names: &BTreeSet<String>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let breadcrumbs = build_breadcrumbs_for(ds_snapshot, &self.last_plugin_search);
+        let breadcrumbs = build_breadcrumbs_for(ds_snapshot);
         let existing_pin_id = self.matching_pin_id(ds_snapshot);
         let can_pin = ds_snapshot.pin_descriptor().is_some();
         let bulk_action = ds_snapshot.bulk_download_action();
@@ -2697,10 +2688,7 @@ struct PluginAccountDropdownCtx<'a> {
     current_acc_id: Option<&'a str>,
 }
 
-pub(super) fn build_breadcrumbs_for(
-    ds: &DatasetState,
-    last_plugin_search: &BTreeMap<String, (String, BTreeMap<String, serde_json::Value>)>,
-) -> Vec<(String, Option<BreadcrumbTarget>)> {
+pub(super) fn build_breadcrumbs_for(ds: &DatasetState) -> Vec<(String, Option<BreadcrumbTarget>)> {
     let mut out: Vec<(String, Option<BreadcrumbTarget>)> = Vec::new();
     match &ds.body {
         DatasetBody::StorageRoots { .. } => {
@@ -2760,13 +2748,13 @@ pub(super) fn build_breadcrumbs_for(
         }
         DatasetBody::Generic {
             search_origin,
+            parent_search,
             history,
             page,
             ..
         } => {
             if search_origin.is_none()
-                && ds.active_list_id.is_none()
-                && let Some((q, filters)) = last_plugin_search.get(&ds.plugin_id)
+                && let Some((q, filters)) = parent_search
                 && !q.trim().is_empty()
             {
                 out.push((

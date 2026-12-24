@@ -68,7 +68,15 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.wipe_inline_login_only(window, cx);
+        if let Some(prev) = &self.inline_login
+            && prev.plugin_id != plugin_id
+        {
+            self.abort_inline_login(None, window, cx);
+        } else {
+            self.wipe_inline_login_ui_only(window, cx);
+        }
+        self.inline_login_seq = self.inline_login_seq.wrapping_add(1);
+        let login_seq = self.inline_login_seq;
         let initial = rx.borrow_and_update().clone();
         let flow_id = initial.flow_id.clone();
         let mut inputs = None;
@@ -85,7 +93,7 @@ impl PlacesState {
             while rx.changed().await.is_ok() {
                 let next = rx.borrow_and_update().clone();
                 let keep = this.update_in(cx, |this, window, cx| {
-                    this.on_inline_login_updated(&watch_flow_id, next, window, cx)
+                    this.on_inline_login_updated(login_seq, &watch_flow_id, next, window, cx)
                 });
                 if !matches!(keep, Ok(true)) {
                     break;
@@ -132,11 +140,15 @@ impl PlacesState {
 
     fn on_inline_login_updated(
         &mut self,
+        login_seq: u64,
         flow_id: &str,
         next: PluginFlowSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.inline_login_seq != login_seq || !self.browse_visible || self.cmdk.open {
+            return false;
+        }
         let Some(plugin_id) = self
             .inline_login
             .as_ref()
@@ -145,11 +157,19 @@ impl PlacesState {
         else {
             return false;
         };
+        if self.route
+            != (super::BrowseRoute::Plugin {
+                plugin_id: plugin_id.clone(),
+            })
+        {
+            return false;
+        }
 
         match &next.phase {
             PluginFlowPhase::LoginDone { account, .. } => {
                 let new_account_id = account.id.clone();
-                self.wipe_inline_login_only(window, cx);
+                self.inline_login_seq = self.inline_login_seq.wrapping_add(1);
+                self.wipe_inline_login_ui_only(window, cx);
                 self.on_inline_login_succeeded(plugin_id, new_account_id, window, cx);
                 false
             }
@@ -159,7 +179,8 @@ impl PlacesState {
                     .inline_login
                     .as_ref()
                     .is_some_and(|st| st.dismissible_to_plugin);
-                self.wipe_inline_login_only(window, cx);
+                self.inline_login_seq = self.inline_login_seq.wrapping_add(1);
+                self.wipe_inline_login_ui_only(window, cx);
                 if timed_out {
                     cx.emit(PlacesEvent::Tell(
                         tr!(
@@ -201,7 +222,7 @@ impl PlacesState {
         }
     }
 
-    pub(super) fn wipe_inline_login_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn wipe_inline_login_ui_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut prev) = self.inline_login.take()
             && let Some(mut inp) = prev.inputs.take()
         {
@@ -209,8 +230,49 @@ impl PlacesState {
         }
     }
 
+    /// 擦除原地登录密码框并释放无任务等待接管的服务端单飞 `login` 会话。
+    pub(super) fn abort_inline_login(
+        &mut self,
+        keep_backend_for_plugin: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inline_login_seq = self.inline_login_seq.wrapping_add(1);
+        let Some(mut prev) = self.inline_login.take() else {
+            return;
+        };
+        if let Some(mut inp) = prev.inputs.take() {
+            inp.wipe_all(window, cx);
+        }
+        if keep_backend_for_plugin != Some(prev.plugin_id.as_str()) {
+            drop(
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .cancel_plugin_login(&prev.plugin_id, Some(&prev.flow_id)),
+            );
+        }
+    }
+
+    /// 主窗口关闭时的无 `Window` 兜底清理：取消服务端单飞 `login` 会话并作废所有在途序号。
+    pub fn release_on_window_close(&mut self, cx: &mut Context<Self>) {
+        self.browse_visible = false;
+        self.inline_login_seq = self.inline_login_seq.wrapping_add(1);
+        self.invalidate_overview_async();
+        self.invalidate_plugin_search_async();
+        if let Some(prev) = self.inline_login.take() {
+            drop(
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .cancel_plugin_login(&prev.plugin_id, Some(&prev.flow_id)),
+            );
+        }
+    }
+
     /// 主动取消并关闭当前原地登录表单。
     pub fn cancel_inline_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inline_login_seq = self.inline_login_seq.wrapping_add(1);
         let Some(mut prev) = self.inline_login.take() else {
             return;
         };
@@ -239,6 +301,8 @@ impl PlacesState {
         if let Some(mut inp) = prev.inputs.take() {
             inp.wipe_all(window, cx);
         }
+        self.inline_login_seq = self.inline_login_seq.wrapping_add(1);
+        let reopen_seq = self.inline_login_seq;
         let plugin_id = prev.plugin_id;
         let flow_id = prev.flow_id;
         let dismissible = prev.dismissible_to_plugin;
@@ -250,6 +314,16 @@ impl PlacesState {
         cx.spawn_in(window, async move |this, cx| {
             let _ = cancel_handle.await;
             let _ = this.update_in(cx, move |this, window, cx| {
+                if this.inline_login_seq != reopen_seq
+                    || !this.browse_visible
+                    || this.cmdk.open
+                    || this.route
+                        != (super::BrowseRoute::Plugin {
+                            plugin_id: plugin_id.clone(),
+                        })
+                {
+                    return;
+                }
                 this.start_inline_login(plugin_id, dismissible, window, cx);
             });
         })
@@ -309,8 +383,15 @@ impl PlacesState {
     }
 
     /// 在单插件专属页中央渲染内嵌原生登录 / 服务器连接卡片。
-    pub(super) fn render_inline_login_card(&self, cx: &Context<Self>) -> Option<Div> {
-        let st = self.inline_login.as_ref()?;
+    pub(super) fn render_inline_login_card(
+        &self,
+        current_plugin_id: &str,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let st = self
+            .inline_login
+            .as_ref()
+            .filter(|st| st.plugin_id == current_plugin_id)?;
         let now = Instant::now();
         let snap = &st.snapshot;
         let title_text = match &snap.phase {
