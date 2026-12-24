@@ -722,6 +722,9 @@ impl Shell {
                         | solen_app::PasteResolution::DownloadBatch { .. }
                         | solen_app::PasteResolution::Ambiguous { .. }),
                     )) => {
+                        if this.question.is_some() {
+                            return;
+                        }
                         this.clear_matching_clipboard_and_paste_bar(&text, background, window, cx);
                         this.close_overlay(window, cx);
                         this.places.update(cx, |places, cx| {
@@ -786,8 +789,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_overlay(window, cx);
-        self.section = WorkspaceSection::Download;
+        self.switch_workspace_section(WorkspaceSection::Download, window, cx);
         let (folder, categorize) = {
             let tasks = self.tasks.read(cx);
             (tasks.folder().clone(), tasks.settings().categorize)
@@ -1870,7 +1872,7 @@ impl Shell {
             return;
         };
         self.cleanup_closing_overlay(&open, window, cx);
-        let browse_now = self.section == WorkspaceSection::Places;
+        let browse_now = self.question.is_none() && self.section == WorkspaceSection::Places;
         self.places.update(cx, |places, cx| {
             places.set_browse_visible(browse_now, None, window, cx);
         });
@@ -2016,7 +2018,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn stage_waiting_account_plugin(&self, cx: &gpui_kit::App) -> Option<String> {
+    pub(super) fn stage_waiting_account_plugin(&self, cx: &gpui_kit::App) -> Option<String> {
         let tasks = self.tasks.read(cx);
         self.selected_row(tasks, cx).and_then(|row| {
             if !row.idle() {

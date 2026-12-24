@@ -210,6 +210,7 @@ pub struct PlacesState {
     pub(super) plugin_search_query: String,
     suppress_plugin_search_change: bool,
     plugin_search_seq: u64,
+    plugin_url_loading: Option<(u64, Option<DatasetState>)>,
     pub(super) last_plugin_search: BTreeMap<String, (String, BTreeMap<String, serde_json::Value>)>,
     pub(super) inline_login: Option<InlineLoginState>,
     pub(super) inline_login_seq: u64,
@@ -500,6 +501,7 @@ impl PlacesState {
             plugin_search_query: String::new(),
             suppress_plugin_search_change: false,
             plugin_search_seq: 0,
+            plugin_url_loading: None,
             last_plugin_search: BTreeMap::new(),
             inline_login: None,
             inline_login_seq: 0,
@@ -621,6 +623,13 @@ impl PlacesState {
 
     pub(super) fn invalidate_plugin_search_async(&mut self) {
         self.plugin_search_seq = self.plugin_search_seq.wrapping_add(1);
+        if let Some((loading_req_seq, prev_stage)) = self.plugin_url_loading.take()
+            && self.stage_dataset.as_ref().is_some_and(|ds| {
+                ds.request_seq == loading_req_seq && matches!(ds.body, DatasetBody::Loading { .. })
+            })
+        {
+            self.stage_dataset = prev_stage;
+        }
     }
 
     fn valid_plugin_account(
@@ -4328,6 +4337,18 @@ impl PlacesState {
                 self.active_accounts.get(&pid).map(String::as_str),
                 cx,
             );
+            let prev_stage = match self.plugin_url_loading.take() {
+                Some((loading_req_seq, prev))
+                    if self.stage_dataset.as_ref().is_some_and(|ds| {
+                        ds.request_seq == loading_req_seq
+                            && matches!(ds.body, DatasetBody::Loading { .. })
+                    }) =>
+                {
+                    prev
+                }
+                _ => self.stage_dataset.take(),
+            };
+            self.plugin_url_loading = Some((req_seq, prev_stage));
             self.stage_dataset = Some(DatasetState::new_loading(
                 DatasetOrigin {
                     request_seq: req_seq,
@@ -4362,6 +4383,7 @@ impl PlacesState {
                     {
                         return;
                     }
+                    this.plugin_url_loading = None;
                     match res {
                         Ok(Ok(resolution)) => {
                             this.apply_browse_paste_resolution(
@@ -4396,7 +4418,7 @@ impl PlacesState {
         }
 
         let trimmed = next_query.trim().to_owned();
-        self.plugin_search_seq = self.plugin_search_seq.wrapping_add(1);
+        self.invalidate_plugin_search_async();
         let seq = self.plugin_search_seq;
         if trimmed.is_empty() {
             cx.notify();
@@ -4442,6 +4464,7 @@ impl PlacesState {
         if trimmed.is_empty() {
             return;
         }
+        self.invalidate_plugin_search_async();
         let service = self.tasks.read(cx).service().clone();
         let Some(src) = collect_searchable_sources(&service, Some(&plugin_id))
             .into_iter()
