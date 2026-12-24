@@ -139,6 +139,7 @@ pub struct PlacesState {
     pub(super) images: ContractImageCache,
     image_pump_scheduled: bool,
     pub(super) bulk_modal: Option<BulkModalState>,
+    pub(super) bulk_modal_focus: FocusHandle,
     bulk_req_seq: u64,
     active_bulk_plan_id: Option<String>,
     pub(super) cmdk: CmdKState,
@@ -229,6 +230,9 @@ impl PlacesState {
         let sub_stage_filter = cx.subscribe(
             &stage_filter_input,
             |this: &mut Self, input, event: &InputEvent, cx| {
+                if this.bulk_modal.is_some() {
+                    return;
+                }
                 if matches!(event, InputEvent::Change)
                     && let Some(ds) = &mut this.stage_dataset
                 {
@@ -242,6 +246,9 @@ impl PlacesState {
         let sub_cmdk_filter = cx.subscribe(
             &cmdk_filter_input,
             |this: &mut Self, input, event: &InputEvent, cx| {
+                if this.bulk_modal.is_some() {
+                    return;
+                }
                 if matches!(event, InputEvent::Change)
                     && let Some(ds) = &mut this.cmdk_dataset
                 {
@@ -255,20 +262,27 @@ impl PlacesState {
         let sub_cmdk_input = cx.subscribe_in(
             &cmdk_input,
             window,
-            |this: &mut Self, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    if this.suppress_cmdk_input_change {
-                        return;
+            |this: &mut Self, input, event: &InputEvent, window, cx| {
+                if this.bulk_modal.is_some() {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        if this.suppress_cmdk_input_change {
+                            return;
+                        }
+                        let next_q = input.read(cx).value().to_string();
+                        this.on_cmdk_query_changed(next_q, window, cx);
                     }
-                    let next_q = input.read(cx).value().to_string();
-                    this.on_cmdk_query_changed(next_q, window, cx);
+                    InputEvent::PressEnter { secondary, .. } => {
+                        this.confirm_cmdk_primary(*secondary, window, cx);
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
                 }
-                InputEvent::PressEnter { secondary, .. } => {
-                    this.confirm_cmdk_primary(*secondary, window, cx);
-                }
-                InputEvent::Focus | InputEvent::Blur => {}
             },
         );
+
+        let bulk_modal_focus = cx.focus_handle();
 
         Self {
             tasks,
@@ -285,6 +299,7 @@ impl PlacesState {
             images: ContractImageCache::default(),
             image_pump_scheduled: false,
             bulk_modal: None,
+            bulk_modal_focus,
             bulk_req_seq: 0,
             active_bulk_plan_id: None,
             cmdk: CmdKState {
@@ -522,6 +537,11 @@ impl PlacesState {
         self.cmdk.open = true;
         self.cmdk.query = url.clone();
         self.cmdk.inspect_seq = self.cmdk.inspect_seq.wrapping_add(1);
+        self.cmdk.search_seq = self.cmdk.search_seq.wrapping_add(1);
+        self.cmdk.remote_hits.clear();
+        self.cmdk.search_total_sources = 0;
+        self.cmdk.search_done_sources = 0;
+        self.cmdk.search_failed_sources = 0;
         self.set_cmdk_input_text(&url, window, cx);
         self.apply_cmdk_paste_resolution(resolution, window, cx);
         self.cmdk
@@ -582,6 +602,7 @@ impl PlacesState {
         self.cmdk.focused_hit = 0;
         if let Some(url) = parse_single_http_url(&next_query) {
             let url_owned = url.to_owned();
+            self.cmdk.search_seq = self.cmdk.search_seq.wrapping_add(1);
             self.cmdk.remote_hits.clear();
             self.cmdk.search_total_sources = 0;
             self.cmdk.search_done_sources = 0;
@@ -828,7 +849,7 @@ impl PlacesState {
                 .timer(Duration::from_millis(160))
                 .await;
             let _gone = this.update(cx, move |this, cx| {
-                if !this.cmdk.open || this.cmdk.search_seq != seq {
+                if !this.cmdk.open || this.cmdk.search_seq != seq || this.cmdk.paste.is_some() {
                     return;
                 }
                 this.dispatch_debounced_cmdk_searches(seq, trimmed, searchable_sources, cx);
@@ -854,7 +875,7 @@ impl PlacesState {
             cx.spawn(async move |this, cx| {
                 let res = handle.await;
                 let _gone = this.update(cx, move |this, cx| {
-                    if !this.cmdk.open || this.cmdk.search_seq != seq {
+                    if !this.cmdk.open || this.cmdk.search_seq != seq || this.cmdk.paste.is_some() {
                         return;
                     }
                     this.cmdk.search_done_sources += 1;
@@ -894,7 +915,7 @@ impl PlacesState {
     }
 
     pub fn cycle_cmdk_scope(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if !self.cmdk.open || self.cmdk.paste.is_some() {
+        if !self.cmdk.open || self.cmdk.paste.is_some() || self.bulk_modal.is_some() {
             return;
         }
         let scopes = self.available_cmdk_scopes();
@@ -1123,7 +1144,7 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.cmdk.open {
+        if !self.cmdk.open || self.bulk_modal.is_some() {
             return;
         }
         if let Some(paste_state) = self.cmdk.paste.clone() {
@@ -1268,7 +1289,7 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.bulk_modal.is_some() {
-            self.cancel_bulk_modal(cx);
+            self.dismiss_bulk_modal(window, cx);
             return true;
         }
         if self.cmdk.open {
@@ -1315,6 +1336,9 @@ impl PlacesState {
 
     /// 键盘上下方向键移动 `⌘K` 或位置舞台当前行焦点。
     pub fn step_focus_key(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        if self.bulk_modal.is_some() {
+            return true;
+        }
         if self.cmdk.open {
             if let Some(CmdKPasteState::Resolved {
                 resolution,
@@ -1380,6 +1404,9 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.bulk_modal.is_some() {
+            return true;
+        }
         if self.cmdk.open {
             self.confirm_cmdk_primary(force_enqueue, window, cx);
             return true;
@@ -1389,6 +1416,9 @@ impl PlacesState {
 
     /// 键盘 `⌘A` / `Ctrl+A` 全选当前可见可下载项。
     pub fn select_all_key(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.bulk_modal.is_some() {
+            return false;
+        }
         if self.cmdk.open {
             if let Some(ds) = &mut self.cmdk_dataset {
                 ds.toggle_select_all_visible();
@@ -1811,7 +1841,10 @@ impl PlacesState {
             account_id: req.account_id.clone(),
             account_label: None,
         };
-        self.cmdk_dataset = Some(DatasetState::new_loading(origin.clone(), req.title.clone()));
+        let is_non_account = req.account_id.is_none();
+        let mut init_loading = DatasetState::new_loading(origin.clone(), req.title.clone());
+        init_loading.is_non_account_paste = is_non_account;
+        self.cmdk_dataset = Some(init_loading);
         self.cmdk.paste = Some(CmdKPasteState::Resolved {
             resolution: Box::new(PasteResolution::OpenContainer {
                 url: req.target.clone(),
@@ -1846,12 +1879,10 @@ impl PlacesState {
                 }
                 match res {
                     Ok(Ok(page)) => {
-                        this.cmdk_dataset = Some(DatasetState::from_generic_page(
-                            origin,
-                            req.target,
-                            Vec::new(),
-                            page,
-                        ));
+                        let mut next_ds =
+                            DatasetState::from_generic_page(origin, req.target, Vec::new(), page);
+                        next_ds.is_non_account_paste = is_non_account;
+                        this.cmdk_dataset = Some(next_ds);
                     }
                     Ok(Err(error)) => {
                         if let Some(ds) = &mut this.cmdk_dataset {
@@ -2106,6 +2137,7 @@ impl PlacesState {
         let mut loading = DatasetState::new_loading(origin.clone(), nav.root_name.clone());
         loading.custom_folder = prev.custom_folder.clone();
         loading.from_pasted_url = prev.from_pasted_url.clone();
+        loading.is_non_account_paste = prev.is_non_account_paste;
         if let Some(slot) = self.dataset_for_mut(host) {
             *slot = loading;
         }
@@ -2141,6 +2173,7 @@ impl PlacesState {
                         );
                         next_ds.custom_folder = prev.custom_folder;
                         next_ds.from_pasted_url = prev.from_pasted_url;
+                        next_ds.is_non_account_paste = prev.is_non_account_paste;
                         if let Some(slot) = this.dataset_for_mut(host) {
                             *slot = next_ds;
                         }
@@ -2291,6 +2324,7 @@ impl PlacesState {
         loading.active_list_id = prev.active_list_id.clone();
         loading.custom_folder = prev.custom_folder.clone();
         loading.from_pasted_url = prev.from_pasted_url.clone();
+        loading.is_non_account_paste = prev.is_non_account_paste;
         if let Some(slot) = self.dataset_for_mut(host) {
             *slot = loading;
         }
@@ -2318,6 +2352,7 @@ impl PlacesState {
                         next_ds.active_list_id = prev.active_list_id;
                         next_ds.custom_folder = prev.custom_folder;
                         next_ds.from_pasted_url = prev.from_pasted_url;
+                        next_ds.is_non_account_paste = prev.is_non_account_paste;
                         if let Some(slot) = this.dataset_for_mut(host) {
                             *slot = next_ds;
                         }
@@ -2950,6 +2985,7 @@ impl PlacesState {
         self.bulk_req_seq = self.bulk_req_seq.wrapping_add(1);
         let req_seq = self.bulk_req_seq;
         self.bulk_modal = Some(BulkModalState::Preparing { req_seq });
+        self.bulk_modal_focus.focus(window, cx);
         let default_custom = if self.cmdk.open {
             self.cmdk_dataset
                 .as_ref()
@@ -3113,6 +3149,15 @@ impl PlacesState {
         }
         self.bulk_modal = None;
         cx.notify();
+    }
+
+    pub(super) fn dismiss_bulk_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_bulk_modal(cx);
+        if self.cmdk.open {
+            self.cmdk
+                .input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     // ---------------- 可撤销入队提示条与受控图片拉取泵 ----------------

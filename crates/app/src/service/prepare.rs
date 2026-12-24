@@ -263,6 +263,33 @@ pub enum Answer {
     Duplicate(DuplicateChoice),
 }
 
+/// 未定稿任务在准备期绑定的启动约束（仅存内存，随定稿或放弃清理），防止暂停/失败后 `resume` 退回 [`Entry::Fresh`]。
+#[derive(Debug, Clone)]
+pub(super) enum PendingEntryMode {
+    Unclaimed,
+    PreferredPlugin(String),
+    ContractResolved {
+        source_plugin: Option<String>,
+        allow_same_plugin_resolve: bool,
+    },
+}
+
+impl PendingEntryMode {
+    pub(super) fn into_entry(self) -> Entry {
+        match self {
+            Self::Unclaimed => Entry::Unclaimed,
+            Self::PreferredPlugin(pid) => Entry::PreferredPlugin(pid),
+            Self::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            } => Entry::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            },
+        }
+    }
+}
+
 /// 一轮准备从哪里走起。
 pub(super) enum Entry {
     /// 从头：认地址（磁力链接、种子文件为取种子信息）
@@ -1577,6 +1604,12 @@ impl Shared {
         if let Some(preset) = redownload_preset {
             lock(&self.redownload_presets).insert(id, preset);
         }
+        self.sync_pending_entry_mode(id, &entry);
+        if plugin_account.is_some()
+            && let Entry::PreferredPlugin(pid) | Entry::Authorized(pid) = &entry
+        {
+            lock(&self.pending_account_owners).insert(id, pid.clone());
+        }
         if start_paused {
             self.commit(tx, applied)?;
             self.events.send(Event::Added {
@@ -1620,6 +1653,7 @@ impl Shared {
             && store::reselect_page(&tx, id)?;
         if matches!(entry, Entry::FindPlugin) && task.plugin_account.take().is_some() {
             store::set_task_plugin_account(&tx, id, None)?;
+            lock(&self.pending_account_owners).remove(&id);
         }
         task.status = Status::Preparing;
         store::set_status(&tx, id, &task.status)?;
@@ -1647,11 +1681,16 @@ impl Shared {
                 videos
             }
         });
+        let saved_mode = lock(&self.pending_entries).get(&id).cloned();
         let restart = || {
             if reopen_page {
                 Entry::Page
+            } else if let Some(videos) = restore {
+                Entry::Browser(videos)
+            } else if let Some(mode) = saved_mode {
+                mode.into_entry()
             } else {
-                restore.map_or(Entry::Fresh, Entry::Browser)
+                Entry::Fresh
             }
         };
         let entry = if matches!(entry, Entry::Headers) {
@@ -1677,6 +1716,7 @@ impl Shared {
         } else {
             entry
         };
+        self.sync_pending_entry_mode(id, &entry);
         if matches!(entry, Entry::Page) {
             lock(&self.browsing_pages).insert(id);
         } else {
@@ -2426,6 +2466,7 @@ impl Shared {
                     return self.resolve(flow, &task, folder, &settings, src_pid).await;
                 }
                 if task.plugin_account.take().is_some() {
+                    lock(&self.pending_account_owners).remove(&flow.id);
                     self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
                         .map_err(|error| Stop::of(&error))?;
                 }
@@ -2938,15 +2979,19 @@ impl Shared {
                     })
                     .map_err(|error| Stop::of(&error))?
                 } else {
-                    let winner_matches = matches!(
-                        self.plugins.claims().lookup_sync(&task.spec.url),
-                        Ok(solen_plugin::ClaimDecision::Plugin(ref winner)) if winner == &plugin
-                    );
-                    if !winner_matches {
+                    let owner_matches = lock(&self.pending_account_owners)
+                        .get(&flow.id)
+                        .is_some_and(|owner| owner == &plugin)
+                        || super::places::is_same_plugin_virtual_url(
+                            Some(plugin.as_str()),
+                            &task.spec.url,
+                        );
+                    if !owner_matches {
+                        lock(&self.pending_account_owners).remove(&flow.id);
                         self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
                             .map_err(|error| Stop::of(&error))?;
                     }
-                    !winner_matches
+                    !owner_matches
                 };
                 if mismatched_source {
                     task.plugin_account = None;
@@ -3220,6 +3265,7 @@ impl Shared {
                                 rejected_accounts.push(acc);
                             }
                             if task.plugin_account.is_some() {
+                                lock(&self.pending_account_owners).remove(&flow.id);
                                 self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
                                     .map_err(|error| Stop::of(&error))?;
                                 task.plugin_account = None;
@@ -3831,6 +3877,8 @@ impl Shared {
                 lock(&self.ephemeral_headers).insert(id, secret);
             }
             lock(&self.video_choices).remove(&id);
+            lock(&self.pending_entries).remove(&id);
+            lock(&self.pending_account_owners).remove(&id);
             if incognito && let Some(pair) = pair {
                 lock(&self.private_pairs).insert(id, pair);
             }

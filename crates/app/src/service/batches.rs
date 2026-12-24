@@ -2891,6 +2891,7 @@ impl Shared {
         entry: Entry,
     ) {
         let id = task.id;
+        self.sync_pending_entry_mode(id, &entry);
         let cancel = CancellationToken::new();
         let step = super::prepare::Step::Identifying;
         let guard = self.register_with(id, Control::Prepare(cancel.clone()), Some(step.clone()));

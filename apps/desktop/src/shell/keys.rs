@@ -103,16 +103,16 @@ impl Shell {
     pub(super) fn key_context(&self, cx: &App) -> &'static str {
         if self.question.is_some() || self.confirm_bulk.is_some() {
             LEAVING
-        } else if self.places.read(cx).is_cmdk_open() {
-            SHELL_AND_CMDK
-        } else if self.overlay.is_some()
+        } else if self.places.read(cx).has_bulk_modal()
+            || self.overlay.is_some()
             || self.popover.is_some()
             || self.editing_headers.is_some()
             || self.task_proxy.is_some()
             || self.has_open_batch_popup()
-            || self.places.read(cx).has_bulk_modal()
         {
             SHELL
+        } else if self.places.read(cx).is_cmdk_open() {
+            SHELL_AND_CMDK
         } else if self.section == WorkspaceSection::Places {
             SHELL_AND_PLACES
         } else {
@@ -135,6 +135,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.places.read(cx).has_bulk_modal() {
+            return;
+        }
         self.places.update(cx, |places, cx| {
             places.confirm_cmdk_primary(true, window, cx)
         });
@@ -146,6 +149,9 @@ impl Shell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.places.read(cx).has_bulk_modal() {
+            return;
+        }
         self.places
             .update(cx, |places, cx| places.cycle_cmdk_scope(true, cx));
     }
@@ -156,6 +162,9 @@ impl Shell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.places.read(cx).has_bulk_modal() {
+            return;
+        }
         self.places
             .update(cx, |places, cx| places.cycle_cmdk_scope(false, cx));
     }
@@ -181,6 +190,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.places.read(cx).has_bulk_modal() {
+            return;
+        }
         self.show_home_stage(true, window, cx);
     }
 
@@ -190,6 +202,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.places.read(cx).has_bulk_modal() {
+            return;
+        }
         self.open_settings(window, cx);
     }
 
@@ -202,6 +217,7 @@ impl Shell {
         let tasks = self.tasks.read(cx);
         if self.question.is_some()
             || self.overlay.is_some()
+            || self.places.read(cx).has_bulk_modal()
             || (tasks.rows().is_empty() && tasks.batches().is_empty())
         {
             return;
@@ -220,7 +236,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.question.is_some() || self.overlay.is_some() || self.popover.is_some() {
+        if self.question.is_some()
+            || self.overlay.is_some()
+            || self.popover.is_some()
+            || self.places.read(cx).has_bulk_modal()
+        {
             return;
         }
         if self.section == WorkspaceSection::Places || self.places.read(cx).is_cmdk_open() {
@@ -318,6 +338,9 @@ impl Shell {
 
     /// 焦点在舞台上、有几档或几条流可选（或处于批量预览表、`⌘K`、位置功能区）时换一项，否则换选中的任务/批次。
     fn step(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.places.read(cx).has_bulk_modal() {
+            return;
+        }
         if self.places.read(cx).is_cmdk_open()
             || (self.overlay.is_none() && self.section == WorkspaceSection::Places)
         {

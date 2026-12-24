@@ -870,8 +870,8 @@ impl PlacesState {
                                 Kind::Secondary,
                             )
                             .size(Size::Small)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_bulk_modal(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_bulk_modal(window, cx);
                             })),
                         ),
                 ),
@@ -1019,8 +1019,8 @@ impl PlacesState {
                                     Kind::Text,
                                 )
                                 .size(Size::Small)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_bulk_modal(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_bulk_modal(window, cx);
                                 })),
                             )
                             .child(
@@ -1084,8 +1084,8 @@ impl PlacesState {
                                 Kind::Warn,
                             )
                             .size(Size::Small)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_bulk_modal(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_bulk_modal(window, cx);
                             })),
                         ),
                 ),
@@ -1113,9 +1113,8 @@ impl PlacesState {
                                 Kind::Secondary,
                             )
                             .size(Size::Small)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.bulk_modal = None;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_bulk_modal(window, cx);
                             })),
                         ),
                 ),
@@ -1139,6 +1138,7 @@ impl PlacesState {
                 .child(
                     div()
                         .id("places-bulk-panel")
+                        .track_focus(&self.bulk_modal_focus)
                         .w(px(460.))
                         .max_w_full()
                         .p(px(22.))

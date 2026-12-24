@@ -350,6 +350,8 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
     let served_clone = served_count.clone();
     let auth_clone = auth_header_seen.clone();
     let cross_origin_clone = cross_origin_auth_seen.clone();
+    let flaky_attempts = Arc::new(AtomicUsize::new(0));
+    let flaky_clone = flaky_attempts.clone();
     let http_base = rt.block_on(async move {
         let app = Router::new().route(
             "/files/{name}",
@@ -358,7 +360,13 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
                     let served = served_clone.clone();
                     let auth = auth_clone.clone();
                     let cross = cross_origin_clone.clone();
+                    let flaky = flaky_clone.clone();
                     async move {
+                        if name == "flaky-accepted-by-ask.bin"
+                            && flaky.fetch_add(1, Ordering::Relaxed) == 0
+                        {
+                            return (axum::http::StatusCode::NOT_FOUND, Vec::new());
+                        }
                         served.fetch_add(1, Ordering::Relaxed);
                         match headers.get("authorization").and_then(|v| v.to_str().ok()) {
                             Some("Bearer secret-storage-token") => {
@@ -376,7 +384,7 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
                             "ep01.bin" => 15,
                             _ => 8,
                         };
-                        vec![b'x'; len]
+                        (axum::http::StatusCode::OK, vec![b'x'; len])
                     }
                 },
             ),
@@ -1076,5 +1084,239 @@ if __name__ == "__main__":
     );
     assert_eq!(direct_task.plugin_account, None);
 
+    // 10. 未定稿契约任务在 Pending 态失败后 resume 不得退回 Entry::Fresh 跨插件泄漏 Cookie，
+    //     且站点归属切换后非批次单任务的旧 plugin_account 必须被彻底剥离
+    let cross_before_resume = cross_origin_auth_seen.load(Ordering::Relaxed);
+    let resume_ids = rt.block_on(async {
+        service
+            .enqueue_place_items(
+                Some("v3-storage".to_owned()),
+                Some("alpha".to_owned()),
+                vec![PlaceDownloadItem::Direct {
+                    title: Some("flaky-accepted-by-ask.bin".to_owned()),
+                    url: format!("{http_base}/files/flaky-accepted-by-ask.bin"),
+                    headers: vec![
+                        (
+                            "Authorization".to_owned(),
+                            "Bearer cross-origin-secret".to_owned(),
+                        ),
+                        ("Cookie".to_owned(), "sid=private-resume-cookie".to_owned()),
+                    ],
+                    expected_checksum: None,
+                }],
+                Some(direct_dir.clone()),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let resume_tid = resume_ids[0];
+    rt.block_on(async {
+        loop {
+            let t = service
+                .tasks()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == resume_tid)
+                .unwrap();
+            if matches!(t.status, Status::Failed(_)) {
+                assert!(t.spec.pending().is_some(), "首轮 404 后应仍处于 Pending 态");
+                break;
+            }
+            if t.status == Status::Done {
+                panic!("首轮 404 不应直接完成");
+            }
+            if events.recv().await.is_none() {
+                panic!("事件流提前关闭");
+            }
+        }
+    });
+    // resume 时仍为 Pending 任务：若退回 Entry::Fresh 则会被 drm-and-ask 认领并触发 cross-plugin cookie leak 报错
+    service.resume(resume_tid).unwrap();
+    rt.block_on(async {
+        loop {
+            let t = service
+                .tasks()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == resume_tid)
+                .unwrap();
+            if t.status == Status::Done {
+                break;
+            }
+            if let Status::Failed(f) = &t.status
+                && !f.message.contains("404")
+            {
+                panic!("Pending 失败后 resume 发生跨插件凭据泄漏或下载失败：{f:?}");
+            }
+            if events.recv().await.is_none() {
+                panic!("事件流提前关闭");
+            }
+        }
+    });
+    assert!(direct_dir.join("flaky-accepted-by-ask.bin").is_file());
+    assert!(cross_origin_auth_seen.load(Ordering::Relaxed) > cross_before_resume);
+
+    // 安装同域备选插件 drive-alt：若收到 v3-storage 的账号 alpha 则报错，无跨插件账号时返回 clean-no-account
+    let drive_alt_dir = dir.join("pkg-drive-alt");
+    std::fs::create_dir_all(&drive_alt_dir).unwrap();
+    std::fs::write(
+        drive_alt_dir.join("plugin.json"),
+        r#"{
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "drive-alt",
+            "name": "备选网盘解析器",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["drive.example.test"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        drive_alt_dir.join("main.py"),
+        r#"from collections.abc import Mapping
+from pathlib import Path
+from solen_plugin import Context, Plugin, fail
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+
+@plugin.on("resolve")
+def on_resolve(ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+    if ctx.account_id is not None:
+        raise RuntimeError(f"cross-plugin account leak: {ctx.account_id}")
+    fail("not_found", "clean-no-account")
+
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+    let mut alt_sites = BTreeMap::new();
+    alt_sites.insert("drive.example.test".to_owned(), "v3-storage".to_owned());
+    service
+        .install_plugin(
+            "drive-alt",
+            InstallFrom::Local(drive_alt_dir),
+            Accept {
+                permissions: Vec::new(),
+                sites: alt_sites,
+            },
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "drive-alt");
+
+    // 先在 v3-storage 归属 drive.example.test 时从 v3-storage 入队无敏感头 Direct 任务（绑定 plugin_account = Some("alpha")）
+    let handoff_ids = rt.block_on(async {
+        service
+            .enqueue_place_items(
+                Some("v3-storage".to_owned()),
+                Some("alpha".to_owned()),
+                vec![PlaceDownloadItem::Direct {
+                    title: Some("account-handoff".to_owned()),
+                    url: "https://drive.example.test/files/account-handoff".to_owned(),
+                    headers: Vec::new(),
+                    expected_checksum: None,
+                }],
+                Some(direct_dir.clone()),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let handoff_tid = handoff_ids[0];
+    rt.block_on(async {
+        loop {
+            let t = service
+                .tasks()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == handoff_tid)
+                .unwrap();
+            if matches!(t.status, Status::Failed(_)) {
+                assert_eq!(t.plugin_account.as_deref(), Some("alpha"));
+                break;
+            }
+            if events.recv().await.is_none() {
+                panic!("事件流提前关闭");
+            }
+        }
+    });
+    // 将 drive.example.test 站点归属切换给 drive-alt：
+    // (a) 同进程内 resume：Entry::ContractResolved 检测到胜出插件变更，剥离 alpha 并直连探测；
+    // (b) 重启进程后（内存表清空）resume：Entry::Fresh 进入 drive-alt.resolve，pending_account_owners 守卫剥离 alpha，drive-alt 返回 clean-no-account
+    service
+        .set_site_plugin("drive.example.test", "drive-alt")
+        .unwrap();
     service.close().unwrap();
+    drop(events);
+    drop(service);
+
+    let (service2, mut events2) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse("http://127.0.0.1:9/index-v2.json").unwrap(),
+            repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+            host_compat: solen_app::plugin::HostCompat::current(),
+        },
+    )
+    .unwrap();
+    wait_plugin_ready(&rt, &service2, &mut events2, "drive-alt");
+    service2.set_proxy(&Proxy::Direct).unwrap();
+    service2.resume(handoff_tid).unwrap();
+    rt.block_on(async {
+        loop {
+            let t = service2
+                .tasks()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == handoff_tid)
+                .unwrap();
+            if let Status::Failed(f) = &t.status
+                && !f.message.contains("不支持该链接")
+            {
+                assert!(
+                    !f.message.contains("cross-plugin account leak"),
+                    "跨插件泄漏了原插件账号：{f:?}"
+                );
+                assert!(
+                    f.message.contains("clean-no-account"),
+                    "预期命中 drive-alt 无账号分支，实际：{f:?}"
+                );
+                assert_eq!(
+                    t.plugin_account, None,
+                    "跨插件接管后原插件账号必须被剥离并清零落库"
+                );
+                break;
+            }
+            if events2.recv().await.is_none() {
+                panic!("事件流提前关闭");
+            }
+        }
+    });
+
+    service2.close().unwrap();
 }

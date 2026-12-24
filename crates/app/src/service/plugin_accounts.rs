@@ -815,6 +815,13 @@ impl Shared {
                     Ok((pending_ids, web_ids, updated_tasks, mismatched))
                 })?;
 
+            if !pending_ids.is_empty() {
+                let mut owners = lock(&self.pending_account_owners);
+                for &id in &pending_ids {
+                    owners.insert(id, plugin_id.to_owned());
+                }
+            }
+
             for task in updated_tasks {
                 self.events.send(Event::Changed {
                     task: Box::new(task),

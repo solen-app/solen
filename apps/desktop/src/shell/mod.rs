@@ -2136,6 +2136,7 @@ impl Shell {
         if self.question.is_some()
             || self.editing_headers.is_some()
             || self.task_proxy.is_some()
+            || self.places.read(cx).has_bulk_modal()
             || !self.cmdk_available(cx)
         {
             return;
@@ -2161,7 +2162,7 @@ impl Shell {
 
     /// 切换 `⌘K` 统一浮层开关。
     pub(super) fn toggle_cmdk_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.question.is_some() {
+        if self.question.is_some() || self.places.read(cx).has_bulk_modal() {
             return;
         }
         if self.places.read(cx).is_cmdk_open() {

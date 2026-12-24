@@ -1596,6 +1596,7 @@ impl Shared {
                 let applied = self.apply_unsaved(&tx)?;
                 let mut batch_tasks: Vec<(Task, bool)> = Vec::with_capacity(prepared_batch.len());
                 let mut secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
+                let mut account_owners: Vec<(TaskId, String)> = Vec::new();
                 for entry in &prepared_batch {
                     let allow_same_plugin = entry.ephemeral_headers.is_empty()
                         || is_same_plugin_virtual_url(Some(&plan.plugin_id), &entry.url);
@@ -1624,6 +1625,9 @@ impl Shared {
                         None,
                         now,
                     )?;
+                    if bound_account.is_some() {
+                        account_owners.push((tid, plan.plugin_id.clone()));
+                    }
                     if !entry.ephemeral_headers.is_empty() {
                         store::mark_private(&tx, tid)?;
                         secrets.push((tid, entry.ephemeral_headers.clone()));
@@ -1639,6 +1643,12 @@ impl Shared {
                     let mut eph = lock(&self.ephemeral_headers);
                     for (tid, hdrs) in secrets {
                         eph.insert(tid, hdrs);
+                    }
+                }
+                if !account_owners.is_empty() {
+                    let mut owners = lock(&self.pending_account_owners);
+                    for (tid, owner) in account_owners {
+                        owners.insert(tid, owner);
                     }
                 }
                 let mut out_tasks = Vec::with_capacity(batch_tasks.len());
@@ -1839,6 +1849,7 @@ impl Shared {
         let mut created_tasks: Vec<(Task, bool)> = Vec::with_capacity(resolved_items.len());
         let mut secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
         let mut filenames: Vec<(TaskId, String)> = Vec::new();
+        let mut account_owners: Vec<(TaskId, String)> = Vec::new();
 
         for entry in &resolved_items {
             // StorageFile 已完成 storage.resolve：仅当不含内存敏感头或目标为当前插件专属虚拟地址（<plugin>.solen.invalid）时允许回交同插件二次 resolve/download；
@@ -1868,6 +1879,11 @@ impl Shared {
                 None,
                 now,
             )?;
+            if bound_account.is_some()
+                && let Some(pid) = plugin_id
+            {
+                account_owners.push((tid, pid.to_owned()));
+            }
             if !entry.ephemeral_headers.is_empty() {
                 store::mark_private(&tx, tid)?;
                 secrets.push((tid, entry.ephemeral_headers.clone()));
@@ -1892,6 +1908,12 @@ impl Shared {
             let mut names = lock(&self.ephemeral_filenames);
             for (tid, name) in filenames {
                 names.insert(tid, name);
+            }
+        }
+        if !account_owners.is_empty() {
+            let mut owners = lock(&self.pending_account_owners);
+            for (tid, owner) in account_owners {
+                owners.insert(tid, owner);
             }
         }
         let ids: Vec<TaskId> = created_tasks.iter().map(|(t, _)| t.id).collect();
@@ -2025,7 +2047,7 @@ fn join_safe_subfolder(base: &Path, relative_dir: Option<&str>) -> Result<PathBu
     Ok(out)
 }
 
-fn is_same_plugin_virtual_url(plugin_id: Option<&str>, url: &Url) -> bool {
+pub(super) fn is_same_plugin_virtual_url(plugin_id: Option<&str>, url: &Url) -> bool {
     let (Some(pid), Some(host)) = (plugin_id, url.host_str()) else {
         return false;
     };
