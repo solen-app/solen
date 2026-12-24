@@ -1138,7 +1138,7 @@ impl Shell {
 
     /// 将系统粘贴操作交给输入栏，保留编辑机会。若处于「位置」功能区则直接唤起 `⌘K` 粘贴解析。
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.question.is_some() {
+        if self.question.is_some() || self.places.read(cx).has_bulk_modal() {
             return;
         }
         let text = cx.read_from_clipboard().and_then(|item| item.text());

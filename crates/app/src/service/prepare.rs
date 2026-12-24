@@ -998,7 +998,8 @@ pub(super) struct AddMeta {
     pub source_browser: Option<crate::BrowserKind>,
     pub suggested_filename: Option<String>,
     pub incognito: bool,
-    pub plugin_account: Option<String>,
+    /// 预绑定的 `(owner_plugin_id, account_id)`，编译期确保所有预绑定调用方显式指明真实源插件
+    pub plugin_account: Option<(String, String)>,
     pub proxy: crate::TaskProxy,
     pub speed_limit: Option<std::num::NonZeroU64>,
     pub start_paused: bool,
@@ -1561,7 +1562,7 @@ impl Shared {
                 torrent: torrent
                     .as_ref()
                     .map(|(info_hash, resume)| (info_hash.as_str(), resume.as_deref())),
-                plugin_account: plugin_account.as_deref(),
+                plugin_account: plugin_account.as_ref().map(|(_, acc)| acc.as_str()),
             },
             created_at,
         )?;
@@ -1605,10 +1606,8 @@ impl Shared {
             lock(&self.redownload_presets).insert(id, preset);
         }
         self.sync_pending_entry_mode(id, &entry);
-        if plugin_account.is_some()
-            && let Entry::PreferredPlugin(pid) | Entry::Authorized(pid) = &entry
-        {
-            lock(&self.pending_account_owners).insert(id, pid.clone());
+        if let Some((owner_pid, _)) = plugin_account {
+            lock(&self.pending_account_owners).insert(id, owner_pid);
         }
         if start_paused {
             self.commit(tx, applied)?;
