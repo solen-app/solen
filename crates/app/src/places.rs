@@ -250,6 +250,7 @@ pub enum BulkDownloadSource {
         plugin_id: String,
         account_id: Option<String>,
         target: String,
+        query: solen_plugin::GenericListQuery,
     },
     GenericSearch {
         plugin_id: String,

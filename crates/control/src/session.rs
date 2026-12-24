@@ -843,7 +843,17 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             },
         ),
         Call::GenericList(req) => later(
-            handle.generic_list(&req.plugin_id, req.account_id, req.target, req.cursor),
+            handle.generic_list(
+                &req.plugin_id,
+                req.account_id,
+                req.target,
+                solen_app::plugin::GenericListQuery {
+                    tab: req.tab,
+                    filters: req.filters,
+                    sort: req.sort,
+                },
+                req.cursor,
+            ),
             |page| json!({ "page": wire::generic_page(&page) }),
         ),
         Call::GenericSearch(req) => later(
@@ -873,10 +883,14 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                     plugin_id,
                     account_id,
                     target,
+                    tab,
+                    filters,
+                    sort,
                 } => solen_app::BulkDownloadSource::GenericTarget {
                     plugin_id,
                     account_id,
                     target,
+                    query: solen_app::plugin::GenericListQuery { tab, filters, sort },
                 },
                 call::BulkSourceParam::GenericSearch {
                     plugin_id,

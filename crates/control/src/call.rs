@@ -1076,6 +1076,12 @@ pub struct GenericListParam {
     pub plugin_id: String,
     pub account_id: Option<String>,
     pub target: String,
+    #[serde(default)]
+    pub tab: Option<String>,
+    #[serde(default)]
+    pub filters: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub sort: Option<String>,
     pub cursor: Option<String>,
 }
 
@@ -1107,6 +1113,12 @@ pub enum BulkSourceParam {
         #[serde(rename = "accountId")]
         account_id: Option<String>,
         target: String,
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        filters: std::collections::BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        sort: Option<String>,
     },
     GenericSearch {
         #[serde(rename = "pluginId")]

@@ -497,8 +497,13 @@ def generic_search(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, obj
 @plugin.on_generic_list
 def generic_list(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
     target = str(req.get("target") or "")
+    tab = str(req.get("tab") or "")
+    filters = req.get("filters") or {}
+    os_val = filters.get("os") if isinstance(filters, Mapping) else ""
+    sort = str(req.get("sort") or "")
+    title = f"{target}:{tab}:{os_val}:{sort}" if (tab or os_val or sort) else target
     return {
-        "title": target,
+        "title": title,
         "view": "rows",
         "columns": ["size"],
         "sections": [
@@ -648,9 +653,21 @@ if __name__ == "__main__":
     );
 
     let list_page = runner
-        .generic_list(None, "org/repo", None, None, &cancel)
+        .generic_list(
+            None,
+            "org/repo",
+            &solen_plugin::GenericListQuery {
+                tab: Some("branches".to_owned()),
+                filters: BTreeMap::from([("os".to_owned(), serde_json::json!("macos"))]),
+                sort: Some("updated".to_owned()),
+            },
+            None,
+            None,
+            &cancel,
+        )
         .await
         .unwrap();
+    assert_eq!(list_page.title, "org/repo:branches:macos:updated");
     assert_eq!(list_page.sections[0].items[0].title, "solen.dmg");
 
     runner.stop_workers().await;

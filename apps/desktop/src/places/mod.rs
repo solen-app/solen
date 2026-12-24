@@ -2004,7 +2004,13 @@ impl PlacesState {
         let lists = req.lists;
         let lid = req.list_id;
         let service = self.tasks.read(cx).service().clone();
-        let handle = service.generic_list(&pid, aid.clone(), target.clone(), None);
+        let handle = service.generic_list(
+            &pid,
+            aid.clone(),
+            target.clone(),
+            solen_app::plugin::GenericListQuery::default(),
+            None,
+        );
 
         cx.spawn_in(window, async move |this, cx| {
             let first = handle.await;
@@ -2013,7 +2019,13 @@ impl PlacesState {
                     Ok(Ok(page)) => (target, Ok(page)),
                     Ok(Err(_)) => {
                         let retry = service
-                            .generic_list(&pid, aid.clone(), fallback_target.clone(), None)
+                            .generic_list(
+                                &pid,
+                                aid.clone(),
+                                fallback_target.clone(),
+                                solen_app::plugin::GenericListQuery::default(),
+                                None,
+                            )
                             .await;
                         match retry {
                             Ok(Ok(page)) => (fallback_target, Ok(page)),
@@ -2105,6 +2117,7 @@ impl PlacesState {
             &req.plugin_id,
             req.account_id.clone(),
             req.target.clone(),
+            solen_app::plugin::GenericListQuery::default(),
             None,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -2227,6 +2240,7 @@ impl PlacesState {
             &req.plugin_id,
             req.account_id,
             req.target.clone(),
+            solen_app::plugin::GenericListQuery::default(),
             None,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -2402,8 +2416,13 @@ impl PlacesState {
             PlaceTargetKind::Generic => {
                 let target = req.path_or_target;
                 let title = req.title;
-                let handle =
-                    service.generic_list(&req.plugin_id, req.account_id, target.clone(), None);
+                let handle = service.generic_list(
+                    &req.plugin_id,
+                    req.account_id,
+                    target.clone(),
+                    solen_app::plugin::GenericListQuery::default(),
+                    None,
+                );
                 cx.spawn_in(window, async move |this, cx| {
                     let res = handle.await;
                     let _gone = this.update(cx, move |this, cx| {
@@ -2663,6 +2682,25 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.navigate_generic_target_with_query(
+            host,
+            target,
+            solen_app::plugin::GenericListQuery::default(),
+            crumb_label,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn navigate_generic_target_with_query(
+        &mut self,
+        host: DatasetHost,
+        target: String,
+        list_query: solen_app::plugin::GenericListQuery,
+        crumb_label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(prev) = self.dataset_for(host).cloned() else {
             return;
         };
@@ -2712,10 +2750,12 @@ impl PlacesState {
             *slot = loading;
         }
 
+        let query_saved = list_query.clone();
         let handle = self.tasks.read(cx).service().generic_list(
             &prev.plugin_id,
             prev.account_id,
             target.clone(),
+            list_query,
             None,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -2731,7 +2771,13 @@ impl PlacesState {
                     Ok(Ok(page)) => {
                         let mut next_ds =
                             DatasetState::from_generic_page(origin, target, next_history, page);
-                        if let DatasetBody::Generic { parent_search, .. } = &mut next_ds.body {
+                        if let DatasetBody::Generic {
+                            list_query: slot_query,
+                            parent_search,
+                            ..
+                        } = &mut next_ds.body
+                        {
+                            *slot_query = query_saved;
                             *parent_search = inherited_parent_search;
                         }
                         next_ds.account_lists = prev.account_lists;
@@ -2769,6 +2815,63 @@ impl PlacesState {
         cx.notify();
     }
 
+    pub(super) fn apply_generic_tab_change(
+        &mut self,
+        host: DatasetHost,
+        tab_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.dataset_for(host).and_then(|ds| {
+            if let DatasetBody::Generic { target, .. } = &ds.body {
+                (!target.trim().is_empty()).then(|| target.clone())
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        let next_query = solen_app::plugin::GenericListQuery {
+            tab: Some(tab_id),
+            filters: BTreeMap::new(),
+            sort: None,
+        };
+        self.navigate_generic_target_with_query(host, target, next_query, None, window, cx);
+    }
+
+    pub(super) fn apply_generic_sort_change(
+        &mut self,
+        host: DatasetHost,
+        sort_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target, mut next_query)) = self.dataset_for(host).and_then(|ds| {
+            if let DatasetBody::Generic {
+                target,
+                list_query,
+                page,
+                ..
+            } = &ds.body
+            {
+                if target.trim().is_empty() {
+                    return None;
+                }
+                let mut q = list_query.clone();
+                if q.tab.is_none() {
+                    q.tab = page.tabs.as_ref().map(|t| t.value.clone());
+                }
+                Some((target.clone(), q))
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        next_query.sort = Some(sort_id);
+        self.navigate_generic_target_with_query(host, target, next_query, None, window, cx);
+    }
+
     pub(super) fn apply_generic_filter_change(
         &mut self,
         host: DatasetHost,
@@ -2792,16 +2895,30 @@ impl PlacesState {
             return;
         }
 
-        let Some(base_target) = self.dataset_for(host).and_then(|ds| {
-            if let DatasetBody::Generic { target, .. } = &ds.body {
-                Some(encode_filter_into_target(target, filter_id, &value))
+        let Some((target, mut next_query)) = self.dataset_for(host).and_then(|ds| {
+            if let DatasetBody::Generic {
+                target,
+                list_query,
+                page,
+                ..
+            } = &ds.body
+            {
+                if target.trim().is_empty() {
+                    return None;
+                }
+                let mut q = list_query.clone();
+                if q.tab.is_none() {
+                    q.tab = page.tabs.as_ref().map(|t| t.value.clone());
+                }
+                Some((target.clone(), q))
             } else {
                 None
             }
         }) else {
             return;
         };
-        self.navigate_generic_target(host, base_target, None, window, cx);
+        next_query.filters.insert(filter_id.to_owned(), value);
+        self.navigate_generic_target_with_query(host, target, next_query, None, window, cx);
     }
 
     pub(super) fn load_more_generic(
@@ -2811,10 +2928,11 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((seq, pid, aid, target, search_origin)) =
+        let Some((seq, pid, aid, target, list_query, search_origin)) =
             self.dataset_for_mut(host).and_then(|ds| {
                 if let DatasetBody::Generic {
                     target,
+                    list_query,
                     search_origin,
                     loading_more,
                     ..
@@ -2829,6 +2947,7 @@ impl PlacesState {
                         ds.plugin_id.clone(),
                         ds.account_id.clone(),
                         target.clone(),
+                        list_query.clone(),
                         search_origin.clone(),
                     ))
                 } else {
@@ -2843,7 +2962,7 @@ impl PlacesState {
         let handle = if let Some((q, filters)) = search_origin {
             service.generic_search(&pid, aid, q, filters, Some(cursor))
         } else {
-            service.generic_list(&pid, aid, target, Some(cursor))
+            service.generic_list(&pid, aid, target, list_query, Some(cursor))
         };
         cx.spawn_in(window, async move |this, cx| {
             let res = handle.await;
@@ -2979,6 +3098,7 @@ impl PlacesState {
             }
             DatasetBody::Generic {
                 target,
+                list_query,
                 search_origin,
                 ..
             } => {
@@ -2993,7 +3113,14 @@ impl PlacesState {
                         cx,
                     );
                 } else {
-                    self.navigate_generic_target(host, target.clone(), None, window, cx);
+                    self.navigate_generic_target_with_query(
+                        host,
+                        target.clone(),
+                        list_query.clone(),
+                        None,
+                        window,
+                        cx,
+                    );
                 }
             }
             DatasetBody::StorageRoots { .. } | DatasetBody::Error { .. } => {
@@ -4709,47 +4836,6 @@ fn merge_generic_page_sections(
     }
 }
 
-/// 将 `generic` 筛选控件的新值编码进 `target` 查询串（如 `repo:owner/name?type=wheel`），以便插件按标准 `target` 契约重新拉取。
-fn encode_filter_into_target(
-    base_target: &str,
-    filter_id: &str,
-    value: &serde_json::Value,
-) -> String {
-    let (path_part, query_part) = base_target
-        .split_once('?')
-        .map_or((base_target, ""), |(p, q)| (p, q));
-    let mut pairs: Vec<(String, String)> = query_part
-        .split('&')
-        .filter(|seg| !seg.is_empty())
-        .filter_map(|seg| seg.split_once('='))
-        .filter(|(k, _)| *k != filter_id)
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-
-    let encoded_val = match value {
-        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
-        serde_json::Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
-        serde_json::Value::Array(arr) => {
-            let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-            (!joined.is_empty()).then(|| joined.join(","))
-        }
-        _ => None,
-    };
-    if let Some(v) = encoded_val {
-        pairs.push((filter_id.to_owned(), v));
-    }
-    if pairs.is_empty() {
-        path_part.to_owned()
-    } else {
-        let qs = pairs
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        format!("{path_part}?{qs}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4774,25 +4860,5 @@ mod tests {
             None
         );
         assert_eq!(parse_single_http_url("magnet:?xt=urn:btih:0123"), None);
-    }
-
-    #[test]
-    fn encode_filter_updates_query_parameter_without_duplicating_keys() {
-        let t1 = encode_filter_into_target(
-            "repo:solen-app/solen",
-            "channel",
-            &serde_json::Value::String("stable".to_owned()),
-        );
-        assert_eq!(t1, "repo:solen-app/solen?channel=stable");
-
-        let t2 = encode_filter_into_target(
-            &t1,
-            "channel",
-            &serde_json::Value::String("beta".to_owned()),
-        );
-        assert_eq!(t2, "repo:solen-app/solen?channel=beta");
-
-        let t3 = encode_filter_into_target(&t2, "prerelease", &serde_json::Value::Bool(true));
-        assert_eq!(t3, "repo:solen-app/solen?channel=beta&prerelease=true");
     }
 }
