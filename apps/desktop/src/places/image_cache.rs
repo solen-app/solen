@@ -1,6 +1,7 @@
-//! 契约 HTTPS 图片的受控代理内存图集与程序化几何封面占位。
+//! 契约图片的受控代理内存图集与程序化几何封面占位。
 //!
-//! 界面层绝不直接请求任何远端图片 URL，统一调用服务层 `fetch_contract_image`（仅 `https://`、无凭据、SSRF 防护）；
+//! 界面层绝不直接请求任何远端图片 URL 或直接读盘，统一调用服务层 `fetch_contract_image`
+//! （`https://` 走无凭据 SSRF 防护代理；`cache://` 严格限定在所属插件自身 `cache/` 沙箱内）；
 //! 加载中、无图或解码失败时渲染与双主题协调的克制程序化色板封面，消除白块闪烁与破损图标。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,46 +41,77 @@ enum CachedSlot {
     Failed,
 }
 
+/// 受控契约图片的缓存与拉取键（`https://` 全局共享，`cache://` 按所属 `plugin_id` 严格隔离）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageFetchKey {
+    pub plugin_id: Option<String>,
+    pub url: String,
+}
+
+impl ImageFetchKey {
+    pub fn new(plugin_id: Option<&str>, url: &str) -> Self {
+        let scoped_plugin = if url.starts_with(solen_app::plugin::PLUGIN_CACHE_IMAGE_PREFIX) {
+            plugin_id.map(str::to_owned)
+        } else {
+            None
+        };
+        Self {
+            plugin_id: scoped_plugin,
+            url: url.to_owned(),
+        }
+    }
+}
+
 /// 受控契约图片的内存解码缓存。
 #[derive(Default)]
 pub struct ContractImageCache {
-    slots: HashMap<String, CachedSlot>,
-    order: VecDeque<String>,
-    queued: HashSet<String>,
+    slots: HashMap<ImageFetchKey, CachedSlot>,
+    order: VecDeque<ImageFetchKey>,
+    queued: HashSet<ImageFetchKey>,
     in_flight: usize,
     evicted: Vec<Arc<RenderImage>>,
 }
 
 impl ContractImageCache {
-    /// 查询指定 HTTPS 图片；若尚未加载则登记到待拉取队列并返回 `None`（调用方立即渲染程序化封面占位）。
+    /// 查询指定 HTTPS 图片；若尚未加载则登记到待拉取队列并返回 `None`。
     pub fn get_or_queue(&mut self, url: &str) -> Option<Arc<RenderImage>> {
-        match self.slots.get(url) {
+        self.get_or_queue_for_plugin(None, url)
+    }
+
+    /// 查询指定契约图片（支持 `https://` 与所属插件沙箱内 `cache://` 相对路径）。
+    pub fn get_or_queue_for_plugin(
+        &mut self,
+        plugin_id: Option<&str>,
+        url: &str,
+    ) -> Option<Arc<RenderImage>> {
+        let key = ImageFetchKey::new(plugin_id, url);
+        match self.slots.get(&key) {
             Some(CachedSlot::Ready(image)) => Some(image.clone()),
             Some(CachedSlot::Loading | CachedSlot::Failed) => None,
             None => {
-                self.queued.insert(url.to_owned());
+                self.queued.insert(key);
                 None
             }
         }
     }
 
-    /// 取出本帧待发起后台拉取的 URL 批次（受并发上限约束），并将其状态标为 `Loading`。
-    pub fn take_pending_batch(&mut self) -> Vec<String> {
+    /// 取出本帧待发起后台拉取的键批次（受并发上限约束），并将其状态标为 `Loading`。
+    pub fn take_pending_batch(&mut self) -> Vec<ImageFetchKey> {
         let available = MAX_IN_FLIGHT_FETCHES.saturating_sub(self.in_flight);
         if available == 0 || self.queued.is_empty() {
             return Vec::new();
         }
-        let batch: Vec<String> = self.queued.iter().take(available).cloned().collect();
-        for url in &batch {
-            self.queued.remove(url);
-            self.slots.insert(url.clone(), CachedSlot::Loading);
+        let batch: Vec<ImageFetchKey> = self.queued.iter().take(available).cloned().collect();
+        for key in &batch {
+            self.queued.remove(key);
+            self.slots.insert(key.clone(), CachedSlot::Loading);
             self.in_flight += 1;
         }
         batch
     }
 
     /// 写入一张后台拉取并解码完成的结果。
-    pub fn finish(&mut self, url: String, decoded: Option<Arc<RenderImage>>) {
+    pub fn finish(&mut self, key: ImageFetchKey, decoded: Option<Arc<RenderImage>>) {
         self.in_flight = self.in_flight.saturating_sub(1);
         match decoded {
             Some(image) => {
@@ -89,12 +121,12 @@ impl ContractImageCache {
                 {
                     self.evicted.push(old_img);
                 }
-                self.order.retain(|k| k != &url);
-                self.order.push_back(url.clone());
-                self.slots.insert(url, CachedSlot::Ready(image));
+                self.order.retain(|k| k != &key);
+                self.order.push_back(key.clone());
+                self.slots.insert(key, CachedSlot::Ready(image));
             }
             None => {
-                self.slots.insert(url, CachedSlot::Failed);
+                self.slots.insert(key, CachedSlot::Failed);
             }
         }
     }
@@ -200,6 +232,49 @@ pub fn render_glyph(label: &str) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::ink())
         .child(code)
+}
+
+/// 渲染圆形频道/挂载点头像（优先展示已解码图片，加载中或无图时渲染低饱和色板首字徽章）。
+pub fn render_circle_avatar(
+    image: Option<Arc<RenderImage>>,
+    seed: &str,
+    title: &str,
+    size: f32,
+) -> Div {
+    let frame = div()
+        .w(px(size))
+        .h(px(size))
+        .flex_none()
+        .rounded_full()
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme::alpha(theme::ink(), 0.14));
+
+    if let Some(decoded) = image {
+        return frame.child(
+            img(decoded)
+                .size_full()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover),
+        );
+    }
+
+    let h = fnv1a_hash(if seed.is_empty() { title } else { seed });
+    let (c1_hex, c2_hex) = ART_PALETTES[(h as usize) % ART_PALETTES.len()];
+    let c1: Hsla = rgb(c1_hex).into();
+    let c2: Hsla = rgb(c2_hex).into();
+    let initial = first_grapheme_upper(if title.is_empty() { seed } else { title });
+    let font_size = (size * 0.38).clamp(11., 16.);
+
+    frame
+        .bg(c1)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(font_size))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c2)
+        .child(initial)
 }
 
 /// 渲染带受控图片缓存与程序化几何封面回退的固定尺寸缩略图/封面框。

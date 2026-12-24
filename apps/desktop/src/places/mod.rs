@@ -33,7 +33,7 @@ use self::cmdk::{
 };
 use self::dataset::{
     BreadcrumbTarget, DatasetBody, DatasetHost, DatasetOrigin, DatasetState, FocusedRowAction,
-    StorageFolderInit,
+    StorageFolderInit, StorageViewMode,
 };
 use self::image_cache::{ContractImageCache, decode_proxied_image};
 use self::login::InlineLoginState;
@@ -186,6 +186,25 @@ pub struct StorageDirNav {
     pub path: String,
 }
 
+/// 多根目录 `storage` 插件的自适应中栏状态（顶部文件夹页签 + 频道/挂载点列表）。
+#[derive(Debug, Clone)]
+pub struct StorageRailState {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub account_id: Option<String>,
+    pub account_label: Option<String>,
+    /// `storage.roots` 返回的全部根节点
+    pub roots: Vec<StorageRoot>,
+    /// 当前激活的 `Folder` 根节点 id（`None` 表示直接列出顶层非 Folder 根节点）
+    pub active_folder_id: Option<String>,
+    /// 当选中某个 `Folder` 页签时，通过 `storage.list(folder_id, "")` 加载的该文件夹下条目
+    pub folder_entries: Option<Vec<StorageEntry>>,
+    pub folder_loading: bool,
+    pub folder_req_seq: u64,
+    /// 当前在右侧舞台区打开的中栏行键（`root:<id>` 或 `entry:<folder_id>:<path>`）
+    pub active_item_key: Option<String>,
+}
+
 /// 单文件直下入队后的底部非阻断可撤销提示条。
 #[derive(Debug, Clone)]
 pub struct UndoToast {
@@ -217,6 +236,15 @@ pub struct PlacesState {
     pub(super) inline_login: Option<InlineLoginState>,
     pub(super) inline_login_seq: u64,
     pub(super) inline_login_error: Option<String>,
+    pub(super) storage_rail: Option<StorageRailState>,
+    pub(super) storage_rail_filter_input: Entity<InputState>,
+    pub(super) storage_rail_filter_query: String,
+    pub(super) launcher_open: bool,
+    pub(super) launcher_filter_input: Entity<InputState>,
+    pub(super) launcher_filter_query: String,
+    pub(super) pinned_rail_plugins: Vec<String>,
+    pub(super) last_active_plugin: Option<String>,
+    pub(super) storage_view_pref: Option<StorageViewMode>,
     pub(super) sidebar: PlacesSidebar,
     pub(super) selection: Option<PlacesSelection>,
     pub(super) editing_pins: bool,
@@ -298,6 +326,24 @@ impl PlacesState {
                 )
             })
         });
+        let storage_rail_filter_input = cx.new(|cx| {
+            i18n::input(window, cx, || {
+                tr!(
+                    "筛选频道或目录…",
+                    "篩選頻道或目錄…",
+                    "Filter channels or folders…"
+                )
+            })
+        });
+        let launcher_filter_input = cx.new(|cx| {
+            i18n::input(window, cx, || {
+                tr!(
+                    "搜索全部已安装来源…",
+                    "搜尋全部已安裝來源…",
+                    "Search all installed sources…"
+                )
+            })
+        });
 
         let sub_tasks = cx.subscribe_in(
             &tasks,
@@ -335,6 +381,28 @@ impl PlacesState {
                     this.overview.plugin_filter_input.update(cx, |input, cx| {
                         input.set_placeholder(
                             tr!("筛选插件名称…", "篩選外掛名稱…", "Filter plugins…"),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.storage_rail_filter_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            tr!(
+                                "筛选频道或目录…",
+                                "篩選頻道或目錄…",
+                                "Filter channels or folders…"
+                            ),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.launcher_filter_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            tr!(
+                                "搜索全部已安装来源…",
+                                "搜尋全部已安裝來源…",
+                                "Search all installed sources…"
+                            ),
                             window,
                             cx,
                         );
@@ -468,6 +536,53 @@ impl PlacesState {
             },
         );
 
+        let sub_storage_rail_filter = cx.subscribe(
+            &storage_rail_filter_input,
+            |this: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.storage_rail_filter_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+
+        let sub_launcher_filter = cx.subscribe_in(
+            &launcher_filter_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.launcher_filter_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let q = this.launcher_filter_query.trim().to_ascii_lowercase();
+                    let matched = this
+                        .tasks
+                        .read(cx)
+                        .service()
+                        .plugins()
+                        .into_iter()
+                        .find(|p| {
+                            p.enabled
+                                && !matches!(p.state, solen_app::PluginState::Broken(_))
+                                && p.provides
+                                    .as_ref()
+                                    .is_some_and(|pr| pr.contributes_places())
+                                && (q.is_empty()
+                                    || i18n::plugin(&p.name, &p.name_i18n)
+                                        .to_ascii_lowercase()
+                                        .contains(&q)
+                                    || p.id.to_ascii_lowercase().contains(&q))
+                        });
+                    if let Some(plugin) = matched {
+                        this.close_plugin_launcher(window, cx);
+                        this.enter_plugin_page(plugin.id, None, false, window, cx);
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+
         let bulk_modal_focus = cx.focus_handle();
 
         Self {
@@ -509,6 +624,15 @@ impl PlacesState {
             inline_login: None,
             inline_login_seq: 0,
             inline_login_error: None,
+            storage_rail: None,
+            storage_rail_filter_input,
+            storage_rail_filter_query: String::new(),
+            launcher_open: false,
+            launcher_filter_input,
+            launcher_filter_query: String::new(),
+            pinned_rail_plugins: Vec::new(),
+            last_active_plugin: None,
+            storage_view_pref: None,
             sidebar,
             selection: None,
             editing_pins: false,
@@ -550,6 +674,8 @@ impl PlacesState {
                 sub_overview_input,
                 sub_plugin_filter,
                 sub_plugin_search,
+                sub_storage_rail_filter,
+                sub_launcher_filter,
             ],
         }
     }
@@ -568,6 +694,7 @@ impl PlacesState {
 
     pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.cmdk.open
+            || self.launcher_open
             || self.inline_login.is_some()
             || self
                 .stage_filter_input
@@ -597,6 +724,16 @@ impl PlacesState {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .storage_rail_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .launcher_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     /// 由主窗口同步当前是否真正处于无覆层的「浏览」功能区；离开时立即擦除原地登录密码框并作废在途异步任务。
@@ -612,6 +749,7 @@ impl PlacesState {
             self.overview.scope_menu_open = false;
             self.plugin_switcher_open = false;
             self.account_menu_open = false;
+            self.launcher_open = false;
             self.invalidate_overview_async();
             self.invalidate_plugin_search_async();
             self.abort_inline_login(keep_backend_for_plugin, window, cx);
@@ -698,12 +836,29 @@ impl PlacesState {
             self.overview.scope_plugin = None;
             self.refresh_overview_placeholder(window, cx);
         }
+        // 独立核验自适应中栏所属插件及账号是否仍有效，防止登出或禁用后残留私有中栏状态
+        let stale_rail = self.storage_rail.as_ref().is_some_and(|rail| {
+            !active_browse_plugins.contains(&rail.plugin_id)
+                || rail.account_id.as_ref().is_some_and(|aid| {
+                    all_plugins
+                        .iter()
+                        .find(|p| p.id == rail.plugin_id)
+                        .is_none_or(|p| !p.accounts.iter().any(|a| &a.account_id == aid))
+                })
+        });
+        if stale_rail {
+            self.storage_rail = None;
+            self.storage_rail_filter_query.clear();
+            self.storage_rail_filter_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+
         if let BrowseRoute::Plugin { plugin_id } = &self.route.clone() {
             if !active_browse_plugins.contains(plugin_id) {
                 self.return_to_browse_overview(window, cx);
                 return;
             }
-            // 若当前舞台绑定的账号已被登出，清空旧私有数据并刷新当前插件专属页状态
+            // 若当前舞台或中栏绑定的账号已被登出，清空旧私有数据并刷新当前插件专属页状态
             let stale_stage_acc = self.stage_dataset.as_ref().is_some_and(|ds| {
                 ds.plugin_id == *plugin_id
                     && ds.account_id.as_ref().is_some_and(|aid| {
@@ -713,7 +868,7 @@ impl PlacesState {
                             .is_none_or(|p| !p.accounts.iter().any(|a| &a.account_id == aid))
                     })
             });
-            if stale_stage_acc {
+            if stale_stage_acc || stale_rail {
                 self.stage_dataset = None;
                 self.selection = None;
                 if self.browse_visible && self.inline_login.is_none() {
@@ -725,9 +880,43 @@ impl PlacesState {
         cx.notify();
     }
 
-    /// 切换到顶栏「浏览」功能区时刷新插件与收藏列表（默认停在平铺总览页，点击具体插件后才进入单插件页）。
+    /// 切换到顶栏「浏览」功能区时刷新插件与收藏列表；若当前停在无查询总览态，自动直达上次活跃来源工作台。
     pub fn ensure_initial_place_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_capabilities_and_sidebar(window, cx);
+        if matches!(self.route, BrowseRoute::Overview)
+            && self.overview.query.trim().is_empty()
+            && self.stage_dataset.is_none()
+        {
+            let plugins = self.tasks.read(cx).service().plugins();
+            let browseable: Vec<_> = plugins
+                .into_iter()
+                .filter(|p| {
+                    p.enabled
+                        && !matches!(p.state, solen_app::PluginState::Broken(_))
+                        && p.provides
+                            .as_ref()
+                            .is_some_and(|pr| pr.contributes_places())
+                })
+                .collect();
+            let preferred = self
+                .last_active_plugin
+                .as_ref()
+                .filter(|id| browseable.iter().any(|p| &p.id == *id))
+                .cloned()
+                .or_else(|| {
+                    browseable
+                        .iter()
+                        .find(|p| {
+                            p.provides.as_ref().is_some_and(|pr| pr.storage.is_some())
+                                && !p.accounts.is_empty()
+                        })
+                        .map(|p| p.id.clone())
+                })
+                .or_else(|| browseable.first().map(|p| p.id.clone()));
+            if let Some(pid) = preferred {
+                self.enter_plugin_page(pid, None, false, window, cx);
+            }
+        }
     }
 
     /// 从插件管理或控制协议直达指定插件（及可选账号）的专属浏览页面。
@@ -1390,6 +1579,14 @@ impl PlacesState {
         self.route = BrowseRoute::Plugin {
             plugin_id: ds.plugin_id.clone(),
         };
+        self.last_active_plugin = Some(ds.plugin_id.clone());
+        if self
+            .storage_rail
+            .as_ref()
+            .is_some_and(|r| r.plugin_id != ds.plugin_id || r.account_id != ds.account_id)
+        {
+            self.storage_rail = None;
+        }
         if let Some(aid) = self.valid_plugin_account(&ds.plugin_id, ds.account_id.as_deref(), cx) {
             self.active_accounts.insert(ds.plugin_id.clone(), aid);
         }
@@ -1603,6 +1800,10 @@ impl PlacesState {
         }
         if section != WorkspaceSection::Places {
             return false;
+        }
+        if self.launcher_open {
+            self.close_plugin_launcher(window, cx);
+            return true;
         }
         if self.overview.scope_menu_open || self.plugin_switcher_open || self.account_menu_open {
             self.overview.scope_menu_open = false;
@@ -1864,6 +2065,11 @@ impl PlacesState {
         self.route = BrowseRoute::Plugin {
             plugin_id: acc.plugin_id.clone(),
         };
+        self.last_active_plugin = Some(acc.plugin_id.clone());
+        self.storage_rail = None;
+        self.storage_rail_filter_query.clear();
+        self.storage_rail_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         if let Some(aid) = self.valid_plugin_account(&acc.plugin_id, acc.account_id.as_deref(), cx)
         {
             self.active_accounts.insert(acc.plugin_id.clone(), aid);
@@ -1915,6 +2121,7 @@ impl PlacesState {
                         Ok(Ok(mut roots)) => {
                             if roots.len() == 1 {
                                 let single_root = roots.swap_remove(0);
+                                this.storage_rail = None;
                                 this.enter_storage_root(
                                     DatasetHost::PlacesStage,
                                     single_root,
@@ -1922,11 +2129,57 @@ impl PlacesState {
                                     window,
                                     cx,
                                 );
-                            } else if let Some(ds) = &mut this.stage_dataset {
-                                ds.body = DatasetBody::StorageRoots {
+                            } else if roots.is_empty() {
+                                this.storage_rail = None;
+                                if let Some(ds) = &mut this.stage_dataset {
+                                    ds.body = DatasetBody::StorageRoots {
+                                        roots,
+                                        kind_filter: None,
+                                    };
+                                }
+                            } else {
+                                // 多根目录 storage 插件：常驻自适应中栏（顶部 Folder 页签 + 带头像频道/挂载点列表），
+                                // 并自动选中首个非 Folder 根节点（或首个 Folder）直接加载右侧舞台，消除跳页。
+                                let initial_root = roots
+                                    .iter()
+                                    .find(|r| r.kind != StorageRootKind::Folder)
+                                    .or_else(|| roots.first())
+                                    .cloned();
+                                let initial_key =
+                                    initial_root.as_ref().map(|r| format!("root:{}", r.id));
+                                let (p_id, p_name, a_id, a_label) = this
+                                    .stage_dataset
+                                    .as_ref()
+                                    .map(|ds| {
+                                        (
+                                            ds.plugin_id.clone(),
+                                            ds.plugin_name.clone(),
+                                            ds.account_id.clone(),
+                                            ds.account_label.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                this.storage_rail = Some(StorageRailState {
+                                    plugin_id: p_id,
+                                    plugin_name: p_name,
+                                    account_id: a_id,
+                                    account_label: a_label,
                                     roots,
-                                    kind_filter: None,
-                                };
+                                    active_folder_id: None,
+                                    folder_entries: None,
+                                    folder_loading: false,
+                                    folder_req_seq: 0,
+                                    active_item_key: initial_key,
+                                });
+                                if let Some(first_root) = initial_root {
+                                    this.enter_storage_root(
+                                        DatasetHost::PlacesStage,
+                                        first_root,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                         }
                         Ok(Err(error)) => {
@@ -1976,6 +2229,7 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) {
         self.invalidate_plugin_search_async();
+        self.storage_rail = None;
         self.reset_filter_input_for(DatasetHost::PlacesStage, window, cx);
         let seq = self.alloc_seq();
         let list_title = req
@@ -2336,7 +2590,15 @@ impl PlacesState {
         self.route = BrowseRoute::Plugin {
             plugin_id: req.plugin_id.clone(),
         };
+        self.last_active_plugin = Some(req.plugin_id.clone());
         req.account_id = self.valid_plugin_account(&req.plugin_id, req.account_id.as_deref(), cx);
+        if self
+            .storage_rail
+            .as_ref()
+            .is_some_and(|r| r.plugin_id != req.plugin_id || r.account_id != req.account_id)
+        {
+            self.storage_rail = None;
+        }
         if let Some(aid) = &req.account_id {
             self.active_accounts
                 .insert(req.plugin_id.clone(), aid.clone());
@@ -2569,6 +2831,11 @@ impl PlacesState {
                             },
                             out,
                         );
+                        if let Some(pref) = this.storage_view_pref
+                            && let DatasetBody::StorageFolder { view_mode, .. } = &mut next_ds.body
+                        {
+                            *view_mode = pref;
+                        }
                         next_ds.custom_folder = prev.custom_folder;
                         next_ds.from_pasted_url = prev.from_pasted_url;
                         next_ds.is_non_account_paste = prev.is_non_account_paste;
@@ -3837,9 +4104,9 @@ impl PlacesState {
             return;
         }
         let service = self.tasks.read(cx).service().clone();
-        for url in batch {
-            let url_clone = url.clone();
-            let handle = service.fetch_contract_image(&url_clone);
+        for key in batch {
+            let key_clone = key.clone();
+            let handle = service.fetch_contract_image(key_clone.plugin_id.clone(), &key_clone.url);
             cx.spawn_in(window, async move |this, cx| {
                 let fetched = handle.await;
                 let decoded = match fetched {
@@ -3851,7 +4118,7 @@ impl PlacesState {
                     _ => None,
                 };
                 let _gone = this.update_in(cx, move |this, window, cx| {
-                    this.images.finish(url, decoded);
+                    this.images.finish(key, decoded);
                     this.images.flush_evicted(window);
                     if !this.image_pump_scheduled {
                         this.image_pump_scheduled = true;
@@ -3903,10 +4170,207 @@ impl PlacesState {
         self.plugin_switcher_open = false;
         self.account_menu_open = false;
         self.route = BrowseRoute::Overview;
+        self.storage_rail = None;
         self.stage_dataset = None;
         self.selection = None;
         self.single_viewing_stage = false;
         cx.notify();
+    }
+
+    /// 切换存储目录的画廊/列表展示模式，并记住用户显式选择。
+    pub(super) fn set_storage_view_mode(
+        &mut self,
+        host: DatasetHost,
+        mode: StorageViewMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.storage_view_pref = Some(mode);
+        if let Some(ds) = self.dataset_for_mut(host)
+            && let DatasetBody::StorageFolder { view_mode, .. } = &mut ds.body
+        {
+            *view_mode = mode;
+        }
+        cx.notify();
+    }
+
+    /// 打开全部插件快速切换弹窗。
+    pub(super) fn open_plugin_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overview.scope_menu_open = false;
+        self.plugin_switcher_open = false;
+        self.account_menu_open = false;
+        self.launcher_open = true;
+        self.launcher_filter_query.clear();
+        self.launcher_filter_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 关闭全部插件快速切换弹窗。
+    pub(super) fn close_plugin_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.launcher_open = false;
+        self.launcher_filter_query.clear();
+        self.launcher_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// 将指定插件固定到左侧 56px 轨道或取消固定。
+    pub(super) fn toggle_rail_pin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .pinned_rail_plugins
+            .iter()
+            .position(|id| id == &plugin_id)
+        {
+            self.pinned_rail_plugins.remove(pos);
+        } else {
+            self.pinned_rail_plugins.push(plugin_id);
+        }
+        cx.notify();
+    }
+
+    /// 切换自适应中栏顶部的 `Folder` 文件夹页签（`None` 表示全部对话/顶层根）。
+    pub(super) fn select_storage_rail_folder(
+        &mut self,
+        folder_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let req_seq = self.alloc_seq();
+        let Some(rail) = &mut self.storage_rail else {
+            return;
+        };
+        if rail.active_folder_id == folder_id && !rail.folder_loading {
+            return;
+        }
+        rail.active_folder_id = folder_id.clone();
+        rail.folder_req_seq = req_seq;
+        let Some(fid) = folder_id else {
+            rail.folder_entries = None;
+            rail.folder_loading = false;
+            cx.notify();
+            return;
+        };
+        let pid = rail.plugin_id.clone();
+        let aid = rail.account_id.clone();
+        rail.folder_loading = true;
+        rail.folder_entries = None;
+        let handle = self.tasks.read(cx).service().storage_list(
+            &pid,
+            aid.clone(),
+            fid.clone(),
+            String::new(),
+            None,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let res = handle.await;
+            let _gone = this.update(cx, move |this, cx| {
+                let Some(rail) = &mut this.storage_rail else {
+                    return;
+                };
+                if rail.plugin_id != pid || rail.account_id != aid || rail.folder_req_seq != req_seq
+                {
+                    return;
+                }
+                rail.folder_loading = false;
+                match res {
+                    Ok(Ok(out)) => {
+                        rail.folder_entries = Some(out.entries);
+                    }
+                    _ => {
+                        rail.folder_entries = Some(Vec::new());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 点击自适应中栏中的顶层根节点（频道/群组/挂载点），直接加载右侧舞台区。
+    pub(super) fn select_storage_rail_root(
+        &mut self,
+        root: StorageRoot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin_if_missing = if let Some(rail) = &mut self.storage_rail {
+            rail.active_item_key = Some(format!("root:{}", root.id));
+            self.stage_dataset.is_none().then(|| {
+                (
+                    rail.plugin_id.clone(),
+                    rail.plugin_name.clone(),
+                    rail.account_id.clone(),
+                    rail.account_label.clone(),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some((plugin_id, plugin_name, account_id, account_label)) = origin_if_missing {
+            let seq = self.alloc_seq();
+            self.stage_dataset = Some(DatasetState::new_loading(
+                DatasetOrigin {
+                    request_seq: seq,
+                    plugin_id,
+                    plugin_name,
+                    account_id,
+                    account_label,
+                },
+                root.name.clone(),
+            ));
+        }
+        self.enter_storage_root(DatasetHost::PlacesStage, root, true, window, cx);
+    }
+
+    /// 点击自适应中栏中某个 `Folder` 页签下的子条目（如文件夹内的频道），直接加载右侧舞台区。
+    pub(super) fn select_storage_rail_folder_entry(
+        &mut self,
+        folder_id: String,
+        entry: StorageEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin_if_missing = if let Some(rail) = &mut self.storage_rail {
+            rail.active_item_key = Some(format!("entry:{folder_id}:{}", entry.path));
+            self.stage_dataset.is_none().then(|| {
+                (
+                    rail.plugin_id.clone(),
+                    rail.plugin_name.clone(),
+                    rail.account_id.clone(),
+                    rail.account_label.clone(),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some((plugin_id, plugin_name, account_id, account_label)) = origin_if_missing {
+            let seq = self.alloc_seq();
+            self.stage_dataset = Some(DatasetState::new_loading(
+                DatasetOrigin {
+                    request_seq: seq,
+                    plugin_id,
+                    plugin_name,
+                    account_id,
+                    account_label,
+                },
+                entry.name.clone(),
+            ));
+        }
+        self.load_storage_folder(
+            DatasetHost::PlacesStage,
+            StorageDirNav {
+                root: folder_id,
+                root_name: entry.name,
+                root_kind: StorageRootKind::Chat,
+                path: entry.path,
+            },
+            Some(true),
+            window,
+            cx,
+        );
     }
 
     /// 从任意报错提示条一键进入指定插件的专属浏览页并原地展开账号登录流。
@@ -3954,6 +4418,11 @@ impl PlacesState {
         self.route = BrowseRoute::Plugin {
             plugin_id: plugin_id.clone(),
         };
+        self.last_active_plugin = Some(plugin_id.clone());
+        self.storage_rail = None;
+        self.storage_rail_filter_query.clear();
+        self.storage_rail_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.single_viewing_stage = true;
 
         let plugin_info = self

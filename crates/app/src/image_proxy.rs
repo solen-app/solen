@@ -148,6 +148,121 @@ impl ImageProxy {
             from_cache: false,
         })
     }
+
+    /// 严格受限于指定插件自身 `cache/` 沙箱目录的本地光栅缩略图读取。
+    ///
+    /// 安全不变量：
+    /// - 仅接受通过 [`solen_plugin::validate_contract_image_ref`] 校验的 `cache://<相对路径>`；
+    /// - 对 `cache_dir` 与目标文件执行 `canonicalize`，严格校验真实路径位于 `cache_dir` 之内，彻底阻断目录穿越与软链接逃逸；
+    /// - 仅允许体积 `1..=MAX_IMAGE_BYTES` 的普通文件，且必须通过光栅图片魔数校验（拒绝 SVG/HTML/非图片）。
+    pub(crate) async fn fetch_plugin_cache(
+        &self,
+        plugin_id: &str,
+        cache_dir: &Path,
+        raw_ref: &str,
+    ) -> Result<ProxiedImage, Error> {
+        solen_plugin::validate_contract_image_ref(raw_ref, "image.url")
+            .map_err(Error::InvalidInput)?;
+        let rel = raw_ref
+            .strip_prefix(solen_plugin::PLUGIN_CACHE_IMAGE_PREFIX)
+            .ok_or_else(|| Error::InvalidInput("仅支持 cache:// 插件沙箱图片引用".to_owned()))?;
+
+        let canonical_root = tokio::fs::canonicalize(cache_dir)
+            .await
+            .map_err(|_| Error::InvalidInput("插件缓存目录不存在或不可访问".to_owned()))?;
+
+        // 逐级检查中间路径分量禁止符号链接，再配合内核级 O_NOFOLLOW 打开文件句柄，消除路径到读取之间的软链 TOCTOU。
+        let mut cursor = canonical_root.clone();
+        for segment in rel.split('/') {
+            cursor.push(segment);
+            let sym_meta = tokio::fs::symlink_metadata(&cursor)
+                .await
+                .map_err(|_| Error::InvalidInput("插件缓存图片不存在或不可访问".to_owned()))?;
+            if sym_meta.file_type().is_symlink() {
+                return Err(Error::InvalidInput(
+                    "插件缓存图片路径包含符号链接，已拒绝读取".to_owned(),
+                ));
+            }
+        }
+        let canonical_file = tokio::fs::canonicalize(&cursor)
+            .await
+            .map_err(|_| Error::InvalidInput("插件缓存图片不存在或不可访问".to_owned()))?;
+        if !canonical_file.starts_with(&canonical_root) || canonical_file == canonical_root {
+            return Err(Error::InvalidInput(
+                "插件缓存图片路径越界，已拒绝读取".to_owned(),
+            ));
+        }
+
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+        let file = open_opts
+            .open(&canonical_file)
+            .await
+            .map_err(|_| Error::InvalidInput("打开插件缓存图片失败".to_owned()))?;
+
+        // 仅信任已打开文件描述符上的元数据，杜绝打开前后被替换为目录、设备文件或超大文件。
+        let meta = file
+            .metadata()
+            .await
+            .map_err(|err| Error::InvalidInput(format!("读取插件缓存图片元数据失败：{err}")))?;
+        if !meta.is_file() {
+            return Err(Error::InvalidInput(
+                "插件缓存图片目标不是普通文件".to_owned(),
+            ));
+        }
+        if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
+            return Err(Error::InvalidInput(format!(
+                "插件缓存图片体积 {} 字节超出允许范围",
+                meta.len()
+            )));
+        }
+
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let mem_key = format!(
+            "plugin:{plugin_id}\0{raw_ref}\0{}\0{mtime_nanos}",
+            meta.len()
+        );
+        if let Some((bytes, content_type)) = self
+            .memory
+            .lock()
+            .expect("image_proxy 锁不会中毒")
+            .get(&mem_key)
+        {
+            return Ok(ProxiedImage {
+                bytes,
+                content_type,
+                from_cache: true,
+            });
+        }
+
+        // 严格有界读取（最多 MAX_IMAGE_BYTES + 1 字节），防止并发增长导致无上限内存分配。
+        use tokio::io::AsyncReadExt as _;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        file.take((MAX_IMAGE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|err| Error::InvalidInput(format!("读取插件缓存图片失败：{err}")))?;
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            return Err(Error::InvalidInput("插件缓存图片体积超出上限".to_owned()));
+        }
+        let content_type = detect_safe_image_type(None, &bytes)?;
+        self.memory.lock().expect("image_proxy 锁不会中毒").insert(
+            mem_key,
+            bytes.clone(),
+            content_type.clone(),
+        );
+        Ok(ProxiedImage {
+            bytes,
+            content_type,
+            from_cache: true,
+        })
+    }
 }
 
 /// 严格校验图片 URL 仅允许 `https://`、无 userinfo、有合法公网主机（拦截本机/内网域名与私网 IP 字面量）。
@@ -607,5 +722,62 @@ mod tests {
         assert_eq!(first.content_type, "image/png");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_cache_image_enforces_sandbox_and_magic() {
+        let base = std::env::temp_dir().join(format!(
+            "solen-plugin-cache-img-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = base.join("cache");
+        let avatars_dir = cache_dir.join("avatars");
+        std::fs::create_dir_all(&avatars_dir).unwrap();
+        let outside_secret = base.join("secret.jpg");
+        let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        std::fs::write(&outside_secret, &jpeg).unwrap();
+        std::fs::write(avatars_dir.join("ok.jpg"), &jpeg).unwrap();
+        std::fs::write(
+            avatars_dir.join("bad.svg"),
+            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, avatars_dir.join("escape.jpg")).unwrap();
+
+        let proxy = ImageProxy::new(None);
+        let ok = proxy
+            .fetch_plugin_cache("demo", &cache_dir, "cache://avatars/ok.jpg")
+            .await
+            .unwrap();
+        assert_eq!(ok.content_type, "image/jpeg");
+        assert_eq!(ok.bytes, jpeg);
+
+        assert!(
+            proxy
+                .fetch_plugin_cache("demo", &cache_dir, "cache://../secret.jpg")
+                .await
+                .is_err()
+        );
+        assert!(
+            proxy
+                .fetch_plugin_cache("demo", &cache_dir, "cache://avatars/bad.svg")
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        assert!(
+            proxy
+                .fetch_plugin_cache("demo", &cache_dir, "cache://avatars/escape.jpg")
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

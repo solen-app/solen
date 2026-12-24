@@ -15,15 +15,18 @@ use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use solen_app::plugin::Op;
+use solen_app::plugin::{Op, StorageRootKind};
 use solen_app::{
     BulkDownloadSummary, PinnedPlace, PlaceAccountListEntry, PluginAccountState, PluginInfo,
     PluginState, RecentPlace,
 };
 
 use super::dataset::{BreadcrumbTarget, DatasetBody, DatasetHost, DatasetState};
-use super::image_cache::render_glyph;
-use super::{AccountGenericListReq, BrowsePluginCategory, BrowseRoute, PlacesEvent, PlacesState};
+use super::image_cache::{place_glyph_code, render_circle_avatar, render_glyph};
+use super::{
+    AccountGenericListReq, BrowsePluginCategory, BrowseRoute, PlacesEvent, PlacesState,
+    StorageRailState,
+};
 use crate::widgets::{self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, KEY_RADIUS, Kind, Size};
 use crate::{format, i18n, theme};
 
@@ -51,7 +54,7 @@ pub enum BulkModalState {
 }
 
 impl PlacesState {
-    /// 渲染完整的「浏览」顶层功能区（平铺总览页 ↔ 单插件专属页）。
+    /// 渲染完整的「浏览」顶层功能区（方向 A：56px 左侧轨道栏 + 自适应中栏/舞台区 + 全部插件弹窗）。
     pub fn render_places_workspace(
         &mut self,
         viewport_width: f32,
@@ -59,15 +62,20 @@ impl PlacesState {
         done_names: &BTreeSet<String>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let all_plugins = self.active_browse_plugins(cx);
         let has_open_dropdown =
             self.overview.scope_menu_open || self.plugin_switcher_open || self.account_menu_open;
 
+        let orbital_rail = self.render_orbital_rail(&all_plugins, cx);
         let main_view = match self.route.clone() {
             BrowseRoute::Overview => self.render_browse_overview(viewport_width, single, cx),
             BrowseRoute::Plugin { plugin_id } => {
                 self.render_plugin_exclusive_page(&plugin_id, single, done_names, cx)
             }
         };
+        let launcher_modal = self
+            .launcher_open
+            .then(|| self.render_plugin_launcher_modal(&all_plugins, cx));
 
         div()
             .relative()
@@ -95,7 +103,506 @@ impl PlacesState {
                         ),
                 )
             })
+            .child(orbital_rail)
             .child(main_view)
+            .children(launcher_modal)
+    }
+
+    /// 方向 A：56px 左侧来源轨道栏（顶部跨插件搜索 + 常用/活跃来源图标槽 + 底部全部插件启动器）。
+    fn render_orbital_rail(&self, all_plugins: &[PluginInfo], cx: &Context<Self>) -> Div {
+        let is_search_active = matches!(self.route, BrowseRoute::Overview);
+        let active_plugin_id = match &self.route {
+            BrowseRoute::Plugin { plugin_id } => Some(plugin_id.as_str()),
+            BrowseRoute::Overview => None,
+        };
+
+        let mut rail_plugins: Vec<&PluginInfo> = Vec::new();
+        for pinned_id in &self.pinned_rail_plugins {
+            if rail_plugins.len() >= 6 {
+                break;
+            }
+            if let Some(p) = all_plugins.iter().find(|p| &p.id == pinned_id) {
+                rail_plugins.push(p);
+            }
+        }
+        for p in all_plugins {
+            if rail_plugins.len() >= 6 {
+                break;
+            }
+            if !rail_plugins.iter().any(|existing| existing.id == p.id) {
+                rail_plugins.push(p);
+            }
+        }
+        if let Some(active_id) = active_plugin_id
+            && !rail_plugins.iter().any(|p| p.id == active_id)
+            && let Some(active_plugin) = all_plugins.iter().find(|p| p.id == active_id)
+        {
+            if rail_plugins.len() >= 6 {
+                rail_plugins.pop();
+            }
+            rail_plugins.push(active_plugin);
+        }
+
+        let mut slots: Vec<AnyElement> = Vec::with_capacity(rail_plugins.len());
+        for info in rail_plugins {
+            let pid = info.id.clone();
+            let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
+            let code = place_glyph_code(&pname);
+            let active = active_plugin_id == Some(info.id.as_str());
+            let signed_in = !info.accounts.is_empty();
+            let expired = info
+                .accounts
+                .iter()
+                .any(|a| a.state == PluginAccountState::Expired);
+
+            slots.push(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(active, |wrap| {
+                        wrap.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(8.))
+                                .bottom(px(8.))
+                                .w(px(3.))
+                                .rounded_r(px(3.))
+                                .bg(theme::accent()),
+                        )
+                    })
+                    .child(
+                        widgets::mono(div())
+                            .id(SharedString::from(format!("orbital-rail-plugin-{pid}")))
+                            .relative()
+                            .w(px(38.))
+                            .h(px(38.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(if active {
+                                theme::alpha(theme::accent(), 0.50)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .bg(if active {
+                                theme::alpha(theme::accent(), 0.14)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active { theme::ink() } else { theme::ink_2() })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                            }))
+                            .child(code)
+                            .when(signed_in, |btn| {
+                                btn.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(4.))
+                                        .bottom(px(4.))
+                                        .w(px(5.))
+                                        .h(px(5.))
+                                        .rounded_full()
+                                        .bg(if expired {
+                                            theme::warn()
+                                        } else {
+                                            theme::accent()
+                                        }),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let total_count = all_plugins.len();
+        div()
+            .w(px(56.))
+            .flex_none()
+            .border_r_1()
+            .border_color(theme::rule())
+            .bg(theme::alpha(theme::moon(), 0.45))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_search_active, |wrap| {
+                        wrap.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(8.))
+                                .bottom(px(8.))
+                                .w(px(3.))
+                                .rounded_r(px(3.))
+                                .bg(theme::accent()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("orbital-rail-search")
+                            .w(px(38.))
+                            .h(px(38.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(if is_search_active {
+                                theme::alpha(theme::accent(), 0.50)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .bg(if is_search_active {
+                                theme::alpha(theme::accent(), 0.14)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(if is_search_active {
+                                theme::ink()
+                            } else {
+                                theme::ink_2()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.return_to_browse_overview(window, cx);
+                                this.overview
+                                    .input
+                                    .update(cx, |inp, cx| inp.focus(window, cx));
+                            }))
+                            .child(Icon::new(IconName::Search).size(px(16.))),
+                    ),
+            )
+            .child(div().w(px(22.)).h(px(1.)).my(px(4.)).bg(theme::rule()))
+            .children(slots)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("orbital-rail-launcher")
+                    .relative()
+                    .w(px(38.))
+                    .h(px(38.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if self.launcher_open {
+                        theme::alpha(theme::accent(), 0.50)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .bg(if self.launcher_open {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(if self.launcher_open {
+                        theme::ink()
+                    } else {
+                        theme::ink_2()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.launcher_open {
+                            this.close_plugin_launcher(window, cx);
+                        } else {
+                            this.open_plugin_launcher(window, cx);
+                        }
+                    }))
+                    .child(Icon::new(IconName::LayoutDashboard).size(px(16.)))
+                    .child(
+                        widgets::mono(div())
+                            .absolute()
+                            .right(px(3.))
+                            .bottom(px(2.))
+                            .text_size(px(9.))
+                            .text_color(theme::ink_3())
+                            .child(total_count.to_string()),
+                    ),
+            )
+    }
+
+    /// 方向 A：全部已安装来源速切弹窗（支持 20-30 个插件即时过滤、秒切与星标固定到轨道）。
+    fn render_plugin_launcher_modal(
+        &self,
+        all_plugins: &[PluginInfo],
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let q = self.launcher_filter_query.trim().to_ascii_lowercase();
+        let active_pid = match &self.route {
+            BrowseRoute::Plugin { plugin_id } => Some(plugin_id.as_str()),
+            BrowseRoute::Overview => None,
+        };
+        let filtered: Vec<&PluginInfo> = all_plugins
+            .iter()
+            .filter(|p| {
+                if q.is_empty() {
+                    return true;
+                }
+                let name = i18n::plugin(&p.name, &p.name_i18n).to_ascii_lowercase();
+                name.contains(&q) || p.id.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        let mut grid_rows: Vec<AnyElement> = Vec::new();
+        for chunk in filtered.chunks(3) {
+            let mut cells: Vec<AnyElement> = Vec::with_capacity(3);
+            for info in chunk {
+                let pid = info.id.clone();
+                let pid_pin = info.id.clone();
+                let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
+                let code = place_glyph_code(&pname);
+                let is_active = active_pid == Some(info.id.as_str());
+                let is_pinned = self.pinned_rail_plugins.iter().any(|id| id == &info.id);
+                let status_text = if !info.accounts.is_empty() {
+                    format!(
+                        "{} {}",
+                        info.accounts.len(),
+                        tr!("个账号", "個帳號", "account(s)")
+                    )
+                } else if self.plugin_requires_account_for_browse(&info.id, cx) {
+                    tr!("需登录", "需登入", "Sign in required").to_owned()
+                } else {
+                    tr!("免登录浏览", "免登入瀏覽", "Direct browse").to_owned()
+                };
+
+                cells.push(
+                    div()
+                        .id(SharedString::from(format!("launcher-item-{pid}")))
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(11.))
+                        .py(px(10.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if is_active {
+                            theme::alpha(theme::accent(), 0.50)
+                        } else {
+                            theme::rule()
+                        })
+                        .bg(if is_active {
+                            theme::alpha(theme::accent(), 0.10)
+                        } else {
+                            theme::wash()
+                        })
+                        .hover(|s| {
+                            s.border_color(theme::alpha(theme::accent(), 0.45))
+                                .bg(theme::hover())
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_plugin_launcher(window, cx);
+                            this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                        }))
+                        .child(
+                            widgets::mono(div())
+                                .w(px(30.))
+                                .h(px(30.))
+                                .rounded(px(8.))
+                                .bg(theme::alpha(theme::ink(), 0.08))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::ink())
+                                .child(code),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::ink())
+                                        .child(pname),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(theme::ink_3())
+                                        .child(status_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("launcher-pin-{pid_pin}")))
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(theme::wash()))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.))
+                                .text_color(if is_pinned {
+                                    theme::accent()
+                                } else {
+                                    theme::ink_3()
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_rail_pin(pid_pin.clone(), cx);
+                                }))
+                                .child(if is_pinned { "★" } else { "☆" }),
+                        )
+                        .into_any_element(),
+                );
+            }
+            while cells.len() < 3 {
+                cells.push(div().flex_1().min_w_0().into_any_element());
+            }
+            grid_rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(8.))
+                    .children(cells)
+                    .into_any_element(),
+            );
+        }
+
+        let input_entity = self.launcher_filter_input.clone();
+        div()
+            .id("orbital-launcher-mask")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(theme::alpha(theme::moon(), 0.68))
+            .pt(px(76.))
+            .px(px(24.))
+            .flex()
+            .justify_center()
+            .items_start()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_plugin_launcher(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("orbital-launcher-card")
+                    .w(px(680.))
+                    .max_w_full()
+                    .max_h(px(520.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(theme::outline())
+                    .bg(theme::alpha(theme::bg(), 0.97))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(16.))
+                            .py(px(12.))
+                            .border_b_1()
+                            .border_color(theme::rule())
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(15.))
+                                    .text_color(theme::ink_3()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.5))
+                                    .child(Input::new(&input_entity).appearance(false)),
+                            )
+                            .child(
+                                div()
+                                    .id("orbital-launcher-esc")
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(theme::rule())
+                                    .bg(theme::wash())
+                                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                    .text_size(px(11.5))
+                                    .text_color(theme::ink_3())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_plugin_launcher(window, cx);
+                                    }))
+                                    .child("Esc"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(14.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when(grid_rows.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .py(px(28.))
+                                        .text_center()
+                                        .text_size(px(13.))
+                                        .text_color(theme::ink_3())
+                                        .child(tr!(
+                                            "没有匹配的已安装来源",
+                                            "沒有符合的已安裝來源",
+                                            "No matching installed sources"
+                                        )),
+                                )
+                            })
+                            .children(grid_rows)
+                            .overflow_y_scrollbar()
+                            .id("orbital-launcher-scroll"),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 列出所有已启用且正常的可浏览契约插件（`contributes_places()`）。
@@ -1463,24 +1970,17 @@ impl PlacesState {
             .as_ref()
             .and_then(|aid| accounts.iter().find(|a| &a.account_id == aid));
 
-        // 1. 专属页顶栏：‹ 浏览 | [ 插件下拉切换器 ▾ ] -------- [ 账号下拉 / 原地登录 ] [ 插件设置 ]
-        let header_bar = self.render_plugin_page_header(
-            PluginHeaderCtx {
-                plugin_id,
-                pname: &pname,
-                supports_login,
-                has_settings,
-                accounts: &accounts,
-                current_acc,
-            },
-            cx,
-        );
+        let pad_x = if single { 16. } else { 22. };
 
-        let pad_x = if single { 18. } else { 26. };
-
-        let switcher_dropdown = self
-            .plugin_switcher_open
-            .then(|| self.render_plugin_switcher_dropdown(plugin_id, &all_plugins, pad_x, cx));
+        // 多根目录 storage 插件：按 (plugin_id, account_id) 严格匹配，自动展开 276px 自适应中栏
+        let rail_snapshot = (!single && self.inline_login.is_none())
+            .then(|| {
+                self.storage_rail
+                    .as_ref()
+                    .filter(|r| r.plugin_id == plugin_id && r.account_id == current_acc_id)
+                    .cloned()
+            })
+            .flatten();
 
         let account_dropdown = self.account_menu_open.then(|| {
             self.render_plugin_account_dropdown(
@@ -1492,19 +1992,32 @@ impl PlacesState {
                     current_acc_id: current_acc_id.as_deref(),
                 },
                 pad_x,
+                rail_snapshot.is_some().then_some(14.),
                 cx,
             )
         });
 
-        // 2. 若正在原地登录 / 连接服务器，居中展示内嵌表单卡片
+        // 若正在原地登录 / 连接服务器，居中展示内嵌表单卡片
         if let Some(login_card) = self.render_inline_login_card(plugin_id, cx) {
+            let header_bar = self.render_plugin_page_header(
+                PluginHeaderCtx {
+                    plugin_id,
+                    pname: &pname,
+                    supports_login,
+                    has_settings,
+                    has_search: false,
+                    accounts: &accounts,
+                    current_acc,
+                },
+                cx,
+            );
             return div()
                 .relative()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .px(px(pad_x))
-                .pt(px(14.))
+                .pt(px(12.))
                 .pb(px(18.))
                 .flex()
                 .flex_col()
@@ -1523,13 +2036,64 @@ impl PlacesState {
                         .overflow_y_scrollbar()
                         .id("browse-inline-login-scroll"),
                 )
-                .children(switcher_dropdown)
                 .children(account_dropdown);
         }
 
-        // 3. 页内专属搜索/网址栏（针对支持 generic.search 的插件常驻）+ 本插件收藏/列表快捷胶囊条
-        let in_page_search_bar =
-            has_search.then(|| self.render_plugin_in_page_search_bar(plugin_id, cx));
+        if let Some(rail) = rail_snapshot {
+            let middle_col = self.render_storage_middle_column(
+                &rail,
+                &pname,
+                &accounts,
+                current_acc,
+                has_settings,
+                cx,
+            );
+            let body_area = if let Some(ds_snapshot) = self.stage_dataset.clone() {
+                self.render_plugin_dataset_stage(&ds_snapshot, single, done_names, cx)
+            } else {
+                self.render_plugin_idle_welcome(plugin_id, &pname, has_search, supports_login, cx)
+            };
+
+            return div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .child(middle_col)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .px(px(pad_x))
+                        .pt(px(12.))
+                        .pb(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .when_some(self.inline_login_error.clone(), |col, err| {
+                            col.child(widgets::error_text(err))
+                        })
+                        .child(body_area),
+                )
+                .children(account_dropdown);
+        }
+
+        // generic / 单根 storage 插件：中栏自动收起，单行 52px 通透顶栏（标题 + 页内搜索框 + 账号 + 设置）
+        let header_bar = self.render_plugin_page_header(
+            PluginHeaderCtx {
+                plugin_id,
+                pname: &pname,
+                supports_login,
+                has_settings,
+                has_search,
+                accounts: &accounts,
+                current_acc,
+            },
+            cx,
+        );
+
         let shortcuts_bar = self.render_plugin_shortcuts_bar(
             plugin_id,
             plugin_info.as_ref(),
@@ -1537,7 +2101,6 @@ impl PlacesState {
             cx,
         );
 
-        // 4. 主体数据视图（面包屑 + 收藏按钮 + 批量下载 + render_dataset_surface + 结算栏）或起始引导
         let body_area = if let Some(ds_snapshot) = self.stage_dataset.clone() {
             self.render_plugin_dataset_stage(&ds_snapshot, single, done_names, cx)
         } else {
@@ -1550,24 +2113,412 @@ impl PlacesState {
             .min_w_0()
             .min_h_0()
             .px(px(pad_x))
-            .pt(px(14.))
+            .pt(px(12.))
             .pb(px(14.))
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(10.))
             .child(header_bar)
             .when_some(self.inline_login_error.clone(), |col, err| {
                 col.child(widgets::error_text(err))
             })
-            .children(in_page_search_bar)
             .children(shortcuts_bar)
             .child(body_area)
-            .children(switcher_dropdown)
             .children(account_dropdown)
     }
 
+    /// 方向 A 自适应中栏（仅多根目录 `storage` 插件出现）：顶部插件名 + 账号胶囊 + Folder 文件夹页签 + 带圆形头像的频道/挂载点列表。
+    fn render_storage_middle_column(
+        &mut self,
+        rail: &StorageRailState,
+        pname: &str,
+        accounts: &[solen_app::PluginAccountInfo],
+        current_acc: Option<&solen_app::PluginAccountInfo>,
+        has_settings: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let account_open = self.account_menu_open;
+        let pid_settings = rail.plugin_id.clone();
+
+        let folders: Vec<&solen_app::plugin::StorageRoot> = rail
+            .roots
+            .iter()
+            .filter(|r| r.kind == StorageRootKind::Folder)
+            .collect();
+        let non_folders: Vec<&solen_app::plugin::StorageRoot> = rail
+            .roots
+            .iter()
+            .filter(|r| r.kind != StorageRootKind::Folder)
+            .collect();
+
+        let folder_tabs = (!folders.is_empty()).then(|| {
+            let all_active = rail.active_folder_id.is_none();
+            let mut tabs: Vec<AnyElement> = Vec::with_capacity(folders.len() + 1);
+            tabs.push(
+                div()
+                    .id("storage-rail-folder-all")
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(if all_active {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                    .text_size(px(12.))
+                    .font_weight(if all_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if all_active {
+                        theme::ink()
+                    } else {
+                        theme::ink_3()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_storage_rail_folder(None, window, cx);
+                    }))
+                    .child(tr!("全部", "全部", "All"))
+                    .into_any_element(),
+            );
+            for (idx, folder) in folders.iter().enumerate() {
+                let fid = folder.id.clone();
+                let active = rail.active_folder_id.as_deref() == Some(folder.id.as_str());
+                tabs.push(
+                    div()
+                        .id(SharedString::from(format!("storage-rail-folder-{idx}")))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(if active {
+                            theme::alpha(theme::accent(), 0.14)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                        .text_size(px(12.))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active { theme::ink() } else { theme::ink_3() })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_storage_rail_folder(Some(fid.clone()), window, cx);
+                        }))
+                        .child(folder.name.clone())
+                        .into_any_element(),
+                );
+            }
+            div().flex().flex_wrap().gap(px(4.)).children(tabs)
+        });
+
+        let filter_q = self.storage_rail_filter_query.trim().to_ascii_lowercase();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(active_fid) = &rail.active_folder_id {
+            if rail.folder_loading {
+                rows.push(
+                    div()
+                        .py(px(24.))
+                        .text_center()
+                        .text_size(px(12.5))
+                        .text_color(theme::ink_3())
+                        .child(tr!("正在加载…", "正在載入…", "Loading…"))
+                        .into_any_element(),
+                );
+            } else if let Some(entries) = &rail.folder_entries {
+                for (idx, entry) in entries.iter().enumerate() {
+                    if !filter_q.is_empty() && !entry.name.to_ascii_lowercase().contains(&filter_q)
+                    {
+                        continue;
+                    }
+                    let key = format!("entry:{active_fid}:{}", entry.path);
+                    let active = rail.active_item_key.as_deref() == Some(key.as_str());
+                    let avatar_img = entry.thumb.as_deref().and_then(|url| {
+                        self.images
+                            .get_or_queue_for_plugin(Some(&rail.plugin_id), url)
+                    });
+                    let fid_clone = active_fid.clone();
+                    let entry_clone = entry.clone();
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("rail-entry-{idx}")))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(if active {
+                                theme::alpha(theme::accent(), 0.30)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .bg(if active {
+                                theme::alpha(theme::accent(), 0.13)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme::wash()))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_storage_rail_folder_entry(
+                                    fid_clone.clone(),
+                                    entry_clone.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(render_circle_avatar(
+                                avatar_img,
+                                &entry.path,
+                                &entry.name,
+                                34.,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(theme::ink())
+                                    .child(entry.name.clone()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        } else {
+            let list_roots: Vec<&solen_app::plugin::StorageRoot> = if non_folders.is_empty() {
+                rail.roots.iter().collect()
+            } else {
+                non_folders
+            };
+            for (idx, root) in list_roots.into_iter().enumerate() {
+                if !filter_q.is_empty() && !root.name.to_ascii_lowercase().contains(&filter_q) {
+                    continue;
+                }
+                let key = format!("root:{}", root.id);
+                let active = rail.active_item_key.as_deref() == Some(key.as_str());
+                let avatar_img = root.thumb.as_deref().and_then(|url| {
+                    self.images
+                        .get_or_queue_for_plugin(Some(&rail.plugin_id), url)
+                });
+                let root_clone = root.clone();
+                let kind_label = match root.kind {
+                    StorageRootKind::Folder => tr!("目录", "目錄", "Folder"),
+                    StorageRootKind::Chat => tr!("频道/对话", "頻道/對話", "Channel"),
+                    StorageRootKind::Group => tr!("群组", "群組", "Group"),
+                    StorageRootKind::Topic => tr!("话题", "話題", "Topic"),
+                };
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("rail-root-{idx}")))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if active {
+                            theme::alpha(theme::accent(), 0.30)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .bg(if active {
+                            theme::alpha(theme::accent(), 0.13)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme::wash()))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_storage_rail_root(root_clone.clone(), window, cx);
+                        }))
+                        .child(render_circle_avatar(avatar_img, &root.id, &root.name, 34.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(theme::ink())
+                                        .child(root.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::ink_3())
+                                        .child(kind_label),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let filter_input = self.storage_rail_filter_input.clone();
+        let acc_label = current_acc
+            .and_then(|a| a.handle.clone().or_else(|| Some(a.name.clone())))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| tr!("账号", "帳號", "Account").to_owned());
+
+        div()
+            .w(px(276.))
+            .flex_none()
+            .border_r_1()
+            .border_color(theme::rule())
+            .bg(theme::alpha(theme::bg(), 0.42))
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(
+                div()
+                    .px(px(14.))
+                    .pt(px(14.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(theme::rule())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink())
+                                    .child(pname.to_owned()),
+                            )
+                            .when(!accounts.is_empty(), |head| {
+                                head.child(
+                                    div()
+                                        .id("rail-account-trigger")
+                                        .occlude()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(999.))
+                                        .border_1()
+                                        .border_color(if account_open {
+                                            theme::alpha(theme::accent(), 0.55)
+                                        } else {
+                                            theme::rule()
+                                        })
+                                        .bg(theme::wash())
+                                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                        .text_size(px(11.5))
+                                        .text_color(theme::ink_2())
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.plugin_switcher_open = false;
+                                            this.account_menu_open = !this.account_menu_open;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("{acc_label} ▾")),
+                                )
+                            })
+                            .when(has_settings && accounts.is_empty(), |head| {
+                                head.child(
+                                    Button::new(
+                                        "rail-open-settings",
+                                        tr!("设置", "設定", "Settings"),
+                                        Kind::Text,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            cx.emit(PlacesEvent::OpenPluginDetail {
+                                                plugin_id: pid_settings.clone(),
+                                            });
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .px(px(9.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme::rule())
+                            .bg(theme::sunken())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(13.))
+                                    .text_color(theme::ink_3()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .child(Input::new(&filter_input).appearance(false)),
+                            ),
+                    )
+                    .children(folder_tabs),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .when(rows.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .py(px(24.))
+                                .text_center()
+                                .text_size(px(12.5))
+                                .text_color(theme::ink_3())
+                                .child(tr!("无匹配项", "無符合項目", "No matching items")),
+                        )
+                    })
+                    .children(rows)
+                    .overflow_y_scrollbar()
+                    .id("storage-middle-col-scroll"),
+            )
+    }
+
     fn render_plugin_page_header(&self, ctx: PluginHeaderCtx<'_>, cx: &Context<Self>) -> Div {
-        let switcher_open = self.plugin_switcher_open;
         let account_open = self.account_menu_open;
         let pid_login = ctx.plugin_id.to_owned();
         let pid_settings = ctx.plugin_id.to_owned();
@@ -1675,187 +2626,99 @@ impl PlacesState {
                 )
             });
 
+        let inline_search = ctx.has_search.then(|| {
+            let is_url = super::cmdk::parse_single_http_url(&self.plugin_search_query).is_some();
+            let has_text = !self.plugin_search_query.is_empty();
+            let input_entity = self.plugin_search_input.clone();
+            div()
+                .flex_1()
+                .min_w(px(180.))
+                .max_w(px(520.))
+                .h(px(34.))
+                .px(px(11.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(theme::rule())
+                .bg(theme::sunken())
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    Icon::new(if is_url {
+                        IconName::Link
+                    } else {
+                        IconName::Search
+                    })
+                    .size(px(13.5))
+                    .text_color(if is_url {
+                        theme::accent()
+                    } else {
+                        theme::ink_3()
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .map(|el| if is_url { widgets::mono(el) } else { el })
+                        .child(Input::new(&input_entity).appearance(false)),
+                )
+                .when(has_text, |row| {
+                    row.child(
+                        div()
+                            .id("plugin-inline-search-clear")
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                            .text_size(px(12.5))
+                            .text_color(theme::ink_3())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_plugin_search_query(window, cx);
+                            }))
+                            .child("×"),
+                    )
+                })
+        });
+
         div()
             .flex_none()
             .pb(px(10.))
             .border_b_1()
             .border_color(theme::rule())
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.))
+            .gap(px(14.))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .child(
-                        Button::new(
-                            "plugin-page-back-overview",
-                            tr!("‹ 全部插件", "‹ 全部外掛", "‹ All plugins"),
-                            Kind::Secondary,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.return_to_browse_overview(window, cx);
-                        })),
-                    )
+                    .gap(px(9.))
+                    .child(render_glyph(ctx.pname))
                     .child(
                         div()
-                            .id("plugin-page-switcher-trigger")
-                            .occlude()
-                            .h(px(34.))
-                            .px(px(11.))
-                            .rounded(px(CONTROL_RADIUS))
-                            .border_1()
-                            .border_color(if switcher_open {
-                                theme::alpha(theme::accent(), 0.55)
-                            } else {
-                                theme::outline()
-                            })
-                            .bg(if switcher_open {
-                                theme::alpha(theme::accent(), 0.14)
-                            } else {
-                                theme::wash()
-                            })
-                            .hover(|s| s.bg(theme::hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.account_menu_open = false;
-                                this.plugin_switcher_open = !this.plugin_switcher_open;
-                                cx.notify();
-                            }))
-                            .child(render_glyph(ctx.pname))
-                            .child(
-                                div()
-                                    .max_w(px(220.))
-                                    .truncate()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::ink())
-                                    .child(ctx.pname.to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(if switcher_open {
-                                        theme::accent()
-                                    } else {
-                                        theme::ink_3()
-                                    })
-                                    .child(if switcher_open { "▴" } else { "▾" }),
-                            ),
+                            .max_w(px(200.))
+                            .truncate()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child(ctx.pname.to_owned()),
                     ),
             )
+            .children(inline_search)
+            .when(!ctx.has_search, |row| row.child(div().flex_1()))
             .child(right_controls)
-    }
-
-    fn render_plugin_switcher_dropdown(
-        &self,
-        current_plugin_id: &str,
-        all_plugins: &[PluginInfo],
-        pad_x: f32,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let items: Vec<AnyElement> = all_plugins
-            .iter()
-            .map(|info| {
-                let pid = info.id.clone();
-                let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
-                let active = info.id == current_plugin_id;
-                let acc_count = info
-                    .accounts
-                    .iter()
-                    .filter(|a| a.state == PluginAccountState::Active)
-                    .count();
-                div()
-                    .id(SharedString::from(format!("switcher-opt-{}", info.id)))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(CONTROL_RADIUS))
-                    .bg(if active {
-                        theme::alpha(theme::accent(), 0.14)
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| s.bg(theme::wash()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.enter_plugin_page(pid.clone(), None, false, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(render_glyph(&pname))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(theme::ink())
-                                    .child(pname),
-                            ),
-                    )
-                    .when(acc_count > 0, |row| {
-                        row.child(div().text_size(px(11.)).text_color(theme::accent()).child(
-                            tr_format!("{acc_count} 账号", "{acc_count} 帳號", "{acc_count} acct"),
-                        ))
-                    })
-                    .into_any_element()
-            })
-            .collect();
-
-        // 滚动组件会把原元素包在相对定位的容器内，绝对坐标必须设置在滚动区外。
-        div()
-            .id("plugin-page-switcher-panel")
-            .occlude()
-            .absolute()
-            .top(px(52.))
-            .left(px(pad_x + 92.))
-            .w(px(280.))
-            .rounded(px(CONTAINER_RADIUS))
-            .border_1()
-            .border_color(theme::outline())
-            .bg(theme::bg())
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .h_auto()
-                    .max_h(px(340.))
-                    .p(px(6.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(items)
-                    .overflow_y_scrollbar()
-                    .id("plugin-page-switcher-menu"),
-            )
-            .into_any_element()
     }
 
     fn render_plugin_account_dropdown(
         &self,
         ctx: PluginAccountDropdownCtx<'_>,
         pad_x: f32,
+        align_left_px: Option<f32>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -1993,8 +2856,11 @@ impl PlacesState {
             .id("plugin-page-account-panel")
             .occlude()
             .absolute()
-            .top(px(52.))
-            .right(px(pad_x))
+            .top(px(if align_left_px.is_some() { 46. } else { 52. }))
+            .map(|el| match align_left_px {
+                Some(left) => el.left(px(left)),
+                None => el.right(px(pad_x)),
+            })
             .w(px(250.))
             .rounded(px(CONTAINER_RADIUS))
             .border_1()
@@ -2017,83 +2883,6 @@ impl PlacesState {
                     .id("plugin-page-account-menu"),
             )
             .into_any_element()
-    }
-
-    fn render_plugin_in_page_search_bar(&self, plugin_id: &str, cx: &Context<Self>) -> Div {
-        let is_url = super::cmdk::parse_single_http_url(&self.plugin_search_query).is_some();
-        let has_q = !self.plugin_search_query.is_empty();
-        let input_entity = self.plugin_search_input.clone();
-        let pid_go = plugin_id.to_owned();
-
-        div()
-            .flex_none()
-            .h(px(40.))
-            .px(px(13.))
-            .rounded(px(CONTROL_RADIUS + 2.))
-            .border_1()
-            .border_color(theme::outline())
-            .bg(theme::wash())
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(
-                Icon::new(if is_url {
-                    IconName::Link
-                } else {
-                    IconName::Search
-                })
-                .size(px(14.5))
-                .text_color(if is_url {
-                    theme::accent()
-                } else {
-                    theme::ink_3()
-                }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(13.5))
-                    .map(|el| if is_url { widgets::mono(el) } else { el })
-                    .child(Input::new(&input_entity).appearance(false)),
-            )
-            .when(has_q, |bar| {
-                bar.child(
-                    div()
-                        .id("plugin-page-search-clear")
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
-                        .text_size(px(13.))
-                        .text_color(theme::ink_3())
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.clear_plugin_search_query(window, cx);
-                        }))
-                        .child("×"),
-                )
-                .child(
-                    Button::new(
-                        "plugin-page-search-go",
-                        if is_url {
-                            tr!("打开", "開啟", "Open")
-                        } else {
-                            tr!("搜索", "搜尋", "Search")
-                        },
-                        Kind::Secondary,
-                    )
-                    .size(Size::Small)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let q = this.plugin_search_query.clone();
-                        if !q.trim().is_empty() {
-                            this.on_plugin_search_changed(q, true, window, cx);
-                        } else {
-                            let _ = &pid_go;
-                        }
-                    })),
-                )
-            })
     }
 
     fn render_plugin_shortcuts_bar(
@@ -2843,6 +3632,7 @@ struct PluginHeaderCtx<'a> {
     pname: &'a str,
     supports_login: bool,
     has_settings: bool,
+    has_search: bool,
     accounts: &'a [solen_app::PluginAccountInfo],
     current_acc: Option<&'a solen_app::PluginAccountInfo>,
 }

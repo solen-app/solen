@@ -1004,6 +1004,8 @@ pub struct StorageRoot {
     pub id: String,
     pub name: String,
     pub kind: StorageRootKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
 }
 
 /// `storage.list` 返回的单个目录或文件条目。
@@ -1057,6 +1059,9 @@ pub fn parse_storage_roots_ok(value: serde_json::Value) -> Result<Vec<StorageRoo
     for (idx, root) in raw.roots.iter().enumerate() {
         validate_single_line(&root.id, &format!("roots[{idx}].id"), 256)?;
         validate_single_line(&root.name, &format!("roots[{idx}].name"), 256)?;
+        if let Some(thumb) = &root.thumb {
+            validate_contract_image_ref(thumb, &format!("roots[{idx}].thumb"))?;
+        }
         if !seen.insert(root.id.as_str()) {
             return Err(format!("storage.roots 中存在重复根节点 id：{}", root.id));
         }
@@ -1084,7 +1089,7 @@ pub fn parse_storage_list_ok(value: serde_json::Value) -> Result<StorageListOutp
             validate_single_line(res, &format!("entries[{idx}].resolution"), 32)?;
         }
         if let Some(thumb) = &entry.thumb {
-            validate_https_image_url(thumb, &format!("entries[{idx}].thumb"))?;
+            validate_contract_image_ref(thumb, &format!("entries[{idx}].thumb"))?;
         }
     }
     Ok(out)
@@ -1261,7 +1266,7 @@ pub enum ImageAspect {
     Icon,
 }
 
-/// 受控图片引用（`url` 仅允许 `https://`，由宿主代理加载）。
+/// 受控图片引用（支持 `https://` 远端代理与 `cache://` 插件沙箱缓存相对路径）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContractImage {
@@ -1271,7 +1276,7 @@ pub struct ContractImage {
 
 impl ContractImage {
     pub fn validate(&self, context: &str) -> Result<(), String> {
-        validate_https_image_url(&self.url, &format!("{context}.url"))
+        validate_contract_image_ref(&self.url, &format!("{context}.url"))
     }
 }
 
@@ -1722,6 +1727,9 @@ pub fn validate_http_url(raw: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 插件本地 `cache/` 沙箱图片引用的协议前缀。
+pub const PLUGIN_CACHE_IMAGE_PREFIX: &str = "cache://";
+
 /// 校验契约图片 URL：严格仅允许 `https://`、包含有效主机且禁止 userinfo。
 pub fn validate_https_image_url(raw: &str, field: &str) -> Result<(), String> {
     if raw.chars().any(char::is_control) {
@@ -1735,6 +1743,33 @@ pub fn validate_https_image_url(raw: &str, field: &str) -> Result<(), String> {
         return Err(format!("{field} 禁止在图片 URL 中携带凭据"));
     }
     Ok(())
+}
+
+/// 校验契约图片引用：允许无凭据 `https://` URL，或指向插件自身 `cache/` 沙箱内的 `cache://<相对路径>`。
+pub fn validate_contract_image_ref(raw: &str, field: &str) -> Result<(), String> {
+    if let Some(rel) = raw.strip_prefix(PLUGIN_CACHE_IMAGE_PREFIX) {
+        if rel.is_empty() || rel.len() > 512 {
+            return Err(format!(
+                "{field} 的 cache:// 相对路径长度须在 1..=512 字节之间"
+            ));
+        }
+        if rel.chars().any(char::is_control)
+            || rel.contains('\\')
+            || rel.contains('?')
+            || rel.contains('#')
+            || rel.starts_with('/')
+            || rel.ends_with('/')
+        {
+            return Err(format!("{field} 包含不合法的 cache:// 相对路径字符"));
+        }
+        for segment in rel.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(format!("{field} 禁止包含空段或路径穿越段"));
+            }
+        }
+        return Ok(());
+    }
+    validate_https_image_url(raw, field)
 }
 
 /// 校验插件返回的附加请求头：过滤非法控制字符，拒绝空头名与危险换行注入。
@@ -1948,5 +1983,34 @@ mod tests {
             }]
         });
         assert!(parse_storage_list_ok(bad_thumb).is_err());
+
+        let roots_ok = json!({
+            "roots": [{
+                "id": "chat:1",
+                "name": "Channel",
+                "kind": "group",
+                "thumb": "cache://avatars/chat_1.jpg"
+            }]
+        });
+        let roots = parse_storage_roots_ok(roots_ok).unwrap();
+        assert_eq!(
+            roots[0].thumb.as_deref(),
+            Some("cache://avatars/chat_1.jpg")
+        );
+
+        for bad_cache in [
+            "cache://",
+            "cache:///abs.jpg",
+            "cache://../secret.jpg",
+            "cache://avatars/../secret.jpg",
+            "cache://avatars\\a.jpg",
+            "cache://avatars/a.jpg?x=1",
+        ] {
+            assert!(
+                validate_contract_image_ref(bad_cache, "thumb").is_err(),
+                "{bad_cache} 应被拒绝"
+            );
+        }
+        assert!(validate_contract_image_ref("cache://thumbs/42.jpg", "thumb").is_ok());
     }
 }
