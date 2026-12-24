@@ -1933,9 +1933,9 @@ impl PluginsView {
             let reason = if !info.enabled {
                 if contributes_places {
                     tr!(
-                        "启用插件后可在「位置」中浏览与管理账号",
-                        "啟用外掛後可在「位置」中瀏覽與管理帳號",
-                        "Enable this plugin to sign in or open in Places"
+                        "启用插件后可在「浏览」中打开与管理账号",
+                        "啟用外掛後可在「瀏覽」中開啟與管理帳號",
+                        "Enable this plugin to sign in or open in Browse"
                     )
                 } else {
                     tr!(
@@ -1946,9 +1946,9 @@ impl PluginsView {
                 }
             } else if contributes_places {
                 tr!(
-                    "插件就绪后可在「位置」中浏览与管理账号",
-                    "外掛就緒後可在「位置」中瀏覽與管理帳號",
-                    "Accounts and Places access are available when the plugin is ready"
+                    "插件就绪后可在「浏览」中打开与管理账号",
+                    "外掛就緒後可在「瀏覽」中開啟與管理帳號",
+                    "Accounts and Browse access are available when the plugin is ready"
                 )
             } else {
                 tr!(
@@ -2070,13 +2070,16 @@ impl PluginsView {
         }
 
         if contributes_places {
-            let requires_account = info.provides.as_ref().is_some_and(|p| {
-                let storage_anon_ok = p.storage.as_ref().is_some_and(|s| !s.accounts);
-                let generic_anon_ok = p
-                    .generic
+            let anon_usable = info.provides.as_ref().is_some_and(|p| {
+                p.storage.as_ref().is_some_and(|s| !s.accounts)
+                    || p.generic.as_ref().is_some_and(|g| {
+                        g.search.is_some() || g.lists.iter().any(|l| !l.requires_account)
+                    })
+            });
+            let has_account_lists = info.provides.as_ref().is_some_and(|p| {
+                p.generic
                     .as_ref()
-                    .is_some_and(|g| g.lists.iter().any(|l| !l.requires_account));
-                !storage_anon_ok && !generic_anon_ok
+                    .is_some_and(|g| g.lists.iter().any(|l| l.requires_account))
             });
             let active_account = PluginAccountInfo::for_browse(&info.accounts).or_else(|| {
                 info.accounts
@@ -2089,38 +2092,50 @@ impl PluginsView {
                     .service()
                     .plugin_account_signing_out(id, &acc.account_id)
             });
-            let blocked = signing_out || (requires_account && active_account.is_none());
-            let mut heading = tr!("位置", "位置", "Places").to_owned();
+            let mut heading = tr!("浏览", "瀏覽", "Browse").to_owned();
             if let Some(account) = active_account.filter(|_| info.accounts.len() > 1) {
                 heading.push_str(" · ");
                 heading.push_str(account.handle.as_deref().unwrap_or(&account.account_id));
             }
             let pid = id.to_owned();
             let target_account_id = active_account.map(|acc| acc.account_id.clone());
-            let btn_kind = if info.update.is_none() && !blocked {
+            let btn_kind = if info.update.is_none() && !signing_out {
                 Kind::Primary
             } else {
                 Kind::Secondary
             };
-            let blocked_hint = (requires_account && active_account.is_none()).then(|| {
-                let text = if info.accounts.is_empty() {
-                    tr!(
-                        "登录账号后可在「位置」中浏览与下载",
-                        "登入帳號後可在「位置」中瀏覽與下載",
-                        "Sign in to browse and download in Places"
-                    )
+            let helper_hint = if active_account.is_none() {
+                let text = if !info.accounts.is_empty() {
+                    Some(tr!(
+                        "账号已过期，进入后可原地重新登录",
+                        "帳號已過期，進入後可原地重新登入",
+                        "Account expired. You can sign in again directly in Browse"
+                    ))
+                } else if anon_usable && has_account_lists {
+                    Some(tr!(
+                        "公开内容免登录可直接搜索与下载；登录账号后可同步个人列表",
+                        "公開內容免登入可直接搜尋與下載；登入帳號後可同步個人清單",
+                        "Browse public content without signing in. Sign in to sync personal lists"
+                    ))
+                } else if !anon_usable {
+                    Some(tr!(
+                        "进入后可直接连接服务器或登录账号",
+                        "進入後可直接連接伺服器或登入帳號",
+                        "Open to connect your server or sign in directly"
+                    ))
                 } else {
-                    tr!(
-                        "账号已过期，重新登录后可在「位置」中浏览",
-                        "帳號已過期，重新登入後可在「位置」中瀏覽",
-                        "Sign in again to open in Places"
-                    )
+                    None
                 };
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::ink_3())
-                    .child(text)
-            });
+                text.map(|t| {
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.5))
+                        .text_color(theme::ink_3())
+                        .child(t)
+                })
+            } else {
+                None
+            };
 
             columns.push(
                 div()
@@ -2134,10 +2149,10 @@ impl PluginsView {
                         div().flex().flex_wrap().items_center().gap(px(8.)).child(
                             Button::new(
                                 SharedString::from(format!("plugin-open-places-{id}")),
-                                tr!("在位置中打开 →", "在位置中開啟 →", "Open in Places →"),
+                                tr!("在浏览中打开 →", "在瀏覽中開啟 →", "Open in Browse →"),
                                 btn_kind,
                             )
-                            .disabled(blocked)
+                            .disabled(signing_out)
                             .on_click(cx.listener(
                                 move |_, _, _, cx| {
                                     cx.emit(PluginsEvent::OpenInPlaces {
@@ -2148,7 +2163,7 @@ impl PluginsView {
                             )),
                         ),
                     )
-                    .children(blocked_hint)
+                    .children(helper_hint)
                     .into_any_element(),
             );
         } else if has_legacy_browse {

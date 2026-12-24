@@ -52,10 +52,19 @@ impl CmdKScope {
     pub fn label(self) -> &'static str {
         match self {
             CmdKScope::All => tr!("全部", "全部", "All"),
-            CmdKScope::Places => tr!("位置", "位置", "Places"),
-            CmdKScope::Other => tr!("其他", "其他", "Other"),
+            CmdKScope::Places => tr!("已存", "已存", "Saved"),
+            CmdKScope::Other => tr!("在线来源", "線上來源", "Sources"),
         }
     }
+}
+
+/// 跨源搜索时单个失败来源的结构化报错摘要（向用户如实展示原因并提供一键直达登录/配置入口）。
+#[derive(Debug, Clone)]
+pub struct FailedSearchSource {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub message: String,
+    pub can_login: bool,
 }
 
 /// 粘贴 URL 解析在 `⌘K` 内的实时状态。
@@ -122,7 +131,7 @@ pub struct CmdKState {
     pub remote_hits: Vec<CmdKSearchHit>,
     pub search_total_sources: usize,
     pub search_done_sources: usize,
-    pub search_failed_sources: usize,
+    pub failed_sources: Vec<FailedSearchSource>,
     pub focused_hit: usize,
     pub inspect_seq: u64,
     pub search_seq: u64,
@@ -639,7 +648,7 @@ impl PlacesState {
                         row.child(
                             Button::new(
                                 "cmdk-open-in-places",
-                                tr!("在位置中打开", "在位置中開啟", "Open in Places"),
+                                tr!("在浏览中打开", "在瀏覽中開啟", "Open in Browse"),
                                 Kind::Secondary,
                             )
                             .size(Size::Small)
@@ -1088,27 +1097,27 @@ impl PlacesState {
         let has_query = !self.cmdk.query.trim().is_empty();
         let total_src = self.cmdk.search_total_sources;
         let done_src = self.cmdk.search_done_sources;
-        let failed_src = self.cmdk.search_failed_sources;
+        let failed_src = self.cmdk.failed_sources.len();
 
         let status_text = if has_query && total_src > 0 {
             if done_src < total_src {
                 Some(tr_format!(
-                    "正在搜索 {done_src}/{total_src} 个来源…",
-                    "正在搜尋 {done_src}/{total_src} 個來源…",
-                    "Searching {done_src}/{total_src} sources…"
+                    "正在搜索 {done_src}/{total_src} 个插件…",
+                    "正在搜尋 {done_src}/{total_src} 個外掛…",
+                    "Searching {done_src}/{total_src} plugins…"
                 ))
             } else if failed_src > 0 {
                 let ok_src = total_src.saturating_sub(failed_src);
                 Some(tr_format!(
-                    "{ok_src} 个来源已返回 · {failed_src} 个未响应",
-                    "{ok_src} 個來源已回傳 · {failed_src} 個未回應",
-                    "{ok_src} sources responded · {failed_src} failed"
+                    "{ok_src} 个插件已返回 · {failed_src} 个返回错误",
+                    "{ok_src} 個外掛已回傳 · {failed_src} 個回傳錯誤",
+                    "{ok_src} responded · {failed_src} returned errors"
                 ))
             } else {
                 Some(tr_format!(
-                    "{total_src} 个来源已返回",
-                    "{total_src} 個來源已回傳",
-                    "{total_src} sources responded"
+                    "{total_src} 个插件已返回",
+                    "{total_src} 個外掛已回傳",
+                    "{total_src} plugins responded"
                 ))
             }
         } else {
@@ -1206,14 +1215,17 @@ impl PlacesState {
                 })
         });
 
+        let failure_banners =
+            self.render_failed_search_banners(&self.cmdk.failed_sources, true, cx);
+
         if visible_hits.is_empty() {
             let empty_msg = if has_query && total_src > 0 && done_src < total_src {
                 tr!("正在检索匹配的条目…", "正在檢索相符的項目…", "Searching…")
             } else if has_query {
                 tr!(
-                    "未找到匹配的位置或来源条目",
-                    "找不到相符的位置或來源項目",
-                    "No matching places or items found"
+                    "未找到匹配的条目",
+                    "找不到相符的項目",
+                    "No matching items found"
                 )
             } else {
                 tr!(
@@ -1224,13 +1236,22 @@ impl PlacesState {
             };
             let body = div()
                 .min_h(px(150.))
-                .p(px(20.))
+                .p(px(16.))
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(theme::ink_3())
-                .child(empty_msg)
+                .flex_col()
+                .gap(px(10.))
+                .children(failure_banners)
+                .child(
+                    div()
+                        .flex_1()
+                        .py(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(theme::ink_3())
+                        .child(empty_msg),
+                )
                 .into_any_element();
             return (meta_bar, body, None);
         }
@@ -1239,7 +1260,10 @@ impl PlacesState {
             .cmdk
             .focused_hit
             .min(visible_hits.len().saturating_sub(1));
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_hits.len());
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_hits.len() + 1);
+        if let Some(banners) = failure_banners {
+            rows.push(banners.mb(px(6.)).into_any_element());
+        }
         for (idx, hit) in visible_hits.iter().enumerate() {
             rows.push(self.render_cmdk_hit_row(idx, hit, idx == clamped_focus, cx));
         }
@@ -1308,9 +1332,9 @@ impl PlacesState {
                     .clone()
                     .unwrap_or_else(|| self.plugin_display_name(&pin.plugin_id));
                 let sub = tr_format!(
-                    "位置 · 常用 · {sub_base}",
-                    "位置 · 常用 · {sub_base}",
-                    "Places · Pinned · {sub_base}"
+                    "收藏 · {sub_base}",
+                    "常用 · {sub_base}",
+                    "Pinned · {sub_base}"
                 );
                 (
                     render_glyph(&sub_base).into_any_element(),
@@ -1330,16 +1354,12 @@ impl PlacesState {
                     .unwrap_or_else(|| ptitle.clone());
                 let handle = acc.account_handle.as_deref().unwrap_or("");
                 let sub = if handle.is_empty() {
-                    tr_format!(
-                        "位置 · 账户 · {ptitle}",
-                        "位置 · 帳戶 · {ptitle}",
-                        "Places · Account · {ptitle}"
-                    )
+                    tr_format!("账号 · {ptitle}", "帳號 · {ptitle}", "Account · {ptitle}")
                 } else {
                     tr_format!(
-                        "位置 · 账户 · {ptitle} · {handle}",
-                        "位置 · 帳戶 · {ptitle} · {handle}",
-                        "Places · Account · {ptitle} · {handle}"
+                        "账号 · {ptitle} · {handle}",
+                        "帳號 · {ptitle} · {handle}",
+                        "Account · {ptitle} · {handle}"
                     )
                 };
                 (
@@ -1353,9 +1373,9 @@ impl PlacesState {
             CmdKSearchHit::Recent(rec) => {
                 let pname = self.plugin_display_name(&rec.plugin_id);
                 let sub = tr_format!(
-                    "位置 · 最近打开 · {pname}",
-                    "位置 · 最近開啟 · {pname}",
-                    "Places · Recent · {pname}"
+                    "最近打开 · {pname}",
+                    "最近開啟 · {pname}",
+                    "Recent · {pname}"
                 );
                 (
                     render_glyph(&pname).into_any_element(),
@@ -1534,6 +1554,88 @@ impl PlacesState {
                 .hover(|s| s.bg(theme::wash()))
         };
         div().child(styled).into_any_element()
+    }
+
+    pub(super) fn render_failed_search_banners(
+        &self,
+        failures: &[FailedSearchSource],
+        from_cmdk: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        if failures.is_empty() {
+            return None;
+        }
+        let items: Vec<AnyElement> = failures
+            .iter()
+            .enumerate()
+            .map(|(i, fail)| {
+                let pid = fail.plugin_id.clone();
+                let can_login = fail.can_login;
+                div()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(theme::alpha(theme::warn(), 0.38))
+                    .bg(theme::alpha(theme::warn(), 0.08))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::warn())
+                                    .child(fail.plugin_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(17.))
+                                    .text_color(theme::ink_2())
+                                    .child(fail.message.clone()),
+                            ),
+                    )
+                    .child(
+                        Button::new(
+                            SharedString::from(format!(
+                                "search-fail-act-{}-{i}",
+                                if from_cmdk { "cmdk" } else { "ov" }
+                            )),
+                            if can_login {
+                                tr!("登录 / 配置 →", "登入 / 設定 →", "Sign in / Configure →")
+                            } else {
+                                tr!("打开插件页 →", "開啟外掛頁 →", "Open plugin →")
+                            },
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if can_login {
+                                    this.open_plugin_and_start_login(pid.clone(), window, cx);
+                                } else {
+                                    this.close_cmdk(window, cx);
+                                    this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                                    cx.emit(PlacesEvent::SwitchSection(
+                                        super::WorkspaceSection::Places,
+                                    ));
+                                }
+                            },
+                        )),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(div().flex().flex_col().gap(px(6.)).children(items))
     }
 
     pub(super) fn activate_cmdk_hit(

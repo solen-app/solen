@@ -27,7 +27,7 @@ impl Category {
         match self {
             Category::All => tr!("全部", "全部", "All"),
             Category::UrlResolve => tr!("网址解析", "網址解析", "URL parsing"),
-            Category::PlacesStorage => tr!("位置与存储", "位置與儲存", "Places & storage"),
+            Category::PlacesStorage => tr!("存储与网盘", "儲存與網碟", "Storage"),
             Category::ListsSearch => tr!("列表与搜索", "清單與搜尋", "Lists & search"),
         }
     }
@@ -56,7 +56,7 @@ impl Category {
                 }
             },
             Category::PlacesStorage => match provides {
-                Some(p) => p.contributes_places(),
+                Some(p) => p.storage.is_some(),
                 None => {
                     ops.contains(&Op::StorageRoots)
                         || ops.contains(&Op::StorageList)
@@ -89,17 +89,21 @@ pub fn capabilities_summary(provides: Option<&ProvidesSpec>, ops: &[Op]) -> Stri
             push(tr!("影视数据源", "影視資料源", "Video source"));
         }
         if p.storage.is_some() {
-            push(tr!("位置 · 存储源", "位置 · 儲存源", "Places · Storage"));
+            push(tr!(
+                "浏览 · 存储目录",
+                "瀏覽 · 儲存目錄",
+                "Browse · Storage"
+            ));
         }
         if let Some(g) = &p.generic {
             match (!g.lists.is_empty(), g.search.is_some()) {
                 (true, true) => push(tr!(
-                    "位置列表 · ⌘K 搜索",
-                    "位置清單 · ⌘K 搜尋",
-                    "Places lists · ⌘K search"
+                    "浏览列表 · 统一搜索",
+                    "瀏覽清單 · 統一搜尋",
+                    "Browse lists · Search"
                 )),
-                (true, false) => push(tr!("位置 · 通用列表", "位置 · 通用清單", "Places · Lists")),
-                (false, true) => push(tr!("⌘K 统一搜索", "⌘K 統一搜尋", "⌘K search")),
+                (true, false) => push(tr!("浏览 · 通用列表", "瀏覽 · 通用清單", "Browse · Lists")),
+                (false, true) => push(tr!("浏览 · 在线搜索", "瀏覽 · 線上搜尋", "Browse · Search")),
                 (false, false) => push(tr!("通用数据源", "通用資料源", "Generic source")),
             }
         }
@@ -123,9 +127,11 @@ pub fn capabilities_summary(provides: Option<&ProvidesSpec>, ops: &[Op]) -> Stri
                 }
                 Op::Login => push(tr!("账号登录", "帳號登入", "Account sign-in")),
                 Op::Browse | Op::GenericList => push(tr!("分步浏览", "分步瀏覽", "Guided browse")),
-                Op::StorageRoots | Op::StorageList | Op::StorageResolve => {
-                    push(tr!("位置 · 存储源", "位置 · 儲存源", "Places · Storage"))
-                }
+                Op::StorageRoots | Op::StorageList | Op::StorageResolve => push(tr!(
+                    "浏览 · 存储目录",
+                    "瀏覽 · 儲存目錄",
+                    "Browse · Storage"
+                )),
                 Op::Search | Op::GenericSearch => push(tr!("搜索", "搜尋", "Search")),
                 Op::Claim | Op::Options | Op::Logout | Op::Cleanup => {}
             }
@@ -388,7 +394,7 @@ mod tests {
             }),
             ..ProvidesSpec::default()
         };
-        assert!(Category::PlacesStorage.matches(Some(&generic_provides), &[]));
+        assert!(!Category::PlacesStorage.matches(Some(&generic_provides), &[]));
         assert!(Category::ListsSearch.matches(Some(&generic_provides), &[]));
     }
 
@@ -422,7 +428,7 @@ mod tests {
         };
         assert_eq!(
             capabilities_summary(Some(&storage_provides), &[Op::Login]),
-            "位置 · 存储源 · 账号登录"
+            "浏览 · 存储目录 · 账号登录"
         );
         assert_eq!(short_commit("abcdef1234567890"), "abcdef1");
         assert_eq!(short_commit("abc"), "abc");

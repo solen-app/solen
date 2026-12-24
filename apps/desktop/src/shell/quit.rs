@@ -187,10 +187,12 @@ impl Shell {
             }
         };
         self.confirm_bulk = None;
-        self.question = Some(Question {
-            prompt,
-            before: window.focused(cx),
+        let before = window.focused(cx);
+        let keep_plugin = self.stage_waiting_account_plugin(cx);
+        self.places.update(cx, |places, cx| {
+            places.set_browse_visible(false, keep_plugin.as_deref(), window, cx);
         });
+        self.question = Some(Question { prompt, before });
         self.question_focus.focus(window, cx);
         self.tasks.update(cx, |tasks, cx| {
             tasks.ask(asked);
@@ -227,7 +229,16 @@ impl Shell {
             .tasks
             .update(cx, |tasks, cx| answered(tasks, choice, cx))
         {
-            After::Nothing => {}
+            After::Nothing => {
+                if self.overlay.is_none()
+                    && self.question.is_none()
+                    && self.section == super::WorkspaceSection::Places
+                {
+                    self.places.update(cx, |places, cx| {
+                        places.set_browse_visible(true, None, window, cx);
+                    });
+                }
+            }
             After::Close => window.remove_window(),
             After::AskQuit => {
                 let departure = self.tasks.read(cx).departure();
@@ -242,6 +253,8 @@ impl Shell {
     pub(super) fn released(&mut self, cx: &mut gpui_kit::App) {
         self.updates
             .update(cx, |updates, cx| updates.set_window_visible(false, cx));
+        self.places
+            .update(cx, |places, cx| places.release_on_window_close(cx));
         if let Some(prev) = self.stage_login.take() {
             drop(
                 self.tasks

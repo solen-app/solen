@@ -394,7 +394,7 @@ impl Shell {
             )
     }
 
-    /// 顶栏中部功能区分段（`下载 · 影视? · 位置`，0 个契约插件时完全不渲染）。
+    /// 顶栏中部功能区分段（`下载 · 影视? · 浏览`，0 个契约插件时完全不渲染）。
     fn render_modes_switcher(
         &self,
         has_video: bool,
@@ -407,7 +407,7 @@ impl Shell {
             items.push((WorkspaceSection::Video, tr!("影视", "影視", "Video")));
         }
         if has_places {
-            items.push((WorkspaceSection::Places, tr!("位置", "位置", "Places")));
+            items.push((WorkspaceSection::Places, tr!("浏览", "瀏覽", "Browse")));
         }
         let active_sec = (self.overlay.is_none()).then_some(self.section);
 

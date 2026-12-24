@@ -110,6 +110,51 @@ fn v3_manifest_parses_all_five_contracts_and_enforces_compat_bounds() {
     assert_eq!(provides.declared_versions().len(), 5);
     assert_eq!(provides.runtime_declared_versions().len(), 3);
 
+    // 仅声明 generic.search 的插件也出现在「浏览」中，而纯 claims 网址解析插件不单独触发「浏览」
+    let search_only_v3 = r#"{
+        "protocol": 3,
+        "min_solen_version": "0.7.12",
+        "id": "search-only",
+        "name": "Search Only",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["generic.search"],
+        "provides": {
+            "generic": { "version": 1, "search": { "filters": [] } }
+        }
+    }"#;
+    let search_manifest =
+        Manifest::parse_json_for_host(search_only_v3, &HostCompat::current()).unwrap();
+    assert!(
+        search_manifest
+            .provides
+            .as_ref()
+            .unwrap()
+            .contributes_places()
+    );
+
+    let claims_only_v3 = r#"{
+        "protocol": 3,
+        "min_solen_version": "0.7.12",
+        "id": "claims-only",
+        "name": "Claims Only",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["claims.resolve_url"],
+        "provides": {
+            "claims": { "hosts": ["example.org"] }
+        }
+    }"#;
+    let claims_manifest =
+        Manifest::parse_json_for_host(claims_only_v3, &HostCompat::current()).unwrap();
+    assert!(
+        !claims_manifest
+            .provides
+            .as_ref()
+            .unwrap()
+            .contributes_places()
+    );
+
     // min_solen_version < 0.7.12 在协议 3 下必须拒绝
     let low_min = full_v3.replace("0.7.12", "0.7.11");
     assert!(matches!(

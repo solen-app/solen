@@ -85,6 +85,11 @@ pub enum BreadcrumbTarget {
     },
     /// 回到 `generic` 指定 target
     GenericTarget { target: String, history_len: usize },
+    /// 回到单插件专属页的上一次 `generic.search` 搜索结果
+    PluginSearch {
+        query: String,
+        filters: BTreeMap<String, serde_json::Value>,
+    },
 }
 
 /// 可执行键盘回车或上下移动的目标行动作。
@@ -142,6 +147,10 @@ pub enum DatasetBody {
     },
     Generic {
         target: String,
+        /// 若该页面来自 `generic.search`，记录当时的 `(query, filters)` 以支持游标翻页与筛选器更新
+        search_origin: Option<(String, BTreeMap<String, serde_json::Value>)>,
+        /// 若该页面是从单插件 `generic.search` 结果下钻打开的子页，继承源搜索 `(query, filters)` 供首段面包屑安全退回
+        parent_search: Option<(String, BTreeMap<String, serde_json::Value>)>,
         /// 当插件未返回 `page.path` 时由宿主维护的层级面包屑 `(标题, target)`
         history: Vec<(String, String)>,
         page: Box<GenericPage>,
@@ -303,6 +312,8 @@ impl DatasetState {
             is_non_account_paste: false,
             body: DatasetBody::Generic {
                 target,
+                search_origin: None,
+                parent_search: None,
                 history,
                 page: Box::new(page),
                 next_cursor,
@@ -312,6 +323,19 @@ impl DatasetState {
                 last_checked: None,
             },
         }
+    }
+
+    pub fn from_generic_search_page(
+        origin: DatasetOrigin,
+        query: String,
+        filters: BTreeMap<String, serde_json::Value>,
+        page: GenericPage,
+    ) -> Self {
+        let mut ds = Self::from_generic_page(origin, String::new(), Vec::new(), page);
+        if let DatasetBody::Generic { search_origin, .. } = &mut ds.body {
+            *search_origin = Some((query, filters));
+        }
+        ds
     }
 
     pub fn from_download_batch(
@@ -382,7 +406,15 @@ impl DatasetState {
                     icon_kind,
                 })
             }
-            DatasetBody::Generic { target, page, .. } => {
+            DatasetBody::Generic {
+                target,
+                search_origin,
+                page,
+                ..
+            } => {
+                if search_origin.is_some() || target.trim().is_empty() {
+                    return None;
+                }
                 let title = page
                     .header
                     .as_ref()
@@ -446,7 +478,12 @@ impl DatasetState {
                     },
                 ))
             }
-            DatasetBody::Generic { target, page, .. } => {
+            DatasetBody::Generic {
+                target,
+                search_origin,
+                page,
+                ..
+            } => {
                 let downloadable_count: usize = page
                     .sections
                     .iter()
@@ -464,14 +501,21 @@ impl DatasetState {
                     "Download all · {downloadable_count}{}",
                     if page.next_cursor.is_some() { "+" } else { "" }
                 );
-                Some((
-                    label,
+                let src = if let Some((q, filters)) = search_origin {
+                    BulkDownloadSource::GenericSearch {
+                        plugin_id: self.plugin_id.clone(),
+                        account_id: self.account_id.clone(),
+                        q: q.clone(),
+                        filters: filters.clone(),
+                    }
+                } else {
                     BulkDownloadSource::GenericTarget {
                         plugin_id: self.plugin_id.clone(),
                         account_id: self.account_id.clone(),
                         target: target.clone(),
-                    },
-                ))
+                    }
+                };
+                Some((label, src))
             }
             _ => None,
         }
@@ -1045,26 +1089,36 @@ impl PlacesState {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .when(is_auth, |row| {
+                                .when(is_auth || self.plugin_supports_login(&pid, cx), |row| {
                                     let pid_login = pid.clone();
                                     row.child(
                                         Button::new(
                                             SharedString::from(format!(
                                                 "dataset-err-login-{host:?}"
                                             )),
-                                            tr!(
-                                                "去插件管理登录 →",
-                                                "去外掛管理登入 →",
-                                                "Sign in in Plugins →"
-                                            ),
-                                            Kind::Primary,
+                                            if host == DatasetHost::CmdKPreview {
+                                                tr!(
+                                                    "在浏览中登录 →",
+                                                    "在瀏覽中登入 →",
+                                                    "Sign in in Browse →"
+                                                )
+                                            } else {
+                                                tr!("登录账号", "登入帳號", "Sign in")
+                                            },
+                                            if is_auth {
+                                                Kind::Primary
+                                            } else {
+                                                Kind::Secondary
+                                            },
                                         )
                                         .size(Size::Small)
                                         .on_click(
-                                            cx.listener(move |_, _, _, cx| {
-                                                cx.emit(super::PlacesEvent::OpenPluginDetail {
-                                                    plugin_id: pid_login.clone(),
-                                                });
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_plugin_and_start_login(
+                                                    pid_login.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         ),
                                     )

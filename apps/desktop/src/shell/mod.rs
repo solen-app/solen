@@ -722,6 +722,9 @@ impl Shell {
                         | solen_app::PasteResolution::DownloadBatch { .. }
                         | solen_app::PasteResolution::Ambiguous { .. }),
                     )) => {
+                        if this.question.is_some() {
+                            return;
+                        }
                         this.clear_matching_clipboard_and_paste_bar(&text, background, window, cx);
                         this.close_overlay(window, cx);
                         this.places.update(cx, |places, cx| {
@@ -786,8 +789,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_overlay(window, cx);
-        self.section = WorkspaceSection::Download;
+        self.switch_workspace_section(WorkspaceSection::Download, window, cx);
         let (folder, categorize) = {
             let tasks = self.tasks.read(cx);
             (tasks.folder().clone(), tasks.settings().categorize)
@@ -1870,6 +1872,10 @@ impl Shell {
             return;
         };
         self.cleanup_closing_overlay(&open, window, cx);
+        let browse_now = self.question.is_none() && self.section == WorkspaceSection::Places;
+        self.places.update(cx, |places, cx| {
+            places.set_browse_visible(browse_now, None, window, cx);
+        });
         match &open.before {
             Some(before) => before.focus(window, cx),
             None => self.focus.focus(window, cx),
@@ -1936,6 +1942,10 @@ impl Shell {
             before,
             _subscription: subscription,
         });
+        let keep_plugin = self.stage_waiting_account_plugin(cx);
+        self.places.update(cx, |places, cx| {
+            places.set_browse_visible(false, keep_plugin.as_deref(), window, cx);
+        });
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -1988,6 +1998,7 @@ impl Shell {
                     this.close_overlay(window, cx);
                     this.section = WorkspaceSection::Places;
                     this.places.update(cx, |places, cx| {
+                        places.set_browse_visible(true, None, window, cx);
                         places.open_plugin_in_places(pid, aid, window, cx);
                     });
                     cx.notify();
@@ -1999,8 +2010,25 @@ impl Shell {
             before,
             _subscription: subscription,
         });
+        let keep_plugin = self.stage_waiting_account_plugin(cx);
+        self.places.update(cx, |places, cx| {
+            places.set_browse_visible(false, keep_plugin.as_deref(), window, cx);
+        });
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn stage_waiting_account_plugin(&self, cx: &gpui_kit::App) -> Option<String> {
+        let tasks = self.tasks.read(cx);
+        self.selected_row(tasks, cx).and_then(|row| {
+            if !row.idle() {
+                return None;
+            }
+            match stage::offer(row) {
+                Some(Offer::AccountRequired(offer)) => Some(offer.plugin.clone()),
+                _ => None,
+            }
+        })
     }
 
     /// 打开插件页并选中插件 `id`（`settings` 为 true 时聚焦到它的设置区）。
@@ -2104,11 +2132,16 @@ impl Shell {
         self.more = None;
         self.play_menu = None;
         self.section = target;
-        if target == WorkspaceSection::Places {
-            self.places.update(cx, |places, cx| {
-                places.ensure_initial_place_loaded(window, cx)
-            });
-        }
+        let browse_now = target == WorkspaceSection::Places;
+        let keep_plugin = (!browse_now)
+            .then(|| self.stage_waiting_account_plugin(cx))
+            .flatten();
+        self.places.update(cx, |places, cx| {
+            places.set_browse_visible(browse_now, keep_plugin.as_deref(), window, cx);
+            if browse_now {
+                places.ensure_initial_place_loaded(window, cx);
+            }
+        });
         cx.notify();
     }
 
@@ -2186,17 +2219,21 @@ impl Shell {
         if let Some(sec_raw) = action.section.as_deref() {
             let target = match sec_raw {
                 "download" => WorkspaceSection::Download,
-                "places" => WorkspaceSection::Places,
+                "browse" | "places" => WorkspaceSection::Places,
                 other => return Err(format!("未知的 section: {other}")),
             };
             self.switch_workspace_section(target, window, cx);
-            if target == WorkspaceSection::Places
-                && let Some(pid) = action.plugin_id.clone()
-            {
-                let aid = action.account_id.clone();
-                self.places.update(cx, |places, cx| {
-                    places.open_plugin_in_places(pid, aid, window, cx);
-                });
+            if target == WorkspaceSection::Places {
+                if let Some(pid) = action.plugin_id.clone() {
+                    let aid = action.account_id.clone();
+                    self.places.update(cx, |places, cx| {
+                        places.open_plugin_in_places(pid, aid, window, cx);
+                    });
+                } else {
+                    self.places.update(cx, |places, cx| {
+                        places.return_to_browse_overview(window, cx);
+                    });
+                }
             }
         }
         if let Some(plugins_open) = action.plugins_open {
@@ -2294,6 +2331,10 @@ impl Render for Shell {
             || (self.section == WorkspaceSection::Video && !caps.has_video)
         {
             self.section = WorkspaceSection::Download;
+            let keep_plugin = self.stage_waiting_account_plugin(cx);
+            self.places.update(cx, |places, cx| {
+                places.set_browse_visible(false, keep_plugin.as_deref(), window, cx);
+            });
         }
         let in_download_section = self.section == WorkspaceSection::Download;
         let done_names: BTreeSet<String> = self
@@ -2388,7 +2429,7 @@ impl Render for Shell {
         } else if !in_download_section {
             self.places
                 .update(cx, |places, cx| {
-                    places.render_places_workspace(single, &done_names, cx)
+                    places.render_places_workspace(width, single, &done_names, cx)
                 })
                 .into_any_element()
         } else if standby {
