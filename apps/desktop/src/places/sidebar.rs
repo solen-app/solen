@@ -477,26 +477,34 @@ impl PlacesState {
             );
         }
 
+        // 滚动组件会把原元素包在相对定位的容器内，绝对坐标必须设置在滚动区外。
         div()
-            .id("browse-scope-menu")
+            .id("browse-scope-menu-panel")
             .occlude()
             .absolute()
             .top(px(52.))
             .left_0()
             .w(px(330.))
-            .max_h(px(360.))
-            .p(px(6.))
             .rounded(px(CONTAINER_RADIUS))
             .border_1()
             .border_color(theme::outline())
             .bg(theme::bg())
-            .flex()
-            .flex_col()
-            .gap(px(2.))
+            .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .children(items)
-            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .w_full()
+                    .h_auto()
+                    .max_h(px(360.))
+                    .p(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(items)
+                    .overflow_y_scrollbar()
+                    .id("browse-scope-menu"),
+            )
             .into_any_element()
     }
 
@@ -1328,9 +1336,11 @@ impl PlacesState {
             cx,
         );
 
+        let pad_x = if single { 18. } else { 26. };
+
         let switcher_dropdown = self
             .plugin_switcher_open
-            .then(|| self.render_plugin_switcher_dropdown(plugin_id, &all_plugins, cx));
+            .then(|| self.render_plugin_switcher_dropdown(plugin_id, &all_plugins, pad_x, cx));
 
         let account_dropdown = self.account_menu_open.then(|| {
             self.render_plugin_account_dropdown(
@@ -1341,11 +1351,10 @@ impl PlacesState {
                     accounts: &accounts,
                     current_acc_id: current_acc_id.as_deref(),
                 },
+                pad_x,
                 cx,
             )
         });
-
-        let pad_x = if single { 18. } else { 26. };
 
         // 2. 若正在原地登录 / 连接服务器，居中展示内嵌表单卡片
         if let Some(login_card) = self.render_inline_login_card(plugin_id, cx) {
@@ -1610,6 +1619,7 @@ impl PlacesState {
         &self,
         current_plugin_id: &str,
         all_plugins: &[PluginInfo],
+        pad_x: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
         let items: Vec<AnyElement> = all_plugins
@@ -1671,32 +1681,41 @@ impl PlacesState {
             })
             .collect();
 
+        // 滚动组件会把原元素包在相对定位的容器内，绝对坐标必须设置在滚动区外。
         div()
-            .id("plugin-page-switcher-menu")
+            .id("plugin-page-switcher-panel")
             .occlude()
             .absolute()
-            .top(px(54.))
-            .left(px(110.))
+            .top(px(52.))
+            .left(px(pad_x + 92.))
             .w(px(280.))
-            .max_h(px(340.))
-            .p(px(6.))
             .rounded(px(CONTAINER_RADIUS))
             .border_1()
             .border_color(theme::outline())
             .bg(theme::bg())
-            .flex()
-            .flex_col()
-            .gap(px(2.))
+            .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .children(items)
-            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .w_full()
+                    .h_auto()
+                    .max_h(px(340.))
+                    .p(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(items)
+                    .overflow_y_scrollbar()
+                    .id("plugin-page-switcher-menu"),
+            )
             .into_any_element()
     }
 
     fn render_plugin_account_dropdown(
         &self,
         ctx: PluginAccountDropdownCtx<'_>,
+        pad_x: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -1829,26 +1848,34 @@ impl PlacesState {
                 .into_any_element(),
         );
 
+        // 滚动组件会把原元素包在相对定位的容器内，绝对坐标必须设置在滚动区外。
         div()
-            .id("plugin-page-account-menu")
+            .id("plugin-page-account-panel")
             .occlude()
             .absolute()
-            .top(px(54.))
-            .right(px(26.))
+            .top(px(52.))
+            .right(px(pad_x))
             .w(px(250.))
-            .max_h(px(320.))
-            .p(px(6.))
             .rounded(px(CONTAINER_RADIUS))
             .border_1()
             .border_color(theme::outline())
             .bg(theme::bg())
-            .flex()
-            .flex_col()
-            .gap(px(2.))
+            .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .children(rows)
-            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .w_full()
+                    .h_auto()
+                    .max_h(px(320.))
+                    .p(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(rows)
+                    .overflow_y_scrollbar()
+                    .id("plugin-page-account-menu"),
+            )
             .into_any_element()
     }
 
