@@ -3946,14 +3946,15 @@ impl Shared {
         }
     }
 
-    /// 合并任务的持久化请求头、私密窗口的仅内存敏感头以及与 `target_url` 匹配的扩展授权普通窗口 Cookie（仅内存，不落盘）。
-    pub(super) fn effective_headers(
+    /// 仅按目标 `target_url` 精准融合本任务内存中已授权的扩展 Cookie（严格校验站点、协议、域名与路径），
+    /// 绝不读取私密窗口的 `ephemeral_headers`，用于探测尚未定稿或跨源候选流时防止私密敏感头外泄。
+    pub(super) fn with_extension_cookies_for_url(
         &self,
         id: TaskId,
         target_url: &Url,
         base: &[(String, String)],
     ) -> Vec<(String, String)> {
-        let mut merged = self.persistent_base_headers(id, base);
+        let mut merged = base.to_vec();
         let ext_header = lock(&self.extension_cookies).get(&id).map(|ext| {
             crate::browser::filter_extension_cookies_for_url(
                 &ext.site,
@@ -3972,6 +3973,17 @@ impl Shared {
             );
         }
         merged
+    }
+
+    /// 合并任务的持久化请求头、私密窗口的仅内存敏感头以及与 `target_url` 匹配的扩展授权普通窗口 Cookie（仅内存，不落盘）。
+    pub(super) fn effective_headers(
+        &self,
+        id: TaskId,
+        target_url: &Url,
+        base: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let persistent = self.persistent_base_headers(id, base);
+        self.with_extension_cookies_for_url(id, target_url, &persistent)
     }
 
     /// 构造传给沙盒内插件标准输入的结构化 Cookie 列表：仅融合与 `url` 站点、协议、子域与路径匹配的扩展授权 Cookie。
@@ -6895,7 +6907,7 @@ impl Shared {
                 {
                     redirect_headers.clone()
                 } else {
-                    self.effective_headers(id, &url, &redirect_headers)
+                    self.with_extension_cookies_for_url(id, &url, &redirect_headers)
                 };
                 let mut source = Source::new(url.clone());
                 source.preference = crate::preference::probe_preference(&settings);

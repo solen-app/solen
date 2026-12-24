@@ -3622,7 +3622,7 @@ impl Shared {
             {
                 headers.clone()
             } else {
-                self.effective_headers(task_id, &url, &headers)
+                self.with_extension_cookies_for_url(task_id, &url, &headers)
             };
             let mut source = Source::new(url.clone());
             source.preference = crate::preference::probe_preference(settings);
