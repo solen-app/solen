@@ -26,6 +26,13 @@ impl Shell {
     ) -> Div {
         let tasks = self.tasks.read(cx);
         let has_tasks = !tasks.rows().is_empty() || !tasks.batches().is_empty();
+        let caps = self.places.read(cx).capabilities();
+        let show_cmdk_bar = caps.show_section_switcher || caps.has_search;
+        let cmdk_shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -36,6 +43,58 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
+            .when(show_cmdk_bar && has_tasks, |col| {
+                col.child(
+                    div()
+                        .id("column-open-cmdk")
+                        .flex_none()
+                        .h(px(36.))
+                        .px(px(11.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(theme::outline())
+                        .bg(theme::sunken())
+                        .hover(|s| {
+                            s.border_color(theme::alpha(theme::accent(), 0.48))
+                                .bg(theme::wash())
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .cursor_pointer()
+                        .key_context(widgets::CONTROL_CONTEXT)
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_cmdk_palette(None, window, cx);
+                        }))
+                        .on_key_down(cx.listener(|this, event, window, cx| {
+                            if widgets::is_keyboard_activate(event) {
+                                cx.stop_propagation();
+                                this.open_cmdk_palette(None, window, cx);
+                            }
+                        }))
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(px(14.))
+                                .text_color(theme::ink_3()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(theme::ink_3())
+                                .child(tr!(
+                                    "粘贴链接，或搜索位置与来源",
+                                    "貼上連結，或搜尋位置與來源",
+                                    "Paste a URL, or search places & sources"
+                                )),
+                        )
+                        .child(widgets::kbd(cmdk_shortcut)),
+                )
+            })
             .when(has_tasks, |col| {
                 col.child(self.render_tools(single, window, cx))
             })

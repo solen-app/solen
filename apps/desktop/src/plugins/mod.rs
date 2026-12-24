@@ -43,6 +43,10 @@ const COLUMN_GAP: f32 = 28.;
 pub enum PluginsEvent {
     Dismissed,
     BrowseFinished(BrowseOutcome),
+    OpenInPlaces {
+        plugin_id: String,
+        account_id: Option<String>,
+    },
 }
 
 /// 详情右栏正在进行的插件交互会话（`L2` 登录或 `L3` 浏览）。
@@ -356,6 +360,63 @@ impl PluginsView {
         self.focus_settings_for = target.settings.then(|| target.id.clone());
         self.single_viewing = true;
         self.pick_selected(target.id, None, window, cx);
+    }
+
+    /// 从「位置」左栏的「添加」或「管理」联动进入插件管理：
+    /// 自动筛选到「位置与存储」分类，并优先定位可添加账号或已安装的位置插件。
+    pub fn focus_places_plugins(
+        &mut self,
+        add_account_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.category = Category::PlacesStorage;
+        self.focus_settings_for = None;
+        let place_installed: Vec<&PluginInfo> = self
+            .installed
+            .iter()
+            .filter(|info| Category::PlacesStorage.matches(info.provides.as_ref(), &info.ops))
+            .collect();
+        if add_account_mode {
+            let candidate = place_installed
+                .iter()
+                .find(|info| {
+                    info.ops.contains(&solen_app::plugin::Op::Login) && info.accounts.is_empty()
+                })
+                .or_else(|| {
+                    place_installed
+                        .iter()
+                        .find(|info| info.ops.contains(&solen_app::plugin::Op::Login))
+                })
+                .copied();
+            if let Some(info) = candidate {
+                let target_id = info.id.clone();
+                self.tab = ViewTab::Installed;
+                self.single_viewing = true;
+                self.pick_selected(target_id, None, window, cx);
+                return;
+            }
+            self.tab = ViewTab::Repo;
+            self.single_viewing = false;
+            if let Some(first) = self.first_visible(cx) {
+                self.pick_selected(first.id, first.repository, window, cx);
+            } else {
+                cx.notify();
+            }
+        } else if let Some(first_installed) = place_installed.first() {
+            let target_id = first_installed.id.clone();
+            self.tab = ViewTab::Installed;
+            self.single_viewing = false;
+            self.pick_selected(target_id, None, window, cx);
+        } else {
+            self.tab = ViewTab::Repo;
+            self.single_viewing = false;
+            if let Some(first) = self.first_visible(cx) {
+                self.pick_selected(first.id, first.repository, window, cx);
+            } else {
+                cx.notify();
+            }
+        }
     }
 
     /// 直接定位到已安装插件并启动其浏览流（供首页新建舞台的插件快捷入口直达）。
@@ -774,20 +835,24 @@ impl PluginsView {
     }
 
     fn matches_category(&self, item: &PluginItem<'_>) -> bool {
+        let default_rel = item
+            .listing
+            .and_then(|listing| listing.default_release(&self.host_compat).ok());
+        let provides = item
+            .installed
+            .and_then(|info| info.provides.as_ref())
+            .or_else(|| default_rel.and_then(|rel| rel.provides.as_ref()));
         let ops = item
             .installed
             .filter(|info| !info.ops.is_empty())
             .map(|info| info.ops.as_slice())
             .or_else(|| {
                 item.listing.map(|listing| {
-                    listing
-                        .default_release(&self.host_compat)
-                        .ok()
-                        .map_or(listing.ops.as_slice(), |rel| rel.ops.as_slice())
+                    default_rel.map_or(listing.ops.as_slice(), |rel| rel.ops.as_slice())
                 })
             })
             .unwrap_or(&[]);
-        self.category.matches(ops)
+        self.category.matches(provides, ops)
     }
 
     fn first_visible(&self, cx: &gpui_kit::App) -> Option<SelectedPlugin> {

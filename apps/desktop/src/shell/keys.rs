@@ -5,6 +5,7 @@ use gpui_kit::{App, Context, KeyBinding, Window, actions};
 use solen_app::Action;
 
 use super::Shell;
+use crate::places::WorkspaceSection;
 use crate::stage::{Act, Choosing, Options, Pick, Rank};
 
 actions!(
@@ -14,6 +15,10 @@ actions!(
         CopyLink,
         NewTask,
         OpenSettings,
+        OpenCommandPalette,
+        CmdKConfirm,
+        CmdKNextScope,
+        CmdKPrevScope,
         FocusSearch,
         SelectAll,
         Dismiss,
@@ -27,51 +32,132 @@ actions!(
 /// 主窗口的键盘上下文：一直有的、能对选中的任务操作时另有的；问要不要退出时只有 [`LEAVING`]。
 pub(super) const SHELL: &str = "Shell";
 pub(super) const SHELL_AND_TASKS: &str = "Shell Tasks";
+pub(super) const SHELL_AND_PLACES: &str = "Shell Places";
+pub(super) const SHELL_AND_CMDK: &str = "Shell CmdK";
+pub(super) const CMDK: &str = "CmdK";
 pub(super) const LEAVING: &str = "Leaving";
 /// 能对选中的任务操作，且焦点不在输入框、任务代理面板或可激活按钮/选项控件上。
 const TASKS: &str = "Tasks && !Input && !TaskProxy && !Control";
+/// 在「位置」功能区内且焦点不在输入框或按钮上。
+const PLACES: &str = "Places && !Input && !Control";
 /// 退出或批量确认弹窗的回车默认操作：焦点落在具体按钮上时让按钮自己响应 `Enter`。
 const LEAVING_DEFAULT: &str = "Leaving && !Control";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 13] {
-    let (paste, copy, new_task, settings, find, select_all) = if cfg!(target_os = "macos") {
-        ("cmd-v", "cmd-c", "cmd-n", "cmd-,", "cmd-f", "cmd-a")
-    } else {
-        ("ctrl-v", "ctrl-c", "ctrl-n", "ctrl-,", "ctrl-f", "ctrl-a")
-    };
+pub fn key_bindings() -> [KeyBinding; 25] {
+    let (paste, copy, new_task, settings, find, select_all, cmd_k, cmd_enter) =
+        if cfg!(target_os = "macos") {
+            (
+                "cmd-v",
+                "cmd-c",
+                "cmd-n",
+                "cmd-,",
+                "cmd-f",
+                "cmd-a",
+                "cmd-k",
+                "cmd-enter",
+            )
+        } else {
+            (
+                "ctrl-v",
+                "ctrl-c",
+                "ctrl-n",
+                "ctrl-,",
+                "ctrl-f",
+                "ctrl-a",
+                "ctrl-k",
+                "ctrl-enter",
+            )
+        };
     [
         KeyBinding::new(paste, PasteLink, Some(SHELL)),
         KeyBinding::new(copy, CopyLink, Some(TASKS)),
         KeyBinding::new(new_task, NewTask, Some(SHELL)),
         KeyBinding::new(settings, OpenSettings, Some(SHELL)),
+        KeyBinding::new(cmd_k, OpenCommandPalette, Some(SHELL)),
+        KeyBinding::new(cmd_k, OpenCommandPalette, Some(CMDK)),
         KeyBinding::new(find, FocusSearch, Some(SHELL)),
         KeyBinding::new(select_all, SelectAll, Some(TASKS)),
+        KeyBinding::new(select_all, SelectAll, Some(PLACES)),
+        KeyBinding::new("escape", Dismiss, Some(CMDK)),
         KeyBinding::new("escape", Dismiss, Some(SHELL)),
         KeyBinding::new("escape", Dismiss, Some(LEAVING)),
+        KeyBinding::new("tab", CmdKNextScope, Some(CMDK)),
+        KeyBinding::new("shift-tab", CmdKPrevScope, Some(CMDK)),
+        KeyBinding::new(cmd_enter, CmdKConfirm, Some(CMDK)),
         KeyBinding::new("enter", Primary, Some(LEAVING_DEFAULT)),
         KeyBinding::new("enter", Primary, Some(TASKS)),
+        KeyBinding::new("enter", Primary, Some(PLACES)),
+        KeyBinding::new("up", Previous, Some(CMDK)),
+        KeyBinding::new("down", Next, Some(CMDK)),
         KeyBinding::new("up", Previous, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),
+        KeyBinding::new("up", Previous, Some(PLACES)),
+        KeyBinding::new("down", Next, Some(PLACES)),
         KeyBinding::new("space", TogglePause, Some(TASKS)),
     ]
 }
 
 impl Shell {
     /// 此刻的键盘上下文。
-    pub(super) fn key_context(&self) -> &'static str {
+    pub(super) fn key_context(&self, cx: &App) -> &'static str {
         if self.question.is_some() || self.confirm_bulk.is_some() {
             LEAVING
+        } else if self.places.read(cx).is_cmdk_open() {
+            SHELL_AND_CMDK
         } else if self.overlay.is_some()
             || self.popover.is_some()
             || self.editing_headers.is_some()
             || self.task_proxy.is_some()
             || self.has_open_batch_popup()
+            || self.places.read(cx).has_bulk_modal()
         {
             SHELL
+        } else if self.section == WorkspaceSection::Places {
+            SHELL_AND_PLACES
         } else {
             SHELL_AND_TASKS
         }
+    }
+
+    pub(super) fn open_command_palette_key(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_cmdk_palette(window, cx);
+    }
+
+    pub(super) fn cmdk_confirm_key(
+        &mut self,
+        _: &CmdKConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.places.update(cx, |places, cx| {
+            places.confirm_cmdk_primary(true, window, cx)
+        });
+    }
+
+    pub(super) fn cmdk_next_scope_key(
+        &mut self,
+        _: &CmdKNextScope,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.places
+            .update(cx, |places, cx| places.cycle_cmdk_scope(true, cx));
+    }
+
+    pub(super) fn cmdk_prev_scope_key(
+        &mut self,
+        _: &CmdKPrevScope,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.places
+            .update(cx, |places, cx| places.cycle_cmdk_scope(false, cx));
     }
 
     pub(super) fn copy_link_key(&mut self, _: &CopyLink, _: &mut Window, cx: &mut Context<Self>) {
@@ -137,6 +223,12 @@ impl Shell {
         if self.question.is_some() || self.overlay.is_some() || self.popover.is_some() {
             return;
         }
+        if self.section == WorkspaceSection::Places || self.places.read(cx).is_cmdk_open() {
+            self.places.update(cx, |places, cx| {
+                places.select_all_key(cx);
+            });
+            return;
+        }
         if self.stage_focus.is_focused(window) && self.batch_select_all(cx) {
             return;
         }
@@ -147,12 +239,16 @@ impl Shell {
         cx.notify();
     }
 
-    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多 / 批次二级面板）→ 盖着的面板 → 舞台内插件登录会话 → 取消多选 → 编辑请求头 → 返回父批次 → 单栏回列表 → 清搜索。
+    /// Esc 按 2.12 优先级：退出询问 → 位置整体下载确认框 / ⌘K 浮层 → 弹出层（popover / 更多 / 批次二级面板）→ 盖着的面板 → 位置多选与过滤 → 舞台内插件登录会话 → 取消多选 → 编辑请求头 → 返回父批次 → 单栏回列表 → 清搜索。
     pub(super) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             self.cancel_leaving(window, cx);
         } else if self.confirm_bulk.take().is_some() {
             self.focus.focus(window, cx);
+        } else if self.places.read(cx).has_bulk_modal() || self.places.read(cx).is_cmdk_open() {
+            let sec = self.section;
+            self.places
+                .update(cx, |places, cx| places.dismiss_top_layer(sec, window, cx));
         } else if self.popover.take().is_some()
             || self.more.take().is_some()
             || self.play_menu.take().is_some()
@@ -160,6 +256,10 @@ impl Shell {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);
+        } else if self.section == WorkspaceSection::Places {
+            self.places.update(cx, |places, cx| {
+                places.dismiss_top_layer(WorkspaceSection::Places, window, cx);
+            });
         } else if self.dismiss_batch_layer(window, cx) {
             return;
         } else if self.stage_login.is_some() {
@@ -216,8 +316,15 @@ impl Shell {
         self.step(true, window, cx);
     }
 
-    /// 焦点在舞台上、有几档或几条流可选（或处于批量预览表）时换一项，否则换选中的任务/批次。
+    /// 焦点在舞台上、有几档或几条流可选（或处于批量预览表、`⌘K`、位置功能区）时换一项，否则换选中的任务/批次。
     fn step(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.places.read(cx).is_cmdk_open()
+            || (self.overlay.is_none() && self.section == WorkspaceSection::Places)
+        {
+            self.places
+                .update(cx, |places, cx| places.step_focus_key(down, cx));
+            return;
+        }
         if self.stage_focus.is_focused(window) && self.batch_step_focus(down, cx) {
             return;
         }
@@ -261,6 +368,13 @@ impl Shell {
         if self.confirm_bulk.take().is_some() {
             self.focus.focus(window, cx);
             return cx.notify();
+        }
+        if self.places.read(cx).is_cmdk_open()
+            || (self.overlay.is_none() && self.section == WorkspaceSection::Places)
+        {
+            self.places
+                .update(cx, |places, cx| places.primary_key(false, window, cx));
+            return;
         }
         if self.list.read(cx).is_multi() {
             return;

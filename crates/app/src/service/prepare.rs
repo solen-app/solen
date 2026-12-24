@@ -270,6 +270,8 @@ pub(super) enum Entry {
     Browser(Vec<BrowserVideo>),
     FindPlugin,
     Authorized(String),
+    /// 粘贴浮层在多插件重叠认领中由用户显式选定的候选插件
+    PreferredPlugin(String),
     Headers,
     Return(Box<Asked>),
     /// 先装或重装这个插件，再从头
@@ -1154,6 +1156,38 @@ impl Shared {
         .await
     }
 
+    pub(super) async fn add_with_paste_choice(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        auto_categorize: bool,
+        preferred_plugin: Option<String>,
+    ) -> Result<Task, Error> {
+        let entry = match preferred_plugin {
+            Some(plugin_id) => Entry::PreferredPlugin(plugin_id),
+            None => Entry::Unclaimed,
+        };
+        self.add_starting(
+            intake,
+            created_at,
+            AddMeta {
+                expires_at: None,
+                auto_categorize,
+                source_page: None,
+                source_browser: None,
+                suggested_filename: None,
+                incognito: false,
+                proxy: Default::default(),
+                speed_limit: None,
+                start_paused: false,
+                plugin_account: None,
+                redownload_preset: None,
+            },
+            entry,
+        )
+        .await
+    }
+
     pub(super) async fn add_from_browser(
         self: &Arc<Self>,
         submission: crate::BrowserSubmission,
@@ -1654,7 +1688,10 @@ impl Shared {
         }
         let step = match &entry {
             Entry::Browser(_) | Entry::Return(_) => Step::Probing,
-            Entry::FindPlugin | Entry::Authorized(_) | Entry::Headers => Step::Identifying,
+            Entry::FindPlugin
+            | Entry::Authorized(_)
+            | Entry::PreferredPlugin(_)
+            | Entry::Headers => Step::Identifying,
             Entry::Fresh if intake::torrent_source(&task.spec.url) => {
                 Step::Metadata(MetadataProgress::default())
             }
@@ -2336,6 +2373,20 @@ impl Shared {
                         FailureKind::Plugin,
                         "授权的插件已无法解析此网页",
                     )),
+                }
+            }
+            Entry::PreferredPlugin(plugin) => {
+                let (task, folder, settings) = self.unsettled(flow)?;
+                if self
+                    .plugin_claims_url_for_paste(&plugin, &task.spec.url, &flow.cancel)
+                    .await
+                {
+                    self.resolve(flow, &task, folder, &settings, plugin).await
+                } else {
+                    Err(Stop::failed(
+                        FailureKind::Plugin,
+                        "所选插件未认领此网址或已被停用",
+                    ))
                 }
             }
             Entry::Headers => unreachable!("更换请求头后从头准备"),

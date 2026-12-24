@@ -4,11 +4,12 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, canvas, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, canvas, div, px,
 };
 
 use super::Shell;
+use crate::places::WorkspaceSection;
 use crate::tasks::Tasks;
 use crate::ui::TITLE_HEIGHT;
 use crate::widgets::{self, ring};
@@ -42,7 +43,13 @@ impl Shell {
             tr_format!("限 {rate}", "限 {rate}", "Cap {rate}")
         });
         let open = matches!(self.popover, Some(super::Popover::GlobalSpeed));
-        // 顶栏实时流量胶囊：将进行中计数、实时总速、限速微标与队列控制合为单一高辨识入口
+        let in_download_view = self.overlay.is_none() && self.section == WorkspaceSection::Download;
+        let caps = self.places.read(cx).capabilities();
+        let show_switcher = caps.show_section_switcher;
+        let show_cmdk_btn = caps.show_section_switcher || caps.has_search;
+        let cmdk_open = self.places.read(cx).is_cmdk_open();
+
+        // 顶栏实时流量胶囊：在非「下载」功能区或打开覆层时点击一键直回「下载」；已在「下载」时切换限速与并发面板
         let download_settings = div()
             .id("global-speed-btn")
             .occlude()
@@ -77,13 +84,21 @@ impl Shell {
                     .border_color(theme::alpha(theme::accent(), 0.45))
                     .text_color(theme::ink())
             })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_global_speed_popover(window, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !in_download_view {
+                    this.switch_workspace_section(WorkspaceSection::Download, window, cx);
+                } else {
+                    this.toggle_global_speed_popover(window, cx);
+                }
             }))
-            .on_key_down(cx.listener(|this, event, window, cx| {
+            .on_key_down(cx.listener(move |this, event, window, cx| {
                 if widgets::is_keyboard_activate(event) {
                     cx.stop_propagation();
-                    this.toggle_global_speed_popover(window, cx);
+                    if !in_download_view {
+                        this.switch_workspace_section(WorkspaceSection::Download, window, cx);
+                    } else {
+                        this.toggle_global_speed_popover(window, cx);
+                    }
                 }
             }))
             .when(active && !single, |pill| {
@@ -260,7 +275,12 @@ impl Shell {
         let space = space.filter(|(_, warn)| *warn || !single);
         // TitleBar 把放子元素的整条标成拖动区。Windows 上鼠标下的命中列表里有拖动区时，系统把按下当成拖标题栏，点击
         // 到不了元素；能点的元素都要 occlude，把拖动区挡在命中列表外
+        let modes_pill =
+            show_switcher.then(|| self.render_modes_switcher(caps.has_video, caps.has_places, cx));
+        let cmdk_button = show_cmdk_btn.then(|| self.cmdk_button(cmdk_open, cx));
+
         TitleBar::new()
+            .relative()
             .h(px(TITLE_HEIGHT))
             // 透明：窗口的背景铺到顶
             .bg(gpui_kit::transparent_black())
@@ -284,11 +304,13 @@ impl Shell {
                     .focus_visible(widgets::focus_ring_style)
                     .hover(|s| s.bg(theme::wash()))
                     .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_workspace_section(WorkspaceSection::Download, window, cx);
                         this.show_home_stage(false, window, cx);
                     }))
                     .on_key_down(cx.listener(|this, event, window, cx| {
                         if widgets::is_keyboard_activate(event) {
                             cx.stop_propagation();
+                            this.switch_workspace_section(WorkspaceSection::Download, window, cx);
                             this.show_home_stage(false, window, cx);
                         }
                     }))
@@ -312,18 +334,42 @@ impl Shell {
                             .child("Solen"),
                     ),
             )
+            .when_some(modes_pill.filter(|_| single), |bar, pill| bar.child(pill))
+            .when_some(
+                (!single)
+                    .then(|| {
+                        show_switcher.then(|| {
+                            self.render_modes_switcher(caps.has_video, caps.has_places, cx)
+                        })
+                    })
+                    .flatten(),
+                |bar, pill| {
+                    bar.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(pill),
+                    )
+                },
+            )
             .child(
                 div()
                     .pr(px(STATUS_MARGIN))
                     .flex()
                     .items_center()
-                    .gap(px(16.))
+                    .gap(px(14.))
                     .children(update_chip)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(px(10.))
                             .text_size(px(12.5))
                             .text_color(theme::ink_3())
                             .child(download_settings)
@@ -333,7 +379,8 @@ impl Shell {
                                     .truncate()
                                     .when(warn, |s| s.text_color(theme::warn()))
                                     .child(text)
-                            })),
+                            }))
+                            .children(cmdk_button),
                     )
                     .child(div().w(px(1.)).h(px(14.)).bg(theme::rule()))
                     .child(
@@ -345,6 +392,126 @@ impl Shell {
                             .child(self.settings_button(cx)),
                     ),
             )
+    }
+
+    /// 顶栏中部功能区分段（`下载 · 影视? · 位置`，0 个契约插件时完全不渲染）。
+    fn render_modes_switcher(
+        &self,
+        has_video: bool,
+        has_places: bool,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let mut items: Vec<(WorkspaceSection, &'static str)> =
+            vec![(WorkspaceSection::Download, tr!("下载", "下載", "Downloads"))];
+        if has_video {
+            items.push((WorkspaceSection::Video, tr!("影视", "影視", "Video")));
+        }
+        if has_places {
+            items.push((WorkspaceSection::Places, tr!("位置", "位置", "Places")));
+        }
+        let active_sec = (self.overlay.is_none()).then_some(self.section);
+
+        let segments: Vec<AnyElement> = items
+            .into_iter()
+            .map(|(sec, label)| {
+                let on = active_sec == Some(sec);
+                let seg = div()
+                    .id(SharedString::from(format!("mode-tab-{sec:?}")))
+                    .h(px(28.))
+                    .px(px(15.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .font_weight(if on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if on { theme::ink() } else { theme::ink_2() })
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_workspace_section(sec, window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.switch_workspace_section(sec, window, cx);
+                        }
+                    }))
+                    .child(label);
+                let styled = if on {
+                    seg.bg(gpui_kit::linear_gradient(
+                        180.,
+                        gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.10), 0.),
+                        gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.04), 1.),
+                    ))
+                    .border_b_2()
+                    .border_color(theme::alpha(theme::accent(), 0.90))
+                } else {
+                    seg.border_1()
+                        .border_color(gpui_kit::transparent_black())
+                        .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                };
+                div().child(styled).into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("title-modes-switcher")
+            .occlude()
+            .p(px(3.))
+            .rounded(px(11.))
+            .border_1()
+            .border_color(theme::rule())
+            .bg(theme::sunken())
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .children(segments)
+    }
+
+    /// 顶栏右侧 `⌘K` 搜索与粘贴统一浮层放大镜按钮。
+    fn cmdk_button(&self, on: bool, cx: &Context<Self>) -> AnyElement {
+        div()
+            .id("title-cmdk-btn")
+            .occlude()
+            .size(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(9.))
+            .border_1()
+            .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .map(|btn| {
+                if on {
+                    btn.border_color(theme::outline())
+                        .bg(theme::hover())
+                        .text_color(theme::accent())
+                } else {
+                    btn.border_color(gpui_kit::transparent_black())
+                        .text_color(theme::ink_2())
+                        .hover(|s| s.border_color(theme::rule()).bg(theme::hover()))
+                }
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_cmdk_palette(window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_cmdk_palette(window, cx);
+                }
+            }))
+            .child(Icon::new(gpui_kit::assets::IconName::Search).size(px(15.)))
+            .into_any_element()
     }
 
     /// 插件页按钮：位于设置按钮左侧，已装插件有新版本时带个数。

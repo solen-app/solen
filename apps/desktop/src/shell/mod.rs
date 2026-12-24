@@ -29,10 +29,10 @@ mod web_page;
 pub use self::keys::key_bindings;
 pub use self::quit::Leave;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -55,6 +55,7 @@ use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
 use crate::main_window::clipboard_monitor;
 use crate::pages::{Host, Pages};
+use crate::places::{PlacesEvent, PlacesState, WorkspaceSection};
 use crate::player::Player;
 use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
@@ -192,6 +193,10 @@ pub struct Shell {
     paste: Entity<PasteBar>,
     /// 列表工具行的搜索框
     search_input: Entity<InputState>,
+    /// 「位置」原生功能区与 `⌘K` 统一浮层状态
+    places: Entity<PlacesState>,
+    /// 当前顶层功能区分段（0 个契约插件时固定为 `Download`）
+    section: WorkspaceSection,
     /// 打开着的轻量弹出层
     popover: Option<Popover>,
     /// 限速弹出层的编辑状态（与 `popover` 联动）
@@ -325,11 +330,60 @@ impl Shell {
         let searched = cx.subscribe_in(
             &search_input,
             window,
-            |this: &mut Self, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this: &mut Self, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
                     let query = input.read(cx).value().to_string();
                     this.list.update(cx, |list, cx| list.set_search(query, cx));
                     cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = input.read(cx).value().to_string();
+                    if let Some(url) = crate::places::cmdk::parse_single_http_url(&query) {
+                        let url_owned = url.to_owned();
+                        this.clear_search(window, cx);
+                        this.submit(url_owned, window, cx);
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+        let home_dir = dirs::home_dir();
+        let places = cx.new(|cx| PlacesState::new(tasks.clone(), home_dir.clone(), window, cx));
+        let places_observed = cx.observe(&places, |_, _, cx| cx.notify());
+        let places_sub = cx.subscribe_in(
+            &places,
+            window,
+            |this: &mut Self, _, event: &PlacesEvent, window, cx| match event {
+                PlacesEvent::SwitchSection(sec) => {
+                    this.switch_workspace_section(*sec, window, cx);
+                }
+                PlacesEvent::OpenPluginsForPlaces { add_account } => {
+                    let add = *add_account;
+                    this.open_plugins(None, window, cx);
+                    if let Some(OpenOverlay {
+                        kind: Overlay::Plugins(view),
+                        ..
+                    }) = &this.overlay
+                    {
+                        view.update(cx, |v, cx| v.focus_places_plugins(add, window, cx));
+                    }
+                }
+                PlacesEvent::OpenPluginDetail { plugin_id } => {
+                    this.open_plugins_at(plugin_id.clone(), false, window, cx);
+                }
+                PlacesEvent::SubmitPlainLink {
+                    url,
+                    preferred_plugin,
+                } => {
+                    this.submit_url_with_paste_choice(
+                        url.clone(),
+                        preferred_plugin.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                PlacesEvent::Tell(msg) => {
+                    this.tell(msg.clone(), cx);
                 }
             },
         );
@@ -433,6 +487,8 @@ impl Shell {
             list,
             paste,
             search_input,
+            places,
+            section: WorkspaceSection::Download,
             popover: None,
             speed_popover: None,
             confirm_bulk: None,
@@ -457,7 +513,7 @@ impl Shell {
             question_focus: cx.focus_handle(),
             files_scroll: UniformListScrollHandle::new(),
             cloud_scroll: UniformListScrollHandle::new(),
-            home: dirs::home_dir(),
+            home: home_dir,
             clipboard: None,
             configured,
             backdrop: Backdrop::new(cx),
@@ -488,6 +544,8 @@ impl Shell {
                 let mut subs = vec![
                     typed,
                     searched,
+                    places_observed,
+                    places_sub,
                     picked,
                     changed,
                     reconfigured,
@@ -636,6 +694,142 @@ impl Shell {
             }
             return;
         }
+        // 单条 HTTP(S) 手动提交/外部交接时统一经过契约粘贴预检：
+        // - 容器引用（GitHub / Hugging Face / WebDAV 目录 / Telegram 频道）、多文件批次与多插件重叠认领直接在 ⌘K 浮层内预览或供选择；
+        // - 协议 3 单文件无歧义下载项直接入队并弹出底部可撤销提示条；
+        // - 普通直链与协议 1/2 插件维持原有提交流程，不增加多余点击。
+        if source != Submission::Clipboard
+            && let Some(single_url) = crate::places::cmdk::parse_single_http_url(&text)
+            && self
+                .tasks
+                .read(cx)
+                .service()
+                .plugins()
+                .iter()
+                .any(|p| p.enabled)
+        {
+            let url_owned = single_url.to_owned();
+            let inspect_handle = self
+                .tasks
+                .read(cx)
+                .service()
+                .inspect_paste(&url_owned, None);
+            cx.spawn_in(window, async move |this, cx| {
+                let inspected = inspect_handle.await;
+                let _closed = this.update_in(cx, move |this, window, cx| match inspected {
+                    Ok(Ok(
+                        resolution @ (solen_app::PasteResolution::OpenContainer { .. }
+                        | solen_app::PasteResolution::DownloadBatch { .. }
+                        | solen_app::PasteResolution::Ambiguous { .. }),
+                    )) => {
+                        this.clear_matching_clipboard_and_paste_bar(&text, background, window, cx);
+                        this.close_overlay(window, cx);
+                        this.places.update(cx, |places, cx| {
+                            places
+                                .open_cmdk_with_paste_resolution(url_owned, resolution, window, cx);
+                        });
+                    }
+                    Ok(Ok(solen_app::PasteResolution::DirectDownload {
+                        plugin_id,
+                        account_id,
+                        item,
+                        ..
+                    })) => {
+                        this.clear_matching_clipboard_and_paste_bar(&text, background, window, cx);
+                        this.places.update(cx, |places, cx| {
+                            places
+                                .enqueue_direct_resolution(plugin_id, account_id, item, window, cx);
+                        });
+                    }
+                    Ok(Ok(
+                        solen_app::PasteResolution::PlainUrl { .. }
+                        | solen_app::PasteResolution::LegacyPlugin { .. }
+                        | solen_app::PasteResolution::Drm { .. },
+                    ))
+                    | Ok(Err(_))
+                    | Err(_) => {
+                        this.submit_direct_text(text, source, window, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.submit_direct_text(text, source, window, cx);
+    }
+
+    fn clear_matching_clipboard_and_paste_bar(
+        &mut self,
+        text: &str,
+        background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !background {
+            self.paste
+                .update(cx, |paste, cx| paste.finish(text, &[], window, cx));
+        }
+        if self
+            .clipboard
+            .as_ref()
+            .is_some_and(|clip| clip.text.trim() == text.trim())
+        {
+            self.clipboard = None;
+        }
+    }
+
+    /// 按用户在 `⌘K` 中显式选定的「按普通链接下载」或指定旧版插件直接创建任务。
+    fn submit_url_with_paste_choice(
+        &mut self,
+        url: String,
+        preferred_plugin: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_overlay(window, cx);
+        self.section = WorkspaceSection::Download;
+        let (folder, categorize) = {
+            let tasks = self.tasks.read(cx);
+            (tasks.folder().clone(), tasks.settings().categorize)
+        };
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let handle = self.tasks.read(cx).service().add_url_with_paste_choice(
+            &url,
+            &folder,
+            categorize,
+            preferred_plugin,
+            at,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let res = handle.await;
+            let _closed = this.update_in(cx, move |this, window, cx| match res {
+                Ok(Ok(task)) => {
+                    this.ensure_list_unfiltered(window, cx);
+                    this.select(task.id, By::Paste, cx);
+                    this.focus_output = Some(task.id);
+                    cx.notify();
+                }
+                Ok(Err(error)) => {
+                    this.tell(crate::i18n::error(&error), cx);
+                }
+                Err(join_err) => {
+                    this.tell(join_err.to_string(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn submit_direct_text(
+        &mut self,
+        text: String,
+        source: Submission,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let background = source != Submission::Manual;
         let submitted = match self
             .tasks
             .update(cx, |tasks, cx| tasks.submit_text(&text, cx))
@@ -942,12 +1136,19 @@ impl Shell {
         self.paste_clipboard(window, cx);
     }
 
-    /// 将系统粘贴操作交给输入栏，保留编辑机会。若开着设置/插件覆层先关闭再切到新建首页。
+    /// 将系统粘贴操作交给输入栏，保留编辑机会。若处于「位置」功能区则直接唤起 `⌘K` 粘贴解析。
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             return;
         }
         let text = cx.read_from_clipboard().and_then(|item| item.text());
+        if self.overlay.is_none() && self.section == WorkspaceSection::Places {
+            if let Some(raw) = text.filter(|t| !t.trim().is_empty()) {
+                crate::clipboard::mark_consumed(&raw);
+                self.open_cmdk_palette(Some(raw), window, cx);
+            }
+            return;
+        }
         self.show_home_stage(false, window, cx);
         match text.filter(|text| !text.trim().is_empty()) {
             Some(text) => {
@@ -1544,6 +1745,7 @@ impl Shell {
             || self.task_proxy.is_some()
             || self.stage_login.is_some()
             || self.paste.read(cx).has_uncommitted_text(cx)
+            || self.places.read(cx).any_input_focused(window, cx)
             || batch_input_active
             || overlay_input_active
             || speed_input_focused
@@ -1777,6 +1979,19 @@ impl Shell {
                 PluginsEvent::BrowseFinished(outcome) => {
                     this.finish_plugin_browse(outcome.clone(), window, cx);
                 }
+                PluginsEvent::OpenInPlaces {
+                    plugin_id,
+                    account_id,
+                } => {
+                    let pid = plugin_id.clone();
+                    let aid = account_id.clone();
+                    this.close_overlay(window, cx);
+                    this.section = WorkspaceSection::Places;
+                    this.places.update(cx, |places, cx| {
+                        places.open_plugin_in_places(pid, aid, window, cx);
+                    });
+                    cx.notify();
+                }
             },
         );
         self.overlay = Some(OpenOverlay {
@@ -1872,9 +2087,155 @@ impl Shell {
             view.update(cx, |view, cx| view.show(section, cx));
         }
     }
+
+    /// 切换顶层功能区分段（`下载` / `位置`），自动收起设置或插件管理覆层。
+    pub(super) fn switch_workspace_section(
+        &mut self,
+        target: WorkspaceSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        self.close_overlay(window, cx);
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
+        self.play_menu = None;
+        self.section = target;
+        if target == WorkspaceSection::Places {
+            self.places.update(cx, |places, cx| {
+                places.ensure_initial_place_loaded(window, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// 打开 `⌘K` 粘贴与搜索统一浮层（可带预填查询/链接）。
+    pub(super) fn open_cmdk_palette(
+        &mut self,
+        initial_text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
+        self.play_menu = None;
+        let sec = self.section;
+        self.places.update(cx, |places, cx| {
+            places.open_cmdk(sec, initial_text, window, cx);
+        });
+    }
+
+    /// 切换 `⌘K` 统一浮层开关。
+    pub(super) fn toggle_cmdk_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if self.places.read(cx).is_cmdk_open() {
+            self.places
+                .update(cx, |places, cx| places.close_cmdk(window, cx));
+        } else {
+            self.open_cmdk_palette(None, window, cx);
+        }
+    }
+
+    /// 响应控制协议 `app.navigate`，用于自动化驱动或外部跳转顶层功能区、`⌘K` 浮层与插件管理视图。
+    pub(crate) fn apply_control_navigation(
+        &mut self,
+        action: solen_control::WindowNavigateAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<solen_control::WindowNavigateStatus, String> {
+        if let Some((w, h)) = action.resize {
+            window.resize(gpui_kit::size(px(w), px(h)));
+        }
+        if let Some(sec_raw) = action.section.as_deref() {
+            let target = match sec_raw {
+                "download" => WorkspaceSection::Download,
+                "places" => WorkspaceSection::Places,
+                other => return Err(format!("未知的 section: {other}")),
+            };
+            self.switch_workspace_section(target, window, cx);
+            if target == WorkspaceSection::Places
+                && let Some(pid) = action.plugin_id.clone()
+            {
+                let aid = action.account_id.clone();
+                self.places.update(cx, |places, cx| {
+                    places.open_plugin_in_places(pid, aid, window, cx);
+                });
+            }
+        }
+        if let Some(plugins_open) = action.plugins_open {
+            if plugins_open {
+                self.places
+                    .update(cx, |places, cx| places.close_cmdk(window, cx));
+                let explicit_target = action.plugin_id.map(|id| PluginTarget {
+                    id,
+                    settings: false,
+                });
+                self.open_plugins(explicit_target.clone(), window, cx);
+                if action.places_category
+                    && let Some(OpenOverlay {
+                        kind: Overlay::Plugins(view),
+                        ..
+                    }) = &this_overlay_ref(&self.overlay)
+                {
+                    let view = (*view).clone();
+                    view.update(cx, |v, cx| {
+                        v.focus_places_plugins(false, window, cx);
+                        if let Some(target) = explicit_target {
+                            v.select_plugin(target, window, cx);
+                        }
+                    });
+                }
+            } else if self.plugins_open() {
+                self.close_overlay(window, cx);
+            }
+        }
+        if let Some(cmdk_open) = action.cmdk_open {
+            if cmdk_open {
+                self.open_cmdk_palette(action.cmdk_query, window, cx);
+            } else {
+                self.places
+                    .update(cx, |places, cx| places.close_cmdk(window, cx));
+            }
+        } else if let Some(q) = action.cmdk_query {
+            self.open_cmdk_palette(Some(q), window, cx);
+        }
+        cx.notify();
+
+        let section_name = match self.section {
+            WorkspaceSection::Download => "download",
+            WorkspaceSection::Video => "video",
+            WorkspaceSection::Places => "places",
+        }
+        .to_owned();
+        let overlay_name = match self.overlay.as_ref().map(|o| &o.kind) {
+            Some(Overlay::Plugins(_)) => "plugins",
+            Some(Overlay::Settings(_)) => "settings",
+            None => "none",
+        }
+        .to_owned();
+        Ok(solen_control::WindowNavigateStatus {
+            supported: true,
+            section: section_name,
+            cmdk_open: self.places.read(cx).is_cmdk_open(),
+            overlay: overlay_name,
+        })
+    }
 }
 
 /// 设置；读不出时为原因。
+fn this_overlay_ref(overlay: &Option<OpenOverlay>) -> Option<&OpenOverlay> {
+    overlay.as_ref()
+}
+
 fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, String> {
     tasks
         .read(cx)
@@ -1900,6 +2261,22 @@ impl Render for Shell {
         self.sync_output(window, cx);
         self.sync_batch_stage(window, cx);
         self.sync_stage_plugin_login(window, cx);
+        let caps = self.places.read(cx).capabilities();
+        if (self.section == WorkspaceSection::Places && !caps.has_places)
+            || (self.section == WorkspaceSection::Video && !caps.has_video)
+        {
+            self.section = WorkspaceSection::Download;
+        }
+        let in_download_section = self.section == WorkspaceSection::Download;
+        let done_names: BTreeSet<String> = self
+            .tasks
+            .read(cx)
+            .rows()
+            .iter()
+            .filter(|r| matches!(r.task.status, Status::Done))
+            .map(|r| r.task.spec.title.clone())
+            .collect();
+
         let rate_at = self.tasks.read(cx).rate_at();
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -1909,10 +2286,16 @@ impl Render for Shell {
         } else {
             column_width(width)
         };
-        let standby = self.standby(cx);
-        let multi = !standby && self.overlay.is_none() && self.list.read(cx).is_multi();
+        let standby = in_download_section && self.standby(cx);
+        let multi = in_download_section
+            && !standby
+            && self.overlay.is_none()
+            && self.list.read(cx).is_multi();
         // 单栏多选时不进舞台（底部悬浮操作栏）；双栏多选时展示多选舞台
-        let staged = !standby && self.overlay.is_none() && (!single || (self.viewing && !multi));
+        let staged = in_download_section
+            && !standby
+            && self.overlay.is_none()
+            && (!single || (self.viewing && !multi));
         let selected_batch_id = if staged && !multi {
             self.list.read(cx).selected_batch()
         } else {
@@ -1923,7 +2306,11 @@ impl Render for Shell {
         } else {
             None
         };
-        let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
+        let placed = self.place_page(
+            web.as_ref().map(|(id, _)| *id),
+            single || !in_download_section,
+            cx,
+        );
         let scene = if staged && !multi && selected_batch_id.is_none() && web.is_none() {
             self.scene(rate_at, cx)
         } else {
@@ -1934,7 +2321,7 @@ impl Render for Shell {
         } else {
             Layout::beside(COLUMN_LEFT + column, width, height)
         };
-        self.sync_preview(scene.is_some(), window, cx);
+        self.sync_preview(in_download_section && scene.is_some(), window, cx);
         let stage = if multi && !single {
             Some(self.render_multi_stage(layout, rate_at, cx))
         } else if staged {
@@ -1970,6 +2357,12 @@ impl Render for Shell {
                 .flex()
                 .child(content)
                 .into_any_element()
+        } else if !in_download_section {
+            self.places
+                .update(cx, |places, cx| {
+                    places.render_places_workspace(single, &done_names, cx)
+                })
+                .into_any_element()
         } else if standby {
             self.render_home_stage(None, window, cx).into_any_element()
         } else if single && staged {
@@ -1978,43 +2371,55 @@ impl Render for Shell {
             self.render_column(column, single, window, cx)
                 .into_any_element()
         };
-        let corner = self
-            .overlay
-            .is_some()
-            .then(|| stage::corner_disc(width, height, cx));
-        let divider = (!standby && !single && self.overlay.is_none()).then(|| {
-            let x = COLUMN_LEFT + column + 20.;
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(crate::ui::TITLE_HEIGHT + 10.))
-                .bottom(px(22.))
-                .w(px(1.))
-                .flex()
-                .flex_col()
-                .child(div().flex_1().bg(gpui_kit::linear_gradient(
-                    180.,
-                    gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 0.),
-                    gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.18), 1.),
-                )))
-                .child(div().flex_1().bg(gpui_kit::linear_gradient(
-                    180.,
-                    gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.18), 0.),
-                    gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 1.),
-                )))
+        let cmdk_overlay = self.places.update(cx, |places, cx| {
+            places.render_cmdk_overlay(width, height, single, &done_names, cx)
         });
+        self.places.update(cx, |places, cx| {
+            places.pump_images_if_needed(window, cx);
+        });
+        let corner = (self.overlay.is_some() || !in_download_section)
+            .then(|| stage::corner_disc(width, height, cx));
+        let divider =
+            (in_download_section && !standby && !single && self.overlay.is_none()).then(|| {
+                let x = COLUMN_LEFT + column + 20.;
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(crate::ui::TITLE_HEIGHT + 10.))
+                    .bottom(px(22.))
+                    .w(px(1.))
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                        180.,
+                        gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 0.),
+                        gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.18), 1.),
+                    )))
+                    .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                        180.,
+                        gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.18), 0.),
+                        gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 1.),
+                    )))
+            });
         let single_multi_bar = (multi && single).then(|| self.render_single_multi_bar(cx));
         let popover = self.render_popover(column, layout, cx);
+        let undo_toast = self
+            .places
+            .update(cx, |places, cx| places.render_undo_toast(cx));
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
         let standby_empty = tasks.rows().is_empty() && tasks.batches().is_empty();
         widgets::typeset(div())
-            .key_context(self.key_context())
+            .key_context(self.key_context(cx))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste_link))
             .on_action(cx.listener(Self::copy_link_key))
             .on_action(cx.listener(Self::new_task_key))
             .on_action(cx.listener(Self::open_settings_key))
+            .on_action(cx.listener(Self::open_command_palette_key))
+            .on_action(cx.listener(Self::cmdk_confirm_key))
+            .on_action(cx.listener(Self::cmdk_next_scope_key))
+            .on_action(cx.listener(Self::cmdk_prev_scope_key))
             .on_action(cx.listener(Self::focus_search_key))
             .on_action(cx.listener(Self::select_all_key))
             .on_action(cx.listener(Self::dismiss))
@@ -2039,6 +2444,8 @@ impl Render for Shell {
             .children(single_multi_bar)
             .children(popover)
             .child(self.render_notices(tasks, column, standby_empty, cx))
+            .children(undo_toast)
+            .children(cmdk_overlay)
             .children(self.bulk_panel(width, height, cx))
             .children(self.render_question(width, height, cx))
     }

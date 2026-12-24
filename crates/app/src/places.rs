@@ -286,3 +286,21 @@ pub struct ProxiedImage {
     pub content_type: String,
     pub from_cache: bool,
 }
+
+/// 从位置、通用列表或粘贴解析直接/批量入队的单条契约下载项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceDownloadItem {
+    /// 存储源中的文件（由服务层在入队前调用 `storage.resolve`，私有请求头仅驻留内存）。
+    StorageFile {
+        root: String,
+        path: String,
+        name: String,
+    },
+    /// 已知直链的契约下载项（自动剥离敏感头入内存，并保留期望校验值与建议文件名）。
+    Direct {
+        title: Option<String>,
+        url: String,
+        headers: Vec<(String, String)>,
+        expected_checksum: Option<String>,
+    },
+}

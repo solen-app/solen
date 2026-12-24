@@ -416,6 +416,7 @@ pub struct Inspection {
     pub source: PluginSource,
     pub commit: Option<String>,
     pub ops: Vec<Op>,
+    pub provides: Option<ProvidesSpec>,
     pub permissions: Vec<Permission>,
     /// 跟随的上游包：它的新版本不经仓库维护者审阅即上架
     pub follow: Option<String>,

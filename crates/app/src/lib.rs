@@ -94,8 +94,8 @@ pub use page::{
 pub use places::{
     BulkDownloadResult, BulkDownloadSource, BulkDownloadSummary, ContainerPreview, NewPinnedPlace,
     NewRecentPlace, PasteClaimCandidate, PasteResolution, PinnedPlace, PlaceAccountListEntry,
-    PlaceAccountRow, PlaceIconKind, PlaceTargetKind, PlacesSidebar, ProxiedImage, RecentPlace,
-    WorkspaceCapabilities,
+    PlaceAccountRow, PlaceDownloadItem, PlaceIconKind, PlaceTargetKind, PlacesSidebar,
+    ProxiedImage, RecentPlace, WorkspaceCapabilities,
 };
 pub use places_store::RECENT_PLACE_TTL_SECS;
 pub use plugins::{

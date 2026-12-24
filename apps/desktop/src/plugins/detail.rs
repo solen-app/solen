@@ -274,6 +274,10 @@ impl PluginsView {
             subtitle.push(text::short_commit(commit).to_owned());
         }
 
+        let provides = installed
+            .and_then(|info| info.provides.as_ref())
+            .or_else(|| active_release.and_then(|r| r.provides.as_ref()))
+            .or_else(|| latest_channel_release.and_then(|r| r.provides.as_ref()));
         let ops = installed
             .filter(|info| !info.ops.is_empty())
             .map(|info| info.ops.as_slice())
@@ -294,7 +298,11 @@ impl PluginsView {
             .map_or(0, |r| r.updated_at);
 
         let stats_cells = vec![
-            Stat::text(tr!("类型", "類型", "Type"), text::ops_summary(ops)).wrap(),
+            Stat::text(
+                tr!("能力", "能力", "Capabilities"),
+                text::capabilities_summary(provides, ops),
+            )
+            .wrap(),
             Stat::text(
                 tr!("更新于", "更新於", "Updated"),
                 text::updated_label(updated_at),
@@ -1898,7 +1906,7 @@ impl PluginsView {
         )
     }
 
-    /// 详情页「账号」与「浏览」一节（稿 `L1`）。
+    /// 详情页「账号」与「位置 / 浏览」一节（稿 `L1`：协议 3 声明 `provides` 的位置插件提供「在位置中打开 →」直达跳转；未声明 `provides` 的协议 2 插件保留原 `UiView` 浏览入口）。
     fn render_accounts_and_browse_section(
         &self,
         id: &str,
@@ -1906,8 +1914,14 @@ impl PluginsView {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let has_login = info.ops.contains(&Op::Login);
-        let has_browse = info.ops.contains(&Op::Browse) && !info.ui_entries.is_empty();
-        if !has_login && !has_browse {
+        let has_provides = info.provides.is_some();
+        let contributes_places = info
+            .provides
+            .as_ref()
+            .is_some_and(|p| p.contributes_places());
+        let has_legacy_browse =
+            !has_provides && info.ops.contains(&Op::Browse) && !info.ui_entries.is_empty();
+        if !has_login && !contributes_places && !has_legacy_browse {
             return None;
         }
         let usable = info.enabled
@@ -1917,10 +1931,24 @@ impl PluginsView {
             );
         if !usable {
             let reason = if !info.enabled {
+                if contributes_places {
+                    tr!(
+                        "启用插件后可在「位置」中浏览与管理账号",
+                        "啟用外掛後可在「位置」中瀏覽與管理帳號",
+                        "Enable this plugin to sign in or open in Places"
+                    )
+                } else {
+                    tr!(
+                        "启用插件后可登录账号与浏览内容",
+                        "啟用外掛後可登入帳號與瀏覽內容",
+                        "Enable this plugin to sign in or browse"
+                    )
+                }
+            } else if contributes_places {
                 tr!(
-                    "启用插件后可登录账号与浏览内容",
-                    "啟用外掛後可登入帳號與瀏覽內容",
-                    "Enable this plugin to sign in or browse"
+                    "插件就绪后可在「位置」中浏览与管理账号",
+                    "外掛就緒後可在「位置」中瀏覽與管理帳號",
+                    "Accounts and Places access are available when the plugin is ready"
                 )
             } else {
                 tr!(
@@ -2041,7 +2069,89 @@ impl PluginsView {
             );
         }
 
-        if has_browse {
+        if contributes_places {
+            let requires_account = info.provides.as_ref().is_some_and(|p| {
+                let storage_anon_ok = p.storage.as_ref().is_some_and(|s| !s.accounts);
+                let generic_anon_ok = p
+                    .generic
+                    .as_ref()
+                    .is_some_and(|g| g.lists.iter().any(|l| !l.requires_account));
+                !storage_anon_ok && !generic_anon_ok
+            });
+            let active_account = PluginAccountInfo::for_browse(&info.accounts).or_else(|| {
+                info.accounts
+                    .iter()
+                    .find(|acc| acc.state == PluginAccountState::Active)
+            });
+            let signing_out = active_account.is_some_and(|acc| {
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .plugin_account_signing_out(id, &acc.account_id)
+            });
+            let blocked = signing_out || (requires_account && active_account.is_none());
+            let mut heading = tr!("位置", "位置", "Places").to_owned();
+            if let Some(account) = active_account.filter(|_| info.accounts.len() > 1) {
+                heading.push_str(" · ");
+                heading.push_str(account.handle.as_deref().unwrap_or(&account.account_id));
+            }
+            let pid = id.to_owned();
+            let target_account_id = active_account.map(|acc| acc.account_id.clone());
+            let btn_kind = if info.update.is_none() && !blocked {
+                Kind::Primary
+            } else {
+                Kind::Secondary
+            };
+            let blocked_hint = (requires_account && active_account.is_none()).then(|| {
+                let text = if info.accounts.is_empty() {
+                    tr!(
+                        "登录账号后可在「位置」中浏览与下载",
+                        "登入帳號後可在「位置」中瀏覽與下載",
+                        "Sign in to browse and download in Places"
+                    )
+                } else {
+                    tr!(
+                        "账号已过期，重新登录后可在「位置」中浏览",
+                        "帳號已過期，重新登入後可在「位置」中瀏覽",
+                        "Sign in again to open in Places"
+                    )
+                };
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::ink_3())
+                    .child(text)
+            });
+
+            columns.push(
+                div()
+                    .flex_1()
+                    .min_w(px(200.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(widgets::caption(heading).truncate())
+                    .child(
+                        div().flex().flex_wrap().items_center().gap(px(8.)).child(
+                            Button::new(
+                                SharedString::from(format!("plugin-open-places-{id}")),
+                                tr!("在位置中打开 →", "在位置中開啟 →", "Open in Places →"),
+                                btn_kind,
+                            )
+                            .disabled(blocked)
+                            .on_click(cx.listener(
+                                move |_, _, _, cx| {
+                                    cx.emit(PluginsEvent::OpenInPlaces {
+                                        plugin_id: pid.clone(),
+                                        account_id: target_account_id.clone(),
+                                    });
+                                },
+                            )),
+                        ),
+                    )
+                    .children(blocked_hint)
+                    .into_any_element(),
+            );
+        } else if has_legacy_browse {
             let browse_account = PluginAccountInfo::for_browse(&info.accounts);
             let signing_out = browse_account.is_some_and(|acc| {
                 self.tasks

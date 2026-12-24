@@ -13,8 +13,8 @@ use hs_m3u8_core::{Proxy, Url};
 use solen_app::plugin::{Bundle, Bundled, ContainerRef, StorageRootKind};
 use solen_app::{
     Accept, BulkDownloadSource, ContainerPreview, Events, FailureKind, GitHub, InstallFrom, Intake,
-    NewPinnedPlace, NewRecentPlace, PasteResolution, PlaceIconKind, PlaceTargetKind, PluginConfig,
-    PluginState, Service, Status, Store, TorrentNetwork,
+    NewPinnedPlace, NewRecentPlace, PasteResolution, PlaceDownloadItem, PlaceIconKind,
+    PlaceTargetKind, PluginConfig, PluginState, Service, Status, Store, TorrentNetwork,
 };
 use tokio::runtime::Runtime;
 
@@ -934,6 +934,111 @@ if __name__ == "__main__":
             .unwrap()
     });
     assert_eq!(roots[0].kind, StorageRootKind::Folder);
+
+    // 9. 位置与通用页直接/勾选入队（enqueue_place_items）及「按普通链接下载」跳过认领（add_url_with_paste_choice）
+    let direct_dir = dir.join("direct-downloads");
+    std::fs::create_dir_all(&direct_dir).unwrap();
+    let auth_before = auth_header_seen.load(Ordering::Relaxed);
+    let cross_before = cross_origin_auth_seen.load(Ordering::Relaxed);
+    let enqueued_ids = rt.block_on(async {
+        service
+            .enqueue_place_items(
+                Some("v3-storage".to_owned()),
+                Some("alpha".to_owned()),
+                vec![
+                    PlaceDownloadItem::StorageFile {
+                        root: "drive-root".to_owned(),
+                        path: "/album/single-pick.bin".to_owned(),
+                        name: "single-pick.bin".to_owned(),
+                    },
+                    PlaceDownloadItem::Direct {
+                        title: Some("direct-release.bin".to_owned()),
+                        url: format!("{http_base}/files/direct-release.bin"),
+                        headers: vec![
+                            (
+                                "Authorization".to_owned(),
+                                "Bearer cross-origin-secret".to_owned(),
+                            ),
+                            ("X-Public".to_owned(), "release-asset".to_owned()),
+                        ],
+                        // 8 个 'x' (0x78) 的 SHA-256
+                        expected_checksum: Some(
+                            "sha256:256a41b25667f98810f308161a14a44830c025d8f01802f706cd24861e52f11f"
+                                .to_owned(),
+                        ),
+                    },
+                ],
+                Some(direct_dir.clone()),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(enqueued_ids.len(), 2);
+
+    // 即使启用了 any_host 动态认领插件（且链接含 accepted-by-ask 会被其认领并返回空 entries），
+    // 用户选择「按普通链接下载」（preferred_plugin: None）必须跳过插件认领直连下载
+    let plain_task = rt.block_on(async {
+        service
+            .add_url_with_paste_choice(
+                &format!("{http_base}/files/accepted-by-ask.bin"),
+                &direct_dir,
+                false,
+                None,
+                1_700_000_999,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    });
+
+    rt.block_on(async {
+        loop {
+            let tasks = service.tasks().unwrap();
+            let target_done = [&enqueued_ids[0], &enqueued_ids[1], &plain_task.id]
+                .into_iter()
+                .all(|id| {
+                    tasks
+                        .iter()
+                        .find(|t| &t.id == id)
+                        .is_some_and(|t| t.status == Status::Done)
+                });
+            if target_done {
+                break;
+            }
+            for t in &tasks {
+                if let Status::Failed(f) = &t.status {
+                    panic!("契约直下或普通链接任务 {} 失败：{f:?}", t.id.0);
+                }
+            }
+            if events.recv().await.is_none() {
+                panic!("等待契约直下任务完成时事件流关闭");
+            }
+        }
+    });
+    assert!(direct_dir.join("single-pick.bin").is_file());
+    assert!(direct_dir.join("direct-release.bin").is_file());
+    assert!(direct_dir.join("accepted-by-ask.bin").is_file());
+    assert!(auth_header_seen.load(Ordering::Relaxed) > auth_before);
+    assert!(cross_origin_auth_seen.load(Ordering::Relaxed) > cross_before);
+
+    let all_tasks = service.tasks().unwrap();
+    let storage_task = all_tasks.iter().find(|t| t.id == enqueued_ids[0]).unwrap();
+    assert!(
+        storage_task.spec.headers.is_empty(),
+        "StorageFile 解析出的鉴权头不得落盘"
+    );
+    let direct_task = all_tasks.iter().find(|t| t.id == enqueued_ids[1]).unwrap();
+    assert!(
+        !direct_task
+            .spec
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+        "Direct 条目的 Authorization 敏感头不得落盘：{:?}",
+        direct_task.spec.headers
+    );
 
     service.close().unwrap();
 }
