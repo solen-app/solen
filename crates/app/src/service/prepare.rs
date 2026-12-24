@@ -2918,22 +2918,113 @@ impl Shared {
                     plugin: plugin.clone(),
                 },
             );
-            let resolving = self
-                .resolving_with(
-                    runner,
-                    task.spec.url.clone(),
-                    &effective,
-                    flow.cancel.clone(),
-                    super::resolve::ResolveOptions {
-                        task_id: Some(task.id),
-                        account_id: attempt_account.clone(),
-                        preference: settings.web_preference,
-                        max_height: settings.max_height,
-                        route: task.proxy.clone(),
-                    },
-                )
-                .map_err(|error| Stop::of(&error))?;
-            let outcome = {
+            // 协议 3 声明了 claims.resolve_url 时优先走新契约：返回容器引用直接中止并引导走位置/浮层，
+            // 绝不将容器链接误塞入下载队列或跌入内置网页变成「网页中未找到视频」假任务；
+            // AccountRequired / Broken 等错误统一汇入下方原分支，保留多账号轮转与登录/损坏引导。
+            let mut v3_outcome_override: Option<Result<PluginResolved, PluginError>> = None;
+            if runner.plugin().manifest.protocol >= solen_plugin::PROTOCOL_V3
+                && runner
+                    .plugin()
+                    .manifest
+                    .ops
+                    .contains(&solen_plugin::Op::ClaimsResolveUrl)
+            {
+                let route_proxy = task.proxy.effective(settings.proxy.clone());
+                let proxy_url = super::resolve::proxy_url_for(&route_proxy, &task.spec.url)
+                    .map_err(|error| Stop::Failed(Failure::of_plugin(&error)))?;
+                let v3_outcome = {
+                    let Some(Ok(_permit)) = flow
+                        .cancel
+                        .run_until_cancelled(self.prepare_permits.acquire())
+                        .await
+                    else {
+                        return Err(Stop::Cancelled);
+                    };
+                    if let Err(err) = self.plugins.ensure_runtimes().await {
+                        Err(err)
+                    } else {
+                        runner
+                            .resolve_url(
+                                &task.spec.url,
+                                attempt_account.as_deref(),
+                                proxy_url.as_ref(),
+                                &flow.cancel,
+                            )
+                            .await
+                    }
+                };
+                match v3_outcome {
+                    Ok(solen_plugin::ResolveUrlOutput::Open(_)) => {
+                        return Err(Stop::failed(
+                            FailureKind::Unsupported,
+                            "此链接指向目录、频道或合集容器，请通过搜索与粘贴浮层打开位置浏览并选择文件",
+                        ));
+                    }
+                    Ok(solen_plugin::ResolveUrlOutput::Download(mut items)) => {
+                        if items.len() == 1 {
+                            let item = items.remove(0);
+                            let (_, secret_headers) =
+                                crate::browser::split_sensitive_headers(&item.headers);
+                            if !secret_headers.is_empty() {
+                                self.write(|tx| store::mark_private(tx, flow.id))
+                                    .map_err(|error| Stop::of(&error))?;
+                                // 仅做内存敏感标记占位，完整头交由 follow_plugin_redirect 在跨源合并后统一拆分入 ephemeral_headers，
+                                // 避免提前剥离导致跨源重定向清空敏感头或未清理旧扩展 Cookie。
+                                lock(&self.ephemeral_headers).entry(flow.id).or_default();
+                            }
+                            v3_outcome_override =
+                                Some(Ok(PluginResolved::Redirect(solen_plugin::Redirect {
+                                    url: item.url,
+                                    headers: item.headers,
+                                    expected_checksum: item.expected_checksum,
+                                })));
+                        } else {
+                            let entries = items
+                                .into_iter()
+                                .map(|item| solen_plugin::Entry {
+                                    url: Some(item.url),
+                                    id: item.id,
+                                    title: item.title,
+                                    duration: item.duration,
+                                    size: item.size,
+                                    expected_checksum: item.expected_checksum,
+                                })
+                                .collect();
+                            v3_outcome_override = Some(Ok(PluginResolved::Entries(entries)));
+                        }
+                    }
+                    Err(PluginError::Unsupported(_))
+                        if runner
+                            .plugin()
+                            .manifest
+                            .ops
+                            .contains(&solen_plugin::Op::Resolve) =>
+                    {
+                        // 仅当插件同时声明旧 resolve 时继续回退
+                    }
+                    Err(error) => {
+                        v3_outcome_override = Some(Err(error));
+                    }
+                }
+            }
+            let outcome = if let Some(v3_res) = v3_outcome_override {
+                v3_res
+            } else {
+                let resolving = self
+                    .resolving_with(
+                        runner,
+                        task.spec.url.clone(),
+                        &effective,
+                        flow.cancel.clone(),
+                        super::resolve::ResolveOptions {
+                            task_id: Some(task.id),
+                            account_id: attempt_account.clone(),
+                            preference: settings.web_preference,
+                            max_height: settings.max_height,
+                            route: task.proxy.clone(),
+                        },
+                    )
+                    .map_err(|error| Stop::of(&error))?;
                 let Some(Ok(_permit)) = flow
                     .cancel
                     .run_until_cancelled(self.prepare_permits.acquire())

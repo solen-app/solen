@@ -1,0 +1,1941 @@
+//! 插件协议第 3 版（`protocol: 3` + `provides`）五份契约的清单声明、版本协商与运行期类型校验。
+//!
+//! 全部五份契约（`claims`、`video`、`torrent`、`storage`、`generic`）的清单与数据结构在此统一定义；
+//! 本版完整开放 `claims`、`storage`、`generic` 的运行期 RPC 调度与校验，同时冻结 `video` 与 `torrent` 的清单及类型。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use url::Url;
+
+use crate::manifest::{
+    ClaimRule, HostPattern, ManifestError, Refuse, Translations, validate_identifier,
+};
+use crate::protocol::normalize_expected_checksum;
+use crate::ui::{UiField, validate_account_id};
+
+/// 契约当前主版本号（第 1 版）。
+pub const CONTRACT_VERSION_1: u32 = 1;
+
+/// `generic` 页 `header.description` 纯文本最大字符数。
+pub const MAX_GENERIC_DESCRIPTION_CHARS: usize = 600;
+/// `generic` 页 `tabs.options` 最大条目数。
+pub const MAX_GENERIC_TABS: usize = 12;
+/// `generic` 页 `filters` 最大个数。
+pub const MAX_GENERIC_FILTERS: usize = 4;
+/// `generic` 页 `columns` 最大列数。
+pub const MAX_GENERIC_COLUMNS: usize = 3;
+/// `generic` 条目 `badges` 最大个数。
+pub const MAX_GENERIC_BADGES: usize = 3;
+/// `generic` 单个 badge 最大字符数。
+pub const MAX_GENERIC_BADGE_CHARS: usize = 12;
+/// `generic` 的 `chips` 视图单条标题最大字符数（超出时宿主自动退回 `rows`）。
+pub const MAX_GENERIC_CHIPS_TITLE_CHARS: usize = 6;
+/// `storage` 与 `generic` 分页游标（`next` / `next_cursor`）最大 UTF-8 字节数。
+pub const MAX_CURSOR_BYTES: usize = 256;
+/// `generic` 清单中 `lists` 最大声明数。
+pub const MAX_GENERIC_LISTS: usize = 16;
+
+/// 五份插件契约种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractKind {
+    Claims,
+    Video,
+    Torrent,
+    Storage,
+    Generic,
+}
+
+impl ContractKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContractKind::Claims => "claims",
+            ContractKind::Video => "video",
+            ContractKind::Torrent => "torrent",
+            ContractKind::Storage => "storage",
+            ContractKind::Generic => "generic",
+        }
+    }
+
+    pub fn parse_known(raw: &str) -> Option<Self> {
+        match raw {
+            "claims" => Some(ContractKind::Claims),
+            "video" => Some(ContractKind::Video),
+            "torrent" => Some(ContractKind::Torrent),
+            "storage" => Some(ContractKind::Storage),
+            "generic" => Some(ContractKind::Generic),
+            _ => None,
+        }
+    }
+
+    /// 该契约是否在当前宿主版本已开放运行期 RPC 调度。
+    pub fn is_runtime_open(self) -> bool {
+        matches!(
+            self,
+            ContractKind::Claims | ContractKind::Storage | ContractKind::Generic
+        )
+    }
+}
+
+impl fmt::Display for ContractKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 宿主默认支持的契约版本表（遵循当前版本 + 上一版本兼容原则；`video`/`torrent` 结构已冻结为第 1 版）。
+pub fn default_supported_contracts() -> BTreeMap<ContractKind, Vec<u32>> {
+    BTreeMap::from([
+        (ContractKind::Claims, vec![CONTRACT_VERSION_1]),
+        (ContractKind::Video, vec![CONTRACT_VERSION_1]),
+        (ContractKind::Torrent, vec![CONTRACT_VERSION_1]),
+        (ContractKind::Storage, vec![CONTRACT_VERSION_1]),
+        (ContractKind::Generic, vec![CONTRACT_VERSION_1]),
+    ])
+}
+
+/// 宿主在 `hello` 握手中通告的已开放运行期契约版本表（`claims` / `storage` / `generic`）。
+pub fn runtime_hello_contracts() -> BTreeMap<&'static str, Vec<u32>> {
+    BTreeMap::from([
+        (ContractKind::Claims.as_str(), vec![CONTRACT_VERSION_1]),
+        (ContractKind::Storage.as_str(), vec![CONTRACT_VERSION_1]),
+        (ContractKind::Generic.as_str(), vec![CONTRACT_VERSION_1]),
+    ])
+}
+
+fn default_contract_version() -> u32 {
+    CONTRACT_VERSION_1
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+// ---------------------------------------------------------------------------
+// 清单声明（plugin.json 中的 provides）
+// ---------------------------------------------------------------------------
+
+/// `plugin.json` 中协议第 3 版的 `provides` 契约能力声明。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidesSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<ClaimsContractSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoContractSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<TorrentContractSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageContractSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generic: Option<GenericContractSpec>,
+}
+
+impl ProvidesSpec {
+    /// 是否未声明任何契约。
+    pub fn is_empty(&self) -> bool {
+        self.claims.is_none()
+            && self.video.is_none()
+            && self.torrent.is_none()
+            && self.storage.is_none()
+            && self.generic.is_none()
+    }
+
+    /// 列出全部已声明契约及其版本号。
+    pub fn declared_versions(&self) -> BTreeMap<ContractKind, u32> {
+        let mut out = BTreeMap::new();
+        if let Some(c) = &self.claims {
+            out.insert(ContractKind::Claims, c.version);
+        }
+        if let Some(v) = &self.video {
+            out.insert(ContractKind::Video, v.version);
+        }
+        if let Some(t) = &self.torrent {
+            out.insert(ContractKind::Torrent, t.version);
+        }
+        if let Some(s) = &self.storage {
+            out.insert(ContractKind::Storage, s.version);
+        }
+        if let Some(g) = &self.generic {
+            out.insert(ContractKind::Generic, g.version);
+        }
+        out
+    }
+
+    /// 列出本版运行期已开放契约的声明版本号（用于 `hello` 握手协商核对）。
+    pub fn runtime_declared_versions(&self) -> BTreeMap<ContractKind, u32> {
+        self.declared_versions()
+            .into_iter()
+            .filter(|(kind, _)| kind.is_runtime_open())
+            .collect()
+    }
+
+    /// 该插件是否应触发顶层「位置」功能区可见（声明了 `storage`，或声明了含非空 `lists` 的 `generic`）。
+    pub fn contributes_places(&self) -> bool {
+        self.storage.is_some()
+            || self
+                .generic
+                .as_ref()
+                .is_some_and(|generic| !generic.lists.is_empty())
+    }
+
+    /// 该插件是否声明了影视能力（`video`）。
+    pub fn contributes_video(&self) -> bool {
+        self.video.is_some()
+    }
+
+    /// 该插件是否声明了任何译文字段（供 `min_solen_version` 检查使用）。
+    pub fn uses_i18n(&self) -> bool {
+        let video_i18n = self
+            .video
+            .as_ref()
+            .and_then(|v| v.instances.as_ref())
+            .is_some_and(|inst| inst.fields.iter().any(ui_field_uses_i18n));
+        let generic_i18n = self.generic.as_ref().is_some_and(|g| {
+            g.lists.iter().any(|entry| !entry.title_i18n.is_empty())
+                || g.search.as_ref().is_some_and(|s| {
+                    s.filters.iter().any(|f| {
+                        !f.label_i18n.is_empty()
+                            || f.options.iter().any(|o| !o.label_i18n.is_empty())
+                    })
+                })
+        });
+        video_i18n || generic_i18n
+    }
+
+    /// 静态校验 `provides` 内部全部契约字段约束。
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.is_empty() {
+            return Err(ManifestError(
+                "provides 声明时至少须包含一份契约（claims / video / torrent / storage / generic）"
+                    .to_owned(),
+            ));
+        }
+        if let Some(claims) = &self.claims {
+            claims.validate()?;
+        }
+        if let Some(video) = &self.video {
+            video.validate()?;
+        }
+        if let Some(torrent) = &self.torrent {
+            torrent.validate()?;
+        }
+        if let Some(storage) = &self.storage {
+            storage.validate()?;
+        }
+        if let Some(generic) = &self.generic {
+            generic.validate()?;
+        }
+        Ok(())
+    }
+}
+
+fn ui_field_uses_i18n(field: &UiField) -> bool {
+    match field {
+        UiField::Text { label_i18n, .. }
+        | UiField::Bool { label_i18n, .. }
+        | UiField::Otp { label_i18n, .. }
+        | UiField::Password { label_i18n, .. } => !label_i18n.is_empty(),
+        UiField::Enum {
+            label_i18n,
+            options,
+            ..
+        } => !label_i18n.is_empty() || options.iter().any(|o| !o.label_i18n.is_empty()),
+    }
+}
+
+/// `provides.claims`：网址认领与粘贴解析契约声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimsContractSpec {
+    #[serde(default = "default_contract_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<HostPattern>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub any_host: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuse: Option<Refuse>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ask: bool,
+}
+
+impl ClaimsContractSpec {
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.version == 0 {
+            return Err(ManifestError(
+                "provides.claims.version 须为正整数".to_owned(),
+            ));
+        }
+        if self.any_host {
+            if !self.hosts.is_empty() {
+                return Err(ManifestError(
+                    "provides.claims 不能同时声明 any_host 与 hosts".to_owned(),
+                ));
+            }
+            if self.patterns.is_empty() {
+                return Err(ManifestError(
+                    "provides.claims 声明 any_host 时必须提供非空 patterns".to_owned(),
+                ));
+            }
+        } else if self.hosts.is_empty() {
+            return Err(ManifestError("provides.claims 缺少 hosts".to_owned()));
+        }
+        for (idx, pattern) in self.patterns.iter().enumerate() {
+            if pattern.is_empty() {
+                return Err(ManifestError(format!(
+                    "provides.claims.patterns[{}] 不能为空串",
+                    idx
+                )));
+            }
+            fancy_regex::Regex::new(pattern).map_err(|err| {
+                ManifestError(format!(
+                    "provides.claims.patterns[{idx}] 正则编译失败：{err}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 展开为标准 [`ClaimRule`] 列表，统一并入宿主 `ClaimIndex`。
+    pub fn to_claim_rules(&self) -> Vec<ClaimRule> {
+        if self.patterns.is_empty() {
+            vec![ClaimRule {
+                hosts: self.hosts.clone(),
+                any_host: self.any_host,
+                pattern: None,
+                refuse: self.refuse,
+                ask: self.ask,
+            }]
+        } else {
+            self.patterns
+                .iter()
+                .map(|pattern| ClaimRule {
+                    hosts: self.hosts.clone(),
+                    any_host: self.any_host,
+                    pattern: Some(pattern.clone()),
+                    refuse: self.refuse,
+                    ask: self.ask,
+                })
+                .collect()
+        }
+    }
+}
+
+/// 批量导入实例时的文本格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceImportMode {
+    Lines,
+    Json,
+}
+
+/// 多实例站点配置表单（复用 `UiField`，并兼容契约 3.1 节的 `"type": "toggle"` 与省略默认 `value` 写法）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstancesSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<InstanceImportMode>,
+    #[serde(deserialize_with = "deserialize_instance_fields")]
+    pub fields: Vec<UiField>,
+}
+
+fn deserialize_instance_fields<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<UiField>, D::Error> {
+    let raw_items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw_items.len());
+    for mut item in raw_items {
+        if let Some(obj) = item.as_object_mut() {
+            let field_type = obj
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            match field_type.as_deref() {
+                Some("toggle") => {
+                    obj.insert(
+                        "type".to_owned(),
+                        serde_json::Value::String("bool".to_owned()),
+                    );
+                    obj.entry("value".to_owned())
+                        .or_insert(serde_json::Value::Bool(false));
+                }
+                Some("bool") => {
+                    obj.entry("value".to_owned())
+                        .or_insert(serde_json::Value::Bool(false));
+                }
+                Some("text") => {
+                    obj.entry("value".to_owned())
+                        .or_insert_with(|| serde_json::Value::String(String::new()));
+                }
+                Some("enum") => {
+                    if !obj.contains_key("value")
+                        && let Some(first_val) = obj
+                            .get("options")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|opts| opts.first())
+                            .and_then(|opt| opt.get("value"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    {
+                        obj.insert("value".to_owned(), serde_json::Value::String(first_val));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let field: UiField = serde_json::from_value(item).map_err(serde::de::Error::custom)?;
+        out.push(field);
+    }
+    Ok(out)
+}
+
+/// `provides.video`：影视契约声明（清单与类型于 `v0.7.12` 冻结，运行期功能区于 `v0.9.0` 开放）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoContractSpec {
+    pub version: u32,
+    #[serde(default)]
+    pub search: bool,
+    #[serde(default)]
+    pub browse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<InstancesSpec>,
+}
+
+impl VideoContractSpec {
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.version == 0 {
+            return Err(ManifestError(
+                "provides.video.version 须为正整数".to_owned(),
+            ));
+        }
+        if let Some(instances) = &self.instances {
+            if instances.fields.is_empty() {
+                return Err(ManifestError(
+                    "provides.video.instances.fields 不能为空".to_owned(),
+                ));
+            }
+            let mut keys = BTreeSet::new();
+            for field in &instances.fields {
+                let key = field.key();
+                validate_identifier(key, "provides.video.instances.fields[].key")?;
+                if !keys.insert(key) {
+                    return Err(ManifestError(format!(
+                        "provides.video.instances.fields 中 key 重复：{key}"
+                    )));
+                }
+                if matches!(field, UiField::Otp { .. }) {
+                    return Err(ManifestError(
+                        "provides.video.instances.fields 不允许使用 otp 字段".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `provides.torrent`：种子搜索契约声明（清单与类型于 `v0.7.12` 冻结，运行期跨源聚合于 `v0.9.x` 开放）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TorrentContractSpec {
+    pub version: u32,
+    #[serde(default)]
+    pub files: bool,
+}
+
+impl TorrentContractSpec {
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.version == 0 {
+            return Err(ManifestError(
+                "provides.torrent.version 须为正整数".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `provides.storage`：位置与存储源契约声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageContractSpec {
+    pub version: u32,
+    #[serde(default)]
+    pub accounts: bool,
+}
+
+impl StorageContractSpec {
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.version == 0 {
+            return Err(ManifestError(
+                "provides.storage.version 须为正整数".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `generic` 筛选器的类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericFilterKind {
+    Select,
+    Multi,
+    Toggle,
+}
+
+/// `generic` 筛选器的单个候选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericFilterOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub label_i18n: Translations,
+}
+
+/// `generic` 清单与页面共用的筛选器定义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericFilter {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub label_i18n: Translations,
+    #[serde(rename = "type")]
+    pub kind: GenericFilterKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<GenericFilterOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+}
+
+impl GenericFilter {
+    pub fn validate(&self, context: &str) -> Result<(), String> {
+        validate_identifier(&self.id, &format!("{context}.id")).map_err(|e| e.0)?;
+        validate_single_line(&self.label, &format!("{context}.label"), 64)?;
+        match self.kind {
+            GenericFilterKind::Toggle => {
+                if !self.options.is_empty() {
+                    return Err(format!("{context} 为 toggle 类型时不允许携带 options"));
+                }
+                if let Some(val) = &self.value
+                    && !val.is_boolean()
+                {
+                    return Err(format!("{context} 为 toggle 类型时 value 须为布尔值"));
+                }
+            }
+            GenericFilterKind::Select | GenericFilterKind::Multi => {
+                if self.options.is_empty() {
+                    return Err(format!("{context} 缺少非空 options"));
+                }
+                let mut seen = BTreeSet::new();
+                for opt in &self.options {
+                    validate_single_line(&opt.id, &format!("{context}.options[].id"), 128)?;
+                    validate_single_line(&opt.label, &format!("{context}.options[].label"), 64)?;
+                    if !seen.insert(opt.id.as_str()) {
+                        return Err(format!("{context}.options 中 id 重复：{}", opt.id));
+                    }
+                }
+                if let Some(val) = &self.value {
+                    match self.kind {
+                        GenericFilterKind::Select => {
+                            let Some(s) = val.as_str() else {
+                                return Err(format!("{context} 为 select 类型时 value 须为字符串"));
+                            };
+                            if !s.is_empty() && !seen.contains(s) {
+                                return Err(format!("{context} 的选中值 {s:?} 不在 options 中"));
+                            }
+                        }
+                        GenericFilterKind::Multi => {
+                            let Some(arr) = val.as_array() else {
+                                return Err(format!(
+                                    "{context} 为 multi 类型时 value 须为字符串数组"
+                                ));
+                            };
+                            for item in arr {
+                                let Some(s) = item.as_str() else {
+                                    return Err(format!("{context} 的 multi value 元素须为字符串"));
+                                };
+                                if !seen.contains(s) {
+                                    return Err(format!(
+                                        "{context} 的选中值 {s:?} 不在 options 中"
+                                    ));
+                                }
+                            }
+                        }
+                        GenericFilterKind::Toggle => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `provides.generic.search` 能力声明。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericSearchSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<GenericFilter>,
+}
+
+/// `provides.generic.lists[]` 账户列表入口声明（出现在位置左栏「账户」下）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericListEntry {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub title_i18n: Translations,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_account: bool,
+}
+
+/// `provides.generic`：通用列表与搜索契约声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericContractSpec {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<GenericSearchSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<GenericListEntry>,
+}
+
+impl GenericContractSpec {
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.version == 0 {
+            return Err(ManifestError(
+                "provides.generic.version 须为正整数".to_owned(),
+            ));
+        }
+        if self.lists.len() > MAX_GENERIC_LISTS {
+            return Err(ManifestError(format!(
+                "provides.generic.lists 最多允许 {MAX_GENERIC_LISTS} 项，当前为 {} 项",
+                self.lists.len()
+            )));
+        }
+        let mut list_ids = BTreeSet::new();
+        for entry in &self.lists {
+            validate_identifier(&entry.id, "provides.generic.lists[].id")?;
+            if !list_ids.insert(entry.id.as_str()) {
+                return Err(ManifestError(format!(
+                    "provides.generic.lists 中 id 重复：{}",
+                    entry.id
+                )));
+            }
+            validate_single_line(&entry.title, "provides.generic.lists[].title", 64)
+                .map_err(ManifestError)?;
+        }
+        if let Some(search) = &self.search {
+            if search.filters.len() > MAX_GENERIC_FILTERS {
+                return Err(ManifestError(format!(
+                    "provides.generic.search.filters 最多允许 {MAX_GENERIC_FILTERS} 项"
+                )));
+            }
+            let mut filter_ids = BTreeSet::new();
+            for filter in &search.filters {
+                filter
+                    .validate("provides.generic.search.filters")
+                    .map_err(ManifestError)?;
+                if !filter_ids.insert(filter.id.as_str()) {
+                    return Err(ManifestError(format!(
+                        "provides.generic.search.filters 中 id 重复：{}",
+                        filter.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 冻结的 video / torrent 运行期数据结构（v0.7.12 冻结，v0.9.0 / v0.9.x 开放调度）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCategoryKind {
+    Movie,
+    Series,
+    Anime,
+    Doc,
+    Variety,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoCategory {
+    pub id: String,
+    pub label: String,
+    pub kind: VideoCategoryKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoIdentities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub douban: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imdb: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoWork {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episodes_total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identities: Option<VideoIdentities>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoLineFormat {
+    M3u8,
+    Mp4,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoEpisode {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoLine {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<VideoLineFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    pub episodes: Vec<VideoEpisode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoDetail {
+    pub work: VideoWork,
+    pub lines: Vec<VideoLine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoResolveKind {
+    Hls,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoResolveOutput {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    pub kind: VideoResolveKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ValidateInstanceOutput {
+    Ok { ok: bool, name: String },
+    Failed { ok: bool, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TorrentSearchItem {
+    pub name: String,
+    pub infohash: String,
+    pub size: u64,
+    pub seeders: u64,
+    pub leechers: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TorrentSearchOutput {
+    pub torrents: Vec<TorrentSearchItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TorrentFileEntry {
+    pub path: String,
+    pub size: u64,
+}
+
+// ---------------------------------------------------------------------------
+// 运行期契约 1：claims.resolve_url
+// ---------------------------------------------------------------------------
+
+/// `claims.resolve_url` 返回的单条下载项。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContractDownloadItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_checksum: Option<String>,
+}
+
+/// 指向影视作品的带类型容器引用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoContainerRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub work_id: String,
+}
+
+/// 指向存储源目录或频道的带类型容器引用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageContainerRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub root: String,
+    pub path: String,
+}
+
+/// 指向通用列表页面的带类型容器引用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericContainerRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub target: String,
+}
+
+/// `claims.resolve_url` 返回的带类型容器引用（三选一）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContainerRef {
+    Video(VideoContainerRef),
+    Storage(StorageContainerRef),
+    Generic(GenericContainerRef),
+}
+
+/// `claims.resolve_url` 的运行期输出：互斥二选一。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ResolveUrlOutput {
+    Download(Vec<ContractDownloadItem>),
+    Open(ContainerRef),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawResolveUrlOk {
+    #[serde(default)]
+    download: Option<Vec<RawDownloadItem>>,
+    #[serde(default)]
+    open: Option<RawContainerRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDownloadItem {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    expected_checksum: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawContainerRef {
+    #[serde(default)]
+    video: Option<VideoContainerRef>,
+    #[serde(default)]
+    storage: Option<StorageContainerRef>,
+    #[serde(default)]
+    generic: Option<GenericContainerRef>,
+}
+
+/// 解析并严格校验 `claims.resolve_url` 的 `ok` 载荷。
+pub fn parse_resolve_url_ok(value: serde_json::Value) -> Result<ResolveUrlOutput, String> {
+    let raw: RawResolveUrlOk = serde_json::from_value(value)
+        .map_err(|err| format!("claims.resolve_url 响应格式错误：{err}"))?;
+    match (raw.download, raw.open) {
+        (Some(items), None) => {
+            if items.is_empty() {
+                return Err("claims.resolve_url 的 download 列表不能为空".to_owned());
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.into_iter().enumerate() {
+                validate_http_url(&item.url, &format!("download[{idx}].url"))?;
+                if let Some(title) = &item.title {
+                    validate_single_line(title, &format!("download[{idx}].title"), 256)?;
+                }
+                if let Some(id) = &item.id {
+                    validate_single_line(id, &format!("download[{idx}].id"), 256)?;
+                }
+                let headers = validate_headers(item.headers, &format!("download[{idx}].headers"))?;
+                let duration = item.duration.filter(|d| d.is_finite() && *d >= 0.0);
+                let expected_checksum = match item.expected_checksum.as_deref() {
+                    Some(raw_sum) => {
+                        Some(normalize_expected_checksum(raw_sum).ok_or_else(|| {
+                            format!("download[{idx}].expected_checksum 格式不合法")
+                        })?)
+                    }
+                    None => None,
+                };
+                out.push(ContractDownloadItem {
+                    id: item.id,
+                    title: item.title,
+                    url: item.url,
+                    headers,
+                    size: item.size,
+                    duration,
+                    expected_checksum,
+                });
+            }
+            Ok(ResolveUrlOutput::Download(out))
+        }
+        (None, Some(open)) => match (open.video, open.storage, open.generic) {
+            (Some(video), None, None) => {
+                if let Some(inst) = &video.instance {
+                    validate_single_line(inst, "open.video.instance", 128)?;
+                }
+                validate_single_line(&video.work_id, "open.video.work_id", 256)?;
+                Ok(ResolveUrlOutput::Open(ContainerRef::Video(video)))
+            }
+            (None, Some(storage), None) => {
+                if let Some(acc) = &storage.account {
+                    validate_account_id(acc)?;
+                }
+                validate_single_line(&storage.root, "open.storage.root", 256)?;
+                validate_path_string(&storage.path, "open.storage.path")?;
+                Ok(ResolveUrlOutput::Open(ContainerRef::Storage(storage)))
+            }
+            (None, None, Some(generic)) => {
+                if let Some(acc) = &generic.account {
+                    validate_account_id(acc)?;
+                }
+                validate_single_line(&generic.target, "open.generic.target", 512)?;
+                Ok(ResolveUrlOutput::Open(ContainerRef::Generic(generic)))
+            }
+            _ => {
+                Err("claims.resolve_url 的 open 须恰好包含 video、storage、generic 之一".to_owned())
+            }
+        },
+        _ => Err("claims.resolve_url 的 ok 须恰好包含 download 或 open 之一".to_owned()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 运行期契约 2：storage（roots / list / resolve）
+// ---------------------------------------------------------------------------
+
+/// 存储源根节点种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageRootKind {
+    Folder,
+    Chat,
+    Group,
+    Topic,
+}
+
+impl StorageRootKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageRootKind::Folder => "folder",
+            StorageRootKind::Chat => "chat",
+            StorageRootKind::Group => "group",
+            StorageRootKind::Topic => "topic",
+        }
+    }
+}
+
+/// `storage.roots` 返回的单个根节点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageRoot {
+    pub id: String,
+    pub name: String,
+    pub kind: StorageRootKind,
+}
+
+/// `storage.list` 返回的单个目录或文件条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageEntry {
+    pub name: String,
+    pub path: String,
+    pub dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+}
+
+/// `storage.list` 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageListOutput {
+    pub entries: Vec<StorageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// `storage.resolve` 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageResolveOutput {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+}
+
+/// 解析并校验 `storage.roots` 响应（`{"roots": [...]}`）。
+pub fn parse_storage_roots_ok(value: serde_json::Value) -> Result<Vec<StorageRoot>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawRootsOk {
+        roots: Vec<StorageRoot>,
+    }
+    let raw: RawRootsOk = serde_json::from_value(value)
+        .map_err(|err| format!("storage.roots 响应格式错误：{err}"))?;
+    let mut seen = BTreeSet::new();
+    for (idx, root) in raw.roots.iter().enumerate() {
+        validate_single_line(&root.id, &format!("roots[{idx}].id"), 256)?;
+        validate_single_line(&root.name, &format!("roots[{idx}].name"), 256)?;
+        if !seen.insert(root.id.as_str()) {
+            return Err(format!("storage.roots 中存在重复根节点 id：{}", root.id));
+        }
+    }
+    Ok(raw.roots)
+}
+
+/// 解析并校验 `storage.list` 响应（`{"entries": [...], "next"?: "..."}`）。
+pub fn parse_storage_list_ok(value: serde_json::Value) -> Result<StorageListOutput, String> {
+    let out: StorageListOutput =
+        serde_json::from_value(value).map_err(|err| format!("storage.list 响应格式错误：{err}"))?;
+    if let Some(next) = &out.next {
+        validate_cursor(next, "storage.list.next")?;
+    }
+    for (idx, entry) in out.entries.iter().enumerate() {
+        validate_single_line(&entry.name, &format!("entries[{idx}].name"), 256)?;
+        validate_path_string(&entry.path, &format!("entries[{idx}].path"))?;
+        if let Some(mtime) = &entry.mtime {
+            validate_single_line(mtime, &format!("entries[{idx}].mtime"), 64)?;
+        }
+        if let Some(mime) = &entry.mime {
+            validate_single_line(mime, &format!("entries[{idx}].mime"), 128)?;
+        }
+        if let Some(res) = &entry.resolution {
+            validate_single_line(res, &format!("entries[{idx}].resolution"), 32)?;
+        }
+        if let Some(thumb) = &entry.thumb {
+            validate_https_image_url(thumb, &format!("entries[{idx}].thumb"))?;
+        }
+    }
+    Ok(out)
+}
+
+/// 解析并校验 `storage.resolve` 响应（`{"url": "...", "headers"?: {...}}`）。
+pub fn parse_storage_resolve_ok(value: serde_json::Value) -> Result<StorageResolveOutput, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawStorageResolveOk {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    }
+    let raw: RawStorageResolveOk = serde_json::from_value(value)
+        .map_err(|err| format!("storage.resolve 响应格式错误：{err}"))?;
+    validate_http_url(&raw.url, "storage.resolve.url")?;
+    let headers = validate_headers(raw.headers, "storage.resolve.headers")?;
+    Ok(StorageResolveOutput {
+        url: raw.url,
+        headers,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 运行期契约 3：generic（search / list）
+// ---------------------------------------------------------------------------
+
+/// `generic` 封闭词表属性键（15 个固定键，扩充须改宿主并发版）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttrKey {
+    Size,
+    Duration,
+    UpdatedAt,
+    Year,
+    Episodes,
+    Files,
+    Seeders,
+    Leechers,
+    Downloads,
+    Likes,
+    Stars,
+    Resolution,
+    Language,
+    Region,
+    License,
+}
+
+impl AttrKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AttrKey::Size => "size",
+            AttrKey::Duration => "duration",
+            AttrKey::UpdatedAt => "updated_at",
+            AttrKey::Year => "year",
+            AttrKey::Episodes => "episodes",
+            AttrKey::Files => "files",
+            AttrKey::Seeders => "seeders",
+            AttrKey::Leechers => "leechers",
+            AttrKey::Downloads => "downloads",
+            AttrKey::Likes => "likes",
+            AttrKey::Stars => "stars",
+            AttrKey::Resolution => "resolution",
+            AttrKey::Language => "language",
+            AttrKey::Region => "region",
+            AttrKey::License => "license",
+        }
+    }
+
+    pub fn parse_known(raw: &str) -> Option<Self> {
+        match raw {
+            "size" => Some(AttrKey::Size),
+            "duration" => Some(AttrKey::Duration),
+            "updated_at" => Some(AttrKey::UpdatedAt),
+            "year" => Some(AttrKey::Year),
+            "episodes" => Some(AttrKey::Episodes),
+            "files" => Some(AttrKey::Files),
+            "seeders" => Some(AttrKey::Seeders),
+            "leechers" => Some(AttrKey::Leechers),
+            "downloads" => Some(AttrKey::Downloads),
+            "likes" => Some(AttrKey::Likes),
+            "stars" => Some(AttrKey::Stars),
+            "resolution" => Some(AttrKey::Resolution),
+            "language" => Some(AttrKey::Language),
+            "region" => Some(AttrKey::Region),
+            "license" => Some(AttrKey::License),
+            _ => None,
+        }
+    }
+
+    pub fn is_integer(self) -> bool {
+        matches!(
+            self,
+            AttrKey::Size
+                | AttrKey::Duration
+                | AttrKey::Year
+                | AttrKey::Episodes
+                | AttrKey::Files
+                | AttrKey::Seeders
+                | AttrKey::Leechers
+                | AttrKey::Downloads
+                | AttrKey::Likes
+                | AttrKey::Stars
+        )
+    }
+}
+
+/// 封闭词表属性的值（强类型匹配所属 `AttrKey`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttrValue {
+    Int(u64),
+    Text(String),
+}
+
+impl Serialize for AttrValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            AttrValue::Int(v) => serializer.serialize_u64(*v),
+            AttrValue::Text(s) => serializer.serialize_str(s),
+        }
+    }
+}
+
+/// `generic` 的封闭词表属性集合。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct GenericAttrs(pub BTreeMap<AttrKey, AttrValue>);
+
+impl GenericAttrs {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for GenericAttrs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (raw_key, val) in raw {
+            let Some(key) = AttrKey::parse_known(&raw_key) else {
+                return Err(serde::de::Error::custom(format!(
+                    "attrs 包含不在封闭词表中的键 {raw_key:?}"
+                )));
+            };
+            if key.is_integer() {
+                let Some(num) = val.as_u64() else {
+                    return Err(serde::de::Error::custom(format!(
+                        "attrs.{raw_key} 须为非负整数"
+                    )));
+                };
+                out.insert(key, AttrValue::Int(num));
+            } else {
+                let Some(text) = val.as_str() else {
+                    return Err(serde::de::Error::custom(format!(
+                        "attrs.{raw_key} 须为字符串"
+                    )));
+                };
+                validate_single_line(text, &format!("attrs.{raw_key}"), 128)
+                    .map_err(serde::de::Error::custom)?;
+                out.insert(key, AttrValue::Text(text.to_owned()));
+            }
+        }
+        Ok(GenericAttrs(out))
+    }
+}
+
+/// 图片画幅比例。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageAspect {
+    Poster,
+    Wide,
+    Square,
+    Icon,
+}
+
+/// 受控图片引用（`url` 仅允许 `https://`，由宿主代理加载）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractImage {
+    pub url: String,
+    pub aspect: ImageAspect,
+}
+
+impl ContractImage {
+    pub fn validate(&self, context: &str) -> Result<(), String> {
+        validate_https_image_url(&self.url, &format!("{context}.url"))
+    }
+}
+
+/// `generic` 视图模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericView {
+    Rows,
+    Grid,
+    Chips,
+}
+
+/// `generic` 头部卡片。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericHeader {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ContractImage>,
+    #[serde(default, skip_serializing_if = "GenericAttrs::is_empty")]
+    pub attrs: GenericAttrs,
+}
+
+/// 面包屑路径段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericPathCrumb {
+    pub label: String,
+    pub target: String,
+}
+
+/// 页签选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericTabOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+}
+
+/// 页签条。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericTabs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub value: String,
+    pub options: Vec<GenericTabOption>,
+}
+
+/// 排序选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericSortOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// 排序选择器。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericSort {
+    pub value: String,
+    pub options: Vec<GenericSortOption>,
+}
+
+/// 选择模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericSelectMode {
+    #[default]
+    None,
+    Multi,
+}
+
+/// 强标识键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityKey {
+    Infohash,
+    Sha256,
+    Imdb,
+    Tmdb,
+    Douban,
+}
+
+/// 条目点击/打开行为。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GenericItemOpen {
+    Download {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_checksum: Option<String>,
+    },
+    Page {
+        target: String,
+    },
+    Expand {
+        target: String,
+    },
+}
+
+/// 通用列表条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ContractImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<String>,
+    #[serde(default, skip_serializing_if = "GenericAttrs::is_empty")]
+    pub attrs: GenericAttrs,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identities: BTreeMap<IdentityKey, String>,
+    pub open: GenericItemOpen,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preselect: bool,
+}
+
+/// 通用列表分节。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<GenericView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<GenericItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+}
+
+/// 订阅提示（`v0.11.0` 消费）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericSubscribe {
+    pub label: String,
+}
+
+/// `generic.search` / `generic.list` 的页面结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericPage {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<GenericHeader>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<GenericPathCrumb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<GenericTabs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<GenericFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<GenericSort>,
+    pub view: GenericView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<AttrKey>,
+    #[serde(default)]
+    pub select: GenericSelectMode,
+    pub sections: Vec<GenericSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscribe: Option<GenericSubscribe>,
+}
+
+/// 解析并严格校验 `generic.search` / `generic.list` 返回的 `Page`（自动执行 `chips -> rows` 退回规则）。
+pub fn parse_generic_page_ok(value: serde_json::Value) -> Result<GenericPage, String> {
+    let mut page: GenericPage =
+        serde_json::from_value(value).map_err(|err| format!("generic Page 响应格式错误：{err}"))?;
+    validate_and_normalize_generic_page(&mut page)?;
+    Ok(page)
+}
+
+/// 校验并规整 [`GenericPage`] 的全部硬上限、封闭词表、HTTPS 图片及 `chips` 自动退回规则。
+pub fn validate_and_normalize_generic_page(page: &mut GenericPage) -> Result<(), String> {
+    validate_single_line(&page.title, "page.title", 256)?;
+    if page.columns.len() > MAX_GENERIC_COLUMNS {
+        return Err(format!(
+            "page.columns 最多允许 {MAX_GENERIC_COLUMNS} 列，当前为 {} 列",
+            page.columns.len()
+        ));
+    }
+    let mut col_set = BTreeSet::new();
+    for col in &page.columns {
+        if !col_set.insert(*col) {
+            return Err(format!("page.columns 存在重复列：{}", col.as_str()));
+        }
+    }
+    if page.filters.len() > MAX_GENERIC_FILTERS {
+        return Err(format!(
+            "page.filters 最多允许 {MAX_GENERIC_FILTERS} 项，当前为 {} 项",
+            page.filters.len()
+        ));
+    }
+    let mut filter_ids = BTreeSet::new();
+    for (idx, filter) in page.filters.iter().enumerate() {
+        filter.validate(&format!("page.filters[{idx}]"))?;
+        if !filter_ids.insert(filter.id.as_str()) {
+            return Err(format!("page.filters 中 id 重复：{}", filter.id));
+        }
+    }
+    if let Some(header) = &mut page.header {
+        validate_single_line(&header.title, "page.header.title", 256)?;
+        if let Some(sub) = &header.subtitle {
+            validate_single_line(sub, "page.header.subtitle", 256)?;
+        }
+        if let Some(desc) = &mut header.description {
+            if desc.contains('\r') {
+                *desc = desc.replace("\r\n", "\n").replace('\r', "\n");
+            }
+            validate_multiline(
+                desc,
+                "page.header.description",
+                MAX_GENERIC_DESCRIPTION_CHARS * 4,
+            )?;
+            if desc.chars().count() > MAX_GENERIC_DESCRIPTION_CHARS {
+                return Err(format!(
+                    "page.header.description 不能超过 {MAX_GENERIC_DESCRIPTION_CHARS} 个字符"
+                ));
+            }
+        }
+        if let Some(image) = &header.image {
+            image.validate("page.header.image")?;
+        }
+    }
+    for (idx, crumb) in page.path.iter().enumerate() {
+        validate_single_line(&crumb.label, &format!("page.path[{idx}].label"), 128)?;
+        validate_single_line(&crumb.target, &format!("page.path[{idx}].target"), 512)?;
+    }
+    if let Some(tabs) = &page.tabs {
+        if let Some(label) = &tabs.label {
+            validate_single_line(label, "page.tabs.label", 64)?;
+        }
+        if tabs.options.is_empty() {
+            return Err("page.tabs.options 不能为空".to_owned());
+        }
+        if tabs.options.len() > MAX_GENERIC_TABS {
+            return Err(format!(
+                "page.tabs.options 最多允许 {MAX_GENERIC_TABS} 项，当前为 {} 项",
+                tabs.options.len()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for (idx, opt) in tabs.options.iter().enumerate() {
+            validate_single_line(&opt.id, &format!("page.tabs.options[{idx}].id"), 128)?;
+            validate_single_line(&opt.label, &format!("page.tabs.options[{idx}].label"), 64)?;
+            if !seen.insert(opt.id.as_str()) {
+                return Err(format!("page.tabs.options 中 id 重复：{}", opt.id));
+            }
+        }
+        if !seen.contains(tabs.value.as_str()) {
+            return Err(format!("page.tabs.value {:?} 不在 options 中", tabs.value));
+        }
+    }
+    if let Some(sort) = &page.sort {
+        if sort.options.is_empty() {
+            return Err("page.sort.options 不能为空".to_owned());
+        }
+        let mut seen = BTreeSet::new();
+        for (idx, opt) in sort.options.iter().enumerate() {
+            validate_single_line(&opt.id, &format!("page.sort.options[{idx}].id"), 128)?;
+            validate_single_line(&opt.label, &format!("page.sort.options[{idx}].label"), 64)?;
+            if !seen.insert(opt.id.as_str()) {
+                return Err(format!("page.sort.options 中 id 重复：{}", opt.id));
+            }
+        }
+        if !seen.contains(sort.value.as_str()) {
+            return Err(format!("page.sort.value {:?} 不在 options 中", sort.value));
+        }
+    }
+    if let Some(cursor) = &page.next_cursor {
+        validate_cursor(cursor, "page.next_cursor")?;
+    }
+    if let Some(sub) = &page.subscribe {
+        validate_single_line(&sub.label, "page.subscribe.label", 64)?;
+    }
+
+    let mut page_level_chips_overflow = false;
+    for (s_idx, section) in page.sections.iter_mut().enumerate() {
+        if let Some(title) = &section.title {
+            validate_single_line(title, &format!("sections[{s_idx}].title"), 256)?;
+        }
+        if let Some(caption) = &section.caption {
+            validate_single_line(caption, &format!("sections[{s_idx}].caption"), 256)?;
+        }
+        let mut section_chips_overflow = false;
+        let mut item_ids = BTreeSet::new();
+        for (i_idx, item) in section.items.iter_mut().enumerate() {
+            let prefix = format!("sections[{s_idx}].items[{i_idx}]");
+            validate_single_line(&item.id, &format!("{prefix}.id"), 256)?;
+            if !item_ids.insert(item.id.clone()) {
+                return Err(format!("sections[{s_idx}] 中存在重复条目 id：{}", item.id));
+            }
+            validate_single_line(&item.title, &format!("{prefix}.title"), 256)?;
+            if item.title.chars().count() > MAX_GENERIC_CHIPS_TITLE_CHARS {
+                section_chips_overflow = true;
+            }
+            if let Some(sub) = &item.subtitle {
+                validate_single_line(sub, &format!("{prefix}.subtitle"), 256)?;
+            }
+            if let Some(image) = &item.image {
+                image.validate(&format!("{prefix}.image"))?;
+            }
+            if item.badges.len() > MAX_GENERIC_BADGES {
+                return Err(format!(
+                    "{prefix}.badges 最多允许 {MAX_GENERIC_BADGES} 个，当前为 {} 个",
+                    item.badges.len()
+                ));
+            }
+            for (b_idx, badge) in item.badges.iter().enumerate() {
+                validate_single_line(badge, &format!("{prefix}.badges[{b_idx}]"), 64)?;
+                if badge.chars().count() > MAX_GENERIC_BADGE_CHARS {
+                    return Err(format!(
+                        "{prefix}.badges[{b_idx}] 超过 {MAX_GENERIC_BADGE_CHARS} 个字符上限"
+                    ));
+                }
+            }
+            for (id_key, id_val) in &item.identities {
+                validate_single_line(id_val, &format!("{prefix}.identities.{id_key:?}"), 128)?;
+            }
+            match &mut item.open {
+                GenericItemOpen::Download {
+                    url,
+                    headers,
+                    expected_checksum,
+                } => {
+                    if let Some(u) = url {
+                        validate_http_url(u, &format!("{prefix}.open.url"))?;
+                    }
+                    let validated = validate_headers(
+                        std::mem::take(headers),
+                        &format!("{prefix}.open.headers"),
+                    )?;
+                    *headers = validated.into_iter().collect();
+                    if let Some(raw_sum) = expected_checksum.as_deref() {
+                        let norm = normalize_expected_checksum(raw_sum)
+                            .ok_or_else(|| format!("{prefix}.open.expected_checksum 格式不合法"))?;
+                        *expected_checksum = Some(norm);
+                    }
+                }
+                GenericItemOpen::Page { target } | GenericItemOpen::Expand { target } => {
+                    validate_single_line(target, &format!("{prefix}.open.target"), 512)?;
+                }
+            }
+        }
+
+        // chips 视图下任一条目标题超过 6 个字符时宿主自动退回 rows
+        match section.view {
+            Some(GenericView::Chips) if section_chips_overflow => {
+                section.view = Some(GenericView::Rows);
+            }
+            None if page.view == GenericView::Chips && section_chips_overflow => {
+                page_level_chips_overflow = true;
+            }
+            _ => {}
+        }
+    }
+    if page_level_chips_overflow {
+        page.view = GenericView::Rows;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 公共边界校验辅助函数
+// ---------------------------------------------------------------------------
+
+/// 校验单行非空纯文本（无控制字符，UTF-8 长度不超过 `max_bytes`）。
+fn validate_single_line(text: &str, what: &str, max_bytes: usize) -> Result<(), String> {
+    if text.trim().is_empty() || text.len() > max_bytes || text.chars().any(char::is_control) {
+        return Err(format!(
+            "{what} 须为非空单行纯文本且不超过 {max_bytes} 字节"
+        ));
+    }
+    Ok(())
+}
+
+/// 校验多行纯文本（允许换行 `\n` 与制表符 `\t`，拒绝其余控制字符，UTF-8 长度不超过 `max_bytes`）。
+fn validate_multiline(text: &str, what: &str, max_bytes: usize) -> Result<(), String> {
+    if text.trim().is_empty()
+        || text.len() > max_bytes
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(format!(
+            "{what} 须为非空纯文本（不含非法控制字符）且不超过 {max_bytes} 字节"
+        ));
+    }
+    Ok(())
+}
+
+/// 校验分页游标（不透明字符串，非空、无控制字符、UTF-8 长度 `<= 256` 字节）。
+pub fn validate_cursor(cursor: &str, field: &str) -> Result<(), String> {
+    if cursor.is_empty() || cursor.len() > MAX_CURSOR_BYTES || cursor.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{field} 须为非空、无控制字符且不超过 {MAX_CURSOR_BYTES} 字节的不透明游标"
+        ));
+    }
+    Ok(())
+}
+
+/// 校验存储路径字符串（允许空串表示根目录，不允许控制字符或过长路径）。
+pub fn validate_path_string(path: &str, field: &str) -> Result<(), String> {
+    if path.len() > 2048 || path.chars().any(char::is_control) {
+        return Err(format!("{field} 不能含控制字符且不超过 2048 字节"));
+    }
+    Ok(())
+}
+
+/// 校验下载 URL：仅允许 `http://` 或 `https://` 且包含有效主机。
+pub fn validate_http_url(raw: &str, field: &str) -> Result<(), String> {
+    let parsed = Url::parse(raw).map_err(|err| format!("{field} 不是合法 URL：{err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("{field} 仅允许 http:// 或 https:// 网址"));
+    }
+    Ok(())
+}
+
+/// 校验契约图片 URL：严格仅允许 `https://`、包含有效主机且禁止 userinfo。
+pub fn validate_https_image_url(raw: &str, field: &str) -> Result<(), String> {
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{field} 不能包含控制字符"));
+    }
+    let parsed = Url::parse(raw).map_err(|err| format!("{field} 不是合法 URL：{err}"))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err(format!("{field} 仅允许 https:// 图片地址"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{field} 禁止在图片 URL 中携带凭据"));
+    }
+    Ok(())
+}
+
+/// 校验插件返回的附加请求头：过滤非法控制字符，拒绝空头名与危险换行注入。
+fn validate_headers(
+    headers: BTreeMap<String, String>,
+    field: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if headers.len() > 32 {
+        return Err(format!("{field} 最多允许 32 个请求头"));
+    }
+    let mut out = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(format!("{field} 包含不合法的请求头名称 {name:?}"));
+        }
+        if value.len() > 8192 || value.chars().any(char::is_control) {
+            return Err(format!("{field}.{name} 包含控制字符或超过长度上限"));
+        }
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn generic_page_enforces_closed_attrs_limits_https_and_chips_fallback() {
+        let valid = json!({
+            "title": "Releases",
+            "header": {
+                "title": "solen-app/solen",
+                "description": "Solen release archive",
+                "image": { "url": "https://cdn.example.org/icon.png", "aspect": "icon" },
+                "attrs": { "stars": 1200, "license": "MIT", "updated_at": "2026-12-24T00:00:00Z" }
+            },
+            "view": "chips",
+            "columns": ["size", "downloads", "updated_at"],
+            "filters": [
+                {
+                    "id": "kind",
+                    "label": "类型",
+                    "type": "select",
+                    "options": [{ "id": "all", "label": "全部" }],
+                    "value": "all"
+                }
+            ],
+            "tabs": {
+                "value": "releases",
+                "options": [
+                    { "id": "releases", "label": "发行版", "count": 5 },
+                    { "id": "tags", "label": "标签" }
+                ]
+            },
+            "sections": [
+                {
+                    "title": "标签",
+                    "items": [
+                        {
+                            "id": "i1",
+                            "title": "七个字以上的标题",
+                            "badges": ["v0.7.12", "macOS"],
+                            "attrs": { "size": 1024 },
+                            "identities": { "sha256": "deadbeef" },
+                            "open": { "kind": "download", "url": "https://cdn.example.org/a.dmg" }
+                        }
+                    ]
+                }
+            ],
+            "next_cursor": "cursor-1"
+        });
+        let page = parse_generic_page_ok(valid).unwrap();
+        assert_eq!(
+            page.view,
+            GenericView::Rows,
+            "chips 标题超过 6 字符时应自动退回 rows"
+        );
+
+        // 短标题（<= 6 字符）保持 chips
+        let short_chips = json!({
+            "title": "短标签",
+            "view": "chips",
+            "sections": [
+                {
+                    "items": [
+                        { "id": "c1", "title": "六字符以内", "open": { "kind": "page", "target": "t1" } }
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            parse_generic_page_ok(short_chips).unwrap().view,
+            GenericView::Chips
+        );
+
+        // 非封闭词表 attr 必须拒绝
+        let unknown_attr = json!({
+            "title": "Bad",
+            "view": "rows",
+            "sections": [{
+                "items": [{
+                    "id": "1",
+                    "title": "a",
+                    "attrs": { "custom_color": "red" },
+                    "open": { "kind": "download" }
+                }]
+            }]
+        });
+        assert!(parse_generic_page_ok(unknown_attr).is_err());
+
+        // Image.url 非 https 必须拒绝
+        let http_image = json!({
+            "title": "BadImg",
+            "view": "grid",
+            "sections": [{
+                "items": [{
+                    "id": "1",
+                    "title": "a",
+                    "image": { "url": "http://example.org/a.png", "aspect": "square" },
+                    "open": { "kind": "download" }
+                }]
+            }]
+        });
+        assert!(parse_generic_page_ok(http_image).is_err());
+
+        // columns > 3、filters > 4、tabs > 12、badges > 3、badge > 12 字符、description > 600、next_cursor > 256 字节均拒绝
+        let too_many_cols = json!({
+            "title": "Cols",
+            "view": "rows",
+            "columns": ["size", "downloads", "stars", "likes"],
+            "sections": []
+        });
+        assert!(parse_generic_page_ok(too_many_cols).is_err());
+
+        let too_long_desc = json!({
+            "title": "Desc",
+            "header": { "title": "H", "description": "字".repeat(601) },
+            "view": "rows",
+            "sections": []
+        });
+        assert!(parse_generic_page_ok(too_long_desc).is_err());
+
+        let too_long_cursor = json!({
+            "title": "Cur",
+            "view": "rows",
+            "sections": [],
+            "next_cursor": "a".repeat(257)
+        });
+        assert!(parse_generic_page_ok(too_long_cursor).is_err());
+
+        let too_long_badge = json!({
+            "title": "Badge",
+            "view": "rows",
+            "sections": [{
+                "items": [{
+                    "id": "1",
+                    "title": "a",
+                    "badges": ["超过十二个字符的徽章文本啦"],
+                    "open": { "kind": "download" }
+                }]
+            }]
+        });
+        assert!(parse_generic_page_ok(too_long_badge).is_err());
+    }
+
+    #[test]
+    fn resolve_url_and_storage_parsers_validate_variants_and_bounds() {
+        let open_storage = json!({
+            "open": { "storage": { "account": "u1", "root": "drive", "path": "/docs" } }
+        });
+        assert_eq!(
+            parse_resolve_url_ok(open_storage).unwrap(),
+            ResolveUrlOutput::Open(ContainerRef::Storage(StorageContainerRef {
+                account: Some("u1".to_owned()),
+                root: "drive".to_owned(),
+                path: "/docs".to_owned(),
+            }))
+        );
+
+        let both = json!({
+            "download": [{ "url": "https://example.org/a.zip" }],
+            "open": { "generic": { "target": "repo/a" } }
+        });
+        assert!(parse_resolve_url_ok(both).is_err());
+
+        let list_ok = json!({
+            "entries": [{
+                "name": "a.mp4",
+                "path": "/a.mp4",
+                "dir": false,
+                "size": 100,
+                "thumb": "https://cdn.example.org/t.jpg"
+            }],
+            "next": "p2"
+        });
+        assert_eq!(parse_storage_list_ok(list_ok).unwrap().entries.len(), 1);
+
+        let bad_thumb = json!({
+            "entries": [{
+                "name": "a.mp4",
+                "path": "/a.mp4",
+                "dir": false,
+                "thumb": "http://cdn.example.org/t.jpg"
+            }]
+        });
+        assert!(parse_storage_list_ok(bad_thumb).is_err());
+    }
+}

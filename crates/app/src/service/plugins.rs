@@ -1110,6 +1110,32 @@ struct Installed {
 }
 
 impl Shared {
+    /// 列出全部装上的、等着装的及本次运行里未记入存储的插件信息。
+    pub(super) fn plugins_list(&self) -> Vec<PluginInfo> {
+        let mut accounts_map = {
+            let mut store = lock(&self.store);
+            store
+                .transaction()
+                .ok()
+                .and_then(|tx| store::all_plugin_accounts(&tx).ok())
+                .unwrap_or_default()
+        };
+        let plugins_root = self.plugins.home.root();
+        let registry = lock(&self.plugins.registry);
+        registry
+            .entries
+            .iter()
+            .map(|(id, entry)| {
+                info(
+                    id,
+                    entry,
+                    accounts_map.remove(id).unwrap_or_default(),
+                    plugins_root,
+                )
+            })
+            .collect()
+    }
+
     /// 插件 `id` 的记录或状态变了：发 [`Event::Plugin`] 并让等着的准备看一眼。
     pub(super) fn plugin_changed(&self, id: &str) {
         self.plugins.bump();
@@ -2949,28 +2975,7 @@ impl Handle {
 
     /// 装上的与等着装的插件，与这次运行里没装成的（还没记进存储）。
     pub fn plugins(&self) -> Vec<PluginInfo> {
-        let mut accounts_map = {
-            let mut store = lock(&self.shared.store);
-            store
-                .transaction()
-                .ok()
-                .and_then(|tx| store::all_plugin_accounts(&tx).ok())
-                .unwrap_or_default()
-        };
-        let plugins_root = self.shared.plugins.home.root();
-        let registry = lock(&self.shared.plugins.registry);
-        registry
-            .entries
-            .iter()
-            .map(|(id, entry)| {
-                info(
-                    id,
-                    entry,
-                    accounts_map.remove(id).unwrap_or_default(),
-                    plugins_root,
-                )
-            })
-            .collect()
+        self.shared.plugins_list()
     }
 
     /// 评估声明了权限 `permissions` 的插件在本服务当前插件目录上的实际运行隔离方式。
@@ -4045,6 +4050,7 @@ fn info(
             .and_then(|m| m.ui.as_ref())
             .map(|ui| ui.entries.clone())
             .unwrap_or_default(),
+        provides: manifest.and_then(|m| m.provides.clone()),
         accounts,
         update: entry.update.clone(),
     }

@@ -1,0 +1,611 @@
+//! 契约图片（`Image { url, aspect }`）的宿主受控 HTTPS 代理加载与内存/磁盘缓存。
+//!
+//! 安全不变量：
+//! - 严格仅允许 `https://`，禁止 userinfo；
+//! - 绝不携带任何用户账号凭据、Cookie 或插件私有请求头；
+//! - 手动校验每一跳重定向（最多 3 跳）及 DNS 解析结果，封禁回环/私网/链路本地/CGNAT/保留地址并固定解析 IP 防 DNS Rebinding；
+//! - 限制单图最大体积（4 MiB）与超时（15 秒），仅放行安全光栅图片格式（拒绝 SVG/HTML）。
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use hs_m3u8_core::{Proxy, Url};
+use sha2::{Digest as _, Sha256};
+
+use crate::Error;
+use crate::places::ProxiedImage;
+
+/// 单张代理图片的最大字节数（4 MiB）。
+pub const MAX_IMAGE_BYTES: usize = 4 << 20;
+/// 代理拉取单张图片的总超时时长。
+const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// 允许跟随的最大重定向跳数。
+const MAX_REDIRECTS: usize = 3;
+/// 内存缓存最大条目数。
+const MEMORY_CACHE_MAX_ENTRIES: usize = 64;
+/// 内存缓存最大总字节数（32 MiB）。
+const MEMORY_CACHE_MAX_BYTES: usize = 32 << 20;
+/// 磁盘缓存最多保留的图片条目数。
+const DISK_CACHE_MAX_ENTRIES: usize = 256;
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct CachedEntry {
+    key: String,
+    bytes: Vec<u8>,
+    content_type: String,
+}
+
+#[derive(Default)]
+struct MemoryCache {
+    entries: VecDeque<CachedEntry>,
+    total_bytes: usize,
+}
+
+impl MemoryCache {
+    fn get(&mut self, key: &str) -> Option<(Vec<u8>, String)> {
+        let pos = self.entries.iter().position(|entry| entry.key == key)?;
+        let entry = self.entries.remove(pos)?;
+        let result = (entry.bytes.clone(), entry.content_type.clone());
+        self.entries.push_back(entry);
+        Some(result)
+    }
+
+    fn insert(&mut self, key: String, bytes: Vec<u8>, content_type: String) {
+        if bytes.len() > MEMORY_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key)
+            && let Some(old) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+        }
+        let added = bytes.len();
+        while self.entries.len() >= MEMORY_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(added) > MEMORY_CACHE_MAX_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        self.entries.push_back(CachedEntry {
+            key,
+            bytes,
+            content_type,
+        });
+    }
+}
+
+/// 宿主受控 HTTPS 图片代理（带内存 LRU 缓存与可选磁盘缓存目录）。
+pub(crate) struct ImageProxy {
+    cache_dir: Option<PathBuf>,
+    memory: Mutex<MemoryCache>,
+}
+
+impl ImageProxy {
+    pub(crate) fn new(cache_dir: Option<PathBuf>) -> Self {
+        Self {
+            cache_dir,
+            memory: Mutex::new(MemoryCache::default()),
+        }
+    }
+
+    /// 校验地址并按内存 -> 磁盘 -> 远端 HTTPS（无凭据、SSRF 防护）顺序获取图片。
+    pub(crate) async fn fetch(&self, raw_url: &str, proxy: &Proxy) -> Result<ProxiedImage, Error> {
+        let parsed = parse_and_validate_https_url(raw_url)?;
+        let cache_key = cache_key_of(parsed.as_str());
+
+        // 1. 内存缓存命中
+        if let Some((bytes, content_type)) = self
+            .memory
+            .lock()
+            .expect("image_proxy 锁不会中毒")
+            .get(&cache_key)
+        {
+            return Ok(ProxiedImage {
+                bytes,
+                content_type,
+                from_cache: true,
+            });
+        }
+
+        // 2. 磁盘缓存命中
+        if let Some(dir) = &self.cache_dir
+            && let Some((bytes, content_type)) = read_disk_cache(dir, &cache_key).await
+        {
+            self.memory.lock().expect("image_proxy 锁不会中毒").insert(
+                cache_key,
+                bytes.clone(),
+                content_type.clone(),
+            );
+            return Ok(ProxiedImage {
+                bytes,
+                content_type,
+                from_cache: true,
+            });
+        }
+
+        // 3. 远端无凭据 HTTPS 受控拉取
+        let (bytes, content_type) = fetch_remote_https(parsed, proxy).await?;
+        if let Some(dir) = &self.cache_dir {
+            write_disk_cache(dir, &cache_key, &bytes, &content_type).await;
+        }
+        self.memory.lock().expect("image_proxy 锁不会中毒").insert(
+            cache_key,
+            bytes.clone(),
+            content_type.clone(),
+        );
+        Ok(ProxiedImage {
+            bytes,
+            content_type,
+            from_cache: false,
+        })
+    }
+}
+
+/// 严格校验图片 URL 仅允许 `https://`、无 userinfo、有合法公网主机（拦截本机/内网域名与私网 IP 字面量）。
+pub fn parse_and_validate_https_url(raw: &str) -> Result<Url, Error> {
+    solen_plugin::validate_https_image_url(raw, "image.url").map_err(Error::InvalidInput)?;
+    let url = Url::parse(raw).map_err(|err| Error::InvalidInput(format!("图片地址无效：{err}")))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidInput("图片 URL 缺少主机名".to_owned()))?;
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(Error::InvalidInput(format!(
+                "图片代理禁止访问私网或本机地址：{host}"
+            )));
+        }
+        return Ok(url);
+    }
+    if is_restricted_hostname(&trimmed) {
+        return Err(Error::InvalidInput(format!(
+            "图片代理禁止访问本机或内网域名：{host}"
+        )));
+    }
+    Ok(url)
+}
+
+fn is_restricted_hostname(lower_host: &str) -> bool {
+    lower_host.is_empty()
+        || !lower_host.contains('.')
+        || lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".home.arpa")
+        || lower_host.ends_with(".localdomain")
+}
+
+/// 判断给定 IP 是否为允许图片代理访问的公网单播地址（严格拦截回环、私网、链路本地、CGNAT、ULA、多播与保留段）。
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    if ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || ip.is_documentation()
+    {
+        return false;
+    }
+    // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 192.0.0.0/24, 198.18.0.0/15 (benchmark), 240.0.0.0/4 (reserved)
+    if a == 0
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240
+    {
+        return false;
+    }
+    true
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    let segs = ip.segments();
+    let seg0 = segs[0];
+    // 0000::/8（含 IPv4-compatible ::/96 与 RFC 2765 ::ffff:0:0:0/96）
+    if (seg0 & 0xff00) == 0x0000 {
+        return false;
+    }
+    // 2001::/32 (Teredo) 与 2002::/16 (6to4) 可能封装任意私网 IPv4
+    if (seg0 == 0x2001 && segs[1] == 0x0000) || seg0 == 0x2002 {
+        return false;
+    }
+    // fc00::/7 (Unique Local), fe80::/10 (Link-Local), fec0::/10 (Site-Local), 2001:db8::/32 (Documentation)
+    if (seg0 & 0xfe00) == 0xfc00
+        || (seg0 & 0xffc0) == 0xfe80
+        || (seg0 & 0xffc0) == 0xfec0
+        || (seg0 == 0x2001 && segs[1] == 0x0db8)
+    {
+        return false;
+    }
+    // 64:ff9b::/96 (NAT64) 与 100::/64 (Discard) 同样禁止
+    if (seg0 == 0x0064 && segs[1] == 0xff9b) || seg0 == 0x0100 {
+        return false;
+    }
+    true
+}
+
+fn cache_key_of(url: &str) -> String {
+    let digest = Sha256::digest(url.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+async fn read_disk_cache(dir: &Path, key: &str) -> Option<(Vec<u8>, String)> {
+    let bin_path = dir.join(format!("{key}.bin"));
+    let ct_path = dir.join(format!("{key}.ct"));
+    let bytes = tokio::fs::read(&bin_path).await.ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        let _ = tokio::fs::remove_file(&bin_path).await;
+        let _ = tokio::fs::remove_file(&ct_path).await;
+        return None;
+    }
+    let ct = tokio::fs::read_to_string(&ct_path).await.ok()?;
+    let ct = ct.trim().to_owned();
+    if ct.is_empty() {
+        return None;
+    }
+    match detect_safe_image_type(Some(&ct), &bytes) {
+        Ok(verified_ct) => Some((bytes, verified_ct)),
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&bin_path).await;
+            let _ = tokio::fs::remove_file(&ct_path).await;
+            None
+        }
+    }
+}
+
+async fn write_disk_cache(dir: &Path, key: &str, bytes: &[u8], content_type: &str) {
+    if tokio::fs::create_dir_all(dir).await.is_err() {
+        return;
+    }
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let bin_tmp = dir.join(format!("{key}.{pid}.{seq}.bin.tmp"));
+    let bin_dst = dir.join(format!("{key}.bin"));
+    let ct_tmp = dir.join(format!("{key}.{pid}.{seq}.ct.tmp"));
+    let ct_dst = dir.join(format!("{key}.ct"));
+    if tokio::fs::write(&bin_tmp, bytes).await.is_ok() {
+        if tokio::fs::rename(&bin_tmp, &bin_dst).await.is_err() {
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
+            return;
+        }
+    } else {
+        let _ = tokio::fs::remove_file(&bin_tmp).await;
+        return;
+    }
+    if tokio::fs::write(&ct_tmp, content_type.as_bytes())
+        .await
+        .is_ok()
+    {
+        if tokio::fs::rename(&ct_tmp, &ct_dst).await.is_err() {
+            let _ = tokio::fs::remove_file(&ct_tmp).await;
+        }
+    } else {
+        let _ = tokio::fs::remove_file(&ct_tmp).await;
+    }
+    prune_disk_cache_if_needed(dir).await;
+}
+
+async fn prune_disk_cache_if_needed(dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let mut bins: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("bin") {
+            let modified = entry
+                .metadata()
+                .await
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            bins.push((modified, path));
+        }
+    }
+    if bins.len() <= DISK_CACHE_MAX_ENTRIES {
+        return;
+    }
+    bins.sort_by_key(|(ts, _)| *ts);
+    let remove_count = bins.len().saturating_sub(DISK_CACHE_MAX_ENTRIES);
+    for (_, bin_path) in bins.into_iter().take(remove_count) {
+        let ct_path = bin_path.with_extension("ct");
+        let _ = tokio::fs::remove_file(&bin_path).await;
+        let _ = tokio::fs::remove_file(&ct_path).await;
+    }
+}
+
+async fn resolve_public_addrs(url: &Url) -> Result<(String, Vec<SocketAddr>), Error> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidInput("图片 URL 缺少主机名".to_owned()))?
+        .to_owned();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let lookup_host = host.trim_matches(['[', ']']);
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((lookup_host, port))
+        .await
+        .map_err(|err| Error::InvalidInput(format!("解析图片主机 {host} 失败：{err}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(Error::InvalidInput(format!("图片主机 {host} 无可用 IP")));
+    }
+    for addr in &resolved {
+        if !is_public_ip(addr.ip()) {
+            return Err(Error::InvalidInput(format!(
+                "图片主机 {host} 解析到受限地址 {}，已阻止请求",
+                addr.ip()
+            )));
+        }
+    }
+    Ok((host, resolved))
+}
+
+fn effective_proxy_url(proxy: &Proxy, url: &Url) -> Result<Option<Url>, Error> {
+    match proxy {
+        Proxy::Direct => Ok(None),
+        Proxy::Url(u) => Ok(Some(u.clone())),
+        Proxy::System => match hs_m3u8_core::system_proxy() {
+            Ok(Some(sys)) => Ok(sys.proxy_for(url).cloned()),
+            Ok(None) => Ok(None),
+            Err(err) => Err(Error::InvalidInput(format!("读取系统代理失败：{err}"))),
+        },
+    }
+}
+
+/// 校验图片响应的 `Content-Type` 与字节魔数，仅放行安全光栅图片格式（显式拒绝 SVG/HTML）。
+pub fn detect_safe_image_type(header_ct: Option<&str>, bytes: &[u8]) -> Result<String, Error> {
+    if bytes.is_empty() {
+        return Err(Error::InvalidInput("图片响应内容为空".to_owned()));
+    }
+    if let Some(ct) = header_ct {
+        let lower = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if lower.contains("svg") || lower.starts_with("text/") || lower.contains("html") {
+            return Err(Error::InvalidInput(format!(
+                "图片代理拒绝非光栅内容类型：{lower}"
+            )));
+        }
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Ok("image/jpeg".to_owned());
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Ok("image/png".to_owned());
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok("image/webp".to_owned());
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Ok("image/gif".to_owned());
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(brand, b"avif" | b"avis" | b"mif1" | b"heic") {
+            return Ok("image/avif".to_owned());
+        }
+    }
+    Err(Error::InvalidInput(
+        "图片代理仅支持 JPEG / PNG / WebP / GIF / AVIF 光栅图像".to_owned(),
+    ))
+}
+
+async fn fetch_remote_https(mut current: Url, proxy: &Proxy) -> Result<(Vec<u8>, String), Error> {
+    for hop in 0..=MAX_REDIRECTS {
+        let proxy_url = effective_proxy_url(proxy, &current)?;
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(IMAGE_FETCH_TIMEOUT)
+            .no_proxy();
+
+        if let Some(p_url) = proxy_url {
+            // 代理模式下同样对目标主机执行本地 DNS 预检：一旦本机可解析且命中任意非公网 IP，立即拦截防 SSRF
+            if let Some(host) = current.host_str() {
+                let port = current.port_or_known_default().unwrap_or(443);
+                let lookup_host = host.trim_matches(['[', ']']);
+                if let Ok(addrs) = tokio::net::lookup_host((lookup_host, port)).await {
+                    for addr in addrs {
+                        if !is_public_ip(addr.ip()) {
+                            return Err(Error::InvalidInput(format!(
+                                "图片主机 {host} 解析到受限地址 {}，已阻止经代理请求",
+                                addr.ip()
+                            )));
+                        }
+                    }
+                }
+            }
+            let req_proxy = reqwest::Proxy::all(p_url.as_str())
+                .map_err(|err| Error::InvalidInput(format!("图片代理配置无效：{err}")))?;
+            builder = builder.proxy(req_proxy);
+        } else {
+            let (host, addrs) = resolve_public_addrs(&current).await?;
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|err| Error::InvalidInput(format!("创建图片代理客户端失败：{err}")))?;
+        let mut response = client
+            .get(current.as_str())
+            .header(
+                reqwest::header::ACCEPT,
+                "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1",
+            )
+            .send()
+            .await
+            .map_err(|err| Error::InvalidInput(format!("拉取图片失败：{err}")))?;
+
+        let status = response.status();
+        if status.is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err(Error::InvalidInput("图片重定向次数超过上限".to_owned()));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| Error::InvalidInput("图片重定向缺少 Location 头".to_owned()))?;
+            let next = current
+                .join(location)
+                .map_err(|err| Error::InvalidInput(format!("图片重定向地址无效：{err}")))?;
+            current = parse_and_validate_https_url(next.as_str())?;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(Error::InvalidInput(format!(
+                "拉取图片返回异常状态码：HTTP {}",
+                status.as_u16()
+            )));
+        }
+
+        if let Some(len) = response.content_length()
+            && len > MAX_IMAGE_BYTES as u64
+        {
+            return Err(Error::InvalidInput(format!(
+                "图片体积 {len} 字节超过上限 {MAX_IMAGE_BYTES} 字节"
+            )));
+        }
+
+        let header_ct = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| Error::InvalidInput(format!("读取图片数据失败：{err}")))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(Error::InvalidInput(format!(
+                    "图片响应超过上限 {MAX_IMAGE_BYTES} 字节"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        let ct = detect_safe_image_type(header_ct.as_deref(), &buf)?;
+        return Ok((buf, ct));
+    }
+
+    Err(Error::InvalidInput("图片拉取未完成".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_ip_filter_blocks_all_private_and_loopback_ranges() {
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:db8::1",
+            "64:ff9b::1.1.1.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_public_ip(ip), "{blocked} 应被拦截");
+        }
+        for allowed in ["1.1.1.1", "8.8.8.8", "140.82.121.4", "2606:4700:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(is_public_ip(ip), "{allowed} 应被放行");
+        }
+    }
+
+    #[test]
+    fn url_and_image_magic_validation_rejects_http_userinfo_and_svg() {
+        assert!(parse_and_validate_https_url("http://example.org/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://user:pass@example.org/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://127.0.0.1/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://[::1]/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://localhost/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://api.localhost/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://nas.local/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://intranet/a.png").is_err());
+        assert!(parse_and_validate_https_url("https://cdn.example.org/poster.jpg").is_ok());
+
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+        assert!(detect_safe_image_type(Some("image/svg+xml"), svg).is_err());
+
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+        assert_eq!(
+            detect_safe_image_type(Some("image/png"), &png).unwrap(),
+            "image/png"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_and_memory_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "solen-img-proxy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proxy = ImageProxy::new(Some(dir.clone()));
+        let url = "https://cdn.example.org/cached.png";
+        let key = cache_key_of(url);
+        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        write_disk_cache(&dir, &key, &png, "image/png").await;
+
+        let first = proxy.fetch(url, &Proxy::Direct).await.unwrap();
+        assert!(first.from_cache);
+        assert_eq!(first.bytes, png);
+        assert_eq!(first.content_type, "image/png");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

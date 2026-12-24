@@ -51,6 +51,23 @@ pub enum ClaimDecision {
     Nobody,
 }
 
+/// 统一粘贴解析（`⌘K`）对单个候选插件的静态扫描条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimCandidateMatch {
+    pub plugin_id: String,
+    /// 该候选命中的是 `ask: true` 规则，需调用插件 `claim` 异步确认。
+    pub needs_ask: bool,
+}
+
+/// 统一粘贴解析（`⌘K`）分层静态扫描结果（严格保持主机级规则优先于 `any_host` 规则）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasteClaimScan {
+    pub host_matches: Vec<ClaimCandidateMatch>,
+    pub host_drm_plugin: Option<String>,
+    pub any_host_matches: Vec<ClaimCandidateMatch>,
+    pub any_host_drm_plugin: Option<String>,
+}
+
 /// 单插件规则匹配明细（供一致性校验工具定位具体命中的规则下标）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleTrace {
@@ -321,6 +338,79 @@ impl ClaimIndex {
             }
         }
         (matched, drm)
+    }
+
+    /// 供统一粘贴解析（`⌘K`）使用的分层候选扫描：区分主机级与 `any_host` 规则，保留 `ask: true` 标记与首个 DRM 拒绝插件编号。
+    pub fn inspect_candidates_sync(&self, url: &Url) -> PasteClaimScan {
+        let Some(host) = http_host(url) else {
+            return PasteClaimScan::default();
+        };
+        let url_str = url.as_str();
+        let mut scan = PasteClaimScan::default();
+
+        for (p_idx, rule_indices) in self.host_candidates(&host) {
+            let plugin_id = &self.plugins[p_idx].id;
+            if let Some(hit) = self.eval_host_rules_static(p_idx, &rule_indices, url_str) {
+                match hit {
+                    StaticHit::Matched {
+                        refuse: Some(Refuse::Drm),
+                        ..
+                    } => {
+                        if scan.host_drm_plugin.is_none() {
+                            scan.host_drm_plugin = Some(plugin_id.clone());
+                        }
+                    }
+                    StaticHit::Matched { refuse: None, .. } => {
+                        scan.host_matches.push(ClaimCandidateMatch {
+                            plugin_id: plugin_id.clone(),
+                            needs_ask: false,
+                        });
+                    }
+                    StaticHit::NeedAsk { .. } => {
+                        scan.host_matches.push(ClaimCandidateMatch {
+                            plugin_id: plugin_id.clone(),
+                            needs_ask: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        for plugin in &self.plugins {
+            if scan.host_matches.iter().any(|m| m.plugin_id == plugin.id)
+                || scan.host_drm_plugin.as_deref() == Some(plugin.id.as_str())
+            {
+                continue;
+            }
+            for &r_idx in &plugin.any_host_indices {
+                let rule = &plugin.rules[r_idx];
+                if !rule.matches_url(url_str) {
+                    continue;
+                }
+                if rule.ask {
+                    scan.any_host_matches.push(ClaimCandidateMatch {
+                        plugin_id: plugin.id.clone(),
+                        needs_ask: true,
+                    });
+                } else {
+                    match rule.refuse {
+                        Some(Refuse::Drm) => {
+                            if scan.any_host_drm_plugin.is_none() {
+                                scan.any_host_drm_plugin = Some(plugin.id.clone());
+                            }
+                        }
+                        None => {
+                            scan.any_host_matches.push(ClaimCandidateMatch {
+                                plugin_id: plugin.id.clone(),
+                                needs_ask: false,
+                            });
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        scan
     }
 
     /// 同步匹配（不调用插件进程；命中未带 `refuse` 的 `ask: true` 规则时按认领算）。

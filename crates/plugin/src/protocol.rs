@@ -488,6 +488,9 @@ pub struct HelloAck {
     pub ui_version: Option<u32>,
     #[serde(default)]
     pub session: Option<SessionMode>,
+    /// 协议 3 握手协商生效的契约版本映射（`claims` / `storage` / `generic` 等）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contracts: BTreeMap<String, u32>,
     /// 跟随上游包发版的插件可附带当前安装的底层包规范化版本号。
     #[serde(default)]
     pub package_version: Option<String>,

@@ -16,12 +16,15 @@ mod diagnostics;
 mod error;
 mod failure;
 mod file;
+pub mod image_proxy;
 pub mod intake;
 mod language;
 mod legacy;
 mod naming;
 mod netcheck;
 pub mod page;
+mod places;
+mod places_store;
 mod plugins;
 mod preference;
 mod proxy_probe;
@@ -88,6 +91,13 @@ pub use page::{
     MIN_AUTO_ADOPT_FILE_BYTES, Page, PageEvent, PageHost, PagePace, PageSession, StreamMedia,
     Verdict,
 };
+pub use places::{
+    BulkDownloadResult, BulkDownloadSource, BulkDownloadSummary, ContainerPreview, NewPinnedPlace,
+    NewRecentPlace, PasteClaimCandidate, PasteResolution, PinnedPlace, PlaceAccountListEntry,
+    PlaceAccountRow, PlaceIconKind, PlaceTargetKind, PlacesSidebar, ProxiedImage, RecentPlace,
+    WorkspaceCapabilities,
+};
+pub use places_store::RECENT_PLACE_TTL_SECS;
 pub use plugins::{
     Accept, AccountMismatchNotice, AccountOffer, Available, BrowseEntryItem, BrowseOutcome,
     DEFAULT_REPOSITORY, Inspection, InstallFrom, OFFICIAL_PLUGIN_MIRROR_BASE, OfferState,

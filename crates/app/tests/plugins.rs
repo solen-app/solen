@@ -3790,6 +3790,7 @@ if __name__ == "__main__":
         protocols: vec![1, 2],
         ui_versions: vec![1],
         runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+        contracts: BTreeMap::new(),
     };
     let host_071 = HostCompat {
         solen_version: SolenVersion::new(0, 7, 1),

@@ -14,9 +14,10 @@ use tokio::sync::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::contracts::{ContractKind, runtime_hello_contracts};
 use crate::manifest::{
-    LoadedPlugin, Manifest, Op, PROTOCOL_V2, Permission, RuntimeKind, SessionMode, SessionScope,
-    UI_VERSIONS,
+    LoadedPlugin, Manifest, Op, PROTOCOL_V2, PROTOCOL_V3, Permission, RuntimeKind, SessionMode,
+    SessionScope, UI_VERSIONS,
 };
 use crate::protocol::{CookieReason, HelloAck, PluginError, WireError};
 use crate::runner::{
@@ -270,8 +271,9 @@ pub fn slot_paths_and_role(
     }
 }
 
-/// 构造协议 2 `hello` 握手消息的参数。
+/// 构造协议 2 / 3 `hello` 握手消息的参数。
 pub(crate) struct V2HelloParams<'a> {
+    pub protocol: u32,
     pub session_mode: SessionMode,
     pub session_scope: SessionScope,
     pub role: SessionRole,
@@ -284,12 +286,12 @@ pub(crate) struct V2HelloParams<'a> {
     pub speed_limit: Option<u64>,
 }
 
-/// 构造协议 2 的 `hello` 握手 JSON 对象。
+/// 构造协议 2 / 3 的 `hello` 握手 JSON 对象。
 pub(crate) fn build_v2_hello(params: &V2HelloParams<'_>) -> serde_json::Value {
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "id": 0,
         "op": "hello",
-        "protocol": PROTOCOL_V2,
+        "protocol": params.protocol,
         "ui_versions": UI_VERSIONS,
         "session": {
             "mode": params.session_mode.as_str(),
@@ -303,7 +305,14 @@ pub(crate) fn build_v2_hello(params: &V2HelloParams<'_>) -> serde_json::Value {
         "settings": params.settings,
         "proxy": params.proxy,
         "speed_limit": params.speed_limit,
-    })
+    });
+    if params.protocol >= PROTOCOL_V3 {
+        obj.as_object_mut().expect("JSON 对象").insert(
+            "contracts".to_owned(),
+            serde_json::to_value(runtime_hello_contracts()).expect("契约版本表可序列化"),
+        );
+    }
+    obj
 }
 
 /// 校验插件返回的 `HelloAck` 与清单声明完全一致。
@@ -347,6 +356,41 @@ pub fn validate_hello_ack(manifest: &Manifest, ack: &HelloAck) -> Result<(), Str
                 expected_mode.as_str()
             ));
         }
+    }
+    if manifest.protocol >= PROTOCOL_V3 {
+        let declared_all = manifest
+            .provides
+            .as_ref()
+            .map(|p| p.declared_versions())
+            .unwrap_or_default();
+        let declared_open = manifest
+            .provides
+            .as_ref()
+            .map(|p| p.runtime_declared_versions())
+            .unwrap_or_default();
+        for (raw_name, &ver) in &ack.contracts {
+            let Some(kind) = ContractKind::parse_known(raw_name) else {
+                return Err(format!("hello 返回了未知契约名 {raw_name:?}"));
+            };
+            let Some(&expected) = declared_all.get(&kind) else {
+                return Err(format!("hello 返回了清单未声明的契约 {raw_name}"));
+            };
+            if ver != expected {
+                return Err(format!(
+                    "hello 返回的契约 {raw_name} 版本 ({ver}) 与清单 ({expected}) 不一致"
+                ));
+            }
+        }
+        for (kind, expected) in declared_open {
+            if ack.contracts.get(kind.as_str()).copied() != Some(expected) {
+                return Err(format!(
+                    "清单声明了契约 {} 第 {expected} 版，但插件 hello 未完成协商",
+                    kind.as_str()
+                ));
+            }
+        }
+    } else if !ack.contracts.is_empty() {
+        return Err("protocol < 3 的插件不得在 hello 中返回 contracts".to_owned());
     }
     Ok(())
 }
@@ -752,6 +796,7 @@ impl MultiplexProc {
             None
         };
         let hello = build_v2_hello(&V2HelloParams {
+            protocol: spec.plugin.manifest.protocol,
             session_mode: SessionMode::Multiplex,
             session_scope: scope,
             role,
