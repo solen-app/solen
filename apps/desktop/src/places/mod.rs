@@ -4305,11 +4305,11 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) {
         self.account_menu_open = false;
-        if let Some(handle) = self.browser_cookie_abort.take() {
-            handle.abort();
-        }
-        self.browser_cookie_req_seq = self.browser_cookie_req_seq.wrapping_add(1);
         if self.browser_cookie_loading.as_deref() == Some(plugin_id.as_str()) {
+            if let Some(handle) = self.browser_cookie_abort.take() {
+                handle.abort();
+            }
+            self.browser_cookie_req_seq = self.browser_cookie_req_seq.wrapping_add(1);
             self.browser_cookie_loading = None;
         }
         self.tasks

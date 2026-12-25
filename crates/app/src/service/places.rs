@@ -289,7 +289,7 @@ fn plugin_primary_web_url(hosts: &[solen_plugin::HostPattern]) -> Option<hs_m3u8
     for pat in hosts {
         match pat {
             solen_plugin::HostPattern::Exact(h) => {
-                if psl::suffix_str(h) == Some(h.as_str()) {
+                if crate::local_cookies::is_known_public_suffix(h) {
                     continue;
                 }
                 if !h.starts_with("api.") && exact_primary.is_none() {
@@ -397,6 +397,10 @@ impl Handle {
         let plugin_id = plugin_id.to_owned();
         let profile_id = profile_id.to_owned();
         let plugin = self.plugins().into_iter().find(|p| p.id == plugin_id);
+        let prepared_runner = self.shared.plugins.runner(&plugin_id).map(|runner| {
+            let generation = runner.begin_browser_cookie_import();
+            (runner, generation)
+        });
         self.runtime().spawn(async move {
             let Some(plugin) = plugin else {
                 return Err(Error::InvalidInput(format!(
@@ -409,12 +413,11 @@ impl Handle {
                 ));
             }
             let hosts = plugin.hosts;
-            let Some(runner) = shared.plugins.runner(&plugin_id) else {
+            let Some((runner, generation)) = prepared_runner else {
                 return Err(Error::InvalidInput(format!(
                     "插件 {plugin_id} 未启用或不存在"
                 )));
             };
-            let generation = runner.begin_browser_cookie_import();
             let (label, raw_cookies) = tokio::task::spawn_blocking(move || {
                 let profiles = crate::local_cookies::discover_local_browsers();
                 let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id) else {

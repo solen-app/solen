@@ -295,10 +295,18 @@ fn normalize_cookie_domain(raw: &str) -> (String, bool) {
     (clean, is_domain_cookie)
 }
 
+/// 判断主机名是否为 PSL 显式收录的裸公共后缀（如 `com` / `co.uk` / `github.io`；`localhost` 与内网主机返回 `false`）。
+pub(crate) fn is_known_public_suffix(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    !h.is_empty()
+        && psl::suffix(h.as_bytes())
+            .is_some_and(|s| s.typ().is_some() && s.as_bytes() == h.as_bytes())
+}
+
 /// 判断主机名是否为合法可注册域或其子域（绝非 `com` / `co.uk` / `github.io` 等裸公共后缀）。
 pub(crate) fn is_registrable_host(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    !h.is_empty() && psl::domain_str(&h).is_some() && psl::suffix_str(&h) != Some(h.as_str())
+    !h.is_empty() && psl::domain_str(&h).is_some() && !is_known_public_suffix(&h)
 }
 
 pub(crate) fn host_matches_patterns(cookie_domain: &str, patterns: &[HostPattern]) -> bool {
@@ -310,8 +318,8 @@ pub(crate) fn host_matches_patterns(cookie_domain: &str, patterns: &[HostPattern
     for pat in patterns {
         match pat {
             HostPattern::Exact(target) => {
-                // 拒绝把裸公共后缀（如 `com` / `co.uk`）当作合法精确匹配目标
-                if psl::suffix_str(target) == Some(target.as_str()) {
+                // 拒绝把 PSL 显式收录的裸公共后缀（如 `com` / `co.uk`）当作合法精确匹配目标，正常放行 `localhost` 等本地主机
+                if is_known_public_suffix(target) {
                     continue;
                 }
                 if target == &dom {
@@ -1178,6 +1186,15 @@ mod tests {
         assert!(!host_matches_patterns("github.com", &wild_tld));
         let wild_psl = vec![HostPattern::Subdomains("github.io".to_owned())];
         assert!(!host_matches_patterns("user.github.io", &wild_psl));
+        assert!(!host_matches_patterns(
+            "com",
+            &[HostPattern::Exact("com".to_owned())]
+        ));
+
+        // 精确本地主机（localhost / 单标签内网主机）须正常放行
+        let local = vec![HostPattern::Exact("localhost".to_owned())];
+        assert!(host_matches_patterns("localhost", &local));
+        assert!(!host_matches_patterns("evil.localhost", &local));
     }
 
     #[test]
