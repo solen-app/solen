@@ -69,6 +69,8 @@ pub enum TasksEvent {
     PluginReposChanged,
     /// 浏览器扩展的注册状态或最近一次连接状态变了
     BrowserChanged,
+    /// 离线无损工具箱作业进度或终态发生了变化
+    ToolboxChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
     BrowserUi(crate::native_messaging::BrowserUiAction),
     /// 新建了预览态批次；若由单任务解析返回 `Entries` 转化而来，附带被替换的原占位 `TaskId`
@@ -691,6 +693,9 @@ impl Tasks {
             Event::BrowserChanged => {
                 self.browser_statuses = self.service.browser_statuses();
                 cx.emit(TasksEvent::BrowserChanged);
+            }
+            Event::ToolboxChanged(_) => {
+                cx.emit(TasksEvent::ToolboxChanged);
             }
             Event::BrowserHandoffFailed { browser, reason } => {
                 let name = browser.display_name();

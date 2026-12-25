@@ -1,0 +1,508 @@
+//! 纯 Rust 流式 FLV 解复用器（静态精简 FFmpeg 未启用 `flv_demuxer` 时的离线兜底）：
+//! - 全程流式逐 tag 读取（零整文件缓存，杜绝大文件 OOM），严格校验头偏移与单 tag 大小上限（防畸形头 DoS）；
+//! - 实时响应 `CancelToken`，支持探测与无损解复用标准 FLV 中的 H.264（AVC）、HEVC（Enhanced FLV）与 AAC / MP3。
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use crate::error::ToolboxError;
+use crate::ffi::codec_ids;
+use crate::safety::validate_regular_input;
+use crate::types::{CancelToken, MediaProbe, StreamKind, TrackInfo};
+
+/// FLV 魔数前缀。
+pub const FLV_MAGIC: &[u8; 3] = b"FLV";
+/// 单条 FLV Tag 载荷最大允许大小（64 MiB），防止恶意畸形 tag 触发堆分配 DoS。
+const MAX_FLV_TAG_BYTES: usize = 64 * 1024 * 1024;
+
+/// 解复用出的单条 FLV 轨道参数。
+#[derive(Debug, Clone)]
+pub struct FlvTrack {
+    pub index: usize,
+    pub kind: StreamKind,
+    pub codec: &'static str,
+    pub codec_id: u32,
+    pub extradata: Vec<u8>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u32>,
+}
+
+/// 解复用出的单个 FLV 数据包（时间戳均为微秒）。
+#[derive(Debug, Clone)]
+pub struct FlvPacket {
+    pub track_index: usize,
+    pub pts_us: i64,
+    pub dts_us: i64,
+    pub keyframe: bool,
+    pub byte_pos: u64,
+    pub data: Vec<u8>,
+}
+
+/// 探测阶段得到的 FLV 头部摘要（不把载荷缓存在内存中）。
+#[derive(Debug)]
+pub struct FlvHeaderSummary {
+    pub tracks: Vec<FlvTrack>,
+    pub duration_us: Option<i64>,
+    pub file_size: u64,
+    pub data_offset: u64,
+    video_idx: Option<usize>,
+    audio_idx: Option<usize>,
+}
+
+/// 快速检查文件开头是否为 `FLV\x01`（先校验常规文件防止阻塞 FIFO）。
+pub fn is_flv_file(path: &Path) -> bool {
+    if validate_regular_input(path).is_err() {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header).is_ok() && &header[..3] == FLV_MAGIC && header[3] == 1
+}
+
+/// 打开并校验 FLV 头，定位到首个 tag 前（使用 `Seek` 跳过扩展头，绝不分配 `data_offset` 长度缓冲）。
+fn open_flv_at_tags(path: &Path) -> Result<(BufReader<File>, u64, u64), ToolboxError> {
+    let file_size = validate_regular_input(path)?;
+    let file = File::open(path).map_err(|e| ToolboxError::io("打开 FLV 文件", path, e))?;
+    let mut reader = BufReader::new(file);
+    let mut hdr = [0u8; 9];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|e| ToolboxError::io("读取 FLV 头", path, e))?;
+    if &hdr[..3] != FLV_MAGIC {
+        return Err(ToolboxError::UnsupportedFormat {
+            path: path.to_path_buf(),
+            reason: "文件头不是有效的 FLV 格式".to_owned(),
+        });
+    }
+    let data_offset = u64::from(u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]));
+    if data_offset < 9 || data_offset > file_size {
+        return Err(ToolboxError::UnsupportedFormat {
+            path: path.to_path_buf(),
+            reason: format!(
+                "FLV 数据偏移量异常（data_offset={data_offset}，文件大小={file_size}）"
+            ),
+        });
+    }
+    if data_offset > 9 {
+        reader
+            .seek(SeekFrom::Start(data_offset))
+            .map_err(|e| ToolboxError::io("定位 FLV 数据区", path, e))?;
+    }
+    Ok((reader, file_size, data_offset))
+}
+
+/// 扫描 FLV 轨道元数据与时长（流式跳过媒体载荷，不驻留任何音视频数据包到内存）。
+pub fn inspect_flv(path: &Path, cancel: &CancelToken) -> Result<FlvHeaderSummary, ToolboxError> {
+    let (mut reader, file_size, data_offset) = open_flv_at_tags(path)?;
+    let mut pos = data_offset;
+    let mut video_track: Option<FlvTrack> = None;
+    let mut audio_track: Option<FlvTrack> = None;
+    let mut max_pts_us: i64 = 0;
+
+    while pos + 15 <= file_size {
+        if cancel.is_cancelled() {
+            return Err(ToolboxError::Cancelled);
+        }
+        let mut head = [0u8; 15];
+        match reader.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(ToolboxError::io("读取 FLV 标签头", path, e)),
+        }
+        pos += 15;
+        let tag_type = head[4] & 0x1F;
+        let data_size = ((head[5] as usize) << 16) | ((head[6] as usize) << 8) | (head[7] as usize);
+        if data_size > MAX_FLV_TAG_BYTES || (data_size as u64) > file_size.saturating_sub(pos) {
+            break;
+        }
+        let ts_ms = (((head[11] as u32) << 24)
+            | ((head[8] as u32) << 16)
+            | ((head[9] as u32) << 8)
+            | (head[10] as u32)) as i64;
+        let dts_us = ts_ms * 1000;
+        let next_pos = pos + data_size as u64;
+
+        if data_size == 0 {
+            continue;
+        }
+
+        // 只在尚未采集配置头或需读取 CTS 时读前几字节，其余直接 seek 跳过，零大块内存分配
+        match tag_type {
+            9 if video_track.is_none() => {
+                let mut payload = vec![0u8; data_size];
+                reader
+                    .read_exact(&mut payload)
+                    .map_err(|e| ToolboxError::io("读取 FLV 视频配置", path, e))?;
+                if let Some(vt) = parse_video_seq_header(&payload) {
+                    video_track = Some(vt);
+                }
+                max_pts_us = max_pts_us.max(dts_us);
+            }
+            8 if audio_track.is_none() => {
+                let read_len = data_size.min(64);
+                let mut prefix = vec![0u8; read_len];
+                reader
+                    .read_exact(&mut prefix)
+                    .map_err(|e| ToolboxError::io("读取 FLV 音频配置", path, e))?;
+                if let Some(at) = parse_audio_header(&prefix, data_size) {
+                    audio_track = Some(at);
+                }
+                if data_size > read_len {
+                    reader
+                        .seek(SeekFrom::Start(next_pos))
+                        .map_err(|e| ToolboxError::io("跳过 FLV 音频载荷", path, e))?;
+                }
+                max_pts_us = max_pts_us.max(dts_us);
+            }
+            8 | 9 => {
+                max_pts_us = max_pts_us.max(dts_us);
+                reader
+                    .seek(SeekFrom::Start(next_pos))
+                    .map_err(|e| ToolboxError::io("跳过 FLV 载荷", path, e))?;
+            }
+            _ => {
+                reader
+                    .seek(SeekFrom::Start(next_pos))
+                    .map_err(|e| ToolboxError::io("跳过 FLV 脚本载荷", path, e))?;
+            }
+        }
+        pos = next_pos;
+    }
+
+    let mut tracks = Vec::new();
+    let video_idx = video_track.map(|mut v| {
+        let idx = tracks.len();
+        v.index = idx;
+        tracks.push(v);
+        idx
+    });
+    let audio_idx = audio_track.map(|mut a| {
+        let idx = tracks.len();
+        a.index = idx;
+        tracks.push(a);
+        idx
+    });
+    if tracks.is_empty() {
+        return Err(ToolboxError::UnsupportedFormat {
+            path: path.to_path_buf(),
+            reason: "FLV 中未识别到支持的视频（H.264/HEVC）或音频（AAC/MP3）轨道".to_owned(),
+        });
+    }
+
+    Ok(FlvHeaderSummary {
+        tracks,
+        duration_us: (max_pts_us > 0).then_some(max_pts_us),
+        file_size,
+        data_offset,
+        video_idx,
+        audio_idx,
+    })
+}
+
+/// 流式 FLV 数据包读取器（每次仅持有 1 个数据包，支持 `CancelToken`）。
+pub struct FlvStreamReader {
+    path: PathBuf,
+    reader: BufReader<File>,
+    file_size: u64,
+    pos: u64,
+    video_idx: Option<usize>,
+    audio_idx: Option<usize>,
+    cancel: CancelToken,
+}
+
+impl FlvStreamReader {
+    pub fn open(
+        path: &Path,
+        cancel: CancelToken,
+    ) -> Result<(FlvHeaderSummary, Self), ToolboxError> {
+        let summary = inspect_flv(path, &cancel)?;
+        let (reader, file_size, data_offset) = open_flv_at_tags(path)?;
+        let stream = Self {
+            path: path.to_path_buf(),
+            reader,
+            file_size,
+            pos: data_offset,
+            video_idx: summary.video_idx,
+            audio_idx: summary.audio_idx,
+            cancel,
+        };
+        Ok((summary, stream))
+    }
+
+    /// 流式读取下一个音视频数据包；到达 EOF 返回 `Ok(None)`。
+    pub fn next_packet(&mut self) -> Result<Option<FlvPacket>, ToolboxError> {
+        while self.pos + 15 <= self.file_size {
+            if self.cancel.is_cancelled() {
+                return Err(ToolboxError::Cancelled);
+            }
+            let tag_start = self.pos;
+            let mut head = [0u8; 15];
+            match self.reader.read_exact(&mut head) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(ToolboxError::io("读取 FLV 标签头", &self.path, e)),
+            }
+            self.pos += 15;
+            let tag_type = head[4] & 0x1F;
+            let data_size =
+                ((head[5] as usize) << 16) | ((head[6] as usize) << 8) | (head[7] as usize);
+            if data_size > MAX_FLV_TAG_BYTES
+                || (data_size as u64) > self.file_size.saturating_sub(self.pos)
+            {
+                return Ok(None);
+            }
+            let next_pos = self.pos + data_size as u64;
+            if data_size == 0 || !matches!(tag_type, 8 | 9) {
+                self.reader
+                    .seek(SeekFrom::Start(next_pos))
+                    .map_err(|e| ToolboxError::io("跳过 FLV 标签", &self.path, e))?;
+                self.pos = next_pos;
+                continue;
+            }
+            let ts_ms = (((head[11] as u32) << 24)
+                | ((head[8] as u32) << 16)
+                | ((head[9] as u32) << 8)
+                | (head[10] as u32)) as i64;
+            let dts_us = ts_ms * 1000;
+
+            let mut payload = vec![0u8; data_size];
+            if let Err(e) = self.reader.read_exact(&mut payload) {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    return Ok(None);
+                }
+                return Err(ToolboxError::io("读取 FLV 标签载荷", &self.path, e));
+            }
+            self.pos = next_pos;
+
+            if tag_type == 9
+                && let Some(vidx) = self.video_idx
+                && let Some((pts_us, keyframe, slice)) = parse_video_frame(&payload, dts_us)
+            {
+                return Ok(Some(FlvPacket {
+                    track_index: vidx,
+                    pts_us,
+                    dts_us,
+                    keyframe,
+                    byte_pos: tag_start,
+                    data: slice.to_vec(),
+                }));
+            }
+            if tag_type == 8
+                && let Some(aidx) = self.audio_idx
+                && let Some(slice) = parse_audio_frame(&payload)
+            {
+                return Ok(Some(FlvPacket {
+                    track_index: aidx,
+                    pts_us: dts_us,
+                    dts_us,
+                    keyframe: true,
+                    byte_pos: tag_start,
+                    data: slice.to_vec(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn parse_video_seq_header(payload: &[u8]) -> Option<FlvTrack> {
+    let first = *payload.first()?;
+    if (first & 0x80) != 0 {
+        if payload.len() >= 5 && &payload[1..5] == b"hvc1" && (first & 0x0F) == 0 {
+            return Some(FlvTrack {
+                index: 0,
+                kind: StreamKind::Video,
+                codec: "hevc",
+                codec_id: codec_ids::HEVC,
+                extradata: payload[5..].to_vec(),
+                sample_rate: None,
+                channels: None,
+            });
+        }
+    } else if (first & 0x0F) == 7 && payload.len() >= 5 && payload[1] == 0 {
+        return Some(FlvTrack {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: "h264",
+            codec_id: codec_ids::H264,
+            extradata: payload[5..].to_vec(),
+            sample_rate: None,
+            channels: None,
+        });
+    }
+    None
+}
+
+fn parse_video_frame(payload: &[u8], dts_us: i64) -> Option<(i64, bool, &[u8])> {
+    let first = *payload.first()?;
+    if (first & 0x80) != 0 {
+        if payload.len() < 5 || &payload[1..5] != b"hvc1" {
+            return None;
+        }
+        let frame_type = (first >> 4) & 0x07;
+        let pkt_type = first & 0x0F;
+        if pkt_type == 1 && payload.len() > 8 {
+            let cts_ms = sign_extend_24(payload[5], payload[6], payload[7]);
+            Some((dts_us + cts_ms * 1000, frame_type == 1, &payload[8..]))
+        } else if pkt_type == 3 && payload.len() > 5 {
+            Some((dts_us, frame_type == 1, &payload[5..]))
+        } else {
+            None
+        }
+    } else {
+        let frame_type = (first >> 4) & 0x0F;
+        if (first & 0x0F) == 7 && payload.len() > 5 && payload[1] == 1 {
+            let cts_ms = sign_extend_24(payload[2], payload[3], payload[4]);
+            Some((dts_us + cts_ms * 1000, frame_type == 1, &payload[5..]))
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_audio_header(prefix: &[u8], full_len: usize) -> Option<FlvTrack> {
+    let first = *prefix.first()?;
+    let sound_format = (first >> 4) & 0x0F;
+    if sound_format == 10 && prefix.len() >= 2 && prefix[1] == 0 {
+        let asc_len = full_len.saturating_sub(2).min(prefix.len() - 2);
+        let asc = prefix[2..2 + asc_len].to_vec();
+        let (sr, ch) = parse_aac_asc(&asc);
+        return Some(FlvTrack {
+            index: 0,
+            kind: StreamKind::Audio,
+            codec: "aac",
+            codec_id: codec_ids::AAC,
+            extradata: asc,
+            sample_rate: sr,
+            channels: ch,
+        });
+    }
+    if sound_format == 2 && full_len > 1 {
+        let sr = match (first >> 2) & 0x03 {
+            0 => Some(5512),
+            1 => Some(11025),
+            2 => Some(22050),
+            _ => Some(44100),
+        };
+        let ch = Some(if (first & 0x01) != 0 { 2 } else { 1 });
+        return Some(FlvTrack {
+            index: 0,
+            kind: StreamKind::Audio,
+            codec: "mp3",
+            codec_id: codec_ids::MP3,
+            extradata: Vec::new(),
+            sample_rate: sr,
+            channels: ch,
+        });
+    }
+    None
+}
+
+fn parse_audio_frame(payload: &[u8]) -> Option<&[u8]> {
+    let first = *payload.first()?;
+    let sound_format = (first >> 4) & 0x0F;
+    if sound_format == 10 && payload.len() > 2 && payload[1] == 1 {
+        Some(&payload[2..])
+    } else if sound_format == 2 && payload.len() > 1 {
+        Some(&payload[1..])
+    } else {
+        None
+    }
+}
+
+/// 将 FLV 流式探测结果转换为统一 `MediaProbe`。
+pub fn probe_flv(path: &Path) -> Result<MediaProbe, ToolboxError> {
+    let cancel = CancelToken::new();
+    let flv = inspect_flv(path, &cancel)?;
+    let tracks = flv
+        .tracks
+        .iter()
+        .map(|t| TrackInfo {
+            index: t.index,
+            kind: t.kind,
+            codec: t.codec.to_owned(),
+            codec_id: t.codec_id,
+            language: None,
+            title: None,
+            is_default: true,
+            is_forced: false,
+            is_attached_pic: false,
+            bitrate: None,
+            width: None,
+            height: None,
+            frame_rate_milli: None,
+            pixel_format: None,
+            dynamic_range: None,
+            sample_rate: t.sample_rate,
+            channels: t.channels,
+            recommended_audio_ext: if t.kind == StreamKind::Audio {
+                Some(if t.codec == "mp3" { "mp3" } else { "m4a" }.to_owned())
+            } else {
+                None
+            },
+        })
+        .collect();
+    let bitrate = flv
+        .duration_us
+        .filter(|&d| d > 0)
+        .map(|d| ((flv.file_size as u128) * 8_000_000 / (d as u128)) as u64);
+    Ok(MediaProbe {
+        path: path.to_path_buf(),
+        file_size: flv.file_size,
+        container: "flv".to_owned(),
+        container_long: "FLV (Flash Video)".to_owned(),
+        duration_us: flv.duration_us,
+        bitrate,
+        tracks,
+        chapters: Vec::new(),
+        covers: Vec::new(),
+        metadata: BTreeMap::new(),
+    })
+}
+
+fn sign_extend_24(b0: u8, b1: u8, b2: u8) -> i64 {
+    let raw = ((b0 as i32) << 16) | ((b1 as i32) << 8) | (b2 as i32);
+    if (raw & 0x0080_0000) != 0 {
+        (raw | !0x00FF_FFFF) as i64
+    } else {
+        raw as i64
+    }
+}
+
+/// 从 2+ 字节 AAC AudioSpecificConfig 中解析采样率与声道数。
+pub fn parse_aac_asc(asc: &[u8]) -> (Option<u32>, Option<u32>) {
+    const SAMPLE_RATES: [u32; 13] = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ];
+    if asc.len() < 2 {
+        return (None, None);
+    }
+    let val = u16::from_be_bytes([asc[0], asc[1]]);
+    let sr_idx = ((val >> 7) & 0x0F) as usize;
+    let ch = ((val >> 3) & 0x0F) as u32;
+    let sr = SAMPLE_RATES.get(sr_idx).copied();
+    let channels = (ch > 0).then_some(if ch == 7 { 8 } else { ch });
+    (sr, channels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_malformed_flv_huge_data_offset_without_allocating() {
+        let mut rnd = [0u8; 6];
+        let _ = getrandom::fill(&mut rnd);
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("solen-malformed-{hex}.flv"));
+        // 9 字节畸形头，data_offset = u32::MAX (4 GiB)
+        std::fs::write(&path, b"FLV\x01\x05\xFF\xFF\xFF\xFF").unwrap();
+        let res = probe_flv(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(res, Err(ToolboxError::UnsupportedFormat { .. })));
+    }
+}

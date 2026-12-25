@@ -62,6 +62,7 @@ use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
 use crate::tasks::{Pasted, Row, Submitted, Tasks, TasksEvent};
 use crate::theme;
+use crate::toolbox::{ToolboxEvent, ToolboxView};
 use crate::updates::Updates;
 use crate::widgets;
 
@@ -152,10 +153,11 @@ struct Clip {
     url: Url,
 }
 
-/// 占满顶栏以下的覆层：设置页与插件页互斥，之间直接切换时保留最初的焦点。
+/// 占满顶栏以下的覆层：设置页、插件页与无损工具箱互斥，之间直接切换时保留最初的焦点。
 enum Overlay {
     Settings(Entity<SettingsView>),
     Plugins(Entity<PluginsView>),
+    Toolbox(Entity<ToolboxView>),
 }
 
 /// 开着的覆层（设置页或插件页）。
@@ -448,6 +450,9 @@ impl Shell {
                         }
                         BatchCreatedFocus::Keep => {}
                     }
+                }
+                TasksEvent::ToolboxChanged => {
+                    cx.notify();
                 }
                 TasksEvent::HandedOver(_)
                 | TasksEvent::PluginsChanged
@@ -1726,7 +1731,7 @@ impl Shell {
                         .focused(cx)
                         .is_some_and(|fh| fh != self.focus && fh != self.stage_focus)
             }
-            Some(Overlay::Settings(_)) => window
+            Some(Overlay::Settings(_)) | Some(Overlay::Toolbox(_)) => window
                 .focused(cx)
                 .is_some_and(|fh| fh != self.focus && fh != self.stage_focus),
             None => false,
@@ -1814,6 +1819,81 @@ impl Shell {
             self.overlay.as_ref().map(|open| &open.kind),
             Some(Overlay::Plugins(_))
         )
+    }
+
+    /// 离线无损工具箱正开着。
+    pub(super) fn toolbox_open(&self) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|open| &open.kind),
+            Some(Overlay::Toolbox(_))
+        )
+    }
+
+    /// 打开或关闭离线无损工具箱覆层。
+    pub(super) fn toggle_toolbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if self.toolbox_open() {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_toolbox(None, window, cx);
+        }
+    }
+
+    /// 打开离线无损工具箱（已开着且传入 `initial_path` 时立即切换载入该文件）。
+    pub(super) fn open_toolbox(
+        &mut self,
+        initial_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
+        self.play_menu = None;
+        if let Some(OpenOverlay {
+            kind: Overlay::Toolbox(view),
+            ..
+        }) = &self.overlay
+        {
+            if let Some(path) = initial_path {
+                view.update(cx, |v, cx| v.load_source(path, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let before = match self.overlay.take() {
+            Some(prev) => {
+                self.cleanup_closing_overlay(&prev, window, cx);
+                prev.before
+            }
+            None => window.focused(cx),
+        };
+        let home = self.home.clone();
+        let tasks = self.tasks.clone();
+        let view = cx.new(|cx| ToolboxView::new(tasks, home, initial_path, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this: &mut Self, _, event: &ToolboxEvent, window, cx| match event {
+                ToolboxEvent::Dismissed => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(OpenOverlay {
+            kind: Overlay::Toolbox(view),
+            before,
+            _subscription: subscription,
+        });
+        let keep_plugin = self.stage_waiting_account_plugin(cx);
+        self.places.update(cx, |places, cx| {
+            places.set_browse_visible(false, keep_plugin.as_deref(), window, cx);
+        });
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     /// 打开设置；已开着时关上（在问要不要退出时不关）；插件页开着时直接切到设置。
@@ -2264,6 +2344,19 @@ impl Shell {
                 self.close_overlay(window, cx);
             }
         }
+        if let Some(toolbox_open) = action.toolbox_open {
+            if toolbox_open {
+                self.places
+                    .update(cx, |places, cx| places.close_cmdk(window, cx));
+                self.open_toolbox(action.toolbox_path.clone(), window, cx);
+            } else if self.toolbox_open() {
+                self.close_overlay(window, cx);
+            }
+        } else if let Some(path) = action.toolbox_path {
+            self.places
+                .update(cx, |places, cx| places.close_cmdk(window, cx));
+            self.open_toolbox(Some(path), window, cx);
+        }
         if let Some(cmdk_open) = action.cmdk_open {
             if cmdk_open {
                 self.open_cmdk_palette(action.cmdk_query, window, cx);
@@ -2285,6 +2378,7 @@ impl Shell {
         let overlay_name = match self.overlay.as_ref().map(|o| &o.kind) {
             Some(Overlay::Plugins(_)) => "plugins",
             Some(Overlay::Settings(_)) => "settings",
+            Some(Overlay::Toolbox(_)) => "toolbox",
             None => "none",
         }
         .to_owned();
@@ -2420,6 +2514,7 @@ impl Render for Shell {
             let content = match &open.kind {
                 Overlay::Settings(view) => view.clone().into_any_element(),
                 Overlay::Plugins(view) => view.clone().into_any_element(),
+                Overlay::Toolbox(view) => view.clone().into_any_element(),
             };
             div()
                 .flex_1()

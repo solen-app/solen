@@ -11,6 +11,7 @@ members = [
     "crates/relay",
     "crates/sandbox",
     "crates/scene",
+    "crates/toolbox",
     "crates/torrent",
     "crates/webview",
     "fuzz",

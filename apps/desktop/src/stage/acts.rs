@@ -21,6 +21,7 @@ pub enum MoreItem {
     OpenDiskAccessSettings,
     SwitchToBuiltinLogin,
     ScheduleStart,
+    OpenToolbox,
 }
 
 /// 舞台上的一个操作。
@@ -281,6 +282,13 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
             more.push(MoreItem::LocateOutput);
         }
         more.push(MoreItem::RecheckOutput);
+    }
+    if row.task.status == Status::Done
+        && let Some(at) = &row.present
+        && let Some(path) = at.playable_path.as_deref().or(at.shown.as_deref())
+        && crate::toolbox::is_toolbox_media_file(path)
+    {
+        more.push(MoreItem::OpenToolbox);
     }
     if matches!(row.task.status, Status::Paused | Status::Queued) && row.idle() {
         more.push(MoreItem::ScheduleStart);
@@ -763,7 +771,7 @@ mod tests {
     fn done_stage_orders_play_open_and_reveal_with_executable_safety() {
         let a = around();
 
-        // 1. 直链 .mp4 完成：主按钮 Play，次按钮 Reveal
+        // 1. 直链 .mp4 完成：主按钮 Play，次按钮 Reveal，「更多」含移除与无损工具箱入口
         let mut mp4 = row(Status::Done, false, None);
         mp4.task.spec.kind = solen_app::Kind::File(solen_app::FileSpec {
             path: "/m/clip.mp4".into(),
@@ -783,7 +791,10 @@ mod tests {
             planned(&mp4, &a),
             [
                 Act::Do(Action::DeleteFiles, Rank::Minor),
-                Act::Do(Action::Forget, Rank::Minor),
+                Act::More(vec![
+                    MoreItem::Action(Action::Forget),
+                    MoreItem::OpenToolbox,
+                ]),
                 Act::Do(Action::Reveal, Rank::Secondary),
                 Act::Do(Action::Play, Rank::Primary),
             ]
@@ -892,6 +903,7 @@ mod tests {
                 Act::More(vec![
                     MoreItem::Action(Action::Seed),
                     MoreItem::Action(Action::Forget),
+                    MoreItem::OpenToolbox,
                 ]),
                 Act::Do(Action::Reveal, Rank::Secondary),
                 Act::Do(Action::Play, Rank::Primary),

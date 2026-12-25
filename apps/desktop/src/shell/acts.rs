@@ -632,6 +632,23 @@ impl Shell {
                 }))
                 .into_any_element()
             }
+            MoreItem::OpenToolbox => {
+                let target_path = row
+                    .present
+                    .as_ref()
+                    .and_then(|p| p.playable_path.clone().or_else(|| p.shown.clone()))
+                    .or_else(|| main_output(&row.task.spec).map(std::path::Path::to_path_buf));
+                Button::new(
+                    "more-open-toolbox",
+                    tr!("无损工具箱…", "無損工具箱…", "Lossless Toolbox…"),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.more = None;
+                    this.open_toolbox(target_path.clone(), window, cx);
+                }))
+                .into_any_element()
+            }
         });
         div()
             .relative()

@@ -32,6 +32,7 @@ mod signals;
 mod stage;
 mod tasks;
 mod theme;
+mod toolbox;
 mod tray;
 mod ui;
 mod updates;

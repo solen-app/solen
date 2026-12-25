@@ -106,10 +106,17 @@ solen --control-port 0    # 0 为由系统分配端口
 | `places.bulkPrepare` | `source`（`kind`: `"storage-folder"` \| `"generic-target"` \| `"generic-search"` 及对应定位参数） | `{ plan }`：阶段一游标统计结果（`planId`、`sourceTitle`、`fileCount`、`totalBytes`、`hasUnknownSizes`、`truncatedByLimit`），确认前不写任务库 |
 | `places.bulkConfirm` | `planId`，`folder?` | `{ planId, taskIds, enqueuedCount, cancelled }`：阶段二确认后按批保留子目录层级入队 |
 | `places.bulkCancel` | `planId` | `{ cancelled }`：取消统计中或待确认的整文件夹/筛选结果下载计划 |
+| `toolbox.probe` | `path`（本地常规媒体文件绝对路径） | `{ probe }`：离线探测容器、时长、章节、封面、全局元数据与全部音视频/软字幕轨道明细 |
+| `toolbox.keyframe` | `path`，`startMs`（毫秒） | `{ align }`：离线扫描并对齐不晚于 `startMs` 的最近关键帧时刻（`alignedUs`） |
+| `toolbox.check` | `request`（`RemuxRequest`） | `{ report }`：容器与编码兼容性预检报告（含不兼容原因、字幕转换提示与推荐容器） |
+| `toolbox.start` | `request`（`kind: "remux" \| "extract-audio" \| "concat"` 及参数） | `{ job }`：在后台离线启动无损处理作业（零网络流量、不占下载并发名额、永不覆盖原文件） |
+| `toolbox.cancel` | `id` | `{ cancelled }`：取消进行中的无损工具箱作业并自动删除临时文件 |
+| `toolbox.get` | `id` | `{ job }`：查询指定离线无损工具箱作业快照（不存在时为 `null`） |
+| `toolbox.list` | | `{ jobs }`：列出当前会话内的离线无损工具箱作业列表 |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 | `app.diskAccessGuide` | `action?`（`status` \| `open` \| `close` \| `recheck` \| `switch-to-login` \| `relaunch`），`taskId?`，`openSystemSettings?` | `{ supported, open, taskId, needsRelaunch, deniedReason, draggableAppPath, openedSystemSettings, windowNumber }` |
-| `app.navigate` | `section?`（`"download"` \| `"browse"` \| `"places"`），`pluginId?`，`accountId?`，`cmdkOpen?`，`cmdkQuery?`，`pluginsOpen?`，`placesCategory?`，`width?`，`height?` | `{ supported, section, cmdkOpen, overlay }`：查询或切换主窗口当前功能区（`"browse"` 与 `"places"` 等价，不传 `pluginId` 时停在「浏览」平铺总览页，传 `pluginId` 时直达单插件专属页）、`⌘K` 统一浮层、插件管理覆层与视口尺寸 |
+| `app.navigate` | `section?`（`"download"` \| `"browse"` \| `"places"`），`pluginId?`，`accountId?`，`cmdkOpen?`，`cmdkQuery?`，`pluginsOpen?`，`placesCategory?`，`toolboxOpen?`，`toolboxPath?`，`width?`，`height?` | `{ supported, section, cmdkOpen, overlay }`：查询或切换主窗口当前功能区（`"browse"` 与 `"places"` 等价，不传 `pluginId` 时停在「浏览」平铺总览页，传 `pluginId` 时直达单插件专属页）、`⌘K` 统一浮层、插件管理覆层、离线无损工具箱覆层与视口尺寸 |
 
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
 - `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、后台通知、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`systemNotifications`（是否开启后台系统原生通知，默认 `true`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）、`aria2Enabled`（是否开启本机 aria2 JSON-RPC 2.0 兼容层，默认 `false`）、`aria2Port`（兼容层监听端口，1024–65535，默认 `6800`；密钥仅存本机设置且不经 `settings.get` 透出）与 `streamPlayer`（边下边播播放器偏好：`"builtin"` 内置播放器［默认］或 `"external"` 本机外部播放器）。
@@ -170,6 +177,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
 | `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
 | `browser.changed` | 浏览器扩展注册状态、最近连接状态或会话内存站点 Cookie 变了，用 `browser.status` 取新的 |
+| `toolbox.changed` | `{ job }`：离线无损工具箱作业进度或终态（完成/失败/取消）更新 |
 | `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |
 | `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
 | `schedule.changed` | `{}`：分时段规则生效边界切换或直播占满总限速提示状态变化，用 `schedule.status` 取最新状态 |

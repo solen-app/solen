@@ -7576,6 +7576,7 @@ dependencies = [
  "solen-cloud",
  "solen-plugin",
  "solen-relay",
+ "solen-toolbox",
  "solen-torrent",
  "sys-locale",
  "tempfile",
@@ -7718,6 +7719,19 @@ dependencies = [
  "pollster 1.0.1",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "solen-toolbox"
+version = "0.7.12"
+dependencies = [
+ "getrandom 0.4.3",
+ "hs-m3u8-ffmpeg-sys",
+ "libc",
+ "same-file",
+ "serde",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

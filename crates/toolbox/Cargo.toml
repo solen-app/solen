@@ -1,0 +1,27 @@
+[package]
+name = "solen-toolbox"
+version.workspace = true
+description = "Offline lossless media toolbox over statically linked FFmpeg 9.1: probing, remuxing, audio extraction, subtitle muxing, keyframe clipping and concatenation"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+getrandom.workspace = true
+hs-m3u8-ffmpeg-sys = "0.2.0"
+libc = "0.2.190"
+same-file.workspace = true
+serde.workspace = true
+sha2 = "0.11.1"
+thiserror.workspace = true
+
+# 本 crate 封装静态链接的 FFmpeg 9.1 C API（libavformat/libavcodec/libavutil），仅在 ffi 模块内
+# 使用受审查的 unsafe 块；工作区其余业务与界面 crate 维持 unsafe_code = "forbid"。
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

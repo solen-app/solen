@@ -876,6 +876,7 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         Event::Plugin { id } => plain(None, "plugin.changed", json!({ "id": id })),
         Event::PluginReposChanged => plain(None, "plugin.reposChanged", json!({})),
         Event::BrowserChanged => plain(None, "browser.changed", json!({})),
+        Event::ToolboxChanged(job) => plain(None, "toolbox.changed", json!({ "job": job })),
         Event::BrowserHandoffFailed { browser, reason } => note(
             None,
             format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),
