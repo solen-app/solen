@@ -451,6 +451,7 @@ impl Shell {
                 }
                 TasksEvent::HandedOver(_)
                 | TasksEvent::PluginsChanged
+                | TasksEvent::PluginBrowserCookiesApplied { .. }
                 | TasksEvent::PluginReposChanged
                 | TasksEvent::BrowserChanged
                 | TasksEvent::BrowserUi(_) => {}

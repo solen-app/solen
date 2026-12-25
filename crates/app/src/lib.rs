@@ -20,6 +20,7 @@ pub mod image_proxy;
 pub mod intake;
 mod language;
 mod legacy;
+pub mod local_cookies;
 mod naming;
 mod netcheck;
 pub mod page;
@@ -90,6 +91,7 @@ pub use failure::{
 pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
+pub use local_cookies::{LocalBrowserKind, LocalBrowserProfile, discover_local_browsers};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport, default_dht_bootstrap_nodes, fuzz_bencode};
 pub use page::{

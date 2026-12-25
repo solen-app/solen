@@ -85,10 +85,6 @@ impl PlacesState {
         let launcher_modal = self
             .launcher_open
             .then(|| self.render_plugin_launcher_modal(&all_plugins, cx));
-        let browser_login_modal = self
-            .browser_login
-            .as_ref()
-            .map(|_| self.render_browser_login_modal(cx));
         let dragging_rail = self.rail_drag.is_some();
 
         div()
@@ -148,142 +144,6 @@ impl PlacesState {
             .child(orbital_rail)
             .child(main_view)
             .children(launcher_modal)
-            .children(browser_login_modal)
-    }
-
-    /// 内置浏览器站点登录与 Cookie 一键同步浮层。
-    fn render_browser_login_modal(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(overlay) = &self.browser_login else {
-            return div().into_any_element();
-        };
-        let pname = overlay.plugin_name.clone();
-        let target_url = overlay.target_url.clone();
-        let syncing = overlay.syncing;
-        let err = overlay.error.clone();
-        let webview = overlay.webview.clone();
-
-        div()
-            .id("browser-login-mask")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(theme::alpha(theme::moon(), 0.72))
-            .p(px(28.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .h_full()
-                    .max_w(px(980.))
-                    .max_h(px(720.))
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(theme::outline())
-                    .bg(theme::bg())
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(16.))
-                            .py(px(10.))
-                            .border_b_1()
-                            .border_color(theme::rule())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::ink())
-                                            .child(tr_format!(
-                                                "{pname} · 浏览器登录",
-                                                "{pname} · 瀏覽器登入",
-                                                "{pname} · Browser sign-in"
-                                            )),
-                                    )
-                                    .child(
-                                        widgets::mono(div())
-                                            .truncate()
-                                            .text_size(px(11.5))
-                                            .text_color(theme::ink_3())
-                                            .child(target_url),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        Button::new(
-                                            "browser-login-sync",
-                                            if syncing {
-                                                tr!("正在同步…", "正在同步…", "Syncing…")
-                                            } else {
-                                                tr!(
-                                                    "登录完成 · 同步 Cookie",
-                                                    "登入完成 · 同步 Cookie",
-                                                    "Sync session"
-                                                )
-                                            },
-                                            Kind::Primary,
-                                        )
-                                        .size(Size::Small)
-                                        .disabled(syncing)
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.sync_browser_login_cookies(window, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new(
-                                            "browser-login-cancel",
-                                            tr!("取消", "取消", "Cancel"),
-                                            Kind::Secondary,
-                                        )
-                                        .size(Size::Small)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.browser_login = None;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .when_some(err, |col, msg| {
-                        col.child(
-                            div()
-                                .flex_none()
-                                .px(px(16.))
-                                .py(px(8.))
-                                .border_b_1()
-                                .border_color(theme::rule())
-                                .child(widgets::error_text(msg)),
-                        )
-                    })
-                    .child(div().flex_1().min_h_0().w_full().child(webview)),
-            )
-            .into_any_element()
     }
 
     /// 渲染插件紧凑图标或短标（优先插件包内光栅图标 > 清单 `badge` > 自动提取两字母缩写）。
@@ -365,7 +225,7 @@ impl PlacesState {
             let pid = info.id.clone();
             let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
             let active = active_plugin_id.as_deref() == Some(info.id.as_str());
-            let signed_in = !info.accounts.is_empty();
+            let signed_in = !info.accounts.is_empty() || info.has_browser_cookies;
             let expired = info
                 .accounts
                 .iter()
@@ -2399,6 +2259,9 @@ impl PlacesState {
             .as_ref()
             .is_some_and(|p| !super::plugin_web_hosts(&p.hosts).is_empty());
         let has_browser_cookies = plugin_info.as_ref().is_some_and(|p| p.has_browser_cookies);
+        let browser_cookie_source = plugin_info
+            .as_ref()
+            .and_then(|p| p.browser_cookie_source.as_deref());
         let has_settings = plugin_info.as_ref().is_some_and(|p| !p.settings.is_empty());
         let has_search = plugin_info
             .as_ref()
@@ -2438,6 +2301,9 @@ impl PlacesState {
                 PluginAccountDropdownCtx {
                     plugin_id,
                     supports_login,
+                    has_web_hosts,
+                    has_browser_cookies,
+                    browser_cookie_source,
                     has_settings,
                     accounts: &accounts,
                     current_acc_id: current_acc_id.as_deref(),
@@ -2457,6 +2323,7 @@ impl PlacesState {
                     supports_login,
                     has_web_hosts,
                     has_browser_cookies,
+                    browser_cookie_source,
                     has_settings,
                     has_search: false,
                     accounts: &accounts,
@@ -2504,7 +2371,14 @@ impl PlacesState {
             let body_area = if let Some(ds_snapshot) = self.stage_dataset.clone() {
                 self.render_plugin_dataset_stage(&ds_snapshot, single, done_names, cx)
             } else {
-                self.render_plugin_idle_welcome(plugin_id, &pname, has_search, supports_login, cx)
+                self.render_plugin_idle_welcome(
+                    plugin_id,
+                    &pname,
+                    has_search,
+                    supports_login && !has_browser_cookies && accounts.is_empty(),
+                    has_web_hosts,
+                    cx,
+                )
             };
 
             return div()
@@ -2541,6 +2415,7 @@ impl PlacesState {
                 supports_login,
                 has_web_hosts,
                 has_browser_cookies,
+                browser_cookie_source,
                 has_settings,
                 has_search,
                 accounts: &accounts,
@@ -2559,7 +2434,14 @@ impl PlacesState {
         let body_area = if let Some(ds_snapshot) = self.stage_dataset.clone() {
             self.render_plugin_dataset_stage(&ds_snapshot, single, done_names, cx)
         } else {
-            self.render_plugin_idle_welcome(plugin_id, &pname, has_search, supports_login, cx)
+            self.render_plugin_idle_welcome(
+                plugin_id,
+                &pname,
+                has_search,
+                supports_login && !has_browser_cookies && accounts.is_empty(),
+                has_web_hosts,
+                cx,
+            )
         };
 
         div()
@@ -2905,7 +2787,11 @@ impl PlacesState {
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.plugin_switcher_open = false;
-                                            this.account_menu_open = !this.account_menu_open;
+                                            let opening = !this.account_menu_open;
+                                            if opening {
+                                                this.refresh_local_browsers(cx);
+                                            }
+                                            this.account_menu_open = opening;
                                             cx.notify();
                                         }))
                                         .child(format!("{acc_label} ▾")),
@@ -2982,9 +2868,14 @@ impl PlacesState {
     fn render_plugin_page_header(&self, ctx: PluginHeaderCtx<'_>, cx: &Context<Self>) -> Div {
         let account_open = self.account_menu_open;
         let pid_login = ctx.plugin_id.to_owned();
-        let pid_browser = ctx.plugin_id.to_owned();
-        let pid_browser_disconnect = ctx.plugin_id.to_owned();
         let pid_settings = ctx.plugin_id.to_owned();
+        let cookie_loading = self.browser_cookie_loading.as_deref() == Some(ctx.plugin_id);
+
+        let browser_source_label = match ctx.browser_cookie_source {
+            Some("extension") => tr!("浏览器扩展", "瀏覽器擴充", "Extension").to_owned(),
+            Some(other) if !other.trim().is_empty() => other.to_owned(),
+            _ => tr!("已连浏览器", "已連瀏覽器", "Browser").to_owned(),
+        };
 
         let right_controls = div()
             .flex()
@@ -3034,7 +2925,11 @@ impl PlacesState {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.plugin_switcher_open = false;
-                            this.account_menu_open = !this.account_menu_open;
+                            let opening = !this.account_menu_open;
+                            if opening {
+                                this.refresh_local_browsers(cx);
+                            }
+                            this.account_menu_open = opening;
                             cx.notify();
                         }))
                         .child(widgets::dot(
@@ -3054,71 +2949,71 @@ impl PlacesState {
                         ),
                 )
             })
-            .when(ctx.has_web_hosts && ctx.has_browser_cookies, |row| {
-                let pid_reopen = pid_browser.clone();
-                let pid_disc = pid_browser_disconnect.clone();
-                row.child(
-                    div()
-                        .h(px(30.))
-                        .px(px(10.))
-                        .rounded(px(CONTROL_RADIUS))
-                        .border_1()
-                        .border_color(theme::alpha(theme::accent(), 0.42))
-                        .bg(theme::alpha(theme::accent(), 0.12))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .text_color(theme::ink())
-                        .child(widgets::dot(theme::accent(), 5.5))
-                        .child(
-                            div()
-                                .id("plugin-browser-cookie-reopen")
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_browser_login(pid_reopen.clone(), window, cx);
-                                }))
-                                .child(tr!("已连浏览器", "已連瀏覽器", "Browser linked")),
-                        )
-                        .child(
-                            div()
-                                .id("plugin-browser-cookie-clear")
-                                .px(px(3.))
-                                .rounded(px(4.))
-                                .hover(|s| s.bg(theme::hover()))
-                                .text_color(theme::ink_3())
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.disconnect_browser_login(pid_disc.clone(), window, cx);
-                                }))
-                                .child("×"),
-                        ),
-                )
-            })
             .when(
-                ctx.has_web_hosts
-                    && !ctx.has_browser_cookies
-                    && ctx.accounts.is_empty()
-                    && self.inline_login.is_none(),
+                ctx.accounts.is_empty() && ctx.has_web_hosts && self.inline_login.is_none(),
                 |row| {
-                    let pid_open = pid_browser.clone();
+                    let linked = ctx.has_browser_cookies;
+                    let trigger_label = if cookie_loading {
+                        tr!("正在读取…", "正在讀取…", "Reading…").to_owned()
+                    } else if linked {
+                        browser_source_label.clone()
+                    } else {
+                        tr!("登录", "登入", "Sign in").to_owned()
+                    };
                     row.child(
-                        Button::new(
-                            "plugin-page-browser-login",
-                            tr!("浏览器登录", "瀏覽器登入", "Browser sign-in"),
-                            Kind::Secondary,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.start_browser_login(pid_open.clone(), window, cx);
-                            },
-                        )),
+                        div()
+                            .id("plugin-page-auth-trigger")
+                            .occlude()
+                            .h(px(30.))
+                            .px(px(11.))
+                            .rounded(px(CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(if account_open || linked {
+                                theme::alpha(theme::accent(), 0.5)
+                            } else {
+                                theme::outline()
+                            })
+                            .bg(if account_open || linked {
+                                theme::alpha(theme::accent(), 0.13)
+                            } else {
+                                theme::wash()
+                            })
+                            .hover(|s| s.bg(theme::hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::ink())
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plugin_switcher_open = false;
+                                let opening = !this.account_menu_open;
+                                if opening {
+                                    this.refresh_local_browsers(cx);
+                                }
+                                this.account_menu_open = opening;
+                                cx.notify();
+                            }))
+                            .when(linked && !cookie_loading, |el| {
+                                el.child(widgets::dot(theme::accent(), 5.5))
+                            })
+                            .child(div().max_w(px(140.)).truncate().child(trigger_label))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::ink_3())
+                                    .child(if account_open { "▴" } else { "▾" }),
+                            ),
                     )
                 },
             )
             .when(
-                ctx.accounts.is_empty() && ctx.supports_login && self.inline_login.is_none(),
+                ctx.accounts.is_empty()
+                    && !ctx.has_web_hosts
+                    && ctx.supports_login
+                    && self.inline_login.is_none(),
                 |row| {
                     row.child(
                         Button::new(
@@ -3320,7 +3215,196 @@ impl PlacesState {
             );
         }
 
-        if ctx.supports_login || ctx.has_settings {
+        if ctx.has_web_hosts {
+            if !rows.is_empty() {
+                rows.push(
+                    div()
+                        .my(px(4.))
+                        .h(px(1.))
+                        .bg(theme::rule())
+                        .into_any_element(),
+                );
+            }
+            rows.push(
+                div()
+                    .px(px(10.))
+                    .pt(px(4.))
+                    .pb(px(3.))
+                    .text_size(px(11.))
+                    .text_color(theme::ink_3())
+                    .child(if ctx.has_browser_cookies {
+                        tr!(
+                            "浏览器登录 · 仅驻留内存",
+                            "瀏覽器登入 · 僅駐留記憶體",
+                            "Browser session · in-memory only"
+                        )
+                    } else {
+                        tr!(
+                            "读取浏览器登录（不落盘）",
+                            "讀取瀏覽器登入（不寫入磁碟）",
+                            "Use browser session (in-memory)"
+                        )
+                    })
+                    .into_any_element(),
+            );
+
+            let has_ext = self.tasks.read(cx).service().has_site_cookie_extension();
+            if has_ext {
+                let pid_ext = ctx.plugin_id.to_owned();
+                let ext_active = ctx.browser_cookie_source == Some("extension");
+                rows.push(
+                    div()
+                        .id("acct-opt-browser-ext")
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .bg(if ext_active {
+                            theme::alpha(theme::accent(), 0.14)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme::wash()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_plugin_cookies_from_extension(pid_ext.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .when(ext_active, |r| r.child(widgets::dot(theme::accent(), 5.5)))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::ink())
+                                        .child(tr!(
+                                            "Solen 浏览器扩展",
+                                            "Solen 瀏覽器擴充",
+                                            "Solen Extension"
+                                        )),
+                                ),
+                        )
+                        .child(div().text_size(px(11.)).text_color(theme::accent()).child(
+                            if ext_active {
+                                tr!("重新同步", "重新同步", "Refresh")
+                            } else {
+                                tr!("推荐", "推薦", "Recommended")
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
+
+            for profile in &self.local_browsers {
+                let pid_local = ctx.plugin_id.to_owned();
+                let prof_id = profile.id.clone();
+                let prof_label = profile.label.clone();
+                let is_active = ctx.browser_cookie_source == Some(profile.label.as_str());
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("acct-opt-local-{}", profile.id)))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .bg(if is_active {
+                            theme::alpha(theme::accent(), 0.14)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme::wash()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.import_plugin_cookies_from_local_browser(
+                                pid_local.clone(),
+                                prof_id.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .when(is_active, |r| r.child(widgets::dot(theme::accent(), 5.5)))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(theme::ink())
+                                        .child(prof_label),
+                                ),
+                        )
+                        .when(is_active, |r| {
+                            r.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::ink_3())
+                                    .child(tr!("刷新", "重新整理", "Refresh")),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+
+            if !has_ext && self.local_browsers.is_empty() {
+                rows.push(
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_size(px(12.))
+                        .text_color(theme::ink_3())
+                        .child(tr!(
+                            "未检测到已安装的本机浏览器",
+                            "未偵測到已安裝的本機瀏覽器",
+                            "No local browsers detected"
+                        ))
+                        .into_any_element(),
+                );
+            }
+
+            if ctx.has_browser_cookies {
+                let pid_disc = ctx.plugin_id.to_owned();
+                rows.push(
+                    div()
+                        .id("acct-opt-browser-disconnect")
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .hover(|s| s.bg(theme::wash()))
+                        .text_size(px(12.5))
+                        .text_color(theme::danger())
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.disconnect_browser_login(pid_disc.clone(), window, cx);
+                        }))
+                        .child(tr!(
+                            "断开浏览器登录",
+                            "中斷瀏覽器登入",
+                            "Disconnect browser session"
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if (ctx.supports_login || ctx.has_settings) && !rows.is_empty() {
             rows.push(
                 div()
                     .my(px(4.))
@@ -3341,41 +3425,56 @@ impl PlacesState {
                     .hover(|s| s.bg(theme::wash()))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::accent())
+                    .text_color(if ctx.accounts.is_empty() {
+                        theme::ink_2()
+                    } else {
+                        theme::accent()
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.account_menu_open = false;
-                        this.start_inline_login(pid_add.clone(), true, window, cx);
+                        let req = this.plugin_requires_account_for_browse(&pid_add, cx);
+                        this.start_inline_login(pid_add.clone(), !req, window, cx);
                     }))
-                    .child(tr!("+ 添加新账号…", "+ 新增帳號…", "+ Add account…"))
+                    .child(if ctx.accounts.is_empty() {
+                        tr!(
+                            "使用账号 / Token 登录…",
+                            "使用帳號 / Token 登入…",
+                            "Sign in with account / token…"
+                        )
+                    } else {
+                        tr!("+ 添加新账号…", "+ 新增帳號…", "+ Add account…")
+                    })
                     .into_any_element(),
             );
         }
 
-        let pid_manage = ctx.plugin_id.to_owned();
-        rows.push(
-            div()
-                .id("acct-opt-manage-plugin")
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(CONTROL_RADIUS))
-                .hover(|s| s.bg(theme::wash()))
-                .text_size(px(12.5))
-                .text_color(theme::ink_2())
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.account_menu_open = false;
-                    cx.emit(PlacesEvent::OpenPluginDetail {
-                        plugin_id: pid_manage.clone(),
-                    });
-                }))
-                .child(tr!(
-                    "管理账号与插件设置…",
-                    "管理帳號與外掛設定…",
-                    "Manage accounts & settings…"
-                ))
-                .into_any_element(),
-        );
+        if !ctx.accounts.is_empty() || ctx.has_settings {
+            let pid_manage = ctx.plugin_id.to_owned();
+            rows.push(
+                div()
+                    .id("acct-opt-manage-plugin")
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .hover(|s| s.bg(theme::wash()))
+                    .text_size(px(12.5))
+                    .text_color(theme::ink_2())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.account_menu_open = false;
+                        cx.emit(PlacesEvent::OpenPluginDetail {
+                            plugin_id: pid_manage.clone(),
+                        });
+                    }))
+                    .child(tr!(
+                        "管理账号与插件设置…",
+                        "管理帳號與外掛設定…",
+                        "Manage accounts & settings…"
+                    ))
+                    .into_any_element(),
+            );
+        }
 
         // 滚动组件会把原元素包在相对定位的容器内，绝对坐标必须设置在滚动区外。
         div()
@@ -3424,11 +3523,12 @@ impl PlacesState {
         if let Some(info) = plugin_info
             && let Some(generic) = info.provides.as_ref().and_then(|p| p.generic.as_ref())
         {
-            let has_active_acc = current_acc_id.is_some_and(|aid| {
-                info.accounts
-                    .iter()
-                    .any(|a| a.account_id == aid && a.state == PluginAccountState::Active)
-            });
+            let has_active_acc = info.has_browser_cookies
+                || current_acc_id.is_some_and(|aid| {
+                    info.accounts
+                        .iter()
+                        .any(|a| a.account_id == aid && a.state == PluginAccountState::Active)
+                });
             let visible_lists: Vec<PlaceAccountListEntry> = generic
                 .lists
                 .iter()
@@ -3590,7 +3690,8 @@ impl PlacesState {
         plugin_id: &str,
         pname: &str,
         has_search: bool,
-        supports_login: bool,
+        show_login: bool,
+        has_web_hosts: bool,
         cx: &Context<Self>,
     ) -> Div {
         let pid_login = plugin_id.to_owned();
@@ -3641,11 +3742,15 @@ impl PlacesState {
                         )
                     }),
             )
-            .when(supports_login, |col| {
+            .when(show_login, |col| {
                 col.child(
                     Button::new(
                         "plugin-idle-login",
-                        tr!("登录账号", "登入帳號", "Sign in"),
+                        if has_web_hosts {
+                            tr!("登录 ▾", "登入 ▾", "Sign in ▾")
+                        } else {
+                            tr!("登录账号", "登入帳號", "Sign in")
+                        },
                         if has_search {
                             Kind::Secondary
                         } else {
@@ -3654,7 +3759,14 @@ impl PlacesState {
                     )
                     .size(Size::Small)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_inline_login(pid_login.clone(), has_search, window, cx);
+                        if has_web_hosts {
+                            this.plugin_switcher_open = false;
+                            this.refresh_local_browsers(cx);
+                            this.account_menu_open = true;
+                            cx.notify();
+                        } else {
+                            this.start_inline_login(pid_login.clone(), has_search, window, cx);
+                        }
                     })),
                 )
             })
@@ -4159,6 +4271,7 @@ struct PluginHeaderCtx<'a> {
     supports_login: bool,
     has_web_hosts: bool,
     has_browser_cookies: bool,
+    browser_cookie_source: Option<&'a str>,
     has_settings: bool,
     has_search: bool,
     accounts: &'a [solen_app::PluginAccountInfo],
@@ -4168,6 +4281,9 @@ struct PluginHeaderCtx<'a> {
 struct PluginAccountDropdownCtx<'a> {
     plugin_id: &'a str,
     supports_login: bool,
+    has_web_hosts: bool,
+    has_browser_cookies: bool,
+    browser_cookie_source: Option<&'a str>,
     has_settings: bool,
     accounts: &'a [solen_app::PluginAccountInfo],
     current_acc_id: Option<&'a str>,

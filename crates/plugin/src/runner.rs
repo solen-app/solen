@@ -267,8 +267,16 @@ pub struct Runner {
     closing: CancellationToken,
     /// 插件已热换为新运行器：不再留存空闲子进程，允许在途任务自然收尾后退场。
     retired: AtomicBool,
-    /// 用户经内置浏览器登录采集的纯内存站点 Cookie（仅发给本插件协议 3 RPC，绝不落盘）。
-    browser_cookies: Mutex<Vec<crate::Cookie>>,
+    /// 用户经浏览器扩展或本机浏览器读取的纯内存站点 Cookie 状态（单锁原子维护代际、来源与授权站点，绝不落盘）。
+    browser_cookies: Mutex<BrowserCookieState>,
+}
+
+#[derive(Default)]
+struct BrowserCookieState {
+    cookies: Vec<crate::Cookie>,
+    source: Option<String>,
+    site: Option<String>,
+    generation: u64,
 }
 
 impl Runner {
@@ -314,22 +322,68 @@ impl Runner {
             hooks: Mutex::new(Vec::new()),
             closing: CancellationToken::new(),
             retired: AtomicBool::new(false),
-            browser_cookies: Mutex::new(Vec::new()),
+            browser_cookies: Mutex::new(BrowserCookieState::default()),
         }
     }
 
-    /// 写入用户经内置浏览器登录采集的纯内存站点 Cookie（替换旧值，空列表即清除）。
-    pub fn set_browser_cookies(&self, cookies: Vec<crate::Cookie>) {
+    /// 开始一次异步浏览器 Cookie 导入并返回新代际号；提交时须核对代际仍一致，防止慢任务覆盖新状态或复活已断开登录态。
+    pub fn begin_browser_cookie_import(&self) -> u64 {
         let mut guard = self
             .browser_cookies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = cookies;
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.generation
     }
 
-    /// 清除本插件持有的纯内存浏览器 Cookie。
+    /// 仅当当前代际仍等于 `expected_generation` 时原子写入导入的纯内存 Cookie；已被取消或覆盖时返回 `false`。
+    pub fn commit_browser_cookie_import(
+        &self,
+        expected_generation: u64,
+        cookies: Vec<crate::Cookie>,
+        source: Option<String>,
+        site: Option<String>,
+    ) -> bool {
+        let mut guard = self
+            .browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.generation != expected_generation {
+            return false;
+        }
+        let empty = cookies.is_empty();
+        guard.cookies = cookies;
+        guard.source = if empty { None } else { source };
+        guard.site = if empty { None } else { site };
+        true
+    }
+
+    /// 写入纯内存站点 Cookie（替换旧值，空列表即清除）。
+    pub fn set_browser_cookies(&self, cookies: Vec<crate::Cookie>) {
+        self.set_browser_cookies_with_meta(cookies, None, None);
+    }
+
+    /// 写入纯内存站点 Cookie 并记录来源标签与扩展授权站点（推进代际，使在途旧导入自动失效）。
+    pub fn set_browser_cookies_with_meta(
+        &self,
+        cookies: Vec<crate::Cookie>,
+        source: Option<String>,
+        site: Option<String>,
+    ) {
+        let mut guard = self
+            .browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.generation = guard.generation.wrapping_add(1);
+        let empty = cookies.is_empty();
+        guard.cookies = cookies;
+        guard.source = if empty { None } else { source };
+        guard.site = if empty { None } else { site };
+    }
+
+    /// 清除本插件持有的纯内存浏览器 Cookie 与元数据，并推进代际作废一切在途导入。
     pub fn clear_browser_cookies(&self) {
-        self.set_browser_cookies(Vec::new());
+        self.set_browser_cookies_with_meta(Vec::new(), None, None);
     }
 
     /// 本插件当前是否持有纯内存浏览器 Cookie。
@@ -338,13 +392,33 @@ impl Runner {
             .browser_cookies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cookies
             .is_empty()
+    }
+
+    /// 本插件当前纯内存浏览器 Cookie 的来源标签（无 Cookie 时恒为 `None`）。
+    pub fn browser_cookie_source(&self) -> Option<String> {
+        self.browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source
+            .clone()
+    }
+
+    /// 本插件当前经浏览器扩展授权加载的站点标签（如 `huggingface.co` 或 `https://localhost`）。
+    pub fn browser_cookie_site(&self) -> Option<String> {
+        self.browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .site
+            .clone()
     }
 
     fn browser_cookies_snapshot(&self) -> Vec<crate::Cookie> {
         self.browser_cookies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cookies
             .clone()
     }
 

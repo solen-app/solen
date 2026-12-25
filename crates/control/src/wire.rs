@@ -889,6 +889,40 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             };
             plain(Some(*id), "browser.extensionCookies", payload)
         }
+        Event::PluginExtensionCookieState { plugin_id, state } => {
+            let payload = match state {
+                solen_app::ExtensionCookieState::Requested { request_id, site } => json!({
+                    "pluginId": plugin_id,
+                    "status": "requested",
+                    "requestId": request_id,
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::AwaitingApproval { request_id, site } => json!({
+                    "pluginId": plugin_id,
+                    "status": "awaiting-approval",
+                    "requestId": request_id,
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::Applied { site, count } => json!({
+                    "pluginId": plugin_id,
+                    "status": "applied",
+                    "site": site,
+                    "count": count,
+                }),
+                solen_app::ExtensionCookieState::Empty { site } => json!({
+                    "pluginId": plugin_id,
+                    "status": "empty",
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::Denied { site, reason } => json!({
+                    "pluginId": plugin_id,
+                    "status": "denied",
+                    "site": site,
+                    "reason": reason,
+                }),
+            };
+            plain(None, "plugin.extensionCookies", payload)
+        }
         Event::BatchAdded {
             batch,
             replaced_task,

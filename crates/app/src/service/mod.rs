@@ -313,6 +313,11 @@ pub enum Event {
         id: TaskId,
         state: crate::ExtensionCookieState,
     },
+    /// 扩展按站点授权读取普通窗口 Cookie 的插件级进度与结果通知
+    PluginExtensionCookieState {
+        plugin_id: String,
+        state: crate::ExtensionCookieState,
+    },
     /// 新建了批量预览批次；若由单任务解析返回 `Entries` 原子转化而来，则附带被替换的原占位 `TaskId`
     BatchAdded {
         batch: Box<crate::Batch>,
@@ -1031,10 +1036,21 @@ struct ExtensionTaskCookies {
     cookies: Vec<solen_plugin::Cookie>,
 }
 
+/// 待授权扩展 Cookie 查询的归属目标（任务或插件纯内存会话）。
+#[derive(Debug, Clone)]
+enum CookieQueryTarget {
+    Task(TaskId),
+    Plugin {
+        plugin_id: String,
+        hosts: Vec<solen_plugin::HostPattern>,
+    },
+}
+
 /// 待通过已连接浏览器扩展查询/授权的站点 Cookie 请求。
 #[derive(Debug, Clone)]
 struct PendingCookieQuery {
     query: crate::ExtensionCookieQuery,
+    target: CookieQueryTarget,
     dispatched_at: Option<Instant>,
 }
 
@@ -1620,7 +1636,9 @@ impl Handle {
         };
         {
             let mut pending = lock(&self.shared.pending_cookie_queries);
-            pending.retain(|_, entry| entry.query.task_id != id);
+            pending.retain(|_, entry| {
+                !matches!(entry.target, CookieQueryTarget::Task(existing_id) if existing_id == id)
+            });
             while pending.len() >= MAX_PENDING_COOKIE_QUERIES {
                 let Some(oldest_key) = pending.keys().next().cloned() else {
                     break;
@@ -1631,6 +1649,7 @@ impl Handle {
                 request_id.clone(),
                 PendingCookieQuery {
                     query: query.clone(),
+                    target: CookieQueryTarget::Task(id),
                     dispatched_at: None,
                 },
             );
@@ -1681,15 +1700,24 @@ impl Handle {
         if result.status == "authorization-required" {
             let found = lock(&self.shared.pending_cookie_queries)
                 .get(&result.request_id)
-                .map(|entry| (entry.query.task_id, entry.query.site.clone()));
-            if let Some((task_id, site)) = found {
-                self.shared.events.send(Event::ExtensionCookieState {
-                    id: task_id,
-                    state: crate::ExtensionCookieState::AwaitingApproval {
-                        request_id: result.request_id,
-                        site,
-                    },
-                });
+                .map(|entry| (entry.target.clone(), entry.query.site.clone()));
+            if let Some((target, site)) = found {
+                let state = crate::ExtensionCookieState::AwaitingApproval {
+                    request_id: result.request_id,
+                    site,
+                };
+                match target {
+                    CookieQueryTarget::Task(task_id) => {
+                        self.shared
+                            .events
+                            .send(Event::ExtensionCookieState { id: task_id, state });
+                    }
+                    CookieQueryTarget::Plugin { plugin_id, .. } => {
+                        self.shared
+                            .events
+                            .send(Event::PluginExtensionCookieState { plugin_id, state });
+                    }
+                }
             }
             return Ok(());
         }
@@ -1698,15 +1726,31 @@ impl Handle {
             return Ok(());
         };
         let query = entry.query;
-        let task_id = query.task_id;
-        if self.shared.is_ephemeral(task_id) {
-            self.shared.events.send(Event::ExtensionCookieState {
-                id: task_id,
-                state: crate::ExtensionCookieState::Denied {
+        let emit_target_state =
+            |target: &CookieQueryTarget, state: crate::ExtensionCookieState| match target {
+                CookieQueryTarget::Task(task_id) => {
+                    self.shared.events.send(Event::ExtensionCookieState {
+                        id: *task_id,
+                        state,
+                    });
+                }
+                CookieQueryTarget::Plugin { plugin_id, .. } => {
+                    self.shared.events.send(Event::PluginExtensionCookieState {
+                        plugin_id: plugin_id.clone(),
+                        state,
+                    });
+                }
+            };
+        if let CookieQueryTarget::Task(task_id) = entry.target
+            && self.shared.is_ephemeral(task_id)
+        {
+            emit_target_state(
+                &entry.target,
+                crate::ExtensionCookieState::Denied {
                     site: query.site,
                     reason: "私密窗口的任务不接收浏览器登录信息".to_owned(),
                 },
-            });
+            );
             self.shared.events.send(Event::BrowserChanged);
             return Ok(());
         }
@@ -1718,13 +1762,13 @@ impl Handle {
                 Some("https-downgrade") => "已拦截 HTTPS 到 HTTP 的明文降级传递".to_owned(),
                 _ => "未能从浏览器扩展获取该网站的登录信息".to_owned(),
             };
-            self.shared.events.send(Event::ExtensionCookieState {
-                id: task_id,
-                state: crate::ExtensionCookieState::Denied {
+            emit_target_state(
+                &entry.target,
+                crate::ExtensionCookieState::Denied {
                     site: query.site,
                     reason,
                 },
-            });
+            );
             self.shared.events.send(Event::BrowserChanged);
             return Ok(());
         }
@@ -1736,42 +1780,85 @@ impl Handle {
             ) {
                 Ok(parsed) => parsed,
                 Err(reason) => {
-                    self.shared.events.send(Event::ExtensionCookieState {
-                        id: task_id,
-                        state: crate::ExtensionCookieState::Denied {
+                    emit_target_state(
+                        &entry.target,
+                        crate::ExtensionCookieState::Denied {
                             site: query.site,
                             reason,
                         },
-                    });
+                    );
                     self.shared.events.send(Event::BrowserChanged);
                     return Ok(());
                 }
             };
         if cookies.is_empty() && cookie_header.is_empty() {
-            self.shared.events.send(Event::ExtensionCookieState {
-                id: task_id,
-                state: crate::ExtensionCookieState::Empty { site },
-            });
+            emit_target_state(&entry.target, crate::ExtensionCookieState::Empty { site });
             self.shared.events.send(Event::BrowserChanged);
             return Ok(());
         }
-        let count = cookies.len().max(1);
-        lock(&self.shared.extension_cookies).insert(
-            task_id,
-            ExtensionTaskCookies {
-                site: site.clone(),
-                authorized_https: query.url.scheme() == "https",
-                cookies,
-            },
-        );
-        self.shared.events.send(Event::ExtensionCookieState {
-            id: task_id,
-            state: crate::ExtensionCookieState::Applied { site, count },
-        });
-        self.shared.events.send(Event::BrowserChanged);
+        match &entry.target {
+            CookieQueryTarget::Task(task_id) => {
+                let count = cookies.len().max(1);
+                lock(&self.shared.extension_cookies).insert(
+                    *task_id,
+                    ExtensionTaskCookies {
+                        site: site.clone(),
+                        authorized_https: query.url.scheme() == "https",
+                        cookies,
+                    },
+                );
+                emit_target_state(
+                    &entry.target,
+                    crate::ExtensionCookieState::Applied { site, count },
+                );
+                self.shared.events.send(Event::BrowserChanged);
 
-        // 自动推进/恢复任务：不修改任务库中的持久化请求头，仅靠内存 extension_cookies 生效
-        self.resume_with_extension_cookies(task_id);
+                // 自动推进/恢复任务：不修改任务库中的持久化请求头，仅靠内存 extension_cookies 生效
+                self.resume_with_extension_cookies(*task_id);
+            }
+            CookieQueryTarget::Plugin { plugin_id, hosts } => {
+                let filtered: Vec<solen_plugin::Cookie> = cookies
+                    .into_iter()
+                    .filter(|c| {
+                        let domain = if c.include_subdomains {
+                            format!(".{}", c.domain)
+                        } else {
+                            c.domain.clone()
+                        };
+                        crate::local_cookies::host_matches_patterns(&domain, hosts)
+                    })
+                    .collect();
+                let clean = places::sanitize_browser_cookies(filtered);
+                if clean.is_empty() {
+                    emit_target_state(&entry.target, crate::ExtensionCookieState::Empty { site });
+                    self.shared.events.send(Event::BrowserChanged);
+                    return Ok(());
+                }
+                let count = clean.len();
+                let Some(runner) = self.shared.plugins.runner(plugin_id) else {
+                    emit_target_state(
+                        &entry.target,
+                        crate::ExtensionCookieState::Denied {
+                            site,
+                            reason: "目标插件当前未启用".to_owned(),
+                        },
+                    );
+                    self.shared.events.send(Event::BrowserChanged);
+                    return Ok(());
+                };
+                runner.set_browser_cookies_with_meta(
+                    clean,
+                    Some("extension".to_owned()),
+                    Some(site.clone()),
+                );
+                self.shared.plugin_changed(plugin_id);
+                emit_target_state(
+                    &entry.target,
+                    crate::ExtensionCookieState::Applied { site, count },
+                );
+                self.shared.events.send(Event::BrowserChanged);
+            }
+        }
         Ok(())
     }
 
@@ -1842,7 +1929,7 @@ impl Handle {
         }
     }
 
-    /// 返回当前会话在内存中持有扩展授权 Cookie 或待授权请求的去重站点列表。
+    /// 返回当前会话在内存中持有扩展授权 Cookie 或待授权请求的去重站点列表（覆盖任务与插件）。
     pub fn active_extension_cookie_sites(&self) -> Vec<String> {
         let mut sites = BTreeSet::new();
         for entry in lock(&self.shared.extension_cookies).values() {
@@ -1850,6 +1937,13 @@ impl Handle {
         }
         for entry in lock(&self.shared.pending_cookie_queries).values() {
             sites.insert(entry.query.site.clone());
+        }
+        for plugin in self.plugins() {
+            if plugin.browser_cookie_source.as_deref() == Some("extension")
+                && let Some(site) = plugin.browser_cookie_site
+            {
+                sites.insert(site);
+            }
         }
         sites.into_iter().collect()
     }
@@ -1864,7 +1958,7 @@ impl Handle {
                 None => map.clear(),
             }
         }
-        let cancelled: Vec<(TaskId, String)> = {
+        let cancelled: Vec<(CookieQueryTarget, String)> = {
             let mut pending = lock(&self.shared.pending_cookie_queries);
             let mut removed = Vec::new();
             pending.retain(|_, entry| {
@@ -1873,20 +1967,53 @@ impl Handle {
                     None => true,
                 };
                 if drop_it {
-                    removed.push((entry.query.task_id, entry.query.site.clone()));
+                    removed.push((entry.target.clone(), entry.query.site.clone()));
                 }
                 !drop_it
             });
             removed
         };
-        for (id, removed_site) in cancelled {
-            self.shared.events.send(Event::ExtensionCookieState {
-                id,
-                state: crate::ExtensionCookieState::Denied {
-                    site: removed_site,
-                    reason: "已清除本会话的浏览器登录信息".to_owned(),
-                },
-            });
+        // 若插件持有来源为 `"extension"` 的纯内存浏览器 Cookie，按记录的实际授权站点精准同步清理
+        let cleared_plugins: Vec<String> = self
+            .plugins()
+            .into_iter()
+            .filter_map(|p| {
+                if p.browser_cookie_source.as_deref() != Some("extension") {
+                    return None;
+                }
+                let matches_site = match &target {
+                    None => true,
+                    Some(t) => p
+                        .browser_cookie_site
+                        .as_deref()
+                        .is_some_and(|s| s.trim().to_ascii_lowercase() == *t),
+                };
+                matches_site.then_some(p.id)
+            })
+            .collect();
+        for pid in cleared_plugins {
+            if let Some(runner) = self.shared.plugins.runner(&pid) {
+                runner.clear_browser_cookies();
+                self.shared.plugin_changed(&pid);
+            }
+        }
+        for (item_target, removed_site) in cancelled {
+            let state = crate::ExtensionCookieState::Denied {
+                site: removed_site,
+                reason: "已清除本会话的浏览器登录信息".to_owned(),
+            };
+            match item_target {
+                CookieQueryTarget::Task(id) => {
+                    self.shared
+                        .events
+                        .send(Event::ExtensionCookieState { id, state });
+                }
+                CookieQueryTarget::Plugin { plugin_id, .. } => {
+                    self.shared
+                        .events
+                        .send(Event::PluginExtensionCookieState { plugin_id, state });
+                }
+            }
         }
         self.shared.events.send(Event::BrowserChanged);
     }

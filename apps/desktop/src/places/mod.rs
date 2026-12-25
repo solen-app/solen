@@ -205,17 +205,6 @@ pub struct StorageRailState {
     pub active_item_key: Option<String>,
 }
 
-/// 内置浏览器站点登录与 Cookie 同步浮层（纯内存采集，绝不落盘，支持所有声明了公开 hosts 的插件）。
-pub(super) struct BrowserLoginOverlay {
-    pub plugin_id: String,
-    pub plugin_name: String,
-    pub target_url: String,
-    pub hosts: Vec<String>,
-    pub webview: Entity<solen_webview::WebView>,
-    pub syncing: bool,
-    pub error: Option<String>,
-}
-
 /// 单文件直下入队后的底部非阻断可撤销提示条。
 #[derive(Debug, Clone)]
 pub struct UndoToast {
@@ -247,7 +236,10 @@ pub struct PlacesState {
     pub(super) inline_login: Option<InlineLoginState>,
     pub(super) inline_login_seq: u64,
     pub(super) inline_login_error: Option<String>,
-    pub(super) browser_login: Option<BrowserLoginOverlay>,
+    pub(super) local_browsers: Vec<solen_app::LocalBrowserProfile>,
+    pub(super) browser_cookie_loading: Option<String>,
+    browser_cookie_req_seq: u64,
+    browser_cookie_abort: Option<tokio::task::AbortHandle>,
     pub(super) storage_rail: Option<StorageRailState>,
     pub(super) storage_rail_filter_input: Entity<InputState>,
     pub(super) storage_rail_filter_query: String,
@@ -365,6 +357,14 @@ impl PlacesState {
             |this: &mut Self, _, event: &TasksEvent, window, cx| match event {
                 TasksEvent::PluginsChanged => {
                     this.refresh_capabilities_and_sidebar(window, cx);
+                }
+                TasksEvent::PluginBrowserCookiesApplied { plugin_id } => {
+                    this.refresh_capabilities_and_sidebar(window, cx);
+                    if matches!(&this.route, BrowseRoute::Plugin { plugin_id: cur } if cur == plugin_id)
+                        && this.stage_dataset.is_some()
+                    {
+                        this.reload_dataset(DatasetHost::PlacesStage, window, cx);
+                    }
                 }
                 TasksEvent::Configured(_) => {
                     this.stage_filter_input.update(cx, |input, cx| {
@@ -638,7 +638,10 @@ impl PlacesState {
             inline_login: None,
             inline_login_seq: 0,
             inline_login_error: None,
-            browser_login: None,
+            local_browsers: Vec::new(),
+            browser_cookie_loading: None,
+            browser_cookie_req_seq: 0,
+            browser_cookie_abort: None,
             storage_rail: None,
             storage_rail_filter_input,
             storage_rail_filter_query: String::new(),
@@ -712,7 +715,6 @@ impl PlacesState {
     pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.cmdk.open
             || self.launcher_open
-            || self.browser_login.is_some()
             || self.inline_login.is_some()
             || self
                 .stage_filter_input
@@ -768,7 +770,6 @@ impl PlacesState {
             self.plugin_switcher_open = false;
             self.account_menu_open = false;
             self.launcher_open = false;
-            self.browser_login = None;
             self.rail_drag = None;
             self.invalidate_overview_async();
             self.invalidate_plugin_search_async();
@@ -1820,11 +1821,6 @@ impl PlacesState {
         }
         if section != WorkspaceSection::Places {
             return false;
-        }
-        if self.browser_login.is_some() {
-            self.browser_login = None;
-            cx.notify();
-            return true;
         }
         if self.launcher_open {
             self.close_plugin_launcher(window, cx);
@@ -4222,153 +4218,77 @@ impl PlacesState {
         cx.notify();
     }
 
-    /// 打开内置浏览器网页登录浮层，供用户直接登录并一键同步站点 Cookie 到纯内存插件会话。
-    pub(super) fn start_browser_login(
+    /// 刷新本机已安装浏览器资料列表（打开登录下拉菜单时调用，零阻塞、零弹窗）。
+    pub(super) fn refresh_local_browsers(&mut self, cx: &Context<Self>) {
+        self.local_browsers = self.tasks.read(cx).service().list_local_browser_profiles();
+    }
+
+    /// 经已连接的 Solen 浏览器扩展静默同步对应插件网站的普通窗口登录态（零弹窗、纯内存）。
+    pub(super) fn sync_plugin_cookies_from_extension(
         &mut self,
         plugin_id: String,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(plugin) = self
+        self.account_menu_open = false;
+        if let Err(err) = self
             .tasks
             .read(cx)
             .service()
-            .plugins()
-            .into_iter()
-            .find(|p| p.id == plugin_id)
-        else {
-            return;
-        };
-        let hosts = plugin_web_hosts(&plugin.hosts);
-        let Some(primary_host) = hosts.first() else {
-            return;
-        };
-        let target_url = format!("https://{primary_host}/");
-        let pname = i18n::plugin(&plugin.name, &plugin.name_i18n).to_owned();
-        let folder = cfg!(target_os = "windows")
-            .then(|| self.tasks.read(cx).data_dir().join("browser-login"));
-        if let Some(dir) = &folder {
-            let _ = std::fs::create_dir_all(dir);
+            .request_plugin_extension_cookies(&plugin_id)
+        {
+            cx.emit(PlacesEvent::Tell(i18n::error(&err)));
         }
-        let Ok(webview) = solen_webview::WebView::build(
-            folder,
-            |b| b.with_visible(true).with_focused(true),
-            &target_url,
-            &solen_webview::WebProxy::System,
-            |_| {},
-            window,
-            cx,
-        ) else {
-            cx.emit(PlacesEvent::Tell(
-                tr!(
-                    "无法打开内置浏览器登录窗口",
-                    "無法開啟內建瀏覽器登入視窗",
-                    "Unable to open built-in browser login"
-                )
-                .to_owned(),
-            ));
-            return;
-        };
-        let webview = cx.new(|_| webview);
-        self.overview.scope_menu_open = false;
-        self.plugin_switcher_open = false;
-        self.account_menu_open = false;
-        self.launcher_open = false;
-        self.browser_login = Some(BrowserLoginOverlay {
-            plugin_id,
-            plugin_name: pname,
-            target_url,
-            hosts,
-            webview,
-            syncing: false,
-            error: None,
-        });
         cx.notify();
     }
 
-    /// 从当前内置浏览器登录浮层采集匹配该插件所有 hosts 的 Cookie，写入纯内存插件会话并刷新页面。
-    pub(super) fn sync_browser_login_cookies(
+    /// 由宿主进程受控只读读取本机浏览器中匹配该插件 `hosts` 的站点 Cookie（零网页弹窗，插件仍完全沙箱隔离）。
+    pub(super) fn import_plugin_cookies_from_local_browser(
         &mut self,
+        plugin_id: String,
+        profile_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(overlay) = &mut self.browser_login else {
-            return;
-        };
-        if overlay.syncing {
-            return;
+        self.account_menu_open = false;
+        if let Some(handle) = self.browser_cookie_abort.take() {
+            handle.abort();
         }
-        overlay.syncing = true;
-        overlay.error = None;
-        let plugin_id = overlay.plugin_id.clone();
-        let plugin_name = overlay.plugin_name.clone();
-        let hosts = overlay.hosts.clone();
-        let webview = overlay.webview.clone();
+        self.browser_cookie_req_seq = self.browser_cookie_req_seq.wrapping_add(1);
+        let seq = self.browser_cookie_req_seq;
+        self.browser_cookie_loading = Some(plugin_id.clone());
         let service = self.tasks.read(cx).service().clone();
-
-        // 在界面线程构造每个 host 的异步 Cookie 读取 future
-        let mut futures = Vec::new();
-        for host in hosts {
-            let url_str = format!("https://{host}/");
-            if let Ok(url) = url::Url::parse(&url_str) {
-                let fut = solen_webview::cookies::cookies_for(webview.read(cx).raw(), &url);
-                futures.push((host, fut));
-            }
-        }
+        let pname = self.plugin_display_name(&plugin_id);
+        let job = service.import_plugin_local_browser_cookies(&plugin_id, &profile_id);
+        self.browser_cookie_abort = Some(job.abort_handle());
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let mut collected: Vec<solen_app::plugin::Cookie> = Vec::new();
-            let mut seen = BTreeSet::new();
-            for (host, fut) in futures {
-                if let Ok(list) = fut.await {
-                    for c in list {
-                        if seen.insert((host.clone(), c.name.clone())) {
-                            collected.push(solen_app::plugin::Cookie {
-                                domain: host.clone(),
-                                include_subdomains: true,
-                                name: c.name,
-                                value: c.value,
-                                path: "/".to_owned(),
-                                secure: true,
-                                expires: None,
-                            });
-                        }
-                    }
-                }
-            }
+            let outcome = job.await;
             let _gone = this.update_in(cx, move |this, window, cx| {
-                if collected.is_empty() {
-                    if let Some(ov) = &mut this.browser_login {
-                        ov.syncing = false;
-                        ov.error = Some(
-                            tr!(
-                                "尚未检测到该站点的登录 Cookie，请先在下方网页完成登录后再点击同步。",
-                                "尚未偵測到該網站的登入 Cookie，請先在下方網頁完成登入後再點擊同步。",
-                                "No site login cookies found yet. Complete sign-in below and try again."
-                            )
-                            .to_owned(),
-                        );
-                    }
-                    cx.notify();
+                if this.browser_cookie_req_seq != seq {
                     return;
                 }
-                match service.set_plugin_browser_cookies(&plugin_id, collected) {
-                    Ok(count) => {
-                        this.browser_login = None;
+                this.browser_cookie_abort = None;
+                this.browser_cookie_loading = None;
+                match outcome {
+                    Ok(Ok((label, count))) => {
                         this.refresh_capabilities_and_sidebar(window, cx);
-                        this.reload_dataset(DatasetHost::PlacesStage, window, cx);
+                        if matches!(&this.route, BrowseRoute::Plugin { plugin_id: cur } if cur == &plugin_id)
+                            && this.stage_dataset.is_some()
+                        {
+                            this.reload_dataset(DatasetHost::PlacesStage, window, cx);
+                        }
                         cx.emit(PlacesEvent::Tell(tr_format!(
-                            "已为 {plugin_name} 同步浏览器登录态（{count} 条 Cookie，仅驻留内存）",
-                            "已為 {plugin_name} 同步瀏覽器登入態（{count} 條 Cookie，僅駐留記憶體）",
-                            "Synced browser session for {plugin_name} ({count} cookies in memory)"
+                            "已从 {label} 读取 {pname} 登录态（{count} 条 Cookie，仅驻留内存）",
+                            "已從 {label} 讀取 {pname} 登入態（{count} 條 Cookie，僅駐留記憶體）",
+                            "Loaded {pname} session from {label} ({count} cookies in memory)"
                         )));
                     }
+                    Ok(Err(err)) => {
+                        cx.emit(PlacesEvent::Tell(i18n::error(&err)));
+                    }
                     Err(err) => {
-                        if let Some(ov) = &mut this.browser_login {
-                            ov.syncing = false;
-                            ov.error = Some(i18n::error(&err));
-                        }
+                        cx.emit(PlacesEvent::Tell(err.to_string()));
                     }
                 }
                 cx.notify();
@@ -4384,11 +4304,24 @@ impl PlacesState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.account_menu_open = false;
+        if self.browser_cookie_loading.as_deref() == Some(plugin_id.as_str()) {
+            if let Some(handle) = self.browser_cookie_abort.take() {
+                handle.abort();
+            }
+            self.browser_cookie_req_seq = self.browser_cookie_req_seq.wrapping_add(1);
+            self.browser_cookie_loading = None;
+        }
         self.tasks
             .read(cx)
             .service()
             .clear_plugin_browser_cookies(&plugin_id);
         self.refresh_capabilities_and_sidebar(window, cx);
+        if matches!(&self.route, BrowseRoute::Plugin { plugin_id: cur } if cur.as_str() == plugin_id.as_str())
+            && self.stage_dataset.is_some()
+        {
+            self.reload_dataset(DatasetHost::PlacesStage, window, cx);
+        }
         cx.notify();
     }
 
