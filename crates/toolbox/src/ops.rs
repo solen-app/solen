@@ -219,7 +219,11 @@ impl ExtAudioMergeLane {
         let Some((mut pkt, _)) = self.pending.take() else {
             return Ok(());
         };
-        let shift_us = self.origin_us.unwrap_or(0) + if has_clip { clip_start_rel_us } else { 0 };
+        let shift_us = self.origin_us.unwrap_or(0).saturating_add(if has_clip {
+            clip_start_rel_us
+        } else {
+            0
+        });
         if self.mapped.strip_adts
             && let Some((raw, _)) = strip_adts_header(pkt.data())
         {
@@ -733,17 +737,19 @@ fn write_from_ffmpeg_input(
     }
 
     // 5. 多路按归一化输出 DTS 归并交错写入（主文件 + 所有外挂音轨 + 外挂字幕），交错缓冲恒定 O(1) 内存
+    let has_external = !ext_audio_lanes.is_empty() || !ext_sub_lanes.is_empty();
+    let apply_shift = has_clip || has_external;
     let mut main_pending: Option<(Packet, usize, i64)> = None;
     let mut main_eof = false;
     let mut packet_counter: u64 = 0;
     let mut mov_text_last_end_us: HashMap<usize, i64> = HashMap::new();
 
-    let clip_origin_abs = plan.clip.as_ref().map_or(0, |c| c.origin_abs_us);
+    let mut main_origin_abs: Option<i64> = plan.clip.as_ref().map(|c| c.origin_abs_us);
     let clip_aligned_abs = plan.clip.as_ref().map_or(0, |c| c.aligned_abs_us);
     let clip_end_abs = plan
         .clip
         .as_ref()
-        .and_then(|c| c.end_rel_us.map(|e| c.origin_abs_us + e));
+        .and_then(|c| c.end_rel_us.map(|e| c.origin_abs_us.saturating_add(e)));
 
     loop {
         if cancel.is_cancelled() {
@@ -773,9 +779,12 @@ fn write_from_ffmpeg_input(
                 };
                 let ts_us = if ref_ts != AV_NOPTS_VALUE {
                     rescale_ts(ref_ts, mapped.src_tb, MICROS_TB)
-                } else {
+                } else if has_clip {
                     clip_aligned_abs
+                } else {
+                    main_origin_abs.unwrap_or(0)
                 };
+                let origin_abs = *main_origin_abs.get_or_insert(ts_us);
                 if has_clip {
                     if ts_us < clip_aligned_abs {
                         continue;
@@ -794,11 +803,14 @@ fn write_from_ffmpeg_input(
                         }
                     }
                 }
-                let out_dts_us = if has_clip {
-                    (ts_us - clip_aligned_abs).max(0)
+                let shift_ref = if has_clip {
+                    clip_aligned_abs
+                } else if has_external {
+                    origin_abs
                 } else {
-                    (ts_us - clip_origin_abs).max(0)
+                    0
                 };
+                let out_dts_us = ts_us.saturating_sub(shift_ref).max(0);
                 main_pending = Some((pkt, in_idx, out_dts_us));
                 break;
             }
@@ -855,7 +867,13 @@ fn write_from_ffmpeg_input(
                 let out_tb = out
                     .stream_time_base(mapped.out_index)
                     .unwrap_or(mapped.src_tb);
-                let shift_us = if has_clip { clip_aligned_abs } else { 0 };
+                let shift_us = if has_clip {
+                    clip_aligned_abs
+                } else if has_external {
+                    main_origin_abs.unwrap_or(0)
+                } else {
+                    0
+                };
                 let raw_pts = pkt.raw_ref().pts;
                 let raw_dts = pkt.raw_ref().dts;
                 let ref_ts = if raw_pts != AV_NOPTS_VALUE {
@@ -882,11 +900,16 @@ fn write_from_ffmpeg_input(
                         {
                             let mut clean = Packet::from_bytes(raw)?;
                             copy_and_rescale_timing(
-                                &pkt, &mut clean, mapped, out_tb, shift_us, has_clip,
+                                &pkt,
+                                &mut clean,
+                                mapped,
+                                out_tb,
+                                shift_us,
+                                apply_shift,
                             );
                             out.write_packet(&mut clean)?;
                         } else {
-                            retime_packet_in_place(&mut pkt, mapped, out_tb, shift_us, has_clip);
+                            retime_packet_in_place(&mut pkt, mapped, out_tb, shift_us, apply_shift);
                             out.write_packet(&mut pkt)?;
                         }
                     }
@@ -904,12 +927,15 @@ fn write_from_ffmpeg_input(
                         let dur_us =
                             rescale_duration(pkt.raw_ref().duration, mapped.src_tb, MICROS_TB)
                                 .max(1000);
-                        let mut start_us = (ts_us - shift_us).max(0);
+                        let mut start_us = ts_us.saturating_sub(shift_us).max(0);
                         let last_end = mov_text_last_end_us.entry(mapped.out_index).or_insert(0);
                         if start_us < *last_end {
                             start_us = *last_end;
                         }
-                        let end_us = (ts_us - shift_us + dur_us).max(start_us + 1000);
+                        let end_us = ts_us
+                            .saturating_sub(shift_us)
+                            .saturating_add(dur_us)
+                            .max(start_us.saturating_add(1000));
                         *last_end = end_us;
                         let payload = encode_mov_text_packet(&text)?;
                         write_encoded_subtitle_packet(
@@ -928,7 +954,7 @@ fn write_from_ffmpeg_input(
                         let dur_us =
                             rescale_duration(pkt.raw_ref().duration, mapped.src_tb, MICROS_TB)
                                 .max(1000);
-                        let start_us = (ts_us - shift_us).max(0);
+                        let start_us = ts_us.saturating_sub(shift_us).max(0);
                         write_encoded_subtitle_packet(
                             &mut out,
                             mapped.out_index,
@@ -974,7 +1000,7 @@ fn write_from_flv_input(
     let clip_end_abs = plan
         .clip
         .as_ref()
-        .and_then(|c| c.end_rel_us.map(|e| c.origin_abs_us + e));
+        .and_then(|c| c.end_rel_us.map(|e| c.origin_abs_us.saturating_add(e)));
 
     let (summary, mut flv_reader) = FlvStreamReader::open(&req.input, cancel.clone())?;
     let mut out =

@@ -126,6 +126,14 @@ pub struct ToolboxView {
 
 impl EventEmitter<ToolboxEvent> for ToolboxView {}
 
+impl Drop for ToolboxView {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.keyframe_cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
 impl ToolboxView {
     pub fn new(
         tasks: Entity<Tasks>,

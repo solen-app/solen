@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use hs_m3u8_ffmpeg_sys::{AVMEDIA_TYPE_AUDIO, AVMEDIA_TYPE_SUBTITLE, AVRational};
+use hs_m3u8_ffmpeg_sys::{AV_NOPTS_VALUE, AVMEDIA_TYPE_AUDIO, AVMEDIA_TYPE_SUBTITLE, AVRational};
 use solen_toolbox::ffi::{
-    CustomStreamSpec, ExtractedCover, InputContext, MILLIS_TB, OutputContext, Packet,
+    CustomStreamSpec, ExtractedCover, InputContext, MICROS_TB, MILLIS_TB, OutputContext, Packet,
     SubtitleCodecKind, build_disposition, codec_ids, subtitle_codec_id,
 };
 use solen_toolbox::{
@@ -1289,6 +1289,135 @@ fn review_fixes_guard_duplicates_autonumber_keyframe_and_ogg_eos() {
     for &(ht, _) in &pages[1..4] {
         assert_eq!(ht, 0x00, "中间页不应带 BOS/EOS 标志");
     }
+
+    // 5. 非零起点主输入（10000s 起步）混流外挂字幕时自动归零对齐，且极大 clip.end_us 不溢出
+    let nonzero_mkv = dir.join("nonzero_ts.mkv");
+    {
+        let mut src_in = InputContext::open(&src_mp4, cancel.clone()).unwrap();
+        let mut nz_out = OutputContext::create(&nonzero_mkv, "matroska", cancel.clone()).unwrap();
+        let mut idx_map = BTreeMap::new();
+        for s in src_in.streams() {
+            let oi = nz_out
+                .add_copied_stream_from(
+                    &src_in,
+                    s.index,
+                    s.time_base,
+                    None,
+                    s.disposition,
+                    &empty_meta,
+                )
+                .unwrap();
+            idx_map.insert(s.index, (oi, s.time_base));
+        }
+        nz_out.write_header(TargetContainer::Mkv).unwrap();
+        let mut p = Packet::new().unwrap();
+        while src_in.read_packet(&mut p).unwrap() {
+            let Some(si) = p.stream_index() else { continue };
+            let Some(&(oi, src_tb)) = idx_map.get(&si) else {
+                continue;
+            };
+            let out_tb = nz_out.stream_time_base(oi).unwrap_or(src_tb);
+            let offset = solen_toolbox::ffi::rescale_ts(10_000_000_000, MICROS_TB, src_tb);
+            let raw = p.raw_mut();
+            raw.stream_index = oi as i32;
+            if raw.pts != AV_NOPTS_VALUE {
+                raw.pts = solen_toolbox::ffi::rescale_ts(raw.pts + offset, src_tb, out_tb);
+            }
+            if raw.dts != AV_NOPTS_VALUE {
+                raw.dts = solen_toolbox::ffi::rescale_ts(raw.dts + offset, src_tb, out_tb);
+            }
+            if raw.duration > 0 {
+                raw.duration = solen_toolbox::ffi::rescale_ts(raw.duration, src_tb, out_tb);
+            }
+            raw.pos = -1;
+            nz_out.write_packet(&mut p).unwrap();
+        }
+        nz_out.finish().unwrap();
+    }
+    let ext_srt = dir.join("align.srt");
+    fs::write(
+        &ext_srt,
+        "1\n00:00:00,100 --> 00:00:01,000\nAligned subtitle\n",
+    )
+    .unwrap();
+    let muxed_nz = dir.join("nonzero_muxed.mkv");
+    execute(
+        &ToolboxRequest::Remux(RemuxRequest {
+            input: nonzero_mkv.clone(),
+            output: Some(muxed_nz.clone()),
+            container: TargetContainer::Mkv,
+            tracks: Vec::new(),
+            external_audios: Vec::new(),
+            external_subtitles: vec![ExternalSubtitleInput {
+                path: ext_srt,
+                language: Some("eng".to_owned()),
+                title: Some("Aligned".to_owned()),
+                default: true,
+                forced: false,
+            }],
+            clip: None,
+            preserve_chapters: false,
+            preserve_cover: false,
+            preserve_metadata: false,
+            subtitle_policy: SubtitleCompatPolicy::ConvertToMovText,
+            conflict: ConflictPolicy::Fail,
+        }),
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("非零起点主输入混流外挂字幕应成功");
+    let mut check_nz = InputContext::open(&muxed_nz, cancel.clone()).unwrap();
+    let v_idx = check_nz
+        .streams()
+        .into_iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap();
+    let mut first_v_us = None;
+    let mut p = Packet::new().unwrap();
+    while check_nz.read_packet(&mut p).unwrap() {
+        if p.stream_index() == Some(v_idx.index) {
+            let ts = if p.raw_ref().pts != AV_NOPTS_VALUE {
+                p.raw_ref().pts
+            } else {
+                p.raw_ref().dts
+            };
+            first_v_us = Some(solen_toolbox::ffi::rescale_ts(
+                ts,
+                v_idx.time_base,
+                MICROS_TB,
+            ));
+            break;
+        }
+    }
+    assert!(
+        first_v_us.is_some_and(|t| t < 5_000_000),
+        "混流外挂字幕后非零起点主视频应归零对齐而非偏移 10000s：{first_v_us:?}"
+    );
+
+    let max_clip_out = dir.join("max_end_clip.mp4");
+    execute(
+        &ToolboxRequest::Remux(RemuxRequest {
+            input: nonzero_mkv,
+            output: Some(max_clip_out.clone()),
+            container: TargetContainer::Mp4,
+            tracks: Vec::new(),
+            external_audios: Vec::new(),
+            external_subtitles: Vec::new(),
+            clip: Some(ClipRange {
+                start_us: 0,
+                end_us: Some(i64::MAX),
+            }),
+            preserve_chapters: false,
+            preserve_cover: false,
+            preserve_metadata: false,
+            subtitle_policy: SubtitleCompatPolicy::ConvertToMovText,
+            conflict: ConflictPolicy::Fail,
+        }),
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("极大 end_us 与非零起点相加不应溢出");
+    assert!(probe_media(&max_clip_out).unwrap().tracks.len() >= 2);
 
     let _ = fs::remove_dir_all(&dir);
 }

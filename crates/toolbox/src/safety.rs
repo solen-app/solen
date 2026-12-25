@@ -287,7 +287,8 @@ impl Drop for TempOutput {
 }
 
 /// 无覆盖原子发布：Unix 与 Windows（NTFS）均优先使用 `hard_link`（目标存在时由内核原子返回 `AlreadyExists`，
-/// 杜绝 TOCTOU 竞态覆盖）再删除临时名；若底层文件系统不支持硬链接（如 FAT32/exFAT）且目标不存在则安全回退。
+/// 杜绝 TOCTOU 竞态覆盖）再删除临时名；若底层文件系统不支持硬链接（如 FAT32/exFAT）则先以 `create_new(true)`
+/// 独占校验并立即释放句柄，再 `rename`，失败时清理空占位文件。
 fn publish_no_overwrite(temp: &Path, target: &Path) -> io::Result<()> {
     match fs::hard_link(temp, target) {
         Ok(()) => {
@@ -296,11 +297,17 @@ fn publish_no_overwrite(temp: &Path, target: &Path) -> io::Result<()> {
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         Err(e) if e.kind() == io::ErrorKind::Unsupported || is_hardlink_unsupported(&e) => {
-            let _claimed = fs::OpenOptions::new()
+            let claimed = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(target)?;
-            fs::rename(temp, target)
+            // 必须先关闭占位句柄，否则 Windows 下 rename 覆写打开中的目标会报共享冲突
+            drop(claimed);
+            if let Err(err) = fs::rename(temp, target) {
+                let _ = fs::remove_file(target);
+                return Err(err);
+            }
+            Ok(())
         }
         Err(e) => Err(e),
     }
@@ -308,8 +315,9 @@ fn publish_no_overwrite(temp: &Path, target: &Path) -> io::Result<()> {
 
 fn is_hardlink_unsupported(err: &io::Error) -> bool {
     match err.raw_os_error() {
+        // Linux vfat/exfat 对 link(2) 返回 EPERM；回退路径仍由 create_new(true) 严格校验目标不存在与写权限
         #[cfg(unix)]
-        Some(code) => code == libc::EOPNOTSUPP || code == libc::ENOSYS,
+        Some(code) => code == libc::EOPNOTSUPP || code == libc::ENOSYS || code == libc::EPERM,
         #[cfg(windows)]
         Some(1 | 50) => true,
         _ => false,
