@@ -881,6 +881,15 @@ impl Plugins {
         entry.runner.clone()
     }
 
+    /// 插件 `id` 声明的包内光栅图标 `(插件包根目录, 相对路径)`。
+    pub(super) fn icon_target(&self, id: &str) -> Option<(PathBuf, String)> {
+        let registry = lock(&self.registry);
+        let entry = registry.entries.get(id)?;
+        let loaded = entry.plugin.as_ref()?;
+        let rel = loaded.manifest.icon.as_ref()?;
+        Some((loaded.dir.clone(), rel.clone()))
+    }
+
     /// 插件 `id` 此刻的状态；没有这个插件时为 None。
     pub(super) fn state(&self, id: &str) -> Option<PluginState> {
         lock(&self.registry)
@@ -4022,6 +4031,8 @@ fn info(
         protocol: manifest.map_or(1, |m| m.protocol),
         name: entry.name.clone(),
         name_i18n: entry.name_i18n.clone(),
+        badge: manifest.and_then(|m| m.badge.clone()),
+        has_icon: manifest.is_some_and(|m| m.icon.is_some()),
         author: manifest.and_then(|manifest| manifest.author.clone()),
         description: manifest.and_then(|manifest| manifest.description.clone()),
         description_i18n: manifest

@@ -1729,6 +1729,8 @@ pub fn validate_http_url(raw: &str, field: &str) -> Result<(), String> {
 
 /// 插件本地 `cache/` 沙箱图片引用的协议前缀。
 pub const PLUGIN_CACHE_IMAGE_PREFIX: &str = "cache://";
+/// 插件清单声明的包内光栅图标哨兵引用（由宿主读取已验证的 `manifest.icon` 相对路径）。
+pub const PLUGIN_MANIFEST_ICON_URI: &str = "icon://manifest";
 
 /// 校验契约图片 URL：严格仅允许 `https://`、包含有效主机且禁止 userinfo。
 pub fn validate_https_image_url(raw: &str, field: &str) -> Result<(), String> {

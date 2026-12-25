@@ -50,7 +50,9 @@ pub struct ImageFetchKey {
 
 impl ImageFetchKey {
     pub fn new(plugin_id: Option<&str>, url: &str) -> Self {
-        let scoped_plugin = if url.starts_with(solen_app::plugin::PLUGIN_CACHE_IMAGE_PREFIX) {
+        let scoped_plugin = if url.starts_with(solen_app::plugin::PLUGIN_CACHE_IMAGE_PREFIX)
+            || url == solen_app::plugin::PLUGIN_MANIFEST_ICON_URI
+        {
             plugin_id.map(str::to_owned)
         } else {
             None
@@ -173,6 +175,14 @@ fn first_grapheme_upper(text: &str) -> String {
         .find(|c| !c.is_whitespace())
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "•".to_owned())
+}
+
+/// 返回插件紧凑轨道使用的短标文本：优先使用清单声明的 `badge`，未声明时回退通用双字符提取。
+pub fn plugin_badge_code(badge: Option<&str>, name: &str) -> String {
+    if let Some(custom) = badge.map(str::trim).filter(|s| !s.is_empty()) {
+        return custom.to_owned();
+    }
+    place_glyph_code(name)
 }
 
 /// 生成位置左栏与来源行使用的通用双字符等宽徽标文本（纯通用字母/词首提取，不含任何特定插件名分支）。
