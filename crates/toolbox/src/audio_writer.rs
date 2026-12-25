@@ -66,14 +66,23 @@ pub fn resolve_audio_export_format(
     Ok(target)
 }
 
-/// 若包数据带有 7/9 字节 ADTS 帧头，则剥离 ADTS 头并返回 `(裸 AAC 载荷, 2 字节 AudioSpecificConfig)`。
+/// 若包数据带有合法单一 7/9 字节 ADTS 帧头，则剥离 ADTS 头并返回 `(裸 AAC 载荷, 2 字节 AudioSpecificConfig)`。
 pub fn strip_adts_header(packet: &[u8]) -> Option<(&[u8], [u8; 2])> {
     if packet.len() < 7 || packet[0] != 0xFF || (packet[1] & 0xF0) != 0xF0 {
+        return None;
+    }
+    if (packet[1] & 0x06) != 0 {
         return None;
     }
     let protection_absent = (packet[1] & 0x01) != 0;
     let header_len = if protection_absent { 7 } else { 9 };
     if packet.len() <= header_len {
+        return None;
+    }
+    let frame_len = (((packet[3] & 0x03) as usize) << 11)
+        | ((packet[4] as usize) << 3)
+        | (((packet[5] >> 5) & 0x07) as usize);
+    if frame_len != packet.len() {
         return None;
     }
     let profile = ((packet[2] >> 6) & 0x03) + 1; // AudioObjectType: AAC-LC = 2
@@ -91,6 +100,8 @@ pub struct OggOpusWriter {
     seq: u32,
     granule: u64,
     packets_written: u64,
+    /// 延迟一包缓冲，以便在 `finish` 时给最后一个真实音频包正确打上 `EOS (0x04)` 而不伪造空包。
+    pending: Option<(Vec<u8>, u64)>,
 }
 
 impl OggOpusWriter {
@@ -101,6 +112,23 @@ impl OggOpusWriter {
         sample_rate: u32,
         metadata: &BTreeMap<String, String>,
     ) -> Result<Self, ToolboxError> {
+        let head = if extradata.len() >= 19 && &extradata[..8] == b"OpusHead" {
+            extradata.to_vec()
+        } else if channels == 0 || channels > 2 {
+            return Err(ToolboxError::Incompatible(
+                "多声道 Opus 音轨缺少原生 OpusHead 配置头，建议改用 .mka 容器导出".to_owned(),
+            ));
+        } else {
+            let mut h = Vec::with_capacity(19);
+            h.extend_from_slice(b"OpusHead");
+            h.push(1); // version
+            h.push(channels);
+            h.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+            h.extend_from_slice(&sample_rate.to_le_bytes());
+            h.extend_from_slice(&0i16.to_le_bytes()); // output gain
+            h.push(0); // channel mapping family 0 (仅 1/2 声道合法)
+            h
+        };
         let file = File::create(path).map_err(|e| ToolboxError::io("创建 Opus 文件", path, e))?;
         let mut this = Self {
             writer: BufWriter::new(file),
@@ -108,24 +136,12 @@ impl OggOpusWriter {
             seq: 0,
             granule: 0,
             packets_written: 0,
+            pending: None,
         };
-        let head = if extradata.len() >= 19 && &extradata[..8] == b"OpusHead" {
-            extradata.to_vec()
-        } else {
-            let mut h = Vec::with_capacity(19);
-            h.extend_from_slice(b"OpusHead");
-            h.push(1); // version
-            h.push(channels.max(1));
-            h.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
-            h.extend_from_slice(&sample_rate.to_le_bytes());
-            h.extend_from_slice(&0i16.to_le_bytes()); // output gain
-            h.push(0); // channel mapping family
-            h
-        };
-        this.write_ogg_page(path, &head, 0x02, 0)?;
+        this.write_ogg_page(path, &head, true, false, 0)?;
 
         let tags = build_opus_tags(metadata);
-        this.write_ogg_page(path, &tags, 0x00, 0)?;
+        this.write_ogg_page(path, &tags, false, false, 0)?;
         Ok(this)
     }
 
@@ -143,29 +159,55 @@ impl OggOpusWriter {
         } else {
             opus_packet_samples_48k(data)
         };
-        self.granule = self.granule.saturating_add(samples);
-        self.write_ogg_page(path, data, 0x00, self.granule)?;
-        self.packets_written += 1;
+        if let Some((prev_data, prev_samples)) = self.pending.replace((data.to_vec(), samples)) {
+            self.granule = self.granule.saturating_add(prev_samples);
+            self.write_ogg_page(path, &prev_data, false, false, self.granule)?;
+            self.packets_written += 1;
+        }
         Ok(())
     }
 
     pub fn finish(mut self, path: &Path) -> Result<u64, ToolboxError> {
-        // 写入空 EOS 终止页确保 Ogg 流闭合
-        self.write_ogg_page(path, &[], 0x04, self.granule)?;
+        if let Some((last_data, last_samples)) = self.pending.take() {
+            self.granule = self.granule.saturating_add(last_samples);
+            self.write_ogg_page(path, &last_data, false, true, self.granule)?;
+            self.packets_written += 1;
+        } else {
+            self.write_empty_eos_page(path)?;
+        }
         self.writer
             .flush()
             .map_err(|e| ToolboxError::io("刷新 Opus 文件", path, e))?;
         Ok(self.packets_written)
     }
 
+    fn write_empty_eos_page(&mut self, path: &Path) -> Result<(), ToolboxError> {
+        let mut page = Vec::with_capacity(27);
+        page.extend_from_slice(b"OggS");
+        page.push(0);
+        page.push(0x04); // EOS
+        page.extend_from_slice(&self.granule.to_le_bytes());
+        page.extend_from_slice(&self.serial.to_le_bytes());
+        page.extend_from_slice(&self.seq.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.push(0); // number_page_segments = 0
+        let crc = ogg_crc32(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        self.writer
+            .write_all(&page)
+            .map_err(|e| ToolboxError::io("写入 Opus 终止页", path, e))?;
+        self.seq = self.seq.wrapping_add(1);
+        Ok(())
+    }
+
     fn write_ogg_page(
         &mut self,
         path: &Path,
         payload: &[u8],
-        header_type: u8,
+        is_bos: bool,
+        is_eos: bool,
         granule: u64,
     ) -> Result<(), ToolboxError> {
-        // 按 255 字节分段构建 lacing table（大包分多页时保证单页 <= 255 段）
         let mut offset = 0usize;
         let mut continued = false;
         loop {
@@ -182,10 +224,21 @@ impl OggOpusWriter {
                 segments.push((chunk.len() % 255) as u8);
             }
 
+            let mut flags = 0u8;
+            if continued {
+                flags |= 0x01;
+            }
+            if is_bos && !continued {
+                flags |= 0x02;
+            }
+            if is_eos && is_last_part {
+                flags |= 0x04;
+            }
+
             let mut page = Vec::with_capacity(27 + segments.len() + chunk.len());
             page.extend_from_slice(b"OggS");
             page.push(0); // stream_structure_version
-            page.push(header_type | if continued { 0x01 } else { 0x00 });
+            page.push(flags);
             page.extend_from_slice(&if is_last_part { granule } else { u64::MAX }.to_le_bytes());
             page.extend_from_slice(&self.serial.to_le_bytes());
             page.extend_from_slice(&self.seq.to_le_bytes());
@@ -311,19 +364,9 @@ impl RawFlacWriter {
                 "FLAC 音轨缺少有效的 STREAMINFO 头，请改用 .mka 容器导出".to_owned(),
             ));
         };
-        let file = File::create(path).map_err(|e| ToolboxError::io("创建 FLAC 文件", path, e))?;
-        let mut writer = BufWriter::new(file);
-        writer
-            .write_all(b"fLaC")
-            .map_err(|e| ToolboxError::io("写入 FLAC 魔数", path, e))?;
-        let has_tags = !metadata.is_empty();
-        // STREAMINFO 块：type=0，高 bit 表示是否是最后一个元数据块
-        let block_hdr = [if has_tags { 0x00 } else { 0x80 }, 0x00, 0x00, 34];
-        writer
-            .write_all(&block_hdr)
-            .and_then(|()| writer.write_all(streaminfo))
-            .map_err(|e| ToolboxError::io("写入 FLAC STREAMINFO", path, e))?;
-        if has_tags {
+        let comment_block = if metadata.is_empty() {
+            None
+        } else {
             let mut comment = Vec::new();
             let vendor = b"Solen Lossless Toolbox";
             comment.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
@@ -335,19 +378,36 @@ impl RawFlacWriter {
                 comment.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                 comment.extend_from_slice(bytes);
             }
+            (comment.len() <= 0x00FF_FFFF).then_some(comment)
+        };
+
+        let file = File::create(path).map_err(|e| ToolboxError::io("创建 FLAC 文件", path, e))?;
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(b"fLaC")
+            .map_err(|e| ToolboxError::io("写入 FLAC 魔数", path, e))?;
+        let block_hdr = [
+            if comment_block.is_some() { 0x00 } else { 0x80 },
+            0x00,
+            0x00,
+            34,
+        ];
+        writer
+            .write_all(&block_hdr)
+            .and_then(|()| writer.write_all(streaminfo))
+            .map_err(|e| ToolboxError::io("写入 FLAC STREAMINFO", path, e))?;
+        if let Some(comment) = comment_block {
             let len = comment.len();
-            if len <= 0x00FF_FFFF {
-                let hdr = [
-                    0x84, // last block + VORBIS_COMMENT(4)
-                    ((len >> 16) & 0xFF) as u8,
-                    ((len >> 8) & 0xFF) as u8,
-                    (len & 0xFF) as u8,
-                ];
-                writer
-                    .write_all(&hdr)
-                    .and_then(|()| writer.write_all(&comment))
-                    .map_err(|e| ToolboxError::io("写入 FLAC 元数据", path, e))?;
-            }
+            let hdr = [
+                0x84, // last block + VORBIS_COMMENT(4)
+                ((len >> 16) & 0xFF) as u8,
+                ((len >> 8) & 0xFF) as u8,
+                (len & 0xFF) as u8,
+            ];
+            writer
+                .write_all(&hdr)
+                .and_then(|()| writer.write_all(&comment))
+                .map_err(|e| ToolboxError::io("写入 FLAC 元数据", path, e))?;
         }
         Ok(Self {
             writer,
@@ -469,7 +529,8 @@ mod tests {
 
     #[test]
     fn strips_adts_header_and_builds_asc() {
-        // 7-byte ADTS header: sync 0xFFF, MPEG-4, protection_absent=1, AAC-LC(profile=1), 48kHz(idx=3), stereo(ch=2)
+        // 7-byte ADTS header + 4-byte payload = 11 bytes (aac_frame_length = 11 = 0x000B)
+        // sync 0xFFF, MPEG-4, layer=0, protection_absent=1, AAC-LC(profile=1), 48kHz(idx=3), stereo(ch=2)
         let mut adts = vec![0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x7F, 0xFC];
         adts.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         let (raw, asc) = strip_adts_header(&adts).expect("剥离 ADTS");
@@ -477,6 +538,9 @@ mod tests {
         let (sr, ch) = crate::flv::parse_aac_asc(&asc);
         assert_eq!(sr, Some(48000));
         assert_eq!(ch, Some(2));
+        let mut wrong_len = adts.clone();
+        wrong_len.push(0x00);
+        assert!(strip_adts_header(&wrong_len).is_none());
     }
 
     #[test]

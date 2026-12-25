@@ -356,8 +356,8 @@ impl Packet {
         unsafe { std::slice::from_raw_parts(p.data, p.size as usize) }
     }
 
-    pub fn stream_index(&self) -> usize {
-        self.raw_ref().stream_index.max(0) as usize
+    pub fn stream_index(&self) -> Option<usize> {
+        usize::try_from(self.raw_ref().stream_index).ok()
     }
 
     pub fn is_keyframe(&self) -> bool {
@@ -974,9 +974,39 @@ impl OutputContext {
         Ok(())
     }
 
-    /// 写入章节列表到输出上下文（需在 `write_header` 之前调用）。
+    /// 写入章节列表到输出上下文（需在 `write_header` 之前调用；重复调用会先释放旧章节防止泄漏/越界）。
     pub fn set_chapters(&mut self, chapters: &[ChapterInfo]) -> Result<(), ToolboxError> {
-        if chapters.is_empty() {
+        let count_u32 = u32::try_from(chapters.len())
+            .map_err(|_| ToolboxError::InvalidInput("章节数量超出 u32 上限".to_owned()))?;
+        {
+            // SAFETY: `self.ctx` 有效，读取旧章节计数。
+            let old_count = unsafe { (*self.ctx.as_ptr()).nb_chapters } as usize;
+            // SAFETY: `self.ctx` 有效，读取旧章节指针数组。
+            let old_arr = unsafe { (*self.ctx.as_ptr()).chapters };
+            if !old_arr.is_null() {
+                for i in 0..old_count {
+                    // SAFETY: `i < old_count`。
+                    let slot = unsafe { old_arr.add(i) };
+                    // SAFETY: 读取旧章节节点指针。
+                    let ch = unsafe { *slot };
+                    if !ch.is_null() {
+                        // SAFETY: 取得章节元数据字典地址。
+                        let meta_ptr = unsafe { ptr::addr_of_mut!((*ch).metadata) };
+                        // SAFETY: 释放章节元数据字典。
+                        unsafe { av_dict_free(meta_ptr) };
+                        // SAFETY: 释放单个 `AVChapter` 节点。
+                        unsafe { av_free(ch as *mut c_void) };
+                    }
+                }
+                // SAFETY: 释放旧章节指针数组。
+                unsafe { av_free(old_arr as *mut c_void) };
+                // SAFETY: 清空上下文上的旧指针与计数。
+                let ctx_ref = unsafe { &mut *self.ctx.as_ptr() };
+                ctx_ref.chapters = ptr::null_mut();
+                ctx_ref.nb_chapters = 0;
+            }
+        }
+        if count_u32 == 0 {
             return Ok(());
         }
         let ptr_size = std::mem::size_of::<*mut AVChapter>();
@@ -1107,14 +1137,29 @@ impl OutputContext {
         }
         if let Some(ch) = spec.channels {
             par_ref.ch_layout.nb_channels = ch as c_int;
-            par_ref.ch_layout.order = 1 as sys::AVChannelOrder; // AV_CHANNEL_ORDER_NATIVE
-            par_ref.ch_layout.u.mask = match ch {
-                1 => 0x4,   // MONO
-                2 => 0x3,   // STEREO
-                6 => 0x3F,  // 5.1
-                8 => 0x63F, // 7.1
-                _ => 0,
-            };
+            match ch {
+                1 => {
+                    par_ref.ch_layout.order = 1 as sys::AVChannelOrder;
+                    par_ref.ch_layout.u.mask = 0x4;
+                }
+                2 => {
+                    par_ref.ch_layout.order = 1 as sys::AVChannelOrder;
+                    par_ref.ch_layout.u.mask = 0x3;
+                }
+                6 => {
+                    par_ref.ch_layout.order = 1 as sys::AVChannelOrder;
+                    par_ref.ch_layout.u.mask = 0x3F;
+                }
+                8 => {
+                    par_ref.ch_layout.order = 1 as sys::AVChannelOrder;
+                    par_ref.ch_layout.u.mask = 0x63F;
+                }
+                _ => {
+                    // 非常见声道数用 AV_CHANNEL_ORDER_UNSPEC (0)，避免 NATIVE+mask=0 违反 av_channel_layout_check
+                    par_ref.ch_layout.order = 0 as sys::AVChannelOrder;
+                    par_ref.ch_layout.u.mask = 0;
+                }
+            }
         }
         if !spec.extradata.is_empty() {
             set_codecpar_extradata(par, spec.extradata)?;
@@ -1312,6 +1357,8 @@ fn set_codecpar_extradata(par: *mut AVCodecParameters, data: &[u8]) -> Result<()
     if data.is_empty() {
         return Ok(());
     }
+    let data_len_i32 = c_int::try_from(data.len())
+        .map_err(|_| ToolboxError::InvalidInput("extradata 长度超出 c_int 上限".to_owned()))?;
     let alloc_len = data
         .len()
         .checked_add(AV_INPUT_BUFFER_PADDING_SIZE as usize)
@@ -1330,7 +1377,7 @@ fn set_codecpar_extradata(par: *mut AVCodecParameters, data: &[u8]) -> Result<()
     // SAFETY: 将所有权挂回 `par`，后续由 `avformat_free_context` 经 `av_freep` 自动释放。
     let r = unsafe { &mut *par };
     r.extradata = buf;
-    r.extradata_size = data.len() as c_int;
+    r.extradata_size = data_len_i32;
     Ok(())
 }
 
@@ -1520,7 +1567,9 @@ pub fn verify_media_digest(path: &Path) -> Result<MediaVerificationDigest, Toolb
 
     let mut pkt = Packet::new()?;
     while input.read_packet(&mut pkt)? {
-        let idx = pkt.stream_index();
+        let Some(idx) = pkt.stream_index() else {
+            continue;
+        };
         let Some(Some(acc)) = accs.get_mut(idx) else {
             continue;
         };

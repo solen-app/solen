@@ -28,11 +28,14 @@ impl Handle {
     }
 
     /// 离线探测指定起点之前最近的关键帧时刻（用于关键帧截取前界面实时展示对齐时刻）。
+    /// 支持调用方传入 `cancel` 在切换文件或退出时提前中止大文件扫描。
     pub fn toolbox_probe_keyframe(
         &self,
         path: PathBuf,
         start_us: i64,
+        cancel: CancelToken,
     ) -> JoinHandle<Result<KeyframeAlign, ToolboxError>> {
+        let manager = Arc::clone(&self.shared.toolbox);
         self.shared.runtime.spawn_blocking(move || {
             if !path.is_absolute() {
                 return Err(ToolboxError::InvalidPath {
@@ -40,7 +43,20 @@ impl Handle {
                     reason: "路径必须为绝对路径".to_owned(),
                 });
             }
-            let cancel = CancelToken::new();
+            let scan_id = manager.register_scan(cancel.clone())?;
+            struct ScanGuard {
+                manager: Arc<ToolboxManager>,
+                id: u64,
+            }
+            impl Drop for ScanGuard {
+                fn drop(&mut self) {
+                    self.manager.finish_scan(self.id);
+                }
+            }
+            let _guard = ScanGuard {
+                manager,
+                id: scan_id,
+            };
             solen_toolbox::probe_keyframe_before(&path, start_us, &cancel)
         })
     }
@@ -65,7 +81,7 @@ impl Handle {
         if let Err(err) = ToolboxManager::validate_request_paths(&request) {
             return Err(Error::InvalidInput(err.to_string()));
         }
-        let (job, cancel) = self.shared.toolbox.register(&request);
+        let (job, cancel) = self.shared.toolbox.register(&request)?;
         self.shared
             .events
             .send(Event::ToolboxChanged(Box::new(job.clone())));
@@ -75,12 +91,22 @@ impl Handle {
         let manager = Arc::clone(&shared.toolbox);
         self.shared.tracker.spawn_on(
             async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    run_in_blocking(manager, job_id, request, cancel, move |snap| {
-                        shared.events.send(Event::ToolboxChanged(Box::new(snap)));
+                let manager_for_task = Arc::clone(&manager);
+                let shared_for_task = Arc::clone(&shared);
+                let join = tokio::task::spawn_blocking(move || {
+                    run_in_blocking(manager_for_task, job_id, request, cancel, move |snap| {
+                        shared_for_task
+                            .events
+                            .send(Event::ToolboxChanged(Box::new(snap)));
                     });
                 })
                 .await;
+                if let Err(err) = join
+                    && let Some(snap) =
+                        manager.fail_aborted(job_id, format!("离线处理任务异常中止：{err}"))
+                {
+                    shared.events.send(Event::ToolboxChanged(Box::new(snap)));
+                }
             },
             &self.shared.runtime,
         );

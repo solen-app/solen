@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::Error;
 use serde::{Deserialize, Serialize};
 pub use solen_toolbox::{
     AudioExportFormat, CancelToken, ChapterInfo, ClipRange, CompatIssue, CompatLevel,
@@ -81,18 +82,27 @@ struct RunningEntry {
     cancel: Option<CancelToken>,
 }
 
+#[derive(Default)]
+struct ToolboxState {
+    closed: bool,
+    jobs: HashMap<ToolboxJobId, RunningEntry>,
+    scans: HashMap<u64, CancelToken>,
+}
+
 /// 服务内持有的离线工具箱作业管理器。
 #[derive(Default)]
 pub(crate) struct ToolboxManager {
     next_id: AtomicU64,
-    jobs: Mutex<HashMap<ToolboxJobId, RunningEntry>>,
+    next_scan_id: AtomicU64,
+    state: Mutex<ToolboxState>,
 }
 
 impl ToolboxManager {
     pub(crate) fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            jobs: Mutex::new(HashMap::new()),
+            next_scan_id: AtomicU64::new(1),
+            state: Mutex::new(ToolboxState::default()),
         }
     }
 
@@ -141,7 +151,14 @@ impl ToolboxManager {
         Ok(())
     }
 
-    pub(crate) fn register(&self, req: &ToolboxRequest) -> (ToolboxJob, CancelToken) {
+    pub(crate) fn register(
+        &self,
+        req: &ToolboxRequest,
+    ) -> Result<(ToolboxJob, CancelToken), Error> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(Error::Closed);
+        }
         let id = ToolboxJobId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let kind = classify_request(req);
         let input = primary_input(req);
@@ -165,16 +182,32 @@ impl ToolboxManager {
             created_at: unix_now(),
             finished_at: None,
         };
-        let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
+        guard.jobs.insert(
             id,
             RunningEntry {
                 job: job.clone(),
                 cancel: Some(cancel.clone()),
             },
         );
-        prune_finished(&mut guard);
-        (job, cancel)
+        prune_finished(&mut guard.jobs);
+        Ok((job, cancel))
+    }
+
+    /// 登记一次离线扫描的取消令牌，便于服务关闭时一并中止。
+    pub(crate) fn register_scan(&self, cancel: CancelToken) -> Result<u64, ToolboxError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            cancel.cancel();
+            return Err(ToolboxError::Cancelled);
+        }
+        let id = self.next_scan_id.fetch_add(1, Ordering::Relaxed);
+        guard.scans.insert(id, cancel);
+        Ok(id)
+    }
+
+    pub(crate) fn finish_scan(&self, id: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.scans.remove(&id);
     }
 
     pub(crate) fn update_progress(
@@ -182,8 +215,8 @@ impl ToolboxManager {
         id: ToolboxJobId,
         update: ProgressUpdate,
     ) -> Option<ToolboxJob> {
-        let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get_mut(&id)?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.jobs.get_mut(&id)?;
         if entry.job.is_terminal() {
             return None;
         }
@@ -198,8 +231,8 @@ impl ToolboxManager {
         id: ToolboxJobId,
         outcome: Result<ToolboxOutput, ToolboxError>,
     ) -> Option<ToolboxJob> {
-        let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get_mut(&id)?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.jobs.get_mut(&id)?;
         entry.cancel = None;
         entry.job.finished_at = Some(unix_now());
         match outcome {
@@ -229,13 +262,30 @@ impl ToolboxManager {
             }
         }
         let snapshot = entry.job.clone();
-        prune_finished(&mut guard);
+        prune_finished(&mut guard.jobs);
+        Some(snapshot)
+    }
+
+    /// 阻塞任务本身异常中止（如 panic 或调度取消）时强制落为失败终态，避免作业永久滞留 Running。
+    pub(crate) fn fail_aborted(&self, id: ToolboxJobId, message: String) -> Option<ToolboxJob> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.jobs.get_mut(&id)?;
+        if entry.job.is_terminal() {
+            return None;
+        }
+        entry.cancel = None;
+        entry.job.finished_at = Some(unix_now());
+        entry.job.status = ToolboxJobStatus::Failed;
+        entry.job.stage = "failed".to_owned();
+        entry.job.error = Some(message);
+        let snapshot = entry.job.clone();
+        prune_finished(&mut guard.jobs);
         Some(snapshot)
     }
 
     pub(crate) fn cancel(&self, id: ToolboxJobId) -> bool {
-        let guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.get(&id) else {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.jobs.get(&id) else {
             return false;
         };
         if let Some(token) = &entry.cancel {
@@ -246,30 +296,35 @@ impl ToolboxManager {
         }
     }
 
-    pub(crate) fn cancel_all(&self) {
-        let guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in guard.values() {
+    /// 标记管理器关闭并取消全部进行中的作业与关键帧扫描，与 `register` 共用同一把锁消除关闭竞态。
+    pub(crate) fn cancel_all_and_close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        for entry in guard.jobs.values() {
             if let Some(token) = &entry.cancel {
                 token.cancel();
             }
         }
+        for token in guard.scans.values() {
+            token.cancel();
+        }
     }
 
     pub(crate) fn list(&self) -> Vec<ToolboxJob> {
-        let guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let mut jobs: Vec<ToolboxJob> = guard.values().map(|e| e.job.clone()).collect();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs: Vec<ToolboxJob> = guard.jobs.values().map(|e| e.job.clone()).collect();
         jobs.sort_by_key(|a| std::cmp::Reverse(a.id));
         jobs
     }
 
     pub(crate) fn get(&self, id: ToolboxJobId) -> Option<ToolboxJob> {
-        let guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(&id).map(|e| e.job.clone())
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.jobs.get(&id).map(|e| e.job.clone())
     }
 
     pub(crate) fn clear_finished(&self) {
-        let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, entry| !entry.job.is_terminal());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.jobs.retain(|_, entry| !entry.job.is_terminal());
     }
 }
 
@@ -385,7 +440,7 @@ mod tests {
         assert!(ToolboxManager::validate_request_paths(&abs_req).is_ok());
 
         let mgr = ToolboxManager::new();
-        let (job, token) = mgr.register(&abs_req);
+        let (job, token) = mgr.register(&abs_req).expect("注册工具箱作业");
         assert_eq!(job.status, ToolboxJobStatus::Running);
         assert_eq!(job.kind, ToolboxJobKind::Remux);
         let updated = mgr
@@ -406,5 +461,15 @@ mod tests {
         assert_eq!(mgr.list().len(), 1);
         mgr.clear_finished();
         assert!(mgr.list().is_empty());
+
+        let scan_tok = CancelToken::new();
+        let _scan_id = mgr.register_scan(scan_tok.clone()).expect("登记扫描");
+        mgr.cancel_all_and_close();
+        assert!(scan_tok.is_cancelled());
+        assert!(matches!(mgr.register(&abs_req), Err(Error::Closed)));
+        assert!(matches!(
+            mgr.register_scan(CancelToken::new()),
+            Err(ToolboxError::Cancelled)
+        ));
     }
 }

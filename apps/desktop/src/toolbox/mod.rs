@@ -14,7 +14,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Subscription, Task, Window,
 };
 use solen_app::toolbox::{
-    AudioExportFormat, ClipRange, CompatibilityReport, ConcatRequest, ConflictPolicy,
+    AudioExportFormat, CancelToken, ClipRange, CompatibilityReport, ConcatRequest, ConflictPolicy,
     ExternalAudioInput, ExternalSubtitleInput, ExtractAudioRequest, KeyframeAlign, MediaProbe,
     RemuxRequest, StreamKind, SubtitleCompatPolicy, TargetContainer, ToolboxRequest,
     TrackSelection, default_output_path, parse_user_timestamp_us,
@@ -93,8 +93,9 @@ pub struct ToolboxView {
     pub(super) preserve_cover: bool,
     pub(super) preserve_metadata: bool,
     pub(super) subtitle_policy: SubtitleCompatPolicy,
-    /// 实时兼容性预检结果
+    /// 实时兼容性预检结果与预检失败原因
     pub(super) compat: Option<CompatibilityReport>,
+    pub(super) compat_error: Option<String>,
     pub(super) compat_checking: bool,
     /// 外挂音轨与外挂软字幕草稿
     pub(super) external_audios: Vec<ExternalAudioDraft>,
@@ -119,6 +120,7 @@ pub struct ToolboxView {
     probe_task: Option<Task<()>>,
     compat_task: Option<Task<()>>,
     keyframe_task: Option<Task<()>>,
+    keyframe_cancel: Option<CancelToken>,
     _tasks_sub: Subscription,
 }
 
@@ -169,6 +171,7 @@ impl ToolboxView {
             preserve_metadata: true,
             subtitle_policy: SubtitleCompatPolicy::ConvertToMovText,
             compat: None,
+            compat_error: None,
             compat_checking: false,
             external_audios: Vec::new(),
             external_subtitles: Vec::new(),
@@ -185,6 +188,7 @@ impl ToolboxView {
             probe_task: None,
             compat_task: None,
             keyframe_task: None,
+            keyframe_cancel: None,
             _tasks_sub,
         };
         if let Some(path) = initial_path {
@@ -195,12 +199,22 @@ impl ToolboxView {
 
     /// 载入本地媒体文件并触发后台离线探测。
     pub fn load_source(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // 切文件时先取消并清理旧文件的预检与关键帧扫描任务
+        self.compat_task = None;
+        self.compat_checking = false;
+        self.compat = None;
+        self.compat_error = None;
+        if let Some(cancel) = self.keyframe_cancel.take() {
+            cancel.cancel();
+        }
+        self.keyframe_task = None;
+        self.keyframe_probing = false;
+        self.keyframe_align = None;
+
         self.source_path = Some(path.clone());
         self.probing = true;
         self.probe_error = None;
         self.probe = None;
-        self.compat = None;
-        self.keyframe_align = None;
         self.feedback = None;
         self.track_edits.clear();
         self.extract_streams.clear();
@@ -414,19 +428,52 @@ impl ToolboxView {
 
     /// 后台刷新容器与轨道兼容性预检。
     pub(super) fn refresh_compatibility(&mut self, cx: &mut Context<Self>) {
-        let Some(req) = self.build_remux_request_preview(cx) else {
+        if self.mode == ToolboxMode::ExtractAudio
+            || (self.mode == ToolboxMode::ClipConcat
+                && self.clip_submode == ClipConcatSubmode::Concat)
+        {
+            self.compat_task = None;
             self.compat = None;
+            self.compat_error = None;
+            self.compat_checking = false;
+            return;
+        }
+        let Some(req) = self.build_remux_request_preview(cx) else {
+            self.compat_task = None;
+            self.compat = None;
+            self.compat_error = None;
             self.compat_checking = false;
             return;
         };
         self.compat_checking = true;
+        self.compat_error = None;
         let handle = self.tasks.read(cx).service().clone();
         self.compat_task = Some(cx.spawn(async move |this, cx| {
             let join = handle.toolbox_check_compatibility(req);
             let res = join.await;
             let _ = this.update(cx, |this, cx| {
                 this.compat_checking = false;
-                this.compat = res.ok().and_then(Result::ok);
+                match res {
+                    Ok(Ok(report)) => {
+                        this.compat = Some(report);
+                        this.compat_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        this.compat = None;
+                        this.compat_error = Some(err.to_string());
+                    }
+                    Err(_) => {
+                        this.compat = None;
+                        this.compat_error = Some(
+                            tr!(
+                                "兼容性预检任务异常中止",
+                                "相容性預檢任務異常中止",
+                                "Compatibility check aborted unexpectedly"
+                            )
+                            .to_owned(),
+                        );
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -446,11 +493,16 @@ impl ToolboxView {
                 return;
             }
         };
+        if let Some(prev) = self.keyframe_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = CancelToken::new();
+        self.keyframe_cancel = Some(cancel.clone());
         self.feedback = None;
         self.keyframe_probing = true;
         let handle = self.tasks.read(cx).service().clone();
         self.keyframe_task = Some(cx.spawn(async move |this, cx| {
-            let res = handle.toolbox_probe_keyframe(path, start_us).await;
+            let res = handle.toolbox_probe_keyframe(path, start_us, cancel).await;
             let _ = this.update(cx, |this, cx| {
                 this.keyframe_probing = false;
                 match res {
@@ -543,20 +595,41 @@ impl ToolboxView {
             }
             _ => self.source_path.as_ref()?,
         };
+        if self.mode == ToolboxMode::ExtractAudio {
+            let first_track = self.probe.as_ref().and_then(|p| {
+                self.extract_streams
+                    .iter()
+                    .next()
+                    .and_then(|idx| p.tracks.iter().find(|t| t.index == *idx))
+            });
+            let ext = match self.audio_format {
+                AudioExportFormat::Auto => first_track
+                    .and_then(|t| t.recommended_audio_ext.as_deref())
+                    .unwrap_or("mka"),
+                fmt => fmt.extension().unwrap_or("mka"),
+            };
+            let suffix = first_track
+                .and_then(|t| t.language.as_deref())
+                .map(|l| format!("track1.{l}"))
+                .unwrap_or_else(|| "track1".to_owned());
+            let mut path = default_output_path(input, &suffix, ext).ok()?;
+            if let Some(dir) = &self.output_dir
+                && let Some(name) = path.file_name()
+            {
+                path = dir.join(name);
+            }
+            return Some(path);
+        }
         let suffix = match self.mode {
             ToolboxMode::Remux => "remux",
-            ToolboxMode::ExtractAudio => "audio",
+            ToolboxMode::ExtractAudio => "track1",
             ToolboxMode::MuxExternal => "mux",
             ToolboxMode::ClipConcat => match self.clip_submode {
                 ClipConcatSubmode::Clip => "clip",
                 ClipConcatSubmode::Concat => "concat",
             },
         };
-        let ext = if self.mode == ToolboxMode::ExtractAudio {
-            self.audio_format.extension().unwrap_or("m4a")
-        } else {
-            self.target_container.extension()
-        };
+        let ext = self.target_container.extension();
         let mut path = default_output_path(input, suffix, ext).ok()?;
         if let Some(dir) = &self.output_dir
             && let Some(name) = path.file_name()

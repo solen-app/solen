@@ -451,12 +451,14 @@ impl Shell {
                         BatchCreatedFocus::Keep => {}
                     }
                 }
+                TasksEvent::ToolboxChanged => {
+                    cx.notify();
+                }
                 TasksEvent::HandedOver(_)
                 | TasksEvent::PluginsChanged
                 | TasksEvent::PluginBrowserCookiesApplied { .. }
                 | TasksEvent::PluginReposChanged
                 | TasksEvent::BrowserChanged
-                | TasksEvent::ToolboxChanged
                 | TasksEvent::BrowserUi(_) => {}
             },
         );

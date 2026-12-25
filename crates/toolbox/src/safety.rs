@@ -168,7 +168,11 @@ pub fn resolve_output_path(
                     _ => format!("{stem} ({n})"),
                 };
                 let candidate = parent.join(candidate_name);
-                ensure_not_any_input(&candidate, inputs)?;
+                match ensure_not_any_input(&candidate, inputs) {
+                    Ok(()) => {}
+                    Err(ToolboxError::OutputIsInput { .. }) => continue,
+                    Err(err) => return Err(err),
+                }
                 if !path_occupied(&candidate)? {
                     return Ok(candidate);
                 }
@@ -282,24 +286,34 @@ impl Drop for TempOutput {
     }
 }
 
-/// 无覆盖发布：Unix 使用 `hard_link`（若目标存在则原子返回 `AlreadyExists`）再删临时名；
-/// Windows 无法覆盖时检查后重命名（若目标已存在则报错）。
-#[cfg(unix)]
+/// 无覆盖原子发布：Unix 与 Windows（NTFS）均优先使用 `hard_link`（目标存在时由内核原子返回 `AlreadyExists`，
+/// 杜绝 TOCTOU 竞态覆盖）再删除临时名；若底层文件系统不支持硬链接（如 FAT32/exFAT）且目标不存在则安全回退。
 fn publish_no_overwrite(temp: &Path, target: &Path) -> io::Result<()> {
-    fs::hard_link(temp, target)?;
-    let _ = fs::remove_file(temp);
-    Ok(())
+    match fs::hard_link(temp, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(temp);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported || is_hardlink_unsupported(&e) => {
+            let _claimed = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)?;
+            fs::rename(temp, target)
+        }
+        Err(e) => Err(e),
+    }
 }
 
-#[cfg(windows)]
-fn publish_no_overwrite(temp: &Path, target: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(target).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "目标文件已存在",
-        ));
+fn is_hardlink_unsupported(err: &io::Error) -> bool {
+    match err.raw_os_error() {
+        #[cfg(unix)]
+        Some(code) => code == libc::EOPNOTSUPP || code == libc::ENOSYS,
+        #[cfg(windows)]
+        Some(1 | 50) => true,
+        _ => false,
     }
-    fs::rename(temp, target)
 }
 
 /// 计算文件的 SHA-256 十六进制摘要（用于测试与数据完整性核验）。

@@ -197,7 +197,9 @@ fn build_rich_sample_mkv(dir: &Path, name: &str) -> PathBuf {
     // 写视频 + 第一音轨
     let mut pkt = Packet::new().unwrap();
     while base_in_1.read_packet(&mut pkt).unwrap() {
-        let idx = pkt.stream_index();
+        let Some(idx) = pkt.stream_index() else {
+            continue;
+        };
         let (target_idx, src_tb, dst_tb) = if idx == v_snap.index {
             (v_out, v_snap.time_base, v_tb)
         } else if idx == a_snap.index {
@@ -216,7 +218,7 @@ fn build_rich_sample_mkv(dir: &Path, name: &str) -> PathBuf {
 
     // 写第二音轨
     while base_in_2.read_packet(&mut pkt).unwrap() {
-        if pkt.stream_index() != a_snap.index {
+        if pkt.stream_index() != Some(a_snap.index) {
             continue;
         }
         let p = pkt.raw_mut();
@@ -1059,6 +1061,234 @@ fn native_audio_exports_and_mov_remux_and_conflict_policies_work() {
             ..
         })
     ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_fixes_guard_duplicates_autonumber_keyframe_and_ogg_eos() {
+    let dir = work_dir("review-regressions");
+    let cancel = CancelToken::new();
+    let seg0 = fixture_dir().join("ts_a/seg0.ts");
+
+    // 1. 重复 stream_index 必须直接拒绝
+    let dup_err = execute(
+        &ToolboxRequest::Remux(RemuxRequest {
+            input: seg0.clone(),
+            output: Some(dir.join("dup.mp4")),
+            container: TargetContainer::Mp4,
+            tracks: vec![
+                TrackSelection {
+                    stream_index: 0,
+                    language: None,
+                    title: None,
+                    default: None,
+                    forced: None,
+                },
+                TrackSelection {
+                    stream_index: 0,
+                    language: None,
+                    title: None,
+                    default: None,
+                    forced: None,
+                },
+            ],
+            external_audios: Vec::new(),
+            external_subtitles: Vec::new(),
+            clip: None,
+            preserve_chapters: false,
+            preserve_cover: false,
+            preserve_metadata: false,
+            subtitle_policy: SubtitleCompatPolicy::ConvertToMovText,
+            conflict: ConflictPolicy::Fail,
+        }),
+        &cancel,
+        &mut |_| {},
+    );
+    assert!(matches!(dup_err, Err(ToolboxError::InvalidInput(_))));
+
+    // 2. 显式输出到输入文件本身必须拒绝；AutoNumber 顺延若撞到另一输入文件，应跳过继续顺延且原文件零改动
+    let src_mp4 = dir.join("sample.mp4");
+    execute(
+        &ToolboxRequest::Remux(RemuxRequest {
+            input: seg0,
+            output: Some(src_mp4.clone()),
+            container: TargetContainer::Mp4,
+            tracks: Vec::new(),
+            external_audios: Vec::new(),
+            external_subtitles: Vec::new(),
+            clip: None,
+            preserve_chapters: false,
+            preserve_cover: false,
+            preserve_metadata: false,
+            subtitle_policy: SubtitleCompatPolicy::ConvertToMovText,
+            conflict: ConflictPolicy::Fail,
+        }),
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("准备样本 MP4");
+    let src_sha = sha256_file(&src_mp4).unwrap();
+    let direct_err = execute(
+        &ToolboxRequest::Remux(RemuxRequest {
+            input: src_mp4.clone(),
+            output: Some(src_mp4.clone()),
+            container: TargetContainer::Mp4,
+            tracks: Vec::new(),
+            external_audios: Vec::new(),
+            external_subtitles: Vec::new(),
+            clip: None,
+            preserve_chapters: false,
+            preserve_cover: false,
+            preserve_metadata: false,
+            subtitle_policy: SubtitleCompatPolicy::ConvertToMovText,
+            conflict: ConflictPolicy::AutoNumber,
+        }),
+        &cancel,
+        &mut |_| {},
+    );
+    assert!(matches!(
+        direct_err,
+        Err(ToolboxError::OutputIsInput { .. })
+    ));
+
+    let occupied = dir.join("export.mp4");
+    fs::write(&occupied, b"existing-unrelated").unwrap();
+    let second_input = dir.join("export (2).mp4");
+    fs::copy(&src_mp4, &second_input).unwrap();
+    let second_sha = sha256_file(&second_input).unwrap();
+
+    let auto_out = execute(
+        &ToolboxRequest::Concat(ConcatRequest {
+            inputs: vec![src_mp4.clone(), second_input.clone()],
+            output: Some(occupied),
+            container: TargetContainer::Mp4,
+            generate_chapters: false,
+            preserve_cover: false,
+            preserve_metadata: false,
+            conflict: ConflictPolicy::AutoNumber,
+        }),
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("AutoNumber 顺延撞到第二输入文件时应跳过并选 (3)");
+    assert_eq!(auto_out.outputs[0], dir.join("export (3).mp4"));
+    assert_eq!(sha256_file(&src_mp4).unwrap(), src_sha);
+    assert_eq!(sha256_file(&second_input).unwrap(), second_sha);
+
+    // 3. 关键帧截取后的输出视频流首个数据包必为关键帧
+    let clipped = dir.join("kf_first.mp4");
+    execute(
+        &ToolboxRequest::Remux(RemuxRequest {
+            input: src_mp4.clone(),
+            output: Some(clipped.clone()),
+            container: TargetContainer::Mp4,
+            tracks: Vec::new(),
+            external_audios: Vec::new(),
+            external_subtitles: Vec::new(),
+            clip: Some(ClipRange {
+                start_us: 0,
+                end_us: Some(1_000_000),
+            }),
+            preserve_chapters: false,
+            preserve_cover: false,
+            preserve_metadata: false,
+            subtitle_policy: SubtitleCompatPolicy::ConvertToMovText,
+            conflict: ConflictPolicy::Fail,
+        }),
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("关键帧截取应成功");
+    let mut reader = InputContext::open(&clipped, cancel.clone()).unwrap();
+    let video_idx = reader
+        .streams()
+        .into_iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .map(|s| s.index)
+        .expect("截取产物应包含视频流");
+    let mut first_video_key = None;
+    let mut pkt = Packet::new().unwrap();
+    while reader.read_packet(&mut pkt).unwrap() {
+        if pkt.stream_index() == Some(video_idx) {
+            first_video_key = Some(pkt.is_keyframe());
+            break;
+        }
+    }
+    assert_eq!(first_video_key, Some(true), "截取后首个视频包必须为关键帧");
+
+    // 4. Ogg/Opus 多包导出仅首尾页设 BOS/EOS，无伪空 0 字节尾页
+    let opus_mkv = dir.join("multi_pkt_opus.mkv");
+    let mut out = OutputContext::create(&opus_mkv, "matroska", cancel.clone()).unwrap();
+    let empty_meta = BTreeMap::new();
+    let mut opus_head = Vec::new();
+    opus_head.extend_from_slice(b"OpusHead");
+    opus_head.push(1);
+    opus_head.push(2);
+    opus_head.extend_from_slice(&312u16.to_le_bytes());
+    opus_head.extend_from_slice(&48000u32.to_le_bytes());
+    opus_head.extend_from_slice(&0i16.to_le_bytes());
+    opus_head.push(0);
+    let opus_idx = out
+        .add_custom_stream(CustomStreamSpec {
+            codec_type: AVMEDIA_TYPE_AUDIO,
+            codec_id: codec_ids::OPUS,
+            time_base: AVRational { num: 1, den: 48000 },
+            extradata: &opus_head,
+            width: None,
+            height: None,
+            sample_rate: Some(48000),
+            channels: Some(2),
+            disposition: build_disposition(true, false),
+            metadata: &empty_meta,
+        })
+        .unwrap();
+    out.write_header(TargetContainer::Mkv).unwrap();
+    for i in 0..3i64 {
+        let mut op = Packet::from_bytes(&[0xFC, 0xFF, 0xFE, (i + 1) as u8]).unwrap();
+        let raw = op.raw_mut();
+        raw.stream_index = opus_idx as i32;
+        raw.pts = i * 960;
+        raw.dts = i * 960;
+        raw.duration = 960;
+        out.write_packet(&mut op).unwrap();
+    }
+    out.finish().unwrap();
+
+    let opus_out = execute(
+        &ToolboxRequest::ExtractAudio(ExtractAudioRequest {
+            input: opus_mkv,
+            output_dir: Some(dir.clone()),
+            output_file: None,
+            audio_streams: vec![0],
+            format: AudioExportFormat::Opus,
+            conflict: ConflictPolicy::Fail,
+        }),
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("多包 Opus 导出应成功");
+    let ogg = fs::read(&opus_out.outputs[0]).unwrap();
+    let mut pos = 0usize;
+    let mut pages = Vec::new();
+    while pos + 27 <= ogg.len() {
+        assert_eq!(&ogg[pos..pos + 4], b"OggS");
+        let header_type = ogg[pos + 5];
+        let segs = ogg[pos + 26] as usize;
+        let lacing = &ogg[pos + 27..pos + 27 + segs];
+        let body_len: usize = lacing.iter().map(|&b| b as usize).sum();
+        pages.push((header_type, body_len));
+        pos += 27 + segs + body_len;
+    }
+    assert_eq!(pos, ogg.len());
+    // OpusHead + OpusTags + 3 audio packets = 5 pages
+    assert_eq!(pages.len(), 5);
+    assert_eq!(pages[0].0, 0x02, "首页必须为 BOS");
+    assert_eq!(pages[4].0, 0x04, "末页必须为 EOS");
+    assert!(pages[4].1 > 0, "末页必须携带真实尾包而非空负载");
+    for &(ht, _) in &pages[1..4] {
+        assert_eq!(ht, 0x00, "中间页不应带 BOS/EOS 标志");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

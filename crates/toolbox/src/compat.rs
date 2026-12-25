@@ -199,6 +199,19 @@ pub fn check_remux_compatibility(
 
     // 检查外挂音轨
     for (i, ext_audio) in request.external_audios.iter().enumerate() {
+        if crate::flv::is_flv_file(&ext_audio.path) {
+            issues.push(CompatIssue {
+                level: CompatLevel::Error,
+                stream_label: format!("外挂音轨 #{}", i + 1),
+                codec: "flv".to_owned(),
+                code: "unsupported-flv-external-audio".to_owned(),
+                message:
+                    "外挂音轨暂不支持直接使用 FLV 文件，请先提取为 .m4a / .mp3 / .mka 后再混流"
+                        .to_owned(),
+                suggestion: None,
+            });
+            continue;
+        }
         let ext_probe = probe_media(&ext_audio.path)?;
         let audio_track = match ext_audio.stream_index {
             Some(idx) => ext_probe

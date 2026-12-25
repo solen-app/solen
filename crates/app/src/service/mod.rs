@@ -1533,7 +1533,7 @@ impl Service {
         }
         self.shared.cancel_all_batch_probers();
         self.shared.bulk_downloads.cancel_all();
-        self.shared.toolbox.cancel_all();
+        self.shared.toolbox.cancel_all_and_close();
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());

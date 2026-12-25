@@ -1037,7 +1037,11 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             let Some(start_us) = start_ms.checked_mul(1000) else {
                 return Err(Fault::invalid_params("startMs 溢出"));
             };
-            let join = handle.toolbox_probe_keyframe(path, start_us);
+            let join = handle.toolbox_probe_keyframe(
+                path,
+                start_us,
+                solen_app::toolbox::CancelToken::new(),
+            );
             Done::Later(
                 async move {
                     match join.await {

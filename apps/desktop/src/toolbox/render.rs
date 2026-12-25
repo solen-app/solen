@@ -29,7 +29,7 @@ impl Render for ToolboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let single = single_column(window);
         let nav = self.render_nav(single, cx);
-        let body = self.render_workspace(cx);
+        let body = self.render_workspace(single, cx);
 
         div()
             .flex_1()
@@ -261,7 +261,7 @@ impl ToolboxView {
             .gap(px(14.))
             .child(div().flex().flex_col().gap(px(6.)).children(mode_items))
             .child(self.render_source_summary_card())
-            .child(self.render_jobs_panel(cx))
+            .child(self.render_jobs_panel(false, cx))
     }
 
     fn render_source_summary_card(&self) -> Div {
@@ -338,11 +338,10 @@ impl ToolboxView {
             )
     }
 
-    fn render_jobs_panel(&self, cx: &Context<Self>) -> Div {
+    fn render_jobs_panel(&self, compact_flow: bool, cx: &Context<Self>) -> Div {
         let has_finished = self.jobs.iter().any(ToolboxJob::is_terminal);
         div()
-            .flex_1()
-            .min_h_0()
+            .when(!compact_flow, |el| el.flex_1().min_h_0())
             .p(px(12.))
             .rounded(px(CONTAINER_RADIUS))
             .border_1()
@@ -382,6 +381,13 @@ impl ToolboxView {
                         "暫無離線處理紀錄",
                         "No offline jobs yet"
                     ))
+                    .into_any_element()
+            } else if compact_flow {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(self.jobs.iter().map(|job| self.render_job_row(job, cx)))
                     .into_any_element()
             } else {
                 div()
@@ -527,13 +533,17 @@ impl ToolboxView {
             })
     }
 
-    fn render_workspace(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_workspace(&self, single: bool, cx: &Context<Self>) -> AnyElement {
         let mut inner = div()
             .w_full()
             .max_w(px(MAX_WORK_WIDTH))
             .flex()
             .flex_col()
             .gap(px(16.));
+
+        if single {
+            inner = inner.child(self.render_source_summary_card());
+        }
 
         if let Some(err) = &self.probe_error {
             inner = inner.child(
@@ -595,6 +605,10 @@ impl ToolboxView {
                     })
                     .child(msg.clone()),
             );
+        }
+
+        if single {
+            inner = inner.child(self.render_jobs_panel(true, cx));
         }
 
         div()
@@ -973,6 +987,7 @@ impl ToolboxView {
             (AudioExportFormat::Flac, "tb-afmt-flac", ".flac"),
             (AudioExportFormat::Mp3, "tb-afmt-mp3", ".mp3"),
             (AudioExportFormat::Ac3, "tb-afmt-ac3", ".ac3"),
+            (AudioExportFormat::Eac3, "tb-afmt-eac3", ".eac3"),
             (AudioExportFormat::Mka, "tb-afmt-mka", ".mka"),
         ];
         div()
@@ -1223,6 +1238,7 @@ impl ToolboxView {
                 Toward::Right,
                 cx.listener(|this, _, _, cx| {
                     this.clip_submode = ClipConcatSubmode::Clip;
+                    this.refresh_compatibility(cx);
                     cx.notify();
                 }),
             ))
@@ -1237,6 +1253,7 @@ impl ToolboxView {
                 Toward::Right,
                 cx.listener(|this, _, _, cx| {
                     this.clip_submode = ClipConcatSubmode::Concat;
+                    this.refresh_compatibility(cx);
                     cx.notify();
                 }),
             ));
@@ -1481,8 +1498,21 @@ impl ToolboxView {
     }
 
     fn render_compat_banner(&self, cx: &Context<Self>) -> Div {
-        if self.mode == ToolboxMode::ExtractAudio {
+        let is_concat =
+            self.mode == ToolboxMode::ClipConcat && self.clip_submode == ClipConcatSubmode::Concat;
+        if self.mode == ToolboxMode::ExtractAudio || is_concat {
             return div();
+        }
+        if let Some(err) = &self.compat_error {
+            return div()
+                .p(px(12.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme::alpha(theme::danger(), 0.45))
+                .bg(theme::alpha(theme::danger(), 0.08))
+                .text_size(px(12.5))
+                .text_color(theme::danger())
+                .child(err.clone());
         }
         let Some(report) = &self.compat else {
             return div();
@@ -1563,8 +1593,11 @@ impl ToolboxView {
             .preview_output_path()
             .map(|p| format::path(&p, self.home.as_deref()))
             .unwrap_or_else(|| "—".to_owned());
+        let is_concat =
+            self.mode == ToolboxMode::ClipConcat && self.clip_submode == ClipConcatSubmode::Concat;
         let blocked = self.mode != ToolboxMode::ExtractAudio
-            && self.compat.as_ref().is_some_and(|c| !c.compatible);
+            && !is_concat
+            && (self.compat_error.is_some() || self.compat.as_ref().is_some_and(|c| !c.compatible));
 
         div()
             .p(px(14.))
@@ -1627,7 +1660,7 @@ impl ToolboxView {
                             tr!("开始无损处理", "開始無損處理", "Run lossless job"),
                             Kind::Primary,
                         )
-                        .disabled(blocked || self.probing)
+                        .disabled(blocked || (!is_concat && self.probing))
                         .on_click(cx.listener(|this, _, _, cx| this.start_operation(cx))),
                     ),
             )
@@ -1702,7 +1735,5 @@ pub fn is_toolbox_media_file(path: &Path) -> bool {
             | "mp3"
             | "ac3"
             | "eac3"
-            | "opus"
-            | "flac"
     )
 }

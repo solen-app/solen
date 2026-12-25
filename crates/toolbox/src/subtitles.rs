@@ -3,9 +3,15 @@
 //! - 封装为 Matroska `subrip`（`S_TEXT/UTF8`）、Matroska `ass`（`S_TEXT/ASS`）与 MP4/MOV `mov_text`（TX3G）；
 //! - 支持容器互转时在 `subrip` / `ass` / `mov_text` 包载荷间双向无损转换文本与时间轴。
 
+use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::Path;
 
 use crate::error::ToolboxError;
+use crate::safety::validate_regular_input;
+
+/// 单个外挂文本字幕文件最大允许大小（32 MiB），防止恶意或伪装大文件导致内存耗尽。
+const MAX_SUBTITLE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 一条已解析的字幕时间轴条目（时间单位均为微秒）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,9 +62,30 @@ pub struct EncodedSubtitlePacket {
     pub data: Vec<u8>,
 }
 
-/// 读取并解析本地 `.srt` / `.vtt` / `.ass` / `.ssa` 文件。
+/// 读取并解析本地 `.srt` / `.vtt` / `.ass` / `.ssa` 文件（严格校验常规文件并限制大小）。
 pub fn parse_subtitle_file(path: &Path) -> Result<ParsedSubtitle, ToolboxError> {
-    let raw = std::fs::read(path).map_err(|e| ToolboxError::io("读取字幕文件", path, e))?;
+    let size = validate_regular_input(path)?;
+    if size > MAX_SUBTITLE_BYTES {
+        return Err(ToolboxError::SubtitleParse {
+            path: path.to_path_buf(),
+            reason: format!(
+                "字幕文件过大（{} 字节，上限 {} MiB）",
+                size,
+                MAX_SUBTITLE_BYTES / (1024 * 1024)
+            ),
+        });
+    }
+    let file = std::fs::File::open(path).map_err(|e| ToolboxError::io("读取字幕文件", path, e))?;
+    let mut raw = Vec::new();
+    file.take(MAX_SUBTITLE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| ToolboxError::io("读取字幕文件", path, e))?;
+    if raw.len() as u64 > MAX_SUBTITLE_BYTES {
+        return Err(ToolboxError::SubtitleParse {
+            path: path.to_path_buf(),
+            reason: "字幕文件超过 32 MiB 大小限制".to_owned(),
+        });
+    }
     let text = decode_utf8_strip_bom(&raw, path)?;
     let ext = path
         .extension()
@@ -195,6 +222,7 @@ pub fn parse_vtt(input: &str) -> Result<ParsedSubtitle, String> {
 pub fn parse_ass(input: &str) -> Result<ParsedSubtitle, String> {
     let mut header_lines = Vec::new();
     let mut in_events = false;
+    let mut past_events = false;
     let mut cues = Vec::new();
     let mut read_order: u32 = 0;
 
@@ -202,15 +230,19 @@ pub fn parse_ass(input: &str) -> Result<ParsedSubtitle, String> {
         let trimmed = line.trim();
         if trimmed.eq_ignore_ascii_case("[Events]") {
             in_events = true;
+            past_events = false;
             header_lines.push(line.to_owned());
             continue;
         }
         if !in_events {
-            header_lines.push(line.to_owned());
+            if !past_events {
+                header_lines.push(line.to_owned());
+            }
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_events = false;
+            past_events = true;
             continue;
         }
         if trimmed.starts_with("Format:") {
@@ -514,14 +546,14 @@ pub fn encode_cues_for_mkv_ass(
     out
 }
 
-/// 将字幕切分为严格不重叠的 `mov_text`（MP4/MOV TX3G）包序列。
+/// 将字幕经扫描线算法（O(N log N)）切分为严格不重叠的 `mov_text`（MP4/MOV TX3G）包序列。
 pub fn encode_cues_for_mov_text(
     cues: &[SubtitleCue],
     clip_start_us: i64,
     clip_end_us: Option<i64>,
 ) -> Result<Vec<EncodedSubtitlePacket>, ToolboxError> {
-    let mut active: Vec<(i64, i64, String)> = Vec::new();
-    let mut points: Vec<i64> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut events: Vec<(i64, bool, usize)> = Vec::new();
     for cue in cues {
         let Some((s, e)) = clip_cue_window(cue.start_us, cue.end_us, clip_start_us, clip_end_us)
         else {
@@ -531,35 +563,39 @@ pub fn encode_cues_for_mov_text(
         if plain.is_empty() || e <= s {
             continue;
         }
-        points.push(s);
-        points.push(e);
-        active.push((s, e, plain));
+        let id = texts.len();
+        texts.push(plain);
+        events.push((s, true, id));
+        events.push((e, false, id));
     }
-    points.sort_unstable();
-    points.dedup();
+    events.sort_unstable_by_key(|&(t, is_start, id)| (t, is_start, id));
 
+    let mut active: BTreeMap<usize, &str> = BTreeMap::new();
     let mut out = Vec::new();
-    for pair in points.windows(2) {
-        let (s, e) = (pair[0], pair[1]);
-        if e <= s {
-            continue;
+    let mut i = 0usize;
+    while i < events.len() {
+        let t = events[i].0;
+        while i < events.len() && events[i].0 == t {
+            let (_, is_start, id) = events[i];
+            if is_start {
+                active.insert(id, texts[id].as_str());
+            } else {
+                active.remove(&id);
+            }
+            i += 1;
         }
-        let mut lines = Vec::new();
-        for (cs, ce, text) in &active {
-            if *cs <= s && *ce >= e {
-                lines.push(text.as_str());
+        if i < events.len() && !active.is_empty() {
+            let next_t = events[i].0;
+            if next_t > t {
+                let merged: Vec<&str> = active.values().copied().collect();
+                let data = encode_mov_text_packet(&merged.join("\n"))?;
+                out.push(EncodedSubtitlePacket {
+                    start_us: t,
+                    duration_us: next_t - t,
+                    data,
+                });
             }
         }
-        if lines.is_empty() {
-            continue;
-        }
-        let merged = lines.join("\n");
-        let data = encode_mov_text_packet(&merged)?;
-        out.push(EncodedSubtitlePacket {
-            start_us: s,
-            duration_us: e - s,
-            data,
-        });
     }
     Ok(out)
 }

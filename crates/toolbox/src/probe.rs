@@ -7,7 +7,7 @@ use hs_m3u8_ffmpeg_sys::{AV_DISPOSITION_DEFAULT, AV_DISPOSITION_FORCED, AV_NOPTS
 use crate::audio_writer::recommended_format_for_codec;
 use crate::error::ToolboxError;
 use crate::ffi::{InputContext, MICROS_TB, Packet, rescale_ts};
-use crate::flv::{is_flv_file, probe_flv, read_flv};
+use crate::flv::{FlvStreamReader, is_flv_file, probe_flv};
 use crate::lang::normalize_language;
 use crate::safety::validate_regular_input;
 use crate::types::{CancelToken, CoverInfo, KeyframeAlign, MediaProbe, StreamKind, TrackInfo};
@@ -94,44 +94,84 @@ pub fn probe_media(path: &Path) -> Result<MediaProbe, ToolboxError> {
     })
 }
 
+/// 内部关键帧定位结果：含主参考流起点 `origin_us` 与实际关键帧绝对时刻 `aligned_abs_us`，
+/// 供 `ops.rs` 与 `probe_keyframe_before` 共享同一基准，消除跨流基准错位。
+#[derive(Debug, Clone)]
+pub(crate) struct KeyframeScan {
+    pub align: KeyframeAlign,
+    pub origin_abs_us: i64,
+    pub aligned_abs_us: i64,
+}
+
 /// 离线扫描并定位不晚于 `requested_us` 的最近关键帧时刻（供界面提前展示实际起点）。
 pub fn probe_keyframe_before(
     path: &Path,
     requested_us: i64,
     cancel: &CancelToken,
 ) -> Result<KeyframeAlign, ToolboxError> {
+    Ok(scan_keyframe_before(path, requested_us, cancel)?.align)
+}
+
+pub(crate) fn scan_keyframe_before(
+    path: &Path,
+    requested_us: i64,
+    cancel: &CancelToken,
+) -> Result<KeyframeScan, ToolboxError> {
     let _ = validate_regular_input(path)?;
     if requested_us < 0 {
         return Err(ToolboxError::InvalidInput("起始时间不能为负数".to_owned()));
     }
     if is_flv_file(path) {
-        let flv = read_flv(path)?;
-        let video_idx = flv
+        let (summary, mut reader) = FlvStreamReader::open(path, cancel.clone())?;
+        let video_idx = summary
             .tracks
             .iter()
             .find(|t| t.kind == StreamKind::Video)
             .map(|t| t.index);
+        let audio_idx = summary
+            .tracks
+            .iter()
+            .find(|t| t.kind == StreamKind::Audio)
+            .map(|t| t.index);
+        let target_idx = video_idx.or(audio_idx);
+        let has_video = video_idx.is_some();
         let mut origin_us: Option<i64> = None;
-        let mut best_us = 0i64;
-        for pkt in &flv.packets {
-            if cancel.is_cancelled() {
-                return Err(ToolboxError::Cancelled);
+        let mut best_rel_us = 0i64;
+        let mut best_abs_us: Option<i64> = None;
+
+        while let Some(pkt) = reader.next_packet()? {
+            if Some(pkt.track_index) != target_idx {
+                continue;
             }
             let base = *origin_us.get_or_insert(pkt.pts_us);
             let rel = (pkt.pts_us - base).max(0);
-            if let Some(vidx) = video_idx {
-                if pkt.track_index == vidx && pkt.keyframe && rel <= requested_us {
-                    best_us = best_us.max(rel);
+            if rel > requested_us {
+                if best_abs_us.is_some() {
+                    break;
                 }
-            } else if rel <= requested_us {
-                best_us = best_us.max(rel);
+                if !has_video || pkt.keyframe {
+                    best_rel_us = rel;
+                    best_abs_us = Some(pkt.pts_us);
+                    break;
+                }
+                continue;
+            }
+            if !has_video || pkt.keyframe {
+                best_rel_us = rel;
+                best_abs_us = Some(pkt.pts_us);
             }
         }
-        return Ok(KeyframeAlign {
-            requested_us,
-            aligned_us: best_us,
-            has_video: video_idx.is_some(),
-            duration_us: flv.duration_us,
+        let origin_abs_us = origin_us.unwrap_or(0);
+        let aligned_abs_us = best_abs_us.unwrap_or(origin_abs_us);
+        return Ok(KeyframeScan {
+            align: KeyframeAlign {
+                requested_us,
+                aligned_us: best_rel_us,
+                has_video,
+                duration_us: summary.duration_us,
+            },
+            origin_abs_us,
+            aligned_abs_us,
         });
     }
 
@@ -149,21 +189,26 @@ pub fn probe_keyframe_before(
     let duration_us = input.duration_us();
 
     let Some((target_idx, tb)) = target else {
-        return Ok(KeyframeAlign {
-            requested_us,
-            aligned_us: 0,
-            has_video: false,
-            duration_us,
+        return Ok(KeyframeScan {
+            align: KeyframeAlign {
+                requested_us,
+                aligned_us: 0,
+                has_video: false,
+                duration_us,
+            },
+            origin_abs_us: 0,
+            aligned_abs_us: 0,
         });
     };
 
     let mut pkt = Packet::new()?;
     let mut origin_us: Option<i64> = None;
-    let mut best_us = 0i64;
+    let mut best_rel_us = 0i64;
+    let mut best_abs_us: Option<i64> = None;
     let has_video = video_stream.is_some();
 
     while input.read_packet(&mut pkt)? {
-        if pkt.stream_index() != target_idx {
+        if pkt.stream_index() != Some(target_idx) {
             continue;
         }
         let raw_ts = if pkt.raw_ref().pts != AV_NOPTS_VALUE {
@@ -178,17 +223,32 @@ pub fn probe_keyframe_before(
         let base = *origin_us.get_or_insert(ts_us);
         let rel_us = (ts_us - base).max(0);
         if rel_us > requested_us {
-            break;
+            if best_abs_us.is_some() {
+                break;
+            }
+            if !has_video || pkt.is_keyframe() {
+                best_rel_us = rel_us;
+                best_abs_us = Some(ts_us);
+                break;
+            }
+            continue;
         }
         if !has_video || pkt.is_keyframe() {
-            best_us = best_us.max(rel_us);
+            best_rel_us = rel_us;
+            best_abs_us = Some(ts_us);
         }
     }
 
-    Ok(KeyframeAlign {
-        requested_us,
-        aligned_us: best_us,
-        has_video,
-        duration_us,
+    let origin_abs_us = origin_us.unwrap_or(0);
+    let aligned_abs_us = best_abs_us.unwrap_or(origin_abs_us);
+    Ok(KeyframeScan {
+        align: KeyframeAlign {
+            requested_us,
+            aligned_us: best_rel_us,
+            has_video,
+            duration_us,
+        },
+        origin_abs_us,
+        aligned_abs_us,
     })
 }
