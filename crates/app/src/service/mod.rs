@@ -1846,7 +1846,11 @@ impl Handle {
                     self.shared.events.send(Event::BrowserChanged);
                     return Ok(());
                 };
-                runner.set_browser_cookies_with_source(clean, Some("extension".to_owned()));
+                runner.set_browser_cookies_with_meta(
+                    clean,
+                    Some("extension".to_owned()),
+                    Some(site.clone()),
+                );
                 self.shared.plugin_changed(plugin_id);
                 emit_target_state(
                     &entry.target,
@@ -1925,7 +1929,7 @@ impl Handle {
         }
     }
 
-    /// 返回当前会话在内存中持有扩展授权 Cookie 或待授权请求的去重站点列表。
+    /// 返回当前会话在内存中持有扩展授权 Cookie 或待授权请求的去重站点列表（覆盖任务与插件）。
     pub fn active_extension_cookie_sites(&self) -> Vec<String> {
         let mut sites = BTreeSet::new();
         for entry in lock(&self.shared.extension_cookies).values() {
@@ -1933,6 +1937,13 @@ impl Handle {
         }
         for entry in lock(&self.shared.pending_cookie_queries).values() {
             sites.insert(entry.query.site.clone());
+        }
+        for plugin in self.plugins() {
+            if plugin.browser_cookie_source.as_deref() == Some("extension")
+                && let Some(site) = plugin.browser_cookie_site
+            {
+                sites.insert(site);
+            }
         }
         sites.into_iter().collect()
     }
@@ -1962,7 +1973,7 @@ impl Handle {
             });
             removed
         };
-        // 若插件持有来源为 `"extension"` 的纯内存浏览器 Cookie，随撤销同步清理
+        // 若插件持有来源为 `"extension"` 的纯内存浏览器 Cookie，按记录的实际授权站点精准同步清理
         let cleared_plugins: Vec<String> = self
             .plugins()
             .into_iter()
@@ -1972,10 +1983,10 @@ impl Handle {
                 }
                 let matches_site = match &target {
                     None => true,
-                    Some(t) => {
-                        crate::local_cookies::host_matches_patterns(&format!(".{t}"), &p.hosts)
-                            || crate::local_cookies::host_matches_patterns(t, &p.hosts)
-                    }
+                    Some(t) => p
+                        .browser_cookie_site
+                        .as_deref()
+                        .is_some_and(|s| s.trim().to_ascii_lowercase() == *t),
                 };
                 matches_site.then_some(p.id)
             })

@@ -2787,7 +2787,11 @@ impl PlacesState {
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.plugin_switcher_open = false;
-                                            this.account_menu_open = !this.account_menu_open;
+                                            let opening = !this.account_menu_open;
+                                            if opening {
+                                                this.refresh_local_browsers(cx);
+                                            }
+                                            this.account_menu_open = opening;
                                             cx.notify();
                                         }))
                                         .child(format!("{acc_label} ▾")),

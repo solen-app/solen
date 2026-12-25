@@ -283,21 +283,29 @@ pub(super) fn sanitize_browser_cookies(
 }
 
 fn plugin_primary_web_url(hosts: &[solen_plugin::HostPattern]) -> Option<hs_m3u8_core::Url> {
-    let mut primary = None;
-    let mut fallback = None;
+    let mut exact_primary = None;
+    let mut exact_fallback = None;
+    let mut sub_fallback = None;
     for pat in hosts {
-        let host = match pat {
-            solen_plugin::HostPattern::Exact(h) | solen_plugin::HostPattern::Subdomains(h) => {
-                h.as_str()
+        match pat {
+            solen_plugin::HostPattern::Exact(h) => {
+                if psl::suffix_str(h) == Some(h.as_str()) {
+                    continue;
+                }
+                if !h.starts_with("api.") && exact_primary.is_none() {
+                    exact_primary = Some(h.as_str());
+                } else if exact_fallback.is_none() {
+                    exact_fallback = Some(h.as_str());
+                }
             }
-        };
-        if !host.starts_with("api.") && primary.is_none() {
-            primary = Some(host);
-        } else if fallback.is_none() {
-            fallback = Some(host);
+            solen_plugin::HostPattern::Subdomains(h) => {
+                if crate::local_cookies::is_registrable_host(h) && sub_fallback.is_none() {
+                    sub_fallback = Some(h.as_str());
+                }
+            }
         }
     }
-    let chosen = primary.or(fallback)?;
+    let chosen = exact_primary.or(exact_fallback).or(sub_fallback)?;
     hs_m3u8_core::Url::parse(&format!("https://{chosen}/")).ok()
 }
 
@@ -401,6 +409,12 @@ impl Handle {
                 ));
             }
             let hosts = plugin.hosts;
+            let Some(runner) = shared.plugins.runner(&plugin_id) else {
+                return Err(Error::InvalidInput(format!(
+                    "插件 {plugin_id} 未启用或不存在"
+                )));
+            };
+            let generation = runner.begin_browser_cookie_import();
             let (label, raw_cookies) = tokio::task::spawn_blocking(move || {
                 let profiles = crate::local_cookies::discover_local_browsers();
                 let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id) else {
@@ -421,13 +435,10 @@ impl Handle {
                     "未在 {label} 中找到该网站的登录 Cookie，请先在浏览器中登录该网站后再试"
                 )));
             }
-            let Some(runner) = shared.plugins.runner(&plugin_id) else {
-                return Err(Error::InvalidInput(format!(
-                    "插件 {plugin_id} 未启用或不存在"
-                )));
-            };
             let count = clean.len();
-            runner.set_browser_cookies_with_source(clean, Some(label.clone()));
+            if !runner.commit_browser_cookie_import(generation, clean, Some(label.clone()), None) {
+                return Err(Error::InvalidInput("已取消本次浏览器登录态导入".to_owned()));
+            }
             shared.plugin_changed(&plugin_id);
             Ok((label, count))
         })

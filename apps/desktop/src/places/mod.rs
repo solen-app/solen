@@ -239,6 +239,7 @@ pub struct PlacesState {
     pub(super) local_browsers: Vec<solen_app::LocalBrowserProfile>,
     pub(super) browser_cookie_loading: Option<String>,
     browser_cookie_req_seq: u64,
+    browser_cookie_abort: Option<tokio::task::AbortHandle>,
     pub(super) storage_rail: Option<StorageRailState>,
     pub(super) storage_rail_filter_input: Entity<InputState>,
     pub(super) storage_rail_filter_query: String,
@@ -640,6 +641,7 @@ impl PlacesState {
             local_browsers: Vec::new(),
             browser_cookie_loading: None,
             browser_cookie_req_seq: 0,
+            browser_cookie_abort: None,
             storage_rail: None,
             storage_rail_filter_input,
             storage_rail_filter_query: String::new(),
@@ -4248,12 +4250,16 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) {
         self.account_menu_open = false;
+        if let Some(handle) = self.browser_cookie_abort.take() {
+            handle.abort();
+        }
         self.browser_cookie_req_seq = self.browser_cookie_req_seq.wrapping_add(1);
         let seq = self.browser_cookie_req_seq;
         self.browser_cookie_loading = Some(plugin_id.clone());
         let service = self.tasks.read(cx).service().clone();
         let pname = self.plugin_display_name(&plugin_id);
         let job = service.import_plugin_local_browser_cookies(&plugin_id, &profile_id);
+        self.browser_cookie_abort = Some(job.abort_handle());
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -4262,6 +4268,7 @@ impl PlacesState {
                 if this.browser_cookie_req_seq != seq {
                     return;
                 }
+                this.browser_cookie_abort = None;
                 this.browser_cookie_loading = None;
                 match outcome {
                     Ok(Ok((label, count))) => {
@@ -4298,6 +4305,9 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) {
         self.account_menu_open = false;
+        if let Some(handle) = self.browser_cookie_abort.take() {
+            handle.abort();
+        }
         self.browser_cookie_req_seq = self.browser_cookie_req_seq.wrapping_add(1);
         if self.browser_cookie_loading.as_deref() == Some(plugin_id.as_str()) {
             self.browser_cookie_loading = None;

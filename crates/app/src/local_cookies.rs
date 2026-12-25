@@ -7,6 +7,7 @@
 //! - 纯安全 Rust 实现（`unsafe_code = "forbid"`），无外部额外加密库依赖。
 
 use std::collections::BTreeSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -283,34 +284,57 @@ pub fn read_cookies_for_hosts(
     }
 }
 
-pub(crate) fn host_matches_patterns(cookie_domain: &str, patterns: &[HostPattern]) -> bool {
-    let raw = cookie_domain.trim();
-    let is_domain_cookie = raw.starts_with('.');
-    let dom = raw
+/// 规范化浏览器 Cookie 域名并判断是否带前导点（RFC 6265 域 Cookie）。
+fn normalize_cookie_domain(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let is_domain_cookie = trimmed.starts_with('.');
+    let clean = trimmed
         .trim_start_matches('.')
         .trim_end_matches('.')
         .to_ascii_lowercase();
+    (clean, is_domain_cookie)
+}
+
+/// 判断主机名是否为合法可注册域或其子域（绝非 `com` / `co.uk` / `github.io` 等裸公共后缀）。
+pub(crate) fn is_registrable_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    !h.is_empty() && psl::domain_str(&h).is_some() && psl::suffix_str(&h) != Some(h.as_str())
+}
+
+pub(crate) fn host_matches_patterns(cookie_domain: &str, patterns: &[HostPattern]) -> bool {
+    let (dom, is_domain_cookie) = normalize_cookie_domain(cookie_domain);
     if dom.is_empty() {
         return false;
     }
-    let is_registrable =
-        psl::domain_str(&dom).is_some() && psl::suffix_str(&dom) != Some(dom.as_str());
+    let dom_registrable = is_registrable_host(&dom);
     for pat in patterns {
         match pat {
             HostPattern::Exact(target) => {
+                // 拒绝把裸公共后缀（如 `com` / `co.uk`）当作合法精确匹配目标
+                if psl::suffix_str(target) == Some(target.as_str()) {
+                    continue;
+                }
                 if target == &dom {
                     return true;
                 }
                 // RFC 6265：带前导点的域 Cookie（如 `.github.com`）适用于其子域（如 `api.github.com`），绝不接受公共后缀
-                if is_domain_cookie && is_registrable && target.ends_with(&format!(".{dom}")) {
+                if is_domain_cookie && dom_registrable && target.ends_with(&format!(".{dom}")) {
                     return true;
                 }
             }
             HostPattern::Subdomains(target) => {
-                if target == &dom || dom.ends_with(&format!(".{target}")) {
+                // 拒绝 `*.com` / `*.co.uk` / `*.github.io` 等公共后缀通配模式
+                if !is_registrable_host(target) {
+                    continue;
+                }
+                if dom.ends_with(&format!(".{target}")) {
                     return true;
                 }
-                if is_domain_cookie && is_registrable && target.ends_with(&format!(".{dom}")) {
+                // `*.example.com` 仅可接收顶域的域 Cookie（`.example.com`），绝不放行顶域 host-only Cookie
+                if is_domain_cookie
+                    && dom_registrable
+                    && (target == &dom || target.ends_with(&format!(".{dom}")))
+                {
                     return true;
                 }
             }
@@ -324,43 +348,111 @@ const MAX_SQLITE_COOKIE_BYTES: u64 = 128 * 1024 * 1024;
 /// Safari 二进制 Cookie 文件最大允许读取体积（64 MiB）。
 const MAX_SAFARI_COOKIE_BYTES: u64 = 64 * 1024 * 1024;
 
-fn copy_sqlite_to_temp(src: &Path) -> Result<(tempfile::TempDir, PathBuf), Error> {
-    let meta = std::fs::metadata(src).map_err(|err| {
+fn open_regular_nofollow(
+    src: &Path,
+    permission_msg: &str,
+    open_prefix: &str,
+) -> Result<std::fs::File, Error> {
+    let sym = std::fs::symlink_metadata(src).map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
-            Error::InvalidInput(
-                "没有权限读取该浏览器 Cookie 文件（macOS 上请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中允许 Solen）"
-                    .to_owned(),
-            )
+            Error::InvalidInput(permission_msg.to_owned())
         } else {
-            Error::InvalidInput(format!("无法访问浏览器 Cookie 数据库：{err}"))
+            Error::InvalidInput(format!("{open_prefix}：{err}"))
         }
     })?;
-    if meta.len() > MAX_SQLITE_COOKIE_BYTES {
+    if !sym.file_type().is_file() {
+        return Err(Error::InvalidInput(
+            "拒绝读取符号链接或非普通文件".to_owned(),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(src).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            Error::InvalidInput(permission_msg.to_owned())
+        } else {
+            Error::InvalidInput(format!("{open_prefix}：{err}"))
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| Error::InvalidInput(format!("{open_prefix}：{err}")))?;
+    if !meta.file_type().is_file() {
+        return Err(Error::InvalidInput("拒绝读取非普通文件".to_owned()));
+    }
+    Ok(file)
+}
+
+fn copy_bounded_regular_file(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+    permission_msg: &str,
+    open_prefix: &str,
+) -> Result<(), Error> {
+    let file = open_regular_nofollow(src, permission_msg, open_prefix)?;
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut writer = std::fs::File::create(dst)
+        .map_err(|err| Error::InvalidInput(format!("创建临时 Cookie 副本失败：{err}")))?;
+    let written = std::io::copy(&mut reader, &mut writer)
+        .map_err(|err| Error::InvalidInput(format!("复制浏览器 Cookie 数据库失败：{err}")))?;
+    if written > max_bytes {
         return Err(Error::InvalidInput(
             "浏览器 Cookie 数据库体积超出安全上限".to_owned(),
         ));
     }
+    Ok(())
+}
+
+fn read_bounded_regular_file(
+    src: &Path,
+    max_bytes: u64,
+    permission_msg: &str,
+    open_prefix: &str,
+) -> Result<Vec<u8>, Error> {
+    let file = open_regular_nofollow(src, permission_msg, open_prefix)?;
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|err| Error::InvalidInput(format!("{open_prefix}：{err}")))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(Error::InvalidInput(
+            "Safari Cookie 文件体积超出安全上限".to_owned(),
+        ));
+    }
+    Ok(buf)
+}
+
+fn copy_sqlite_to_temp(src: &Path) -> Result<(tempfile::TempDir, PathBuf), Error> {
+    const PERM_MSG: &str = "没有权限读取该浏览器 Cookie 文件（macOS 上请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中允许 Solen）";
     let tmp = tempfile::tempdir()
         .map_err(|err| Error::InvalidInput(format!("创建临时目录失败：{err}")))?;
     let dst = tmp.path().join("cookies.sqlite");
-    std::fs::copy(src, &dst).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            Error::InvalidInput(
-                "没有权限读取该浏览器 Cookie 文件（macOS 上请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中允许 Solen）"
-                    .to_owned(),
-            )
-        } else {
-            Error::InvalidInput(format!("复制浏览器 Cookie 数据库失败：{err}"))
-        }
-    })?;
+    copy_bounded_regular_file(
+        src,
+        &dst,
+        MAX_SQLITE_COOKIE_BYTES,
+        PERM_MSG,
+        "无法访问浏览器 Cookie 数据库",
+    )?;
     for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", src.display()));
-        if sidecar.is_file()
-            && sidecar
-                .metadata()
-                .is_ok_and(|m| m.len() <= MAX_SQLITE_COOKIE_BYTES)
-        {
-            let _ = std::fs::copy(&sidecar, tmp.path().join(format!("cookies.sqlite{suffix}")));
+        let mut sidecar_os = src.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar = PathBuf::from(sidecar_os);
+        if std::fs::symlink_metadata(&sidecar).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = copy_bounded_regular_file(
+                &sidecar,
+                &tmp.path().join(format!("cookies.sqlite{suffix}")),
+                MAX_SQLITE_COOKIE_BYTES,
+                PERM_MSG,
+                "无法访问浏览器 Cookie 日志文件",
+            );
         }
     }
     Ok((tmp, dst))
@@ -397,13 +489,13 @@ fn read_firefox_cookies(db_path: &Path, hosts: &[HostPattern]) -> Result<Vec<Coo
         .map_err(|err| Error::InvalidInput(format!("查询 Firefox Cookie 失败：{err}")))?;
     for row in rows.flatten() {
         let (host, name, value, path, is_secure, expiry) = row;
-        if expiry > 0 && expiry < now {
+        if expiry < 0 || (expiry > 0 && expiry < now) {
             continue;
         }
         if !host_matches_patterns(&host, hosts) {
             continue;
         }
-        let clean_domain = host.trim_start_matches('.').to_ascii_lowercase();
+        let (clean_domain, include_subdomains) = normalize_cookie_domain(&host);
         let norm_path = if path.is_empty() {
             "/".to_owned()
         } else {
@@ -414,7 +506,7 @@ fn read_firefox_cookies(db_path: &Path, hosts: &[HostPattern]) -> Result<Vec<Coo
         }
         out.push(Cookie {
             domain: clean_domain,
-            include_subdomains: host.starts_with('.'),
+            include_subdomains,
             name,
             value,
             path: norm_path,
@@ -426,31 +518,12 @@ fn read_firefox_cookies(db_path: &Path, hosts: &[HostPattern]) -> Result<Vec<Coo
 }
 
 fn read_safari_cookies(path: &Path, hosts: &[HostPattern]) -> Result<Vec<Cookie>, Error> {
-    let meta = std::fs::metadata(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            Error::InvalidInput(
-                "读取 Safari Cookie 需要授权：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 Solen"
-                    .to_owned(),
-            )
-        } else {
-            Error::InvalidInput(format!("读取 Safari Cookie 文件失败：{err}"))
-        }
-    })?;
-    if meta.len() > MAX_SAFARI_COOKIE_BYTES {
-        return Err(Error::InvalidInput(
-            "Safari Cookie 文件体积超出安全上限".to_owned(),
-        ));
-    }
-    let data = std::fs::read(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            Error::InvalidInput(
-                "读取 Safari Cookie 需要授权：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 Solen"
-                    .to_owned(),
-            )
-        } else {
-            Error::InvalidInput(format!("读取 Safari Cookie 文件失败：{err}"))
-        }
-    })?;
+    let data = read_bounded_regular_file(
+        path,
+        MAX_SAFARI_COOKIE_BYTES,
+        "读取 Safari Cookie 需要授权：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 Solen",
+        "读取 Safari Cookie 文件失败",
+    )?;
     parse_safari_binarycookies(&data, hosts, now_unix_secs())
 }
 
@@ -499,12 +572,18 @@ pub(crate) fn parse_safari_binarycookies(
             let rec_start =
                 u32::from_le_bytes([off_bytes[0], off_bytes[1], off_bytes[2], off_bytes[3]])
                     as usize;
-            let Some(rec) = page.get(rec_start..) else {
+            let Some(rec_tail) = page.get(rec_start..) else {
                 continue;
             };
-            if rec.len() < 48 {
+            if rec_tail.len() < 48 {
                 continue;
             }
+            let rec_size =
+                u32::from_le_bytes([rec_tail[0], rec_tail[1], rec_tail[2], rec_tail[3]]) as usize;
+            if rec_size < 48 || rec_size > rec_tail.len() {
+                continue;
+            }
+            let rec = &rec_tail[..rec_size];
             let flags = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
             let url_off = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize;
             let name_off = u32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]) as usize;
@@ -513,14 +592,14 @@ pub(crate) fn parse_safari_binarycookies(
             let exp_mac = f64::from_le_bytes([
                 rec[40], rec[41], rec[42], rec[43], rec[44], rec[45], rec[46], rec[47],
             ]);
-            let exp_unix = if exp_mac.is_finite() && exp_mac > 0.0 {
-                (exp_mac + MAC_EPOCH_OFFSET) as i64
-            } else {
-                0
-            };
-            if exp_unix > 0 && exp_unix < now_unix {
+            if !exp_mac.is_finite() {
                 continue;
             }
+            let exp_unix_f = (exp_mac + MAC_EPOCH_OFFSET).floor();
+            if exp_unix_f <= 0.0 || exp_unix_f < now_unix as f64 {
+                continue;
+            }
+            let exp_unix = exp_unix_f as i64;
             let Some(domain_raw) = read_cstr(rec, url_off) else {
                 continue;
             };
@@ -536,7 +615,7 @@ pub(crate) fn parse_safari_binarycookies(
             let Some(value) = read_cstr(rec, val_off) else {
                 continue;
             };
-            let clean_domain = domain_raw.trim_start_matches('.').to_ascii_lowercase();
+            let (clean_domain, include_subdomains) = normalize_cookie_domain(&domain_raw);
             let norm_path = if path.is_empty() {
                 "/".to_owned()
             } else {
@@ -547,12 +626,12 @@ pub(crate) fn parse_safari_binarycookies(
             }
             out.push(Cookie {
                 domain: clean_domain,
-                include_subdomains: domain_raw.starts_with('.'),
+                include_subdomains,
                 name,
                 value,
                 path: norm_path,
                 secure: (flags & 1) != 0,
-                expires: (exp_unix > 0).then_some(exp_unix),
+                expires: Some(exp_unix),
             });
         }
     }
@@ -587,7 +666,7 @@ fn read_chromium_cookies(
 
     let mut stmt = conn
         .prepare(
-            "SELECT host_key, name, value, encrypted_value, path, is_secure, expires_utc FROM cookies",
+            "SELECT host_key, name, value, encrypted_value, path, is_secure, expires_utc, has_expires FROM cookies",
         )
         .map_err(|err| {
             Error::InvalidInput(format!("查询 {} Cookie 表失败：{err}", kind.display_name()))
@@ -604,6 +683,7 @@ fn read_chromium_cookies(
                 row.get::<_, String>(4)?,
                 row.get::<_, i64>(5)?,
                 row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
             ))
         })
         .map_err(|err| {
@@ -611,18 +691,19 @@ fn read_chromium_cookies(
         })?;
 
     for row in rows.flatten() {
-        let (host_key, name, plain_val, enc_val, path, is_secure, expires_utc) = row;
+        let (host_key, name, plain_val, enc_val, path, is_secure, expires_utc, has_expires) = row;
         if !host_matches_patterns(&host_key, hosts) {
             continue;
         }
-        let exp_unix = if expires_utc > 0 {
-            (expires_utc / 1_000_000) - CHROME_EPOCH_OFFSET_SECS
+        let expires = if has_expires != 0 || expires_utc != 0 {
+            let exp_unix = (expires_utc / 1_000_000) - CHROME_EPOCH_OFFSET_SECS;
+            if exp_unix <= 0 || exp_unix < now {
+                continue;
+            }
+            Some(exp_unix)
         } else {
-            0
+            None
         };
-        if exp_unix > 0 && exp_unix < now {
-            continue;
-        }
         let value = if !plain_val.is_empty() {
             plain_val
         } else if let Some(decrypted) = decrypt_chromium_v10(&enc_val, &key, &host_key) {
@@ -633,7 +714,7 @@ fn read_chromium_cookies(
         if value.is_empty() {
             continue;
         }
-        let clean_domain = host_key.trim_start_matches('.').to_ascii_lowercase();
+        let (clean_domain, include_subdomains) = normalize_cookie_domain(&host_key);
         let norm_path = if path.is_empty() {
             "/".to_owned()
         } else {
@@ -644,12 +725,12 @@ fn read_chromium_cookies(
         }
         out.push(Cookie {
             domain: clean_domain,
-            include_subdomains: host_key.starts_with('.'),
+            include_subdomains,
             name,
             value,
             path: norm_path,
             secure: is_secure != 0,
-            expires: (exp_unix > 0).then_some(exp_unix),
+            expires,
         });
     }
     Ok(out)
@@ -1087,7 +1168,16 @@ mod tests {
         let sub = vec![HostPattern::Subdomains("github.com".to_owned())];
         assert!(host_matches_patterns("api.github.com", &sub));
         assert!(host_matches_patterns(".github.com", &sub));
+        // 顶域 host-only Cookie 禁止泄漏给仅声明 *.github.com 的插件
+        assert!(!host_matches_patterns("github.com", &sub));
         assert!(!host_matches_patterns("evilgithub.com", &sub));
+
+        // 公共后缀通配与裸公共后缀必须被彻底拒绝
+        let wild_tld = vec![HostPattern::Subdomains("com".to_owned())];
+        assert!(!host_matches_patterns(".github.com", &wild_tld));
+        assert!(!host_matches_patterns("github.com", &wild_tld));
+        let wild_psl = vec![HostPattern::Subdomains("github.io".to_owned())];
+        assert!(!host_matches_patterns("user.github.io", &wild_psl));
     }
 
     #[test]
@@ -1129,20 +1219,26 @@ mod tests {
         let r1 = build_record(".huggingface.co", "token", "/", "hf_live", future_mac);
         let r2 = build_record(".huggingface.co", "old", "/", "expired", past_mac);
         let r3 = build_record(".other.org", "sid", "/", "nope", future_mac);
+        let r4 = build_record(".huggingface.co", "ancient", "/", "revoked", -978_307_200.0);
+        let r5 = build_record(".huggingface.co", "zero", "/", "epoch", 0.0);
 
         let mut page = Vec::new();
         page.extend_from_slice(&0x0000_0100u32.to_be_bytes());
-        page.extend_from_slice(&3u32.to_le_bytes());
-        let off1 = (8 + 3 * 4 + 4) as u32;
+        page.extend_from_slice(&5u32.to_le_bytes());
+        let off1 = (8 + 5 * 4 + 4) as u32;
         let off2 = off1 + r1.len() as u32;
         let off3 = off2 + r2.len() as u32;
-        page.extend_from_slice(&off1.to_le_bytes());
-        page.extend_from_slice(&off2.to_le_bytes());
-        page.extend_from_slice(&off3.to_le_bytes());
+        let off4 = off3 + r3.len() as u32;
+        let off5 = off4 + r4.len() as u32;
+        for off in [off1, off2, off3, off4, off5] {
+            page.extend_from_slice(&off.to_le_bytes());
+        }
         page.extend_from_slice(&0u32.to_le_bytes());
         page.extend_from_slice(&r1);
         page.extend_from_slice(&r2);
         page.extend_from_slice(&r3);
+        page.extend_from_slice(&r4);
+        page.extend_from_slice(&r5);
 
         let mut blob = Vec::new();
         blob.extend_from_slice(b"cook");

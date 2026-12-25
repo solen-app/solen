@@ -354,6 +354,8 @@ pub struct PluginInfo {
     pub has_browser_cookies: bool,
     /// 当前纯内存浏览器站点 Cookie 的来源标签（如 `"extension"`、`"Chrome"`、`"Safari"`）
     pub browser_cookie_source: Option<String>,
+    /// 经浏览器扩展同步时记录的授权站点标签（供设置页展示与按站点精准撤销）
+    pub browser_cookie_site: Option<String>,
     /// 清单里的作者；还没装上或未声明时为 None
     pub author: Option<String>,
     /// 清单里的一句说明；还没装上或未声明时为 None

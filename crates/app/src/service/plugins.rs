@@ -4041,6 +4041,10 @@ fn info(
             .runner
             .as_ref()
             .and_then(|runner| runner.browser_cookie_source()),
+        browser_cookie_site: entry
+            .runner
+            .as_ref()
+            .and_then(|runner| runner.browser_cookie_site()),
         author: manifest.and_then(|manifest| manifest.author.clone()),
         description: manifest.and_then(|manifest| manifest.description.clone()),
         description_i18n: manifest
