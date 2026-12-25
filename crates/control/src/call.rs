@@ -94,6 +94,13 @@ pub enum Call {
     BulkPrepare(BulkPrepareParam),
     BulkConfirm(BulkConfirmParam),
     BulkCancel(BulkCancelParam),
+    ToolboxProbe(ToolboxProbeParam),
+    ToolboxKeyframe(ToolboxKeyframeParam),
+    ToolboxCheck(ToolboxCheckParam),
+    ToolboxStart(ToolboxStartParam),
+    ToolboxCancel(ToolboxJobIdParam),
+    ToolboxGet(ToolboxJobIdParam),
+    ToolboxList,
     Info,
     Quit(Quit),
     DiskAccessGuide(DiskAccessGuide),
@@ -187,6 +194,13 @@ impl Call {
             "places.bulkPrepare" => Call::BulkPrepare(read(params)?),
             "places.bulkConfirm" => Call::BulkConfirm(read(params)?),
             "places.bulkCancel" => Call::BulkCancel(read(params)?),
+            "toolbox.probe" => Call::ToolboxProbe(read(params)?),
+            "toolbox.keyframe" => Call::ToolboxKeyframe(read(params)?),
+            "toolbox.check" => Call::ToolboxCheck(read(params)?),
+            "toolbox.start" => Call::ToolboxStart(read(params)?),
+            "toolbox.cancel" => Call::ToolboxCancel(read(params)?),
+            "toolbox.get" => Call::ToolboxGet(read(params)?),
+            "toolbox.list" => read::<Nothing>(params).map(|_| Call::ToolboxList)?,
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             "app.diskAccessGuide" => Call::DiskAccessGuide(read(params)?),
@@ -1031,8 +1045,41 @@ pub struct WindowNavigate {
     pub plugins_open: Option<bool>,
     #[serde(default)]
     pub places_category: bool,
+    pub toolbox_open: Option<bool>,
+    pub toolbox_path: Option<PathBuf>,
     pub width: Option<f32>,
     pub height: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxProbeParam {
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxKeyframeParam {
+    pub path: PathBuf,
+    pub start_ms: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxCheckParam {
+    pub request: solen_app::toolbox::RemuxRequest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxStartParam {
+    pub request: solen_app::toolbox::ToolboxRequest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxJobIdParam {
+    pub id: u64,
 }
 
 #[derive(Debug, Deserialize)]

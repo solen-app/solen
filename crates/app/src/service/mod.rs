@@ -41,6 +41,7 @@ mod resolve;
 mod settings;
 mod speed;
 mod subtitles;
+mod toolbox;
 mod web_task;
 /// 符号链接只在类 Unix 系统上建
 #[cfg(all(test, unix))]
@@ -454,6 +455,8 @@ pub enum Event {
     SpeedLimitUnavailable { reason: String },
     /// 浏览器扩展的注册状态或最近一次连接状态发生变化（新的见 [`Handle::browser_statuses`]）
     BrowserChanged,
+    /// 本地离线无损工具箱作业进度或终态更新
+    ToolboxChanged(Box<crate::ToolboxJob>),
     /// 浏览器扩展交接的下载未能建任务：列表底部提示原因，浏览器保留其自身下载
     BrowserHandoffFailed {
         browser: crate::BrowserKind,
@@ -1058,6 +1061,8 @@ struct Shared {
     bt: Arc<Bt>,
     /// 本机 HTTP Range 边下边播服务（按需懒启动，仅绑定 127.0.0.1 + 单任务随机令牌）
     stream: crate::stream::StreamServer,
+    /// 本地已完成文件离线无损工具箱作业管理器（不落盘、不占下载并发名额）
+    toolbox: Arc<crate::toolbox::ToolboxManager>,
     /// 取公共 tracker 列表的任务（BT 会话建起时开始，取到为止）；关闭时取消
     public_fetch: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 定期持久化 BT DHT 状态（及首次随机端口）的后台任务；关闭时取消
@@ -1377,6 +1382,7 @@ impl Service {
                 public_cache,
             )),
             stream: crate::stream::StreamServer::new(),
+            toolbox: Arc::new(crate::toolbox::ToolboxManager::new()),
             public_fetch: Mutex::new(None),
             dht_save: Mutex::new(None),
             plugin_startup: Mutex::new(None),
@@ -1527,6 +1533,7 @@ impl Service {
         }
         self.shared.cancel_all_batch_probers();
         self.shared.bulk_downloads.cancel_all();
+        self.shared.toolbox.cancel_all();
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());

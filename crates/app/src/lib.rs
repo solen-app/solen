@@ -42,6 +42,7 @@ mod store;
 mod stream;
 mod stream_hls;
 mod task;
+pub mod toolbox;
 mod torrent;
 mod update;
 mod update_live;
@@ -147,6 +148,7 @@ pub use task::{
     OutputKind, OutputSpec, PageAsk, PendingSpec, Status, SubtitleDelivery, SubtitleOutcome, Task,
     TaskId, TaskProxy, TaskSpec, TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
 };
+pub use toolbox::{ToolboxJob, ToolboxJobId, ToolboxJobKind, ToolboxJobStatus};
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,
     TorrentPhase, TorrentProgress,

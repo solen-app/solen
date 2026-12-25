@@ -1020,6 +1020,66 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .boxed(),
             )
         }
+        Call::ToolboxProbe(call::ToolboxProbeParam { path }) => {
+            let join = handle.toolbox_probe(path);
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(probe)) => Ok(json!({ "probe": probe })),
+                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Err(_) => Err(Fault::internal("媒体探测任务异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::ToolboxKeyframe(call::ToolboxKeyframeParam { path, start_ms }) => {
+            let Some(start_us) = start_ms.checked_mul(1000) else {
+                return Err(Fault::invalid_params("startMs 溢出"));
+            };
+            let join = handle.toolbox_probe_keyframe(path, start_us);
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(align)) => Ok(json!({ "align": align })),
+                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Err(_) => Err(Fault::internal("关键帧探测任务异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::ToolboxCheck(call::ToolboxCheckParam { request }) => {
+            let join = handle.toolbox_check_compatibility(request);
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(report)) => Ok(json!({ "report": report })),
+                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Err(_) => Err(Fault::internal("兼容性预检任务异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::ToolboxStart(call::ToolboxStartParam { request }) => {
+            let job = handle.toolbox_start(request).map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::ToolboxCancel(call::ToolboxJobIdParam { id }) => {
+            let cancelled = handle
+                .toolbox_cancel(solen_app::ToolboxJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "cancelled": cancelled }))
+        }
+        Call::ToolboxGet(call::ToolboxJobIdParam { id }) => {
+            let job = handle.toolbox_job(solen_app::ToolboxJobId(id));
+            Done::Now(json!({ "job": job }))
+        }
+        Call::ToolboxList => {
+            let jobs = handle.toolbox_jobs();
+            Done::Now(json!({ "jobs": jobs }))
+        }
         Call::Navigate(req) => {
             let resize = match (req.width, req.height) {
                 (Some(w), Some(h)) => {
@@ -1041,6 +1101,8 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 cmdk_query: req.cmdk_query,
                 plugins_open: req.plugins_open,
                 places_category: req.places_category,
+                toolbox_open: req.toolbox_open,
+                toolbox_path: req.toolbox_path,
                 resize,
             });
             Done::Later(

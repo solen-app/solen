@@ -15,6 +15,7 @@ getrandom.workspace = true
 solen-cloud = { path = "../cloud" }
 solen-plugin = { path = "../plugin" }
 solen-relay = { path = "../relay" }
+solen-toolbox = { path = "../toolbox" }
 solen-torrent = { path = "../torrent" }
 md-5 = "0.11.0"
 sha2 = "0.11.1"
