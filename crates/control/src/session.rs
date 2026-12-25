@@ -357,6 +357,31 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             }
             Done::Now(json!({}))
         }
+        Call::AppendSubtitles(call::AppendSubtitlesParam {
+            id,
+            subtitles,
+            delivery,
+        }) => {
+            let task = handle.append_subtitles(
+                TaskId(id),
+                solen_app::AppendSubtitles {
+                    subtitles,
+                    delivery: delivery.into(),
+                },
+            );
+            let lang = effective_language(handle);
+            Done::Later(Box::pin(async move {
+                let outcome = task
+                    .await
+                    .map_err(|_| Fault::internal("补字幕任务意外终止"))??;
+                Ok(json!({
+                    "subtitleFiles": outcome.subtitle_files,
+                    "cues": outcome.cues,
+                    "discardedCues": outcome.discarded_cues,
+                    "task": wire::task(&outcome.task, lang),
+                }))
+            }))
+        }
         Call::Act(call::Act { id, action }) => act(handle, TaskId(id), action)?,
         Call::SetHeaders(call::SetHeaders { id, headers }) => {
             let id = TaskId(id);
@@ -415,8 +440,9 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             Done::Now(json!({}))
         }
         Call::SetTaskSchedule(call::SetTaskSchedule { id, start_at }) => {
+            let lang = effective_language(handle);
             let task = handle.set_task_schedule(TaskId(id), start_at)?;
-            Done::Now(json!({ "task": wire::task(&task) }))
+            Done::Now(json!({ "task": wire::task(&task, lang) }))
         }
         Call::ScheduleStatus => {
             let effective = handle.effective_limits()?;
@@ -447,17 +473,21 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 wire::torrent_files(&files)
             })
         }
-        Call::SetTorrentFiles(call::SetTorrentFiles { id, wanted }) => later(
-            handle.set_torrent_files(TaskId(id), wanted),
-            move |task| json!({ "task": wire::task(&task) }),
-        ),
+        Call::SetTorrentFiles(call::SetTorrentFiles { id, wanted }) => {
+            let lang = effective_language(handle);
+            later(
+                handle.set_torrent_files(TaskId(id), wanted),
+                move |task| json!({ "task": wire::task(&task, lang) }),
+            )
+        }
         Call::SetTorrentOptions(call::SetTorrentOptions {
             id,
             sequential,
             prioritize_first_last,
         }) => {
+            let lang = effective_language(handle);
             let task = handle.set_torrent_options(TaskId(id), sequential, prioritize_first_last)?;
-            Done::Now(json!({ "task": wire::task(&task) }))
+            Done::Now(json!({ "task": wire::task(&task, lang) }))
         }
         Call::StreamUrl(call::StreamUrl { id, file_index }) => {
             let target = handle.stream_url(TaskId(id), file_index)?;
@@ -1346,26 +1376,56 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         call::Answer::Hls {
             variant,
             audio,
+            audios,
             subtitle,
+            subtitles,
             subtitle_delivery,
             output,
             audio_only,
+            clip_start_ms,
+            clip_end_ms,
             folder,
             ..
-        } => Answer::Hls {
-            preference: tracks(handle, id, variant, audio, subtitle)?,
-            output: output.into(),
-            subtitles: subtitle_delivery.into(),
-            audio_only,
-            folder: place(
-                folder,
-                Some(if audio_only {
-                    solen_app::Category::Audio
-                } else {
-                    solen_app::Category::Video
-                }),
-            )?,
-        },
+        } => {
+            if audio.is_some() && audios.is_some() {
+                return Err(Fault::invalid_params("audio 与 audios 不能同时指定"));
+            }
+            if subtitle.is_some() && subtitles.is_some() {
+                return Err(Fault::invalid_params("subtitle 与 subtitles 不能同时指定"));
+            }
+            let clip = match (clip_start_ms, clip_end_ms) {
+                (None, None) => None,
+                (Some(start), end) => {
+                    Some(solen_app::ClipRange::from_millis(start, end).map_err(Fault::from)?)
+                }
+                (None, Some(end)) => {
+                    Some(solen_app::ClipRange::from_millis(0, Some(end)).map_err(Fault::from)?)
+                }
+            };
+            let audio_list = audios.or_else(|| audio.map(|idx| vec![idx]));
+            let sub_list = subtitles.or_else(|| subtitle.map(|idx| vec![idx]));
+            Answer::Hls {
+                preference: tracks_multi(
+                    handle,
+                    id,
+                    variant,
+                    audio_list.as_deref(),
+                    sub_list.as_deref(),
+                )?,
+                output: output.into(),
+                subtitles: subtitle_delivery.into(),
+                audio_only,
+                clip,
+                folder: place(
+                    folder,
+                    Some(if audio_only {
+                        solen_app::Category::Audio
+                    } else {
+                        solen_app::Category::Video
+                    }),
+                )?,
+            }
+        }
         call::Answer::Web {
             choice,
             container,
@@ -1433,23 +1493,23 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
     })
 }
 
-fn tracks(
+fn tracks_multi(
     handle: &Handle,
     id: TaskId,
     variant: Option<usize>,
-    audio: Option<usize>,
-    subtitle: Option<usize>,
+    audios: Option<&[usize]>,
+    subtitles: Option<&[usize]>,
 ) -> Result<Tracks, Fault> {
     let probe: Box<Probe> = match handle.stage(id)? {
         Some(Stage::Asking(Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)))) => {
             probe
         }
-        _ if variant.is_none() && audio.is_none() && subtitle.is_none() => {
+        _ if variant.is_none() && audios.is_none() && subtitles.is_none() => {
             return Ok(Tracks::default());
         }
         _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
     };
-    solen_app::track_preference_with_subtitle(&probe, variant, audio, subtitle)
+    solen_app::track_preference_multi(&probe, variant, audios, subtitles)
         .map_err(Fault::invalid_params)
 }
 

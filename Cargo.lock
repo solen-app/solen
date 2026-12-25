@@ -3543,9 +3543,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-core"
-version = "0.3.4"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a651f308c11197f9bb69fd211fc82395a2eb35a81c54260b067c94bd833427bb"
+checksum = "c6ccb2bbebda6258496f43b33d158ee119af8456c4343953ff8762c22969a3dd"
 dependencies = [
  "aes 0.9.3",
  "cbc 0.2.1",
@@ -3572,9 +3572,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-dash"
-version = "0.3.4"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c06f4d2b4abea770f6c4f266cdc9453023c564799cc57f6b7fb59e33b89307ec"
+checksum = "83e0b6f5660703d8cd148afdbf213ea67d79128259c3b8d935966c1741459665"
 dependencies = [
  "hs-m3u8-hls",
  "roxmltree 0.21.2",
@@ -3598,9 +3598,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-hls"
-version = "0.3.4"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c74384dce82b09daff4fca98ef380bb825e1278aa67ee173a246ac71d6c30895"
+checksum = "d076f08bdea68ada76c940f415a3a477ed05b6005dcfbd16acc5d14b7b7c4e63"
 dependencies = [
  "thiserror 2.0.21",
  "url",
@@ -3608,9 +3608,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-remux"
-version = "0.3.4"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28753ea40c9d43098bc7f2912267d84b8e07d3d01726b76598e61e42de23ba89"
+checksum = "6fe403201948981c9ac35c27028c2e3d82e33dd0ba516347b32da10e574e1a79"
 dependencies = [
  "hs-m3u8-ffmpeg-sys",
  "hs-m3u8-subtitle",
@@ -3621,9 +3621,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-subtitle"
-version = "0.3.4"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f151925c00b621cce014b41d89795f4eae9453a3651f49f8805a056e8977923"
+checksum = "dc9bd232be154d9b6bb83e4ec2274ddfd20c195f554f4d2ab77f271fcba833b6"
 dependencies = [
  "roxmltree 0.21.2",
  "thiserror 2.0.21",
@@ -3631,9 +3631,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-sysproxy"
-version = "0.3.4"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24d170096eac55866185d3bed5d625c817a28e5424ab3aa07f44e1980b34c5c7"
+checksum = "8f33f2e8939459d397d9aa06575812bb7bb04aec123d12a4eb9f211fded5abca"
 dependencies = [
  "system-configuration 0.7.0",
  "windows-registry 0.6.1",

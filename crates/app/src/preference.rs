@@ -49,6 +49,28 @@ enum StoredRendition {
     #[default]
     None,
     Default,
+    All,
+    Muxed(usize),
+    Language(String),
+    Languages(Vec<String>),
+    #[serde(rename = "first_language")]
+    FirstLanguage(Vec<String>),
+    Stable {
+        id: String,
+        occurrence: usize,
+    },
+    Attributes {
+        group: String,
+        name: Option<String>,
+        language: Option<String>,
+        occurrence: usize,
+    },
+    Many(Vec<StoredRenditionChoice>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+enum StoredRenditionChoice {
     Language(String),
     Stable {
         id: String,
@@ -114,14 +136,14 @@ impl StoredPreference {
         !self.subtitles.is_none()
     }
 
-    /// 显式选中的音频语言（若偏好携带语言标签）。
-    pub(crate) fn audio_language(&self) -> Option<String> {
-        self.audio.language()
+    /// 显式选中的全部音频语言标签（按选择顺序）。
+    pub(crate) fn audio_languages(&self) -> Vec<String> {
+        self.audio.languages()
     }
 
-    /// 显式选中的字幕语言（若偏好携带语言标签）。
-    pub(crate) fn subtitle_language(&self) -> Option<String> {
-        self.subtitles.language()
+    /// 显式选中的全部字幕语言标签（按选择顺序）。
+    pub(crate) fn subtitle_languages(&self) -> Vec<String> {
+        self.subtitles.languages()
     }
 
     /// 用于批量去重轨道比对的稳定变体标识键：单层播放列表或最高画质为 `"best"`，多变体主播放列表为 `StoredVariant` 的稳定 JSON。
@@ -164,14 +186,91 @@ impl StoredPreference {
     }
 }
 
-impl StoredRendition {
+impl StoredRenditionChoice {
     fn language(&self) -> Option<String> {
         match self {
-            StoredRendition::Language(lang) => Some(lang.clone()),
-            StoredRendition::Attributes { language, .. } => language.clone(),
-            StoredRendition::None | StoredRendition::Default | StoredRendition::Stable { .. } => {
-                None
+            StoredRenditionChoice::Language(lang) => Some(lang.clone()),
+            StoredRenditionChoice::Attributes { language, .. } => language.clone(),
+            StoredRenditionChoice::Stable { .. } => None,
+        }
+    }
+
+    fn try_from_choice(choice: &RenditionChoice) -> Result<Self, Error> {
+        Ok(match choice {
+            RenditionChoice::Language(language) => {
+                if language.contains(['\n', '\r']) {
+                    return Err(Error::InvalidInput("语言标签不能包含换行符".to_owned()));
+                }
+                StoredRenditionChoice::Language(language.clone())
             }
+            RenditionChoice::Index(_) => {
+                return Err(Error::InvalidInput(
+                    "无法按序号保存音轨或字幕，列表顺序可能变化".to_owned(),
+                ));
+            }
+            RenditionChoice::Matching(RenditionKey::Stable { id, occurrence }) => {
+                StoredRenditionChoice::Stable {
+                    id: id.clone(),
+                    occurrence: *occurrence,
+                }
+            }
+            RenditionChoice::Matching(RenditionKey::Attributes {
+                group,
+                name,
+                language,
+                occurrence,
+            }) => StoredRenditionChoice::Attributes {
+                group: group.clone(),
+                name: name.clone(),
+                language: language.clone(),
+                occurrence: *occurrence,
+            },
+        })
+    }
+
+    fn to_rendition_choice(&self) -> RenditionChoice {
+        match self {
+            StoredRenditionChoice::Language(language) => {
+                RenditionChoice::Language(language.clone())
+            }
+            StoredRenditionChoice::Stable { id, occurrence } => {
+                RenditionChoice::Matching(RenditionKey::Stable {
+                    id: id.clone(),
+                    occurrence: *occurrence,
+                })
+            }
+            StoredRenditionChoice::Attributes {
+                group,
+                name,
+                language,
+                occurrence,
+            } => RenditionChoice::Matching(RenditionKey::Attributes {
+                group: group.clone(),
+                name: name.clone(),
+                language: language.clone(),
+                occurrence: *occurrence,
+            }),
+        }
+    }
+}
+
+impl StoredRendition {
+    fn languages(&self) -> Vec<String> {
+        match self {
+            StoredRendition::Language(lang) => vec![lang.clone()],
+            StoredRendition::Languages(langs) | StoredRendition::FirstLanguage(langs) => {
+                langs.clone()
+            }
+            StoredRendition::Attributes { language, .. } => language.clone().into_iter().collect(),
+            StoredRendition::Many(items) => items
+                .iter()
+                .filter_map(StoredRenditionChoice::language)
+                .collect(),
+            StoredRendition::None
+            | StoredRendition::Default
+            | StoredRendition::All
+            | StoredRendition::Muxed(_)
+            | StoredRendition::Stable { .. } => Vec::new(),
         }
     }
 
@@ -184,40 +283,66 @@ impl TryFrom<&Renditions> for StoredRendition {
     type Error = Error;
 
     fn try_from(selection: &Renditions) -> Result<Self, Error> {
-        let choices = match selection {
-            Renditions::None => return Ok(Self::None),
-            Renditions::Default => return Ok(Self::Default),
-            Renditions::These(choices) => choices,
-            _ => return Err(Error::InvalidInput("请先选定音轨或字幕".to_owned())),
-        };
-        let [choice] = choices.as_slice() else {
-            return Err(Error::InvalidInput("指定音轨或字幕时须各选一条".to_owned()));
-        };
-        Ok(match choice {
-            RenditionChoice::Language(language) => StoredRendition::Language(language.clone()),
-            RenditionChoice::Index(_) => {
-                return Err(Error::InvalidInput(
-                    "无法按序号保存音轨或字幕，列表顺序可能变化".to_owned(),
-                ));
+        match selection {
+            Renditions::None => Ok(Self::None),
+            Renditions::Default => Ok(Self::Default),
+            Renditions::All => Ok(Self::All),
+            Renditions::Muxed(index) => Ok(Self::Muxed(*index)),
+            Renditions::Languages(languages) => {
+                if languages.is_empty() {
+                    return Err(Error::InvalidInput(
+                        "按语言选择轨道时至少需要一项语言".to_owned(),
+                    ));
+                }
+                if languages.iter().any(|l| l.contains(['\n', '\r'])) {
+                    return Err(Error::InvalidInput("语言标签不能包含换行符".to_owned()));
+                }
+                Ok(Self::Languages(languages.clone()))
             }
-            RenditionChoice::Matching(RenditionKey::Stable { id, occurrence }) => {
-                StoredRendition::Stable {
-                    id: id.clone(),
-                    occurrence: *occurrence,
+            Renditions::FirstLanguage(languages) => {
+                if languages.is_empty() {
+                    return Err(Error::InvalidInput(
+                        "按优先语言选择轨道时至少需要一项语言".to_owned(),
+                    ));
+                }
+                if languages.iter().any(|l| l.contains(['\n', '\r'])) {
+                    return Err(Error::InvalidInput("语言标签不能包含换行符".to_owned()));
+                }
+                Ok(Self::FirstLanguage(languages.clone()))
+            }
+            Renditions::These(choices) => {
+                if choices.is_empty() {
+                    return Err(Error::InvalidInput(
+                        "指定音轨或字幕时至少需要选一项".to_owned(),
+                    ));
+                }
+                let converted: Vec<StoredRenditionChoice> = choices
+                    .iter()
+                    .map(StoredRenditionChoice::try_from_choice)
+                    .collect::<Result<_, _>>()?;
+                if converted.len() == 1 {
+                    Ok(match converted.into_iter().next().expect("长度为 1") {
+                        StoredRenditionChoice::Language(lang) => StoredRendition::Language(lang),
+                        StoredRenditionChoice::Stable { id, occurrence } => {
+                            StoredRendition::Stable { id, occurrence }
+                        }
+                        StoredRenditionChoice::Attributes {
+                            group,
+                            name,
+                            language,
+                            occurrence,
+                        } => StoredRendition::Attributes {
+                            group,
+                            name,
+                            language,
+                            occurrence,
+                        },
+                    })
+                } else {
+                    Ok(StoredRendition::Many(converted))
                 }
             }
-            RenditionChoice::Matching(RenditionKey::Attributes {
-                group,
-                name,
-                language,
-                occurrence,
-            }) => StoredRendition::Attributes {
-                group: group.clone(),
-                name: name.clone(),
-                language: language.clone(),
-                occurrence: *occurrence,
-            },
-        })
+        }
     }
 }
 
@@ -258,29 +383,40 @@ impl From<&StoredPreference> for Preference {
 
 impl From<&StoredRendition> for Renditions {
     fn from(stored: &StoredRendition) -> Self {
-        let choice = match stored {
-            StoredRendition::None => return Self::None,
-            StoredRendition::Default => return Self::Default,
-            StoredRendition::Language(language) => RenditionChoice::Language(language.clone()),
+        match stored {
+            StoredRendition::None => Self::None,
+            StoredRendition::Default => Self::Default,
+            StoredRendition::All => Self::All,
+            StoredRendition::Muxed(index) => Self::Muxed(*index),
+            StoredRendition::Language(language) => {
+                Self::These(vec![RenditionChoice::Language(language.clone())])
+            }
+            StoredRendition::Languages(languages) => Self::Languages(languages.clone()),
+            StoredRendition::FirstLanguage(languages) => Self::FirstLanguage(languages.clone()),
             StoredRendition::Stable { id, occurrence } => {
-                RenditionChoice::Matching(RenditionKey::Stable {
+                Self::These(vec![RenditionChoice::Matching(RenditionKey::Stable {
                     id: id.clone(),
                     occurrence: *occurrence,
-                })
+                })])
             }
             StoredRendition::Attributes {
                 group,
                 name,
                 language,
                 occurrence,
-            } => RenditionChoice::Matching(RenditionKey::Attributes {
+            } => Self::These(vec![RenditionChoice::Matching(RenditionKey::Attributes {
                 group: group.clone(),
                 name: name.clone(),
                 language: language.clone(),
                 occurrence: *occurrence,
-            }),
-        };
-        Self::These(vec![choice])
+            })]),
+            StoredRendition::Many(items) => Self::These(
+                items
+                    .iter()
+                    .map(StoredRenditionChoice::to_rendition_choice)
+                    .collect(),
+            ),
+        }
     }
 }
 
@@ -319,8 +455,25 @@ pub fn track_preference_with_subtitle(
     audio: Option<usize>,
     subtitle: Option<usize>,
 ) -> Result<Preference, &'static str> {
+    let audios = audio.map(|idx| vec![idx]);
+    let subtitles = subtitle.map(|idx| vec![idx]);
+    track_preference_multi(probe, variant, audios.as_deref(), subtitles.as_deref())
+}
+
+/// 将本次探测的变体、多音轨与多字幕序号转换成可续传的身份。
+/// - `audios` 为 `None` 时沿用所选变体的默认音轨；为 `Some(&[])` 时表示不要音轨（`Renditions::None`）；
+/// - `subtitles` 为 `None` 或 `Some(&[])` 时表示不要字幕（`Renditions::None`）；
+/// - 指定多个音轨或字幕时严格校验每项属于所选变体组、无重复且字幕受支持，返回 `Renditions::These`。
+pub fn track_preference_multi(
+    probe: &Probe,
+    variant: Option<usize>,
+    audios: Option<&[usize]>,
+    subtitles: Option<&[usize]>,
+) -> Result<Preference, &'static str> {
     let Some(master) = &probe.master else {
-        return if variant.is_none() && audio.is_none() && subtitle.is_none() {
+        let no_audio = audios.is_none_or(<[usize]>::is_empty);
+        let no_subs = subtitles.is_none_or(<[usize]>::is_empty);
+        return if variant.is_none() && no_audio && no_subs {
             Ok(Preference::default())
         } else {
             Err("此来源没有可选轨道")
@@ -333,26 +486,54 @@ pub fn track_preference_with_subtitle(
         &master.selected.variant
     };
     preference.variant = selected.choice();
-    if let Some(index) = audio {
-        let info = master.audio.get(index).ok_or("音轨序号超出范围")?;
-        if selected.audio_group.as_ref() != Some(&info.group) {
-            return Err("该画质不包含所选音轨");
+    match audios {
+        Some([]) => {
+            preference.audio = Renditions::None;
         }
-        preference.audio = Renditions::These(vec![info.choice()]);
-    } else if selected.index == master.selected.variant.index
-        && let Some(default_audio) = master.selected.audio.first()
-    {
-        preference.audio = Renditions::These(vec![default_audio.choice()]);
+        Some(indices) => {
+            let mut seen = Vec::with_capacity(indices.len());
+            let mut choices = Vec::with_capacity(indices.len());
+            for &index in indices {
+                if seen.contains(&index) {
+                    return Err("不能重复选择同一条音轨");
+                }
+                seen.push(index);
+                let info = master.audio.get(index).ok_or("音轨序号超出范围")?;
+                if selected.audio_group.as_ref() != Some(&info.group) {
+                    return Err("该画质不包含所选音轨");
+                }
+                choices.push(info.choice());
+            }
+            preference.audio = Renditions::These(choices);
+        }
+        None => {
+            if selected.index == master.selected.variant.index && !master.selected.audio.is_empty()
+            {
+                preference.audio =
+                    Renditions::These(master.selected.audio.iter().map(|a| a.choice()).collect());
+            }
+        }
     }
-    if let Some(index) = subtitle {
-        let info = master.subtitles.get(index).ok_or("字幕序号超出范围")?;
-        if selected.subtitle_group.as_ref() != Some(&info.group) {
-            return Err("该画质不包含所选字幕");
+    if let Some(indices) = subtitles
+        && !indices.is_empty()
+    {
+        let mut seen = Vec::with_capacity(indices.len());
+        let mut choices = Vec::with_capacity(indices.len());
+        for &index in indices {
+            if seen.contains(&index) {
+                return Err("不能重复选择同一条字幕");
+            }
+            seen.push(index);
+            let info = master.subtitles.get(index).ok_or("字幕序号超出范围")?;
+            if selected.subtitle_group.as_ref() != Some(&info.group) {
+                return Err("该画质不包含所选字幕");
+            }
+            if !matches!(info.support, hs_m3u8_core::SubtitleSupport::Supported) {
+                return Err("所选字幕格式当前不支持");
+            }
+            choices.push(info.choice());
         }
-        if !matches!(info.support, hs_m3u8_core::SubtitleSupport::Supported) {
-            return Err("所选字幕格式当前不支持");
-        }
-        preference.subtitles = Renditions::These(vec![info.choice()]);
+        preference.subtitles = Renditions::These(choices);
     }
     Ok(preference)
 }
@@ -458,6 +639,8 @@ mod tests {
     #[test]
     fn track_preference_locks_selected_variant_even_when_variant_omitted() {
         let make_variant = |index: usize, id: &str, group: &str| VariantInfo {
+            name: None,
+            roles: Vec::new(),
             index,
             bandwidth: Some(4_000_000),
             resolution: Some(Resolution {
@@ -478,6 +661,8 @@ mod tests {
         let v0 = make_variant(0, "av1", "g_av1");
         let v1 = make_variant(1, "avc", "g_avc");
         let a0 = hs_m3u8_core::AudioInfo {
+            codecs: Vec::new(),
+            roles: Vec::new(),
             index: 0,
             group: "g_av1".to_owned(),
             name: Some("EN".to_owned()),
@@ -493,6 +678,8 @@ mod tests {
             },
         };
         let a1 = hs_m3u8_core::AudioInfo {
+            codecs: Vec::new(),
+            roles: Vec::new(),
             index: 1,
             group: "g_avc".to_owned(),
             name: Some("JA".to_owned()),
@@ -511,6 +698,7 @@ mod tests {
             live: false,
             tracks: Vec::new(),
             master: Some(MasterInfo {
+                periods: Vec::new(),
                 variants: vec![v0, v1.clone()],
                 audio: vec![a0, a1.clone()],
                 subtitles: Vec::new(),
@@ -521,6 +709,7 @@ mod tests {
                     subtitles: Vec::new(),
                     skipped_subtitles: Vec::new(),
                 },
+                embedded_audio: Vec::new(),
             }),
         };
         let pref = track_preference(&probe, None, Some(1)).unwrap();
@@ -529,5 +718,118 @@ mod tests {
         let default_pref = track_preference(&probe, None, None).unwrap();
         assert_eq!(default_pref.variant, v1.choice());
         assert_eq!(default_pref.audio, Renditions::These(vec![a1.choice()]));
+    }
+
+    #[test]
+    fn multi_audio_and_subtitle_stored_preference_roundtrip_and_selection() {
+        let make_audio = |index: usize, id: &str, lang: &str| hs_m3u8_core::AudioInfo {
+            codecs: vec!["mp4a.40.2".to_owned()],
+            roles: Vec::new(),
+            index,
+            group: "aud".to_owned(),
+            name: Some(lang.to_owned()),
+            language: Some(lang.to_owned()),
+            default: index == 0,
+            channels: Some("2".to_owned()),
+            bandwidth: Some(128_000),
+            alternate: false,
+            separate: true,
+            key: RenditionKey::Stable {
+                id: id.to_owned(),
+                occurrence: 0,
+            },
+        };
+        let make_sub = |index: usize, id: &str, lang: &str| hs_m3u8_core::SubtitleInfo {
+            index,
+            group: "sub".to_owned(),
+            name: Some(lang.to_owned()),
+            language: Some(lang.to_owned()),
+            codecs: Vec::new(),
+            roles: Vec::new(),
+            bandwidth: None,
+            default: index == 0,
+            autoselect: true,
+            forced: false,
+            support: hs_m3u8_core::SubtitleSupport::Supported,
+            key: RenditionKey::Stable {
+                id: id.to_owned(),
+                occurrence: 0,
+            },
+        };
+        let v0 = VariantInfo {
+            name: None,
+            roles: Vec::new(),
+            index: 0,
+            bandwidth: Some(2_000_000),
+            resolution: Some(Resolution {
+                width: 1280,
+                height: 720,
+            }),
+            codecs: vec!["avc1.64001f".to_owned()],
+            frame_rate: Some(25),
+            video_range: None,
+            audio_group: Some("aud".to_owned()),
+            subtitle_group: Some("sub".to_owned()),
+            key: VariantKey::Stable {
+                id: "v0".to_owned(),
+                audio_group: Some("aud".to_owned()),
+                occurrence: 0,
+            },
+        };
+        let a0 = make_audio(0, "a0", "zh");
+        let a1 = make_audio(1, "a1", "en");
+        let s0 = make_sub(0, "s0", "zh");
+        let s1 = make_sub(1, "s1", "en");
+        let probe = Probe {
+            live: false,
+            tracks: Vec::new(),
+            master: Some(MasterInfo {
+                periods: Vec::new(),
+                variants: vec![v0.clone()],
+                audio: vec![a0.clone(), a1.clone()],
+                subtitles: vec![s0.clone(), s1.clone()],
+                selected: hs_m3u8_core::Selected {
+                    variant: v0.clone(),
+                    muxed_audio: false,
+                    audio: vec![a0.clone()],
+                    subtitles: Vec::new(),
+                    skipped_subtitles: Vec::new(),
+                },
+                embedded_audio: Vec::new(),
+            }),
+        };
+
+        let multi = track_preference_multi(&probe, Some(0), Some(&[0, 1]), Some(&[0, 1])).unwrap();
+        assert_eq!(
+            multi.audio,
+            Renditions::These(vec![a0.choice(), a1.choice()])
+        );
+        assert_eq!(
+            multi.subtitles,
+            Renditions::These(vec![s0.choice(), s1.choice()])
+        );
+        // 重复下标应拒绝
+        assert!(track_preference_multi(&probe, Some(0), Some(&[0, 0]), None).is_err());
+        assert!(track_preference_multi(&probe, Some(0), None, Some(&[1, 1])).is_err());
+
+        // 各类新增 Renditions 变体往返 JSON 序列化/反序列化一致
+        for pref in [
+            multi,
+            Preference {
+                variant: VariantChoice::Best,
+                audio: Renditions::All,
+                subtitles: Renditions::Languages(vec!["zh".to_owned(), "en".to_owned()]),
+            },
+            Preference {
+                variant: VariantChoice::Best,
+                audio: Renditions::Muxed(1),
+                subtitles: Renditions::FirstLanguage(vec!["zh-Hans".to_owned(), "en".to_owned()]),
+            },
+        ] {
+            let stored = StoredPreference::try_from(&pref).unwrap();
+            let json = serde_json::to_string(&stored).unwrap();
+            let decoded: StoredPreference = serde_json::from_str(&json).unwrap();
+            assert_eq!(Preference::from(&decoded), pref);
+        }
     }
 }

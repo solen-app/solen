@@ -62,6 +62,7 @@ pub(super) async fn run_post_download(
                 "POST 请求体超过上限（{} MiB）",
                 MAX_POST_BODY_BYTES / (1024 * 1024)
             ),
+            detail: None,
         });
     }
 
@@ -77,7 +78,7 @@ pub(super) async fn run_post_download(
             return Err(Failure {
                 kind: FailureKind::Other,
                 message: "已取消".to_owned(),
-            });
+             detail: None, });
         }
         res = req.send() => res.map_err(|error| Failure {
             kind: if error.is_timeout() || error.is_connect() {
@@ -86,7 +87,7 @@ pub(super) async fn run_post_download(
                 FailureKind::Other
             },
             message: format!("POST 请求失败：{error}"),
-        })?,
+         detail: None, })?,
     };
 
     let status = response.status();
@@ -97,12 +98,14 @@ pub(super) async fn run_post_download(
                 "服务器返回重定向 HTTP {}（显式 POST 下载不自动跟随重定向）",
                 status.as_u16()
             ),
+            detail: None,
         });
     }
     if !status.is_success() {
         return Err(Failure {
             kind: FailureKind::Status(status.as_u16()),
             message: format!("服务器返回 HTTP {}", status.as_u16()),
+            detail: None,
         });
     }
 
@@ -118,6 +121,7 @@ pub(super) async fn run_post_download(
         return Err(Failure {
             kind: FailureKind::SourceChanged,
             message: "服务器返回了网页（HTML）而非可下载文件，已拒绝写入".to_owned(),
+            detail: None,
         });
     }
 
@@ -133,6 +137,7 @@ pub(super) async fn run_post_download(
         pick_unique_path(&folder, &safe_name).map_err(|error| Failure {
             kind: FailureKind::Disk,
             message: format!("无法准备保存路径：{error}"),
+            detail: None,
         })?;
 
     let part_path = folder.join(format!(".solen-post-{}-{safe_name}.part", task_id.0));
@@ -144,6 +149,7 @@ pub(super) async fn run_post_download(
         .map_err(|error| Failure {
             kind: FailureKind::Disk,
             message: format!("无法创建临时文件：{error}"),
+            detail: None,
         })?;
 
     let task_limit = SpeedLimit::new(*task_limit_rx.borrow_and_update());
@@ -159,7 +165,7 @@ pub(super) async fn run_post_download(
                     return Err(Failure {
                         kind: FailureKind::Other,
                         message: "已取消".to_owned(),
-                    });
+                     detail: None, });
                 }
                 changed = task_limit_rx.changed(), if limit_open => {
                     if changed.is_ok() {
@@ -174,6 +180,7 @@ pub(super) async fn run_post_download(
             let Some(bytes) = next_chunk.map_err(|error| Failure {
                 kind: FailureKind::Network,
                 message: format!("读取 POST 响应流失败：{error}"),
+                detail: None,
             })?
             else {
                 break;
@@ -186,6 +193,7 @@ pub(super) async fn run_post_download(
             file.write_all(&bytes).await.map_err(|error| Failure {
                 kind: FailureKind::Disk,
                 message: format!("写入文件失败：{error}"),
+                detail: None,
             })?;
             downloaded = downloaded.saturating_add(n);
             if last_emit.elapsed() >= Duration::from_millis(100) {
@@ -207,6 +215,7 @@ pub(super) async fn run_post_download(
         file.flush().await.map_err(|error| Failure {
             kind: FailureKind::Disk,
             message: format!("刷新文件缓冲失败：{error}"),
+            detail: None,
         })?;
         Ok(())
     }
@@ -224,6 +233,7 @@ pub(super) async fn run_post_download(
         return Err(Failure {
             kind: FailureKind::Disk,
             message: format!("保存成品文件失败：{error}"),
+            detail: None,
         });
     }
 
@@ -266,6 +276,7 @@ fn build_client(proxy: &Proxy) -> Result<reqwest::Client, Failure> {
             let p = reqwest::Proxy::all(url.as_str()).map_err(|error| Failure {
                 kind: FailureKind::Network,
                 message: format!("代理配置无效：{error}"),
+                detail: None,
             })?;
             builder = builder.proxy(p);
         }
@@ -273,6 +284,7 @@ fn build_client(proxy: &Proxy) -> Result<reqwest::Client, Failure> {
     builder.build().map_err(|error| Failure {
         kind: FailureKind::Network,
         message: format!("无法初始化 HTTP 客户端：{error}"),
+        detail: None,
     })
 }
 

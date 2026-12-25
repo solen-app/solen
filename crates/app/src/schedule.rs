@@ -451,6 +451,7 @@ mod tests {
                 live: true,
                 audio_only: false,
                 subtitles: crate::SubtitleDelivery::Embed,
+                clip: None,
             })
         } else {
             Kind::File(FileSpec {
@@ -574,6 +575,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Network,
                 message: "timeout".to_owned(),
+                detail: None,
             }),
             false,
             None,

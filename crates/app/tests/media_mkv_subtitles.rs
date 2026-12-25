@@ -209,6 +209,7 @@ fn hls_mkv_with_srt_subtitle_persists_media_summary_and_deletes_with_files() {
                 subtitles: SubtitleDelivery::Both,
                 audio_only: false,
                 folder: out.clone(),
+                clip: None,
             },
         )
         .unwrap();
@@ -354,6 +355,7 @@ fn local_hls_reports_unknown_tracks_honestly_and_deletes_managed_dir() {
                 subtitles: SubtitleDelivery::Embed,
                 audio_only: false,
                 folder: out.clone(),
+                clip: None,
             },
         )
         .unwrap();

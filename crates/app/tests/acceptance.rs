@@ -466,6 +466,7 @@ fn an_hls_stream_downloads_and_plays() {
         subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: rig.out(),
+        clip: None,
     };
     rig.service.choose(id, answer).unwrap();
     assert_eq!(rig.ended(id, |_| false), Status::Done);

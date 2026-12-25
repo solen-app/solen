@@ -91,6 +91,7 @@ impl Shared {
             return Err(Stop::Failed(Failure {
                 kind: failure.kind,
                 message: format!("{}；这里没有内置网页，无法在网页中登录", failure.message),
+                detail: None,
             }));
         };
         let order = self.queue_for_page(flow)?;

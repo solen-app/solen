@@ -19,6 +19,7 @@ pub enum Call {
     Get(Id),
     Paste(Paste),
     Choose(Choose),
+    AppendSubtitles(AppendSubtitlesParam),
     Act(Act),
     SetHeaders(SetHeaders),
     SetProxy(SetProxy),
@@ -107,6 +108,7 @@ impl Call {
             "tasks.get" => Call::Get(read(params)?),
             "tasks.paste" => Call::Paste(read(params)?),
             "tasks.choose" => Call::Choose(read(params)?),
+            "tasks.appendSubtitles" => Call::AppendSubtitles(read(params)?),
             "tasks.act" => Call::Act(read(params)?),
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
             "tasks.setProxy" => Call::SetProxy(read(params)?),
@@ -248,6 +250,19 @@ pub struct Paste {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppendSubtitlesParam {
+    pub id: i64,
+    pub subtitles: Vec<usize>,
+    #[serde(default = "default_sidecar_srt")]
+    pub delivery: SubtitleDeliveryParam,
+}
+
+fn default_sidecar_srt() -> SubtitleDeliveryParam {
+    SubtitleDeliveryParam::Srt
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choose {
     pub id: i64,
@@ -261,10 +276,14 @@ pub enum Answer {
     Hls {
         /// 可选项里变体的 `index`；不写时为按偏好选中的那一档
         variant: Option<usize>,
-        /// 可选项里音轨的 `index`；不写时为默认的
+        /// 可选项里单条音轨的 `index`；不写时为默认的（与 `audios` 互斥）
         audio: Option<usize>,
-        /// 可选项里字幕轨的 `index`；不写时不下载字幕
+        /// 可选项里多条音轨的 `index` 列表（空列表表示不要音轨；与 `audio` 互斥）
+        audios: Option<Vec<usize>>,
+        /// 可选项里单条字幕轨的 `index`；不写时不下载字幕（与 `subtitles` 互斥）
         subtitle: Option<usize>,
+        /// 可选项里多条字幕轨的 `index` 列表（与 `subtitle` 互斥）
+        subtitles: Option<Vec<usize>>,
         /// 字幕输出方式：`embed`（内封，默认）、`srt`（外挂 `.srt`）或 `both`（内封 + 外挂 `.srt`）
         #[serde(default, rename = "subtitleDelivery")]
         subtitle_delivery: SubtitleDeliveryParam,
@@ -273,6 +292,12 @@ pub enum Answer {
         /// 只要音频（原音轨无损提取为 `.m4a` 或 `.mka`）；不能与 `hls` / `both` 同用
         #[serde(default, rename = "audioOnly")]
         audio_only: bool,
+        /// 点播时间段裁切起点（毫秒，从播放列表开头算起）
+        #[serde(default, rename = "clipStartMs")]
+        clip_start_ms: Option<u64>,
+        /// 点播时间段裁切终点（毫秒，不含终点；不写时裁至结尾）
+        #[serde(default, rename = "clipEndMs")]
+        clip_end_ms: Option<u64>,
         folder: Option<PathBuf>,
         name: Option<String>,
     },

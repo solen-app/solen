@@ -258,12 +258,12 @@ pub(super) enum RedownloadDuplicate {
     ForceAsk,
 }
 
-/// 重新下载新建任务时继承原任务的文件名/标题、输出形态与纯音频偏好。
+/// 重新下载新建任务时继承原任务的文件名/标题、输出形态、裁切区间与纯音频偏好。
 #[derive(Debug, Clone)]
 pub(super) struct RedownloadPreset {
     pub custom_name: String,
     pub chunk_size: Option<NonZeroU64>,
-    pub hls_mode: Option<(OutputKind, bool)>,
+    pub hls_mode: Option<(OutputKind, bool, Option<crate::ClipRange>)>,
     pub web_mode: Option<(bool, Container)>,
     pub duplicate: RedownloadDuplicate,
 }
@@ -292,7 +292,7 @@ impl RedownloadPreset {
             Kind::Hls(hls) => RedownloadPreset {
                 chunk_size: None,
                 custom_name: task.spec.title.clone(),
-                hls_mode: Some((output_kind_of(&hls.output), hls.audio_only)),
+                hls_mode: Some((output_kind_of(&hls.output), hls.audio_only, hls.clip)),
                 web_mode: None,
                 duplicate,
             },
@@ -1715,7 +1715,7 @@ impl Shared {
                     });
                 } else if !offered(&probe, &pref) {
                     reasons.push(MismatchItem::TrackMissing);
-                } else {
+                } else if hls_spec.clip.is_none() {
                     let expected_segments = expected_hls_segments(&probe, hls_spec.audio_only);
                     if let Some(prev_total) = task.total
                         && expected_segments != prev_total
@@ -1725,7 +1725,25 @@ impl Shared {
                 }
             }
             Err(CoreError::Select(_)) => {
-                reasons.push(MismatchItem::TrackMissing);
+                // 新核心在单层媒体清单遇 `VariantChoice::Matching` 时直接报 `Select`；
+                // 用默认偏好复查一次，优先准确识别「直播/点播类型不符」而非笼统报缺轨。
+                let mut fallback = source.clone();
+                fallback.preference = Preference::default();
+                let fallback_probe = flow
+                    .cancel
+                    .run_until_cancelled(self.engine.probe(&fallback))
+                    .await
+                    .ok_or(CoreError::Cancelled)?;
+                if let Ok(probe) = fallback_probe
+                    && probe.live != hls_spec.live
+                {
+                    reasons.push(MismatchItem::LiveMismatch {
+                        expected_live: hls_spec.live,
+                        actual_live: probe.live,
+                    });
+                } else {
+                    reasons.push(MismatchItem::TrackMissing);
+                }
             }
             Err(CoreError::Playlist { .. } | CoreError::Mpd { .. }) => {
                 if self.is_playlist_url_html_page(&source, &flow.cancel).await {
@@ -1754,6 +1772,7 @@ impl Shared {
                 &work_dir,
                 &source,
                 hls_spec.audio_only,
+                hls_spec.clip,
                 verify_target,
                 &flow.cancel,
             )
@@ -1895,6 +1914,7 @@ impl Shared {
             part_dir,
             src,
             audio_only,
+            None,
             verify_target,
             cancel,
         )
@@ -2462,6 +2482,7 @@ impl Shared {
                     other => Failure {
                         kind: FailureKind::Other,
                         message: other.to_string(),
+                        detail: None,
                     },
                 };
                 let ending = Ending::of(Status::Failed(failure));
@@ -2683,7 +2704,8 @@ impl Shared {
                 if probe.live != hls_spec.live || !offered(&probe, &pref) {
                     return None;
                 }
-                if let Some(prev_total) = task.total
+                if hls_spec.clip.is_none()
+                    && let Some(prev_total) = task.total
                     && expected_hls_segments(&probe, hls_spec.audio_only) != prev_total
                 {
                     return None;

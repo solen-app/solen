@@ -621,9 +621,9 @@ impl Tasks {
                 }
                 self.ended(id, status, result, total, problems, cx);
             }
-            Event::MediaWarning { id, text } => {
+            Event::MediaWarning { id, warning } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.signal(Level::Warn, Message::Raw(text));
+                    row.signal(Level::Warn, Message::MediaWarning(warning));
                 }
             }
             Event::TotalUnsaved { id, error } => {
@@ -906,6 +906,12 @@ impl Tasks {
         let was_queued = row.task.status == Status::Queued;
         let had_renamed_from = row.task.renamed_from.is_some();
         let had_checksums = !row.task.checksums.is_empty();
+        let prev_sidecars = row
+            .task
+            .result
+            .as_ref()
+            .and_then(|r| r.media.as_deref())
+            .map(|m| m.sidecar_files.clone());
         let name = row.file_name.clone();
         if task.status == Status::Running && !running {
             row.start_run(task.write_only, Instant::now());
@@ -950,6 +956,14 @@ impl Tasks {
         }
         let now_state = state(&row.task.status);
         let now_queued = row.task.status == Status::Queued;
+        let sidecars_changed = row.task.status == Status::Done
+            && row
+                .task
+                .result
+                .as_ref()
+                .and_then(|r| r.media.as_deref())
+                .map(|m| &m.sidecar_files)
+                != prev_sidecars.as_ref();
         let auto_started = !ever_waited
             && !in_batch
             && matches!(row.task.status, Status::Running | Status::Queued);
@@ -969,6 +983,9 @@ impl Tasks {
             }
         }
         if now_state == was {
+            if sidecars_changed {
+                self.check_output(id, None, cx);
+            }
             return;
         }
         if let Some(row) = self.row_mut(id) {
@@ -1757,7 +1774,7 @@ fn ended_signal(
             },
         ),
         Status::Paused => (Level::Info, Message::Paused),
-        Status::Failed(failure) => (Level::Error, Message::Raw(failure.message.clone())),
+        Status::Failed(failure) => (Level::Error, Message::Failed(failure.clone())),
         Status::Waiting(_) => (Level::Info, Message::Waiting),
         Status::Preparing | Status::Queued | Status::Running | Status::DiscardUnfinished => {
             unreachable!(

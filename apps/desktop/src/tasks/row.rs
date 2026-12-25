@@ -48,6 +48,8 @@ pub struct Present {
     pub open_risky: bool,
     /// 在文件管理器里显示哪个：主要输出，它不在时为本地 HLS 目录；都不在时为 None
     pub shown: Option<PathBuf>,
+    /// 至少存在一个仍留在磁盘上的关联外挂字幕文件（用于即使主视频被移走时仍可清理受管外挂字幕）
+    pub has_sidecars: bool,
     /// 原位置不可用的原因或本次定位的说明。
     pub issue: Option<String>,
 }
@@ -169,7 +171,7 @@ impl Row {
                 &mut signals,
                 None,
                 Level::Error,
-                signals::Message::Raw(failure.message.clone()),
+                signals::Message::Failed(failure.clone()),
             );
         }
         if let Some(original) = &task.renamed_from {
@@ -704,6 +706,7 @@ pub mod sample {
                     subtitles: solen_app::SubtitleDelivery::default(),
                     live,
                     audio_only: false,
+                    clip: None,
                 }),
             },
             status,

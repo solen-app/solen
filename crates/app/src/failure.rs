@@ -7,15 +7,53 @@ use hs_m3u8_core::{
 };
 use solen_plugin::{ConnectionFault, CookieReason, PluginError};
 
-/// 任务以失败结束：种类与说明。
+pub use crate::failure_detail::{ConnectionKind, FailureDetail, HttpFailureDetail};
+
+/// 任务以失败结束：种类、默认说明与可选结构化三语详情。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub kind: FailureKind,
-    /// 给用户看的说明（核心错误的文字）
+    /// 给用户看与诊断日志用的默认说明
     pub message: String,
+    /// 强类型结构化失败详情（支持简/繁/英三语无损动态渲染；旧版本历史记录为 `None`）
+    pub detail: Option<Box<FailureDetail>>,
 }
 
 impl Failure {
+    /// 仅凭失败种类与文本构造（`detail` 为 `None`）。
+    pub fn new(kind: FailureKind, message: impl Into<String>) -> Failure {
+        Failure {
+            kind,
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    /// 附带结构化详情构造，按简体中文生成兼容 `message` 文本。
+    pub fn with_detail(kind: FailureKind, detail: FailureDetail) -> Failure {
+        let message = crate::redact::redact_text(&detail.text(crate::Language::Hans));
+        Failure {
+            kind,
+            message,
+            detail: Some(Box::new(detail)),
+        }
+    }
+
+    /// 按生效界面语言渲染任务失败摘要，消除底层硬编码简体中文透传。
+    pub fn text(&self, lang: crate::Language) -> String {
+        if let Some(detail) = &self.detail {
+            return crate::redact::redact_text(&detail.text(lang));
+        }
+        if lang == crate::Language::Hans {
+            return self.message.clone();
+        }
+        // 历史库（v38 及之前）无结构化详情时，对非简体语言尽量避免输出空或明显错语种的兜底句
+        if self.message.trim().is_empty() {
+            return self.kind.fallback_text(lang).to_owned();
+        }
+        self.message.clone()
+    }
+
     /// 核心报的错误；若内嵌了插件回调错误，按插件错误归类。
     pub fn of(error: &CoreError) -> Failure {
         Self::classify(error, |_| FailureKind::Mp4Unsupported)
@@ -30,25 +68,40 @@ impl Failure {
         if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
             return Failure::of_plugin(plugin);
         }
+        let detail = FailureDetail::from_core(error);
         Failure {
             kind: FailureKind::classify(error, merge),
-            message: error.to_string(),
+            message: crate::redact::redact_text(&error.to_string()),
+            detail: Some(Box::new(detail)),
         }
     }
 
     /// Cookie 错误的细类随任务保存，浏览器名称等插件原文单独保留。
     pub(crate) fn of_plugin(error: &PluginError) -> Failure {
-        let message = match error {
+        match error {
             PluginError::Connection {
                 fault,
                 direct,
                 detail,
-            } => Connection::from(*fault).explain(*direct, detail),
-            _ => error.to_string(),
-        };
-        Failure {
-            kind: FailureKind::of_plugin(error),
-            message: crate::redact::redact_text(&message),
+            } => {
+                let conn = Connection::from(*fault);
+                let redacted_detail = crate::redact::redact_text(detail);
+                let message = conn.explain(*direct, &redacted_detail);
+                Failure {
+                    kind: FailureKind::of_plugin(error),
+                    message: crate::redact::redact_text(&message),
+                    detail: Some(Box::new(FailureDetail::Connection {
+                        kind: conn.into_detail_kind(),
+                        direct: *direct,
+                        detail: redacted_detail,
+                    })),
+                }
+            }
+            _ => Failure {
+                kind: FailureKind::of_plugin(error),
+                message: crate::redact::redact_text(&error.to_string()),
+                detail: None,
+            },
         }
     }
 
@@ -56,20 +109,30 @@ impl Failure {
     /// 没走代理；其余同 [`Failure::of`]。
     pub(crate) fn of_identify(error: &CoreError, direct: bool) -> Failure {
         let failure = Failure::of(error);
-        let fault = match error {
+        let (fault, raw_detail) = match error {
             CoreError::Http {
-                kind: HttpErrorKind::Connect(_) | HttpErrorKind::Timeout,
+                kind: HttpErrorKind::Connect(d),
                 ..
-            } => Connection::Unreachable,
+            } => (Connection::Unreachable, d.clone()),
             CoreError::Http {
-                kind: HttpErrorKind::Proxy(_),
+                kind: HttpErrorKind::Timeout,
                 ..
-            } => Connection::Proxy,
+            } => (Connection::Unreachable, "timeout".to_owned()),
+            CoreError::Http {
+                kind: HttpErrorKind::Proxy(d),
+                ..
+            } => (Connection::Proxy, d.clone()),
             _ => return failure,
         };
+        let redacted_detail = crate::redact::redact_text(&raw_detail);
         Failure {
             kind: failure.kind,
             message: fault.explain(direct, &failure.message),
+            detail: Some(Box::new(FailureDetail::Connection {
+                kind: fault.into_detail_kind(),
+                direct,
+                detail: redacted_detail,
+            })),
         }
     }
 }
@@ -96,28 +159,24 @@ impl From<ConnectionFault> for Connection {
 }
 
 impl Connection {
+    pub(crate) fn into_detail_kind(self) -> ConnectionKind {
+        match self {
+            Connection::Reset => ConnectionKind::Reset,
+            Connection::Unreachable => ConnectionKind::Unreachable,
+            Connection::Proxy => ConnectionKind::Proxy,
+        }
+    }
+
+    /// 按指定语言生成连接失败说明。
+    pub(crate) fn explain_for(self, direct: bool, detail: &str, lang: crate::Language) -> String {
+        crate::failure_detail::explain_connection(self.into_detail_kind(), direct, detail, lang)
+    }
+
     /// 给用户看的说明：`detail` 为底层的原文，`direct` 为这次没走代理。直连时被中断或连不上多为网站在本地网络被
     /// 拦截，写改用代理；经代理时多为这个出口连不上网站或被它拦截，写换节点。经 SOCKS 代理时，代理本身连不上与节点
     /// 连不上网站分不出；直连时的代理出错只能是网站或中间设备回的 407，照原文。
     pub(crate) fn explain(self, direct: bool, detail: &str) -> String {
-        match (self, direct) {
-            (Connection::Reset, true) => format!(
-                "直连时连接被中断，多为该网站在本地网络被拦截：请改用代理后重试（{detail}）"
-            ),
-            (Connection::Reset, false) => format!(
-                "经代理时连接被中断：代理的出口可能被该网站拦截，请更换节点或改为直连后重试（{detail}）"
-            ),
-            (Connection::Unreachable, true) => {
-                format!("直连无法连接，多为该网站在本地网络被拦截：请改用代理后重试（{detail}）")
-            }
-            (Connection::Unreachable, false) => format!(
-                "经代理无法连接：代理的节点可能无法访问该网站，请更换节点或改为直连后重试；代理不在本机时也可能是代理本身无法连接（{detail}）"
-            ),
-            (Connection::Proxy, true) => detail.to_owned(),
-            (Connection::Proxy, false) => format!(
-                "代理出错：请确认代理已启动、端口正确，需要认证的代理请在设置中填写用户名与密码；代理正常时多为它的节点无法访问该网站，请更换节点或改为直连后重试（{detail}）"
-            ),
-        }
+        self.explain_for(direct, detail, crate::Language::Hans)
     }
 }
 
@@ -490,8 +549,26 @@ impl FailureKind {
             | RemuxError::NoInputs
             | RemuxError::OutputIsInput { .. }
             | RemuxError::MissingStream { .. }
+            | RemuxError::AudioIndexOutOfRange { .. }
             | RemuxError::FileFormat { .. }
             | RemuxError::EmptyInput { .. } => FailureKind::Unrecoverable,
+        }
+    }
+
+    /// 当历史失败记录缺少结构化详情且原文为空时的三语兜底说明。
+    pub(crate) fn fallback_text(self, lang: crate::Language) -> &'static str {
+        match (self, lang) {
+            (FailureKind::Network, crate::Language::Hans) => "网络连接失败或传输中断",
+            (FailureKind::Network, crate::Language::Hant) => "網路連線失敗或傳輸中斷",
+            (FailureKind::Network, crate::Language::English) => {
+                "Network connection failed or interrupted"
+            }
+            (FailureKind::Disk, crate::Language::Hans) => "本地磁盘读写出错",
+            (FailureKind::Disk, crate::Language::Hant) => "本機磁碟讀寫出錯",
+            (FailureKind::Disk, crate::Language::English) => "Local disk I/O error",
+            (_, crate::Language::Hans) => "下载失败",
+            (_, crate::Language::Hant) => "下載失敗",
+            (_, crate::Language::English) => "Download failed",
         }
     }
 
@@ -881,10 +958,7 @@ mod tests {
 
     #[test]
     fn live_offline_state_classifies_offline_and_upcoming_without_false_positives() {
-        let gone = |msg: &str| Failure {
-            kind: FailureKind::WebGone,
-            message: msg.to_owned(),
-        };
+        let gone = |msg: &str| Failure::new(FailureKind::WebGone, msg);
         assert_eq!(
             live_offline_state(&gone(
                 "[tiktok:live] demo: The channel is not currently live"
@@ -910,11 +984,43 @@ mod tests {
             None
         );
         assert_eq!(
-            live_offline_state(&Failure {
-                kind: FailureKind::Network,
-                message: "The channel is not currently live".to_owned(),
-            }),
+            live_offline_state(&Failure::new(
+                FailureKind::Network,
+                "The channel is not currently live",
+            )),
             None
         );
+    }
+
+    #[test]
+    fn core_failures_render_consistently_across_all_three_languages() {
+        let not_found = Failure::of(&http(HttpErrorKind::Status(404)));
+        assert_eq!(
+            not_found.text(crate::Language::Hans),
+            "请求 https://a.example/x.m3u8 失败：HTTP 状态 404"
+        );
+        assert_eq!(
+            not_found.text(crate::Language::Hant),
+            "請求 https://a.example/x.m3u8 失敗：HTTP 狀態 404"
+        );
+        let en = not_found.text(crate::Language::English);
+        assert_eq!(en, "Request to https://a.example/x.m3u8 failed: HTTP 404");
+        assert!(en.is_ascii(), "英文错误摘要不得混入中文字符：{en}");
+
+        let clip_beyond = Failure::of(&CoreError::ClipBeyondEnd {
+            duration: std::time::Duration::from_secs(12),
+        });
+        assert!(
+            clip_beyond
+                .text(crate::Language::English)
+                .contains("12.0 s")
+        );
+        assert!(clip_beyond.text(crate::Language::Hant).contains("時長"));
+
+        let direct_conn =
+            Failure::of_identify(&http(HttpErrorKind::Connect("refused".to_owned())), true);
+        let en_conn = direct_conn.text(crate::Language::English);
+        assert!(en_conn.contains("proxy") && en_conn.contains("refused"));
+        assert!(en_conn.is_ascii(), "英文连接说明不得混入中文：{en_conn}");
     }
 }

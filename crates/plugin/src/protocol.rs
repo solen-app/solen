@@ -319,6 +319,10 @@ pub struct Format {
     pub headers: Vec<(String, String)>,
     /// 请求 `url` 时的 `Cookie` 头内容。
     pub cookie: Option<String>,
+    /// DASH 等分片流的可选原始清单 `http(s)://` 地址（向后兼容扩展字段；供新宿主由 Rust 引擎并发接管）。
+    pub manifest_url: Option<String>,
+    /// 对应 `manifest_url` 域名的独立 `Cookie` 头内容（与媒体分段域严格隔离，防跨站泄漏）。
+    pub manifest_cookie: Option<String>,
     /// 单次分段请求的最大字节数（`None` 表示不限）。
     pub chunk_size: Option<u64>,
     /// 最早可开始下载的时刻（Unix 秒）。
@@ -789,6 +793,10 @@ pub(crate) struct WireFormat {
     #[serde(default)]
     pub cookie: Option<String>,
     #[serde(default)]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub manifest_cookie: Option<String>,
+    #[serde(default)]
     pub chunk_size: Option<f64>,
     #[serde(default)]
     pub available_at: Option<f64>,
@@ -911,6 +919,8 @@ impl WireFormat {
                 .filter(|(name, _)| !name.eq_ignore_ascii_case("cookie"))
                 .collect(),
             cookie: self.cookie.filter(|cookie| !cookie.is_empty()),
+            manifest_url: sanitize_http_url(self.manifest_url),
+            manifest_cookie: self.manifest_cookie.filter(|cookie| !cookie.is_empty()),
             chunk_size: self.chunk_size.and_then(whole).filter(|size| *size > 0),
             available_at: self
                 .available_at
@@ -922,6 +932,25 @@ impl WireFormat {
             key_query: self.key_query.filter(|q| !q.is_empty()),
         }
     }
+}
+
+/// 仅放行严格合法的 `http://` 或 `https://` 清单地址，拒绝控制字符、反斜杠、userinfo 与非 HTTP 协议。
+fn sanitize_http_url(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let valid_http = matches!(parsed.scheme(), "http" | "https")
+        && parsed.has_host()
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+    valid_http.then(|| trimmed.to_owned())
 }
 
 /// 过滤来自插件的扩展名：只允许 1..=16 位 ASCII 字母与数字，且不在危险/内部扩展名黑名单中。

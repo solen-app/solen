@@ -208,12 +208,13 @@ impl Offer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// HLS / DASH（[`Offer::Quality`] 与认出播放列表的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
-    /// 下标）、输出种类、字幕输出方式、是否只要音频与保存目录
+    /// 下标）、输出种类、字幕输出方式、是否只要音频、可选点播裁切区间与保存目录
     Hls {
         preference: Preference,
         output: OutputKind,
         subtitles: crate::SubtitleDelivery,
         audio_only: bool,
+        clip: Option<crate::ClipRange>,
         folder: PathBuf,
     },
     /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标、可选封装容器覆盖与保存目录
@@ -498,6 +499,7 @@ impl Stop {
         Stop::Failed(Failure {
             kind,
             message: message.into(),
+            detail: None,
         })
     }
 
@@ -541,6 +543,7 @@ fn not_media() -> Failure {
     Failure {
         kind: FailureKind::Malformed,
         message: "地址返回的是网页，不是视频流或文件".to_owned(),
+        detail: None,
     }
 }
 
@@ -704,7 +707,7 @@ pub(super) fn default_preference(probe: &Probe) -> Preference {
     }
 }
 
-/// 只接受本次探测提供的画质、所属音轨与单条支持的字幕轨。未指定画质时按探测的默认画质核对音频组与字幕组。
+/// 只接受本次探测提供的画质、所属多音轨（含 `alternate` 与 TS 内声明式多音轨）与多条受支持字幕轨。未指定画质时按探测的默认画质核对音频组与字幕组。
 pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
     let variant = if preference.variant == VariantChoice::Best {
         probe.master.as_ref().map(|master| &master.selected.variant)
@@ -720,64 +723,90 @@ pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
         Some(variant)
     };
     let audio_ok = match &preference.audio {
-        Renditions::Default | Renditions::None => true,
+        Renditions::Default | Renditions::None | Renditions::All | Renditions::Muxed(_) => true,
+        Renditions::Languages(langs) | Renditions::FirstLanguage(langs) => {
+            !langs.is_empty() && !langs.iter().any(|l| l.contains(['\n', '\r']))
+        }
         Renditions::These(choices) => {
-            let [choice] = choices.as_slice() else {
+            if choices.is_empty() {
                 return false;
-            };
+            }
             let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
                 // 混合音轨没有可核对的语言或轨道标识。
                 return false;
             };
-            probe
-                .master
-                .iter()
-                .flat_map(|master| &master.audio)
-                .any(|audio| {
-                    &audio.group == group
-                        && match choice {
-                            RenditionChoice::Language(language) => {
-                                !audio.alternate
-                                    && audio
-                                        .language
-                                        .as_ref()
-                                        .is_some_and(|found| found.eq_ignore_ascii_case(language))
+            let mut matched_indices = Vec::with_capacity(choices.len());
+            choices.iter().all(|choice| {
+                let found = probe
+                    .master
+                    .iter()
+                    .flat_map(|master| &master.audio)
+                    .find(|audio| {
+                        &audio.group == group
+                            && match choice {
+                                RenditionChoice::Language(language) => {
+                                    !audio.alternate
+                                        && audio.language.as_ref().is_some_and(|found| {
+                                            found.eq_ignore_ascii_case(language)
+                                        })
+                                }
+                                _ => audio.choice() == *choice,
                             }
-                            _ => audio.choice() == *choice,
-                        }
-                })
+                    });
+                let Some(found) = found else {
+                    return false;
+                };
+                if matched_indices.contains(&found.index) {
+                    return false;
+                }
+                matched_indices.push(found.index);
+                true
+            })
         }
-        _ => false,
     };
     if !audio_ok {
         return false;
     }
     match &preference.subtitles {
-        Renditions::None | Renditions::Default => true,
+        Renditions::None | Renditions::Default | Renditions::All => true,
+        Renditions::Muxed(_) => false,
+        Renditions::Languages(langs) | Renditions::FirstLanguage(langs) => {
+            !langs.is_empty() && !langs.iter().any(|l| l.contains(['\n', '\r']))
+        }
         Renditions::These(choices) => {
-            let [choice] = choices.as_slice() else {
+            if choices.is_empty() {
                 return false;
-            };
+            }
             let Some(group) = variant.and_then(|v| v.subtitle_group.as_ref()) else {
                 return false;
             };
-            probe
-                .master
-                .iter()
-                .flat_map(|master| &master.subtitles)
-                .any(|sub| {
-                    &sub.group == group
-                        && matches!(sub.support, hs_m3u8_core::SubtitleSupport::Supported)
-                        && match choice {
-                            RenditionChoice::Language(language) => sub
-                                .language
-                                .as_ref()
-                                .is_some_and(|found| found.eq_ignore_ascii_case(language)),
-                            _ => sub.choice() == *choice,
-                        }
-                })
+            let mut matched_indices = Vec::with_capacity(choices.len());
+            choices.iter().all(|choice| {
+                let found = probe
+                    .master
+                    .iter()
+                    .flat_map(|master| &master.subtitles)
+                    .find(|sub| {
+                        &sub.group == group
+                            && matches!(sub.support, hs_m3u8_core::SubtitleSupport::Supported)
+                            && match choice {
+                                RenditionChoice::Language(language) => sub
+                                    .language
+                                    .as_ref()
+                                    .is_some_and(|found| found.eq_ignore_ascii_case(language)),
+                                _ => sub.choice() == *choice,
+                            }
+                    });
+                let Some(found) = found else {
+                    return false;
+                };
+                if matched_indices.contains(&found.index) {
+                    return false;
+                }
+                matched_indices.push(found.index);
+                true
+            })
         }
-        _ => false,
     }
 }
 
@@ -818,6 +847,7 @@ struct HlsDraftMode {
     output: OutputKind,
     subtitles: crate::SubtitleDelivery,
     audio_only: bool,
+    clip: Option<crate::ClipRange>,
 }
 
 /// 把还没定下的任务 `task` 定下为 HLS 任务的草稿：地址、请求头照 `origin`（网页里找到的流；任务照网页的标题取名），
@@ -851,6 +881,7 @@ fn hls_draft(
             subtitles: mode.subtitles,
             live: probe.live,
             audio_only: mode.audio_only,
+            clip: mode.clip,
         },
     }
 }
@@ -905,6 +936,7 @@ fn hls_next_with_rule(
                 output: OutputKind::Mp4,
                 subtitles: crate::SubtitleDelivery::default(),
                 audio_only: rule.audio_only,
+                clip: None,
             },
             folder,
             origin.as_ref(),
@@ -931,6 +963,7 @@ fn hls_next_with_rule(
                 output: OutputKind::Mp4,
                 subtitles: crate::SubtitleDelivery::default(),
                 audio_only: false,
+                clip: None,
             },
             folder,
             origin.as_ref(),
@@ -1111,9 +1144,13 @@ fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
         draft.custom_name = Some(preset.custom_name);
     }
     if let (
-        Some((preset_out, preset_ao)),
+        Some((preset_out, preset_ao, preset_clip)),
         DraftKind::Hls {
-            output, audio_only, ..
+            output,
+            audio_only,
+            live,
+            clip,
+            ..
         },
     ) = (preset.hls_mode, &mut draft.kind)
     {
@@ -1126,6 +1163,9 @@ fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
             };
         } else if !*audio_only {
             *output = preset_out;
+        }
+        if !*live && clip.is_none() {
+            *clip = preset_clip;
         }
     }
     if let (Some((_, want_container)), DraftKind::Web(web)) = (preset.web_mode, &mut draft.kind)
@@ -1467,6 +1507,7 @@ impl Shared {
                         kind: crate::FailureKind::Unrecoverable,
                         message: "显式 POST 下载已取消（不自动重放，如需重试请重新提交）"
                             .to_owned(),
+                        detail: None,
                     }),
                     None,
                     None,
@@ -2417,7 +2458,7 @@ impl Shared {
         if rule.is_none()
             && !settings.confirm_before_start
             && !multiple_audio(&probe)
-            && let Some((preset_output, preset_audio_only)) =
+            && let Some((preset_output, preset_audio_only, preset_clip)) =
                 self.redownload_preset(task.id).and_then(|p| p.hls_mode)
         {
             let several = probe
@@ -2454,6 +2495,7 @@ impl Shared {
                         output: out_kind,
                         subtitles: crate::SubtitleDelivery::default(),
                         audio_only: preset_audio_only,
+                        clip: if probe.live { None } else { preset_clip },
                     },
                     folder,
                     origin.as_ref(),
@@ -3479,6 +3521,7 @@ impl Shared {
                     "没有可下载的格式：{}",
                     no_choice_reason(&resolved.media, resolved.freshness.as_ref())
                 ),
+                detail: None,
             };
             return self
                 .in_page(flow, &task, folder, settings, failure, false)
@@ -3828,6 +3871,7 @@ impl Shared {
             let failure = Failure {
                 kind: FailureKind::Unsupported,
                 message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                detail: None,
             };
             return self
                 .in_page(flow, task, folder, settings, failure, false)
@@ -3872,6 +3916,7 @@ impl Shared {
                 let failure = Failure {
                     kind: FailureKind::Unsupported,
                     message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                    detail: None,
                 };
                 return self
                     .in_page(flow, task, folder, settings, failure, false)
@@ -4165,10 +4210,19 @@ impl Shared {
                     output,
                     subtitles,
                     audio_only,
+                    clip,
                     folder,
                 },
             ) => {
                 absolute(&folder)?;
+                if let Some(range) = clip {
+                    if probe.live {
+                        return Err(Error::InvalidInput("直播流不支持时间段裁切".to_owned()));
+                    }
+                    if range.is_empty() {
+                        return Err(Error::InvalidInput("裁切终点必须晚于起点".to_owned()));
+                    }
+                }
                 if !offered(probe, &preference) {
                     return Err(Error::InvalidInput(
                         "选的变体、音轨或字幕不在可选项里".to_owned(),
@@ -4198,6 +4252,7 @@ impl Shared {
                         output,
                         subtitles,
                         audio_only,
+                        clip,
                     },
                     folder,
                     origin,
@@ -4549,6 +4604,8 @@ mod live_tests {
             dynamic_range: None,
             headers: Vec::new(),
             cookie: None,
+            manifest_url: None,
+            manifest_cookie: None,
             chunk_size: None,
             available_at: None,
             download: DownloadBy::Auto,
@@ -4629,6 +4686,8 @@ mod live_tests {
     #[test]
     fn default_preference_uses_best_for_single_variant_master() {
         let variant = |index: usize, bandwidth: u64| VariantInfo {
+            name: None,
+            roles: Vec::new(),
             index,
             bandwidth: Some(bandwidth),
             resolution: None,
@@ -4650,6 +4709,7 @@ mod live_tests {
             live: true,
             tracks: Vec::new(),
             master: Some(MasterInfo {
+                periods: Vec::new(),
                 variants: vec![single_v.clone()],
                 audio: Vec::new(),
                 subtitles: Vec::new(),
@@ -4660,6 +4720,7 @@ mod live_tests {
                     subtitles: Vec::new(),
                     skipped_subtitles: Vec::new(),
                 },
+                embedded_audio: Vec::new(),
             }),
         };
         assert_eq!(
@@ -4673,6 +4734,7 @@ mod live_tests {
             live: true,
             tracks: Vec::new(),
             master: Some(MasterInfo {
+                periods: Vec::new(),
                 variants: vec![v0, v1.clone()],
                 audio: Vec::new(),
                 subtitles: Vec::new(),
@@ -4683,6 +4745,7 @@ mod live_tests {
                     subtitles: Vec::new(),
                     skipped_subtitles: Vec::new(),
                 },
+                embedded_audio: Vec::new(),
             }),
         };
         assert_eq!(

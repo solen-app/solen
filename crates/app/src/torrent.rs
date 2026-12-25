@@ -1769,6 +1769,7 @@ pub(crate) async fn run(
         outcome: Outcome::Failed(Failure {
             kind: FailureKind::Other,
             message: error.to_string(),
+            detail: None,
         }),
         resume: None,
         seeder: None,
@@ -1781,6 +1782,7 @@ pub(crate) async fn run(
                 outcome: Outcome::Failed(Failure {
                     kind: FailureKind::Unrecoverable,
                     message: Error::Corrupt(format!("种子的编号：{error}")).to_string(),
+                    detail: None,
                 }),
                 resume: None,
                 seeder: None,
@@ -2166,7 +2168,7 @@ async fn drive(
                     return Outcome::Failed(Failure {
                         kind: FailureKind::Other,
                         message: owner.libtorrent("设置下载限速")(error).to_string(),
-                    });
+                     detail: None, });
                 }
             }
             routed = owner.next() => match routed {
@@ -2176,13 +2178,13 @@ async fn drive(
                         return Outcome::Failed(Failure {
                             kind: FailureKind::Disk,
                             message: format!("BT 下载读写文件出错：{}", alert.message),
-                        });
+                         detail: None, });
                     }
                     AlertKind::TorrentError => {
                         return Outcome::Failed(Failure {
                             kind: FailureKind::Other,
                             message: format!("BT 种子出错：{}", alert.message),
-                        });
+                         detail: None, });
                     }
                     AlertKind::TrackerError => trackers.latest = Some(alert.message),
                     AlertKind::FilePrio => {
@@ -2208,7 +2210,7 @@ async fn drive(
                     return Outcome::Failed(Failure {
                         kind: FailureKind::Other,
                         message: "BT 会话的事件丢了，这个任务的状态说不清；继续即可".to_owned(),
-                    });
+                     detail: None, });
                 }
             },
             trackers = public.ready() => {
@@ -2216,7 +2218,7 @@ async fn drive(
                     return Outcome::Failed(Failure {
                         kind: FailureKind::Other,
                         message: error.to_string(),
-                    });
+                     detail: None, });
                 }
             }
             _ = ticks.tick() => match owner.session().status(&owner.id) {
@@ -2255,7 +2257,7 @@ async fn drive(
                     return Outcome::Failed(Failure {
                         kind: FailureKind::Other,
                         message: owner.libtorrent("查状态")(error).to_string(),
-                    });
+                     detail: None, });
                 }
             },
         }
@@ -2278,6 +2280,7 @@ fn finished(owner: &Owner) -> Outcome {
         Err(error) => Outcome::Failed(Failure {
             kind: FailureKind::Other,
             message: owner.libtorrent("查状态")(error).to_string(),
+            detail: None,
         }),
     }
 }
@@ -2290,6 +2293,7 @@ async fn stop(owner: &mut Owner, removal: Removal) -> (Option<Resume>, Result<()
         problem.get_or_insert(Failure {
             kind: FailureKind::Other,
             message: format!("BT 任务停下时出错：{error}"),
+            detail: None,
         });
     }
     (resume, problem.map_or(Ok(()), Err))
@@ -2304,6 +2308,7 @@ async fn snapshot(owner: &mut Owner) -> (Option<Resume>, Option<Failure>) {
     let other = |error: Error| Failure {
         kind: FailureKind::Other,
         message: format!("BT 任务停下时出错：{error}"),
+        detail: None,
     };
     let checked = match owner.session().status(&owner.id) {
         Ok(status) => matches!(
@@ -2352,6 +2357,7 @@ async fn snapshot(owner: &mut Owner) -> (Option<Resume>, Option<Failure>) {
     let mut problem = write_error.map(|message| Failure {
         kind: FailureKind::Disk,
         message: format!("BT 下载写文件出错：{message}"),
+        detail: None,
     });
     let resume = match alert {
         Ok(alert) if alert.kind == AlertKind::ResumeData => Some(Resume {
