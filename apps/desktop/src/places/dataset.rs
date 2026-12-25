@@ -1716,8 +1716,11 @@ impl PlacesState {
                 let focused = idx == ds.focused_row;
                 let is_done = !entry.dir && done_names.contains(&entry.name);
                 let thumb_img = entry.thumb.as_deref().and_then(|url| {
-                    self.images
-                        .get_or_queue_for_plugin(Some(&ds.plugin_id), url)
+                    self.images.get_or_queue_for_plugin(
+                        Some(&ds.plugin_id),
+                        ds.account_id.as_deref(),
+                        url,
+                    )
                 });
 
                 let icon_cell: AnyElement = if entry.thumb.is_some() {
@@ -2253,8 +2256,11 @@ impl PlacesState {
                 let checked = view.checked_paths.contains(&entry.path);
                 let is_done = done_names.contains(&entry.name);
                 let thumb_img = entry.thumb.as_deref().and_then(|url| {
-                    self.images
-                        .get_or_queue_for_plugin(Some(&ds.plugin_id), url)
+                    self.images.get_or_queue_for_plugin(
+                        Some(&ds.plugin_id),
+                        ds.account_id.as_deref(),
+                        url,
+                    )
                 });
 
                 let entry_path_chk = entry.path.clone();
@@ -2585,8 +2591,12 @@ impl PlacesState {
         } = ctx;
         // 1. 可选头部卡片（CmdK 紧凑预览下采用紧凑卡片，位置舞台采用标准头部）
         if let Some(header) = &page.header {
-            let hdr_el =
-                self.render_generic_header(&ds.plugin_id, header, host == DatasetHost::CmdKPreview);
+            let hdr_el = self.render_generic_header(
+                &ds.plugin_id,
+                ds.account_id.as_deref(),
+                header,
+                host == DatasetHost::CmdKPreview,
+            );
             container = container.child(hdr_el);
         }
 
@@ -2925,13 +2935,14 @@ impl PlacesState {
     fn render_generic_header(
         &mut self,
         plugin_id: &str,
+        account_id: Option<&str>,
         header: &GenericHeader,
         compact: bool,
     ) -> Div {
         let art = header.image.as_ref().map(|img_spec| {
-            let decoded = self
-                .images
-                .get_or_queue_for_plugin(Some(plugin_id), &img_spec.url);
+            let decoded =
+                self.images
+                    .get_or_queue_for_plugin(Some(plugin_id), account_id, &img_spec.url);
             let (w, h, r) = match (img_spec.aspect, compact) {
                 (ImageAspect::Poster, true) => (46., 68., 8.),
                 (ImageAspect::Poster, false) => (72., 108., 10.),
@@ -3204,9 +3215,11 @@ impl PlacesState {
             };
 
             let leading_visual: AnyElement = if let Some(img_spec) = &item.image {
-                let decoded = self
-                    .images
-                    .get_or_queue_for_plugin(Some(&ds.plugin_id), &img_spec.url);
+                let decoded = self.images.get_or_queue_for_plugin(
+                    Some(&ds.plugin_id),
+                    ds.account_id.as_deref(),
+                    &img_spec.url,
+                );
                 let (w, h) = match img_spec.aspect {
                     ImageAspect::Wide => (60., 34.),
                     ImageAspect::Poster => (34., 50.),
@@ -3540,8 +3553,11 @@ impl PlacesState {
                 .as_ref()
                 .map_or(ImageAspect::Poster, |img| img.aspect);
             let decoded = item.image.as_ref().and_then(|img| {
-                self.images
-                    .get_or_queue_for_plugin(Some(&ds.plugin_id), &img.url)
+                self.images.get_or_queue_for_plugin(
+                    Some(&ds.plugin_id),
+                    ds.account_id.as_deref(),
+                    &img.url,
+                )
             });
             let (card_w, art_h) = match aspect {
                 ImageAspect::Poster => (142., 208.),
