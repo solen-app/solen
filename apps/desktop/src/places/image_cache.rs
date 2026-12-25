@@ -41,24 +41,23 @@ enum CachedSlot {
     Failed,
 }
 
-/// 受控契约图片的缓存与拉取键（`https://` 全局共享，`cache://` 按所属 `plugin_id` 严格隔离）。
+/// 受控契约图片的缓存与拉取键（`https://` 全局共享，`cache://` 按 `(plugin_id, account_id)` 隔离，`icon://manifest` 按 `plugin_id` 隔离）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImageFetchKey {
     pub plugin_id: Option<String>,
+    pub account_id: Option<String>,
     pub url: String,
 }
 
 impl ImageFetchKey {
-    pub fn new(plugin_id: Option<&str>, url: &str) -> Self {
-        let scoped_plugin = if url.starts_with(solen_app::plugin::PLUGIN_CACHE_IMAGE_PREFIX)
-            || url == solen_app::plugin::PLUGIN_MANIFEST_ICON_URI
-        {
-            plugin_id.map(str::to_owned)
-        } else {
-            None
-        };
+    pub fn new(plugin_id: Option<&str>, account_id: Option<&str>, url: &str) -> Self {
+        let is_cache = url.starts_with(solen_app::plugin::PLUGIN_CACHE_IMAGE_PREFIX);
+        let is_icon = url == solen_app::plugin::PLUGIN_MANIFEST_ICON_URI;
         Self {
-            plugin_id: scoped_plugin,
+            plugin_id: (is_cache || is_icon)
+                .then(|| plugin_id.map(str::to_owned))
+                .flatten(),
+            account_id: is_cache.then(|| account_id.map(str::to_owned)).flatten(),
             url: url.to_owned(),
         }
     }
@@ -77,16 +76,17 @@ pub struct ContractImageCache {
 impl ContractImageCache {
     /// 查询指定 HTTPS 图片；若尚未加载则登记到待拉取队列并返回 `None`。
     pub fn get_or_queue(&mut self, url: &str) -> Option<Arc<RenderImage>> {
-        self.get_or_queue_for_plugin(None, url)
+        self.get_or_queue_for_plugin(None, None, url)
     }
 
-    /// 查询指定契约图片（支持 `https://` 与所属插件沙箱内 `cache://` 相对路径）。
+    /// 查询指定契约图片（支持 `https://`、`icon://manifest` 与按账号隔离的插件沙箱 `cache://` 相对路径）。
     pub fn get_or_queue_for_plugin(
         &mut self,
         plugin_id: Option<&str>,
+        account_id: Option<&str>,
         url: &str,
     ) -> Option<Arc<RenderImage>> {
-        let key = ImageFetchKey::new(plugin_id, url);
+        let key = ImageFetchKey::new(plugin_id, account_id, url);
         match self.slots.get(&key) {
             Some(CachedSlot::Ready(image)) => Some(image.clone()),
             Some(CachedSlot::Loading | CachedSlot::Failed) => None,

@@ -446,17 +446,19 @@ impl Handle {
 
     /// 通过宿主受控代理加载契约图片：
     /// - `https://` 走无用户凭据、SSRF 防护的远端代理与内存/磁盘缓存；
-    /// - `cache://` 严格限定在指定 `plugin_id` 自身 `cache/` 沙箱目录内（防穿越与软链逃逸 + 光栅魔数校验）。
+    /// - `cache://` 严格限定在指定 `plugin_id`（及多账号隔离时的 `account_id`）自身 `cache/` 沙箱目录内；
+    /// - `icon://manifest` 读取已校验的插件清单光栅图标。
     pub fn fetch_contract_image(
         &self,
         plugin_id: Option<String>,
+        account_id: Option<String>,
         url: &str,
     ) -> JoinHandle<Result<ProxiedImage, Error>> {
         let shared = self.shared.clone();
         let url = url.to_owned();
         self.runtime().spawn(async move {
             shared
-                .fetch_contract_image(plugin_id.as_deref(), &url)
+                .fetch_contract_image(plugin_id.as_deref(), account_id.as_deref(), &url)
                 .await
         })
     }
@@ -1696,6 +1698,7 @@ impl Shared {
     pub(super) async fn fetch_contract_image(
         self: &Arc<Self>,
         plugin_id: Option<&str>,
+        account_id: Option<&str>,
         url: &str,
     ) -> Result<ProxiedImage, Error> {
         if url == solen_plugin::PLUGIN_MANIFEST_ICON_URI {
@@ -1718,10 +1721,23 @@ impl Shared {
             if self.plugins.runner(pid).is_none() {
                 return Err(Error::InvalidInput(format!("插件 {pid} 未启用或不存在")));
             }
-            let cache_dir = self.plugins.home().cache_dir(pid);
+            let base_cache = self.plugins.home().cache_dir(pid);
+            let (cache_dir, scope_key) = if let Some(aid) = account_id {
+                solen_plugin::validate_account_id(aid).map_err(Error::InvalidInput)?;
+                let acct_dir = base_cache
+                    .join("accounts")
+                    .join(solen_plugin::account_dir_key(aid));
+                if tokio::fs::try_exists(&acct_dir).await.unwrap_or(false) {
+                    (acct_dir, format!("{pid}\0{aid}"))
+                } else {
+                    (base_cache, pid.to_owned())
+                }
+            } else {
+                (base_cache, pid.to_owned())
+            };
             return self
                 .image_proxy
-                .fetch_plugin_cache(pid, &cache_dir, url)
+                .fetch_plugin_cache(&scope_key, &cache_dir, url)
                 .await;
         }
         let proxy = self.settings()?.proxy;

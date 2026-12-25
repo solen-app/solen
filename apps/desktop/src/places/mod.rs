@@ -4111,7 +4111,11 @@ impl PlacesState {
         let service = self.tasks.read(cx).service().clone();
         for key in batch {
             let key_clone = key.clone();
-            let handle = service.fetch_contract_image(key_clone.plugin_id.clone(), &key_clone.url);
+            let handle = service.fetch_contract_image(
+                key_clone.plugin_id.clone(),
+                key_clone.account_id.clone(),
+                &key_clone.url,
+            );
             cx.spawn_in(window, async move |this, cx| {
                 let fetched = handle.await;
                 let decoded = match fetched {

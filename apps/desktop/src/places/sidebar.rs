@@ -155,9 +155,9 @@ impl PlacesState {
         font_size: f32,
     ) -> AnyElement {
         if info.has_icon
-            && let Some(decoded) = self
-                .images
-                .get_or_queue_for_plugin(Some(&info.id), PLUGIN_MANIFEST_ICON_URI)
+            && let Some(decoded) =
+                self.images
+                    .get_or_queue_for_plugin(Some(&info.id), None, PLUGIN_MANIFEST_ICON_URI)
         {
             return div()
                 .w(px(box_size))
@@ -2546,8 +2546,11 @@ impl PlacesState {
                     let key = format!("entry:{active_fid}:{}", entry.path);
                     let active = rail.active_item_key.as_deref() == Some(key.as_str());
                     let avatar_img = entry.thumb.as_deref().and_then(|url| {
-                        self.images
-                            .get_or_queue_for_plugin(Some(&rail.plugin_id), url)
+                        self.images.get_or_queue_for_plugin(
+                            Some(&rail.plugin_id),
+                            rail.account_id.as_deref(),
+                            url,
+                        )
                     });
                     let fid_clone = active_fid.clone();
                     let entry_clone = entry.clone();
@@ -2618,8 +2621,11 @@ impl PlacesState {
                 let key = format!("root:{}", root.id);
                 let active = rail.active_item_key.as_deref() == Some(key.as_str());
                 let avatar_img = root.thumb.as_deref().and_then(|url| {
-                    self.images
-                        .get_or_queue_for_plugin(Some(&rail.plugin_id), url)
+                    self.images.get_or_queue_for_plugin(
+                        Some(&rail.plugin_id),
+                        rail.account_id.as_deref(),
+                        url,
+                    )
                 });
                 let root_clone = root.clone();
                 let kind_label = match root.kind {
