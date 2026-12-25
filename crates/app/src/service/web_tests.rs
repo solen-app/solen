@@ -919,6 +919,7 @@ fn a_failed_web_task_logs_in_through_a_page_and_resumes() {
     let login = Status::Failed(Failure {
         kind: FailureKind::WebLogin,
         message: "网站要求登录".to_owned(),
+        detail: None,
     });
     let shared = &service.handle.shared;
     shared
@@ -1065,6 +1066,7 @@ fn web_cookies_denied_task_can_switch_to_builtin_login_and_resume() {
     let denied = Status::Failed(Failure {
         kind: FailureKind::WebCookiesDenied,
         message: "系统拒绝访问 Chrome 数据目录".to_owned(),
+        detail: None,
     });
 
     // 1. 准备阶段（Pending）以 WebCookiesDenied 停下，改用内置网页登录并保留/合并 Cookie 后自动继续下载完成
@@ -2167,5 +2169,309 @@ if __name__ == "__main__":
     assert_eq!(&mp4[4..8], b"ftyp");
     assert_eq!(state.lock().unwrap().0, 2);
 
+    server.abort();
+}
+
+/// 网页非 DRM DASH 接管与异常 MPD 安全回退端到端测试：
+/// 1) 合法非 DRM DASH 清单（`download: "plugin"` + `manifest_url` + `manifest_cookie`）由宿主 Rust `hs-m3u8` 引擎高速并发接管，
+///    同源请求带 `manifest_cookie`，插件 `download` 回调计数严格为 0；
+/// 2) 当 DASH 清单含不支持的 DRM 声明时自动回退至插件 `download` 链路并安全落盘，绝不静默损坏输出。
+#[test]
+fn web_non_drm_dash_takeover_and_fallback_to_plugin() {
+    use axum::body::Body;
+    use axum::extract::Path as AxumPath;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::Response;
+    use axum::routing::get;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = test_dir("web-dash-takeover");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let plugins_root = dir.join("plugins");
+
+    let dash_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/dash_dual");
+    let sample_mp4 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/media/fmp4_a/video/init.mp4");
+    let sample_mp4_bytes = std::fs::read(&sample_mp4).unwrap();
+
+    let seen_manifest_cookies = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let mpd_hits = Arc::new(AtomicUsize::new(0));
+    let plugin_dl_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let seen_srv = seen_manifest_cookies.clone();
+    let mpd_hits_srv = mpd_hits.clone();
+    let dash_dir_srv = dash_dir.clone();
+    let plugin_dl_srv = plugin_dl_hits.clone();
+    let sample_srv = sample_mp4_bytes.clone();
+    let server = runtime.spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/dash/{name}",
+                get(
+                    move |AxumPath(name): AxumPath<String>, headers: HeaderMap| {
+                        let dash_dir = dash_dir_srv.clone();
+                        let seen = seen_srv.clone();
+                        let hits = mpd_hits_srv.clone();
+                        async move {
+                            if name == "drm.mpd" {
+                                let drm_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period id="0">
+    <AdaptationSet contentType="video">
+      <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>
+      <Representation id="0" mimeType="video/mp4" codecs="avc1.64000c" bandwidth="291274" width="320" height="180">
+        <SegmentTemplate timescale="12800" initialization="init-stream0.m4s" media="chunk-stream0-$Number%05d$.m4s" startNumber="1">
+          <SegmentTimeline><S t="0" d="25600" r="1"/></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+                                return Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/dash+xml")
+                                    .body(Body::from(drm_xml))
+                                    .unwrap();
+                            }
+                            if name == "test.mpd" {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let cookie = headers
+                                    .get(header::COOKIE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                seen.lock().unwrap().push(cookie);
+                            }
+                            let bytes = std::fs::read(dash_dir.join(&name)).unwrap();
+                            let ct = if name.ends_with(".mpd") {
+                                "application/dash+xml"
+                            } else {
+                                "video/iso.segment"
+                            };
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, ct)
+                                .body(Body::from(bytes))
+                                .unwrap()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/plugin-fallback/{fmt}",
+                get(move |AxumPath(fmt): AxumPath<String>| {
+                    let hits = plugin_dl_srv.clone();
+                    let sample = sample_srv.clone();
+                    async move {
+                        hits.lock().unwrap().push(fmt);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .body(Body::from(sample))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route("/watch/ok", get(|| async { "ok" }))
+            .route("/watch/drm", get(|| async { "drm" }));
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    lay_out(&plugins_root, &mut store);
+    let pkg = plugins_root
+        .join("installed")
+        .join(TEST_PLUGIN)
+        .join("v1/package");
+    let manifest = serde_json::json!({
+        "protocol": 1,
+        "id": TEST_PLUGIN,
+        "name": "DASH 测试插件",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve", "download"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["127.0.0.1"] }]
+    });
+    std::fs::write(pkg.join("plugin.json"), manifest.to_string()).unwrap();
+
+    let py = format!(
+        r#"import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin
+
+plugin = Plugin("html5", "1.0.0")
+BASE = {base:?}
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    url = req["url"]
+    if url.endswith("/watch/drm"):
+        return {{
+            "media": {{
+                "id": "dash-drm",
+                "title": "Dash DRM Fallback",
+                "source": "DashTest",
+                "formats": [{{
+                    "id": "0",
+                    "url": BASE + "/dash/drm.mpd",
+                    "manifest_url": BASE + "/dash/drm.mpd",
+                    "protocol": "dash",
+                    "download": "plugin",
+                    "ext": "mp4",
+                    "video": "avc1.64000c",
+                    "audio": "none",
+                    "width": 320,
+                    "height": 180,
+                    "bitrate": 291.0,
+                }}],
+            }}
+        }}
+    return {{
+        "media": {{
+            "id": "dash-ok",
+            "title": "Dash Own Takeover",
+            "source": "DashTest",
+            "formats": [
+                {{
+                    "id": "0",
+                    "url": BASE + "/dash/chunk-stream0-00001.m4s",
+                    "manifest_url": BASE + "/dash/test.mpd",
+                    "manifest_cookie": "dash_tok=secret123",
+                    "protocol": "dash",
+                    "download": "plugin",
+                    "ext": "mp4",
+                    "video": "avc1.64000c",
+                    "audio": "none",
+                    "width": 320,
+                    "height": 180,
+                    "bitrate": 291.0,
+                }},
+                {{
+                    "id": "1",
+                    "url": BASE + "/dash/chunk-stream1-00001.m4s",
+                    "manifest_url": BASE + "/dash/test.mpd",
+                    "manifest_cookie": "dash_tok=secret123",
+                    "protocol": "dash",
+                    "download": "plugin",
+                    "ext": "m4a",
+                    "video": "none",
+                    "audio": "mp4a.40.2",
+                    "bitrate": 96.0,
+                }},
+            ],
+        }}
+    }}
+
+@plugin.on("download")
+def download(ctx, req):
+    fmt_id = req["format"]["id"]
+    with urllib.request.urlopen(BASE + "/plugin-fallback/" + fmt_id, timeout=10) as resp:
+        data = resp.read()
+    dest = Path(req["dir"]) / req["name"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    return {{"bytes": len(data)}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+        base = base,
+    );
+    std::fs::write(pkg.join("main.py"), py).unwrap();
+
+    let (service, mut events) = open_with_events(
+        store,
+        plugin_config(
+            plugins_root,
+            Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+        ),
+    );
+    service.set_confirm_before_start(false).unwrap();
+
+    // 1. 非 DRM DASH：由宿主 Rust 引擎直接接管拉取 MPD 与分片，插件 download 零调用，同源带 manifest_cookie
+    let ok_task = runtime
+        .block_on(service.paste(&format!("{base}/watch/ok"), &out_dir, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let ok_status = match runtime.block_on(ended(&mut events, ok_task.id)) {
+        Status::Waiting(Ask::Quality) => {
+            service
+                .choose(
+                    ok_task.id,
+                    Answer::Web {
+                        choice: 0,
+                        container: None,
+                        folder: out_dir.clone(),
+                    },
+                )
+                .unwrap();
+            runtime.block_on(ended(&mut events, ok_task.id))
+        }
+        other => other,
+    };
+    assert_eq!(ok_status, Status::Done);
+    assert!(
+        mpd_hits.load(Ordering::SeqCst) >= 1,
+        "宿主引擎应直接拉取了 test.mpd"
+    );
+    assert!(
+        seen_manifest_cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_deref() == Some("dash_tok=secret123")),
+        "同源 manifest 请求应携带 manifest_cookie: {:?}",
+        seen_manifest_cookies.lock().unwrap()
+    );
+    assert!(
+        plugin_dl_hits.lock().unwrap().is_empty(),
+        "非 DRM DASH 由宿主成功接管时不应调用插件 download，实际: {:?}",
+        plugin_dl_hits.lock().unwrap()
+    );
+    let ok_mp4 = std::fs::read(out_dir.join("Dash Own Takeover.mp4")).unwrap();
+    assert_eq!(&ok_mp4[4..8], b"ftyp");
+
+    // 2. 含 DRM ContentProtection 的 MPD：宿主自动回退插件 download 并安全落盘
+    let drm_task = runtime
+        .block_on(service.paste(&format!("{base}/watch/drm"), &out_dir, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let drm_status = match runtime.block_on(ended(&mut events, drm_task.id)) {
+        Status::Waiting(Ask::Quality) => {
+            service
+                .choose(
+                    drm_task.id,
+                    Answer::Web {
+                        choice: 0,
+                        container: None,
+                        folder: out_dir.clone(),
+                    },
+                )
+                .unwrap();
+            runtime.block_on(ended(&mut events, drm_task.id))
+        }
+        other => other,
+    };
+    assert_eq!(drm_status, Status::Done);
+    assert_eq!(
+        plugin_dl_hits.lock().unwrap().as_slice(),
+        ["0"],
+        "DRM DASH 应自动回退插件 download"
+    );
+    let fallback_bytes = std::fs::read(out_dir.join("Dash DRM Fallback.mp4")).unwrap();
+    assert_eq!(fallback_bytes, sample_mp4_bytes);
+
+    service.close().unwrap();
     server.abort();
 }

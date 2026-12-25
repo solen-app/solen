@@ -1967,6 +1967,7 @@ mod tests {
                     subtitles: crate::SubtitleDelivery::default(),
                     live: false,
                     audio_only: false,
+                    clip: None,
                 }),
             },
             status: Status::Done,

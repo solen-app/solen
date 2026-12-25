@@ -270,6 +270,7 @@ impl Picks {
                     self.subtitle_delivery
                 },
                 audio_only: self.audio_only,
+                clip: None,
                 folder,
             },
             Offer::WebQuality(_) => Answer::Web {
@@ -308,6 +309,7 @@ impl Picks {
                     self.subtitle_delivery
                 },
                 audio_only: self.audio_only,
+                clip: None,
                 folder,
             },
             Offer::Streams(streams) if self.stream_usable_in(streams) => Answer::Tracks {

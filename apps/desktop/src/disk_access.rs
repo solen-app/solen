@@ -887,6 +887,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::WebCookiesDenied,
                 message: "denied".to_owned(),
+                detail: None,
             }),
             None,
         );
@@ -953,6 +954,7 @@ mod tests {
         r.task.status = Status::Failed(Failure {
             kind: FailureKind::WebCookiesDenied,
             message: "Chrome denied again".to_owned(),
+            detail: None,
         });
         r.web_progress = None;
         assert_eq!(

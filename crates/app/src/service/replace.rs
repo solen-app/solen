@@ -1725,7 +1725,25 @@ impl Shared {
                 }
             }
             Err(CoreError::Select(_)) => {
-                reasons.push(MismatchItem::TrackMissing);
+                // 新核心在单层媒体清单遇 `VariantChoice::Matching` 时直接报 `Select`；
+                // 用默认偏好复查一次，优先准确识别「直播/点播类型不符」而非笼统报缺轨。
+                let mut fallback = source.clone();
+                fallback.preference = Preference::default();
+                let fallback_probe = flow
+                    .cancel
+                    .run_until_cancelled(self.engine.probe(&fallback))
+                    .await
+                    .ok_or(CoreError::Cancelled)?;
+                if let Ok(probe) = fallback_probe
+                    && probe.live != hls_spec.live
+                {
+                    reasons.push(MismatchItem::LiveMismatch {
+                        expected_live: hls_spec.live,
+                        actual_live: probe.live,
+                    });
+                } else {
+                    reasons.push(MismatchItem::TrackMissing);
+                }
             }
             Err(CoreError::Playlist { .. } | CoreError::Mpd { .. }) => {
                 if self.is_playlist_url_html_page(&source, &flow.cancel).await {
@@ -2462,6 +2480,7 @@ impl Shared {
                     other => Failure {
                         kind: FailureKind::Other,
                         message: other.to_string(),
+                        detail: None,
                     },
                 };
                 let ending = Ending::of(Status::Failed(failure));

@@ -11,6 +11,61 @@ use crate::browser::BrowserKind;
 use crate::checksum::Checksums;
 use crate::preference::StoredPreference;
 
+/// 点播时间段裁切（从播放列表开头算起，`end` 不含终点；`None` 表示裁切至结尾）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipRange {
+    pub start: std::time::Duration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<std::time::Duration>,
+}
+
+impl ClipRange {
+    /// 按毫秒构造并校验时间段（终点须严格晚于起点）。
+    pub fn from_millis(start_ms: u64, end_ms: Option<u64>) -> Result<Self, crate::Error> {
+        let clip = Self {
+            start: std::time::Duration::from_millis(start_ms),
+            end: end_ms.map(std::time::Duration::from_millis),
+        };
+        if clip.is_empty() {
+            return Err(crate::Error::InvalidInput(
+                "裁切终点必须晚于起点".to_owned(),
+            ));
+        }
+        Ok(clip)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.end.is_some_and(|end| end <= self.start)
+    }
+
+    pub fn start_ms(self) -> u64 {
+        u64::try_from(self.start.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub fn end_ms(self) -> Option<u64> {
+        self.end
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+impl From<ClipRange> for hs_m3u8_core::Clip {
+    fn from(range: ClipRange) -> Self {
+        Self {
+            start: range.start,
+            end: range.end,
+        }
+    }
+}
+
+impl From<hs_m3u8_core::Clip> for ClipRange {
+    fn from(clip: hs_m3u8_core::Clip) -> Self {
+        Self {
+            start: clip.start,
+            end: clip.end,
+        }
+    }
+}
+
 /// 输出要哪几种。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
@@ -106,6 +161,8 @@ pub(crate) enum DraftKind {
         audio_only: bool,
         /// 选了字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
         subtitles: SubtitleDelivery,
+        /// 点播时间段裁切（从开头算起，直播禁用）
+        clip: Option<ClipRange>,
     },
     /// 单个文件
     File {
@@ -196,6 +253,8 @@ pub struct HlsSpec {
     pub audio_only: bool,
     /// 选了字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
     pub subtitles: SubtitleDelivery,
+    /// 点播时间段裁切（从开头算起，续传须给核心相同的值；直播总为 None）
+    pub clip: Option<ClipRange>,
 }
 
 /// 文件任务特有的内容。
@@ -710,6 +769,15 @@ impl Task {
             && (self.spec.pending().is_some() || self.work_dir.is_some())
     }
 
+    /// 返回主输出路径与已完成结果中登记的全部外挂字幕路径（用于文件存在性核验与统一管理）。
+    pub fn managed_output_paths(&self) -> Vec<&std::path::Path> {
+        let mut paths = self.spec.outputs();
+        if let Some(media) = self.result.as_ref().and_then(|r| r.media.as_deref()) {
+            paths.extend(media.sidecar_files.iter().map(PathBuf::as_path));
+        }
+        paths
+    }
+
     /// 已定稿的已完成、失败或已暂停任务支持「重新下载」；待准备与活跃任务不可直接重下。
     pub fn can_redownload(&self) -> bool {
         matches!(
@@ -843,7 +911,15 @@ pub enum UnpreservedItem {
     },
 }
 
-/// 完成任务实际产出的媒体轨道明细、未保留项及关联外挂字幕路径。
+/// 裁切输出的实际起止时间（毫秒，源自 `MediaReport::clip`：起点对齐至不晚于目标的最近关键帧）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipSummary {
+    pub start_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+}
+
+/// 完成任务实际产出的媒体轨道明细、未保留项、裁切偏移及关联外挂字幕路径。
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct MediaSummary {
     /// 实际产出的封装格式（如 `MP4`、`MKV`、`M4A`、`MKA`、`HLS` 或原格式扩展名）；无法核实时为 `None`
@@ -853,8 +929,17 @@ pub struct MediaSummary {
     pub video: TrackOutcome,
     #[serde(default)]
     pub audio: TrackOutcome,
+    /// 全部实际产出的音频轨道明细（多音轨时列出全部，兼容旧字段 `audio` 保留首轨）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<TrackOutcome>,
     #[serde(default)]
     pub subtitle: SubtitleOutcome,
+    /// 全部实际产出的字幕轨道明细（多字幕时列出全部，兼容旧字段 `subtitle` 保留首轨）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_tracks: Vec<SubtitleOutcome>,
+    /// 点播时间段裁切的实际起止（毫秒，源自 `MediaReport::clip`）；未裁切时为 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<ClipSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpreserved: Vec<UnpreservedItem>,
     /// 实际写出的关联外挂字幕文件绝对路径（供完成页展示及「连同文件一起删除」精确清理）

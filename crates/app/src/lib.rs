@@ -15,6 +15,7 @@ mod diagnosis;
 mod diagnostics;
 mod error;
 mod failure;
+mod failure_detail;
 mod file;
 pub mod image_proxy;
 pub mod intake;
@@ -86,7 +87,8 @@ pub use diagnostics::{
 };
 pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
 pub use failure::{
-    Failure, FailureKind, LiveOfflineState, is_expired_download, live_offline_state, maybe_a_page,
+    ConnectionKind, Failure, FailureDetail, FailureKind, HttpFailureDetail, LiveOfflineState,
+    is_expired_download, live_offline_state, maybe_a_page,
 };
 pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
@@ -112,7 +114,9 @@ pub use plugins::{
     PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
     SettingValue, SiteChoice, official_plugin_mirror_url, parse_github_repository,
 };
-pub use preference::{StoredPreference, track_preference, track_preference_with_subtitle};
+pub use preference::{
+    StoredPreference, track_preference, track_preference_multi, track_preference_with_subtitle,
+};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use recording::{RecordingLog, RecordingMark, RecordingRun};
 pub use schedule::{
@@ -121,11 +125,12 @@ pub use schedule::{
     ScheduleLimit, ScheduleRule, evaluate_after_queue_gate,
 };
 pub use service::{
-    AddOptions, Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice,
-    DuplicateOffer, Event, Events, GitHub, Handle, MismatchItem, Offer, OutputEntries,
-    OutputPreview, PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved,
-    Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
-    UnconfirmedSource, UpdateDownload, WebProgress,
+    AddOptions, Answer, AppendSubtitles, AppendSubtitlesOutcome, BrowserVideo, CloudPhase,
+    CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events, GitHub, Handle,
+    MediaStreamKind, MediaWarning, MismatchItem, Offer, OutputEntries, OutputPreview, PikPakLogin,
+    PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot,
+    Stage, Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload,
+    WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme, UpdateMode,
@@ -137,10 +142,10 @@ pub use solen_plugin as plugin;
 pub use store::Store;
 pub use stream::{StreamTarget, is_playable_media, is_streamable_media};
 pub use task::{
-    AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
-    Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary, OutputKind, OutputSpec, PageAsk,
-    PendingSpec, Status, SubtitleDelivery, SubtitleOutcome, Task, TaskId, TaskProxy, TaskSpec,
-    TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
+    AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, ClipRange, ClipSummary, CloudFile,
+    CloudProvider, CloudSpec, Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary,
+    OutputKind, OutputSpec, PageAsk, PendingSpec, Status, SubtitleDelivery, SubtitleOutcome, Task,
+    TaskId, TaskProxy, TaskSpec, TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
 };
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,

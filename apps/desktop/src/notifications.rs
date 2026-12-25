@@ -516,6 +516,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Disk,
                 message: "disk full".to_owned(),
+                detail: None,
             }),
             0,
             None,

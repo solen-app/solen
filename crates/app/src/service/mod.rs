@@ -40,6 +40,7 @@ mod replace;
 mod resolve;
 mod settings;
 mod speed;
+mod subtitles;
 mod web_task;
 /// 符号链接只在类 Unix 系统上建
 #[cfg(all(test, unix))]
@@ -56,6 +57,7 @@ pub use prepare::{
 pub use replace::{MismatchItem, ReplaceInput, ReplaceOutcome, UnconfirmedSource};
 pub use resolve::Resolved;
 pub use settings::Setting;
+pub use subtitles::{AppendSubtitles, AppendSubtitlesOutcome};
 pub use web_task::WebProgress;
 
 use crate::intake::{self, Intake, Rejected};
@@ -207,6 +209,128 @@ impl Downloaded {
     }
 }
 
+/// 媒体警告涉及的流类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaStreamKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+impl MediaStreamKind {
+    pub fn label(self, lang: crate::Language) -> &'static str {
+        match (self, lang) {
+            (Self::Video, crate::Language::Hans) => "视频",
+            (Self::Video, crate::Language::Hant) => "視訊",
+            (Self::Video, crate::Language::English) => "video",
+            (Self::Audio, crate::Language::Hans) => "音频",
+            (Self::Audio, crate::Language::Hant) => "音訊",
+            (Self::Audio, crate::Language::English) => "audio",
+            (Self::Subtitle, crate::Language::Hans) => "字幕",
+            (Self::Subtitle, crate::Language::Hant) => "字幕",
+            (Self::Subtitle, crate::Language::English) => "subtitle",
+        }
+    }
+}
+
+/// 合并未写入轨道或直播字幕中断的结构化三语告警。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaWarning {
+    /// 输入流中未合入成品的额外轨道（来自 `MediaReport::unused`）
+    UnusedStream {
+        origin: String,
+        stream_kind: MediaStreamKind,
+        index: usize,
+        codec: String,
+        language: Option<String>,
+    },
+    /// 直播录制的字幕轨尾部未录到
+    LiveSubtitleGap {
+        session: u32,
+        track: usize,
+        at: Option<Duration>,
+    },
+}
+
+impl MediaWarning {
+    /// 按界面语言渲染完整的媒体警告说明。
+    pub fn text(&self, lang: crate::Language) -> String {
+        match self {
+            Self::UnusedStream {
+                origin,
+                stream_kind,
+                index,
+                codec,
+                language,
+            } => {
+                let kind = stream_kind.label(lang);
+                let lang_suffix = language
+                    .as_deref()
+                    .map_or_else(String::new, |l| format!(" · {l}"));
+                match lang {
+                    crate::Language::Hans => {
+                        format!(
+                            "{origin} 中的{kind}流 {index}（{codec}{lang_suffix}）未写入合并文件"
+                        )
+                    }
+                    crate::Language::Hant => {
+                        format!(
+                            "{origin} 中的{kind}串流 {index}（{codec}{lang_suffix}）未寫入合併檔案"
+                        )
+                    }
+                    crate::Language::English => {
+                        format!(
+                            "Unused {kind} stream #{index} ({codec}{lang_suffix}) in {origin} was not written"
+                        )
+                    }
+                }
+            }
+            Self::LiveSubtitleGap { session, track, at } => {
+                let session = *session + 1;
+                let track = *track + 1;
+                match (at, lang) {
+                    (Some(at), crate::Language::Hans) => {
+                        let s = at.as_secs();
+                        format!(
+                            "第 {session} 段录制的轨道 {track} 在约 {:02}:{:02}:{:02} 后未录到字幕",
+                            s / 3600,
+                            s / 60 % 60,
+                            s % 60
+                        )
+                    }
+                    (Some(at), crate::Language::Hant) => {
+                        let s = at.as_secs();
+                        format!(
+                            "第 {session} 段錄製的軌道 {track} 在約 {:02}:{:02}:{:02} 後未錄到字幕",
+                            s / 3600,
+                            s / 60 % 60,
+                            s % 60
+                        )
+                    }
+                    (Some(at), crate::Language::English) => {
+                        let s = at.as_secs();
+                        format!(
+                            "Session {session} track {track} stopped recording subtitles after ~{:02}:{:02}:{:02}",
+                            s / 3600,
+                            s / 60 % 60,
+                            s % 60
+                        )
+                    }
+                    (None, crate::Language::Hans) => {
+                        format!("第 {session} 段录制的轨道 {track} 未写入字幕")
+                    }
+                    (None, crate::Language::Hant) => {
+                        format!("第 {session} 段錄製的軌道 {track} 未寫入字幕")
+                    }
+                    (None, crate::Language::English) => {
+                        format!("Session {session} track {track} wrote no subtitles")
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 服务发给各订阅方（[`Handle::subscribe`]）的事件。同一任务的事件按发生的先后到。
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -282,8 +406,8 @@ pub enum Event {
         leftovers: Vec<Leftover>,
         unsaved: Option<String>,
     },
-    /// 合并时未写入的音视频流或直播中断的字幕，输出仍可用。
-    MediaWarning { id: TaskId, text: String },
+    /// 合并时未写入的音视频流或直播中断的字幕，输出仍可用（三语结构化）。
+    MediaWarning { id: TaskId, warning: MediaWarning },
     /// 运行中记点播的总片数时存储写不进（`error` 为原因）；任务照常运行，停下时随结束状态再写一次
     TotalUnsaved { id: TaskId, error: String },
     /// 新建任务时存储写不进，已开始的任务取消了，但磁盘上留下了东西：没删干净的任务目录，或取消前已写出的输出。它们
@@ -408,19 +532,20 @@ impl Outbox {
 
     fn report_unused(&self, id: TaskId, report: &hs_m3u8_core::remux::MediaReport) {
         for stream in &report.unused {
-            let language = stream
-                .language
-                .as_ref()
-                .map_or_else(String::new, |language| format!(" · {language}"));
+            let stream_kind = match stream.shape {
+                Shape::Video { .. } => MediaStreamKind::Video,
+                Shape::Audio { .. } => MediaStreamKind::Audio,
+                Shape::Subtitle { .. } => MediaStreamKind::Subtitle,
+            };
             self.send(Event::MediaWarning {
                 id,
-                text: format!(
-                    "{}中的{}流 {}（{}{language}）未写入合并文件",
-                    stream.at,
-                    stream.shape.kind(),
-                    stream.index,
-                    stream.shape.codec()
-                ),
+                warning: MediaWarning::UnusedStream {
+                    origin: format!("{:?}", stream.at),
+                    stream_kind,
+                    index: stream.index,
+                    codec: stream.shape.codec().to_owned(),
+                    language: stream.language.clone(),
+                },
             });
         }
     }
@@ -431,21 +556,14 @@ impl Outbox {
         }
         if let Some(live) = &output.live {
             for tail in &live.unrecorded_tails {
-                let track = tail.track + 1;
-                let session = tail.session + 1;
-                let text = match tail.at {
-                    Some(at) => {
-                        let seconds = at.as_secs();
-                        format!(
-                            "第 {session} 段录制的轨道 {track} 在约 {:02}:{:02}:{:02} 后未录到字幕",
-                            seconds / 3600,
-                            seconds / 60 % 60,
-                            seconds % 60
-                        )
-                    }
-                    None => format!("第 {session} 段录制的轨道 {track} 未写入字幕"),
-                };
-                self.send(Event::MediaWarning { id, text });
+                self.send(Event::MediaWarning {
+                    id,
+                    warning: MediaWarning::LiveSubtitleGap {
+                        session: tail.session,
+                        track: tail.track,
+                        at: tail.at,
+                    },
+                });
             }
         }
     }
@@ -510,9 +628,9 @@ fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
             "task.done",
             &format!("task={}", id.0),
         )),
-        Event::MediaWarning { id, text } => Some(crate::diagnostics::AppLog::format_entry(
+        Event::MediaWarning { id, warning } => Some(crate::diagnostics::AppLog::format_entry(
             "media.warn",
-            &format!("task={} {text}", id.0),
+            &format!("task={} {}", id.0, warning.text(crate::Language::English)),
         )),
         Event::Orphaned { paths, reason } => Some(crate::diagnostics::AppLog::format_entry(
             "fs.orphan",
@@ -1432,6 +1550,17 @@ impl Service {
 impl Handle {
     fn runtime(&self) -> &tokio::runtime::Handle {
         &self.shared.runtime
+    }
+
+    /// 对身份可核实的已完成点播视频零视频流量追加/补齐字幕轨（视频数据网络请求严格为 0 字节）。
+    pub fn append_subtitles(
+        &self,
+        id: TaskId,
+        request: AppendSubtitles,
+    ) -> JoinHandle<Result<AppendSubtitlesOutcome, Error>> {
+        let shared = self.shared.clone();
+        self.runtime()
+            .spawn(async move { shared.append_subtitles(id, request).await })
     }
 
     /// 订阅事件：之后发生的事件各订阅方都收到一份；释放接收端即退订。
@@ -5341,9 +5470,11 @@ impl Shared {
                     subtitles,
                     live,
                     audio_only,
+                    clip,
                     ..
                 } => {
-                    let (output_kind, subtitles, audio_only) = (*output, *subtitles, *audio_only);
+                    let (output_kind, subtitles, audio_only, clip) =
+                        (*output, *subtitles, *audio_only, *clip);
                     if audio_only && !matches!(output_kind, OutputKind::Mp4 | OutputKind::Matroska)
                     {
                         return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
@@ -5389,6 +5520,7 @@ impl Shared {
                             subtitles,
                             live: *live,
                             audio_only,
+                            clip,
                         });
                         (base.clone(), Some(work_dir), None, kind, None)
                     } else {
@@ -5454,6 +5586,7 @@ impl Shared {
                             subtitles,
                             live: *live,
                             audio_only,
+                            clip,
                         });
                         (title, Some(work_dir), None, kind, renamed)
                     }
@@ -6060,14 +6193,17 @@ impl Shared {
                             Error::NotLoggedIn => Failure {
                                 kind: crate::FailureKind::CloudLogin,
                                 message: other.to_string(),
+                                detail: None,
                             },
                             Error::NoWorkDir(_) => Failure {
                                 kind: crate::FailureKind::Unrecoverable,
                                 message: other.to_string(),
+                                detail: None,
                             },
                             _ => Failure {
                                 kind: crate::FailureKind::Other,
                                 message: other.to_string(),
+                                detail: None,
                             },
                         };
                         let ending = Ending::of(Status::Failed(failure));
@@ -6759,7 +6895,11 @@ impl Shared {
         let fail_outcome = |kind: FailureKind, message: String| {
             clear_stage();
             LiveRunOutcome {
-                ending: Ending::of(Status::Failed(Failure { kind, message })),
+                ending: Ending::of(Status::Failed(Failure {
+                    kind,
+                    message,
+                    detail: None,
+                })),
                 leftovers: Vec::new(),
             }
         };
@@ -7947,14 +8087,17 @@ async fn run_scheduler(shared: Weak<Shared>) {
                                 Error::NotLoggedIn => Failure {
                                     kind: crate::FailureKind::CloudLogin,
                                     message: other.to_string(),
+                                    detail: None,
                                 },
                                 Error::NoWorkDir(_) => Failure {
                                     kind: crate::FailureKind::Unrecoverable,
                                     message: other.to_string(),
+                                    detail: None,
                                 },
                                 _ => Failure {
                                     kind: crate::FailureKind::Other,
                                     message: other.to_string(),
+                                    detail: None,
                                 },
                             };
                             let status = Status::Failed(failure);
@@ -8524,6 +8667,7 @@ async fn finished_result(
                 return Err(Failure {
                     kind: crate::FailureKind::Disk,
                     message: format!("{} 不是普通文件", file.path.display()),
+                    detail: None,
                 });
             }
             meta.len()
@@ -8558,9 +8702,68 @@ async fn finished_result(
             })
     });
     let audio_only = hls.is_some_and(|spec| spec.audio_only);
-    let audio_lang = hls.and_then(|spec| spec.preference.audio_language());
-    let sub_lang = hls.and_then(|spec| spec.preference.subtitle_language());
+    let audio_langs = hls
+        .map(|spec| spec.preference.audio_languages())
+        .unwrap_or_default();
+    let audio_lang = audio_langs.first().cloned();
+    let sub_langs = hls
+        .map(|spec| spec.preference.subtitle_languages())
+        .unwrap_or_default();
+    let sub_lang = sub_langs.first().cloned();
     let has_sub_pref = hls.is_some_and(|spec| spec.preference.has_subtitles());
+
+    let audio_tracks: Vec<crate::TrackOutcome> = output
+        .merged
+        .as_ref()
+        .map(|file| {
+            file.report
+                .streams
+                .iter()
+                .filter_map(|stream| match stream.shape {
+                    Shape::Audio {
+                        codec,
+                        sample_rate,
+                        channels,
+                    } => Some((codec, sample_rate, channels)),
+                    Shape::Video { .. } | Shape::Subtitle { .. } => None,
+                })
+                .enumerate()
+                .map(
+                    |(idx, (codec, sample_rate, channels))| crate::TrackOutcome::Present {
+                        codec: codec.to_owned(),
+                        width: None,
+                        height: None,
+                        sample_rate: (sample_rate > 0).then_some(sample_rate),
+                        channels: (channels > 0).then_some(channels),
+                        language: audio_langs.get(idx).cloned(),
+                    },
+                )
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let embedded_subs: Vec<(String, u64)> = output
+        .merged
+        .as_ref()
+        .map(|file| {
+            file.report
+                .streams
+                .iter()
+                .filter_map(|stream| match stream.shape {
+                    Shape::Subtitle { codec } => Some((codec.to_owned(), stream.discarded_cues)),
+                    Shape::Video { .. } | Shape::Audio { .. } => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let clip = output.merged.as_ref().and_then(|file| {
+        file.report.clip.map(|c| crate::ClipSummary {
+            start_ms: u64::try_from(c.start.as_millis()).unwrap_or(u64::MAX),
+            end_ms: c
+                .end
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        })
+    });
 
     let container = match &output.merged {
         Some(merged) => Some(match (merged.container, audio_only) {
@@ -8597,15 +8800,7 @@ async fn finished_result(
         (None, _) => crate::TrackOutcome::Unknown,
     };
 
-    let embedded_sub = output.merged.as_ref().and_then(|file| {
-        file.report
-            .streams
-            .iter()
-            .find_map(|stream| match stream.shape {
-                Shape::Subtitle { codec } => Some((codec.to_owned(), stream.discarded_cues)),
-                Shape::Video { .. } | Shape::Audio { .. } => None,
-            })
-    });
+    let embedded_sub = embedded_subs.first().cloned();
     let sidecar_files: Vec<PathBuf> = output
         .subtitle_files
         .iter()
@@ -8613,6 +8808,15 @@ async fn finished_result(
         .collect();
     let sidecar_cues: usize = output.subtitle_files.iter().map(|f| f.cues).sum();
     let sidecar_discarded: u64 = output.subtitle_files.iter().map(|f| f.discarded_cues).sum();
+    let subtitle_count = embedded_subs.len().max(output.subtitle_files.len());
+    let subtitle_tracks: Vec<crate::SubtitleOutcome> = (0..subtitle_count)
+        .map(|idx| crate::SubtitleOutcome::Produced {
+            embedded_codec: embedded_subs.get(idx).map(|(c, _)| c.clone()),
+            sidecar_format: output.subtitle_files.get(idx).map(|_| "srt".to_owned()),
+            language: sub_langs.get(idx).cloned(),
+            cues: output.subtitle_files.get(idx).map(|f| f.cues),
+        })
+        .collect();
     let subtitle_outcome = if embedded_sub.is_some() || !sidecar_files.is_empty() {
         crate::SubtitleOutcome::Produced {
             embedded_codec: embedded_sub.as_ref().map(|(c, _)| c.clone()),
@@ -8635,7 +8839,7 @@ async fn finished_result(
         .merged
         .as_ref()
         .map_or_else(Vec::new, |file| unused_items_from(&file.report));
-    let embedded_discarded = embedded_sub.map_or(0, |(_, d)| d);
+    let embedded_discarded: u64 = embedded_subs.iter().map(|(_, d)| *d).sum();
     let discarded_cues = embedded_discarded.max(sidecar_discarded);
     if discarded_cues > 0 {
         unpreserved.push(crate::UnpreservedItem::DiscardedCues {
@@ -8658,7 +8862,10 @@ async fn finished_result(
         container,
         video: video_outcome,
         audio: audio_outcome,
+        audio_tracks,
         subtitle: subtitle_outcome,
+        subtitle_tracks,
+        clip,
         unpreserved,
         sidecar_files,
     };
@@ -8732,6 +8939,7 @@ fn request(
     let mut request = JobRequest::new(source, output_options(task)?);
     request.concurrency = JobRequest::DEFAULT_CONCURRENCY.min(max_requests);
     request.audio_only = hls.audio_only;
+    request.clip = hls.clip.map(Into::into);
     if !hls.live {
         request.live = None;
         request.speed_limit = task.speed_limit;

@@ -400,7 +400,7 @@ fn trouble(
                 FailureKind::WebCookiesDenied => {
                     cookie_help(solen_app::plugin::CookieReason::Denied, &failure.message)
                 }
-                _ => advice.map_or_else(|| failure.message.clone(), str::to_owned),
+                _ => advice.map_or_else(|| failure.text(crate::i18n::current()), str::to_owned),
             }
         },
         warning,
@@ -670,6 +670,7 @@ mod tests {
         let forbidden = Failure {
             kind: FailureKind::Status(403),
             message: "HTTP 状态 403".into(),
+            detail: None,
         };
         let mut expired = row(Status::Failed(forbidden), false, Some(420));
         expired.progress = Some(Progress::default());
@@ -689,6 +690,7 @@ mod tests {
         let server_err = Failure {
             kind: FailureKind::Status(500),
             message: "HTTP 状态 500".into(),
+            detail: None,
         };
         let mut failed = row(Status::Failed(server_err), false, Some(420));
         failed.progress = Some(Progress::default());
@@ -705,6 +707,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::SourceChanged,
                 message: String::new(),
+                detail: None,
             }),
             false,
             None,
@@ -741,6 +744,7 @@ mod tests {
         let denied = Failure {
             kind: FailureKind::WebCookiesDenied,
             message: "系统拒绝访问 Chrome 的数据目录".into(),
+            detail: None,
         };
         let failed = row(Status::Failed(denied), false, None);
         let mut ctx = around();
@@ -767,6 +771,7 @@ mod tests {
         let missing = Failure {
             kind: FailureKind::Network,
             message: crate::pages::engine::webview2_missing_message(),
+            detail: None,
         };
         let failed = row(Status::Failed(missing), false, None);
         let seen = crate::stage::scene(&failed, &around(), None);

@@ -840,6 +840,8 @@ mod tests {
     #[test]
     fn variant_shows_short_side_high_frame_rate_hdr_and_codec() {
         let make = |width, height, fps, range: Option<&str>, codecs: &[&str]| VariantInfo {
+            name: None,
+            roles: Vec::new(),
             index: 0,
             bandwidth: Some(4_000_000),
             resolution: Some(hs_m3u8_core::hls::Resolution { width, height }),

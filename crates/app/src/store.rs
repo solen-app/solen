@@ -31,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 38] = [
+const MIGRATIONS: [Migration; 39] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -70,7 +70,21 @@ const MIGRATIONS: [Migration; 38] = [
     add_update_mode,
     crate::batch_store::migrate_v37,
     crate::places_store::migrate_v38,
+    add_hls_clip,
 ];
+
+/// 第 39 版：支持点播 HLS / DASH 关键帧时间段裁切（`hls_clip_start_ms`、`hls_clip_end_ms`）与结构化三语失败详情（`failure_detail`）。
+fn add_hls_clip(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN hls_clip_start_ms INTEGER
+             CHECK (hls_clip_start_ms IS NULL OR (kind = 'hls' AND live = 0 AND hls_clip_start_ms >= 0));
+         ALTER TABLE task ADD COLUMN hls_clip_end_ms INTEGER
+             CHECK (hls_clip_end_ms IS NULL OR (hls_clip_start_ms IS NOT NULL AND hls_clip_end_ms > hls_clip_start_ms));
+         ALTER TABLE task ADD COLUMN failure_detail TEXT
+             CHECK (failure_detail IS NULL OR (json_valid(failure_detail) AND json_type(failure_detail) = 'object'));",
+    )?;
+    Ok(())
+}
 
 /// 第 36 版：设置新增三档更新策略列 `update_mode`（`auto-prepare` / `notify-only` / `manual`），并按原有 `check_updates` 回填迁移。
 fn add_update_mode(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1893,7 +1907,8 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
                        plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
-                       hls_container, hls_subtitles, media_summary, scheduled_at, torrent_sequential, torrent_first_last";
+                       hls_container, hls_subtitles, media_summary, scheduled_at, torrent_sequential, torrent_first_last, \
+                       hls_clip_start_ms, hls_clip_end_ms, failure_detail";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2485,6 +2500,8 @@ struct Columns<'a> {
     audio_only: bool,
     hls_container: &'static str,
     hls_subtitles: &'static str,
+    hls_clip_start_ms: Option<i64>,
+    hls_clip_end_ms: Option<i64>,
     file_path: Option<String>,
     file_length: Option<i64>,
     file_accepts_ranges: Option<bool>,
@@ -2537,6 +2554,8 @@ impl<'a> Columns<'a> {
             audio_only: false,
             hls_container: "mp4",
             hls_subtitles: "embed",
+            hls_clip_start_ms: None,
+            hls_clip_end_ms: None,
             file_path: None,
             file_length: None,
             file_accepts_ranges: None,
@@ -2581,6 +2600,25 @@ impl<'a> Columns<'a> {
                 columns.audio_only = hls.audio_only;
                 columns.hls_container = cols.container;
                 columns.hls_subtitles = hls.subtitles.code();
+                if let Some(clip) = hls.clip {
+                    if hls.live {
+                        return Err(Error::InvalidInput("直播任务不支持时间段裁切".to_owned()));
+                    }
+                    if clip.is_empty() {
+                        return Err(Error::InvalidInput("裁切终点必须晚于起点".to_owned()));
+                    }
+                    columns.hls_clip_start_ms = Some(
+                        i64::try_from(clip.start_ms())
+                            .map_err(|_| Error::InvalidInput("裁切起点超出范围".to_owned()))?,
+                    );
+                    columns.hls_clip_end_ms = clip
+                        .end_ms()
+                        .map(|ms| {
+                            i64::try_from(ms)
+                                .map_err(|_| Error::InvalidInput("裁切终点超出范围".to_owned()))
+                        })
+                        .transpose()?;
+                }
             }
             Kind::File(file) => {
                 columns.file_path = Some(named_utf8(&file.path)?);
@@ -2887,13 +2925,14 @@ pub fn settle_with(
                          cloud_job = ?26, cloud_folder = ?27, cloud_root = ?28, cloud_user = ?29,
                          cloud_before = ?30, web_extractor = ?31, web_video_id = ?32, web_video = ?33,
                          web_audio = ?34, web_container = ?35, web_path = ?36, web_plugin = ?37,
-                         status = ?38, error = NULL, failure = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
+                         status = ?38, error = NULL, failure = NULL, failure_detail = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
                          account_wait = NULL, pending_torrent = NULL,
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
                          overwrite = ?40, renamed_from = ?41, audio_only = ?42,
                          source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44,
                          plugin_account = ?45, browser_videos = NULL, reselect_video = 0,
-                         hls_container = ?46, hls_subtitles = ?47
+                         hls_container = ?46, hls_subtitles = ?47,
+                         hls_clip_start_ms = ?48, hls_clip_end_ms = ?49
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -2943,6 +2982,8 @@ pub fn settle_with(
             plugin_account,
             columns.hls_container,
             columns.hls_subtitles,
+            columns.hls_clip_start_ms,
+            columns.hls_clip_end_ms,
         ],
     )?;
     if settled == 0 {
@@ -3365,6 +3406,33 @@ pub(crate) fn set_recording(
     Ok(())
 }
 
+/// 更新已完成任务的 `media_summary` 与可选成品字节数（用于零流量追加/补齐字幕后原位同步元数据）。
+pub fn update_media_summary(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    media: &crate::MediaSummary,
+    bytes: Option<u64>,
+) -> Result<(), Error> {
+    let encoded = to_json(media);
+    let updated = match bytes {
+        Some(bytes) => {
+            let bytes = i64::try_from(bytes).expect("字节数远小于 i64 的上限");
+            tx.execute(
+                "UPDATE task SET media_summary = ?2, bytes = ?3 WHERE id = ?1 AND status = 'done'",
+                params![id.0, encoded, bytes],
+            )?
+        }
+        None => tx.execute(
+            "UPDATE task SET media_summary = ?2 WHERE id = ?1 AND status = 'done'",
+            params![id.0, encoded],
+        )?,
+    };
+    if updated == 0 {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
 /// 记下完成时写出的结果；没有这个任务时报 [`Error::NotFound`]。
 pub fn set_result(tx: &Transaction<'_>, id: TaskId, result: &Finished) -> Result<(), Error> {
     let millis = result
@@ -3430,14 +3498,31 @@ pub(crate) fn set_status_with_wait(
         }) => Some(to_json(reason)),
         _ => None,
     };
+    let failure_detail = match status {
+        Status::Failed(Failure {
+            detail: Some(detail),
+            ..
+        }) => Some(to_json(detail)),
+        _ => None,
+    };
     let wait_json = match status {
         Status::Waiting(Ask::AccountRequired) => account_wait.map(to_json),
         _ => None,
     };
     let changed = tx.execute(
         "UPDATE task SET status = ?2, error = ?3, failure = ?4, ask = ?5, cookie_reason = ?6, account_wait = ?7,
+            failure_detail = ?8,
             reselect_video = CASE WHEN ?5 = 'stream' THEN 1 ELSE reselect_video END WHERE id = ?1",
-        params![id.0, name, error, failure, ask, cookie_reason, wait_json],
+        params![
+            id.0,
+            name,
+            error,
+            failure,
+            ask,
+            cookie_reason,
+            wait_json,
+            failure_detail
+        ],
     )?;
     if changed == 0 {
         return Err(Error::NotFound(id));
@@ -4199,6 +4284,9 @@ struct Row {
     scheduled_at: Option<i64>,
     torrent_sequential: bool,
     torrent_first_last: bool,
+    hls_clip_start_ms: Option<i64>,
+    hls_clip_end_ms: Option<i64>,
+    failure_detail: Option<String>,
 }
 
 impl Row {
@@ -4278,6 +4366,9 @@ impl Row {
             scheduled_at: row.get(71)?,
             torrent_sequential: row.get(72)?,
             torrent_first_last: row.get(73)?,
+            hls_clip_start_ms: row.get(74)?,
+            hls_clip_end_ms: row.get(75)?,
+            failure_detail: row.get(76)?,
         })
     }
 
@@ -4402,12 +4493,27 @@ impl Row {
                 }
                 let subtitles = crate::SubtitleDelivery::parse(&self.hls_subtitles)
                     .ok_or_else(|| corrupt("字幕输出方式"))?;
+                let clip = match (self.hls_clip_start_ms, self.hls_clip_end_ms) {
+                    (None, None) => None,
+                    (Some(start), end) if !live => {
+                        let start = u64::try_from(start).map_err(|_| corrupt("裁切起点"))?;
+                        let end = end
+                            .map(|ms| u64::try_from(ms).map_err(|_| corrupt("裁切终点")))
+                            .transpose()?;
+                        Some(
+                            crate::ClipRange::from_millis(start, end)
+                                .map_err(|_| corrupt("裁切区间"))?,
+                        )
+                    }
+                    _ => return Err(corrupt("裁切区间")),
+                };
                 Kind::Hls(HlsSpec {
                     preference,
                     output,
                     live,
                     audio_only: self.audio_only,
                     subtitles,
+                    clip,
                 })
             }
             ("file", None, None, None, Some(path), Some(accepts_ranges), None, None)
@@ -4526,6 +4632,12 @@ impl Row {
                     other => other,
                 },
                 message,
+                detail: self
+                    .failure_detail
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| corrupt("失败详情"))?,
             }),
             ("done", None, None, None) if settled => Status::Done,
             ("discard-unfinished", None, None, None) => Status::DiscardUnfinished,
@@ -5615,6 +5727,7 @@ mod tests {
                 subtitles: crate::SubtitleDelivery::default(),
                 live: true,
                 audio_only: false,
+                clip: None,
             }),
         }
     }
@@ -5811,7 +5924,8 @@ mod tests {
             tasks[0].status,
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
-                message: "HTTP 403".into()
+                message: "HTTP 403".into(),
+                detail: None,
             })
         );
         assert_eq!(
@@ -5899,6 +6013,7 @@ mod tests {
         let forbidden = Failure {
             kind: FailureKind::Status(403),
             message: "HTTP 状态 403".into(),
+            detail: None,
         };
         set_status(&tx, a, &Status::Failed(forbidden.clone())).unwrap();
         set_status(&tx, b, &Status::Done).unwrap();
@@ -5931,6 +6046,7 @@ mod tests {
             let failed = Status::Failed(Failure {
                 kind,
                 message: "x".into(),
+                detail: None,
             });
             set_status(&tx, id, &failed).unwrap();
             assert_eq!(get(&tx, id).unwrap().unwrap().status, failed);
@@ -6446,6 +6562,7 @@ mod tests {
             let failure = Failure {
                 kind,
                 message: "m".into(),
+                detail: None,
             };
             set_status(&tx, id, &Status::Failed(failure.clone())).unwrap();
             assert_eq!(
@@ -7314,6 +7431,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Plugin,
                 message: "未安装".into(),
+                detail: None,
             })
         );
         assert_eq!(
@@ -8334,6 +8452,9 @@ mod tests {
             },
             unpreserved: vec![crate::UnpreservedItem::DiscardedCues { count: 1 }],
             sidecar_files: vec![m("movie.zh.srt")],
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            clip: None,
         };
         let finished = Finished {
             duration: Some(Duration::from_secs(60)),
@@ -8654,6 +8775,81 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_v39_adds_hls_clip_and_failure_detail_with_v38_backup() {
+        let dir = scratch("v39");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..38] {
+                migration(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 38).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            backup_file_path(&path, 38).is_file(),
+            "升级至 v39 前应自动生成 v38 备份"
+        );
+        let tx = store.transaction().unwrap();
+
+        let mut clipped = spec(OutputSpec::Mp4(m("clip.mp4")));
+        if let Kind::Hls(hls) = &mut clipped.kind {
+            hls.live = false;
+            hls.clip = Some(crate::ClipRange {
+                start: Duration::from_millis(3_000),
+                end: Some(Duration::from_millis(7_000)),
+            });
+        }
+        let id = insert(&tx, &clipped, Some(&m("clip.hsdl")), None, 300).unwrap();
+        let loaded = get(&tx, id).unwrap().unwrap();
+        assert_eq!(
+            loaded.spec.hls().unwrap().clip,
+            Some(crate::ClipRange {
+                start: Duration::from_millis(3_000),
+                end: Some(Duration::from_millis(7_000)),
+            })
+        );
+
+        let failure = crate::Failure::with_detail(
+            crate::FailureKind::Status(404),
+            crate::FailureDetail::Http {
+                url: "https://cdn.example/video.m3u8".to_owned(),
+                http: crate::HttpFailureDetail::Status { code: 404 },
+            },
+        );
+        set_status(&tx, id, &Status::Failed(failure.clone())).unwrap();
+        let failed = get(&tx, id).unwrap().unwrap();
+        let Status::Failed(restored) = failed.status else {
+            panic!("应恢复为失败状态");
+        };
+        assert_eq!(restored.detail, failure.detail);
+        assert!(restored.text(crate::Language::English).contains("HTTP 404"));
+        assert!(
+            restored
+                .text(crate::Language::Hant)
+                .contains("HTTP 狀態 404")
+        );
+
+        // 直播不允许设置裁切区间，end 必须严格大于 start
+        let mut live_clip = spec(OutputSpec::Mp4(m("live.mp4")));
+        if let Kind::Hls(hls) = &mut live_clip.kind {
+            hls.live = true;
+            hls.clip = Some(crate::ClipRange {
+                start: Duration::from_secs(1),
+                end: Some(Duration::from_secs(5)),
+            });
+        }
+        assert!(insert(&tx, &live_clip, Some(&m("live.hsdl")), None, 301).is_err());
 
         drop(tx);
         drop(store);

@@ -494,6 +494,7 @@ mod testing {
             Status::Failed(solen_app::Failure {
                 kind: solen_app::FailureKind::Network,
                 message: String::new(),
+                detail: None,
             }),
         ] {
             let mut r = crate::tasks::sample::row(status, false, None);
@@ -543,6 +544,7 @@ mod testing {
             open_risky: false,
             issue: None,
             shown: Some(std::path::PathBuf::from("/tmp/demo.mp4")),
+            has_sidecars: false,
         });
         let s = scene(&done_present, &a, None);
         assert!(!s.acts.contains(&Act::Redownload));
@@ -557,6 +559,7 @@ mod testing {
             open_risky: false,
             issue: None,
             shown: None,
+            has_sidecars: false,
         });
         let s = scene(&done_missing, &a, None);
         assert!(s.acts.contains(&Act::Redownload));
@@ -568,6 +571,7 @@ mod testing {
             Status::Failed(solen_app::Failure {
                 kind: solen_app::FailureKind::Network,
                 message: String::new(),
+                detail: None,
             }),
         ] {
             let r = crate::tasks::sample::row(status, false, None);

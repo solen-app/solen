@@ -946,6 +946,7 @@ fn hls_vod_replace_verifies_track_identity_live_mode_and_rolls_back_on_segment_m
                     subtitles: solen_app::SubtitleDelivery::default(),
                     folder: downloads.clone(),
                     audio_only: false,
+                    clip: None,
                 },
             )
             .unwrap();
@@ -1841,6 +1842,7 @@ fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_bou
         message:
             "数据校验失败（https://a.example/seg0.ts）：解密后填充不合法（key 不对或数据损坏）"
                 .into(),
+        detail: None,
     });
     assert!(!is_expired_download(&sample_task));
     sample_task.status = Status::Failed(solen_app::Failure {
@@ -1848,6 +1850,7 @@ fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_bou
         message:
             "解析播放列表 https://a.example/index.m3u8 失败：不是 HLS 播放列表：第一行应为 #EXTM3U"
                 .into(),
+        detail: None,
     });
     assert!(is_expired_download(&sample_task));
 }
@@ -2018,6 +2021,7 @@ fn hls_gap_audio_only_redownload_and_source_page_stream_filtering() {
                     subtitles: solen_app::SubtitleDelivery::default(),
                     audio_only: true,
                     folder: downloads.clone(),
+                    clip: None,
                 },
             )
             .unwrap();
@@ -2346,6 +2350,7 @@ fn local_hls_output_target_replace_source_verifies_segments_without_mp4_merge_ch
                     subtitles: solen_app::SubtitleDelivery::default(),
                     audio_only: false,
                     folder: downloads.clone(),
+                    clip: None,
                 },
             )
             .unwrap();

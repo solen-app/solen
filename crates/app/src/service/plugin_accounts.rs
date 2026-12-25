@@ -1977,6 +1977,7 @@ impl Shared {
             let ending = Ending::of(Status::Failed(Failure {
                 kind: FailureKind::Plugin,
                 message: format!("插件 {plugin_id} 已卸载"),
+                detail: None,
             }));
             let saved = self.save_in(&mut store, id, &ending);
             self.announce_in(&mut store, id, ending, None, Vec::new(), saved);

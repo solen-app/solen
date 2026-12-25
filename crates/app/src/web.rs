@@ -94,11 +94,46 @@ pub enum Route {
     Unsupported(&'static str),
 }
 
+/// 判断 `format` 是否为可由宿主 Rust `hs-m3u8` 引擎高速并发接管的非 DRM DASH 清单流，并返回其 `http(s)://` 清单地址。
+///
+/// 满足以下全部条件时返回清单地址：
+/// - 协议为 [`Protocol::Dash`] 且无须回调插件的自定义钩子或分片附加参数；
+/// - 非纯 WebM 容器、非 Vorbis 音频（`hs-m3u8-dash` 仅处理 fMP4/MP4 族分片，WebM 安全回退原链路）；
+/// - 具备合法 `http(s)://` `manifest_url`（或 `download == DownloadBy::Auto` 时的 `format.url`）。
+pub fn own_dash_manifest(format: &Format) -> Option<&str> {
+    if format.protocol != Protocol::Dash {
+        return None;
+    }
+    if !format.hooks.is_empty() || format.segment_query.is_some() || format.key_query.is_some() {
+        return None;
+    }
+    if format
+        .ext
+        .as_deref()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("webm"))
+        || AudioCodec::of(&format.audio) == AudioCodec::Vorbis
+    {
+        return None;
+    }
+    format
+        .manifest_url
+        .as_deref()
+        .filter(|url| web_address(url))
+        .or_else(|| {
+            (format.download == DownloadBy::Auto && web_address(&format.url))
+                .then_some(format.url.as_str())
+        })
+}
+
 /// 格式 `format` 由谁下载（确定受 DRM 保护的格式插件已滤掉，不在这里）。
 ///
-/// 显式标有 `download: "plugin"` 的交回插件 `download` 操作；其余（`download: "auto"`）将地址为 `http(s)` 的 `http` 与
-/// `hls` 交由应用自身引擎（`hooks`、`segment_query`、`key_query` 仅对 `hls` 生效），未标 `"plugin"` 的其他协议一律视为不支持。
+/// 具备合法非 DRM DASH 清单地址且容器兼容的格式优先由应用自身 `hs-m3u8` 引擎并发接管；其余显式标有
+/// `download: "plugin"` 的交回插件 `download` 操作；`download: "auto"` 将地址为 `http(s)` 的 `http` 与 `hls`
+/// 交由应用自身引擎（`hooks`、`segment_query`、`key_query` 仅对 `hls` 生效），未标 `"plugin"` 的其他协议一律视为不支持。
 pub fn route(format: &Format) -> Route {
+    if own_dash_manifest(format).is_some() {
+        return Route::Own;
+    }
     if format.download == DownloadBy::Plugin {
         return Route::Plugin;
     }
@@ -111,7 +146,7 @@ pub fn route(format: &Format) -> Route {
         Protocol::Hls => Route::Own,
         Protocol::Http if has_hls_extras => Route::Unsupported("仅 HLS 格式支持回调或附加分片参数"),
         Protocol::Http => Route::Own,
-        Protocol::Dash => Route::Unsupported("暂不支持直接下载 DASH"),
+        Protocol::Dash => Route::Unsupported("暂不支持直接下载该 DASH 格式"),
         Protocol::Other(protocol) if protocol.starts_with("rtmp") => {
             Route::Unsupported("暂不支持 RTMP")
         }
@@ -624,6 +659,8 @@ mod tests {
             dynamic_range: None,
             headers: Vec::new(),
             cookie: None,
+            manifest_url: None,
+            manifest_cookie: None,
             chunk_size: None,
             available_at: None,
             download: DownloadBy::Auto,
@@ -826,7 +863,10 @@ mod tests {
         assert!(matches!(route(&own), Route::Unsupported(_)));
         own.url = "https://e.test/v".to_owned();
         own.protocol = Protocol::Dash;
+        assert_eq!(route(&own), Route::Own);
+        own.ext = Some("webm".to_owned());
         assert!(matches!(route(&own), Route::Unsupported(_)));
+        own.ext = Some("mp4".to_owned());
         own.protocol = Protocol::Other("rtmp".to_owned());
         assert!(matches!(route(&own), Route::Unsupported(_)));
         // 只有下不了的格式时没有选项
@@ -1065,5 +1105,44 @@ mod tests {
         );
         assert_eq!(mkv_paired[0].container, Container::Matroska);
         assert_eq!(mkv_paired[0].ext, "mkv");
+    }
+
+    #[test]
+    fn dash_routing_takes_over_non_drm_and_falls_back_on_hooks_or_webm() {
+        let mut dash = format(
+            "dash-1080",
+            Some("avc1.640028"),
+            Some("none"),
+            Some(1080),
+            4000.0,
+        );
+        dash.protocol = Protocol::Dash;
+        dash.ext = Some("mp4".to_owned());
+        dash.download = DownloadBy::Plugin;
+        dash.manifest_url = Some("https://cdn.example/live/manifest.mpd".to_owned());
+        assert_eq!(route(&dash), Route::Own);
+        assert_eq!(
+            own_dash_manifest(&dash),
+            Some("https://cdn.example/live/manifest.mpd")
+        );
+
+        // 缺 manifest_url 时安全回退插件
+        let mut no_manifest = dash.clone();
+        no_manifest.manifest_url = None;
+        assert_eq!(route(&no_manifest), Route::Plugin);
+
+        // 带插件钩子时不可自取，交给插件
+        let mut hooked = dash.clone();
+        hooked.hooks = vec![solen_plugin::HookKind::Segment];
+        assert_eq!(route(&hooked), Route::Plugin);
+
+        // WebM 容器与 Vorbis 音轨保守回退插件
+        let mut webm_dash = dash.clone();
+        webm_dash.ext = Some("webm".to_owned());
+        assert_eq!(route(&webm_dash), Route::Plugin);
+
+        let mut vorbis_dash = dash;
+        vorbis_dash.audio = Track::Codec("vorbis".to_owned());
+        assert_eq!(route(&vorbis_dash), Route::Plugin);
     }
 }

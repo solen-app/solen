@@ -718,6 +718,13 @@ impl Tasks {
         };
         let spec = &row.task.spec;
         let paths: Vec<_> = spec.outputs().into_iter().map(PathBuf::from).collect();
+        let sidecars: Vec<PathBuf> = row
+            .task
+            .result
+            .as_ref()
+            .and_then(|res| res.media.as_deref())
+            .map(|media| media.sidecar_files.clone())
+            .unwrap_or_default();
         let mut torrent_probe = None;
         let playable = match &spec.kind {
             Kind::Hls(hls) => match &hls.output {
@@ -790,10 +797,16 @@ impl Tasks {
             } else {
                 playable
             };
-            check_paths(&paths, playable, located, expected.as_deref(), size)
+            let has_sidecars = sidecars
+                .iter()
+                .any(|p| std::fs::symlink_metadata(p).is_ok());
+            (
+                check_paths(&paths, playable, located, expected.as_deref(), size),
+                has_sidecars,
+            )
         });
         cx.spawn(async move |this, cx| {
-            let result = checking.await;
+            let (result, has_sidecars) = checking.await;
             let _closed = this.update(cx, |this, cx| {
                 let Some(row) = this
                     .row_mut(id)
@@ -802,13 +815,17 @@ impl Tasks {
                     return;
                 };
                 row.present = Some(match result {
-                    Ok(present) => present,
+                    Ok(mut present) => {
+                        present.has_sidecars = has_sidecars;
+                        present
+                    }
                     Err(reason) => Present {
                         playable: false,
                         playable_path: None,
                         openable: false,
                         open_risky: false,
                         shown: None,
+                        has_sidecars,
                         issue: Some(reason),
                     },
                 });
@@ -1785,6 +1802,7 @@ fn check_paths(
             openable,
             open_risky,
             shown: Some(path),
+            has_sidecars: false,
             issue: Some(issue.to_owned()),
         });
     }
@@ -1825,6 +1843,7 @@ fn check_paths(
                     openable,
                     open_risky,
                     shown: Some(path.clone()),
+                    has_sidecars: false,
                     issue: (index > 0).then(|| {
                         tr!(
                             "找不到主文件，已定位到本地 HLS",

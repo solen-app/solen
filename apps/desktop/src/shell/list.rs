@@ -2638,6 +2638,7 @@ mod tests {
         Status::Failed(Failure {
             kind: FailureKind::Network,
             message: "断了".into(),
+            detail: None,
         })
     }
 
@@ -2745,6 +2746,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
                 message: "HTTP 403".into(),
+                detail: None,
             }),
             0,
         );
@@ -2757,6 +2759,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(500),
                 message: "HTTP 500".into(),
+                detail: None,
             }),
             0,
         );

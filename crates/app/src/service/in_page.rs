@@ -133,6 +133,7 @@ impl Shared {
                     "{}；这里没有内置网页，没法到网页里找视频流",
                     failure.message
                 ),
+                detail: None,
             }));
         };
         let order = self.queue_for_page(flow)?;
@@ -443,6 +444,7 @@ impl Shared {
                 Err(failed(Failure {
                     kind: failure.kind,
                     message: format!("{}；{seen}，直接取到的却是网页", failure.message),
+                    detail: None,
                 }))
             }
             Err(error) => Err(failed(Failure::of(&error))),

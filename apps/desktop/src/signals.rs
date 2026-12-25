@@ -92,6 +92,8 @@ pub enum Message {
     Proxy(String),
     Retry(Label, Cause, Duration, u32),
     Retries(Label, Cause, Duration, usize),
+    Failed(solen_app::Failure),
+    MediaWarning(solen_app::MediaWarning),
     Raw(String),
     Added(String),
     Download(String),
@@ -319,6 +321,8 @@ impl Message {
                 joined(what.text(), &why.text()),
                 seconds(*delay)
             ),
+            Self::Failed(failure) => failure.text(crate::i18n::current()),
+            Self::MediaWarning(warning) => warning.text(crate::i18n::current()),
             Self::Raw(detail) => detail.clone(),
             Self::Added(file_name) => tr_format!(
                 "新建 · 保存为 {file_name}",

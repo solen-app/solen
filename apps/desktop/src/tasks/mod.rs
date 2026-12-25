@@ -621,9 +621,9 @@ impl Tasks {
                 }
                 self.ended(id, status, result, total, problems, cx);
             }
-            Event::MediaWarning { id, text } => {
+            Event::MediaWarning { id, warning } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.signal(Level::Warn, Message::Raw(text));
+                    row.signal(Level::Warn, Message::MediaWarning(warning));
                 }
             }
             Event::TotalUnsaved { id, error } => {
@@ -1757,7 +1757,7 @@ fn ended_signal(
             },
         ),
         Status::Paused => (Level::Info, Message::Paused),
-        Status::Failed(failure) => (Level::Error, Message::Raw(failure.message.clone())),
+        Status::Failed(failure) => (Level::Error, Message::Failed(failure.clone())),
         Status::Waiting(_) => (Level::Info, Message::Waiting),
         Status::Preparing | Status::Queued | Status::Running | Status::DiscardUnfinished => {
             unreachable!(

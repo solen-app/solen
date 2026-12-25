@@ -133,6 +133,10 @@ pub fn task(task: &Task) -> Value {
         "segments": task.total,
         "writeOnly": task.write_only,
         "audioOnly": task.spec.hls().is_some_and(|hls| hls.audio_only),
+        "clip": task.spec.hls().and_then(|hls| hls.clip).map(|clip| json!({
+            "startMs": clip.start_ms(),
+            "endMs": clip.end_ms(),
+        })),
         "seeding": task.seeding,
         "torrentSequential": task.spec.torrent().map(|t| t.sequential),
         "torrentPrioritizeFirstLast": task.spec.torrent().map(|t| t.prioritize_first_last),
@@ -424,6 +428,8 @@ fn probe(probe: &Probe) -> Value {
                     .map(|variant| {
                         json!({
                             "index": variant.index,
+                            "name": variant.name,
+                            "roles": variant.roles,
                             "bandwidth": variant.bandwidth,
                             "resolution": variant.resolution.map(|size| (size.width, size.height)),
                             "codecs": variant.codecs,
@@ -444,6 +450,9 @@ fn probe(probe: &Probe) -> Value {
                             "name": audio.name,
                             "language": audio.language,
                             "default": audio.default,
+                            "channels": audio.channels,
+                            "codecs": audio.codecs,
+                            "roles": audio.roles,
                             "bandwidth": audio.bandwidth,
                             "alternate": audio.alternate,
                             "separate": audio.separate,
@@ -470,7 +479,11 @@ fn probe(probe: &Probe) -> Value {
                             "name": sub.name,
                             "language": sub.language,
                             "default": sub.default,
+                            "autoselect": sub.autoselect,
                             "forced": sub.forced,
+                            "codecs": sub.codecs,
+                            "roles": sub.roles,
+                            "bandwidth": sub.bandwidth,
                             "supported": supported,
                             "unsupportedReason": reason,
                         })
@@ -482,10 +495,22 @@ fn probe(probe: &Probe) -> Value {
         .master
         .as_ref()
         .map(|master| master.selected.variant.index);
+    let selected_audio: Vec<usize> = probe
+        .master
+        .as_ref()
+        .map(|master| master.selected.audio.iter().map(|a| a.index).collect())
+        .unwrap_or_default();
+    let selected_subtitles: Vec<usize> = probe
+        .master
+        .as_ref()
+        .map(|master| master.selected.subtitles.iter().map(|s| s.index).collect())
+        .unwrap_or_default();
     json!({
         "live": probe.live,
         "duration": probe.tracks.first().map(|track| millis(track.duration)),
         "selectedVariant": selected_variant,
+        "selectedAudio": selected_audio,
+        "selectedSubtitles": selected_subtitles,
         "variants": variants,
         "audio": audio,
         "subtitles": subtitles,
@@ -830,7 +855,9 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
                 "unsaved": unsaved,
             }),
         ),
-        Event::MediaWarning { id, text } => note(Some(*id), text.clone()),
+        Event::MediaWarning { id, warning } => {
+            note(Some(*id), warning.text(solen_app::Language::Hans))
+        }
         Event::TotalUnsaved { id, error } => {
             note(Some(*id), format!("任务的分片数未能保存：{error}"))
         }

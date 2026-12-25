@@ -161,7 +161,11 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     )
     .actions;
     if row.task.status == Status::Done {
-        if row.present.as_ref().is_none_or(|p| p.shown.is_none()) {
+        if row
+            .present
+            .as_ref()
+            .is_none_or(|p| p.shown.is_none() && !p.has_sidecars)
+        {
             actions.retain(|action| *action != Action::DeleteFiles);
         }
         if let Some(present) = &row.present {
@@ -181,8 +185,20 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         acts.extend(
             actions
                 .into_iter()
-                .filter(|a| matches!(a, Action::OpenSourcePage | Action::StopSeeding))
-                .map(|a| Act::Do(a, Rank::Secondary)),
+                .filter(|a| {
+                    matches!(
+                        a,
+                        Action::Forget | Action::OpenSourcePage | Action::StopSeeding
+                    )
+                })
+                .map(|a| {
+                    let rank = if a == Action::Forget {
+                        Rank::Minor
+                    } else {
+                        Rank::Secondary
+                    };
+                    Act::Do(a, rank)
+                }),
         );
         if row.present.is_some() {
             if matches!(
@@ -433,6 +449,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::OutputTaken,
                 message: String::new(),
+                detail: None,
             }),
             false,
             None,
@@ -463,6 +480,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(404),
                 message: "HTTP 状态 404".into(),
+                detail: None,
             }),
             false,
             None,
@@ -500,6 +518,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
                 message: "HTTP 状态 403".into(),
+                detail: None,
             }),
             false,
             None,
@@ -518,6 +537,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Unrecoverable,
                 message: "bad".into(),
+                detail: None,
             }),
             false,
             None,
@@ -543,10 +563,31 @@ mod tests {
             open_risky: false,
             issue: None,
             shown: None,
+            has_sidecars: false,
         });
         assert_eq!(
             planned(&done, &a),
             [
+                Act::Do(Action::Forget, Rank::Minor),
+                Act::LocateOutput,
+                Act::RecheckOutput,
+                Act::Redownload,
+            ]
+        );
+        // 主视频已被移走但关联外挂字幕仍留在磁盘时，仍提供连同文件删除以清理外挂字幕
+        done.present = Some(Present {
+            playable: false,
+            playable_path: None,
+            openable: false,
+            open_risky: false,
+            issue: None,
+            shown: None,
+            has_sidecars: true,
+        });
+        assert_eq!(
+            planned(&done, &a),
+            [
+                Act::Do(Action::DeleteFiles, Rank::Minor),
                 Act::Do(Action::Forget, Rank::Minor),
                 Act::LocateOutput,
                 Act::RecheckOutput,
@@ -561,6 +602,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
                 message: "HTTP 状态 403".into(),
+                detail: None,
             }),
             false,
             Some(10),
@@ -706,6 +748,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Network,
                 message: crate::pages::engine::webview2_missing_message(),
+                detail: None,
             }),
             false,
             None,
@@ -733,6 +776,7 @@ mod tests {
             openable: false,
             open_risky: false,
             shown: Some("/m/clip.mp4".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
@@ -758,6 +802,7 @@ mod tests {
             openable: true,
             open_risky: false,
             shown: Some("/m/manual.pdf".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
@@ -783,6 +828,7 @@ mod tests {
             openable: true,
             open_risky: true,
             shown: Some("/m/setup.exe".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
@@ -809,6 +855,7 @@ mod tests {
             openable: false,
             open_risky: false,
             shown: Some("/m/Season1".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
@@ -835,6 +882,7 @@ mod tests {
             openable: false,
             open_risky: false,
             shown: Some("/m/MovieDir".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(

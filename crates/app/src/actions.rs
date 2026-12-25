@@ -765,6 +765,7 @@ mod tests {
             live: true,
             audio_only: false,
             subtitles: SubtitleDelivery::default(),
+            clip: None,
         });
         task(kind, "https://a.example/talk.m3u8", status)
     }
@@ -820,6 +821,7 @@ mod tests {
                 live: false,
                 audio_only: false,
                 subtitles: SubtitleDelivery::default(),
+                clip: None,
             }),
             "https://a.example/talk.m3u8",
             Status::Done,
@@ -885,6 +887,7 @@ mod tests {
                 Status::Failed(Failure {
                     kind,
                     message: String::new(),
+                    detail: None,
                 }),
             )
         };
@@ -931,6 +934,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Plugin,
                 message: "未安装".into(),
+                detail: None,
             }),
         );
         let installable = Situation {
@@ -982,6 +986,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::WebGone,
                 message: "[tiktok:live] demo: The channel is not currently live".to_owned(),
+                detail: None,
             }),
         );
         assert_eq!(
@@ -991,6 +996,7 @@ mod tests {
         let live_offline = hls(Status::Failed(Failure {
             kind: FailureKind::WebGone,
             message: "主播当前未开播或直播已结束".to_owned(),
+            detail: None,
         }));
         assert_eq!(
             of(&live_offline, true, false),
