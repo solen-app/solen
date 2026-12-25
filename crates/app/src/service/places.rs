@@ -265,6 +265,44 @@ impl Drop for ConfirmSlotGuard {
 }
 
 impl Handle {
+    /// 写入用户经内置浏览器登录采集的纯内存站点 Cookie（仅对该插件有效，绝不写入数据库）。
+    pub fn set_plugin_browser_cookies(
+        &self,
+        plugin_id: &str,
+        cookies: Vec<solen_plugin::Cookie>,
+    ) -> Result<usize, Error> {
+        let Some(runner) = self.shared.plugins.runner(plugin_id) else {
+            return Err(Error::InvalidInput(format!(
+                "插件 {plugin_id} 未启用或不存在"
+            )));
+        };
+        let clean: Vec<solen_plugin::Cookie> = cookies
+            .into_iter()
+            .filter(|c| {
+                !c.name.is_empty()
+                    && c.name.len() <= 256
+                    && c.value.len() <= 8192
+                    && !c.name.chars().any(char::is_control)
+                    && !c.value.chars().any(char::is_control)
+                    && !c.domain.is_empty()
+                    && c.domain.len() <= 256
+            })
+            .take(128)
+            .collect();
+        let count = clean.len();
+        runner.set_browser_cookies(clean);
+        self.shared.plugins.bump();
+        Ok(count)
+    }
+
+    /// 立即清除指定插件持有的纯内存浏览器 Cookie。
+    pub fn clear_plugin_browser_cookies(&self, plugin_id: &str) {
+        if let Some(runner) = self.shared.plugins.runner(plugin_id) {
+            runner.clear_browser_cookies();
+            self.shared.plugins.bump();
+        }
+    }
+
     /// 汇总当前顶层功能区可见性（0 插件时全为 `false`，界面与纯下载器一致）。
     pub fn workspace_capabilities(&self) -> WorkspaceCapabilities {
         self.shared.workspace_capabilities()

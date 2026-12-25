@@ -205,6 +205,17 @@ pub struct StorageRailState {
     pub active_item_key: Option<String>,
 }
 
+/// 内置浏览器站点登录与 Cookie 同步浮层（纯内存采集，绝不落盘，支持所有声明了公开 hosts 的插件）。
+pub(super) struct BrowserLoginOverlay {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub target_url: String,
+    pub hosts: Vec<String>,
+    pub webview: Entity<solen_webview::WebView>,
+    pub syncing: bool,
+    pub error: Option<String>,
+}
+
 /// 单文件直下入队后的底部非阻断可撤销提示条。
 #[derive(Debug, Clone)]
 pub struct UndoToast {
@@ -236,6 +247,7 @@ pub struct PlacesState {
     pub(super) inline_login: Option<InlineLoginState>,
     pub(super) inline_login_seq: u64,
     pub(super) inline_login_error: Option<String>,
+    pub(super) browser_login: Option<BrowserLoginOverlay>,
     pub(super) storage_rail: Option<StorageRailState>,
     pub(super) storage_rail_filter_input: Entity<InputState>,
     pub(super) storage_rail_filter_query: String,
@@ -626,6 +638,7 @@ impl PlacesState {
             inline_login: None,
             inline_login_seq: 0,
             inline_login_error: None,
+            browser_login: None,
             storage_rail: None,
             storage_rail_filter_input,
             storage_rail_filter_query: String::new(),
@@ -699,6 +712,7 @@ impl PlacesState {
     pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.cmdk.open
             || self.launcher_open
+            || self.browser_login.is_some()
             || self.inline_login.is_some()
             || self
                 .stage_filter_input
@@ -754,6 +768,7 @@ impl PlacesState {
             self.plugin_switcher_open = false;
             self.account_menu_open = false;
             self.launcher_open = false;
+            self.browser_login = None;
             self.rail_drag = None;
             self.invalidate_overview_async();
             self.invalidate_plugin_search_async();
@@ -1805,6 +1820,11 @@ impl PlacesState {
         }
         if section != WorkspaceSection::Places {
             return false;
+        }
+        if self.browser_login.is_some() {
+            self.browser_login = None;
+            cx.notify();
+            return true;
         }
         if self.launcher_open {
             self.close_plugin_launcher(window, cx);
@@ -4202,6 +4222,176 @@ impl PlacesState {
         cx.notify();
     }
 
+    /// 打开内置浏览器网页登录浮层，供用户直接登录并一键同步站点 Cookie 到纯内存插件会话。
+    pub(super) fn start_browser_login(
+        &mut self,
+        plugin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plugin) = self
+            .tasks
+            .read(cx)
+            .service()
+            .plugins()
+            .into_iter()
+            .find(|p| p.id == plugin_id)
+        else {
+            return;
+        };
+        let hosts = plugin_web_hosts(&plugin.hosts);
+        let Some(primary_host) = hosts.first() else {
+            return;
+        };
+        let target_url = format!("https://{primary_host}/");
+        let pname = i18n::plugin(&plugin.name, &plugin.name_i18n).to_owned();
+        let folder = cfg!(target_os = "windows")
+            .then(|| self.tasks.read(cx).data_dir().join("browser-login"));
+        if let Some(dir) = &folder {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let Ok(webview) = solen_webview::WebView::build(
+            folder,
+            |b| b.with_visible(true).with_focused(true),
+            &target_url,
+            &solen_webview::WebProxy::System,
+            |_| {},
+            window,
+            cx,
+        ) else {
+            cx.emit(PlacesEvent::Tell(
+                tr!(
+                    "无法打开内置浏览器登录窗口",
+                    "無法開啟內建瀏覽器登入視窗",
+                    "Unable to open built-in browser login"
+                )
+                .to_owned(),
+            ));
+            return;
+        };
+        let webview = cx.new(|_| webview);
+        self.overview.scope_menu_open = false;
+        self.plugin_switcher_open = false;
+        self.account_menu_open = false;
+        self.launcher_open = false;
+        self.browser_login = Some(BrowserLoginOverlay {
+            plugin_id,
+            plugin_name: pname,
+            target_url,
+            hosts,
+            webview,
+            syncing: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// 从当前内置浏览器登录浮层采集匹配该插件所有 hosts 的 Cookie，写入纯内存插件会话并刷新页面。
+    pub(super) fn sync_browser_login_cookies(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay) = &mut self.browser_login else {
+            return;
+        };
+        if overlay.syncing {
+            return;
+        }
+        overlay.syncing = true;
+        overlay.error = None;
+        let plugin_id = overlay.plugin_id.clone();
+        let plugin_name = overlay.plugin_name.clone();
+        let hosts = overlay.hosts.clone();
+        let webview = overlay.webview.clone();
+        let service = self.tasks.read(cx).service().clone();
+
+        // 在界面线程构造每个 host 的异步 Cookie 读取 future
+        let mut futures = Vec::new();
+        for host in hosts {
+            let url_str = format!("https://{host}/");
+            if let Ok(url) = url::Url::parse(&url_str) {
+                let fut = solen_webview::cookies::cookies_for(webview.read(cx).raw(), &url);
+                futures.push((host, fut));
+            }
+        }
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut collected: Vec<solen_app::plugin::Cookie> = Vec::new();
+            let mut seen = BTreeSet::new();
+            for (host, fut) in futures {
+                if let Ok(list) = fut.await {
+                    for c in list {
+                        if seen.insert((host.clone(), c.name.clone())) {
+                            collected.push(solen_app::plugin::Cookie {
+                                domain: host.clone(),
+                                include_subdomains: true,
+                                name: c.name,
+                                value: c.value,
+                                path: "/".to_owned(),
+                                secure: true,
+                                expires: None,
+                            });
+                        }
+                    }
+                }
+            }
+            let _gone = this.update_in(cx, move |this, window, cx| {
+                if collected.is_empty() {
+                    if let Some(ov) = &mut this.browser_login {
+                        ov.syncing = false;
+                        ov.error = Some(
+                            tr!(
+                                "尚未检测到该站点的登录 Cookie，请先在下方网页完成登录后再点击同步。",
+                                "尚未偵測到該網站的登入 Cookie，請先在下方網頁完成登入後再點擊同步。",
+                                "No site login cookies found yet. Complete sign-in below and try again."
+                            )
+                            .to_owned(),
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                match service.set_plugin_browser_cookies(&plugin_id, collected) {
+                    Ok(count) => {
+                        this.browser_login = None;
+                        this.refresh_capabilities_and_sidebar(window, cx);
+                        this.reload_dataset(DatasetHost::PlacesStage, window, cx);
+                        cx.emit(PlacesEvent::Tell(tr_format!(
+                            "已为 {plugin_name} 同步浏览器登录态（{count} 条 Cookie，仅驻留内存）",
+                            "已為 {plugin_name} 同步瀏覽器登入態（{count} 條 Cookie，僅駐留記憶體）",
+                            "Synced browser session for {plugin_name} ({count} cookies in memory)"
+                        )));
+                    }
+                    Err(err) => {
+                        if let Some(ov) = &mut this.browser_login {
+                            ov.syncing = false;
+                            ov.error = Some(i18n::error(&err));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 清除指定插件的纯内存浏览器登录态。
+    pub(super) fn disconnect_browser_login(
+        &mut self,
+        plugin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tasks
+            .read(cx)
+            .service()
+            .clear_plugin_browser_cookies(&plugin_id);
+        self.refresh_capabilities_and_sidebar(window, cx);
+        cx.notify();
+    }
+
     /// 打开全部插件快速切换弹窗。
     pub(super) fn open_plugin_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overview.scope_menu_open = false;
@@ -5268,6 +5458,29 @@ fn collect_plugin_names(service: &solen_app::Service) -> BTreeMap<String, String
             (p.id, title)
         })
         .collect()
+}
+
+/// 从插件清单声明的 `hosts` 中提取用于内置浏览器登录的公开主机列表（非 `api.` 主机优先）。
+pub(super) fn plugin_web_hosts(hosts: &[solen_app::plugin::HostPattern]) -> Vec<String> {
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut seen = BTreeSet::new();
+    for pat in hosts {
+        let host = match pat {
+            solen_app::plugin::HostPattern::Exact(h)
+            | solen_app::plugin::HostPattern::Subdomains(h) => h.as_str(),
+        };
+        if !seen.insert(host) {
+            continue;
+        }
+        if host.starts_with("api.") {
+            secondary.push(host.to_owned());
+        } else {
+            primary.push(host.to_owned());
+        }
+    }
+    primary.extend(secondary);
+    primary
 }
 
 fn is_auth_error(error: &solen_app::Error) -> bool {

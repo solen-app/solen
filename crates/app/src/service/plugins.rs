@@ -911,7 +911,7 @@ impl Plugins {
         self.changes.subscribe()
     }
 
-    fn bump(&self) {
+    pub(super) fn bump(&self) {
         self.changes
             .send_modify(|count| *count = count.wrapping_add(1));
     }
@@ -4033,6 +4033,10 @@ fn info(
         name_i18n: entry.name_i18n.clone(),
         badge: manifest.and_then(|m| m.badge.clone()),
         has_icon: manifest.is_some_and(|m| m.icon.is_some()),
+        has_browser_cookies: entry
+            .runner
+            .as_ref()
+            .is_some_and(|runner| runner.has_browser_cookies()),
         author: manifest.and_then(|manifest| manifest.author.clone()),
         description: manifest.and_then(|manifest| manifest.description.clone()),
         description_i18n: manifest

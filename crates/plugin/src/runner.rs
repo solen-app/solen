@@ -267,6 +267,8 @@ pub struct Runner {
     closing: CancellationToken,
     /// 插件已热换为新运行器：不再留存空闲子进程，允许在途任务自然收尾后退场。
     retired: AtomicBool,
+    /// 用户经内置浏览器登录采集的纯内存站点 Cookie（仅发给本插件协议 3 RPC，绝不落盘）。
+    browser_cookies: Mutex<Vec<crate::Cookie>>,
 }
 
 impl Runner {
@@ -312,7 +314,38 @@ impl Runner {
             hooks: Mutex::new(Vec::new()),
             closing: CancellationToken::new(),
             retired: AtomicBool::new(false),
+            browser_cookies: Mutex::new(Vec::new()),
         }
+    }
+
+    /// 写入用户经内置浏览器登录采集的纯内存站点 Cookie（替换旧值，空列表即清除）。
+    pub fn set_browser_cookies(&self, cookies: Vec<crate::Cookie>) {
+        let mut guard = self
+            .browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = cookies;
+    }
+
+    /// 清除本插件持有的纯内存浏览器 Cookie。
+    pub fn clear_browser_cookies(&self) {
+        self.set_browser_cookies(Vec::new());
+    }
+
+    /// 本插件当前是否持有纯内存浏览器 Cookie。
+    pub fn has_browser_cookies(&self) -> bool {
+        !self
+            .browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    fn browser_cookies_snapshot(&self) -> Vec<crate::Cookie> {
+        self.browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn plugin(&self) -> &LoadedPlugin {
@@ -1236,6 +1269,12 @@ impl Runner {
         self.ensure_op(op)?;
         if let Some(acc) = account_id {
             validate_account_id(acc).map_err(PluginError::Other)?;
+        }
+        let browser_cookies = self.browser_cookies_snapshot();
+        if !browser_cookies.is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("cookies".to_owned(), serde_json::json!(browser_cookies));
         }
         if self.is_multiplex() {
             if self.closing.is_cancelled() || self.slots.is_closed() {
