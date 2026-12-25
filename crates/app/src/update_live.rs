@@ -53,8 +53,17 @@ pub enum LiveUpdateEvent {
 
 /// 前台只读 WebSocket 订阅句柄：释放即自动取消后台任务并关闭连接。
 pub struct UpdateSubscription {
-    pub events: mpsc::UnboundedReceiver<LiveUpdateEvent>,
+    events: mpsc::UnboundedReceiver<LiveUpdateEvent>,
     _task: AbortOnDropHandle<()>,
+}
+
+impl UpdateSubscription {
+    /// 等待下一条实时更新广播事件；后台订阅任务结束时返回 `None`。
+    ///
+    /// 通过方法接收而非公开字段，确保调用方在 `async move` 闭包中整体持有本句柄及其 `_task`。
+    pub async fn recv(&mut self) -> Option<LiveUpdateEvent> {
+        self.events.recv().await
+    }
 }
 
 /// 启动只读 WebSocket 实时更新订阅后台循环。

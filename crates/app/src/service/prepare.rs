@@ -15,6 +15,7 @@
 //! 能下的格式时到网页里找流；装坏了时停下等用户重装。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -263,6 +264,33 @@ pub enum Answer {
     Duplicate(DuplicateChoice),
 }
 
+/// 未定稿任务在准备期绑定的启动约束（仅存内存，随定稿或放弃清理），防止暂停/失败后 `resume` 退回 [`Entry::Fresh`]。
+#[derive(Debug, Clone)]
+pub(super) enum PendingEntryMode {
+    Unclaimed,
+    PreferredPlugin(String),
+    ContractResolved {
+        source_plugin: Option<String>,
+        allow_same_plugin_resolve: bool,
+    },
+}
+
+impl PendingEntryMode {
+    pub(super) fn into_entry(self) -> Entry {
+        match self {
+            Self::Unclaimed => Entry::Unclaimed,
+            Self::PreferredPlugin(pid) => Entry::PreferredPlugin(pid),
+            Self::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            } => Entry::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            },
+        }
+    }
+}
+
 /// 一轮准备从哪里走起。
 pub(super) enum Entry {
     /// 从头：认地址（磁力链接、种子文件为取种子信息）
@@ -270,6 +298,13 @@ pub(super) enum Entry {
     Browser(Vec<BrowserVideo>),
     FindPlugin,
     Authorized(String),
+    /// 粘贴浮层在多插件重叠认领中由用户显式选定的候选插件
+    PreferredPlugin(String),
+    /// 位置与契约下载项入队：已完成契约解析（或带私有头），仅允许在不含外部 HTTP 敏感头且运行时唯一胜出者仍为同一 `source_plugin` 时回交该插件，绝不跨插件转发 Cookie 或 `account_id`
+    ContractResolved {
+        source_plugin: Option<String>,
+        allow_same_plugin_resolve: bool,
+    },
     Headers,
     Return(Box<Asked>),
     /// 先装或重装这个插件，再从头
@@ -536,26 +571,98 @@ fn maybe_torrent(info: &FileInfo) -> bool {
     (typed || named) && info.length.is_none_or(|length| length <= TORRENT_LIMIT)
 }
 
-/// 直播的格式里交给自己的 HLS 引擎录的那个：能由自己的引擎下且不依赖插件回调或附加查询参数的 HLS 格式里有视频的，取最高的一档
-/// （同高取码率高的）；没有时为 None（带回调的直播转交内置网页）。
-fn live_format(formats: &[Format]) -> Option<&Format> {
-    formats
+/// 经引擎探测可用的直播流候选。
+pub(super) struct ProbedLiveStream {
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub probe: Probe,
+}
+
+/// 探测直播候选列表全部失败时的归因。
+pub(super) enum LiveProbeError {
+    /// 本次探测被取消
+    Cancelled,
+    /// 没有候选能通过探测，首因来自引擎网络或清单错误
+    Core(CoreError),
+    /// 候选请求头不合法（归因插件故障）
+    InvalidHeaders(String),
+    /// 所有探测成功的候选均为非直播清单（如直播已结束的静态垫片或回放）
+    NotLive,
+    /// 候选列表为空
+    Empty,
+}
+
+/// 格式能否直接交由宿主核心（`hs-m3u8-core`）录制直播：无插件回调与附加查询参数的 HTTP(S) HLS 或自动下载 DASH 清单，且可能包含视频。
+fn is_engine_live_format(format: &Format) -> bool {
+    let url_ok = Url::parse(&format.url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+    if !url_ok
+        || !format.hooks.is_empty()
+        || format.segment_query.is_some()
+        || format.key_query.is_some()
+        || !format.video.maybe()
+    {
+        return false;
+    }
+    match format.protocol {
+        Protocol::Hls => route(format) == Route::Own,
+        Protocol::Dash => format.download == solen_plugin::DownloadBy::Auto,
+        Protocol::Http | Protocol::Other(_) => false,
+    }
+}
+
+fn live_short_side(format: &Format) -> Option<u32> {
+    match (format.width, format.height) {
+        (Some(w), Some(h)) => Some(w.min(h)),
+        (_, h) => h,
+    }
+}
+
+/// 比较两个直播格式在目标画质上限 `max_height` 下的优先级（值更大者优先）。
+fn compare_live_format(
+    a: &Format,
+    b: &Format,
+    max_height: Option<NonZeroU32>,
+) -> std::cmp::Ordering {
+    let rank_height = |f: &Format| -> (u8, u32, u32) {
+        let side = live_short_side(f);
+        match (max_height.map(NonZeroU32::get), side) {
+            // 有上限且不超过上限：短边越大越优先
+            (Some(limit), Some(s)) if s <= limit => (3, s, 0),
+            // 有上限但全部超上限：短边越接近上限（越小）越优先
+            (Some(_), Some(s)) => (2, 0, u32::MAX - s),
+            // 未设上限：短边越大越优先
+            (None, Some(s)) => (3, s, 0),
+            // 未标明分辨率：排在明确分辨率之后，按码率比较
+            (_, None) => (1, 0, 0),
+        }
+    };
+    let proto_rank = |f: &Format| -> u8 {
+        match f.protocol {
+            Protocol::Hls => 2,
+            Protocol::Dash => 1,
+            _ => 0,
+        }
+    };
+    rank_height(a)
+        .cmp(&rank_height(b))
+        .then_with(|| {
+            a.bitrate
+                .unwrap_or(0.0)
+                .total_cmp(&b.bitrate.unwrap_or(0.0))
+        })
+        .then_with(|| proto_rank(a).cmp(&proto_rank(b)))
+}
+
+/// 按画质偏好与可用性排序并按 URL 去重后的直播清单候选列表（HLS 与宿主原生支持的 DASH）。
+pub(super) fn live_candidates(formats: &[Format], max_height: Option<NonZeroU32>) -> Vec<&Format> {
+    let mut ranked: Vec<&Format> = formats
         .iter()
-        .filter(|format| {
-            format.protocol == Protocol::Hls
-                && route(format) == Route::Own
-                && format.hooks.is_empty()
-                && format.segment_query.is_none()
-                && format.key_query.is_none()
-                && format.video.maybe()
-        })
-        .max_by(|a, b| {
-            a.height.cmp(&b.height).then(
-                a.bitrate
-                    .unwrap_or(0.0)
-                    .total_cmp(&b.bitrate.unwrap_or(0.0)),
-            )
-        })
+        .filter(|format| is_engine_live_format(format))
+        .collect();
+    ranked.sort_by(|a, b| compare_live_format(b, a, max_height));
+    let mut seen = BTreeSet::new();
+    ranked.retain(|format| seen.insert(format.url.as_str()));
+    ranked
 }
 
 /// 种子文件取文件主名，其余由地址得出。磁力链接在校验时取显示名或信息哈希。
@@ -574,9 +681,9 @@ pub(super) fn pending_title(url: &Url) -> String {
     }
 }
 
-/// 没让用户选轨时 HLS / DASH 的选轨：锁定探测时按设置偏好与上限选出的变体及其默认独立音轨（按身份）；
-/// 来源本身是媒体播放列表时为最高画质、默认音频。
-fn default_preference(probe: &Probe) -> Preference {
+/// 没让用户选轨时 HLS / DASH 的选轨：多变体时锁定探测按偏好选出的变体及其默认独立音轨（按身份）；
+/// 单变体或媒体播放列表时用 `VariantChoice::Best`，避免单变体直播主清单的实时码率（BANDWIDTH）小幅波动导致重连报变体缺失。
+pub(super) fn default_preference(probe: &Probe) -> Preference {
     let Some(master) = &probe.master else {
         return Preference::default();
     };
@@ -585,8 +692,13 @@ fn default_preference(probe: &Probe) -> Preference {
         [audio] => Renditions::These(vec![audio.choice()]),
         _ => unreachable!("来源默认最多选中一条独立音轨"),
     };
+    let variant = if master.variants.len() <= 1 {
+        VariantChoice::Best
+    } else {
+        master.selected.variant.choice()
+    };
     Preference {
-        variant: master.selected.variant.choice(),
+        variant,
         audio,
         ..Preference::default()
     }
@@ -964,7 +1076,8 @@ pub(super) struct AddMeta {
     pub source_browser: Option<crate::BrowserKind>,
     pub suggested_filename: Option<String>,
     pub incognito: bool,
-    pub plugin_account: Option<String>,
+    /// 预绑定的 `(owner_plugin_id, account_id)`，编译期确保所有预绑定调用方显式指明真实源插件
+    pub plugin_account: Option<(String, String)>,
     pub proxy: crate::TaskProxy,
     pub speed_limit: Option<std::num::NonZeroU64>,
     pub start_paused: bool,
@@ -1150,6 +1263,38 @@ impl Shared {
                 plugin_account: None,
                 redownload_preset: None,
             },
+        )
+        .await
+    }
+
+    pub(super) async fn add_with_paste_choice(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        auto_categorize: bool,
+        preferred_plugin: Option<String>,
+    ) -> Result<Task, Error> {
+        let entry = match preferred_plugin {
+            Some(plugin_id) => Entry::PreferredPlugin(plugin_id),
+            None => Entry::Unclaimed,
+        };
+        self.add_starting(
+            intake,
+            created_at,
+            AddMeta {
+                expires_at: None,
+                auto_categorize,
+                source_page: None,
+                source_browser: None,
+                suggested_filename: None,
+                incognito: false,
+                proxy: Default::default(),
+                speed_limit: None,
+                start_paused: false,
+                plugin_account: None,
+                redownload_preset: None,
+            },
+            entry,
         )
         .await
     }
@@ -1495,7 +1640,7 @@ impl Shared {
                 torrent: torrent
                     .as_ref()
                     .map(|(info_hash, resume)| (info_hash.as_str(), resume.as_deref())),
-                plugin_account: plugin_account.as_deref(),
+                plugin_account: plugin_account.as_ref().map(|(_, acc)| acc.as_str()),
             },
             created_at,
         )?;
@@ -1537,6 +1682,10 @@ impl Shared {
         }
         if let Some(preset) = redownload_preset {
             lock(&self.redownload_presets).insert(id, preset);
+        }
+        self.sync_pending_entry_mode(id, &entry);
+        if let Some((owner_pid, _)) = plugin_account {
+            lock(&self.pending_account_owners).insert(id, owner_pid);
         }
         if start_paused {
             self.commit(tx, applied)?;
@@ -1581,12 +1730,17 @@ impl Shared {
             && store::reselect_page(&tx, id)?;
         if matches!(entry, Entry::FindPlugin) && task.plugin_account.take().is_some() {
             store::set_task_plugin_account(&tx, id, None)?;
+            lock(&self.pending_account_owners).remove(&id);
         }
         task.status = Status::Preparing;
         store::set_status(&tx, id, &task.status)?;
         let refetch = matches!(
             entry,
-            Entry::Fresh | Entry::Headers | Entry::Install(_) | Entry::Unclaimed
+            Entry::Fresh
+                | Entry::Headers
+                | Entry::Install(_)
+                | Entry::Unclaimed
+                | Entry::ContractResolved { .. }
         ) && !intake::torrent_source(&task.spec.url);
         if refetch {
             // 之前从这个地址取回的种子作废：这一轮重新取，照取到的再记
@@ -1604,11 +1758,16 @@ impl Shared {
                 videos
             }
         });
+        let saved_mode = lock(&self.pending_entries).get(&id).cloned();
         let restart = || {
             if reopen_page {
                 Entry::Page
+            } else if let Some(videos) = restore {
+                Entry::Browser(videos)
+            } else if let Some(mode) = saved_mode {
+                mode.into_entry()
             } else {
-                restore.map_or(Entry::Fresh, Entry::Browser)
+                Entry::Fresh
             }
         };
         let entry = if matches!(entry, Entry::Headers) {
@@ -1634,6 +1793,7 @@ impl Shared {
         } else {
             entry
         };
+        self.sync_pending_entry_mode(id, &entry);
         if matches!(entry, Entry::Page) {
             lock(&self.browsing_pages).insert(id);
         } else {
@@ -1654,7 +1814,11 @@ impl Shared {
         }
         let step = match &entry {
             Entry::Browser(_) | Entry::Return(_) => Step::Probing,
-            Entry::FindPlugin | Entry::Authorized(_) | Entry::Headers => Step::Identifying,
+            Entry::FindPlugin
+            | Entry::Authorized(_)
+            | Entry::PreferredPlugin(_)
+            | Entry::ContractResolved { .. }
+            | Entry::Headers => Step::Identifying,
             Entry::Fresh if intake::torrent_source(&task.spec.url) => {
                 Step::Metadata(MetadataProgress::default())
             }
@@ -2338,6 +2502,53 @@ impl Shared {
                     )),
                 }
             }
+            Entry::PreferredPlugin(plugin) => {
+                let (task, folder, settings) = self.unsettled(flow)?;
+                if self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "该网站的内容受 DRM 保护，无法下载",
+                    ));
+                }
+                if self
+                    .plugin_claims_url_for_paste(&plugin, &task.spec.url, &flow.cancel)
+                    .await
+                {
+                    self.resolve(flow, &task, folder, &settings, plugin).await
+                } else {
+                    Err(Stop::failed(
+                        FailureKind::Plugin,
+                        "所选插件未认领此网址或已被停用",
+                    ))
+                }
+            }
+            Entry::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            } => {
+                let (mut task, folder, settings) = self.unsettled(flow)?;
+                if self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "该网站的内容受 DRM 保护，无法下载",
+                    ));
+                }
+                if allow_same_plugin_resolve
+                    && let Some(src_pid) = source_plugin
+                    && matches!(
+                        self.claim(&task.spec.url, &flow.cancel).await,
+                        Claim::Plugin(ref winner) if winner == &src_pid
+                    )
+                {
+                    return self.resolve(flow, &task, folder, &settings, src_pid).await;
+                }
+                if task.plugin_account.take().is_some() {
+                    lock(&self.pending_account_owners).remove(&flow.id);
+                    self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
+                        .map_err(|error| Stop::of(&error))?;
+                }
+                self.fresh(flow, false).await
+            }
             Entry::Headers => unreachable!("更换请求头后从头准备"),
             Entry::Settle(draft) => Ok(Next::Settle(draft)),
             Entry::Stream(adopted) => {
@@ -2464,6 +2675,12 @@ impl Shared {
             return self.torrent(flow, &task, folder, &settings).await;
         }
         let mut unasked: Option<String> = None;
+        if !claiming && self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
+            return Err(Stop::failed(
+                FailureKind::Unsupported,
+                "该网站的内容受 DRM 保护，无法下载",
+            ));
+        }
         if claiming {
             loop {
                 self.step(flow, Step::Identifying);
@@ -2818,13 +3035,11 @@ impl Shared {
                     self.plugins.unavailable_reason(&plugin),
                 ));
             };
-            // 防跨插件账号上下文泄密：若未定稿任务预绑定了插件账号，核对其来源插件批次是否仍与当前认领插件一致；
+            // 防跨插件账号上下文泄密：若未定稿任务预绑定了插件账号，核对其来源插件批次（或非批次单任务静态归属）是否仍与当前认领插件一致；
             // 一旦站点归属切换或原插件停用/卸载导致由另一插件接管，立即剥离原插件账号并清零落盘。
-            if task.plugin_account.is_some()
-                && let Some(bid) = task.batch_id
-            {
-                let mismatched_source = self
-                    .write(|tx| {
+            if task.plugin_account.is_some() {
+                let mismatched_source = if let Some(bid) = task.batch_id {
+                    self.write(|tx| {
                         let mismatch = match crate::batch_store::get_batch(tx, bid)? {
                             Some(batch) => match &batch.source {
                                 crate::BatchSource::Plugin { plugin_id, .. } => {
@@ -2839,7 +3054,22 @@ impl Shared {
                         }
                         Ok(mismatch)
                     })
-                    .map_err(|error| Stop::of(&error))?;
+                    .map_err(|error| Stop::of(&error))?
+                } else {
+                    let owner_matches = lock(&self.pending_account_owners)
+                        .get(&flow.id)
+                        .is_some_and(|owner| owner == &plugin)
+                        || super::places::is_same_plugin_virtual_url(
+                            Some(plugin.as_str()),
+                            &task.spec.url,
+                        );
+                    if !owner_matches {
+                        lock(&self.pending_account_owners).remove(&flow.id);
+                        self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
+                            .map_err(|error| Stop::of(&error))?;
+                    }
+                    !owner_matches
+                };
                 if mismatched_source {
                     task.plugin_account = None;
                 }
@@ -2918,22 +3148,113 @@ impl Shared {
                     plugin: plugin.clone(),
                 },
             );
-            let resolving = self
-                .resolving_with(
-                    runner,
-                    task.spec.url.clone(),
-                    &effective,
-                    flow.cancel.clone(),
-                    super::resolve::ResolveOptions {
-                        task_id: Some(task.id),
-                        account_id: attempt_account.clone(),
-                        preference: settings.web_preference,
-                        max_height: settings.max_height,
-                        route: task.proxy.clone(),
-                    },
-                )
-                .map_err(|error| Stop::of(&error))?;
-            let outcome = {
+            // 协议 3 声明了 claims.resolve_url 时优先走新契约：返回容器引用直接中止并引导走位置/浮层，
+            // 绝不将容器链接误塞入下载队列或跌入内置网页变成「网页中未找到视频」假任务；
+            // AccountRequired / Broken 等错误统一汇入下方原分支，保留多账号轮转与登录/损坏引导。
+            let mut v3_outcome_override: Option<Result<PluginResolved, PluginError>> = None;
+            if runner.plugin().manifest.protocol >= solen_plugin::PROTOCOL_V3
+                && runner
+                    .plugin()
+                    .manifest
+                    .ops
+                    .contains(&solen_plugin::Op::ClaimsResolveUrl)
+            {
+                let route_proxy = task.proxy.effective(settings.proxy.clone());
+                let proxy_url = super::resolve::proxy_url_for(&route_proxy, &task.spec.url)
+                    .map_err(|error| Stop::Failed(Failure::of_plugin(&error)))?;
+                let v3_outcome = {
+                    let Some(Ok(_permit)) = flow
+                        .cancel
+                        .run_until_cancelled(self.prepare_permits.acquire())
+                        .await
+                    else {
+                        return Err(Stop::Cancelled);
+                    };
+                    if let Err(err) = self.plugins.ensure_runtimes().await {
+                        Err(err)
+                    } else {
+                        runner
+                            .resolve_url(
+                                &task.spec.url,
+                                attempt_account.as_deref(),
+                                proxy_url.as_ref(),
+                                &flow.cancel,
+                            )
+                            .await
+                    }
+                };
+                match v3_outcome {
+                    Ok(solen_plugin::ResolveUrlOutput::Open(_)) => {
+                        return Err(Stop::failed(
+                            FailureKind::Unsupported,
+                            "此链接指向目录、频道或合集容器，请通过搜索与粘贴浮层打开位置浏览并选择文件",
+                        ));
+                    }
+                    Ok(solen_plugin::ResolveUrlOutput::Download(mut items)) => {
+                        if items.len() == 1 {
+                            let item = items.remove(0);
+                            let (_, secret_headers) =
+                                crate::browser::split_sensitive_headers(&item.headers);
+                            if !secret_headers.is_empty() {
+                                self.write(|tx| store::mark_private(tx, flow.id))
+                                    .map_err(|error| Stop::of(&error))?;
+                                // 仅做内存敏感标记占位，完整头交由 follow_plugin_redirect 在跨源合并后统一拆分入 ephemeral_headers，
+                                // 避免提前剥离导致跨源重定向清空敏感头或未清理旧扩展 Cookie。
+                                lock(&self.ephemeral_headers).entry(flow.id).or_default();
+                            }
+                            v3_outcome_override =
+                                Some(Ok(PluginResolved::Redirect(solen_plugin::Redirect {
+                                    url: item.url,
+                                    headers: item.headers,
+                                    expected_checksum: item.expected_checksum,
+                                })));
+                        } else {
+                            let entries = items
+                                .into_iter()
+                                .map(|item| solen_plugin::Entry {
+                                    url: Some(item.url),
+                                    id: item.id,
+                                    title: item.title,
+                                    duration: item.duration,
+                                    size: item.size,
+                                    expected_checksum: item.expected_checksum,
+                                })
+                                .collect();
+                            v3_outcome_override = Some(Ok(PluginResolved::Entries(entries)));
+                        }
+                    }
+                    Err(PluginError::Unsupported(_))
+                        if runner
+                            .plugin()
+                            .manifest
+                            .ops
+                            .contains(&solen_plugin::Op::Resolve) =>
+                    {
+                        // 仅当插件同时声明旧 resolve 时继续回退
+                    }
+                    Err(error) => {
+                        v3_outcome_override = Some(Err(error));
+                    }
+                }
+            }
+            let outcome = if let Some(v3_res) = v3_outcome_override {
+                v3_res
+            } else {
+                let resolving = self
+                    .resolving_with(
+                        runner,
+                        task.spec.url.clone(),
+                        &effective,
+                        flow.cancel.clone(),
+                        super::resolve::ResolveOptions {
+                            task_id: Some(task.id),
+                            account_id: attempt_account.clone(),
+                            preference: settings.web_preference,
+                            max_height: settings.max_height,
+                            route: task.proxy.clone(),
+                        },
+                    )
+                    .map_err(|error| Stop::of(&error))?;
                 let Some(Ok(_permit)) = flow
                     .cancel
                     .run_until_cancelled(self.prepare_permits.acquire())
@@ -3021,6 +3342,7 @@ impl Shared {
                                 rejected_accounts.push(acc);
                             }
                             if task.plugin_account.is_some() {
+                                lock(&self.pending_account_owners).remove(&flow.id);
                                 self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
                                     .map_err(|error| Stop::of(&error))?;
                                 task.plugin_account = None;
@@ -3143,6 +3465,12 @@ impl Shared {
             return self
                 .live_stream(flow, &task, &resolved, folder, settings)
                 .await;
+        }
+        if resolved.media.live == Live::Upcoming {
+            return Err(Stop::failed(
+                FailureKind::WebGone,
+                "直播尚未开始，请开播后重试",
+            ));
         }
         if resolved.choices.is_empty() {
             let failure = Failure {
@@ -3400,8 +3728,94 @@ impl Shared {
         }
     }
 
-    /// 插件解析出的是直播（正在播，或回放还在处理）：取它交给自己的引擎的 HLS 格式（[`live_format`]），带着格式的
-    /// 请求头与 Cookie 探测，照探测到的定（同别的 HLS，任务照视频的标题取名）；没有这样的格式时到网页里找流。
+    /// 按序探测直播清单候选，返回首个探测成功的流；
+    /// `require_live` 为真时跳过非直播清单（`!probe.live`），避免静默选到垫片或触发 `KindMismatch`；
+    /// 探测前校验插件给出的请求头合法性，且仅当候选未显式携带 `Cookie` 时补入与目标流匹配的扩展内存 Cookie。
+    pub(super) async fn probe_live_candidates(
+        &self,
+        task_id: TaskId,
+        formats: &[Format],
+        proxy: &Proxy,
+        settings: &Settings,
+        require_live: bool,
+        cancel: &CancellationToken,
+    ) -> Result<ProbedLiveStream, LiveProbeError> {
+        let candidates = live_candidates(formats, settings.max_height);
+        if candidates.is_empty() {
+            return Err(LiveProbeError::Empty);
+        }
+        let mut first_core_error: Option<CoreError> = None;
+        let mut first_header_error: Option<String> = None;
+        let mut saw_non_live = false;
+        for format in candidates {
+            let Ok(url) = Url::parse(&format.url) else {
+                continue;
+            };
+            let mut headers = format.headers.clone();
+            headers.extend(
+                format
+                    .cookie
+                    .as_ref()
+                    .map(|cookie| ("Cookie".to_owned(), cookie.clone())),
+            );
+            let bad_header = headers.iter().find_map(|(name, value)| {
+                check_option_header(name, value)
+                    .err()
+                    .map(|reason| format!("插件返回的请求头无效（{name}）：{reason}"))
+            });
+            if let Some(reason) = bad_header {
+                if first_header_error.is_none() {
+                    first_header_error = Some(reason);
+                }
+                continue;
+            }
+            let probe_headers = if headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            {
+                headers.clone()
+            } else {
+                self.with_extension_cookies_for_url(task_id, &url, &headers)
+            };
+            let mut source = Source::new(url.clone());
+            source.preference = crate::preference::probe_preference(settings);
+            source.http.headers = probe_headers;
+            source.http.proxy = proxy.clone();
+            let probed = cancel.run_until_cancelled(self.engine.probe(&source)).await;
+            let Some(result) = probed else {
+                return Err(LiveProbeError::Cancelled);
+            };
+            match result {
+                Ok(probe) if require_live && !probe.live => {
+                    saw_non_live = true;
+                }
+                Ok(probe) => {
+                    return Ok(ProbedLiveStream {
+                        url,
+                        headers,
+                        probe,
+                    });
+                }
+                Err(error) => {
+                    if first_core_error.is_none() {
+                        first_core_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_core_error {
+            Err(LiveProbeError::Core(error))
+        } else if saw_non_live {
+            Err(LiveProbeError::NotLive)
+        } else if let Some(reason) = first_header_error {
+            Err(LiveProbeError::InvalidHeaders(reason))
+        } else {
+            Err(LiveProbeError::Empty)
+        }
+    }
+
+    /// 插件解析出的是直播（正在播，或回放还在处理）：按画质偏好依次探测可由宿主引擎录制的 HLS / DASH 直播清单，
+    /// 首个可用流按探测结果定稿；若无可用清单候选（或探测结果疑似网页拦截）则转交内置网页找流。
     async fn live_stream(
         self: &Arc<Self>,
         flow: &Flow,
@@ -3410,33 +3824,60 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
-        let Some(format) = live_format(&resolved.media.formats) else {
+        if live_candidates(&resolved.media.formats, settings.max_height).is_empty() {
             let failure = Failure {
                 kind: FailureKind::Unsupported,
-                message: "直播没有 HLS 格式".to_owned(),
+                message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
             };
             return self
                 .in_page(flow, task, folder, settings, failure, false)
                 .await;
-        };
-        let url = Url::parse(&format.url).expect("交给自己的引擎的格式地址是 http(s) 的");
-        let mut headers = format.headers.clone();
-        headers.extend(
-            format
-                .cookie
-                .as_ref()
-                .map(|cookie| ("Cookie".to_owned(), cookie.clone())),
-        );
+        }
         self.step(flow, Step::Probing);
-        let mut source = Source::new(url.clone());
-        source.preference = crate::preference::probe_preference(settings);
-        source.http.headers.clone_from(&headers);
-        source.http.proxy = settings.proxy.clone();
-        let probe = self
-            .engine
-            .probe(&source)
+        let proxy = task.proxy.effective(settings.proxy.clone());
+        let require_live = resolved.media.live == Live::Now;
+        let ProbedLiveStream {
+            url,
+            headers,
+            probe,
+        } = match self
+            .probe_live_candidates(
+                task.id,
+                &resolved.media.formats,
+                &proxy,
+                settings,
+                require_live,
+                &flow.cancel,
+            )
             .await
-            .map_err(|error| Stop::Failed(Failure::of(&error)))?;
+        {
+            Ok(probed) => probed,
+            Err(LiveProbeError::Cancelled) => return Err(Stop::Cancelled),
+            Err(LiveProbeError::Core(error)) if maybe_a_page(&error) => {
+                return self
+                    .in_page(flow, task, folder, settings, Failure::of(&error), false)
+                    .await;
+            }
+            Err(LiveProbeError::Core(error)) => return Err(Stop::Failed(Failure::of(&error))),
+            Err(LiveProbeError::InvalidHeaders(reason)) => {
+                return Err(Stop::failed(FailureKind::Plugin, reason));
+            }
+            Err(LiveProbeError::NotLive) => {
+                return Err(Stop::failed(
+                    FailureKind::WebGone,
+                    "主播当前未开播或直播已结束",
+                ));
+            }
+            Err(LiveProbeError::Empty) => {
+                let failure = Failure {
+                    kind: FailureKind::Unsupported,
+                    message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                };
+                return self
+                    .in_page(flow, task, folder, settings, failure, false)
+                    .await;
+            }
+        };
         let title = naming::clean_title(&resolved.media.title);
         let origin = Origin {
             url,
@@ -3632,6 +4073,8 @@ impl Shared {
                 lock(&self.ephemeral_headers).insert(id, secret);
             }
             lock(&self.video_choices).remove(&id);
+            lock(&self.pending_entries).remove(&id);
+            lock(&self.pending_account_owners).remove(&id);
             if incognito && let Some(pair) = pair {
                 lock(&self.private_pairs).insert(id, pair);
             }
@@ -4070,4 +4513,181 @@ pub(super) fn merge_redirect_headers(
         }
     }
     merged
+}
+
+#[cfg(test)]
+mod live_tests {
+    use std::num::NonZeroU32;
+
+    use hs_m3u8_core::{MasterInfo, Probe, Selected, VariantInfo};
+    use solen_plugin::{DownloadBy, Format, Protocol, Track};
+
+    use super::*;
+
+    fn fmt(
+        id: &str,
+        url: &str,
+        protocol: Protocol,
+        height: Option<u32>,
+        bitrate: Option<f64>,
+    ) -> Format {
+        Format {
+            id: id.to_owned(),
+            url: url.to_owned(),
+            protocol,
+            ext: Some("mp4".to_owned()),
+            video: Track::Codec("h264".to_owned()),
+            audio: Track::Unknown,
+            width: None,
+            height,
+            fps: None,
+            bitrate,
+            size: None,
+            note: None,
+            language: None,
+            language_preference: None,
+            dynamic_range: None,
+            headers: Vec::new(),
+            cookie: None,
+            chunk_size: None,
+            available_at: None,
+            download: DownloadBy::Auto,
+            hooks: Vec::new(),
+            segment_query: None,
+            key_query: None,
+        }
+    }
+
+    #[test]
+    fn live_candidates_dedup_rank_and_accept_auto_dash() {
+        let mut plugin_dash = fmt(
+            "dash-plugin",
+            "https://cdn.example/p.mpd",
+            Protocol::Dash,
+            Some(1080),
+            Some(3000.0),
+        );
+        plugin_dash.download = DownloadBy::Plugin;
+        let mut audio_only = fmt(
+            "hls-audio",
+            "https://cdn.example/a.m3u8",
+            Protocol::Hls,
+            None,
+            Some(128.0),
+        );
+        audio_only.video = Track::Absent;
+        let formats = vec![
+            fmt(
+                "flv-hd",
+                "https://cdn.example/hd.flv",
+                Protocol::Http,
+                Some(1080),
+                Some(2000.0),
+            ),
+            fmt(
+                "hls-4k",
+                "https://cdn.example/4k.m3u8",
+                Protocol::Hls,
+                Some(2160),
+                Some(8000.0),
+            ),
+            fmt(
+                "hls-hd-dup",
+                "https://cdn.example/hd.m3u8",
+                Protocol::Hls,
+                Some(720),
+                Some(1000.0),
+            ),
+            fmt(
+                "hls-hd",
+                "https://cdn.example/hd.m3u8",
+                Protocol::Hls,
+                Some(720),
+                Some(1500.0),
+            ),
+            fmt(
+                "dash-hd",
+                "https://cdn.example/hd.mpd",
+                Protocol::Dash,
+                Some(720),
+                Some(1500.0),
+            ),
+            plugin_dash,
+            audio_only,
+        ];
+        // 上限 1080 时：720 HLS -> 720 DASH -> 2160 HLS（同 URL 已去重，FLV / plugin-only / 纯音频已排除）
+        let picked = live_candidates(&formats, NonZeroU32::new(1080));
+        let ids: Vec<&str> = picked.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["hls-hd", "dash-hd", "hls-4k"]);
+
+        // 不设上限时最高清排第一
+        let uncapped = live_candidates(&formats, None);
+        let uncapped_ids: Vec<&str> = uncapped.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(uncapped_ids, vec!["hls-4k", "hls-hd", "dash-hd"]);
+    }
+
+    #[test]
+    fn default_preference_uses_best_for_single_variant_master() {
+        let variant = |index: usize, bandwidth: u64| VariantInfo {
+            index,
+            bandwidth: Some(bandwidth),
+            resolution: None,
+            frame_rate: None,
+            codecs: Vec::new(),
+            video_range: None,
+            audio_group: None,
+            subtitle_group: None,
+            key: hs_m3u8_core::hls::VariantKey::Attributes {
+                bandwidth: Some(bandwidth),
+                resolution: None,
+                codecs: Vec::new(),
+                audio_group: None,
+                occurrence: 0,
+            },
+        };
+        let single_v = variant(0, 1_957_000);
+        let single_probe = Probe {
+            live: true,
+            tracks: Vec::new(),
+            master: Some(MasterInfo {
+                variants: vec![single_v.clone()],
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+                selected: Selected {
+                    variant: single_v,
+                    muxed_audio: true,
+                    audio: Vec::new(),
+                    subtitles: Vec::new(),
+                    skipped_subtitles: Vec::new(),
+                },
+            }),
+        };
+        assert_eq!(
+            default_preference(&single_probe).variant,
+            VariantChoice::Best
+        );
+
+        let v0 = variant(0, 1_000_000);
+        let v1 = variant(1, 2_000_000);
+        let multi_probe = Probe {
+            live: true,
+            tracks: Vec::new(),
+            master: Some(MasterInfo {
+                variants: vec![v0, v1.clone()],
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+                selected: Selected {
+                    variant: v1.clone(),
+                    muxed_audio: true,
+                    audio: Vec::new(),
+                    subtitles: Vec::new(),
+                    skipped_subtitles: Vec::new(),
+                },
+            }),
+        };
+        assert_eq!(
+            default_preference(&multi_probe).variant,
+            VariantChoice::Matching(v1.key)
+        );
+    }
 }

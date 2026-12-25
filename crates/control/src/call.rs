@@ -78,9 +78,25 @@ pub enum Call {
     SaveBatchRule(SaveBatchRule),
     DeleteBatchRule(Id),
     ExportDiagnostics(ExportDiagnostics),
+    WorkspaceCapabilities,
+    PasteInspect(PasteInspect),
+    PlacesSidebar,
+    PinPlace(PinPlace),
+    UnpinPlace(Id),
+    RecordRecentPlace(RecordRecentPlace),
+    PinRecentPlace(Id),
+    StorageRoots(StorageRootsParam),
+    StorageList(StorageListParam),
+    StorageResolve(StorageResolveParam),
+    GenericList(GenericListParam),
+    GenericSearch(GenericSearchParam),
+    BulkPrepare(BulkPrepareParam),
+    BulkConfirm(BulkConfirmParam),
+    BulkCancel(BulkCancelParam),
     Info,
     Quit(Quit),
     DiskAccessGuide(DiskAccessGuide),
+    Navigate(WindowNavigate),
 }
 
 impl Call {
@@ -152,9 +168,27 @@ impl Call {
             "batchRules.save" => Call::SaveBatchRule(read(params)?),
             "batchRules.delete" => Call::DeleteBatchRule(read(params)?),
             "diagnostics.export" => Call::ExportDiagnostics(read(params)?),
+            "workspace.capabilities" => {
+                read::<Nothing>(params).map(|_| Call::WorkspaceCapabilities)?
+            }
+            "paste.inspect" => Call::PasteInspect(read(params)?),
+            "places.sidebar" => read::<Nothing>(params).map(|_| Call::PlacesSidebar)?,
+            "places.pin" => Call::PinPlace(read(params)?),
+            "places.unpin" => Call::UnpinPlace(read(params)?),
+            "places.recordRecent" => Call::RecordRecentPlace(read(params)?),
+            "places.pinRecent" => Call::PinRecentPlace(read(params)?),
+            "places.storageRoots" => Call::StorageRoots(read(params)?),
+            "places.storageList" => Call::StorageList(read(params)?),
+            "places.storageResolve" => Call::StorageResolve(read(params)?),
+            "places.genericList" => Call::GenericList(read(params)?),
+            "places.genericSearch" => Call::GenericSearch(read(params)?),
+            "places.bulkPrepare" => Call::BulkPrepare(read(params)?),
+            "places.bulkConfirm" => Call::BulkConfirm(read(params)?),
+            "places.bulkCancel" => Call::BulkCancel(read(params)?),
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             "app.diskAccessGuide" => Call::DiskAccessGuide(read(params)?),
+            "app.navigate" => Call::Navigate(read(params)?),
             method => return Err(Fault::unknown_method(method)),
         })
     }
@@ -772,6 +806,13 @@ mod tests {
         assert_eq!(capped.id, 2);
         assert_eq!(capped.limit, NonZeroU64::new(5_000_000));
     }
+
+    #[test]
+    fn tasks_act_rejects_local_shell_open_action() {
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "open"}"#).is_err());
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "play"}"#).is_err());
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "reveal"}"#).is_err());
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -952,4 +993,159 @@ pub enum DiskAccessGuideOp {
     Recheck,
     SwitchToLogin,
     Relaunch,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowNavigate {
+    pub section: Option<String>,
+    pub plugin_id: Option<String>,
+    pub account_id: Option<String>,
+    pub cmdk_open: Option<bool>,
+    pub cmdk_query: Option<String>,
+    pub plugins_open: Option<bool>,
+    #[serde(default)]
+    pub places_category: bool,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PasteInspect {
+    pub text: String,
+    pub plugin_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinPlace {
+    pub plugin_id: String,
+    pub account_id: Option<String>,
+    pub target_kind: String,
+    pub root: Option<String>,
+    pub path_or_target: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub icon_kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordRecentPlace {
+    pub plugin_id: String,
+    pub target_kind: String,
+    pub root: Option<String>,
+    pub path_or_target: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub icon_kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StorageRootsParam {
+    pub plugin_id: String,
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StorageListParam {
+    pub plugin_id: String,
+    pub account_id: Option<String>,
+    pub root: String,
+    pub path: String,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StorageResolveParam {
+    pub plugin_id: String,
+    pub account_id: Option<String>,
+    pub root: String,
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenericListParam {
+    pub plugin_id: String,
+    pub account_id: Option<String>,
+    pub target: String,
+    #[serde(default)]
+    pub tab: Option<String>,
+    #[serde(default)]
+    pub filters: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub sort: Option<String>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenericSearchParam {
+    pub plugin_id: String,
+    pub account_id: Option<String>,
+    pub q: String,
+    #[serde(default)]
+    pub filters: BTreeMap<String, Value>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BulkSourceParam {
+    StorageFolder {
+        #[serde(rename = "pluginId")]
+        plugin_id: String,
+        #[serde(rename = "accountId")]
+        account_id: Option<String>,
+        root: String,
+        path: String,
+    },
+    GenericTarget {
+        #[serde(rename = "pluginId")]
+        plugin_id: String,
+        #[serde(rename = "accountId")]
+        account_id: Option<String>,
+        target: String,
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        filters: std::collections::BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        sort: Option<String>,
+    },
+    GenericSearch {
+        #[serde(rename = "pluginId")]
+        plugin_id: String,
+        #[serde(rename = "accountId")]
+        account_id: Option<String>,
+        q: String,
+        #[serde(default)]
+        filters: BTreeMap<String, Value>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BulkPrepareParam {
+    pub source: BulkSourceParam,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BulkConfirmParam {
+    pub plan_id: String,
+    pub folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BulkCancelParam {
+    pub plan_id: String,
 }

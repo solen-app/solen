@@ -15,9 +15,14 @@ use tokio::sync::{RwLock, RwLockReadGuard, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::contracts::{
+    GenericPage, ResolveUrlOutput, StorageListOutput, StorageResolveOutput, StorageRoot,
+    parse_generic_page_ok, parse_resolve_url_ok, parse_storage_list_ok, parse_storage_resolve_ok,
+    parse_storage_roots_ok, validate_cursor, validate_path_string,
+};
 use crate::manifest::{
-    Isolation, LoadedPlugin, Op, PROTOCOL_V2, PROTOCOL_VERSION, Permission, RuntimeKind,
-    SessionMode, SessionScope, UiEntryOp,
+    Isolation, LoadedPlugin, Op, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, Permission,
+    RuntimeKind, SessionMode, SessionScope, UiEntryOp,
 };
 use crate::multiplex::{
     BEST_EFFORT_OP_TIMEOUT, CLAIM_TIMEOUT, CallOptions, CallTimeout, FLOW_CANCEL_TIMEOUT,
@@ -262,6 +267,16 @@ pub struct Runner {
     closing: CancellationToken,
     /// 插件已热换为新运行器：不再留存空闲子进程，允许在途任务自然收尾后退场。
     retired: AtomicBool,
+    /// 用户经浏览器扩展或本机浏览器读取的纯内存站点 Cookie 状态（单锁原子维护代际、来源与授权站点，绝不落盘）。
+    browser_cookies: Mutex<BrowserCookieState>,
+}
+
+#[derive(Default)]
+struct BrowserCookieState {
+    cookies: Vec<crate::Cookie>,
+    source: Option<String>,
+    site: Option<String>,
+    generation: u64,
 }
 
 impl Runner {
@@ -307,7 +322,104 @@ impl Runner {
             hooks: Mutex::new(Vec::new()),
             closing: CancellationToken::new(),
             retired: AtomicBool::new(false),
+            browser_cookies: Mutex::new(BrowserCookieState::default()),
         }
+    }
+
+    /// 开始一次异步浏览器 Cookie 导入并返回新代际号；提交时须核对代际仍一致，防止慢任务覆盖新状态或复活已断开登录态。
+    pub fn begin_browser_cookie_import(&self) -> u64 {
+        let mut guard = self
+            .browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.generation
+    }
+
+    /// 仅当当前代际仍等于 `expected_generation` 时原子写入导入的纯内存 Cookie；已被取消或覆盖时返回 `false`。
+    pub fn commit_browser_cookie_import(
+        &self,
+        expected_generation: u64,
+        cookies: Vec<crate::Cookie>,
+        source: Option<String>,
+        site: Option<String>,
+    ) -> bool {
+        let mut guard = self
+            .browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.generation != expected_generation {
+            return false;
+        }
+        let empty = cookies.is_empty();
+        guard.cookies = cookies;
+        guard.source = if empty { None } else { source };
+        guard.site = if empty { None } else { site };
+        true
+    }
+
+    /// 写入纯内存站点 Cookie（替换旧值，空列表即清除）。
+    pub fn set_browser_cookies(&self, cookies: Vec<crate::Cookie>) {
+        self.set_browser_cookies_with_meta(cookies, None, None);
+    }
+
+    /// 写入纯内存站点 Cookie 并记录来源标签与扩展授权站点（推进代际，使在途旧导入自动失效）。
+    pub fn set_browser_cookies_with_meta(
+        &self,
+        cookies: Vec<crate::Cookie>,
+        source: Option<String>,
+        site: Option<String>,
+    ) {
+        let mut guard = self
+            .browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.generation = guard.generation.wrapping_add(1);
+        let empty = cookies.is_empty();
+        guard.cookies = cookies;
+        guard.source = if empty { None } else { source };
+        guard.site = if empty { None } else { site };
+    }
+
+    /// 清除本插件持有的纯内存浏览器 Cookie 与元数据，并推进代际作废一切在途导入。
+    pub fn clear_browser_cookies(&self) {
+        self.set_browser_cookies_with_meta(Vec::new(), None, None);
+    }
+
+    /// 本插件当前是否持有纯内存浏览器 Cookie。
+    pub fn has_browser_cookies(&self) -> bool {
+        !self
+            .browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cookies
+            .is_empty()
+    }
+
+    /// 本插件当前纯内存浏览器 Cookie 的来源标签（无 Cookie 时恒为 `None`）。
+    pub fn browser_cookie_source(&self) -> Option<String> {
+        self.browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source
+            .clone()
+    }
+
+    /// 本插件当前经浏览器扩展授权加载的站点标签（如 `huggingface.co` 或 `https://localhost`）。
+    pub fn browser_cookie_site(&self) -> Option<String> {
+        self.browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .site
+            .clone()
+    }
+
+    fn browser_cookies_snapshot(&self) -> Vec<crate::Cookie> {
+        self.browser_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cookies
+            .clone()
     }
 
     pub fn plugin(&self) -> &LoadedPlugin {
@@ -975,6 +1087,351 @@ impl Runner {
         serde_json::from_value::<OptionsOk>(ok)
             .map(|res| res.options)
             .map_err(|error| PluginError::Crashed(format!("options 响应格式错误：{error}")))
+    }
+
+    /// 调用协议 3 `claims.resolve_url` 解析网址为下载项或带类型容器引用。
+    pub async fn resolve_url(
+        &self,
+        url: &Url,
+        account_id: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<ResolveUrlOutput, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::ClaimsResolveUrl.as_str(),
+            "url": url.as_str(),
+            "account_id": account_id,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::ClaimsResolveUrl,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout,
+                cancel,
+            )
+            .await?;
+        parse_resolve_url_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `storage.roots` 列出指定账号（或公开存储源）的根节点列表。
+    pub async fn storage_roots(
+        &self,
+        account_id: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<StorageRoot>, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::StorageRoots.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::StorageRoots,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_storage_roots_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `storage.list` 分页列出目录或对话条目。
+    pub async fn storage_list(
+        &self,
+        account_id: Option<&str>,
+        root: &str,
+        path: &str,
+        cursor: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<StorageListOutput, PluginError> {
+        if root.trim().is_empty() {
+            return Err(PluginError::Other(
+                "storage.list 的 root 不能为空".to_owned(),
+            ));
+        }
+        validate_path_string(path, "storage.list.path").map_err(PluginError::Other)?;
+        if let Some(c) = cursor {
+            validate_cursor(c, "storage.list.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::StorageList.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "root": root,
+            "path": path,
+            "cursor": cursor,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::StorageList,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_storage_list_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `storage.resolve` 解析单个存储文件的真实下载地址与临时请求头。
+    pub async fn storage_resolve(
+        &self,
+        account_id: Option<&str>,
+        root: &str,
+        path: &str,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<StorageResolveOutput, PluginError> {
+        if root.trim().is_empty() {
+            return Err(PluginError::Other(
+                "storage.resolve 的 root 不能为空".to_owned(),
+            ));
+        }
+        validate_path_string(path, "storage.resolve.path").map_err(PluginError::Other)?;
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::StorageResolve.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "root": root,
+            "path": path,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::StorageResolve,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout,
+                cancel,
+            )
+            .await?;
+        parse_storage_resolve_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `generic.search` 执行通用源搜索。
+    pub async fn generic_search(
+        &self,
+        account_id: Option<&str>,
+        q: &str,
+        filters: &BTreeMap<String, serde_json::Value>,
+        cursor: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<GenericPage, PluginError> {
+        if let Some(c) = cursor {
+            validate_cursor(c, "generic.search.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::GenericSearch.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "q": q,
+            "filters": filters,
+            "cursor": cursor,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::GenericSearch,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_generic_page_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `generic.list` 加载通用列表页（可选透传结构化 `tab` / `filters` / `sort`，保持 `target` 不透明）。
+    pub async fn generic_list(
+        &self,
+        account_id: Option<&str>,
+        target: &str,
+        query: &crate::contracts::GenericListQuery,
+        cursor: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<GenericPage, PluginError> {
+        if target.trim().is_empty() {
+            return Err(PluginError::Other(
+                "generic.list 的 target 不能为空".to_owned(),
+            ));
+        }
+        if let Some(c) = cursor {
+            validate_cursor(c, "generic.list.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::GenericList.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "target": target,
+            "cursor": cursor,
+            "proxy": proxy_url,
+        });
+        if let Some(obj) = req.as_object_mut() {
+            if let Some(tab) = query
+                .tab
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("tab".to_owned(), serde_json::Value::String(tab.to_owned()));
+            }
+            if !query.filters.is_empty() {
+                obj.insert("filters".to_owned(), serde_json::json!(&query.filters));
+            }
+            if let Some(sort) = query
+                .sort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "sort".to_owned(),
+                    serde_json::Value::String(sort.to_owned()),
+                );
+            }
+        }
+        let ok = self
+            .call_contract_rpc(
+                Op::GenericList,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_generic_page_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 执行协议 3 契约 RPC（自动适配 `multiplex` 与 `stateless` 双模式）。
+    async fn call_contract_rpc(
+        &self,
+        op: Op,
+        account_id: Option<&str>,
+        mut payload: serde_json::Value,
+        direct: bool,
+        limit: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, PluginError> {
+        if self.config.plugin.manifest.protocol < PROTOCOL_V3 {
+            return Err(PluginError::Unsupported(format!(
+                "插件 {} 为协议第 {} 版，不支持契约操作 {op}",
+                self.id(),
+                self.config.plugin.manifest.protocol
+            )));
+        }
+        self.ensure_op(op)?;
+        if let Some(acc) = account_id {
+            validate_account_id(acc).map_err(PluginError::Other)?;
+        }
+        let browser_cookies = self.browser_cookies_snapshot();
+        if !browser_cookies.is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("cookies".to_owned(), serde_json::json!(browser_cookies));
+        }
+        if self.is_multiplex() {
+            if self.closing.is_cancelled() || self.slots.is_closed() {
+                return Err(PluginError::Replacing);
+            }
+            let slot_key = self.business_slot_key(account_id);
+            let first = self
+                .call_multiplex_json(
+                    slot_key.clone(),
+                    account_id,
+                    payload.clone(),
+                    CallOptions::standard(CallTimeout::Fixed(limit), false),
+                    cancel,
+                )
+                .await;
+            return match first {
+                Err(PluginError::CollateralReset(_)) if !cancel.is_cancelled() => {
+                    self.call_multiplex_json(
+                        slot_key,
+                        account_id,
+                        payload,
+                        CallOptions::standard(CallTimeout::Fixed(limit), false),
+                        cancel,
+                    )
+                    .await
+                }
+                other => other,
+            };
+        }
+
+        let _slot = tokio::select! {
+            slot = self.slots.acquire() => slot.map_err(|_| PluginError::Replacing)?,
+            () = cancel.cancelled() => return Err(PluginError::Cancelled),
+        };
+        let idle = self
+            .idle
+            .lock()
+            .expect("idle 锁不会中毒")
+            .pop_front()
+            .map(|entry| entry.worker);
+        let alive = idle.and_then(|mut w| w.alive().then_some(w));
+        let mut worker = match alive {
+            Some(w) => w,
+            None => self.spawn_and_greet(&[], cancel).await?.0,
+        };
+        if let Some(proxy_str) = payload.get("proxy").and_then(serde_json::Value::as_str) {
+            proxy_str.clone_into(&mut worker.proxy);
+        } else {
+            worker.proxy.clear();
+        }
+        let id = worker.next_id;
+        worker.next_id += 1;
+        payload
+            .as_object_mut()
+            .expect("JSON 对象")
+            .insert("id".to_owned(), serde_json::Value::from(id));
+
+        if let Err(reason) = send_line(&mut worker, &payload).await {
+            await_worker_stderr(&mut worker).await;
+            let detail = with_stderr(&reason, &worker);
+            worker.stop().await;
+            return Err(PluginError::Crashed(detail));
+        }
+        let timeout_secs = limit.as_secs();
+        let (env, worker) = recv_final_envelope(worker, id, limit, cancel, || {
+            PluginError::TimedOut(timeout_secs)
+        })
+        .await?;
+        match (env.ok, env.error) {
+            (Some(ok), None) => {
+                self.park_idle_worker(worker).await;
+                Ok(ok)
+            }
+            (None, Some(err)) => {
+                self.park_idle_worker(worker).await;
+                Err(self.sanitize_wire_error(err, direct))
+            }
+            _ => {
+                let detail = with_stderr("响应须恰好包含 ok 或 error 之一", &worker);
+                worker.stop().await;
+                Err(PluginError::Crashed(detail))
+            }
+        }
     }
 
     /// 尽最大努力通知插件吊销指定账号的服务端会话（5 秒限时）。
@@ -2432,6 +2889,7 @@ impl Runner {
                 )
             };
             build_v2_hello(&V2HelloParams {
+                protocol,
                 session_mode: mode,
                 session_scope: scope,
                 role,

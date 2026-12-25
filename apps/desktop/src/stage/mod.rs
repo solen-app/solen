@@ -539,6 +539,8 @@ mod testing {
         done_present.present = Some(crate::tasks::Present {
             playable: false,
             playable_path: None,
+            openable: false,
+            open_risky: false,
             issue: None,
             shown: Some(std::path::PathBuf::from("/tmp/demo.mp4")),
         });
@@ -551,6 +553,8 @@ mod testing {
         done_missing.present = Some(crate::tasks::Present {
             playable: false,
             playable_path: None,
+            openable: false,
+            open_risky: false,
             issue: None,
             shown: None,
         });

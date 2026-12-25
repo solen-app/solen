@@ -121,6 +121,53 @@ impl Connection {
     }
 }
 
+/// 直播尚未开始或主播当前未开播/已下播的细分状态（用于区分点播被删与直播间暂未开播）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveOfflineState {
+    /// 直播预约中，尚未到达开播时间
+    Upcoming,
+    /// 主播当前未开播或直播已结束
+    Offline,
+}
+
+/// 判断失败原因是否表示直播间当前未开播、已下播或尚未开始（无站点硬编码，按通用语义识别）。
+pub fn live_offline_state(failure: &Failure) -> Option<LiveOfflineState> {
+    if failure.kind != FailureKind::WebGone {
+        return None;
+    }
+    let message = failure.message.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    if message.contains("直播尚未开始")
+        || lower.contains("live event will begin")
+        || lower.contains("will begin in")
+        || lower.contains("premieres in")
+        || lower.contains("upcoming live")
+        || lower.contains("scheduled live")
+    {
+        return Some(LiveOfflineState::Upcoming);
+    }
+    if message.contains("当前未开播")
+        || message.contains("直播已结束")
+        || lower.contains("not currently live")
+        || lower.contains("is not live")
+        || lower.contains("channel is offline")
+        || lower.contains("stream is offline")
+        || lower.contains("user is offline")
+        || lower.contains("currently offline")
+        || lower.contains("broadcast has ended")
+        || lower.contains("live stream has ended")
+        || lower.contains("live event has ended")
+        || lower.contains("live stream recording is not available")
+        || lower.contains("this live stream is offline")
+    {
+        return Some(LiveOfflineState::Offline);
+    }
+    None
+}
+
 /// 已定下的下载任务是否因下载地址过期、签名失效或上游返回网页而非目标文件/媒体而停在待换源恢复态（稿 R2）。
 /// 未定下的任务（[`crate::Kind::Pending`]）与直播录制不在此列；AES-128 解密填充/密钥长度错误或清单标签语法损坏等非网页
 /// `Malformed` 保留原始错误说明，不归入地址过期。
@@ -830,5 +877,44 @@ mod tests {
         }
         assert_eq!(FailureKind::parse("status:x"), None);
         assert_eq!(FailureKind::parse("gone"), None);
+    }
+
+    #[test]
+    fn live_offline_state_classifies_offline_and_upcoming_without_false_positives() {
+        let gone = |msg: &str| Failure {
+            kind: FailureKind::WebGone,
+            message: msg.to_owned(),
+        };
+        assert_eq!(
+            live_offline_state(&gone(
+                "[tiktok:live] demo: The channel is not currently live"
+            )),
+            Some(LiveOfflineState::Offline)
+        );
+        assert_eq!(
+            live_offline_state(&gone("主播当前未开播或直播已结束")),
+            Some(LiveOfflineState::Offline)
+        );
+        assert_eq!(
+            live_offline_state(&gone(
+                "[youtube] abc: This live event will begin in 30 minutes"
+            )),
+            Some(LiveOfflineState::Upcoming)
+        );
+        assert_eq!(
+            live_offline_state(&gone("直播尚未开始，请开播后重试")),
+            Some(LiveOfflineState::Upcoming)
+        );
+        assert_eq!(
+            live_offline_state(&gone("[youtube] abc: Video unavailable")),
+            None
+        );
+        assert_eq!(
+            live_offline_state(&Failure {
+                kind: FailureKind::Network,
+                message: "The channel is not currently live".to_owned(),
+            }),
+            None
+        );
     }
 }

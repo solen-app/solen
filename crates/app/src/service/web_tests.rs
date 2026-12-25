@@ -1729,3 +1729,443 @@ fn single_lane_video_without_audio_remuxes_while_audio_only_still_fails() {
     }
     assert!(!folder.join("两路.m4a").exists());
 }
+
+/// 直播端到端回归测试：
+/// 1) 插件返回多条直播候选且首条 504 时，自动回退到下一条可用候选并完成探测与录制；
+/// 2) 录制遇 0 分片或暂停且旧临时流地址失效后，点击 `resume` 自动通过认领插件重新解析 `source_page` 获取新流地址，
+///    更新任务地址并成功录下分片写出可播放 MP4；
+/// 3) 插件返回 `upcoming` 或主播下播（`not currently live`）时，精准归入 `live_offline_state` 并允许手动重试。
+#[test]
+fn live_stream_fallback_refresh_on_resume_and_offline_states() {
+    let dir = test_dir("live-refresh");
+    let root = dir.join("plugins");
+    let mut store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    lay_out(&root, &mut store);
+    // 写入支持 live 状态、多候选与动态刷新地址的专用测试插件脚本
+    let pkg = root.join("installed").join(TEST_PLUGIN).join("v1/package");
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import json
+import urllib.error
+import urllib.request
+from solen_plugin import Plugin, fail
+
+plugin = Plugin("html5", "1.0.0")
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    ctx.stage("resolving")
+    url = req["url"]
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.URLError as exc:
+        fail("network", str(exc))
+    if "error" in payload:
+        fail(payload["error"]["kind"], payload["error"]["message"])
+    return payload
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+    let (service, events) = open_with_events(
+        store,
+        plugin_config(root, Url::parse("http://127.0.0.1:9/index.json").unwrap()),
+    );
+    service.set_confirm_before_start(false).unwrap();
+
+    let (seg_bytes, _) = samples();
+    // (resolve_calls, v1_expired, v1_media_fetches, v2_media_fetches)
+    let state = Arc::new(Mutex::new((0usize, false, 0usize, 0usize)));
+    let state_srv = state.clone();
+    let seg_srv = seg_bytes.clone();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let base_srv = base.clone();
+
+    let server = runtime.spawn(async move {
+        use axum::body::Body;
+        use axum::extract::Path as AxumPath;
+        use axum::http::{StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::get;
+
+        let s_room = state_srv.clone();
+        let b_room = base_srv.clone();
+        let room_handler = move |AxumPath(name): AxumPath<String>| {
+            let s = s_room.clone();
+            let b = b_room.clone();
+            async move {
+                match name.as_str() {
+                    "upcoming" => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "media": {
+                                    "id": "up-1",
+                                    "title": "Upcoming Show",
+                                    "source": "LiveTest",
+                                    "live": "upcoming",
+                                    "formats": []
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                    "offline" => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "error": {
+                                    "kind": "unavailable",
+                                    "message": "[live] demo: The channel is not currently live"
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                    _ => {
+                        let mut guard = s.lock().unwrap();
+                        guard.0 += 1;
+                        let call = guard.0;
+                        let payload = if call == 1 {
+                            // 第一次解析：高码率候选 504、次候选为非直播垫片（应跳过）、第三候选指向真正直播流 v1
+                            serde_json::json!({
+                                "media": {
+                                    "id": "room-1",
+                                    "title": "Live Demo",
+                                    "source": "LiveTest",
+                                    "live": "live",
+                                    "formats": [
+                                        {
+                                            "id": "hls-broken",
+                                            "url": format!("{b}/broken.m3u8"),
+                                            "protocol": "hls",
+                                            "ext": "mp4",
+                                            "video": "h264",
+                                            "height": 1080,
+                                            "bitrate": 3000.0
+                                        },
+                                        {
+                                            "id": "hls-vod-bumper",
+                                            "url": format!("{b}/bumper.m3u8"),
+                                            "protocol": "hls",
+                                            "ext": "mp4",
+                                            "video": "h264",
+                                            "height": 1080,
+                                            "bitrate": 2000.0
+                                        },
+                                        {
+                                            "id": "hls-v1",
+                                            "url": format!("{b}/v1/master.m3u8"),
+                                            "protocol": "hls",
+                                            "ext": "mp4",
+                                            "video": "h264",
+                                            "height": 720,
+                                            "bitrate": 1500.0
+                                        }
+                                    ]
+                                }
+                            })
+                        } else {
+                            // 重试刷新：返回带流 Cookie 的全新 v2 地址（动态码率不同，验证单变体 Best 不锁死且扩展 Cookie 零落盘）
+                            serde_json::json!({
+                                "media": {
+                                    "id": "room-1",
+                                    "title": "Live Demo",
+                                    "source": "LiveTest",
+                                    "live": "live",
+                                    "formats": [
+                                        {
+                                            "id": "hls-v2",
+                                            "url": format!("{b}/v2/master.m3u8"),
+                                            "protocol": "hls",
+                                            "ext": "mp4",
+                                            "video": "h264",
+                                            "height": 720,
+                                            "bitrate": 1800.0,
+                                            "cookie": "stream_token=secret-ephemeral"
+                                        }
+                                    ]
+                                }
+                            })
+                        };
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap()
+                    }
+                }
+            }
+        };
+
+        let s_v1 = state_srv.clone();
+        let b_v1 = base_srv.clone();
+        let v1_master = move || {
+            let s = s_v1.clone();
+            let b = b_v1.clone();
+            async move {
+                if s.lock().unwrap().1 {
+                    return StatusCode::GONE.into_response();
+                }
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\n{b}/v1/media.m3u8\n"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        };
+        let s_v1m = state_srv.clone();
+        let v1_media = move || {
+            let s = s_v1m.clone();
+            async move {
+                let mut guard = s.lock().unwrap();
+                if guard.1 {
+                    return StatusCode::GONE.into_response();
+                }
+                guard.2 += 1;
+                let fetches = guard.2;
+                drop(guard);
+                // 第 1 次（probe）与第 2 次（start 初始）不带 ENDLIST 以进入直播录制；第 3 次刷新带 ENDLIST，快速触发 0 分片 NothingToWrite
+                let end = if fetches >= 3 { "#EXT-X-ENDLIST\n" } else { "" };
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\n/missing.ts\n{end}"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        };
+
+        let b_v2 = base_srv.clone();
+        let v2_master = move || {
+            let b = b_v2.clone();
+            async move {
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1920000\n{b}/v2/media.m3u8\n"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        };
+        let s_v2m = state_srv.clone();
+        let v2_media = move || {
+            let s = s_v2m.clone();
+            async move {
+                let mut guard = s.lock().unwrap();
+                guard.3 += 1;
+                let fetches = guard.3;
+                drop(guard);
+                let end = if fetches >= 3 { "#EXT-X-ENDLIST\n" } else { "" };
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\n/seg.ts\n{end}"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        };
+        let seg_handler = move || {
+            let bytes = seg_srv.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "video/MP2T")
+                    .body(Body::from(bytes))
+                    .unwrap()
+            }
+        };
+
+        let app = axum::Router::new()
+            .route("/room/{name}", get(room_handler))
+            .route("/broken.m3u8", get(|| async { StatusCode::GATEWAY_TIMEOUT }))
+            .route(
+                "/bumper.m3u8",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                        .body(Body::from(
+                            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/seg.ts\n#EXT-X-ENDLIST\n",
+                        ))
+                        .unwrap()
+                }),
+            )
+            .route("/v1/master.m3u8", get(v1_master))
+            .route("/v1/media.m3u8", get(v1_media))
+            .route("/v2/master.m3u8", get(v2_master))
+            .route("/v2/media.m3u8", get(v2_media))
+            .route("/missing.ts", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/seg.ts", get(seg_handler));
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 把本地端口域名加入测试插件的认领范围
+    {
+        let mut store = lock(&service.handle.shared.store);
+        let tx = store.transaction().unwrap();
+        let pkg = dir
+            .join("plugins/installed")
+            .join(TEST_PLUGIN)
+            .join("v1/package");
+        let manifest = serde_json::json!({
+            "protocol": 1,
+            "id": TEST_PLUGIN,
+            "name": "HTML5 测试插件",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["127.0.0.1"] }]
+        });
+        std::fs::write(pkg.join("plugin.json"), manifest.to_string()).unwrap();
+        drop(tx);
+    }
+    // 重新打开以重新加载 claims 表
+    drop(service);
+    drop(events);
+    let store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    let (service, mut events) = open_with_events(
+        store,
+        plugin_config(
+            dir.join("plugins"),
+            Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+        ),
+    );
+    service.set_confirm_before_start(false).unwrap();
+
+    // A. 未开播（Live::Upcoming）与主播下播（UserNotLive）
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let add_url = |path: &str| {
+        let intake = crate::Intake {
+            url: Url::parse(&format!("{base}{path}")).unwrap(),
+            headers: Vec::new(),
+            post_body: None,
+            folder: out_dir.clone(),
+        };
+        runtime
+            .block_on(service.add(intake, 1))
+            .unwrap()
+            .unwrap()
+            .id
+    };
+    let up_id = add_url("/room/upcoming");
+    match runtime.block_on(ended(&mut events, up_id)) {
+        Status::Failed(f) => {
+            assert_eq!(
+                crate::live_offline_state(&f),
+                Some(crate::LiveOfflineState::Upcoming)
+            );
+            assert!(
+                service
+                    .actions(up_id)
+                    .unwrap()
+                    .actions
+                    .contains(&Action::Resume)
+            );
+        }
+        other => panic!("expected Failed(Upcoming), got {other:?}"),
+    }
+
+    let off_id = add_url("/room/offline");
+    match runtime.block_on(ended(&mut events, off_id)) {
+        Status::Failed(f) => {
+            assert_eq!(
+                crate::live_offline_state(&f),
+                Some(crate::LiveOfflineState::Offline)
+            );
+            assert!(
+                service
+                    .actions(off_id)
+                    .unwrap()
+                    .actions
+                    .contains(&Action::Resume)
+            );
+        }
+        other => panic!("expected Failed(Offline), got {other:?}"),
+    }
+
+    // B. 首次解析：第一条 HLS 504 -> 自动回退到第二条 v1；v1 分片 404 后以 NothingToWrite 停下
+    // 随后把 v1 置为 410 过期并调用 resume，验证自动重解析拿到 v2 并成功产出 MP4！
+    let live_id = add_url("/room/live");
+    match runtime.block_on(ended(&mut events, live_id)) {
+        Status::Failed(f) => {
+            assert_eq!(f.kind, FailureKind::NothingToWrite, "unexpected: {f:?}");
+        }
+        other => panic!("expected Failed(NothingToWrite), got {other:?}"),
+    }
+    let after_v1 = service.task(live_id).unwrap();
+    assert!(
+        after_v1.spec.url.as_str().ends_with("/v1/master.m3u8"),
+        "should have fallen back from broken 504 candidate to v1, got {}",
+        after_v1.spec.url
+    );
+    assert_eq!(
+        after_v1.spec.source_page.as_ref().map(Url::as_str),
+        Some(format!("{base}/room/live").as_str())
+    );
+
+    // 令旧 v1 地址彻底过期（返回 410），并模拟该任务持有扩展内存 Cookie，验证：
+    // 1) 调用 resume 自动重新解析 source_page 切换到 v2 并录下成品；
+    // 2) 扩展内存 Cookie 存在时，插件返回的 Cookie 绝不落盘到 SQLite `headers` 列。
+    state.lock().unwrap().1 = true;
+    lock(&service.handle.shared.extension_cookies).insert(
+        live_id,
+        super::ExtensionTaskCookies {
+            site: "ext-origin.example".to_owned(),
+            authorized_https: true,
+            cookies: vec![solen_plugin::Cookie {
+                domain: "ext-origin.example".to_owned(),
+                include_subdomains: false,
+                path: "/".to_owned(),
+                secure: true,
+                expires: None,
+                name: "ext_sid".to_owned(),
+                value: "never-persist".to_owned(),
+            }],
+        },
+    );
+    service.resume(live_id).unwrap();
+    assert_eq!(runtime.block_on(ended(&mut events, live_id)), Status::Done);
+    let after_v2 = service.task(live_id).unwrap();
+    assert!(
+        after_v2.spec.url.as_str().ends_with("/v2/master.m3u8"),
+        "resume should have refreshed live stream URL to v2, got {}",
+        after_v2.spec.url
+    );
+    assert!(
+        !after_v2
+            .spec
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie")
+                || name.eq_ignore_ascii_case("cookie2")),
+        "extension-cookie task must never persist Cookie headers to SQLite: {:?}",
+        after_v2.spec.headers
+    );
+    let mp4 = std::fs::read(out_dir.join("Live Demo.mp4")).unwrap();
+    assert_eq!(&mp4[4..8], b"ftyp");
+    assert_eq!(state.lock().unwrap().0, 2);
+
+    server.abort();
+}

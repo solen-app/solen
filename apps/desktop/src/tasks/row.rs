@@ -38,10 +38,14 @@ pub enum Disk {
 
 /// 完成任务的输出此刻在不在：完成时与打开应用时在后台查一次，渲染时不碰文件系统。
 pub struct Present {
-    /// 能播放的视频还在
+    /// 能播放的音视频还在
     pub playable: bool,
-    /// 可直接交给播放器的本地媒体文件路径（单文件输出或本地 HLS 目录下的 `index.m3u8`），供渲染与点击零 I/O 读取
+    /// 可直接交给播放器的本地媒体文件路径（单文件输出、唯一媒体文件或本地 HLS 目录下的 `index.m3u8`），供渲染与点击零 I/O 读取
     pub playable_path: Option<PathBuf>,
+    /// 非音视频常规单文件仍在，可用系统默认关联程序打开
+    pub openable: bool,
+    /// 该单文件属于高风险可执行程序/安装器/脚本（界面主按钮保持在文件管理器中显示，「打开」退为次按钮）
+    pub open_risky: bool,
     /// 在文件管理器里显示哪个：主要输出，它不在时为本地 HLS 目录；都不在时为 None
     pub shown: Option<PathBuf>,
     /// 原位置不可用的原因或本次定位的说明。
@@ -408,7 +412,20 @@ impl Amount {
             duration: p.duration,
         };
         if row.task.status == Status::Running {
-            return row.progress.as_ref().map(from_progress);
+            if let Some(progress) = row.progress.as_ref() {
+                return Some(from_progress(progress));
+            }
+            if !row.task.write_only
+                && let Disk::Read(Some(Saved::Hls(saved))) = &row.disk
+            {
+                return Some(Amount {
+                    done: saved.segments,
+                    total: row.task.total.unwrap_or(0),
+                    bytes: saved.bytes,
+                    duration: saved.duration,
+                });
+            }
+            return None;
         }
         match &row.disk {
             Disk::Read(Some(Saved::Hls(saved))) => Some(Amount {

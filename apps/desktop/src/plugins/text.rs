@@ -4,77 +4,137 @@ use std::collections::BTreeSet;
 
 use hs_m3u8_core::Url;
 use solen_app::PluginSource;
-use solen_app::plugin::{ClaimRule, HostPattern, Listing, Op, Permission};
+use solen_app::plugin::{ClaimRule, HostPattern, Listing, Op, Permission, ProvidesSpec};
 
-/// 插件类型筛选（照清单的 `ops`）。
+/// 插件功能与接入维度筛选（优先按协议第 3 版 `provides` 契约角色判定，兼容协议第 1 / 2 版 `ops`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
     All,
-    Resolve,
-    Download,
-    Hooks,
-    Search,
+    UrlResolve,
+    PlacesStorage,
+    ListsSearch,
 }
 
 impl Category {
-    pub const ALL: [Category; 5] = [
+    pub const ALL: [Category; 4] = [
         Category::All,
-        Category::Resolve,
-        Category::Download,
-        Category::Hooks,
-        Category::Search,
+        Category::UrlResolve,
+        Category::PlacesStorage,
+        Category::ListsSearch,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Category::All => tr!("全部", "全部", "All"),
-            Category::Resolve => tr!("解析", "解析", "Resolve"),
-            Category::Download => tr!("下载", "下載", "Download"),
-            Category::Hooks => tr!("密钥与分片", "金鑰與分片", "Keys and segments"),
-            Category::Search => tr!("搜索", "搜尋", "Search"),
+            Category::UrlResolve => tr!("网址解析", "網址解析", "URL parsing"),
+            Category::PlacesStorage => tr!("存储与网盘", "儲存與網碟", "Storage"),
+            Category::ListsSearch => tr!("列表与搜索", "清單與搜尋", "Lists & search"),
         }
     }
 
     pub fn id(self) -> &'static str {
         match self {
             Category::All => "cat-all",
-            Category::Resolve => "cat-resolve",
-            Category::Download => "cat-download",
-            Category::Hooks => "cat-hooks",
-            Category::Search => "cat-search",
+            Category::UrlResolve => "cat-resolve",
+            Category::PlacesStorage => "cat-places",
+            Category::ListsSearch => "cat-lists-search",
         }
     }
 
-    /// 具备操作 `ops` 的插件是否符合当前筛选。
-    pub fn matches(self, ops: &[Op]) -> bool {
+    /// 判断插件（优先看 `provides` 契约声明，回退看协议 1/2 的 `ops`）是否属于当前筛选维度。
+    pub fn matches(self, provides: Option<&ProvidesSpec>, ops: &[Op]) -> bool {
         match self {
             Category::All => true,
-            Category::Resolve => ops.contains(&Op::Resolve),
-            Category::Download => ops.contains(&Op::Download),
-            Category::Hooks => ops.contains(&Op::Key) || ops.contains(&Op::Segment),
-            Category::Search => ops.contains(&Op::Search),
+            Category::UrlResolve => match provides {
+                Some(p) => p.claims.is_some(),
+                None => {
+                    ops.contains(&Op::Resolve)
+                        || ops.contains(&Op::ClaimsResolveUrl)
+                        || ops.contains(&Op::Download)
+                        || ops.contains(&Op::Key)
+                        || ops.contains(&Op::Segment)
+                }
+            },
+            Category::PlacesStorage => match provides {
+                Some(p) => p.storage.is_some(),
+                None => {
+                    ops.contains(&Op::StorageRoots)
+                        || ops.contains(&Op::StorageList)
+                        || ops.contains(&Op::StorageResolve)
+                }
+            },
+            Category::ListsSearch => match provides {
+                Some(p) => p.generic.is_some() || p.torrent.is_some() || p.video.is_some(),
+                None => {
+                    ops.contains(&Op::Browse)
+                        || ops.contains(&Op::Search)
+                        || ops.contains(&Op::GenericList)
+                        || ops.contains(&Op::GenericSearch)
+                }
+            },
         }
     }
 }
 
-/// 将清单的 `ops` 归类为面向用户的能力说明（按顺序去重）。
-pub fn ops_summary(ops: &[Op]) -> String {
+/// 按 `provides` 契约角色（或旧版 `ops`）汇总面向用户的能力与接入位置说明（去重保序，隐藏底层 RPC 动词）。
+pub fn capabilities_summary(provides: Option<&ProvidesSpec>, ops: &[Op]) -> String {
     let mut labels: Vec<&'static str> = Vec::new();
     let mut push = |label: &'static str| {
         if !labels.contains(&label) {
             labels.push(label);
         }
     };
-    for op in ops {
-        match op {
-            Op::Resolve => push(tr!("解析", "解析", "Resolve")),
-            Op::Download => push(tr!("下载", "下載", "Download")),
-            Op::Login => push(tr!("登录", "登入", "Sign in")),
-            Op::Browse => push(tr!("浏览", "瀏覽", "Browse")),
-            Op::Key => push(tr!("取密钥", "取金鑰", "Get keys")),
-            Op::Segment => push(tr!("处理分片", "處理分片", "Process segments")),
-            Op::Search => push(tr!("搜索", "搜尋", "Search")),
-            Op::Claim | Op::Options | Op::Logout | Op::Cleanup => {}
+    if let Some(p) = provides {
+        if p.video.is_some() {
+            push(tr!("影视数据源", "影視資料源", "Video source"));
+        }
+        if p.storage.is_some() {
+            push(tr!(
+                "浏览 · 存储目录",
+                "瀏覽 · 儲存目錄",
+                "Browse · Storage"
+            ));
+        }
+        if let Some(g) = &p.generic {
+            match (!g.lists.is_empty(), g.search.is_some()) {
+                (true, true) => push(tr!(
+                    "浏览列表 · 统一搜索",
+                    "瀏覽清單 · 統一搜尋",
+                    "Browse lists · Search"
+                )),
+                (true, false) => push(tr!("浏览 · 通用列表", "瀏覽 · 通用清單", "Browse · Lists")),
+                (false, true) => push(tr!("浏览 · 在线搜索", "瀏覽 · 線上搜尋", "Browse · Search")),
+                (false, false) => push(tr!("通用数据源", "通用資料源", "Generic source")),
+            }
+        }
+        if p.torrent.is_some() {
+            push(tr!("种子搜索", "種子搜尋", "Torrent search"));
+        }
+        if p.claims.is_some() {
+            push(tr!("网址解析", "網址解析", "URL parsing"));
+        }
+        if ops.contains(&Op::Login) {
+            push(tr!("账号登录", "帳號登入", "Account sign-in"));
+        }
+    } else {
+        for op in ops {
+            match op {
+                Op::Resolve | Op::ClaimsResolveUrl => {
+                    push(tr!("网址解析", "網址解析", "URL parsing"))
+                }
+                Op::Download | Op::Key | Op::Segment => {
+                    push(tr!("自定义传输", "自訂傳輸", "Custom transfer"))
+                }
+                Op::Login => push(tr!("账号登录", "帳號登入", "Account sign-in")),
+                Op::Browse | Op::GenericList => push(tr!("分步浏览", "分步瀏覽", "Guided browse")),
+                Op::StorageRoots | Op::StorageList | Op::StorageResolve => push(tr!(
+                    "浏览 · 存储目录",
+                    "瀏覽 · 儲存目錄",
+                    "Browse · Storage"
+                )),
+                Op::Search | Op::GenericSearch => push(tr!("搜索", "搜尋", "Search")),
+                Op::Claim | Op::Options | Op::Logout | Op::Cleanup => {}
+            }
         }
     }
     if labels.is_empty() {
@@ -289,29 +349,86 @@ mod tests {
     }
 
     #[test]
-    fn category_matches_declared_ops() {
-        assert!(Category::All.matches(&[]));
-        assert!(Category::Resolve.matches(&[Op::Resolve]));
-        assert!(!Category::Download.matches(&[Op::Resolve]));
-        assert!(Category::Hooks.matches(&[Op::Key]));
-        assert!(Category::Hooks.matches(&[Op::Segment]));
-        assert!(Category::Search.matches(&[Op::Search]));
+    fn category_matches_provides_and_legacy_ops() {
+        use solen_app::plugin::{
+            ClaimsContractSpec, GenericContractSpec, GenericListEntry, GenericSearchSpec,
+            StorageContractSpec,
+        };
+
+        assert!(Category::All.matches(None, &[]));
+        assert!(Category::UrlResolve.matches(None, &[Op::Resolve]));
+        assert!(Category::UrlResolve.matches(None, &[Op::Key]));
+        assert!(!Category::PlacesStorage.matches(None, &[Op::Resolve]));
+        assert!(Category::ListsSearch.matches(None, &[Op::Search]));
+        assert!(Category::ListsSearch.matches(None, &[Op::Browse]));
+
+        let storage_provides = ProvidesSpec {
+            claims: Some(ClaimsContractSpec {
+                version: 1,
+                hosts: vec![HostPattern::parse("drive.example.com").unwrap()],
+                patterns: Vec::new(),
+                any_host: false,
+                refuse: None,
+                ask: false,
+            }),
+            storage: Some(StorageContractSpec {
+                version: 1,
+                accounts: true,
+            }),
+            ..ProvidesSpec::default()
+        };
+        assert!(Category::PlacesStorage.matches(Some(&storage_provides), &[]));
+        assert!(Category::UrlResolve.matches(Some(&storage_provides), &[]));
+        assert!(!Category::ListsSearch.matches(Some(&storage_provides), &[]));
+
+        let generic_provides = ProvidesSpec {
+            generic: Some(GenericContractSpec {
+                version: 1,
+                search: Some(GenericSearchSpec::default()),
+                lists: vec![GenericListEntry {
+                    id: "starred".to_owned(),
+                    title: "星标".to_owned(),
+                    title_i18n: Default::default(),
+                    requires_account: false,
+                }],
+            }),
+            ..ProvidesSpec::default()
+        };
+        assert!(!Category::PlacesStorage.matches(Some(&generic_provides), &[]));
+        assert!(Category::ListsSearch.matches(Some(&generic_provides), &[]));
     }
 
     #[test]
-    fn ops_and_commit_formatting_are_clean() {
+    fn capabilities_and_commit_formatting_are_clean() {
+        use solen_app::plugin::StorageContractSpec;
+
         assert_eq!(
-            ops_summary(&[
-                Op::Resolve,
-                Op::Claim,
-                Op::Download,
-                Op::Options,
-                Op::Login,
-                Op::Logout,
-                Op::Browse,
-                Op::Cleanup,
-            ]),
-            "解析 · 下载 · 登录 · 浏览"
+            capabilities_summary(
+                None,
+                &[
+                    Op::Resolve,
+                    Op::Claim,
+                    Op::Download,
+                    Op::Key,
+                    Op::Options,
+                    Op::Login,
+                    Op::Logout,
+                    Op::Browse,
+                    Op::Cleanup,
+                ],
+            ),
+            "网址解析 · 自定义传输 · 账号登录 · 分步浏览"
+        );
+        let storage_provides = ProvidesSpec {
+            storage: Some(StorageContractSpec {
+                version: 1,
+                accounts: true,
+            }),
+            ..ProvidesSpec::default()
+        };
+        assert_eq!(
+            capabilities_summary(Some(&storage_provides), &[Op::Login]),
+            "浏览 · 存储目录 · 账号登录"
         );
         assert_eq!(short_commit("abcdef1234567890"), "abcdef1");
         assert_eq!(short_commit("abc"), "abc");

@@ -1,0 +1,1758 @@
+//! `⌘K` 统一粘贴解析与跨源搜索模态浮层。
+//!
+//! 遵循 `plugin-contracts.md` 第 2.1 与第 3.2 节：
+//! - **搜索**：默认范围跟随打开时所在的功能区（在「位置」中默认搜位置与账户内容，在「下载」中默认搜全部已启用来源），
+//!   支持 `Tab` / `Shift+Tab` 切换范围页签并显示各范围结果数，`↑↓` 选择、`Enter` 打开目标并同步切换顶层功能区。
+//! - **粘贴解析**：输入 `http://` 或 `https://` 网址时统一调用服务层 `inspect_paste`；
+//!   容器引用（`storage` / `generic`）直接在浮层内挂载与「位置」完全同源的 `render_dataset_surface`，
+//!   底部结算栏提供「在位置中打开」与「加入队列 ⌘↵」；多插件重叠认领逐行展示候选插件并附「按普通链接下载」兜底。
+
+use std::collections::BTreeSet;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement as _,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
+};
+use solen_app::plugin::{
+    ContractDownloadItem, GenericItem, GenericItemOpen, ImageAspect, StorageRootKind,
+};
+use solen_app::{
+    PasteClaimCandidate, PasteResolution, PinnedPlace, PlaceAccountRow, PlaceDownloadItem,
+    RecentPlace,
+};
+
+use super::attr::{extract_attr_size, file_ext_badge, summarize_header_attrs};
+use super::dataset::{DatasetHost, FocusedRowAction, generic_item_to_download, render_badge};
+use super::image_cache::{render_artwork, render_glyph};
+use super::{DirectSingleReq, PlacesEvent, PlacesState, StandaloneGenericReq, StorageDirNav};
+use crate::widgets::{
+    self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, KEY_RADIUS, Kind, Size, Toward,
+};
+use crate::{format, theme};
+
+/// `⌘K` 面板最大宽度与距顶距离（对齐设计稿 `.k { width: 960px; top: 66px }`）。
+const CMDK_MAX_WIDTH: f32 = 960.;
+const CMDK_TOP_OFFSET: f32 = 62.;
+
+/// 搜索范围页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdKScope {
+    All,
+    Places,
+    Other,
+}
+
+impl CmdKScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            CmdKScope::All => tr!("全部", "全部", "All"),
+            CmdKScope::Places => tr!("已存", "已存", "Saved"),
+            CmdKScope::Other => tr!("在线来源", "線上來源", "Sources"),
+        }
+    }
+}
+
+/// 跨源搜索时单个失败来源的结构化报错摘要（向用户如实展示原因并提供一键直达登录/配置入口）。
+#[derive(Debug, Clone)]
+pub struct FailedSearchSource {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub message: String,
+    pub can_login: bool,
+}
+
+/// 粘贴 URL 解析在 `⌘K` 内的实时状态。
+#[derive(Debug, Clone)]
+pub enum CmdKPasteState {
+    Inspecting {
+        url: String,
+    },
+    Resolved {
+        resolution: Box<PasteResolution>,
+        focused_candidate: usize,
+    },
+    Failed {
+        url: String,
+        message: String,
+    },
+}
+
+/// 统一搜索结果中的单条命中项。
+#[derive(Debug, Clone)]
+pub enum CmdKSearchHit {
+    Pinned(PinnedPlace),
+    Account(PlaceAccountRow),
+    Recent(RecentPlace),
+    StageStorageDir {
+        plugin_name: String,
+        root: String,
+        root_name: String,
+        root_kind: StorageRootKind,
+        path: String,
+        name: String,
+    },
+    StageStorageFile {
+        plugin_id: String,
+        plugin_name: String,
+        account_id: Option<String>,
+        root: String,
+        path: String,
+        name: String,
+        size: Option<u64>,
+    },
+    RemoteGeneric {
+        plugin_id: String,
+        plugin_name: String,
+        account_id: Option<String>,
+        item: GenericItem,
+    },
+}
+
+impl CmdKSearchHit {
+    pub fn is_places_hit(&self) -> bool {
+        !matches!(self, CmdKSearchHit::RemoteGeneric { .. })
+    }
+}
+
+/// `⌘K` 浮层的状态容器。
+pub struct CmdKState {
+    pub open: bool,
+    pub input: Entity<InputState>,
+    pub filter_input: Entity<InputState>,
+    pub query: String,
+    pub scope: CmdKScope,
+    pub paste: Option<CmdKPasteState>,
+    pub remote_hits: Vec<CmdKSearchHit>,
+    pub search_total_sources: usize,
+    pub search_done_sources: usize,
+    pub failed_sources: Vec<FailedSearchSource>,
+    pub focused_hit: usize,
+    pub inspect_seq: u64,
+    pub search_seq: u64,
+}
+
+/// 判断输入是否为单条 `http://` 或 `https://` 网址（不含换行或空白）。
+pub fn parse_single_http_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower_prefix = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+    if lower_prefix.starts_with("https://") || lower_prefix.starts_with("http://") {
+        let rest = trimmed.split_once("://").map_or("", |(_, tail)| tail);
+        if !rest.is_empty() && rest.contains('.')
+            || rest.starts_with("localhost")
+            || rest.starts_with("127.")
+            || rest.starts_with('[')
+        {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+impl PlacesState {
+    /// 渲染 `⌘K` 模态遮罩与主面板（未打开时返回 `None`）。
+    pub fn render_cmdk_overlay(
+        &mut self,
+        width: f32,
+        height: f32,
+        narrow: bool,
+        done_names: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.cmdk.open {
+            return None;
+        }
+
+        let panel_w = CMDK_MAX_WIDTH.min((width - 28.).max(320.));
+        let max_panel_h = (height - CMDK_TOP_OFFSET - 24.).max(260.);
+        let is_url = parse_single_http_url(&self.cmdk.query).is_some();
+        let claimed_badge = self.cmdk_claimed_plugin_badge();
+
+        // 1. 顶部输入栏（.ki）
+        let query_non_empty = !self.cmdk.query.is_empty();
+        let input_entity = self.cmdk.input.clone();
+        let input_bar = div()
+            .h(px(56.))
+            .px(px(18.))
+            .border_b_1()
+            .border_color(theme::rule())
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                Icon::new(if is_url {
+                    IconName::Link
+                } else {
+                    IconName::Search
+                })
+                .size(px(16.))
+                .text_color(if is_url {
+                    theme::accent()
+                } else {
+                    theme::ink_3()
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(if is_url { 13.5 } else { 15. }))
+                    .map(|el| if is_url { widgets::mono(el) } else { el })
+                    .child(Input::new(&input_entity).appearance(false)),
+            )
+            .when_some(claimed_badge, |bar, badge| {
+                bar.child(
+                    div()
+                        .px(px(9.))
+                        .py(px(3.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(theme::alpha(theme::accent(), 0.45))
+                        .bg(theme::alpha(theme::accent(), 0.13))
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent())
+                        .child(badge),
+                )
+            })
+            .when(query_non_empty, |bar| {
+                bar.child(
+                    div()
+                        .id("cmdk-clear-input")
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                        .text_size(px(13.))
+                        .text_color(theme::ink_3())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_cmdk_query(window, cx);
+                        }))
+                        .child("×"),
+                )
+            })
+            .child(
+                div()
+                    .id("cmdk-esc-close")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_cmdk(window, cx);
+                    }))
+                    .child(widgets::kbd("Esc")),
+            );
+
+        // 2. 主体与底栏（粘贴解析模式 vs 搜索/速跳模式）
+        let (meta_bar, body_el, footer_el) = if self.cmdk.paste.is_some() {
+            self.render_cmdk_paste_content(narrow, done_names, cx)
+        } else {
+            self.render_cmdk_search_content(cx)
+        };
+
+        let panel = div()
+            .id("cmdk-panel")
+            .occlude()
+            .key_context("CmdK")
+            .w(px(panel_w))
+            .max_h(px(max_panel_h))
+            .rounded(px(CONTAINER_RADIUS + 2.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::bg())
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(input_bar)
+            .when_some(meta_bar, |p, m| p.child(m))
+            .child(body_el)
+            .when_some(footer_el, |p, f| p.child(f));
+
+        Some(
+            div()
+                .id("cmdk-scrim")
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .pt(px(CMDK_TOP_OFFSET))
+                .px(px(14.))
+                .pb(px(18.))
+                .bg(theme::alpha(gpui_kit::black(), 0.54))
+                .flex()
+                .flex_col()
+                .items_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_cmdk(window, cx);
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn cmdk_claimed_plugin_badge(&self) -> Option<String> {
+        let Some(CmdKPasteState::Resolved { resolution, .. }) = &self.cmdk.paste else {
+            return None;
+        };
+        let plugin_id = match resolution.as_ref() {
+            PasteResolution::DirectDownload { plugin_id, .. }
+            | PasteResolution::DownloadBatch { plugin_id, .. }
+            | PasteResolution::OpenContainer { plugin_id, .. }
+            | PasteResolution::LegacyPlugin { plugin_id, .. } => plugin_id,
+            _ => return None,
+        };
+        let name = self.plugin_display_name(plugin_id);
+        Some(tr_format!("由 {name} 解析", "由 {name} 解析", "Via {name}"))
+    }
+
+    fn render_cmdk_paste_content(
+        &mut self,
+        narrow: bool,
+        done_names: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, AnyElement, Option<Div>) {
+        let Some(paste_state) = self.cmdk.paste.clone() else {
+            return (None, div().into_any_element(), None);
+        };
+
+        match paste_state {
+            CmdKPasteState::Inspecting { url } => {
+                let plain_url = url.clone();
+                let body = div()
+                    .p(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::ink_3())
+                            .child(tr!(
+                                "正在识别网址与容器结构…",
+                                "正在識別網址與容器結構…",
+                                "Inspecting URL…"
+                            )),
+                    )
+                    .child(
+                        Button::new(
+                            "cmdk-inspecting-plain",
+                            tr!(
+                                "直接按普通链接下载",
+                                "直接按一般連結下載",
+                                "Download as plain URL"
+                            ),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.submit_plain_from_cmdk(plain_url.clone(), None, window, cx);
+                            },
+                        )),
+                    )
+                    .into_any_element();
+                (None, body, None)
+            }
+            CmdKPasteState::Failed { url, message } => {
+                let plain_url = url.clone();
+                let retry_url = url;
+                let body = div()
+                    .p(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(widgets::error_text(message))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new(
+                                    "cmdk-paste-retry",
+                                    tr!("重新识别", "重新識別", "Retry"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.trigger_cmdk_inspect(
+                                            retry_url.clone(),
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new(
+                                    "cmdk-paste-fallback-plain",
+                                    tr!(
+                                        "按普通链接下载",
+                                        "按一般連結下載",
+                                        "Download as plain URL"
+                                    ),
+                                    Kind::Primary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.submit_plain_from_cmdk(
+                                            plain_url.clone(),
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .into_any_element();
+                (None, body, None)
+            }
+            CmdKPasteState::Resolved {
+                resolution,
+                focused_candidate,
+            } => match *resolution {
+                PasteResolution::OpenContainer { url, .. } => {
+                    let can_open_places = self.capabilities.has_places;
+                    self.render_cmdk_dataset_preview(url, can_open_places, narrow, done_names, cx)
+                }
+                PasteResolution::DownloadBatch { url, .. } => {
+                    self.render_cmdk_dataset_preview(url, false, narrow, done_names, cx)
+                }
+                PasteResolution::DirectDownload {
+                    url,
+                    plugin_id,
+                    account_id,
+                    item,
+                } => self.render_cmdk_direct_item(url, plugin_id, account_id, item, cx),
+                PasteResolution::Ambiguous {
+                    url,
+                    candidates,
+                    allow_plain_download,
+                } => self.render_cmdk_ambiguous(
+                    url,
+                    candidates,
+                    allow_plain_download,
+                    focused_candidate,
+                    cx,
+                ),
+                PasteResolution::LegacyPlugin { url, plugin_id } => {
+                    self.render_cmdk_legacy_or_plain(url, Some(plugin_id), cx)
+                }
+                PasteResolution::PlainUrl { url } => {
+                    self.render_cmdk_legacy_or_plain(url, None, cx)
+                }
+                PasteResolution::Drm { plugin_id, .. } => {
+                    let pname = self.plugin_display_name(&plugin_id);
+                    let body = div()
+                        .p(px(20.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::warn())
+                                .child(tr!(
+                                    "不支持受 DRM 保护的内容",
+                                    "不支援受 DRM 保護的內容",
+                                    "DRM-protected content is not supported"
+                                )),
+                        )
+                        .child(div().text_size(px(12.5)).text_color(theme::ink_2()).child(
+                            tr_format!(
+                                "{pname} 检测到该链接受数字版权加密保护，无法解析或下载。",
+                                "{pname} 偵測到該連結受數位版權加密保護，無法解析或下載。",
+                                "{pname} reported DRM protection on this URL."
+                            ),
+                        ))
+                        .into_any_element();
+                    (None, body, None)
+                }
+            },
+        }
+    }
+
+    /// 在 `⌘K` 浮层中直接复用 `render_dataset_surface` 展示容器首层（GitHub / Hugging Face / WebDAV / Telegram）或多文件批次。
+    fn render_cmdk_dataset_preview(
+        &mut self,
+        raw_url: String,
+        can_open_in_places: bool,
+        narrow: bool,
+        done_names: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, AnyElement, Option<Div>) {
+        let filter_input = self.cmdk.filter_input.clone();
+        let surface = self.render_dataset_surface(
+            DatasetHost::CmdKPreview,
+            narrow,
+            &filter_input,
+            done_names,
+            cx,
+        );
+
+        let (selected_items, selected_count, total_bytes) = self
+            .cmdk_dataset
+            .as_ref()
+            .map_or_else(|| (Vec::new(), 0, 0), |ds| ds.selected_downloads());
+        let custom_folder = self
+            .cmdk_dataset
+            .as_ref()
+            .and_then(|ds| ds.custom_folder.clone());
+        let dest = self.effective_dest_display(custom_folder.as_deref(), cx);
+        let focused_dl = self
+            .cmdk_dataset
+            .as_ref()
+            .and_then(|ds| ds.current_focused_action())
+            .is_some_and(|act| matches!(act, FocusedRowAction::DownloadSingle { .. }));
+        let bulk_action = self
+            .cmdk_dataset
+            .as_ref()
+            .and_then(|ds| ds.bulk_download_action());
+        let can_confirm = !selected_items.is_empty() || focused_dl || bulk_action.is_some();
+
+        let summary_text = if selected_count > 0 {
+            if total_bytes > 0 {
+                let sz = format::bytes(total_bytes);
+                tr_format!(
+                    "已选 {selected_count} 项 · {sz}",
+                    "已選 {selected_count} 項 · {sz}",
+                    "{selected_count} selected · {sz}"
+                )
+            } else {
+                tr_format!(
+                    "已选 {selected_count} 项",
+                    "已選 {selected_count} 項",
+                    "{selected_count} selected"
+                )
+            }
+        } else {
+            tr!(
+                "勾选文件加入队列",
+                "勾選檔案加入佇列",
+                "Select files to enqueue"
+            )
+            .to_owned()
+        };
+
+        let plain_url = raw_url;
+        let mod_hint = if cfg!(target_os = "macos") {
+            "⌘↵"
+        } else {
+            "Ctrl+↵"
+        };
+
+        let body = div()
+            .min_h_0()
+            .max_h(px(520.))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .child(surface)
+            .overflow_y_scrollbar()
+            .id("cmdk-dataset-scroll")
+            .into_any_element();
+
+        let footer = div()
+            .px(px(16.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(theme::rule())
+            .bg(theme::sunken())
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if selected_count > 0 {
+                                theme::ink()
+                            } else {
+                                theme::ink_3()
+                            })
+                            .child(summary_text),
+                    )
+                    .child(div().text_color(theme::ink_3()).child("·"))
+                    .child(
+                        widgets::mono(
+                            div()
+                                .id("cmdk-pick-dest")
+                                .max_w(px(210.))
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(KEY_RADIUS))
+                                .border_1()
+                                .border_color(theme::rule())
+                                .bg(theme::wash())
+                                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                .truncate()
+                                .text_color(theme::ink_2())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_dataset_folder(DatasetHost::CmdKPreview, window, cx);
+                                })),
+                        )
+                        .child(dest),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new(
+                            "cmdk-container-as-plain",
+                            tr!("按普通链接下载", "按一般連結下載", "Plain URL"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.submit_plain_from_cmdk(plain_url.clone(), None, window, cx);
+                            },
+                        )),
+                    )
+                    .when(can_open_in_places, |row| {
+                        row.child(
+                            Button::new(
+                                "cmdk-open-in-places",
+                                tr!("在浏览中打开", "在瀏覽中開啟", "Open in Browse"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_cmdk_container_in_places(window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        Button::new(
+                            "cmdk-confirm-enqueue",
+                            tr_format!(
+                                "加入队列 {mod_hint}",
+                                "加入佇列 {mod_hint}",
+                                "Add to queue {mod_hint}"
+                            ),
+                            Kind::Primary,
+                        )
+                        .size(Size::Small)
+                        .disabled(!can_confirm)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_cmdk_primary(true, window, cx);
+                        })),
+                    ),
+            );
+
+        (None, body, Some(footer))
+    }
+
+    fn render_cmdk_direct_item(
+        &self,
+        raw_url: String,
+        plugin_id: String,
+        account_id: Option<String>,
+        item: ContractDownloadItem,
+        cx: &Context<Self>,
+    ) -> (Option<Div>, AnyElement, Option<Div>) {
+        let title = item.title.clone().unwrap_or_else(|| raw_url.clone());
+        let pname = self.plugin_display_name(&plugin_id);
+        let size_str = item.size.map(format::bytes);
+        let has_checksum = item.expected_checksum.is_some();
+        let dest = self.effective_dest_display(None, cx);
+
+        let dl_req = DirectSingleReq {
+            plugin_id: Some(plugin_id),
+            account_id,
+            item: PlaceDownloadItem::Direct {
+                title: item.title,
+                url: item.url,
+                headers: item.headers,
+                expected_checksum: item.expected_checksum,
+            },
+            display_name: title.clone(),
+            size: item.size,
+            close_cmdk: true,
+        };
+        let dl_req_row = dl_req.clone();
+        let plain_url = raw_url;
+
+        let card = widgets::lit(
+            div()
+                .id("cmdk-direct-row")
+                .p(px(12.))
+                .rounded(px(CONTROL_RADIUS))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.enqueue_direct_single(dl_req_row.clone(), window, cx);
+                }))
+                .child(
+                    widgets::mono(div())
+                        .w(px(36.))
+                        .h(px(36.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme::outline())
+                        .bg(theme::wash())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ink())
+                        .child(file_ext_badge(&title)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                )
+                                .when(has_checksum, |r| {
+                                    r.child(render_badge(
+                                        tr!("带校验摘要", "附校驗摘要", "Checksum"),
+                                        true,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::ink_3())
+                                .child(match size_str {
+                                    Some(sz) => format!("{pname} · {sz} · {dest}"),
+                                    None => format!("{pname} · {dest}"),
+                                }),
+                        ),
+                )
+                .child(widgets::kbd("↵")),
+            Toward::Right,
+            theme::accent(),
+        );
+
+        let body = div().p(px(14.)).child(card).into_any_element();
+        let footer = div()
+            .px(px(16.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(theme::rule())
+            .bg(theme::sunken())
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                Button::new(
+                    "cmdk-direct-plain",
+                    tr!("按普通链接下载", "按一般連結下載", "Download as plain URL"),
+                    Kind::Text,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_plain_from_cmdk(plain_url.clone(), None, window, cx);
+                })),
+            )
+            .child(
+                Button::new(
+                    "cmdk-direct-enqueue",
+                    tr!("加入队列 ↵", "加入佇列 ↵", "Add to queue ↵"),
+                    Kind::Primary,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.enqueue_direct_single(dl_req.clone(), window, cx);
+                })),
+            );
+        (None, body, Some(footer))
+    }
+
+    fn render_cmdk_ambiguous(
+        &self,
+        url: String,
+        candidates: Vec<PasteClaimCandidate>,
+        allow_plain_download: bool,
+        focused_idx: usize,
+        cx: &Context<Self>,
+    ) -> (Option<Div>, AnyElement, Option<Div>) {
+        let total = candidates.len() + usize::from(allow_plain_download);
+        let clamped_focus = focused_idx.min(total.saturating_sub(1));
+
+        let meta = div()
+            .px(px(16.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(theme::rule())
+            .text_size(px(12.))
+            .text_color(theme::ink_3())
+            .child(tr!(
+                "多个插件同时支持该网址，请选择解析方式：",
+                "多個外掛同時支援該網址，請選擇解析方式：",
+                "Multiple plugins match this URL. Choose how to handle it:"
+            ));
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
+        for (idx, cand) in candidates.iter().enumerate() {
+            let on = idx == clamped_focus;
+            let pid = cand.plugin_id.clone();
+            let pname = crate::i18n::plugin(&cand.plugin_name, &cand.plugin_name_i18n).to_owned();
+            let has_provides = cand.has_provides;
+            let u = url.clone();
+            let row = div()
+                .id(SharedString::from(format!("cmdk-cand-{idx}-{pid}")))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(CONTROL_RADIUS))
+                .flex()
+                .items_center()
+                .gap(px(11.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if has_provides {
+                        this.trigger_cmdk_inspect(u.clone(), Some(pid.clone()), window, cx);
+                    } else {
+                        this.submit_plain_from_cmdk(u.clone(), Some(pid.clone()), window, cx);
+                    }
+                }))
+                .child(render_glyph(&pname))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(tr_format!(
+                                    "由 {pname} 解析",
+                                    "由 {pname} 解析",
+                                    "Resolve with {pname}"
+                                )),
+                        )
+                        .child(div().text_size(px(11.5)).text_color(theme::ink_3()).child(
+                            if has_provides {
+                                tr!(
+                                    "预览容器或提取直链",
+                                    "預覽容器或擷取直鏈",
+                                    "Inspect container or extract file"
+                                )
+                            } else {
+                                tr!(
+                                    "网页流媒体与站点下载解析",
+                                    "網頁串流媒體與站點下載解析",
+                                    "Site download extractor"
+                                )
+                            },
+                        )),
+                )
+                .child(widgets::kbd("↵"));
+            let styled = if on {
+                widgets::lit(row, Toward::Right, theme::accent())
+            } else {
+                row.border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .hover(|s| s.bg(theme::wash()))
+            };
+            rows.push(div().child(styled).into_any_element());
+        }
+
+        if allow_plain_download {
+            let plain_idx = candidates.len();
+            let on = plain_idx == clamped_focus;
+            let u = url;
+            let row =
+                div()
+                    .id("cmdk-cand-plain-url")
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.submit_plain_from_cmdk(u.clone(), None, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::outline())
+                            .bg(theme::wash())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Download)
+                                    .size(px(12.))
+                                    .text_color(theme::ink_2()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(tr!(
+                                        "按普通链接下载",
+                                        "按一般連結下載",
+                                        "Download as plain URL"
+                                    )),
+                            )
+                            .child(div().text_size(px(11.5)).text_color(theme::ink_3()).child(
+                                tr!(
+                                    "不经过插件，直接由下载引擎建立任务",
+                                    "不經過外掛，直接由下載引擎建立任務",
+                                    "Bypass plugins and create a direct download task"
+                                ),
+                            )),
+                    )
+                    .child(widgets::kbd("↵"));
+            let styled = if on {
+                widgets::lit(row, Toward::Right, theme::accent())
+            } else {
+                row.border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .hover(|s| s.bg(theme::wash()))
+            };
+            rows.push(div().child(styled).into_any_element());
+        }
+
+        let body = div()
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(rows)
+            .overflow_y_scrollbar()
+            .id("cmdk-ambiguous-scroll")
+            .into_any_element();
+        (Some(meta), body, None)
+    }
+
+    fn render_cmdk_legacy_or_plain(
+        &self,
+        url: String,
+        plugin_id: Option<String>,
+        cx: &Context<Self>,
+    ) -> (Option<Div>, AnyElement, Option<Div>) {
+        let title = match &plugin_id {
+            Some(pid) => {
+                let pname = self.plugin_display_name(pid);
+                tr_format!(
+                    "由 {pname} 解析下载",
+                    "由 {pname} 解析下載",
+                    "Download via {pname}"
+                )
+            }
+            None => tr!("按普通链接下载", "按一般連結下載", "Download as plain URL").to_owned(),
+        };
+        let u_click = url.clone();
+        let pid_click = plugin_id;
+
+        let row = widgets::lit(
+            div()
+                .id("cmdk-plain-submit-row")
+                .p(px(12.))
+                .rounded(px(CONTROL_RADIUS))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_plain_from_cmdk(u_click.clone(), pid_click.clone(), window, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(34.))
+                        .h(px(34.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme::outline())
+                        .bg(theme::wash())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Download)
+                                .size(px(15.))
+                                .text_color(theme::accent()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            widgets::mono(div())
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::ink_3())
+                                .child(url),
+                        ),
+                )
+                .child(widgets::kbd("↵")),
+            Toward::Right,
+            theme::accent(),
+        );
+        (None, div().p(px(14.)).child(row).into_any_element(), None)
+    }
+
+    /// 渲染统一搜索与空查询速跳视图（范围页签 + 计数 + 来源状态 + 结果列表）。
+    fn render_cmdk_search_content(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, AnyElement, Option<Div>) {
+        let scopes = self.available_cmdk_scopes();
+        let active_scope = if scopes.contains(&self.cmdk.scope) {
+            self.cmdk.scope
+        } else {
+            scopes.first().copied().unwrap_or(CmdKScope::All)
+        };
+
+        let all_hits = self.collect_cmdk_hits(CmdKScope::All);
+        let places_count = all_hits.iter().filter(|h| h.is_places_hit()).count();
+        let other_count = all_hits.len().saturating_sub(places_count);
+        let visible_hits: Vec<CmdKSearchHit> = all_hits
+            .into_iter()
+            .filter(|h| match active_scope {
+                CmdKScope::All => true,
+                CmdKScope::Places => h.is_places_hit(),
+                CmdKScope::Other => !h.is_places_hit(),
+            })
+            .collect();
+
+        let has_query = !self.cmdk.query.trim().is_empty();
+        let total_src = self.cmdk.search_total_sources;
+        let done_src = self.cmdk.search_done_sources;
+        let failed_src = self.cmdk.failed_sources.len();
+
+        let status_text = if has_query && total_src > 0 {
+            if done_src < total_src {
+                Some(tr_format!(
+                    "正在搜索 {done_src}/{total_src} 个插件…",
+                    "正在搜尋 {done_src}/{total_src} 個外掛…",
+                    "Searching {done_src}/{total_src} plugins…"
+                ))
+            } else if failed_src > 0 {
+                let ok_src = total_src.saturating_sub(failed_src);
+                Some(tr_format!(
+                    "{ok_src} 个插件已返回 · {failed_src} 个返回错误",
+                    "{ok_src} 個外掛已回傳 · {failed_src} 個回傳錯誤",
+                    "{ok_src} responded · {failed_src} returned errors"
+                ))
+            } else {
+                Some(tr_format!(
+                    "{total_src} 个插件已返回",
+                    "{total_src} 個外掛已回傳",
+                    "{total_src} plugins responded"
+                ))
+            }
+        } else {
+            None
+        };
+
+        // 范围页签条（.kmeta）
+        let meta_bar = (scopes.len() > 1 || status_text.is_some()).then(|| {
+            div()
+                .px(px(16.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(theme::rule())
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .children(scopes.iter().copied().map(|sc| {
+                            let on = sc == active_scope;
+                            let count = match sc {
+                                CmdKScope::All => places_count + other_count,
+                                CmdKScope::Places => places_count,
+                                CmdKScope::Other => other_count,
+                            };
+                            div()
+                                .id(SharedString::from(format!("cmdk-scope-{sc:?}")))
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(if on {
+                                    theme::alpha(theme::accent(), 0.48)
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .bg(if on {
+                                    theme::alpha(theme::accent(), 0.14)
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .hover(|s| s.bg(theme::wash()))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .text_color(if on { theme::ink() } else { theme::ink_3() })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cmdk.scope = sc;
+                                    this.cmdk.focused_hit = 0;
+                                    cx.notify();
+                                }))
+                                .child(sc.label())
+                                .when(has_query || count > 0, |tab| {
+                                    tab.child(
+                                        widgets::mono(div())
+                                            .text_size(px(11.))
+                                            .text_color(if on {
+                                                theme::accent()
+                                            } else {
+                                                theme::ink_3()
+                                            })
+                                            .child(count.to_string()),
+                                    )
+                                })
+                        }))
+                        .when(scopes.len() > 1, |row| {
+                            row.child(
+                                div()
+                                    .ml(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(11.5))
+                                    .text_color(theme::ink_3())
+                                    .child(widgets::kbd("Tab"))
+                                    .child(tr!("切换范围", "切換範圍", "Switch scope")),
+                            )
+                        }),
+                )
+                .when_some(status_text, |bar, st| {
+                    bar.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::ink_3())
+                            .child(st),
+                    )
+                })
+        });
+
+        let failure_banners =
+            self.render_failed_search_banners(&self.cmdk.failed_sources, true, cx);
+
+        if visible_hits.is_empty() {
+            let empty_msg = if has_query && total_src > 0 && done_src < total_src {
+                tr!("正在检索匹配的条目…", "正在檢索相符的項目…", "Searching…")
+            } else if has_query {
+                tr!(
+                    "未找到匹配的条目",
+                    "找不到相符的項目",
+                    "No matching items found"
+                )
+            } else {
+                tr!(
+                    "粘贴仓库、网盘目录或文件链接直接预览，或输入关键词搜索",
+                    "貼上儲存庫、網碟目錄或檔案連結直接預覽，或輸入關鍵字搜尋",
+                    "Paste a repository, folder, or file URL, or type to search"
+                )
+            };
+            let body = div()
+                .min_h(px(150.))
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .children(failure_banners)
+                .child(
+                    div()
+                        .flex_1()
+                        .py(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(theme::ink_3())
+                        .child(empty_msg),
+                )
+                .into_any_element();
+            return (meta_bar, body, None);
+        }
+
+        let clamped_focus = self
+            .cmdk
+            .focused_hit
+            .min(visible_hits.len().saturating_sub(1));
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_hits.len() + 1);
+        if let Some(banners) = failure_banners {
+            rows.push(banners.mb(px(6.)).into_any_element());
+        }
+        for (idx, hit) in visible_hits.iter().enumerate() {
+            rows.push(self.render_cmdk_hit_row(idx, hit, idx == clamped_focus, cx));
+        }
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .children(rows)
+            .overflow_y_scrollbar()
+            .id("cmdk-hits-scroll")
+            .into_any_element();
+
+        let footer = div()
+            .px(px(16.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(theme::rule())
+            .bg(theme::sunken())
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .text_size(px(11.5))
+            .text_color(theme::ink_3())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(widgets::kbd("↑↓"))
+                    .child(tr!("选择", "選擇", "Select")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(widgets::kbd("↵"))
+                    .child(tr!("打开或下载", "開啟或下載", "Open or download")),
+            );
+
+        (meta_bar, body, Some(footer))
+    }
+
+    fn render_cmdk_hit_row(
+        &mut self,
+        idx: usize,
+        hit: &CmdKSearchHit,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (visual, title, badges, subtitle, action_hint): (
+            AnyElement,
+            String,
+            Vec<String>,
+            String,
+            &'static str,
+        ) = match hit {
+            CmdKSearchHit::Pinned(pin) => {
+                let sub_base = pin
+                    .subtitle
+                    .clone()
+                    .unwrap_or_else(|| self.plugin_display_name(&pin.plugin_id));
+                let sub = tr_format!(
+                    "收藏 · {sub_base}",
+                    "常用 · {sub_base}",
+                    "Pinned · {sub_base}"
+                );
+                (
+                    render_glyph(&sub_base).into_any_element(),
+                    pin.title.clone(),
+                    Vec::new(),
+                    sub,
+                    tr!("打开", "開啟", "Open"),
+                )
+            }
+            CmdKSearchHit::Account(acc) => {
+                let ptitle =
+                    crate::i18n::plugin(&acc.plugin_name, &acc.plugin_name_i18n).to_owned();
+                let title = acc
+                    .account_name
+                    .clone()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| ptitle.clone());
+                let handle = acc.account_handle.as_deref().unwrap_or("");
+                let sub = if handle.is_empty() {
+                    tr_format!("账号 · {ptitle}", "帳號 · {ptitle}", "Account · {ptitle}")
+                } else {
+                    tr_format!(
+                        "账号 · {ptitle} · {handle}",
+                        "帳號 · {ptitle} · {handle}",
+                        "Account · {ptitle} · {handle}"
+                    )
+                };
+                (
+                    render_glyph(&ptitle).into_any_element(),
+                    title,
+                    Vec::new(),
+                    sub,
+                    tr!("打开", "開啟", "Open"),
+                )
+            }
+            CmdKSearchHit::Recent(rec) => {
+                let pname = self.plugin_display_name(&rec.plugin_id);
+                let sub = tr_format!(
+                    "最近打开 · {pname}",
+                    "最近開啟 · {pname}",
+                    "Recent · {pname}"
+                );
+                (
+                    render_glyph(&pname).into_any_element(),
+                    rec.title.clone(),
+                    Vec::new(),
+                    sub,
+                    tr!("打开", "開啟", "Open"),
+                )
+            }
+            CmdKSearchHit::StageStorageDir {
+                plugin_name,
+                root_name,
+                name,
+                ..
+            } => (
+                div()
+                    .w(px(34.))
+                    .h(px(34.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme::alpha(theme::accent(), 0.28))
+                    .bg(theme::alpha(theme::accent(), 0.11))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .size(px(15.))
+                            .text_color(theme::accent()),
+                    )
+                    .into_any_element(),
+                name.clone(),
+                Vec::new(),
+                format!("{plugin_name} · {root_name}"),
+                tr!("进入", "進入", "Open"),
+            ),
+            CmdKSearchHit::StageStorageFile {
+                plugin_name,
+                name,
+                size,
+                ..
+            } => {
+                let sub = match size {
+                    Some(sz) => format!("{plugin_name} · {}", format::bytes(*sz)),
+                    None => plugin_name.clone(),
+                };
+                (
+                    widgets::mono(div())
+                        .w(px(34.))
+                        .h(px(34.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme::rule())
+                        .bg(theme::wash())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ink_2())
+                        .child(file_ext_badge(name))
+                        .into_any_element(),
+                    name.clone(),
+                    Vec::new(),
+                    sub,
+                    tr!("下载", "下載", "Download"),
+                )
+            }
+            CmdKSearchHit::RemoteGeneric {
+                plugin_name, item, ..
+            } => {
+                let vis = if let Some(img_spec) = &item.image {
+                    let decoded = self.images.get_or_queue(&img_spec.url);
+                    let (w, h) = match img_spec.aspect {
+                        ImageAspect::Wide => (52., 32.),
+                        ImageAspect::Poster => (30., 42.),
+                        ImageAspect::Square | ImageAspect::Icon => (36., 36.),
+                    };
+                    render_artwork(decoded, &item.id, &item.title, img_spec.aspect, w, h, 7.)
+                        .into_any_element()
+                } else {
+                    render_glyph(plugin_name).into_any_element()
+                };
+                let attr_parts = summarize_header_attrs(&item.attrs);
+                let mut sub_parts = vec![plugin_name.clone()];
+                if let Some(s) = &item.subtitle
+                    && !s.trim().is_empty()
+                {
+                    sub_parts.push(s.clone());
+                }
+                sub_parts.extend(attr_parts.into_iter().take(3));
+                let is_dl = generic_item_to_download(item).is_some();
+                (
+                    vis,
+                    item.title.clone(),
+                    item.badges.clone(),
+                    sub_parts.join(" · "),
+                    if is_dl {
+                        tr!("下载", "下載", "Download")
+                    } else {
+                        tr!("打开", "開啟", "Open")
+                    },
+                )
+            }
+        };
+
+        let hit_clone = hit.clone();
+        let row = div()
+            .id(SharedString::from(format!("cmdk-hit-row-{idx}")))
+            .px(px(11.))
+            .py(px(8.))
+            .rounded(px(CONTROL_RADIUS))
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.cmdk.focused_hit = idx;
+                this.activate_cmdk_hit(hit_clone.clone(), window, cx);
+            }))
+            .child(visual)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .children(badges.into_iter().take(2).map(|b| render_badge(b, false))),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.8))
+                            .text_color(theme::ink_3())
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(if focused {
+                        theme::accent()
+                    } else {
+                        theme::ink_3()
+                    })
+                    .child(action_hint)
+                    .when(focused, |r| r.child(widgets::kbd("↵"))),
+            );
+
+        let styled = if focused {
+            widgets::lit(row, Toward::Right, theme::accent())
+        } else {
+            row.border_1()
+                .border_color(gpui_kit::transparent_black())
+                .hover(|s| s.bg(theme::wash()))
+        };
+        div().child(styled).into_any_element()
+    }
+
+    pub(super) fn render_failed_search_banners(
+        &self,
+        failures: &[FailedSearchSource],
+        from_cmdk: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        if failures.is_empty() {
+            return None;
+        }
+        let items: Vec<AnyElement> = failures
+            .iter()
+            .enumerate()
+            .map(|(i, fail)| {
+                let pid = fail.plugin_id.clone();
+                let can_login = fail.can_login;
+                div()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(theme::alpha(theme::warn(), 0.38))
+                    .bg(theme::alpha(theme::warn(), 0.08))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::warn())
+                                    .child(fail.plugin_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(17.))
+                                    .text_color(theme::ink_2())
+                                    .child(fail.message.clone()),
+                            ),
+                    )
+                    .child(
+                        Button::new(
+                            SharedString::from(format!(
+                                "search-fail-act-{}-{i}",
+                                if from_cmdk { "cmdk" } else { "ov" }
+                            )),
+                            if can_login {
+                                tr!("登录 / 配置 →", "登入 / 設定 →", "Sign in / Configure →")
+                            } else {
+                                tr!("打开插件页 →", "開啟外掛頁 →", "Open plugin →")
+                            },
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if can_login {
+                                    this.open_plugin_and_start_login(pid.clone(), window, cx);
+                                } else {
+                                    this.close_cmdk(window, cx);
+                                    this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                                    cx.emit(PlacesEvent::SwitchSection(
+                                        super::WorkspaceSection::Places,
+                                    ));
+                                }
+                            },
+                        )),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(div().flex().flex_col().gap(px(6.)).children(items))
+    }
+
+    pub(super) fn activate_cmdk_hit(
+        &mut self,
+        hit: CmdKSearchHit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match hit {
+            CmdKSearchHit::Pinned(pin) => {
+                self.close_cmdk(window, cx);
+                self.single_viewing_stage = true;
+                self.open_pinned_place(&pin, window, cx);
+                cx.emit(PlacesEvent::SwitchSection(super::WorkspaceSection::Places));
+            }
+            CmdKSearchHit::Account(acc) => {
+                self.close_cmdk(window, cx);
+                self.single_viewing_stage = true;
+                self.open_account_row(&acc, window, cx);
+                cx.emit(PlacesEvent::SwitchSection(super::WorkspaceSection::Places));
+            }
+            CmdKSearchHit::Recent(rec) => {
+                self.close_cmdk(window, cx);
+                self.single_viewing_stage = true;
+                self.open_recent_place(&rec, window, cx);
+                cx.emit(PlacesEvent::SwitchSection(super::WorkspaceSection::Places));
+            }
+            CmdKSearchHit::StageStorageDir {
+                root,
+                root_name,
+                root_kind,
+                path,
+                ..
+            } => {
+                self.close_cmdk(window, cx);
+                self.single_viewing_stage = true;
+                self.navigate_storage_dir(
+                    DatasetHost::PlacesStage,
+                    StorageDirNav {
+                        root,
+                        root_name,
+                        root_kind,
+                        path,
+                    },
+                    window,
+                    cx,
+                );
+                cx.emit(PlacesEvent::SwitchSection(super::WorkspaceSection::Places));
+            }
+            CmdKSearchHit::StageStorageFile {
+                plugin_id,
+                account_id,
+                root,
+                path,
+                name,
+                size,
+                ..
+            } => {
+                self.enqueue_direct_single(
+                    DirectSingleReq {
+                        plugin_id: Some(plugin_id),
+                        account_id,
+                        item: PlaceDownloadItem::StorageFile {
+                            root,
+                            path,
+                            name: name.clone(),
+                        },
+                        display_name: name,
+                        size,
+                        close_cmdk: true,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            CmdKSearchHit::RemoteGeneric {
+                plugin_id,
+                plugin_name,
+                account_id,
+                item,
+            } => match &item.open {
+                GenericItemOpen::Page { target } | GenericItemOpen::Expand { target } => {
+                    let target = target.clone();
+                    let title = item.title.clone();
+                    let req = StandaloneGenericReq {
+                        plugin_id,
+                        plugin_name,
+                        account_id,
+                        target,
+                        title,
+                    };
+                    if self.capabilities.has_places {
+                        self.close_cmdk(window, cx);
+                        self.single_viewing_stage = true;
+                        self.open_standalone_generic_target(req, window, cx);
+                        cx.emit(PlacesEvent::SwitchSection(super::WorkspaceSection::Places));
+                    } else {
+                        self.open_generic_target_in_cmdk(req, window, cx);
+                    }
+                }
+                GenericItemOpen::Download { .. } => {
+                    if let Some(dl) = generic_item_to_download(&item) {
+                        self.enqueue_direct_single(
+                            DirectSingleReq {
+                                plugin_id: Some(plugin_id),
+                                account_id,
+                                item: dl,
+                                display_name: item.title.clone(),
+                                size: extract_attr_size(&item.attrs),
+                                close_cmdk: true,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            },
+        }
+    }
+}

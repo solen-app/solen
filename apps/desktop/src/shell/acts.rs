@@ -775,7 +775,12 @@ impl Shell {
                 .into(),
             ),
             Action::Stop => {
-                detail = recorded();
+                let has_segments = Amount::of(row).is_some_and(|amount| amount.done > 0);
+                detail = if has_segments {
+                    recorded()
+                } else {
+                    Some(tr!("尚未录到分片", "尚未錄到分片", "No segments yet").to_owned())
+                };
                 (
                     "stop",
                     tr!("停止并写出", "停止並輸出", "Stop and save").into(),
@@ -824,16 +829,20 @@ impl Shell {
                 tr!("停止做种", "停止做種", "Stop seeding").into(),
             ),
             Action::Play => ("play", tr!("播放", "播放", "Play").into()),
+            Action::Open => ("open", tr!("打开", "開啟", "Open").into()),
             Action::Reveal => ("reveal", reveal().into()),
         };
         let destructive = matches!(action, Action::DeleteFiles)
             || (action == Action::Discard
                 && !confirming
                 && row.task.status != Status::DiscardUnfinished);
+        let stop_disabled =
+            action == Action::Stop && Amount::of(row).is_none_or(|amount| amount.done == 0);
         let button = Button::new(key, label, kind)
             .when(rank == Rank::Primary, |button| button.size(Size::Large))
             .when_some(detail, |button, detail| button.detail(detail))
             .when(action == Action::Stop, |button| button.fill(theme::live()))
+            .disabled(stop_disabled)
             .when(destructive && kind == Kind::Text, |button| {
                 button.text_color(theme::alpha(theme::danger(), 0.88))
             });
@@ -892,6 +901,28 @@ impl Shell {
                 .update(cx, |tasks, cx| tasks.stop_seeding(id, cx)),
             Action::Play => {
                 self.play_task_default(id, true, cx);
+            }
+            Action::Open => {
+                let shown = row
+                    .present
+                    .as_ref()
+                    .filter(|present| present.openable)
+                    .and_then(|present| present.shown.clone());
+                if let Some(path) = shown {
+                    if path.is_file() {
+                        cx.open_with_system(&path);
+                    } else {
+                        self.tell(
+                            tr!(
+                                "文件已不在原处，无法打开。",
+                                "檔案已不在原處，無法開啟。",
+                                "File not found. Cannot open."
+                            )
+                            .to_owned(),
+                            cx,
+                        );
+                    }
+                }
             }
             Action::Reveal => {
                 let shown = row

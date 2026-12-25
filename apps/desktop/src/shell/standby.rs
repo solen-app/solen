@@ -111,7 +111,7 @@ impl Shell {
             .service()
             .plugins()
             .into_iter()
-            .filter(|info| info.enabled && !info.ui_entries.is_empty())
+            .filter(|info| info.enabled && info.provides.is_none() && !info.ui_entries.is_empty())
             .flat_map(|info| {
                 let plugin_id = info.id.clone();
                 let plugin_name = crate::i18n::plugin(&info.name, &info.name_i18n).to_owned();

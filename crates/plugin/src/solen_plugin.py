@@ -41,7 +41,7 @@ import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, TextIO, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, TextIO, TypedDict, cast
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator
@@ -64,10 +64,218 @@ if TYPE_CHECKING:
 TRACEBACK_TAIL = 2000
 PROTOCOL_V1 = 1
 PROTOCOL_V2 = 2
+PROTOCOL_V3 = 3
+CONTRACT_VERSION_1 = 1
 MULTIPLEX_WORKERS = 16
 EOF_WATCHDOG_SECONDS = 2.0
 THROTTLE_MAX_SLEEP_SECONDS = 0.05
 MIN_BUCKET_BURST_BYTES = 4096
+
+# 协议第 3 版强类型契约辅助定义（供插件做 mypy / basedpyright 严格类型检查）
+StorageRootKind = Literal["folder", "chat", "group", "topic"]
+GenericViewKind = Literal["rows", "grid", "chips"]
+ImageAspectKind = Literal["poster", "wide", "square", "icon"]
+GenericSelectKind = Literal["none", "multi"]
+AttrKeyName = Literal[
+    "size",
+    "duration",
+    "updated_at",
+    "year",
+    "episodes",
+    "files",
+    "seeders",
+    "leechers",
+    "downloads",
+    "likes",
+    "stars",
+    "resolution",
+    "language",
+    "region",
+    "license",
+]
+
+
+class ContractImage(TypedDict):
+    """契约受控图片对象（仅限 `https://`，由宿主代理加载）。"""
+
+    url: str
+    aspect: ImageAspectKind
+
+
+class StorageRoot(TypedDict):
+    """`storage.roots` 返回的单个根节点。"""
+
+    id: str
+    name: str
+    kind: StorageRootKind
+
+
+class StorageEntry(TypedDict):
+    """`storage.list` 返回的单个文件或目录条目。"""
+
+    name: str
+    path: str
+    dir: bool
+    size: NotRequired[int]
+    mtime: NotRequired[str]
+    mime: NotRequired[str]
+    duration: NotRequired[int]
+    resolution: NotRequired[str]
+    thumb: NotRequired[str]
+
+
+class StorageListPage(TypedDict):
+    """`storage.list` 的分页响应。"""
+
+    entries: list[StorageEntry]
+    next: NotRequired[str]
+
+
+class StorageLink(TypedDict):
+    """`storage.resolve` 的下载地址响应。"""
+
+    url: str
+    headers: NotRequired[dict[str, str]]
+
+
+class DownloadItem(TypedDict):
+    """`claims.resolve_url` 的单条下载项。"""
+
+    url: str
+    id: NotRequired[str]
+    title: NotRequired[str]
+    headers: NotRequired[dict[str, str]]
+    size: NotRequired[int]
+    duration: NotRequired[float]
+    expected_checksum: NotRequired[str]
+
+
+class GenericHeader(TypedDict):
+    """`generic` 页面的头部卡片。"""
+
+    title: str
+    subtitle: NotRequired[str]
+    description: NotRequired[str]
+    image: NotRequired[ContractImage]
+    attrs: NotRequired[dict[str, int | str]]
+
+
+class GenericPathCrumb(TypedDict):
+    """`generic` 页面的面包屑项。"""
+
+    label: str
+    target: str
+
+
+class GenericItem(TypedDict):
+    """`generic` 列表中的单条条目。"""
+
+    id: str
+    title: str
+    open: dict[str, object]
+    subtitle: NotRequired[str]
+    image: NotRequired[ContractImage]
+    badges: NotRequired[list[str]]
+    attrs: NotRequired[dict[str, int | str]]
+    identities: NotRequired[dict[str, str]]
+    preselect: NotRequired[bool]
+
+
+class GenericSection(TypedDict):
+    """`generic` 页面中的单个分节。"""
+
+    title: NotRequired[str]
+    caption: NotRequired[str]
+    view: NotRequired[GenericViewKind]
+    items: NotRequired[list[GenericItem]]
+    collapsed: NotRequired[bool]
+    count: NotRequired[int]
+
+
+class GenericPage(TypedDict):
+    """`generic.search` / `generic.list` 的页面响应。"""
+
+    title: str
+    view: GenericViewKind
+    sections: list[GenericSection]
+    header: NotRequired[GenericHeader]
+    path: NotRequired[list[GenericPathCrumb]]
+    tabs: NotRequired[dict[str, object]]
+    filters: NotRequired[list[dict[str, object]]]
+    sort: NotRequired[dict[str, object]]
+    columns: NotRequired[list[AttrKeyName]]
+    select: NotRequired[GenericSelectKind]
+    next_cursor: NotRequired[str]
+    subscribe: NotRequired[dict[str, str]]
+
+
+def download_items(items: Sequence[DownloadItem]) -> JsonObject:
+    """构造 `claims.resolve_url` 的下载项结果。"""
+    return {"download": [dict(item) for item in items]}
+
+
+def open_storage(root: str, path: str, *, account: str | None = None) -> JsonObject:
+    """构造 `claims.resolve_url` 的存储容器引用结果。"""
+    ref: JsonObject = {"root": root, "path": path}
+    if account is not None:
+        ref["account"] = account
+    return {"open": {"storage": ref}}
+
+
+def open_generic(target: str, *, account: str | None = None) -> JsonObject:
+    """构造 `claims.resolve_url` 的通用列表容器引用结果。"""
+    ref: JsonObject = {"target": target}
+    if account is not None:
+        ref["account"] = account
+    return {"open": {"generic": ref}}
+
+
+def open_video(work_id: str, *, instance: str | None = None) -> JsonObject:
+    """构造 `claims.resolve_url` 的影视作品容器引用结果。"""
+    ref: JsonObject = {"work_id": work_id}
+    if instance is not None:
+        ref["instance"] = instance
+    return {"open": {"video": ref}}
+
+
+def _parse_manifest_contracts(data: Mapping[str, object]) -> dict[str, int]:
+    provides = as_mapping(data.get("provides"))
+    if provides is None:
+        return {}
+    contracts: dict[str, int] = {}
+    for name, raw_spec in provides.items():
+        spec = as_mapping(raw_spec)
+        if spec is None:
+            continue
+        raw_ver = spec.get("version")
+        if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) and raw_ver >= 1:
+            contracts[name] = raw_ver
+        elif name == "claims":
+            contracts[name] = CONTRACT_VERSION_1
+    return contracts
+
+
+def _negotiate_contracts(
+    declared: Mapping[str, int],
+    req: Mapping[str, object],
+) -> tuple[dict[str, int] | None, str | None]:
+    if not declared:
+        return {}, None
+    host_contracts = as_mapping(req.get("contracts"))
+    negotiated: dict[str, int] = {}
+    for name, version in declared.items():
+        if host_contracts is None:
+            negotiated[name] = version
+            continue
+        raw_supported = host_contracts.get(name)
+        if raw_supported is None:
+            # 冻结但未开放运行期的契约（如 v0.7.12 中的 video/torrent）不阻断握手
+            continue
+        supported = [int(v) for v in as_list(raw_supported) if isinstance(v, int) and not isinstance(v, bool)]
+        if version not in supported:
+            return None, f"宿主不支持契约 {name} 第 {version} 版"
+        negotiated[name] = version
+    return negotiated, None
 
 
 def clean_str(value: str) -> str:
@@ -731,7 +939,7 @@ class _MultiplexRuntime:
 
 
 class Plugin:
-    """协议第 1 / 2 版插件服务：注册握手、控制/退出钩子及业务 `op` 处理函数并运行 `serve` 循环。"""
+    """协议第 1 / 2 / 3 版插件服务：注册握手、控制/退出钩子、业务 `op` 与契约处理函数并运行 `serve` 循环。"""
 
     def __init__(
         self,
@@ -748,14 +956,20 @@ class Plugin:
         self.protocol = protocol
         self.ui_version = ui_version
         self.session_mode = session_mode
+        self.contracts: dict[str, int] = {}
         self._hello_hook: HelloHook | None = None
         self._control_hook: ControlHook | None = None
         self._shutdown_hook: ShutdownHook | None = None
         self._handlers: dict[str, Handler] = {}
 
+    def set_contracts(self, contracts: Mapping[str, int]) -> Plugin:
+        """设置协议第 3 版声明的契约版本映射并返回自身。"""
+        self.contracts = dict(contracts)
+        return self
+
     @classmethod
     def from_manifest(cls, manifest_path: Path | str) -> Plugin:
-        """从插件目录的 `plugin.json` 解析 `id`、`version`、`protocol`、`ui.version` 与 `session.mode` 初始化。"""
+        """从 `plugin.json` 解析 `id`、`version`、`protocol`、`ui`、`session` 与 `provides` 初始化。"""
         data = as_mapping(json.loads(Path(manifest_path).read_text(encoding="utf-8"))) or {}
         raw_proto = data.get("protocol", PROTOCOL_V1)
         protocol = int(raw_proto) if isinstance(raw_proto, int) and not isinstance(raw_proto, bool) else PROTOCOL_V1
@@ -764,13 +978,14 @@ class Plugin:
         ui_version = int(raw_ui_ver) if isinstance(raw_ui_ver, int) and not isinstance(raw_ui_ver, bool) else None
         session_map = as_mapping(data.get("session"))
         session_mode = str(session_map.get("mode") or "stateless") if session_map is not None else "stateless"
-        return cls(
+        instance = cls(
             str(data["id"]),
             str(data["version"]),
             protocol=protocol,
             ui_version=ui_version,
             session_mode=session_mode,
         )
+        return instance.set_contracts(_parse_manifest_contracts(data))
 
     def on_hello(self, hook: HelloHook) -> HelloHook:
         """注册 `hello` 自检函数；返回的字符串会作为 `package_version` 附在握手响应中。"""
@@ -803,6 +1018,30 @@ class Plugin:
     def op(self, op_name: str) -> Callable[[Handler], Any]:
         """装饰器别名：与 [`Plugin.on`] 等价。"""
         return self.on(op_name)
+
+    def on_resolve_url[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `claims.resolve_url` 粘贴解析处理函数。"""
+        return self.register("claims.resolve_url", handler)
+
+    def on_storage_roots[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `storage.roots` 根节点列表处理函数。"""
+        return self.register("storage.roots", handler)
+
+    def on_storage_list[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `storage.list` 目录分页处理函数。"""
+        return self.register("storage.list", handler)
+
+    def on_storage_resolve[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `storage.resolve` 文件地址解析处理函数。"""
+        return self.register("storage.resolve", handler)
+
+    def on_generic_search[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `generic.search` 通用搜索处理函数。"""
+        return self.register("generic.search", handler)
+
+    def on_generic_list[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `generic.list` 通用列表处理函数。"""
+        return self.register("generic.list", handler)
 
     def serve_streams(self, requests: TextIO, replies: TextIO, *, exit_on_abort: bool = True) -> None:
         """从 `requests` 逐行读取请求并将响应写往 `replies`，直到优雅退出或输入结束。"""
@@ -1042,37 +1281,34 @@ class Plugin:
             with contextlib.suppress(Exception):
                 self._shutdown_hook()
 
+    def _validate_hello_request(self, req: Mapping[str, object]) -> tuple[dict[str, int], str | None]:
+        if req.get("op") != "hello":
+            return {}, "首条消息须为 hello"
+        if req.get("protocol") != self.protocol:
+            return {}, f"不支持的协议版本：{req.get('protocol')!r}"
+        if self.protocol >= PROTOCOL_V2 and self.ui_version is not None:
+            host_ui_versions = [
+                int(v) for v in as_list(req.get("ui_versions")) if isinstance(v, int) and not isinstance(v, bool)
+            ]
+            if self.ui_version not in host_ui_versions:
+                return {}, f"宿主不支持界面版本 {self.ui_version}"
+        if self.protocol >= PROTOCOL_V3:
+            negotiated, err_msg = _negotiate_contracts(self.contracts, req)
+            if err_msg is not None or negotiated is None:
+                return {}, err_msg or "契约版本协商失败"
+            return negotiated, None
+        return {}, None
+
     def _handle_hello(
         self,
         req_id: int,
         req: Mapping[str, object],
         channel: _ReplyChannel,
     ) -> _SessionState | None:
-        if req.get("op") != "hello":
-            channel.write_terminal(req_id, {"id": req_id, "error": {"kind": "other", "message": "首条消息须为 hello"}})
+        negotiated_contracts, err_msg = self._validate_hello_request(req)
+        if err_msg is not None:
+            channel.write_terminal(req_id, {"id": req_id, "error": {"kind": "other", "message": err_msg}})
             return None
-        if req.get("protocol") != self.protocol:
-            channel.write_terminal(
-                req_id,
-                {
-                    "id": req_id,
-                    "error": {"kind": "other", "message": f"不支持的协议版本：{req.get('protocol')!r}"},
-                },
-            )
-            return None
-        if self.protocol >= PROTOCOL_V2 and self.ui_version is not None:
-            host_ui_versions = [
-                int(v) for v in as_list(req.get("ui_versions")) if isinstance(v, int) and not isinstance(v, bool)
-            ]
-            if self.ui_version not in host_ui_versions:
-                channel.write_terminal(
-                    req_id,
-                    {
-                        "id": req_id,
-                        "error": {"kind": "other", "message": f"宿主不支持界面版本 {self.ui_version}"},
-                    },
-                )
-                return None
 
         parsed = _parse_hello_env(req, self.session_mode)
         ctx = parsed.context(req_id, lambda msg: channel.write_intermediate(req_id, msg))
@@ -1101,6 +1337,8 @@ class Plugin:
             ack["protocol"] = self.protocol
             ack["ui_version"] = self.ui_version
             ack["session"] = parsed.session_mode
+        if self.protocol >= PROTOCOL_V3 and negotiated_contracts:
+            ack["contracts"] = negotiated_contracts
         if pkg_version is not None:
             ack["package_version"] = pkg_version
         channel.write_terminal(req_id, {"id": req_id, "ok": ack})

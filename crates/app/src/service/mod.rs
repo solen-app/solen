@@ -31,6 +31,7 @@ mod in_page;
 mod login;
 mod output;
 mod pages;
+mod places;
 mod plugin_accounts;
 mod plugins;
 mod post_download;
@@ -65,9 +66,9 @@ use crate::task::{Draft, DraftKind};
 use crate::torrent::{self, Bt, Outcome, Resume, SeedEnd, Seeder};
 use crate::update::{self, Release, Restart, UpdateFeed, Version};
 use crate::{
-    CloudSpec, Error, Failure, FileSpec, Finished, HlsSpec, Kind, MetadataProgress, OutputKind,
-    OutputSpec, SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo,
-    TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
+    CloudSpec, Error, Failure, FailureKind, FileSpec, Finished, HlsSpec, Kind, MetadataProgress,
+    OutputKind, OutputSpec, SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec,
+    TorrentInfo, TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
 };
 use solen_cloud::pikpak::{self, Session};
 
@@ -310,6 +311,11 @@ pub enum Event {
     /// 扩展按站点授权读取普通窗口 Cookie 的任务级进度与结果通知
     ExtensionCookieState {
         id: TaskId,
+        state: crate::ExtensionCookieState,
+    },
+    /// 扩展按站点授权读取普通窗口 Cookie 的插件级进度与结果通知
+    PluginExtensionCookieState {
+        plugin_id: String,
         state: crate::ExtensionCookieState,
     },
     /// 新建了批量预览批次；若由单任务解析返回 `Entries` 原子转化而来，则附带被替换的原占位 `TaskId`
@@ -609,6 +615,12 @@ struct Running {
 #[derive(Clone)]
 enum Control {
     Hls(JobControl),
+    /// 续录或重试前先经插件重新解析来源页获取最新直播流，再启动核心录制引擎
+    HlsLive {
+        cancel: CancellationToken,
+        stop: CancellationToken,
+        active: Arc<Mutex<Option<JobControl>>>,
+    },
     File {
         cancel: CancellationToken,
         speed_limit: watch::Sender<Option<NonZeroU64>>,
@@ -643,6 +655,12 @@ impl Control {
     fn cancel(&self) {
         match self {
             Control::Hls(control) => control.cancel(),
+            Control::HlsLive { cancel, active, .. } => {
+                cancel.cancel();
+                if let Some(control) = lock(active).as_ref() {
+                    control.cancel();
+                }
+            }
             Control::File { cancel, .. }
             | Control::Torrent { cancel, .. }
             | Control::Cloud { cancel, .. }
@@ -658,6 +676,12 @@ impl Control {
     fn stop(&self) {
         match self {
             Control::Hls(control) => control.stop(),
+            Control::HlsLive { stop, active, .. } => {
+                stop.cancel();
+                if let Some(control) = lock(active).as_ref() {
+                    control.stop();
+                }
+            }
             Control::File { .. }
             | Control::Torrent { .. }
             | Control::Cloud { .. }
@@ -667,10 +691,11 @@ impl Control {
         }
     }
 
-    /// 运行中实时调整单任务下载限速；准备中的任务忽略。
+    /// 运行中实时调整单任务下载限速；准备中的任务与直播录制忽略。
     fn set_speed_limit(&self, limit: Option<NonZeroU64>) {
         match self {
             Control::Hls(control) => control.set_speed_limit(limit),
+            Control::HlsLive { .. } | Control::Prepare(_) => {}
             Control::File { speed_limit, .. }
             | Control::Torrent { speed_limit, .. }
             | Control::Cloud { speed_limit, .. }
@@ -678,14 +703,16 @@ impl Control {
                 speed_limit.send_replace(limit);
             }
             Control::Replace { limit: rate, .. } => rate.set(limit),
-            Control::Prepare(_) => {}
         }
     }
 
     fn is_core_download(&self) -> bool {
         matches!(
             self,
-            Control::Hls(_) | Control::File { .. } | Control::Cloud { .. }
+            Control::Hls(_)
+                | Control::HlsLive { .. }
+                | Control::File { .. }
+                | Control::Cloud { .. }
         )
     }
 }
@@ -693,13 +720,37 @@ impl Control {
 /// 备好了、还没开始跑的一次运行：登记时（[`Shared::track`]）才跑，它发的事件都在任务开始的 [`Event::Changed`] 之后。
 type Work<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// 备好了的任务：各种任务的结果与进度不同。HLS 已在核心里跑，进度从登记时起转发；文件（含防 HTML 伪装预检）与别的登记时才跑。
+/// 备好了的任务：各种任务的结果与进度不同。HLS 已在核心里跑，进度从登记时起转发；需重解析来源页的直播、文件（含防 HTML 伪装预检）与别的登记时才跑。
 enum Launched {
     Hls(Job),
+    HlsLive(LiveRun),
     File(FileRun),
     Torrent(TorrentRun),
     Cloud(cloud::CloudRun),
     Web(web_task::WebRun),
+}
+
+/// 需先刷新直播流地址再启动录制的运行对象。
+struct LiveRun {
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    active: Arc<Mutex<Option<JobControl>>>,
+    work: Work<LiveRunOutcome>,
+}
+
+struct LiveRunOutcome {
+    ending: Ending,
+    leftovers: Vec<Leftover>,
+}
+
+struct LiveRefreshInput {
+    task: Task,
+    source_page: Url,
+    plugin_id: String,
+    settings: Settings,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    active: Arc<Mutex<Option<JobControl>>>,
 }
 
 /// 备好了的文件任务（预检通过后启动核心文件引擎）。
@@ -721,6 +772,12 @@ impl Launched {
     fn cancel(&self) {
         match self {
             Launched::Hls(job) => job.control().cancel(),
+            Launched::HlsLive(run) => {
+                run.cancel.cancel();
+                if let Some(control) = lock(&run.active).as_ref() {
+                    control.cancel();
+                }
+            }
             Launched::File(run) => run.cancel.cancel(),
             Launched::Torrent(run) => run.cancel.cancel(),
             Launched::Cloud(run) => run.cancel.cancel(),
@@ -876,6 +933,10 @@ struct Shared {
     plugins: plugins::Plugins,
     /// 插件原生 `login` / `browse` 活跃交互会话表
     plugin_flows: plugin_accounts::PluginFlows,
+    /// 协议 3 整文件夹 / 筛选结果游标分批下载协调器
+    bulk_downloads: places::BulkDownloadRegistry,
+    /// 契约 HTTPS 图片受控代理加载器（无用户凭据、SSRF 防护、内存与磁盘缓存）
+    image_proxy: Arc<crate::image_proxy::ImageProxy>,
     /// 跨引擎速度统计与插件限速中转
     speed: Arc<speed::SpeedManager>,
     /// 跨引擎全局限速分配协程；关闭时取消
@@ -926,6 +987,10 @@ struct Shared {
     verified_file_resumes: Mutex<HashMap<(TaskId, PathBuf), crate::file::VerifiedResumeTicket>>,
     /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
     redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
+    /// 未定稿任务在准备期绑定的入口约束（仅存内存，防止暂停/失败后 `resume` 退回 `Entry::Fresh` 跨插件转发凭据或绕回插件）
+    pending_entries: Mutex<HashMap<TaskId, prepare::PendingEntryMode>>,
+    /// 非批次未定稿任务写入 `plugin_account` 时的真实源插件编号（仅存内存，防止站点归属切换后旧账号跨插件透传）
+    pending_account_owners: Mutex<HashMap<TaskId, String>>,
 }
 
 /// 会话级「全部必选任务完成后睡眠/关机」运行态（仅驻留内存，绝不写入数据库）。
@@ -971,10 +1036,21 @@ struct ExtensionTaskCookies {
     cookies: Vec<solen_plugin::Cookie>,
 }
 
+/// 待授权扩展 Cookie 查询的归属目标（任务或插件纯内存会话）。
+#[derive(Debug, Clone)]
+enum CookieQueryTarget {
+    Task(TaskId),
+    Plugin {
+        plugin_id: String,
+        hosts: Vec<solen_plugin::HostPattern>,
+    },
+}
+
 /// 待通过已连接浏览器扩展查询/授权的站点 Cookie 请求。
 #[derive(Debug, Clone)]
 struct PendingCookieQuery {
     query: crate::ExtensionCookieQuery,
+    target: CookieQueryTarget,
     dispatched_at: Option<Instant>,
 }
 
@@ -1046,6 +1122,19 @@ impl Service {
             .filter(|task| task.seeding)
             .map(|task| task.id)
             .collect();
+        let initial_pending_account_owners: HashMap<TaskId, String> = tasks
+            .iter()
+            .filter_map(|task| {
+                if task.spec.pending().is_some()
+                    && task.plugin_account.is_some()
+                    && let Some(wait) = &task.account_wait
+                {
+                    Some((task.id, wait.plugin.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
         // 完成了的网页视频任务的任务目录与核验目录：完成时写存储没成、事后补写的，或写进后、删之前退出的，留到这里删
         let finished_web: Vec<(TaskId, String, Option<String>, Option<PathBuf>)> = tasks
             .into_iter()
@@ -1100,6 +1189,9 @@ impl Service {
                 .map(NonZeroU64::get),
         )?;
         let data_root = store.path().and_then(Path::parent).map(Path::to_path_buf);
+        let image_cache_dir = data_root
+            .as_deref()
+            .map(|dir| dir.join("cache").join("images"));
         let probe_dir = data_root
             .as_deref()
             .map(|dir| dir.join("tmp").join("magnet"))
@@ -1144,6 +1236,8 @@ impl Service {
             pikpak_endpoints: pikpak,
             plugins,
             plugin_flows: plugin_accounts::PluginFlows::new(),
+            bulk_downloads: places::BulkDownloadRegistry::new(),
+            image_proxy: Arc::new(crate::image_proxy::ImageProxy::new(image_cache_dir)),
             speed: Arc::new(speed::SpeedManager::new()),
             speed_task: Mutex::new(None),
             schedule_task: Mutex::new(None),
@@ -1179,6 +1273,8 @@ impl Service {
             unconfirmed_sources: Mutex::new(HashMap::new()),
             verified_file_resumes: Mutex::new(HashMap::new()),
             redownload_presets: Mutex::new(HashMap::new()),
+            pending_entries: Mutex::new(HashMap::new()),
+            pending_account_owners: Mutex::new(initial_pending_account_owners),
         });
         let service = Service {
             handle: Handle { shared },
@@ -1276,6 +1372,7 @@ impl Service {
             }
         }
         self.shared.cancel_all_batch_probers();
+        self.shared.bulk_downloads.cancel_all();
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());
@@ -1318,6 +1415,8 @@ impl Service {
         lock(&self.shared.unconfirmed_sources).clear();
         lock(&self.shared.verified_file_resumes).clear();
         lock(&self.shared.redownload_presets).clear();
+        lock(&self.shared.pending_entries).clear();
+        lock(&self.shared.pending_account_owners).clear();
         self.shared.stream.close();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
@@ -1537,7 +1636,9 @@ impl Handle {
         };
         {
             let mut pending = lock(&self.shared.pending_cookie_queries);
-            pending.retain(|_, entry| entry.query.task_id != id);
+            pending.retain(|_, entry| {
+                !matches!(entry.target, CookieQueryTarget::Task(existing_id) if existing_id == id)
+            });
             while pending.len() >= MAX_PENDING_COOKIE_QUERIES {
                 let Some(oldest_key) = pending.keys().next().cloned() else {
                     break;
@@ -1548,6 +1649,7 @@ impl Handle {
                 request_id.clone(),
                 PendingCookieQuery {
                     query: query.clone(),
+                    target: CookieQueryTarget::Task(id),
                     dispatched_at: None,
                 },
             );
@@ -1598,15 +1700,24 @@ impl Handle {
         if result.status == "authorization-required" {
             let found = lock(&self.shared.pending_cookie_queries)
                 .get(&result.request_id)
-                .map(|entry| (entry.query.task_id, entry.query.site.clone()));
-            if let Some((task_id, site)) = found {
-                self.shared.events.send(Event::ExtensionCookieState {
-                    id: task_id,
-                    state: crate::ExtensionCookieState::AwaitingApproval {
-                        request_id: result.request_id,
-                        site,
-                    },
-                });
+                .map(|entry| (entry.target.clone(), entry.query.site.clone()));
+            if let Some((target, site)) = found {
+                let state = crate::ExtensionCookieState::AwaitingApproval {
+                    request_id: result.request_id,
+                    site,
+                };
+                match target {
+                    CookieQueryTarget::Task(task_id) => {
+                        self.shared
+                            .events
+                            .send(Event::ExtensionCookieState { id: task_id, state });
+                    }
+                    CookieQueryTarget::Plugin { plugin_id, .. } => {
+                        self.shared
+                            .events
+                            .send(Event::PluginExtensionCookieState { plugin_id, state });
+                    }
+                }
             }
             return Ok(());
         }
@@ -1615,15 +1726,31 @@ impl Handle {
             return Ok(());
         };
         let query = entry.query;
-        let task_id = query.task_id;
-        if self.shared.is_ephemeral(task_id) {
-            self.shared.events.send(Event::ExtensionCookieState {
-                id: task_id,
-                state: crate::ExtensionCookieState::Denied {
+        let emit_target_state =
+            |target: &CookieQueryTarget, state: crate::ExtensionCookieState| match target {
+                CookieQueryTarget::Task(task_id) => {
+                    self.shared.events.send(Event::ExtensionCookieState {
+                        id: *task_id,
+                        state,
+                    });
+                }
+                CookieQueryTarget::Plugin { plugin_id, .. } => {
+                    self.shared.events.send(Event::PluginExtensionCookieState {
+                        plugin_id: plugin_id.clone(),
+                        state,
+                    });
+                }
+            };
+        if let CookieQueryTarget::Task(task_id) = entry.target
+            && self.shared.is_ephemeral(task_id)
+        {
+            emit_target_state(
+                &entry.target,
+                crate::ExtensionCookieState::Denied {
                     site: query.site,
                     reason: "私密窗口的任务不接收浏览器登录信息".to_owned(),
                 },
-            });
+            );
             self.shared.events.send(Event::BrowserChanged);
             return Ok(());
         }
@@ -1635,13 +1762,13 @@ impl Handle {
                 Some("https-downgrade") => "已拦截 HTTPS 到 HTTP 的明文降级传递".to_owned(),
                 _ => "未能从浏览器扩展获取该网站的登录信息".to_owned(),
             };
-            self.shared.events.send(Event::ExtensionCookieState {
-                id: task_id,
-                state: crate::ExtensionCookieState::Denied {
+            emit_target_state(
+                &entry.target,
+                crate::ExtensionCookieState::Denied {
                     site: query.site,
                     reason,
                 },
-            });
+            );
             self.shared.events.send(Event::BrowserChanged);
             return Ok(());
         }
@@ -1653,42 +1780,85 @@ impl Handle {
             ) {
                 Ok(parsed) => parsed,
                 Err(reason) => {
-                    self.shared.events.send(Event::ExtensionCookieState {
-                        id: task_id,
-                        state: crate::ExtensionCookieState::Denied {
+                    emit_target_state(
+                        &entry.target,
+                        crate::ExtensionCookieState::Denied {
                             site: query.site,
                             reason,
                         },
-                    });
+                    );
                     self.shared.events.send(Event::BrowserChanged);
                     return Ok(());
                 }
             };
         if cookies.is_empty() && cookie_header.is_empty() {
-            self.shared.events.send(Event::ExtensionCookieState {
-                id: task_id,
-                state: crate::ExtensionCookieState::Empty { site },
-            });
+            emit_target_state(&entry.target, crate::ExtensionCookieState::Empty { site });
             self.shared.events.send(Event::BrowserChanged);
             return Ok(());
         }
-        let count = cookies.len().max(1);
-        lock(&self.shared.extension_cookies).insert(
-            task_id,
-            ExtensionTaskCookies {
-                site: site.clone(),
-                authorized_https: query.url.scheme() == "https",
-                cookies,
-            },
-        );
-        self.shared.events.send(Event::ExtensionCookieState {
-            id: task_id,
-            state: crate::ExtensionCookieState::Applied { site, count },
-        });
-        self.shared.events.send(Event::BrowserChanged);
+        match &entry.target {
+            CookieQueryTarget::Task(task_id) => {
+                let count = cookies.len().max(1);
+                lock(&self.shared.extension_cookies).insert(
+                    *task_id,
+                    ExtensionTaskCookies {
+                        site: site.clone(),
+                        authorized_https: query.url.scheme() == "https",
+                        cookies,
+                    },
+                );
+                emit_target_state(
+                    &entry.target,
+                    crate::ExtensionCookieState::Applied { site, count },
+                );
+                self.shared.events.send(Event::BrowserChanged);
 
-        // 自动推进/恢复任务：不修改任务库中的持久化请求头，仅靠内存 extension_cookies 生效
-        self.resume_with_extension_cookies(task_id);
+                // 自动推进/恢复任务：不修改任务库中的持久化请求头，仅靠内存 extension_cookies 生效
+                self.resume_with_extension_cookies(*task_id);
+            }
+            CookieQueryTarget::Plugin { plugin_id, hosts } => {
+                let filtered: Vec<solen_plugin::Cookie> = cookies
+                    .into_iter()
+                    .filter(|c| {
+                        let domain = if c.include_subdomains {
+                            format!(".{}", c.domain)
+                        } else {
+                            c.domain.clone()
+                        };
+                        crate::local_cookies::host_matches_patterns(&domain, hosts)
+                    })
+                    .collect();
+                let clean = places::sanitize_browser_cookies(filtered);
+                if clean.is_empty() {
+                    emit_target_state(&entry.target, crate::ExtensionCookieState::Empty { site });
+                    self.shared.events.send(Event::BrowserChanged);
+                    return Ok(());
+                }
+                let count = clean.len();
+                let Some(runner) = self.shared.plugins.runner(plugin_id) else {
+                    emit_target_state(
+                        &entry.target,
+                        crate::ExtensionCookieState::Denied {
+                            site,
+                            reason: "目标插件当前未启用".to_owned(),
+                        },
+                    );
+                    self.shared.events.send(Event::BrowserChanged);
+                    return Ok(());
+                };
+                runner.set_browser_cookies_with_meta(
+                    clean,
+                    Some("extension".to_owned()),
+                    Some(site.clone()),
+                );
+                self.shared.plugin_changed(plugin_id);
+                emit_target_state(
+                    &entry.target,
+                    crate::ExtensionCookieState::Applied { site, count },
+                );
+                self.shared.events.send(Event::BrowserChanged);
+            }
+        }
         Ok(())
     }
 
@@ -1759,7 +1929,7 @@ impl Handle {
         }
     }
 
-    /// 返回当前会话在内存中持有扩展授权 Cookie 或待授权请求的去重站点列表。
+    /// 返回当前会话在内存中持有扩展授权 Cookie 或待授权请求的去重站点列表（覆盖任务与插件）。
     pub fn active_extension_cookie_sites(&self) -> Vec<String> {
         let mut sites = BTreeSet::new();
         for entry in lock(&self.shared.extension_cookies).values() {
@@ -1767,6 +1937,13 @@ impl Handle {
         }
         for entry in lock(&self.shared.pending_cookie_queries).values() {
             sites.insert(entry.query.site.clone());
+        }
+        for plugin in self.plugins() {
+            if plugin.browser_cookie_source.as_deref() == Some("extension")
+                && let Some(site) = plugin.browser_cookie_site
+            {
+                sites.insert(site);
+            }
         }
         sites.into_iter().collect()
     }
@@ -1781,7 +1958,7 @@ impl Handle {
                 None => map.clear(),
             }
         }
-        let cancelled: Vec<(TaskId, String)> = {
+        let cancelled: Vec<(CookieQueryTarget, String)> = {
             let mut pending = lock(&self.shared.pending_cookie_queries);
             let mut removed = Vec::new();
             pending.retain(|_, entry| {
@@ -1790,20 +1967,53 @@ impl Handle {
                     None => true,
                 };
                 if drop_it {
-                    removed.push((entry.query.task_id, entry.query.site.clone()));
+                    removed.push((entry.target.clone(), entry.query.site.clone()));
                 }
                 !drop_it
             });
             removed
         };
-        for (id, removed_site) in cancelled {
-            self.shared.events.send(Event::ExtensionCookieState {
-                id,
-                state: crate::ExtensionCookieState::Denied {
-                    site: removed_site,
-                    reason: "已清除本会话的浏览器登录信息".to_owned(),
-                },
-            });
+        // 若插件持有来源为 `"extension"` 的纯内存浏览器 Cookie，按记录的实际授权站点精准同步清理
+        let cleared_plugins: Vec<String> = self
+            .plugins()
+            .into_iter()
+            .filter_map(|p| {
+                if p.browser_cookie_source.as_deref() != Some("extension") {
+                    return None;
+                }
+                let matches_site = match &target {
+                    None => true,
+                    Some(t) => p
+                        .browser_cookie_site
+                        .as_deref()
+                        .is_some_and(|s| s.trim().to_ascii_lowercase() == *t),
+                };
+                matches_site.then_some(p.id)
+            })
+            .collect();
+        for pid in cleared_plugins {
+            if let Some(runner) = self.shared.plugins.runner(&pid) {
+                runner.clear_browser_cookies();
+                self.shared.plugin_changed(&pid);
+            }
+        }
+        for (item_target, removed_site) in cancelled {
+            let state = crate::ExtensionCookieState::Denied {
+                site: removed_site,
+                reason: "已清除本会话的浏览器登录信息".to_owned(),
+            };
+            match item_target {
+                CookieQueryTarget::Task(id) => {
+                    self.shared
+                        .events
+                        .send(Event::ExtensionCookieState { id, state });
+                }
+                CookieQueryTarget::Plugin { plugin_id, .. } => {
+                    self.shared
+                        .events
+                        .send(Event::PluginExtensionCookieState { plugin_id, state });
+                }
+            }
         }
         self.shared.events.send(Event::BrowserChanged);
     }
@@ -2420,6 +2630,7 @@ impl Handle {
                         let running = lock(&shared.running);
                         match &running.get(&id)?.control {
                             Control::Hls(ctl) => Some(ctl.clone()),
+                            Control::HlsLive { active, .. } => lock(active).clone(),
                             _ => None,
                         }
                     });
@@ -3883,14 +4094,15 @@ impl Shared {
         }
     }
 
-    /// 合并任务的持久化请求头、私密窗口的仅内存敏感头以及与 `target_url` 匹配的扩展授权普通窗口 Cookie（仅内存，不落盘）。
-    pub(super) fn effective_headers(
+    /// 仅按目标 `target_url` 精准融合本任务内存中已授权的扩展 Cookie（严格校验站点、协议、域名与路径），
+    /// 绝不读取私密窗口的 `ephemeral_headers`，用于探测尚未定稿或跨源候选流时防止私密敏感头外泄。
+    pub(super) fn with_extension_cookies_for_url(
         &self,
         id: TaskId,
         target_url: &Url,
         base: &[(String, String)],
     ) -> Vec<(String, String)> {
-        let mut merged = self.persistent_base_headers(id, base);
+        let mut merged = base.to_vec();
         let ext_header = lock(&self.extension_cookies).get(&id).map(|ext| {
             crate::browser::filter_extension_cookies_for_url(
                 &ext.site,
@@ -3909,6 +4121,17 @@ impl Shared {
             );
         }
         merged
+    }
+
+    /// 合并任务的持久化请求头、私密窗口的仅内存敏感头以及与 `target_url` 匹配的扩展授权普通窗口 Cookie（仅内存，不落盘）。
+    pub(super) fn effective_headers(
+        &self,
+        id: TaskId,
+        target_url: &Url,
+        base: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let persistent = self.persistent_base_headers(id, base);
+        self.with_extension_cookies_for_url(id, target_url, &persistent)
     }
 
     /// 构造传给沙盒内插件标准输入的结构化 Cookie 列表：仅融合与 `url` 站点、协议、子域与路径匹配的扩展授权 Cookie。
@@ -4077,6 +4300,37 @@ impl Shared {
         lock(&self.unconfirmed_sources).remove(&id);
         lock(&self.verified_file_resumes).retain(|(tid, _), _| *tid != id);
         lock(&self.redownload_presets).remove(&id);
+        lock(&self.pending_entries).remove(&id);
+        lock(&self.pending_account_owners).remove(&id);
+    }
+
+    /// 同步未定稿任务的准备入口约束：粘贴普通直连、显式选定插件与契约直下模式持久保留至定稿或用户主动切换网页/请求头。
+    pub(super) fn sync_pending_entry_mode(&self, id: TaskId, entry: &prepare::Entry) {
+        match entry {
+            prepare::Entry::Unclaimed => {
+                lock(&self.pending_entries).insert(id, prepare::PendingEntryMode::Unclaimed);
+            }
+            prepare::Entry::PreferredPlugin(pid) => {
+                lock(&self.pending_entries)
+                    .insert(id, prepare::PendingEntryMode::PreferredPlugin(pid.clone()));
+            }
+            prepare::Entry::ContractResolved {
+                source_plugin,
+                allow_same_plugin_resolve,
+            } => {
+                lock(&self.pending_entries).insert(
+                    id,
+                    prepare::PendingEntryMode::ContractResolved {
+                        source_plugin: source_plugin.clone(),
+                        allow_same_plugin_resolve: *allow_same_plugin_resolve,
+                    },
+                );
+            }
+            prepare::Entry::FindPlugin | prepare::Entry::Headers | prepare::Entry::Page => {
+                lock(&self.pending_entries).remove(&id);
+            }
+            _ => {}
+        }
     }
 
     /// 持久化任务请求头时遵守私密窗口边界：若该任务是私密任务，仅把非敏感头写进 `tasks.sqlite`，
@@ -4195,6 +4449,9 @@ impl Shared {
             .map(|running| &running.control)
         {
             Some(Control::Hls(control)) => Some(control.progress().borrow().stage),
+            Some(Control::HlsLive { active, .. }) => lock(active)
+                .as_ref()
+                .map(|control| control.progress().borrow().stage),
             _ => None,
         };
         let recording = match (&task.status, stage) {
@@ -4227,6 +4484,7 @@ impl Shared {
             site_cookie_extension: !self.is_ephemeral(task.id)
                 && self.has_site_cookie_extension()
                 && matches!(task.spec.url.scheme(), "http" | "https"),
+            done_target: crate::DoneTarget::Auto,
         };
         crate::plan(task, situation)
     }
@@ -5922,7 +6180,19 @@ impl Shared {
             return Ok(task);
         }
         let job = match run {
-            Run::Resume => self.launch(&tx, &task, false, None)?,
+            Run::Resume => {
+                if let Some((source_page, plugin_id)) = self.live_refresh_plugin(&task) {
+                    let settings = store::settings(&tx)?;
+                    Launched::HlsLive(self.launch_live_refresh(
+                        &task,
+                        source_page,
+                        plugin_id,
+                        settings,
+                    ))
+                } else {
+                    self.launch(&tx, &task, false, None)?
+                }
+            }
             Run::WriteRecorded => {
                 Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
             }
@@ -5966,7 +6236,8 @@ impl Shared {
         self.tracker.spawn(async move {
             let written = match job {
                 Launched::Hls(job) => job.wait().await.map(|output| written(&output)),
-                Launched::File(_)
+                Launched::HlsLive(_)
+                | Launched::File(_)
                 | Launched::Torrent(_)
                 | Launched::Cloud(_)
                 | Launched::Web(_) => return,
@@ -6001,6 +6272,7 @@ impl Shared {
         self.speed.notify();
         match job {
             Launched::Hls(job) => self.track_hls(task, job, run, occupies_slot),
+            Launched::HlsLive(live) => self.track_live_refresh(task, live, occupies_slot),
             Launched::File(job) => self.track_file(task, job, occupies_slot),
             Launched::Torrent(job) => self.track_torrent(task, job, occupies_slot),
             Launched::Cloud(run) => self.track_cloud(task, run, occupies_slot),
@@ -6341,6 +6613,797 @@ impl Shared {
             recording: ending.recording,
             leftovers,
             unsaved,
+        });
+    }
+
+    /// 判断直播 HLS 任务在重试或续录时是否应先经认领插件重新解析 `source_page` 获取新鲜直播流地址。
+    fn live_refresh_plugin(&self, task: &Task) -> Option<(Url, String)> {
+        if !task.spec.hls().is_some_and(|hls| hls.live) {
+            return None;
+        }
+        let source_page = task.spec.openable_source_page()?;
+        if source_page == &task.spec.url {
+            return None;
+        }
+        let Ok(solen_plugin::ClaimDecision::Plugin(plugin_id)) =
+            self.plugins.claims().lookup_sync(source_page)
+        else {
+            return None;
+        };
+        if self.plugins.runner(&plugin_id).is_some()
+            || self
+                .plugins
+                .state(&plugin_id)
+                .is_some_and(|state| state.busy())
+        {
+            Some((source_page.clone(), plugin_id))
+        } else {
+            None
+        }
+    }
+
+    /// 备好需先重解析来源页的直播任务：先向插件重新拉取最新直播流并按序探测可用候选，原子更新流地址后再启动核心录制引擎。
+    fn launch_live_refresh(
+        self: &Arc<Self>,
+        task: &Task,
+        source_page: Url,
+        plugin_id: String,
+        settings: Settings,
+    ) -> LiveRun {
+        let cancel = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let active: Arc<Mutex<Option<JobControl>>> = Arc::new(Mutex::new(None));
+        let shared = self.clone();
+        let input = LiveRefreshInput {
+            task: task.clone(),
+            source_page,
+            plugin_id,
+            settings,
+            cancel: cancel.clone(),
+            stop: stop.clone(),
+            active: active.clone(),
+        };
+        let work = Box::pin(async move { shared.run_live_refresh(input).await });
+        LiveRun {
+            cancel,
+            stop,
+            active,
+            work,
+        }
+    }
+
+    async fn run_live_refresh(self: &Arc<Self>, input: LiveRefreshInput) -> LiveRunOutcome {
+        let LiveRefreshInput {
+            task,
+            source_page,
+            plugin_id,
+            settings,
+            cancel,
+            stop,
+            active,
+        } = input;
+        let id = task.id;
+        let run_job = |shared: Arc<Shared>,
+                       current_task: Task,
+                       job: Job,
+                       run: Run,
+                       active: Arc<Mutex<Option<JobControl>>>,
+                       cancel: CancellationToken,
+                       stop: CancellationToken| async move {
+            let control = job.control();
+            *lock(&active) = Some(control.clone());
+            if cancel.is_cancelled() {
+                control.cancel();
+            } else if stop.is_cancelled() {
+                control.stop();
+            }
+            let hls_spec = current_task.spec.hls().cloned();
+            let live = hls_spec.as_ref().is_some_and(|hls| hls.live);
+            let recording = crate::RecordingRun::resume(current_task.recording.clone());
+            let done = CancellationToken::new();
+            let forwarding = tokio::spawn(forward_hls(
+                shared.clone(),
+                id,
+                control.clone(),
+                current_task.total,
+                recording,
+                done.clone(),
+            ));
+            let result = job.wait().await;
+            done.cancel();
+            let mut forwarded = forwarding
+                .await
+                .expect("转发进度的任务不会 panic，运行时关闭时本任务也一起丢弃");
+            shared.speed.clear_live_rate(id);
+            let last = control.progress().borrow().clone();
+            forwarded.recording.observe(&last);
+            let vod = match &result {
+                Ok(output) => output.live.is_none(),
+                Err(_) => {
+                    run == Run::Resume
+                        && matches!(last.stage, JobStage::Downloading | JobStage::Writing)
+                        && !(live && (forwarded.recorded || last.session.is_some()))
+                }
+            };
+            let total = if vod && last.segments.total > 0 {
+                Some(last.segments.total)
+            } else {
+                forwarded.total
+            };
+            let (status, result, leftovers) = match result {
+                Ok(output) => {
+                    shared.events.report_output(id, &output);
+                    match finished_result(hls_spec.as_ref(), &output, last.duration).await {
+                        Ok(result) => (Status::Done, Some(result), output.leftovers),
+                        Err(failure) => (Status::Failed(failure), None, output.leftovers),
+                    }
+                }
+                Err(hs_m3u8_core::Error::Cancelled) => (Status::Paused, None, Vec::new()),
+                Err(error) => (Status::Failed(Failure::of(&error)), None, Vec::new()),
+            };
+            LiveRunOutcome {
+                ending: Ending {
+                    result,
+                    total,
+                    recording: forwarded.recording.finish(),
+                    ..Ending::of(status)
+                },
+                leftovers,
+            }
+        };
+
+        let clear_stage = || {
+            self.events.send(Event::Stage { id, stage: None });
+        };
+
+        let fail_outcome = |kind: FailureKind, message: String| {
+            clear_stage();
+            LiveRunOutcome {
+                ending: Ending::of(Status::Failed(Failure { kind, message })),
+                leftovers: Vec::new(),
+            }
+        };
+
+        let stopped_before_record = || -> Result<Job, Box<LiveRunOutcome>> {
+            clear_stage();
+            let options = output_options(&task)
+                .map_err(|err| Box::new(fail_outcome(FailureKind::Other, err.to_string())))?;
+            self.engine.merge_recorded(options).map_err(|err| {
+                Box::new(LiveRunOutcome {
+                    ending: Ending::of(Status::Failed(Failure::of(&err))),
+                    leftovers: Vec::new(),
+                })
+            })
+        };
+
+        if cancel.is_cancelled() {
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+        if stop.is_cancelled() {
+            return match stopped_before_record() {
+                Ok(job) => {
+                    run_job(
+                        self.clone(),
+                        task,
+                        job,
+                        Run::WriteRecorded,
+                        active,
+                        cancel,
+                        stop,
+                    )
+                    .await
+                }
+                Err(outcome) => *outcome,
+            };
+        }
+
+        self.events.send(Event::Stage {
+            id,
+            stage: Some(Box::new(prepare::Stage::Working(
+                prepare::Step::Resolving {
+                    plugin: plugin_id.clone(),
+                },
+            ))),
+        });
+
+        // 若插件正在更新/安装，等待其就绪（随时响应取消或停止）
+        let mut changes = self.plugins.changes();
+        loop {
+            if cancel.is_cancelled() {
+                clear_stage();
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Paused),
+                    leftovers: Vec::new(),
+                };
+            }
+            if stop.is_cancelled() {
+                return match stopped_before_record() {
+                    Ok(job) => {
+                        run_job(
+                            self.clone(),
+                            task,
+                            job,
+                            Run::WriteRecorded,
+                            active,
+                            cancel,
+                            stop,
+                        )
+                        .await
+                    }
+                    Err(outcome) => *outcome,
+                };
+            }
+            if !self
+                .plugins
+                .state(&plugin_id)
+                .is_some_and(|state| state.busy())
+            {
+                break;
+            }
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                () = cancel.cancelled() => {
+                    clear_stage();
+                    return LiveRunOutcome {
+                        ending: Ending::of(Status::Paused),
+                        leftovers: Vec::new(),
+                    };
+                }
+                () = stop.cancelled() => {
+                    return match stopped_before_record() {
+                        Ok(job) => {
+                            run_job(
+                                self.clone(),
+                                task,
+                                job,
+                                Run::WriteRecorded,
+                                active,
+                                cancel,
+                                stop,
+                            )
+                            .await
+                        }
+                        Err(outcome) => *outcome,
+                    };
+                }
+            }
+        }
+
+        let Some(runner) = self.plugins.runner(&plugin_id) else {
+            return fail_outcome(
+                FailureKind::Plugin,
+                self.plugins.unavailable_reason(&plugin_id),
+            );
+        };
+
+        // 严格遵守跨源 Cookie 边界：仅当原流地址与来源页同属一个可注册域且无 HTTPS 降级时沿用任务头中的 Cookie；
+        // 扩展授权的内存 Cookie 会由 resolving_with -> effective_plugin_cookies 按 source_page 精准注入。
+        let same_site_page = crate::page::same_site(&task.spec.url, &source_page)
+            && !(task.spec.url.scheme() == "https" && source_page.scheme() == "http");
+        let page_cookie_headers: Vec<(String, String)> = if same_site_page {
+            self.persistent_base_headers(id, &task.spec.headers)
+                .into_iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let resolve_cancel = cancel.child_token();
+        let resolving = match self.resolving_with(
+            runner,
+            source_page.clone(),
+            &page_cookie_headers,
+            resolve_cancel.clone(),
+            resolve::ResolveOptions {
+                task_id: Some(id),
+                account_id: task.plugin_account.clone(),
+                preference: settings.web_preference,
+                max_height: settings.max_height,
+                route: task.proxy.clone(),
+            },
+        ) {
+            Ok(fut) => fut,
+            Err(error) => return fail_outcome(FailureKind::Other, error.to_string()),
+        };
+
+        let resolved = tokio::select! {
+            res = resolving => res,
+            () = stop.cancelled() => {
+                resolve_cancel.cancel();
+                if cancel.is_cancelled() {
+                    clear_stage();
+                    return LiveRunOutcome {
+                        ending: Ending::of(Status::Paused),
+                        leftovers: Vec::new(),
+                    };
+                }
+                return match stopped_before_record() {
+                    Ok(job) => {
+                        run_job(
+                            self.clone(),
+                            task,
+                            job,
+                            Run::WriteRecorded,
+                            active,
+                            cancel,
+                            stop,
+                        )
+                        .await
+                    }
+                    Err(outcome) => *outcome,
+                };
+            }
+        };
+
+        if cancel.is_cancelled() {
+            clear_stage();
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+
+        let proxy = task.proxy.effective(settings.proxy.clone());
+        let probed = match resolved {
+            Ok(resolve::PluginResolved::Media(resolved)) => match resolved.media.live {
+                solen_plugin::Live::Now | solen_plugin::Live::Processing => {
+                    if prepare::live_candidates(&resolved.media.formats, settings.max_height)
+                        .is_empty()
+                    {
+                        return fail_outcome(
+                            FailureKind::Unsupported,
+                            "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                        );
+                    }
+                    self.events.send(Event::Stage {
+                        id,
+                        stage: Some(Box::new(prepare::Stage::Working(prepare::Step::Probing))),
+                    });
+                    let probe_cancel = cancel.child_token();
+                    let probing = self.probe_live_candidates(
+                        id,
+                        &resolved.media.formats,
+                        &proxy,
+                        &settings,
+                        true,
+                        &probe_cancel,
+                    );
+                    let probe_res = tokio::select! {
+                        res = probing => res,
+                        () = stop.cancelled() => {
+                            probe_cancel.cancel();
+                            if cancel.is_cancelled() {
+                                clear_stage();
+                                return LiveRunOutcome {
+                                    ending: Ending::of(Status::Paused),
+                                    leftovers: Vec::new(),
+                                };
+                            }
+                            return match stopped_before_record() {
+                                Ok(job) => {
+                                    run_job(
+                                        self.clone(),
+                                        task,
+                                        job,
+                                        Run::WriteRecorded,
+                                        active,
+                                        cancel,
+                                        stop,
+                                    )
+                                    .await
+                                }
+                                Err(outcome) => *outcome,
+                            };
+                        }
+                    };
+                    match probe_res {
+                        Ok(probed) => probed,
+                        Err(prepare::LiveProbeError::Cancelled) => {
+                            clear_stage();
+                            return LiveRunOutcome {
+                                ending: Ending::of(Status::Paused),
+                                leftovers: Vec::new(),
+                            };
+                        }
+                        Err(prepare::LiveProbeError::Core(error)) => {
+                            clear_stage();
+                            return LiveRunOutcome {
+                                ending: Ending::of(Status::Failed(Failure::of(&error))),
+                                leftovers: Vec::new(),
+                            };
+                        }
+                        Err(prepare::LiveProbeError::InvalidHeaders(reason)) => {
+                            return fail_outcome(FailureKind::Plugin, reason);
+                        }
+                        Err(prepare::LiveProbeError::NotLive) => {
+                            return fail_outcome(
+                                FailureKind::WebGone,
+                                "主播当前未开播或直播已结束".to_owned(),
+                            );
+                        }
+                        Err(prepare::LiveProbeError::Empty) => {
+                            return fail_outcome(
+                                FailureKind::Unsupported,
+                                "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                            );
+                        }
+                    }
+                }
+                solen_plugin::Live::Upcoming => {
+                    return fail_outcome(
+                        FailureKind::WebGone,
+                        "直播尚未开始，请开播后重试".to_owned(),
+                    );
+                }
+                solen_plugin::Live::No | solen_plugin::Live::Recorded => {
+                    return fail_outcome(
+                        FailureKind::WebGone,
+                        "主播当前未开播或直播已结束".to_owned(),
+                    );
+                }
+            },
+            Ok(resolve::PluginResolved::Redirect(redirect)) => {
+                let Ok(url) = Url::parse(&redirect.url) else {
+                    return fail_outcome(
+                        FailureKind::Plugin,
+                        "插件返回的重定向地址无效".to_owned(),
+                    );
+                };
+                if !matches!(url.scheme(), "http" | "https") {
+                    return fail_outcome(
+                        FailureKind::Plugin,
+                        "插件返回了不支持的直播协议".to_owned(),
+                    );
+                }
+                for (name, value) in &redirect.headers {
+                    if let Err(reason) = hs_m3u8_core::check_option_header(name, value) {
+                        return fail_outcome(
+                            FailureKind::Plugin,
+                            format!("插件返回的请求头无效（{name}）：{reason}"),
+                        );
+                    }
+                }
+                self.events.send(Event::Stage {
+                    id,
+                    stage: Some(Box::new(prepare::Stage::Working(prepare::Step::Probing))),
+                });
+                let redirect_headers = prepare::merge_redirect_headers(
+                    &source_page,
+                    &url,
+                    &page_cookie_headers,
+                    &redirect.headers,
+                );
+                let probe_headers = if redirect_headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                {
+                    redirect_headers.clone()
+                } else {
+                    self.with_extension_cookies_for_url(id, &url, &redirect_headers)
+                };
+                let mut source = Source::new(url.clone());
+                source.preference = crate::preference::probe_preference(&settings);
+                source.http.headers = probe_headers;
+                source.http.proxy = proxy.clone();
+                let probe_cancel = cancel.child_token();
+                let probing = probe_cancel.run_until_cancelled(self.engine.probe(&source));
+                let probe_res = tokio::select! {
+                    res = probing => res,
+                    () = stop.cancelled() => {
+                        probe_cancel.cancel();
+                        if cancel.is_cancelled() {
+                            clear_stage();
+                            return LiveRunOutcome {
+                                ending: Ending::of(Status::Paused),
+                                leftovers: Vec::new(),
+                            };
+                        }
+                        return match stopped_before_record() {
+                            Ok(job) => {
+                                run_job(
+                                    self.clone(),
+                                    task,
+                                    job,
+                                    Run::WriteRecorded,
+                                    active,
+                                    cancel,
+                                    stop,
+                                )
+                                .await
+                            }
+                            Err(outcome) => *outcome,
+                        };
+                    }
+                };
+                match probe_res {
+                    Some(Ok(probe)) if !probe.live => {
+                        return fail_outcome(
+                            FailureKind::WebGone,
+                            "主播当前未开播或直播已结束".to_owned(),
+                        );
+                    }
+                    Some(Ok(probe)) => prepare::ProbedLiveStream {
+                        url,
+                        headers: redirect_headers,
+                        probe,
+                    },
+                    None => {
+                        clear_stage();
+                        return LiveRunOutcome {
+                            ending: Ending::of(Status::Paused),
+                            leftovers: Vec::new(),
+                        };
+                    }
+                    Some(Err(error)) => {
+                        clear_stage();
+                        return LiveRunOutcome {
+                            ending: Ending::of(Status::Failed(Failure::of(&error))),
+                            leftovers: Vec::new(),
+                        };
+                    }
+                }
+            }
+            Ok(resolve::PluginResolved::Entries(_)) => {
+                return fail_outcome(
+                    FailureKind::WebGone,
+                    "直播间地址未返回可录制的直播流".to_owned(),
+                );
+            }
+            Err(solen_plugin::PluginError::Cancelled) => {
+                clear_stage();
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Paused),
+                    leftovers: Vec::new(),
+                };
+            }
+            Err(solen_plugin::PluginError::Unsupported(_)) => {
+                // 来源页命中了插件的 ask 规则但插件实际不支持（例如原任务由内置网页嗅探建单），沿用原流地址继续录制
+                clear_stage();
+                if cancel.is_cancelled() {
+                    return LiveRunOutcome {
+                        ending: Ending::of(Status::Paused),
+                        leftovers: Vec::new(),
+                    };
+                }
+                if stop.is_cancelled() {
+                    return match stopped_before_record() {
+                        Ok(job) => {
+                            run_job(
+                                self.clone(),
+                                task,
+                                job,
+                                Run::WriteRecorded,
+                                active,
+                                cancel,
+                                stop,
+                            )
+                            .await
+                        }
+                        Err(outcome) => *outcome,
+                    };
+                }
+                let effective_headers =
+                    self.effective_headers(id, &task.spec.url, &task.spec.headers);
+                let req = match request(&task, proxy, &effective_headers, self.max_requests) {
+                    Ok(req) => req,
+                    Err(error) => return fail_outcome(FailureKind::Other, error.to_string()),
+                };
+                let job = match self.engine.start(req) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        return LiveRunOutcome {
+                            ending: Ending::of(Status::Failed(Failure::of(&error))),
+                            leftovers: Vec::new(),
+                        };
+                    }
+                };
+                return run_job(self.clone(), task, job, Run::Resume, active, cancel, stop).await;
+            }
+            Err(error) => {
+                clear_stage();
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Failed(Failure::of_plugin(&error))),
+                    leftovers: Vec::new(),
+                };
+            }
+        };
+
+        clear_stage();
+
+        if cancel.is_cancelled() {
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+
+        // 检查任务目录是否已有任意轨落盘分片（含纯字幕分片）；inspect 失败时保守视为已有分片，绝不覆写选轨偏好以免破坏目录兼容。
+        let has_recorded = match &task.work_dir {
+            Some(dir) => match self.engine.inspect(dir).await {
+                Ok(Some(hs_m3u8_core::Saved::Hls(saved))) => {
+                    saved.segments > 0 || saved.tracks.iter().any(|track| track.segments > 0)
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            },
+            None => false,
+        };
+        // 仅在 0 分片且原偏好与新流不兼容（或旧单变体按码率锁死）时更新偏好，保留用户在多变体选轨中的显式选择。
+        let next_pref = if !has_recorded && let Some(hls) = task.spec.hls() {
+            let current_pref = Preference::from(&hls.preference);
+            let single_variant_locked = probed
+                .probe
+                .master
+                .as_ref()
+                .is_some_and(|master| master.variants.len() <= 1)
+                && current_pref.variant != hs_m3u8_core::hls::VariantChoice::Best
+                && current_pref.audio == hs_m3u8_core::hls::Renditions::Default
+                && current_pref.subtitles == hs_m3u8_core::hls::Renditions::None;
+            if single_variant_locked || !prepare::offered(&probed.probe, &current_pref) {
+                StoredPreference::try_from(&prepare::default_preference(&probed.probe)).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 严格遵守零落盘安全边界：
+        // - 私密任务拆分全部敏感头进内存；
+        // - 持有扩展内存 Cookie 的任务绝不把任何 Cookie/Cookie2 写入 SQLite（防插件将扩展 Cookie 透传落盘），
+        //   本次运行需携带的流 Cookie 仅通过内存请求头传给核心引擎。
+        let is_ephemeral = self.is_ephemeral(id);
+        let has_ext_cookies = self.has_extension_cookies(id);
+        let (mut stored_headers, secret_headers) = if is_ephemeral {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&probed.headers);
+            (safe, Some(secret))
+        } else {
+            (probed.headers.clone(), None)
+        };
+        if !is_ephemeral && has_ext_cookies {
+            stored_headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
+            });
+        }
+
+        // 在 store 锁内二次核对取消、关闭、放弃与停止状态，闭合与 pause/discard/close/stop 的 TOCTOU 竞态窗口。
+        let updated = {
+            let mut store = lock(&self.store);
+            if cancel.is_cancelled()
+                || self.closed.load(Ordering::Relaxed)
+                || lock(&self.discarding).contains(&id)
+            {
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Paused),
+                    leftovers: Vec::new(),
+                };
+            }
+            if stop.is_cancelled() {
+                drop(store);
+                return match stopped_before_record() {
+                    Ok(job) => {
+                        run_job(
+                            self.clone(),
+                            task,
+                            job,
+                            Run::WriteRecorded,
+                            active,
+                            cancel,
+                            stop,
+                        )
+                        .await
+                    }
+                    Err(outcome) => *outcome,
+                };
+            }
+            let res = self.write_in(&mut store, |tx| {
+                store::replace_hls_source_and_preference(
+                    tx,
+                    id,
+                    &probed.url,
+                    &stored_headers,
+                    next_pref.as_ref(),
+                )?;
+                store::get(tx, id)?.ok_or(Error::NotFound(id))
+            });
+            match res {
+                Ok(task) => {
+                    if let Some(secret) = secret_headers {
+                        lock(&self.ephemeral_headers).insert(id, secret);
+                    }
+                    task
+                }
+                Err(error) => return fail_outcome(FailureKind::Disk, error.to_string()),
+            }
+        };
+        self.events.send(Event::Changed {
+            task: Box::new(updated.clone()),
+        });
+
+        if cancel.is_cancelled() {
+            return LiveRunOutcome {
+                ending: Ending::of(Status::Paused),
+                leftovers: Vec::new(),
+            };
+        }
+        if stop.is_cancelled() {
+            return match stopped_before_record() {
+                Ok(job) => {
+                    run_job(
+                        self.clone(),
+                        updated,
+                        job,
+                        Run::WriteRecorded,
+                        active,
+                        cancel,
+                        stop,
+                    )
+                    .await
+                }
+                Err(outcome) => *outcome,
+            };
+        }
+
+        // 若插件为目标流显式签发了 Cookie（且前文为守卫零落盘未写入 SQLite），本次运行在内存中保留该流 Cookie；
+        // 否则按常规合并任务头与匹配目标流的扩展内存 Cookie。
+        let effective_headers = if probed
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            probed.headers.clone()
+        } else {
+            self.effective_headers(id, &updated.spec.url, &updated.spec.headers)
+        };
+        let req = match request(&updated, proxy, &effective_headers, self.max_requests) {
+            Ok(req) => req,
+            Err(error) => return fail_outcome(FailureKind::Other, error.to_string()),
+        };
+        let job = match self.engine.start(req) {
+            Ok(job) => job,
+            Err(error) => {
+                return LiveRunOutcome {
+                    ending: Ending::of(Status::Failed(Failure::of(&error))),
+                    leftovers: Vec::new(),
+                };
+            }
+        };
+        run_job(
+            self.clone(),
+            updated,
+            job,
+            Run::Resume,
+            active,
+            cancel,
+            stop,
+        )
+        .await
+    }
+
+    /// 需刷新直播流地址任务的 [`Shared::track`]。
+    fn track_live_refresh(self: &Arc<Self>, task: &Task, run: LiveRun, occupies_slot: bool) {
+        let id = task.id;
+        let guard = self.register(
+            id,
+            Control::HlsLive {
+                cancel: run.cancel,
+                stop: run.stop,
+                active: run.active,
+            },
+            occupies_slot,
+        );
+        let shared = self.clone();
+        self.tracker.spawn(async move {
+            let outcome = run.work.await;
+            shared.conclude(id, outcome.ending, outcome.leftovers, guard);
         });
     }
 

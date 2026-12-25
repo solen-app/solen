@@ -497,7 +497,9 @@ impl Shell {
             DiscAt::Aside => layout.height - BOTTOM - ASIDE_BELOW,
             DiscAt::Stage { .. } => center.1 + reach + below_disc_gap,
         };
-        let show_stream_split = can_stream_in_progress(row)
+        let show_stream_split = (can_stream_in_progress(row)
+            || (matches!(row.task.status, Status::Running | Status::Paused)
+                && self.player.read(cx).is_playing(row.task.id)))
             && !editing
             && !choosing_stream
             && !acts
@@ -2240,7 +2242,7 @@ impl Shell {
     }
 
     fn play_task_builtin(&mut self, id: TaskId, is_done: bool, cx: &mut Context<Self>) {
-        let (title, is_hls_running, local_fallback) = {
+        let (title, is_hls_running, local_fallback, relocated) = {
             let tasks = self.tasks.read(cx);
             let Some(row) = tasks.row(id) else {
                 return;
@@ -2259,23 +2261,35 @@ impl Shell {
                         .and_then(|p| p.playable_path.clone())
                 })
                 .flatten();
-            (title, is_hls_running, local_fallback)
+            let relocated = is_done
+                && row
+                    .present
+                    .as_ref()
+                    .and_then(|p| p.shown.as_deref())
+                    .is_some_and(|shown| Some(shown) != crate::tasks::main_output(&row.task.spec));
+            (title, is_hls_running, local_fallback, relocated)
         };
-        let stream_res = self.tasks.read(cx).service().stream_url(id, None);
-        let (stream_url, file_index, is_dynamic_hls, uses_stream_token) = match stream_res {
-            Ok(target) => {
-                let dyn_hls = is_hls_running && target.mime == "application/vnd.apple.mpegurl";
-                (target.url, target.file_index, dyn_hls, true)
-            }
-            Err(err) => {
-                if let Some(path) = local_fallback
-                    && path.exists()
-                {
-                    (path.to_string_lossy().into_owned(), None, false, false)
-                } else {
-                    self.stream_feedback = Some((id, Err(crate::i18n::error(&err))));
-                    cx.notify();
-                    return;
+        let (stream_url, file_index, is_dynamic_hls, uses_stream_token) = if relocated
+            && let Some(path) = local_fallback.as_ref().filter(|p| p.exists())
+        {
+            (path.to_string_lossy().into_owned(), None, false, false)
+        } else {
+            let stream_res = self.tasks.read(cx).service().stream_url(id, None);
+            match stream_res {
+                Ok(target) => {
+                    let dyn_hls = is_hls_running && target.mime == "application/vnd.apple.mpegurl";
+                    (target.url, target.file_index, dyn_hls, true)
+                }
+                Err(err) => {
+                    if let Some(path) = local_fallback
+                        && path.exists()
+                    {
+                        (path.to_string_lossy().into_owned(), None, false, false)
+                    } else {
+                        self.stream_feedback = Some((id, Err(crate::i18n::error(&err))));
+                        cx.notify();
+                        return;
+                    }
                 }
             }
         };
@@ -2815,9 +2829,13 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
 }
 
 /// 当前未完成（下载中 / 暂停中）的任务是否支持底栏直达「边下边播」。
+/// HLS / 直播任务须已落盘至少 1 个分片后再展示，避免 0 B 阶段出现无效操作按钮。
 fn can_stream_in_progress(row: &Row) -> bool {
     match &row.task.spec.kind {
-        solen_app::Kind::Hls(_) => matches!(row.task.status, Status::Running | Status::Paused),
+        solen_app::Kind::Hls(_) => {
+            matches!(row.task.status, Status::Running | Status::Paused)
+                && crate::tasks::Amount::of(row).is_some_and(|amount| amount.done > 0)
+        }
         solen_app::Kind::Torrent(_) => row.task.status == Status::Running,
         solen_app::Kind::File(file) => {
             matches!(row.task.status, Status::Running | Status::Paused)

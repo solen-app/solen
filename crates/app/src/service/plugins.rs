@@ -881,6 +881,15 @@ impl Plugins {
         entry.runner.clone()
     }
 
+    /// 插件 `id` 声明的包内光栅图标 `(插件包根目录, 相对路径)`。
+    pub(super) fn icon_target(&self, id: &str) -> Option<(PathBuf, String)> {
+        let registry = lock(&self.registry);
+        let entry = registry.entries.get(id)?;
+        let loaded = entry.plugin.as_ref()?;
+        let rel = loaded.manifest.icon.as_ref()?;
+        Some((loaded.dir.clone(), rel.clone()))
+    }
+
     /// 插件 `id` 此刻的状态；没有这个插件时为 None。
     pub(super) fn state(&self, id: &str) -> Option<PluginState> {
         lock(&self.registry)
@@ -902,7 +911,7 @@ impl Plugins {
         self.changes.subscribe()
     }
 
-    fn bump(&self) {
+    pub(super) fn bump(&self) {
         self.changes
             .send_modify(|count| *count = count.wrapping_add(1));
     }
@@ -1110,6 +1119,32 @@ struct Installed {
 }
 
 impl Shared {
+    /// 列出全部装上的、等着装的及本次运行里未记入存储的插件信息。
+    pub(super) fn plugins_list(&self) -> Vec<PluginInfo> {
+        let mut accounts_map = {
+            let mut store = lock(&self.store);
+            store
+                .transaction()
+                .ok()
+                .and_then(|tx| store::all_plugin_accounts(&tx).ok())
+                .unwrap_or_default()
+        };
+        let plugins_root = self.plugins.home.root();
+        let registry = lock(&self.plugins.registry);
+        registry
+            .entries
+            .iter()
+            .map(|(id, entry)| {
+                info(
+                    id,
+                    entry,
+                    accounts_map.remove(id).unwrap_or_default(),
+                    plugins_root,
+                )
+            })
+            .collect()
+    }
+
     /// 插件 `id` 的记录或状态变了：发 [`Event::Plugin`] 并让等着的准备看一眼。
     pub(super) fn plugin_changed(&self, id: &str) {
         self.plugins.bump();
@@ -2949,28 +2984,7 @@ impl Handle {
 
     /// 装上的与等着装的插件，与这次运行里没装成的（还没记进存储）。
     pub fn plugins(&self) -> Vec<PluginInfo> {
-        let mut accounts_map = {
-            let mut store = lock(&self.shared.store);
-            store
-                .transaction()
-                .ok()
-                .and_then(|tx| store::all_plugin_accounts(&tx).ok())
-                .unwrap_or_default()
-        };
-        let plugins_root = self.shared.plugins.home.root();
-        let registry = lock(&self.shared.plugins.registry);
-        registry
-            .entries
-            .iter()
-            .map(|(id, entry)| {
-                info(
-                    id,
-                    entry,
-                    accounts_map.remove(id).unwrap_or_default(),
-                    plugins_root,
-                )
-            })
-            .collect()
+        self.shared.plugins_list()
     }
 
     /// 评估声明了权限 `permissions` 的插件在本服务当前插件目录上的实际运行隔离方式。
@@ -3714,6 +3728,7 @@ impl Shared {
                     },
                     commit: Some(release.commit.clone()),
                     ops: release.ops.clone(),
+                    provides: release.provides.clone(),
                     permissions: release.permissions.clone(),
                     follow: release.follow.clone(),
                     isolation: self.plugins.isolation_for(&release.permissions),
@@ -3826,6 +3841,7 @@ fn staged_inspection(
         source,
         commit,
         ops: manifest.ops.clone(),
+        provides: manifest.provides.clone(),
         permissions: manifest.permissions.clone(),
         follow: manifest.follow.clone(),
         isolation: manifest.isolation_in(Some(plugins_root)),
@@ -4015,6 +4031,20 @@ fn info(
         protocol: manifest.map_or(1, |m| m.protocol),
         name: entry.name.clone(),
         name_i18n: entry.name_i18n.clone(),
+        badge: manifest.and_then(|m| m.badge.clone()),
+        has_icon: manifest.is_some_and(|m| m.icon.is_some()),
+        has_browser_cookies: entry
+            .runner
+            .as_ref()
+            .is_some_and(|runner| runner.has_browser_cookies()),
+        browser_cookie_source: entry
+            .runner
+            .as_ref()
+            .and_then(|runner| runner.browser_cookie_source()),
+        browser_cookie_site: entry
+            .runner
+            .as_ref()
+            .and_then(|runner| runner.browser_cookie_site()),
         author: manifest.and_then(|manifest| manifest.author.clone()),
         description: manifest.and_then(|manifest| manifest.description.clone()),
         description_i18n: manifest
@@ -4045,6 +4075,7 @@ fn info(
             .and_then(|m| m.ui.as_ref())
             .map(|ui| ui.entries.clone())
             .unwrap_or_default(),
+        provides: manifest.and_then(|m| m.provides.clone()),
         accounts,
         update: entry.update.clone(),
     }

@@ -4,6 +4,7 @@ mod archive;
 pub mod claims;
 pub mod compat;
 pub mod conformance;
+pub mod contracts;
 pub mod install;
 pub mod lock;
 pub mod manifest;
@@ -15,10 +16,34 @@ pub mod runtime;
 pub mod ui;
 
 pub use crate::claims::{
-    ClaimDecision, ClaimIndex, HostOverlap, InvariantViolation, LookupError, PluginClaims,
-    RuleTrace,
+    ClaimCandidateMatch, ClaimDecision, ClaimIndex, HostOverlap, InvariantViolation, LookupError,
+    PasteClaimScan, PluginClaims, RuleTrace,
 };
-pub use crate::compat::{HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, SolenVersion};
+pub use crate::compat::{
+    HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, MIN_PROTOCOL_V3_SOLEN_VERSION,
+    SolenVersion,
+};
+pub use crate::contracts::{
+    AttrKey, AttrValue, CONTRACT_VERSION_1, ClaimsContractSpec, ContainerRef, ContractDownloadItem,
+    ContractImage, ContractKind, GenericAttrs, GenericContainerRef, GenericContractSpec,
+    GenericFilter, GenericFilterKind, GenericFilterOption, GenericHeader, GenericItem,
+    GenericItemOpen, GenericListEntry, GenericListQuery, GenericPage, GenericPathCrumb,
+    GenericSearchSpec, GenericSection, GenericSelectMode, GenericSort, GenericSortOption,
+    GenericSubscribe, GenericTabOption, GenericTabs, GenericView, IdentityKey, ImageAspect,
+    InstanceImportMode, InstancesSpec, MAX_CURSOR_BYTES, MAX_GENERIC_BADGE_CHARS,
+    MAX_GENERIC_BADGES, MAX_GENERIC_CHIPS_TITLE_CHARS, MAX_GENERIC_COLUMNS,
+    MAX_GENERIC_DESCRIPTION_CHARS, MAX_GENERIC_FILTERS, MAX_GENERIC_LISTS, MAX_GENERIC_TABS,
+    PLUGIN_CACHE_IMAGE_PREFIX, PLUGIN_MANIFEST_ICON_URI, ProvidesSpec, ResolveUrlOutput,
+    StorageContainerRef, StorageContractSpec, StorageEntry, StorageListOutput,
+    StorageResolveOutput, StorageRoot, StorageRootKind, TorrentContractSpec, TorrentFileEntry,
+    TorrentSearchItem, TorrentSearchOutput, ValidateInstanceOutput, VideoCategory,
+    VideoCategoryKind, VideoContainerRef, VideoContractSpec, VideoDetail, VideoEpisode,
+    VideoIdentities, VideoLine, VideoLineFormat, VideoResolveKind, VideoResolveOutput, VideoWork,
+    default_supported_contracts, parse_generic_page_ok, parse_resolve_url_ok,
+    parse_storage_list_ok, parse_storage_resolve_ok, parse_storage_roots_ok,
+    runtime_hello_contracts, validate_and_normalize_generic_page, validate_contract_image_ref,
+    validate_cursor, validate_http_url, validate_https_image_url, validate_path_string,
+};
 pub use crate::install::{
     BoxFuture, Fetch, FetchError, FetchRequest, Home, InstallError, InstallProgress, InstallStage,
     Package, Staged,
@@ -26,10 +51,10 @@ pub use crate::install::{
 pub use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
 pub use crate::manifest::{
     ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, Isolation, LoadError,
-    LoadedPlugin, Manifest, ManifestError, Op, PROTOCOL_V2, PROTOCOL_VERSION, Permission, Refuse,
-    RuntimeKind, SessionMode, SessionScope, SessionSpec, SettingDef, SettingKind, Translations,
-    UI_PROTOCOL_V1, UI_PROTOCOL_V2, UiEntry, UiEntryOp, UiSpec, UnisolatedReason,
-    validate_rel_path,
+    LoadedPlugin, Manifest, ManifestError, Op, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION,
+    Permission, Refuse, RuntimeKind, SessionMode, SessionScope, SessionSpec, SettingDef,
+    SettingKind, Translations, UI_PROTOCOL_V1, UI_PROTOCOL_V2, UiEntry, UiEntryOp, UiSpec,
+    UnisolatedReason, validate_rel_path,
 };
 pub use crate::multiplex::{SessionRole, SlotGateRegistry, SlotKey};
 pub use crate::protocol::{

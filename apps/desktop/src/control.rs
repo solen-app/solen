@@ -9,7 +9,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task
 use solen_app::Handle;
 use solen_control::{
     Aria2Options, Aria2Server, DiskAccessGuideAction, DiskAccessGuideStatus, Host, Options,
-    Quitting, Server,
+    Quitting, Server, WindowNavigateAction, WindowNavigateStatus,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,11 +22,16 @@ type GuideRequest = (
     DiskAccessGuideAction,
     oneshot::Sender<Result<DiskAccessGuideStatus, String>>,
 );
+type NavigateRequest = (
+    WindowNavigateAction,
+    oneshot::Sender<Result<WindowNavigateStatus, String>>,
+);
 
 /// 把退出的请求与权限引导请求交给界面线程，并向诊断包导出提供宿主运行信息。
 struct Exit {
     quit: mpsc::UnboundedSender<QuitRequest>,
     guide: mpsc::UnboundedSender<GuideRequest>,
+    navigate: mpsc::UnboundedSender<NavigateRequest>,
     portable: bool,
 }
 
@@ -44,6 +49,15 @@ impl Host for Exit {
     ) -> oneshot::Receiver<Result<DiskAccessGuideStatus, String>> {
         let (reply, receiver) = oneshot::channel();
         let _leaving = self.guide.send((action, reply));
+        receiver
+    }
+
+    fn navigate_window(
+        &self,
+        action: WindowNavigateAction,
+    ) -> oneshot::Receiver<Result<WindowNavigateStatus, String>> {
+        let (reply, receiver) = oneshot::channel();
+        let _leaving = self.navigate.send((action, reply));
         receiver
     }
 
@@ -83,6 +97,7 @@ pub struct Control {
     _connected: Task<()>,
     _quitting: Task<()>,
     _guiding: Task<()>,
+    _navigating: Task<()>,
     _closing: Subscription,
     _sync_aria2: Subscription,
 }
@@ -104,6 +119,7 @@ impl Control {
         let control = cx.new(|cx| {
             let (sender, mut requests) = mpsc::unbounded_channel::<QuitRequest>();
             let (guide_tx, mut guide_rx) = mpsc::unbounded_channel::<GuideRequest>();
+            let (nav_tx, mut nav_rx) = mpsc::unbounded_channel::<NavigateRequest>();
             let quitting = cx.spawn(async move |this, cx| {
                 while let Some((force, reply)) = requests.recv().await {
                     let asked = this.update(cx, |this: &mut Control, cx| {
@@ -127,6 +143,17 @@ impl Control {
                     }
                 }
             });
+            let navigating = cx.spawn(async move |this, cx| {
+                while let Some((action, reply)) = nav_rx.recv().await {
+                    let alive = this.update(cx, |_, cx| {
+                        let outcome = crate::main_window::handle_navigate_control(action, cx);
+                        let _gone = reply.send(outcome);
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
             // 先于应用退出停下：各连接收完已有的消息
             let closing = cx.on_app_quit(|this: &mut Control, _| {
                 this.running = None;
@@ -141,6 +168,7 @@ impl Control {
                 host: Arc::new(Exit {
                     quit: sender,
                     guide: guide_tx,
+                    navigate: nav_tx,
                     portable,
                 }),
                 file,
@@ -151,6 +179,7 @@ impl Control {
                 _connected: Task::ready(()),
                 _quitting: quitting,
                 _guiding: guiding,
+                _navigating: navigating,
                 _closing: closing,
                 _sync_aria2: sync_aria2,
             }

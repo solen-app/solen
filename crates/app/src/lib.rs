@@ -16,12 +16,16 @@ mod diagnostics;
 mod error;
 mod failure;
 mod file;
+pub mod image_proxy;
 pub mod intake;
 mod language;
 mod legacy;
+pub mod local_cookies;
 mod naming;
 mod netcheck;
 pub mod page;
+mod places;
+mod places_store;
 mod plugins;
 mod preference;
 mod proxy_probe;
@@ -42,7 +46,10 @@ mod update;
 mod update_live;
 pub mod web;
 
-pub use actions::{Action, Plan, Situation, plan};
+pub use actions::{
+    Action, DoneTarget, Plan, Situation, done_target_for_cloud, done_target_for_torrent,
+    is_executable_file, plan,
+};
 pub use batch::{
     Batch, BatchAttention, BatchDraft, BatchDuplicate, BatchEntryInput, BatchId, BatchItem,
     BatchItemId, BatchItemOverride, BatchMediaKind, BatchParsedInput, BatchPhase, BatchPreferences,
@@ -78,16 +85,26 @@ pub use diagnostics::{
     default_diagnostics_filename, is_excluded_path,
 };
 pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
-pub use failure::{Failure, FailureKind, is_expired_download, maybe_a_page};
+pub use failure::{
+    Failure, FailureKind, LiveOfflineState, is_expired_download, live_offline_state, maybe_a_page,
+};
 pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
+pub use local_cookies::{LocalBrowserKind, LocalBrowserProfile, discover_local_browsers};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport, default_dht_bootstrap_nodes, fuzz_bencode};
 pub use page::{
     MIN_AUTO_ADOPT_FILE_BYTES, Page, PageEvent, PageHost, PagePace, PageSession, StreamMedia,
     Verdict,
 };
+pub use places::{
+    BulkDownloadResult, BulkDownloadSource, BulkDownloadSummary, ContainerPreview, NewPinnedPlace,
+    NewRecentPlace, PasteClaimCandidate, PasteResolution, PinnedPlace, PlaceAccountListEntry,
+    PlaceAccountRow, PlaceDownloadItem, PlaceIconKind, PlaceTargetKind, PlacesSidebar,
+    ProxiedImage, RecentPlace, WorkspaceCapabilities,
+};
+pub use places_store::RECENT_PLACE_TTL_SECS;
 pub use plugins::{
     Accept, AccountMismatchNotice, AccountOffer, Available, BrowseEntryItem, BrowseOutcome,
     DEFAULT_REPOSITORY, Inspection, InstallFrom, OFFICIAL_PLUGIN_MIRROR_BASE, OfferState,
@@ -118,7 +135,7 @@ pub use settings::{
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;
 pub use store::Store;
-pub use stream::{StreamTarget, is_streamable_media};
+pub use stream::{StreamTarget, is_playable_media, is_streamable_media};
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
     Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary, OutputKind, OutputSpec, PageAsk,

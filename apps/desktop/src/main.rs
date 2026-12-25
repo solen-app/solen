@@ -19,6 +19,7 @@ mod main_window;
 mod native_messaging;
 mod notifications;
 mod pages;
+mod places;
 mod player;
 mod plugin_ui;
 mod plugins;
@@ -153,8 +154,20 @@ fn arguments(given: impl Iterator<Item = OsString>) -> Result<Arguments, String>
     Ok(arguments)
 }
 
-// 在 `gpui_kit::assets::Assets` 默认组件图标之外额外嵌入的顶栏插件与列表筛选图标（只嵌用到的，不引入整套全量目录）。
-gpui_kit::assets::icon_assets!(ExtraIcons, [Blocks, ListFilter]);
+// 在 `gpui_kit::assets::Assets` 默认组件图标之外额外嵌入的顶栏、位置与浮层图标（只嵌用到的，不引入整套全量目录）。
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Blocks,
+        Check,
+        ChevronRight,
+        Download,
+        Folder,
+        Link,
+        ListFilter,
+        Search
+    ]
+);
 
 /// 应用的资源源：优先查额外嵌入的图标，再回退到组件库默认图标集。
 struct AppAssets;
@@ -693,12 +706,18 @@ mod tests {
     #[test]
     fn app_assets_load_default_and_plugin_icons() {
         use gpui_kit::assets::IconNamed as _;
-        assert!(
-            AppAssets
-                .load(&gpui_kit::assets::IconName::Blocks.path())
-                .unwrap()
-                .is_some()
-        );
+        for icon in [
+            gpui_kit::assets::IconName::Blocks,
+            gpui_kit::assets::IconName::Check,
+            gpui_kit::assets::IconName::ChevronRight,
+            gpui_kit::assets::IconName::Download,
+            gpui_kit::assets::IconName::Folder,
+            gpui_kit::assets::IconName::Link,
+            gpui_kit::assets::IconName::ListFilter,
+            gpui_kit::assets::IconName::Search,
+        ] {
+            assert!(AppAssets.load(&icon.path()).unwrap().is_some());
+        }
         assert!(
             AppAssets
                 .load(&gpui_kit::component::IconName::Settings.path())

@@ -63,6 +63,8 @@ pub enum TasksEvent {
     Configured(Box<Settings>),
     /// 插件的状态、设置或记录变了
     PluginsChanged,
+    /// 插件通过浏览器扩展同步到纯内存登录态
+    PluginBrowserCookiesApplied { plugin_id: String },
     /// 插件仓库列表发生了增删
     PluginReposChanged,
     /// 浏览器扩展的注册状态或最近一次连接状态变了
@@ -699,34 +701,14 @@ impl Tasks {
                 ));
             }
             Event::ExtensionCookieState { state, .. } => {
-                let text = match state {
-                    solen_app::ExtensionCookieState::Requested { site, .. } => tr_format!(
-                        "已请求读取 {site} 的普通窗口登录信息，请点击浏览器工具栏上的 Solen 扩展图标确认",
-                        "已請求讀取 {site} 的一般視窗登入資訊，請點擊瀏覽器工具列上的 Solen 擴充功能圖示確認",
-                        "Requested normal-window sign-in for {site}. Click the Solen extension icon in your browser to authorize."
-                    ),
-                    solen_app::ExtensionCookieState::AwaitingApproval { site, .. } => tr_format!(
-                        "请在浏览器工具栏点击 Solen 扩展图标，授权读取 {site} 的普通窗口登录信息",
-                        "請在瀏覽器工具列點擊 Solen 擴充功能圖示，授權讀取 {site} 的一般視窗登入資訊",
-                        "Click the Solen extension icon in your browser toolbar to approve sign-in access for {site}."
-                    ),
-                    solen_app::ExtensionCookieState::Applied { site, .. } => tr_format!(
-                        "已从浏览器扩展获取 {site} 的登录信息（仅驻留内存），正在继续",
-                        "已從瀏覽器擴充功能取得 {site} 的登入資訊（僅駐留記憶體），正在繼續",
-                        "Loaded sign-in cookies for {site} into memory. Resuming."
-                    ),
-                    solen_app::ExtensionCookieState::Empty { site } => tr_format!(
-                        "浏览器普通窗口中未找到 {site} 的登录信息，请先在普通窗口登录该网站",
-                        "瀏覽器一般視窗中找不到 {site} 的登入資訊，請先在一般視窗登入該網站",
-                        "No sign-in cookies found for {site} in normal browser windows. Sign in there first."
-                    ),
-                    solen_app::ExtensionCookieState::Denied { site, reason } => tr_format!(
-                        "未能获取 {site} 的扩展登录信息：{reason}",
-                        "未能取得 {site} 的擴充功能登入資訊：{reason}",
-                        "Could not load extension sign-in for {site}. {reason}"
-                    ),
-                };
-                self.add_notice(text);
+                self.add_extension_cookie_notice(state);
+            }
+            Event::PluginExtensionCookieState { plugin_id, state } => {
+                let applied = matches!(state, solen_app::ExtensionCookieState::Applied { .. });
+                self.add_extension_cookie_notice(state);
+                if applied {
+                    cx.emit(TasksEvent::PluginBrowserCookiesApplied { plugin_id });
+                }
             }
             Event::BatchAdded {
                 batch,
@@ -1661,6 +1643,37 @@ impl Tasks {
     }
 
     /// 加一条提示；调用方随后通知窗口重画。
+    fn add_extension_cookie_notice(&mut self, state: solen_app::ExtensionCookieState) {
+        let text = match state {
+            solen_app::ExtensionCookieState::Requested { site, .. } => tr_format!(
+                "已请求读取 {site} 的普通窗口登录信息，请点击浏览器工具栏上的 Solen 扩展图标确认",
+                "已請求讀取 {site} 的一般視窗登入資訊，請點擊瀏覽器工具列上的 Solen 擴充功能圖示確認",
+                "Requested normal-window sign-in for {site}. Click the Solen extension icon in your browser to authorize."
+            ),
+            solen_app::ExtensionCookieState::AwaitingApproval { site, .. } => tr_format!(
+                "请在浏览器工具栏点击 Solen 扩展图标，授权读取 {site} 的普通窗口登录信息",
+                "請在瀏覽器工具列點擊 Solen 擴充功能圖示，授權讀取 {site} 的一般視窗登入資訊",
+                "Click the Solen extension icon in your browser toolbar to approve sign-in access for {site}."
+            ),
+            solen_app::ExtensionCookieState::Applied { site, .. } => tr_format!(
+                "已从浏览器扩展获取 {site} 的登录信息（仅驻留内存），正在继续",
+                "已從瀏覽器擴充功能取得 {site} 的登入資訊（僅駐留記憶體），正在繼續",
+                "Loaded sign-in cookies for {site} into memory. Resuming."
+            ),
+            solen_app::ExtensionCookieState::Empty { site } => tr_format!(
+                "浏览器普通窗口中未找到 {site} 的登录信息，请先在普通窗口登录该网站",
+                "瀏覽器一般視窗中找不到 {site} 的登入資訊，請先在一般視窗登入該網站",
+                "No sign-in cookies found for {site} in normal browser windows. Sign in there first."
+            ),
+            solen_app::ExtensionCookieState::Denied { site, reason } => tr_format!(
+                "未能获取 {site} 的扩展登录信息：{reason}",
+                "未能取得 {site} 的擴充功能登入資訊：{reason}",
+                "Could not load extension sign-in for {site}. {reason}"
+            ),
+        };
+        self.add_notice(text);
+    }
+
     fn add_notice(&mut self, text: String) {
         self.add_notice_content(NoticeContent::Plain(text), None);
     }

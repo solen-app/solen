@@ -101,6 +101,7 @@ fn action_code(action: Action) -> Option<&'static str> {
         | Action::LogIn
         | Action::LocalTorrent
         | Action::Play
+        | Action::Open
         | Action::Reveal
         | Action::OpenSourcePage => None,
     }
@@ -888,6 +889,40 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             };
             plain(Some(*id), "browser.extensionCookies", payload)
         }
+        Event::PluginExtensionCookieState { plugin_id, state } => {
+            let payload = match state {
+                solen_app::ExtensionCookieState::Requested { request_id, site } => json!({
+                    "pluginId": plugin_id,
+                    "status": "requested",
+                    "requestId": request_id,
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::AwaitingApproval { request_id, site } => json!({
+                    "pluginId": plugin_id,
+                    "status": "awaiting-approval",
+                    "requestId": request_id,
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::Applied { site, count } => json!({
+                    "pluginId": plugin_id,
+                    "status": "applied",
+                    "site": site,
+                    "count": count,
+                }),
+                solen_app::ExtensionCookieState::Empty { site } => json!({
+                    "pluginId": plugin_id,
+                    "status": "empty",
+                    "site": site,
+                }),
+                solen_app::ExtensionCookieState::Denied { site, reason } => json!({
+                    "pluginId": plugin_id,
+                    "status": "denied",
+                    "site": site,
+                    "reason": reason,
+                }),
+            };
+            plain(None, "plugin.extensionCookies", payload)
+        }
         Event::BatchAdded {
             batch,
             replaced_task,
@@ -1575,6 +1610,7 @@ pub fn plugin_info(info: &PluginInfo) -> Value {
         "ops": info.ops,
         "permissions": info.permissions,
         "uiEntries": ui_entries,
+        "provides": info.provides,
         "accounts": accounts,
         "settings": info.settings.iter().map(setting_value).collect::<Vec<_>>(),
         "update": info.update.as_ref().map(available_update),
@@ -1726,6 +1762,287 @@ pub fn repo_index(entry: &RepoIndex, host: &HostCompat) -> Value {
 
 pub fn option_items(items: &[OptionItem]) -> Value {
     json!({ "options": items })
+}
+
+pub fn workspace_capabilities(cap: solen_app::WorkspaceCapabilities) -> Value {
+    json!({
+        "hasVideo": cap.has_video,
+        "hasPlaces": cap.has_places,
+        "hasSearch": cap.has_search,
+        "showSectionSwitcher": cap.show_section_switcher,
+    })
+}
+
+pub fn pinned_place(place: &solen_app::PinnedPlace) -> Value {
+    json!({
+        "id": place.id,
+        "pluginId": place.plugin_id,
+        "accountId": place.account_id,
+        "targetKind": place.target_kind.code(),
+        "root": place.root,
+        "pathOrTarget": place.path_or_target,
+        "title": place.title,
+        "subtitle": place.subtitle,
+        "iconKind": place.icon_kind.code(),
+        "sortOrder": place.sort_order,
+        "createdAt": place.created_at,
+    })
+}
+
+pub fn recent_place(place: &solen_app::RecentPlace) -> Value {
+    json!({
+        "id": place.id,
+        "pluginId": place.plugin_id,
+        "targetKind": place.target_kind.code(),
+        "root": place.root,
+        "pathOrTarget": place.path_or_target,
+        "title": place.title,
+        "subtitle": place.subtitle,
+        "iconKind": place.icon_kind.code(),
+        "openedAt": place.opened_at,
+    })
+}
+
+pub fn places_sidebar(sidebar: &solen_app::PlacesSidebar) -> Value {
+    let pinned: Vec<Value> = sidebar.pinned.iter().map(pinned_place).collect();
+    let recent: Vec<Value> = sidebar.recent.iter().map(recent_place).collect();
+    let accounts: Vec<Value> = sidebar
+        .accounts
+        .iter()
+        .map(|row| {
+            let lists: Vec<Value> = row
+                .generic_lists
+                .iter()
+                .map(|l| {
+                    json!({
+                        "id": l.id,
+                        "title": l.title,
+                        "title_i18n": l.title_i18n,
+                        "requiresAccount": l.requires_account,
+                    })
+                })
+                .collect();
+            json!({
+                "pluginId": row.plugin_id,
+                "pluginName": row.plugin_name,
+                "pluginName_i18n": row.plugin_name_i18n,
+                "accountId": row.account_id,
+                "accountName": row.account_name,
+                "accountHandle": row.account_handle,
+                "accountState": row.account_state.map(solen_app::PluginAccountState::code),
+                "hasStorage": row.has_storage,
+                "genericLists": lists,
+            })
+        })
+        .collect();
+    json!({
+        "pinned": pinned,
+        "accounts": accounts,
+        "recent": recent,
+    })
+}
+
+pub fn paste_resolution(res: &solen_app::PasteResolution) -> Value {
+    match res {
+        solen_app::PasteResolution::PlainUrl { url } => json!({
+            "kind": "plain",
+            "url": url,
+        }),
+        solen_app::PasteResolution::Drm { url, plugin_id } => json!({
+            "kind": "drm",
+            "url": url,
+            "pluginId": plugin_id,
+        }),
+        solen_app::PasteResolution::Ambiguous {
+            url,
+            candidates,
+            allow_plain_download,
+        } => {
+            let items: Vec<Value> = candidates
+                .iter()
+                .map(|c| {
+                    json!({
+                        "pluginId": c.plugin_id,
+                        "pluginName": c.plugin_name,
+                        "pluginName_i18n": c.plugin_name_i18n,
+                        "protocol": c.protocol,
+                        "hasProvides": c.has_provides,
+                    })
+                })
+                .collect();
+            json!({
+                "kind": "ambiguous",
+                "url": url,
+                "candidates": items,
+                "allowPlainDownload": allow_plain_download,
+            })
+        }
+        solen_app::PasteResolution::DirectDownload {
+            url,
+            plugin_id,
+            account_id,
+            item,
+        } => {
+            let (safe_headers, secret_headers) =
+                solen_app::browser::split_sensitive_headers(&item.headers);
+            json!({
+                "kind": "direct-download",
+                "url": url,
+                "pluginId": plugin_id,
+                "accountId": account_id,
+                "item": {
+                    "id": item.id,
+                    "title": item.title,
+                    "url": item.url,
+                    "headers": safe_headers,
+                    "hasSensitiveHeaders": !secret_headers.is_empty(),
+                    "size": item.size,
+                    "duration": item.duration,
+                    "expected_checksum": item.expected_checksum,
+                },
+            })
+        }
+        solen_app::PasteResolution::DownloadBatch {
+            url,
+            plugin_id,
+            account_id,
+            items,
+        } => {
+            let safe_items: Vec<Value> = items
+                .iter()
+                .map(|item| {
+                    let (safe_headers, secret_headers) =
+                        solen_app::browser::split_sensitive_headers(&item.headers);
+                    json!({
+                        "id": item.id,
+                        "title": item.title,
+                        "url": item.url,
+                        "headers": safe_headers,
+                        "hasSensitiveHeaders": !secret_headers.is_empty(),
+                        "size": item.size,
+                        "duration": item.duration,
+                        "expected_checksum": item.expected_checksum,
+                    })
+                })
+                .collect();
+            json!({
+                "kind": "download-batch",
+                "url": url,
+                "pluginId": plugin_id,
+                "accountId": account_id,
+                "items": safe_items,
+            })
+        }
+        solen_app::PasteResolution::OpenContainer {
+            url,
+            plugin_id,
+            account_id,
+            container,
+            preview,
+        } => {
+            let preview_val = match preview.as_ref() {
+                solen_app::ContainerPreview::Storage(out) => json!({
+                    "kind": "storage",
+                    "entries": out.entries,
+                    "next": out.next,
+                }),
+                solen_app::ContainerPreview::Generic(page) => json!({
+                    "kind": "generic",
+                    "page": generic_page(page),
+                }),
+                solen_app::ContainerPreview::Video(v) => json!({
+                    "kind": "video",
+                    "video": v,
+                }),
+                solen_app::ContainerPreview::Error {
+                    message,
+                    account_required,
+                } => json!({
+                    "kind": "error",
+                    "message": message,
+                    "accountRequired": account_required,
+                }),
+            };
+            json!({
+                "kind": "open-container",
+                "url": url,
+                "pluginId": plugin_id,
+                "accountId": account_id,
+                "container": container,
+                "preview": preview_val,
+            })
+        }
+        solen_app::PasteResolution::LegacyPlugin { url, plugin_id } => json!({
+            "kind": "legacy-plugin",
+            "url": url,
+            "pluginId": plugin_id,
+        }),
+    }
+}
+
+/// 序列化协议第 3 版通用列表 / 搜索页，剥离所有 `open.kind == "download"` 条目中的敏感鉴权头。
+pub fn generic_page(page: &solen_app::plugin::GenericPage) -> Value {
+    let mut sanitized = page.clone();
+    let mut sensitive_flags: Vec<Vec<Option<bool>>> = Vec::with_capacity(sanitized.sections.len());
+    for section in &mut sanitized.sections {
+        let mut row_flags = Vec::with_capacity(section.items.len());
+        for item in &mut section.items {
+            let flag = match &mut item.open {
+                solen_app::plugin::GenericItemOpen::Download { headers, .. } => {
+                    let pairs: Vec<(String, String)> = headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let (safe, secret) = solen_app::browser::split_sensitive_headers(&pairs);
+                    headers.clear();
+                    for (k, v) in safe {
+                        headers.insert(k, v);
+                    }
+                    Some(!secret.is_empty())
+                }
+                _ => None,
+            };
+            row_flags.push(flag);
+        }
+        sensitive_flags.push(row_flags);
+    }
+    let mut val = serde_json::to_value(&sanitized).unwrap_or_else(|_| json!({}));
+    if let Some(sections) = val.get_mut("sections").and_then(Value::as_array_mut) {
+        for (sec_val, flags) in sections.iter_mut().zip(sensitive_flags) {
+            if let Some(items) = sec_val.get_mut("items").and_then(Value::as_array_mut) {
+                for (item_val, flag) in items.iter_mut().zip(flags) {
+                    if let (Some(has_secret), Some(open_obj)) = (
+                        flag,
+                        item_val.get_mut("open").and_then(Value::as_object_mut),
+                    ) {
+                        open_obj.insert("hasSensitiveHeaders".to_owned(), Value::Bool(has_secret));
+                    }
+                }
+            }
+        }
+    }
+    val
+}
+
+pub fn bulk_summary(summary: &solen_app::BulkDownloadSummary) -> Value {
+    json!({
+        "planId": summary.plan_id,
+        "sourceTitle": summary.source_title,
+        "fileCount": summary.file_count,
+        "totalBytes": summary.total_bytes,
+        "hasUnknownSizes": summary.has_unknown_sizes,
+        "truncatedByLimit": summary.truncated_by_limit,
+    })
+}
+
+pub fn bulk_result(res: &solen_app::BulkDownloadResult) -> Value {
+    let ids: Vec<i64> = res.task_ids.iter().map(|t| t.0).collect();
+    json!({
+        "planId": res.plan_id,
+        "taskIds": ids,
+        "enqueuedCount": res.enqueued_count,
+        "cancelled": res.cancelled,
+    })
 }
 
 #[cfg(test)]

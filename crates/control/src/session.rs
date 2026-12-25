@@ -761,6 +761,165 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .boxed(),
             )
         }
+        Call::WorkspaceCapabilities => Done::Now(wire::workspace_capabilities(
+            handle.workspace_capabilities(),
+        )),
+        Call::PasteInspect(req) => later(handle.inspect_paste(&req.text, req.plugin_id), |res| {
+            wire::paste_resolution(&res)
+        }),
+        Call::PlacesSidebar => Done::Now(wire::places_sidebar(&handle.places_sidebar()?)),
+        Call::PinPlace(req) => {
+            let target_kind = solen_app::PlaceTargetKind::parse(&req.target_kind)
+                .ok_or_else(|| Fault::invalid_params("targetKind must be storage or generic"))?;
+            let icon_kind = match req.icon_kind.as_deref() {
+                Some(raw) => solen_app::PlaceIconKind::parse(raw)
+                    .ok_or_else(|| Fault::invalid_params("invalid iconKind"))?,
+                None => solen_app::PlaceIconKind::default(),
+            };
+            let pinned = handle.pin_place(solen_app::NewPinnedPlace {
+                plugin_id: req.plugin_id,
+                account_id: req.account_id,
+                target_kind,
+                root: req.root,
+                path_or_target: req.path_or_target,
+                title: req.title,
+                subtitle: req.subtitle,
+                icon_kind,
+            })?;
+            Done::Now(json!({ "place": wire::pinned_place(&pinned) }))
+        }
+        Call::UnpinPlace(call::Id { id }) => {
+            handle.unpin_place(id)?;
+            Done::Now(json!({}))
+        }
+        Call::RecordRecentPlace(req) => {
+            let target_kind = solen_app::PlaceTargetKind::parse(&req.target_kind)
+                .ok_or_else(|| Fault::invalid_params("targetKind must be storage or generic"))?;
+            let icon_kind = match req.icon_kind.as_deref() {
+                Some(raw) => solen_app::PlaceIconKind::parse(raw)
+                    .ok_or_else(|| Fault::invalid_params("invalid iconKind"))?,
+                None => solen_app::PlaceIconKind::default(),
+            };
+            let recent = handle.record_recent_place(solen_app::NewRecentPlace {
+                plugin_id: req.plugin_id,
+                target_kind,
+                root: req.root,
+                path_or_target: req.path_or_target,
+                title: req.title,
+                subtitle: req.subtitle,
+                icon_kind,
+            })?;
+            Done::Now(json!({ "place": wire::recent_place(&recent) }))
+        }
+        Call::PinRecentPlace(call::Id { id }) => {
+            let pinned = handle.pin_recent_place(id)?;
+            Done::Now(json!({ "place": wire::pinned_place(&pinned) }))
+        }
+        Call::StorageRoots(req) => later(
+            handle.storage_roots(&req.plugin_id, req.account_id),
+            |roots| json!({ "roots": roots }),
+        ),
+        Call::StorageList(req) => later(
+            handle.storage_list(
+                &req.plugin_id,
+                req.account_id,
+                req.root,
+                req.path,
+                req.cursor,
+            ),
+            |out| json!({ "entries": out.entries, "next": out.next }),
+        ),
+        Call::StorageResolve(req) => later(
+            handle.storage_resolve(&req.plugin_id, req.account_id, req.root, req.path),
+            |out| {
+                // 控制协议严禁外泄插件账号私有鉴权头（Cookie / Authorization / Token 等）
+                let (safe_headers, secret_headers) =
+                    solen_app::browser::split_sensitive_headers(&out.headers);
+                json!({
+                    "url": out.url,
+                    "headers": safe_headers,
+                    "hasSensitiveHeaders": !secret_headers.is_empty(),
+                })
+            },
+        ),
+        Call::GenericList(req) => later(
+            handle.generic_list(
+                &req.plugin_id,
+                req.account_id,
+                req.target,
+                solen_app::plugin::GenericListQuery {
+                    tab: req.tab,
+                    filters: req.filters,
+                    sort: req.sort,
+                },
+                req.cursor,
+            ),
+            |page| json!({ "page": wire::generic_page(&page) }),
+        ),
+        Call::GenericSearch(req) => later(
+            handle.generic_search(
+                &req.plugin_id,
+                req.account_id,
+                req.q,
+                req.filters,
+                req.cursor,
+            ),
+            |page| json!({ "page": wire::generic_page(&page) }),
+        ),
+        Call::BulkPrepare(req) => {
+            let source = match req.source {
+                call::BulkSourceParam::StorageFolder {
+                    plugin_id,
+                    account_id,
+                    root,
+                    path,
+                } => solen_app::BulkDownloadSource::StorageFolder {
+                    plugin_id,
+                    account_id,
+                    root,
+                    path,
+                },
+                call::BulkSourceParam::GenericTarget {
+                    plugin_id,
+                    account_id,
+                    target,
+                    tab,
+                    filters,
+                    sort,
+                } => solen_app::BulkDownloadSource::GenericTarget {
+                    plugin_id,
+                    account_id,
+                    target,
+                    query: solen_app::plugin::GenericListQuery { tab, filters, sort },
+                },
+                call::BulkSourceParam::GenericSearch {
+                    plugin_id,
+                    account_id,
+                    q,
+                    filters,
+                } => solen_app::BulkDownloadSource::GenericSearch {
+                    plugin_id,
+                    account_id,
+                    q,
+                    filters,
+                },
+            };
+            later(
+                handle.prepare_bulk_download(source),
+                |summary| json!({ "plan": wire::bulk_summary(&summary) }),
+            )
+        }
+        Call::BulkConfirm(req) => {
+            let folder = default_or_folder(context, req.folder)?;
+            later(
+                handle.confirm_bulk_download(&req.plan_id, Some(folder)),
+                |res| wire::bulk_result(&res),
+            )
+        }
+        Call::BulkCancel(req) => {
+            let cancelled = handle.cancel_bulk_download(&req.plan_id);
+            Done::Now(json!({ "cancelled": cancelled }))
+        }
         Call::Info => Done::Now(json!({
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
@@ -826,6 +985,45 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                         })),
                         Ok(Err(reason)) => Err(Fault::invalid_params(reason)),
                         Err(_) => Err(Fault::internal("应用没有回应引导悬浮窗请求")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::Navigate(req) => {
+            let resize = match (req.width, req.height) {
+                (Some(w), Some(h)) => {
+                    if !w.is_finite() || !h.is_finite() || w < 360. || h < 360. {
+                        return Err(Fault::invalid_params(
+                            "width 与 height 须为不小于 360 的有限数值",
+                        ));
+                    }
+                    Some((w, h))
+                }
+                (None, None) => None,
+                _ => return Err(Fault::invalid_params("width 与 height 须同时提供")),
+            };
+            let reply = context.host.navigate_window(crate::WindowNavigateAction {
+                section: req.section,
+                plugin_id: req.plugin_id,
+                account_id: req.account_id,
+                cmdk_open: req.cmdk_open,
+                cmdk_query: req.cmdk_query,
+                plugins_open: req.plugins_open,
+                places_category: req.places_category,
+                resize,
+            });
+            Done::Later(
+                async move {
+                    match reply.await {
+                        Ok(Ok(st)) => Ok(json!({
+                            "supported": st.supported,
+                            "section": st.section,
+                            "cmdkOpen": st.cmdk_open,
+                            "overlay": st.overlay,
+                        })),
+                        Ok(Err(reason)) => Err(Fault::invalid_params(reason)),
+                        Err(_) => Err(Fault::internal("应用没有回应窗口导航请求")),
                     }
                 }
                 .boxed(),

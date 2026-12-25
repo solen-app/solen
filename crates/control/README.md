@@ -53,7 +53,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
-| `plugins.list` | | `{ plugins, sites }`（每项插件含 `protocol`、`uiEntries`［`{ key, op, label, label_i18n, requires_account }`］及只读非敏感 `accounts` 元数据列表：`{ accountId, name, handle, detail, detail_i18n, isDefault, state, loggedInAt }`） |
+| `plugins.list` | | `{ plugins, sites }`（每项插件含 `protocol`、`uiEntries`、`provides`［协议第 3 版契约声明或 `null`］及只读非敏感 `accounts` 元数据列表：`{ accountId, name, handle, detail, detail_i18n, isDefault, state, loggedInAt }`） |
 | `plugins.repos` | | `{ repos }`：已配置的插件仓库列表（默认仓库及第三方仓库） |
 | `plugins.addRepo` | `repository` | `{ repo, index }`：拉取校验索引后添加第三方 GitHub 插件仓库 |
 | `plugins.removeRepo` | `repository` | 移除第三方插件仓库（默认仓库不可移除） |
@@ -91,9 +91,25 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batchRules.save` | `id?`，`name`，`host?`，`mediaKind?`，`extension?`，`maxHeight?`，`webPreference?`，`audioOnly?`，`subfolder?`，`autoCategorize?`，`namingTemplate?` | `{ rule }`：新建或更新批量规则（`host` / `mediaKind` / `extension` 至少填一项） |
 | `batchRules.delete` | `id` | 删除指定批量规则 |
 | `diagnostics.export` | `path?`（输出 `.zip` 的绝对路径；省略时写入默认保存目录下的 `solen-diagnostics-<UTC时间戳>.zip`） | `{ path, bytes, entries, crashLogs, failedTasks }`：脱敏后的诊断包归档摘要（绝不包含插件会话数据、原始数据库、凭据或令牌） |
+| `workspace.capabilities` | | `{ hasVideo, hasPlaces, hasSearch, showSectionSwitcher }`：顶层功能区可见性汇总（0 个插件时全为 `false`） |
+| `paste.inspect` | `text`，`pluginId?` | 统一粘贴解析结果（`kind` 为 `"plain"` \| `"drm"` \| `"ambiguous"` \| `"direct-download"` \| `"download-batch"` \| `"open-container"` \| `"legacy-plugin"`；容器结果附带首层预览数据；下载项中的敏感鉴权头会剥离并附 `hasSensitiveHeaders` 标记） |
+| `places.sidebar` | | `{ pinned, accounts, recent }`：位置左栏三组状态（常用、按插件多账号分行展开的账户、7 天自动清理的最近打开） |
+| `places.pin` | `pluginId`，`accountId?`，`targetKind`（`"storage"` \| `"generic"`），`root?`，`pathOrTarget`，`title`，`subtitle?`，`iconKind?` | `{ place }`：新增或更新一条「常用」固定位置 |
+| `places.unpin` | `id` | 取消固定指定编号的「常用」位置 |
+| `places.recordRecent` | `pluginId`，`targetKind`，`root?`，`pathOrTarget`，`title`，`subtitle?`，`iconKind?` | `{ place }`：记录非账户「最近打开」（重复打开刷新时间戳，自动清理超过 7 天的条目） |
+| `places.pinRecent` | `id` | `{ place }`：将指定「最近打开」条目一键固定至「常用」 |
+| `places.storageRoots` | `pluginId`，`accountId?` | `{ roots }`：调用协议第 3 版 `storage.roots` |
+| `places.storageList` | `pluginId`，`accountId?`，`root`，`path`，`cursor?` | `{ entries, next }`：调用协议第 3 版 `storage.list` |
+| `places.storageResolve` | `pluginId`，`accountId?`，`root`，`path` | `{ url, headers, hasSensitiveHeaders }`：调用协议第 3 版 `storage.resolve`（已剥离敏感鉴权头，仅保留非敏感头与是否含敏感头标记） |
+| `places.genericList` | `pluginId`，`accountId?`，`target`，`tab?`，`filters?`，`sort?`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.list`（下载条目中的敏感鉴权头已剥离并附 `hasSensitiveHeaders`） |
+| `places.genericSearch` | `pluginId`，`accountId?`，`q`，`filters?`，`cursor?` | `{ page }`：调用协议第 3 版 `generic.search`（下载条目中的敏感鉴权头已剥离并附 `hasSensitiveHeaders`） |
+| `places.bulkPrepare` | `source`（`kind`: `"storage-folder"` \| `"generic-target"` \| `"generic-search"` 及对应定位参数） | `{ plan }`：阶段一游标统计结果（`planId`、`sourceTitle`、`fileCount`、`totalBytes`、`hasUnknownSizes`、`truncatedByLimit`），确认前不写任务库 |
+| `places.bulkConfirm` | `planId`，`folder?` | `{ planId, taskIds, enqueuedCount, cancelled }`：阶段二确认后按批保留子目录层级入队 |
+| `places.bulkCancel` | `planId` | `{ cancelled }`：取消统计中或待确认的整文件夹/筛选结果下载计划 |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 | `app.diskAccessGuide` | `action?`（`status` \| `open` \| `close` \| `recheck` \| `switch-to-login` \| `relaunch`），`taskId?`，`openSystemSettings?` | `{ supported, open, taskId, needsRelaunch, deniedReason, draggableAppPath, openedSystemSettings, windowNumber }` |
+| `app.navigate` | `section?`（`"download"` \| `"browse"` \| `"places"`），`pluginId?`，`accountId?`，`cmdkOpen?`，`cmdkQuery?`，`pluginsOpen?`，`placesCategory?`，`width?`，`height?` | `{ supported, section, cmdkOpen, overlay }`：查询或切换主窗口当前功能区（`"browse"` 与 `"places"` 等价，不传 `pluginId` 时停在「浏览」平铺总览页，传 `pluginId` 时直达单插件专属页）、`⌘K` 统一浮层、插件管理覆层与视口尺寸 |
 
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
 - `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、后台通知、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`systemNotifications`（是否开启后台系统原生通知，默认 `true`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）、`aria2Enabled`（是否开启本机 aria2 JSON-RPC 2.0 兼容层，默认 `false`）、`aria2Port`（兼容层监听端口，1024–65535，默认 `6800`；密钥仅存本机设置且不经 `settings.get` 透出）与 `streamPlayer`（边下边播播放器偏好：`"builtin"` 内置播放器［默认］或 `"external"` 本机外部播放器）。

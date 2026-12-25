@@ -143,6 +143,7 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
             }
         },
         TasksEvent::PluginsChanged
+        | TasksEvent::PluginBrowserCookiesApplied { .. }
         | TasksEvent::PluginReposChanged
         | TasksEvent::BrowserChanged
         | TasksEvent::BatchCreated { .. } => {}
@@ -548,6 +549,28 @@ pub fn show(
         updates.update(cx, |u, cx| u.set_window_visible(true, cx));
     }
     Some(opened)
+}
+
+/// 经控制协议 `app.navigate` 查询或切换当前主窗口界面（若主窗口已打开则就地刷新，不抢占系统前台焦点）。
+pub fn handle_navigate_control(
+    action: solen_control::WindowNavigateAction,
+    cx: &mut App,
+) -> Result<solen_control::WindowNavigateStatus, String> {
+    let (handle, shell) = match find(cx) {
+        Some(pair) => pair,
+        None => match show(None, cx) {
+            Some(Ok(pair)) => pair,
+            Some(Err(err)) => return Err(err.to_string()),
+            None => return Err("主窗口尚未初始化".to_owned()),
+        },
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.apply_control_navigation(action, window, cx)
+            })
+        })
+        .map_err(|err| err.to_string())?
 }
 
 /// 主窗口带到前面（关着时重新打开）并选中任务 `id`。

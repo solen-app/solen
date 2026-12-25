@@ -332,6 +332,25 @@ impl PluginsView {
                 .into_any_element(),
         );
 
+        if !inspection.ops.is_empty() || inspection.provides.is_some() {
+            items.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(widgets::caption(tr!(
+                        "接入与能力",
+                        "接入與能力",
+                        "Capabilities"
+                    )))
+                    .child(widgets::note(
+                        text::capabilities_summary(inspection.provides.as_ref(), &inspection.ops),
+                        false,
+                    ))
+                    .into_any_element(),
+            );
+        }
+
         // 权限清单
         let perms_block = if inspection.permissions.is_empty() {
             div()

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use hs_m3u8_core::Url;
 use solen_plugin::{
     AccountMeta, AccountReason, HostOverlap, HostPattern, Index, InstallProgress, Isolation, Op,
-    Permission, SettingDef, UiEntry, UiView,
+    Permission, ProvidesSpec, SettingDef, UiEntry, UiView,
 };
 
 use crate::{AccountWaitTarget, Error};
@@ -346,6 +346,16 @@ pub struct PluginInfo {
     /// 清单的名字；还没装上时为索引里的，索引里也没有时为编号
     pub name: String,
     pub name_i18n: solen_plugin::Translations,
+    /// 清单声明的可选短徽标（1–4 个 ASCII 字母数字，如 `TG`）
+    pub badge: Option<String>,
+    /// 插件是否声明了包内光栅图标（存在时可经受控哨兵 `icon://manifest` 安全加载）
+    pub has_icon: bool,
+    /// 当前是否持有纯内存浏览器站点 Cookie（来自浏览器扩展或本机浏览器读取）
+    pub has_browser_cookies: bool,
+    /// 当前纯内存浏览器站点 Cookie 的来源标签（如 `"extension"`、`"Chrome"`、`"Safari"`）
+    pub browser_cookie_source: Option<String>,
+    /// 经浏览器扩展同步时记录的授权站点标签（供设置页展示与按站点精准撤销）
+    pub browser_cookie_site: Option<String>,
     /// 清单里的作者；还没装上或未声明时为 None
     pub author: Option<String>,
     /// 清单里的一句说明；还没装上或未声明时为 None
@@ -375,6 +385,8 @@ pub struct PluginInfo {
     pub settings: Vec<SettingValue>,
     /// 清单 `ui.entries` 声明的附加浏览入口
     pub ui_entries: Vec<UiEntry>,
+    /// 协议第 3 版声明的 `provides` 契约能力（存在时上层据此隐藏旧插件管理浏览按钮）
+    pub provides: Option<ProvidesSpec>,
     /// 已登录的账号列表（只读非敏感元数据）
     pub accounts: Vec<PluginAccountInfo>,
     /// 渠道上的新版（只对仓库的插件，取到过索引时）
@@ -414,6 +426,7 @@ pub struct Inspection {
     pub source: PluginSource,
     pub commit: Option<String>,
     pub ops: Vec<Op>,
+    pub provides: Option<ProvidesSpec>,
     pub permissions: Vec<Permission>,
     /// 跟随的上游包：它的新版本不经仓库维护者审阅即上架
     pub follow: Option<String>,
