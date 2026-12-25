@@ -143,6 +143,7 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
             }
         },
         TasksEvent::PluginsChanged
+        | TasksEvent::PluginBrowserCookiesApplied { .. }
         | TasksEvent::PluginReposChanged
         | TasksEvent::BrowserChanged
         | TasksEvent::BatchCreated { .. } => {}

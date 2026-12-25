@@ -267,8 +267,10 @@ pub struct Runner {
     closing: CancellationToken,
     /// 插件已热换为新运行器：不再留存空闲子进程，允许在途任务自然收尾后退场。
     retired: AtomicBool,
-    /// 用户经内置浏览器登录采集的纯内存站点 Cookie（仅发给本插件协议 3 RPC，绝不落盘）。
+    /// 用户经浏览器扩展或本机浏览器读取的纯内存站点 Cookie（仅发给本插件协议 3 RPC，绝不落盘）。
     browser_cookies: Mutex<Vec<crate::Cookie>>,
+    /// 纯内存站点 Cookie 来源标签（如 `"extension"`、`"Chrome"`、`"Safari"`）。
+    browser_cookie_source: Mutex<Option<String>>,
 }
 
 impl Runner {
@@ -315,21 +317,39 @@ impl Runner {
             closing: CancellationToken::new(),
             retired: AtomicBool::new(false),
             browser_cookies: Mutex::new(Vec::new()),
+            browser_cookie_source: Mutex::new(None),
         }
     }
 
-    /// 写入用户经内置浏览器登录采集的纯内存站点 Cookie（替换旧值，空列表即清除）。
+    /// 写入纯内存站点 Cookie（替换旧值，空列表即清除）。
     pub fn set_browser_cookies(&self, cookies: Vec<crate::Cookie>) {
-        let mut guard = self
-            .browser_cookies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = cookies;
+        self.set_browser_cookies_with_source(cookies, None);
     }
 
-    /// 清除本插件持有的纯内存浏览器 Cookie。
+    /// 写入纯内存站点 Cookie 并记录来源标签（空列表时自动清空来源标签）。
+    pub fn set_browser_cookies_with_source(
+        &self,
+        cookies: Vec<crate::Cookie>,
+        source: Option<String>,
+    ) {
+        let empty = cookies.is_empty();
+        {
+            let mut guard = self
+                .browser_cookies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = cookies;
+        }
+        let mut src = self
+            .browser_cookie_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *src = if empty { None } else { source };
+    }
+
+    /// 清除本插件持有的纯内存浏览器 Cookie 与来源标签。
     pub fn clear_browser_cookies(&self) {
-        self.set_browser_cookies(Vec::new());
+        self.set_browser_cookies_with_source(Vec::new(), None);
     }
 
     /// 本插件当前是否持有纯内存浏览器 Cookie。
@@ -339,6 +359,14 @@ impl Runner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
+    }
+
+    /// 本插件当前纯内存浏览器 Cookie 的来源标签（无 Cookie 时恒为 `None`）。
+    pub fn browser_cookie_source(&self) -> Option<String> {
+        self.browser_cookie_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn browser_cookies_snapshot(&self) -> Vec<crate::Cookie> {

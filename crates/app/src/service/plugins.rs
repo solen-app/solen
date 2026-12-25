@@ -4037,6 +4037,10 @@ fn info(
             .runner
             .as_ref()
             .is_some_and(|runner| runner.has_browser_cookies()),
+        browser_cookie_source: entry
+            .runner
+            .as_ref()
+            .and_then(|runner| runner.browser_cookie_source()),
         author: manifest.and_then(|manifest| manifest.author.clone()),
         description: manifest.and_then(|manifest| manifest.description.clone()),
         description_i18n: manifest

@@ -264,8 +264,176 @@ impl Drop for ConfirmSlotGuard {
     }
 }
 
+pub(super) fn sanitize_browser_cookies(
+    cookies: Vec<solen_plugin::Cookie>,
+) -> Vec<solen_plugin::Cookie> {
+    cookies
+        .into_iter()
+        .filter(|c| {
+            !c.name.is_empty()
+                && c.name.len() <= 256
+                && c.value.len() <= 8192
+                && !c.name.chars().any(char::is_control)
+                && !c.value.chars().any(char::is_control)
+                && !c.domain.is_empty()
+                && c.domain.len() <= 256
+        })
+        .take(128)
+        .collect()
+}
+
+fn plugin_primary_web_url(hosts: &[solen_plugin::HostPattern]) -> Option<hs_m3u8_core::Url> {
+    let mut primary = None;
+    let mut fallback = None;
+    for pat in hosts {
+        let host = match pat {
+            solen_plugin::HostPattern::Exact(h) | solen_plugin::HostPattern::Subdomains(h) => {
+                h.as_str()
+            }
+        };
+        if !host.starts_with("api.") && primary.is_none() {
+            primary = Some(host);
+        } else if fallback.is_none() {
+            fallback = Some(host);
+        }
+    }
+    let chosen = primary.or(fallback)?;
+    hs_m3u8_core::Url::parse(&format!("https://{chosen}/")).ok()
+}
+
 impl Handle {
-    /// 写入用户经内置浏览器登录采集的纯内存站点 Cookie（仅对该插件有效，绝不写入数据库）。
+    /// 探测本机已安装且支持受控只读 Cookie 读取的浏览器资料列表。
+    pub fn list_local_browser_profiles(&self) -> Vec<crate::LocalBrowserProfile> {
+        crate::local_cookies::discover_local_browsers()
+    }
+
+    /// 经已连接的 Solen 浏览器扩展为指定插件静默同步对应网站的普通窗口登录态（纯内存，绝不落盘）。
+    pub fn request_plugin_extension_cookies(&self, plugin_id: &str) -> Result<String, Error> {
+        if !self.shared.has_site_cookie_extension() {
+            return Err(Error::InvalidInput(
+                "未连接支持站点登录授权的浏览器扩展（需 v0.8.0 及以上）".to_owned(),
+            ));
+        }
+        let Some(plugin) = self.plugins().into_iter().find(|p| p.id == plugin_id) else {
+            return Err(Error::InvalidInput(format!(
+                "插件 {plugin_id} 未启用或不存在"
+            )));
+        };
+        if plugin.hosts.is_empty() {
+            return Err(Error::InvalidInput(
+                "该插件未声明网站域名，无法从浏览器同步登录态".to_owned(),
+            ));
+        }
+        let url = plugin_primary_web_url(&plugin.hosts).ok_or_else(|| {
+            Error::InvalidInput("该插件声明的网站域名无效，无法同步浏览器登录态".to_owned())
+        })?;
+        let site = crate::browser::cookie_auth_site_label(&url)
+            .ok_or_else(|| Error::InvalidInput("仅支持为 HTTP(S) 网站获取登录信息".to_owned()))?;
+        let seq = self
+            .shared
+            .cookie_query_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let request_id = format!("solen-plugin-cookie-{seq}");
+        let query = crate::ExtensionCookieQuery {
+            request_id: request_id.clone(),
+            task_id: TaskId(0),
+            site: site.clone(),
+            url,
+            source_url: None,
+        };
+        {
+            let mut pending = lock(&self.shared.pending_cookie_queries);
+            pending.retain(|_, entry| {
+                !matches!(&entry.target, super::CookieQueryTarget::Plugin { plugin_id: existing, .. } if existing == plugin_id)
+            });
+            while pending.len() >= super::MAX_PENDING_COOKIE_QUERIES {
+                let Some(oldest_key) = pending.keys().next().cloned() else {
+                    break;
+                };
+                pending.remove(&oldest_key);
+            }
+            pending.insert(
+                request_id.clone(),
+                super::PendingCookieQuery {
+                    query,
+                    target: super::CookieQueryTarget::Plugin {
+                        plugin_id: plugin_id.to_owned(),
+                        hosts: plugin.hosts,
+                    },
+                    dispatched_at: None,
+                },
+            );
+        }
+        self.shared
+            .events
+            .send(super::Event::PluginExtensionCookieState {
+                plugin_id: plugin_id.to_owned(),
+                state: crate::ExtensionCookieState::Requested {
+                    request_id,
+                    site: site.clone(),
+                },
+            });
+        self.shared.events.send(super::Event::BrowserChanged);
+        Ok(site)
+    }
+
+    /// 由宿主进程受控只读读取指定本机浏览器的站点 Cookie（严格按插件声明的 `hosts` 过滤），注入该插件纯内存会话。
+    ///
+    /// 返回 `(来源展示名, 导入条数)`。全程保持插件自身沙箱隔离不被降级，绝不将 Cookie 写入应用数据库。
+    pub fn import_plugin_local_browser_cookies(
+        &self,
+        plugin_id: &str,
+        profile_id: &str,
+    ) -> JoinHandle<Result<(String, usize), Error>> {
+        let shared = self.shared.clone();
+        let plugin_id = plugin_id.to_owned();
+        let profile_id = profile_id.to_owned();
+        let plugin = self.plugins().into_iter().find(|p| p.id == plugin_id);
+        self.runtime().spawn(async move {
+            let Some(plugin) = plugin else {
+                return Err(Error::InvalidInput(format!(
+                    "插件 {plugin_id} 未启用或不存在"
+                )));
+            };
+            if plugin.hosts.is_empty() {
+                return Err(Error::InvalidInput(
+                    "该插件未声明网站域名，不支持从浏览器读取 Cookie".to_owned(),
+                ));
+            }
+            let hosts = plugin.hosts;
+            let (label, raw_cookies) = tokio::task::spawn_blocking(move || {
+                let profiles = crate::local_cookies::discover_local_browsers();
+                let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id) else {
+                    return Err(Error::InvalidInput(
+                        "未找到所选浏览器资料，请刷新列表后重试".to_owned(),
+                    ));
+                };
+                let label = profile.label.clone();
+                let cookies = crate::local_cookies::read_cookies_for_hosts(&profile, &hosts)?;
+                Ok::<_, Error>((label, cookies))
+            })
+            .await
+            .map_err(|err| Error::InvalidInput(format!("读取浏览器登录态任务中断：{err}")))??;
+
+            let clean = sanitize_browser_cookies(raw_cookies);
+            if clean.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "未在 {label} 中找到该网站的登录 Cookie，请先在浏览器中登录该网站后再试"
+                )));
+            }
+            let Some(runner) = shared.plugins.runner(&plugin_id) else {
+                return Err(Error::InvalidInput(format!(
+                    "插件 {plugin_id} 未启用或不存在"
+                )));
+            };
+            let count = clean.len();
+            runner.set_browser_cookies_with_source(clean, Some(label.clone()));
+            shared.plugin_changed(&plugin_id);
+            Ok((label, count))
+        })
+    }
+
+    /// 写入纯内存站点 Cookie（仅对该插件有效，绝不写入数据库）。
     pub fn set_plugin_browser_cookies(
         &self,
         plugin_id: &str,
@@ -276,22 +444,10 @@ impl Handle {
                 "插件 {plugin_id} 未启用或不存在"
             )));
         };
-        let clean: Vec<solen_plugin::Cookie> = cookies
-            .into_iter()
-            .filter(|c| {
-                !c.name.is_empty()
-                    && c.name.len() <= 256
-                    && c.value.len() <= 8192
-                    && !c.name.chars().any(char::is_control)
-                    && !c.value.chars().any(char::is_control)
-                    && !c.domain.is_empty()
-                    && c.domain.len() <= 256
-            })
-            .take(128)
-            .collect();
+        let clean = sanitize_browser_cookies(cookies);
         let count = clean.len();
         runner.set_browser_cookies(clean);
-        self.shared.plugins.bump();
+        self.shared.plugin_changed(plugin_id);
         Ok(count)
     }
 
@@ -299,7 +455,7 @@ impl Handle {
     pub fn clear_plugin_browser_cookies(&self, plugin_id: &str) {
         if let Some(runner) = self.shared.plugins.runner(plugin_id) {
             runner.clear_browser_cookies();
-            self.shared.plugins.bump();
+            self.shared.plugin_changed(plugin_id);
         }
     }
 

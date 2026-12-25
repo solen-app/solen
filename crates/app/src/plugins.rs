@@ -350,8 +350,10 @@ pub struct PluginInfo {
     pub badge: Option<String>,
     /// 插件是否声明了包内光栅图标（存在时可经受控哨兵 `icon://manifest` 安全加载）
     pub has_icon: bool,
-    /// 当前是否持有经内置浏览器登录同步的纯内存站点 Cookie
+    /// 当前是否持有纯内存浏览器站点 Cookie（来自浏览器扩展或本机浏览器读取）
     pub has_browser_cookies: bool,
+    /// 当前纯内存浏览器站点 Cookie 的来源标签（如 `"extension"`、`"Chrome"`、`"Safari"`）
+    pub browser_cookie_source: Option<String>,
     /// 清单里的作者；还没装上或未声明时为 None
     pub author: Option<String>,
     /// 清单里的一句说明；还没装上或未声明时为 None
