@@ -254,8 +254,12 @@ pub struct Paste {
 pub struct AppendSubtitlesParam {
     pub id: i64,
     pub subtitles: Vec<usize>,
-    #[serde(default)]
+    #[serde(default = "default_sidecar_srt")]
     pub delivery: SubtitleDeliveryParam,
+}
+
+fn default_sidecar_srt() -> SubtitleDeliveryParam {
+    SubtitleDeliveryParam::Srt
 }
 
 #[derive(Debug, Deserialize)]

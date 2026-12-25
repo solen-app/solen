@@ -1144,9 +1144,13 @@ fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
         draft.custom_name = Some(preset.custom_name);
     }
     if let (
-        Some((preset_out, preset_ao)),
+        Some((preset_out, preset_ao, preset_clip)),
         DraftKind::Hls {
-            output, audio_only, ..
+            output,
+            audio_only,
+            live,
+            clip,
+            ..
         },
     ) = (preset.hls_mode, &mut draft.kind)
     {
@@ -1159,6 +1163,9 @@ fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
             };
         } else if !*audio_only {
             *output = preset_out;
+        }
+        if !*live && clip.is_none() {
+            *clip = preset_clip;
         }
     }
     if let (Some((_, want_container)), DraftKind::Web(web)) = (preset.web_mode, &mut draft.kind)
@@ -2451,7 +2458,7 @@ impl Shared {
         if rule.is_none()
             && !settings.confirm_before_start
             && !multiple_audio(&probe)
-            && let Some((preset_output, preset_audio_only)) =
+            && let Some((preset_output, preset_audio_only, preset_clip)) =
                 self.redownload_preset(task.id).and_then(|p| p.hls_mode)
         {
             let several = probe
@@ -2488,7 +2495,7 @@ impl Shared {
                         output: out_kind,
                         subtitles: crate::SubtitleDelivery::default(),
                         audio_only: preset_audio_only,
-                        clip: None,
+                        clip: if probe.live { None } else { preset_clip },
                     },
                     folder,
                     origin.as_ref(),

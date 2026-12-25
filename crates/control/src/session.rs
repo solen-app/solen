@@ -369,6 +369,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                     delivery: delivery.into(),
                 },
             );
+            let lang = effective_language(handle);
             Done::Later(Box::pin(async move {
                 let outcome = task
                     .await
@@ -377,7 +378,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                     "subtitleFiles": outcome.subtitle_files,
                     "cues": outcome.cues,
                     "discardedCues": outcome.discarded_cues,
-                    "task": wire::task(&outcome.task),
+                    "task": wire::task(&outcome.task, lang),
                 }))
             }))
         }
@@ -439,8 +440,9 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             Done::Now(json!({}))
         }
         Call::SetTaskSchedule(call::SetTaskSchedule { id, start_at }) => {
+            let lang = effective_language(handle);
             let task = handle.set_task_schedule(TaskId(id), start_at)?;
-            Done::Now(json!({ "task": wire::task(&task) }))
+            Done::Now(json!({ "task": wire::task(&task, lang) }))
         }
         Call::ScheduleStatus => {
             let effective = handle.effective_limits()?;
@@ -471,17 +473,21 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 wire::torrent_files(&files)
             })
         }
-        Call::SetTorrentFiles(call::SetTorrentFiles { id, wanted }) => later(
-            handle.set_torrent_files(TaskId(id), wanted),
-            move |task| json!({ "task": wire::task(&task) }),
-        ),
+        Call::SetTorrentFiles(call::SetTorrentFiles { id, wanted }) => {
+            let lang = effective_language(handle);
+            later(
+                handle.set_torrent_files(TaskId(id), wanted),
+                move |task| json!({ "task": wire::task(&task, lang) }),
+            )
+        }
         Call::SetTorrentOptions(call::SetTorrentOptions {
             id,
             sequential,
             prioritize_first_last,
         }) => {
+            let lang = effective_language(handle);
             let task = handle.set_torrent_options(TaskId(id), sequential, prioritize_first_last)?;
-            Done::Now(json!({ "task": wire::task(&task) }))
+            Done::Now(json!({ "task": wire::task(&task, lang) }))
         }
         Call::StreamUrl(call::StreamUrl { id, file_index }) => {
             let target = handle.stream_url(TaskId(id), file_index)?;

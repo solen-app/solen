@@ -114,6 +114,23 @@ pub enum FailureDetail {
     UnsupportedHls {
         detail: String,
     },
+    UnsupportedInitChangesWithinGroup {
+        track: usize,
+        discontinuity: u64,
+    },
+    UnsupportedDiscontinuityMismatch {
+        track: usize,
+    },
+    UnsupportedNoMergeableGroup {
+        url: String,
+    },
+    UnsupportedFmp4BaseDataOffset {
+        url: String,
+        at: u64,
+    },
+    UnsupportedTsInit {
+        url: String,
+    },
     UnsupportedOther {
         detail: String,
     },
@@ -209,30 +226,31 @@ pub enum FailureDetail {
 
 impl HttpFailureDetail {
     pub(crate) fn from_core(kind: &HttpErrorKind) -> Self {
+        let redact = crate::redact::redact_text;
         match kind {
             HttpErrorKind::Status(code) => Self::Status { code: *code },
             HttpErrorKind::RangeIgnored(code) => Self::RangeIgnored { code: *code },
             HttpErrorKind::RangeMismatch(range) => Self::RangeMismatch {
-                content_range: range.clone(),
+                content_range: range.as_deref().map(redact),
             },
             HttpErrorKind::Timeout => Self::Timeout,
             HttpErrorKind::Certificate(detail) => Self::Certificate {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
             HttpErrorKind::Redirect(detail) => Self::Redirect {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
             HttpErrorKind::Connect(detail) => Self::Connect {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
             HttpErrorKind::Proxy(detail) => Self::Proxy {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
             HttpErrorKind::InvalidRequest(detail) => Self::InvalidRequest {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
             HttpErrorKind::Transport(detail) => Self::Transport {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
         }
     }
@@ -294,6 +312,7 @@ impl HttpFailureDetail {
 
 impl FailureDetail {
     pub(crate) fn from_core(error: &CoreError) -> Self {
+        let redact = crate::redact::redact_text;
         match error {
             CoreError::Http { url, kind, .. } => Self::Http {
                 url: bare_url(url),
@@ -320,16 +339,16 @@ impl FailureDetail {
             },
             CoreError::Playlist { url, cause } => Self::Playlist {
                 url: bare_url(url),
-                detail: cause.to_string(),
+                detail: redact(&cause.to_string()),
             },
             CoreError::Mpd { url, line, what } => Self::Mpd {
                 url: bare_url(url),
                 line: *line,
-                detail: what.clone(),
+                detail: redact(what),
             },
             CoreError::NotMediaPlaylist { url } => Self::NotMediaPlaylist { url: bare_url(url) },
             CoreError::Select(err) => Self::Select {
-                detail: err.to_string(),
+                detail: redact(&err.to_string()),
             },
             CoreError::LiveNotEnabled => Self::LiveNotEnabled,
             CoreError::ClipBeyondEnd { duration } => Self::ClipBeyondEnd {
@@ -385,26 +404,26 @@ impl FailureDetail {
             }
             CoreError::Io { path, cause, .. } => Self::Io {
                 path: path.display().to_string(),
-                detail: cause.to_string(),
+                detail: redact(&cause.to_string()),
             },
             CoreError::VolumeUnavailable { root, cause } => Self::VolumeUnavailable {
                 root: root.display().to_string(),
-                detail: cause.to_string(),
+                detail: redact(&cause.to_string()),
             },
             CoreError::SystemProxy(detail) => Self::SystemProxy {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
             CoreError::HttpClientInit(detail) => Self::HttpClientInit {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
             CoreError::Remux(err) => Self::Remux {
-                detail: err.to_string(),
+                detail: redact(&err.to_string()),
             },
             CoreError::InvalidInput(detail) => Self::InvalidInput {
-                detail: detail.clone(),
+                detail: redact(detail),
             },
             CoreError::Hook { cause, .. } => Self::Raw {
-                text: cause.to_string(),
+                text: redact(&cause.to_string()),
             },
             CoreError::Cancelled => Self::Cancelled,
         }
@@ -458,9 +477,24 @@ impl FailureDetail {
                     HlsUnsupported::BandwidthUnknown => "bandwidth-unknown".to_owned(),
                 },
             },
-            other => Self::UnsupportedOther {
-                detail: other.to_string(),
+            Unsupported::InitChangesWithinGroup {
+                track,
+                discontinuity,
+            } => Self::UnsupportedInitChangesWithinGroup {
+                track: *track,
+                discontinuity: *discontinuity,
             },
+            Unsupported::DiscontinuityMismatch { track, .. } => {
+                Self::UnsupportedDiscontinuityMismatch { track: *track }
+            }
+            Unsupported::NoMergeableGroup(url) => {
+                Self::UnsupportedNoMergeableGroup { url: bare_url(url) }
+            }
+            Unsupported::Fmp4BaseDataOffset { url, at } => Self::UnsupportedFmp4BaseDataOffset {
+                url: bare_url(url),
+                at: *at,
+            },
+            Unsupported::TsInit(url) => Self::UnsupportedTsInit { url: bare_url(url) },
         }
     }
 
@@ -663,10 +697,58 @@ impl FailureDetail {
                     format!("Local HLS output does not support this stream layout ({detail})")
                 }
             },
+            Self::UnsupportedInitChangesWithinGroup {
+                track,
+                discontinuity,
+            } => match lang {
+                Language::Hans => format!(
+                    "同一不连续段内初始化段发生变化（第 {} 条轨，不连续段 {discontinuity}）",
+                    track + 1
+                ),
+                Language::Hant => format!(
+                    "同一不連續段內初始化段發生變化（第 {} 條軌，不連續段 {discontinuity}）",
+                    track + 1
+                ),
+                Language::English => format!(
+                    "Initialization segment changed within discontinuity {discontinuity} on track {}",
+                    track + 1
+                ),
+            },
+            Self::UnsupportedDiscontinuityMismatch { track } => match lang {
+                Language::Hans => format!("第 {} 条轨的不连续段序列与主轨不一致", track + 1),
+                Language::Hant => format!("第 {} 條軌的不連續段序列與主軌不一致", track + 1),
+                Language::English => format!(
+                    "Discontinuity sequence on track {} does not match the primary track",
+                    track + 1
+                ),
+            },
+            Self::UnsupportedNoMergeableGroup { url } => match lang {
+                Language::Hans => format!("播放列表 {url} 缺少可合并的有效分片组"),
+                Language::Hant => format!("播放清單 {url} 缺少可合併的有效分片組"),
+                Language::English => {
+                    format!("Playlist {url} has no discontinuity group with mergeable segments")
+                }
+            },
+            Self::UnsupportedFmp4BaseDataOffset { url, at } => match lang {
+                Language::Hans => format!("{url} 第 {at} 字节处的 fMP4 分片使用了绝对偏移"),
+                Language::Hant => format!("{url} 第 {at} 位元組處的 fMP4 分片使用了絕對偏移"),
+                Language::English => format!(
+                    "fMP4 fragment at byte {at} in {url} uses unsupported absolute base_data_offset"
+                ),
+            },
+            Self::UnsupportedTsInit { url } => match lang {
+                Language::Hans => format!("初始化段 {url} 为 MPEG-TS，仅支持 fMP4 初始化段"),
+                Language::Hant => format!("初始化段 {url} 為 MPEG-TS，僅支援 fMP4 初始化段"),
+                Language::English => {
+                    format!("Initialization segment {url} is MPEG-TS; only fMP4 init is supported")
+                }
+            },
             Self::UnsupportedOther { detail } => match lang {
                 Language::Hans => format!("来源使用了暂不支持的特性：{detail}"),
                 Language::Hant => format!("來源使用了暫不支援的特性：{detail}"),
-                Language::English => format!("Unsupported source feature: {detail}"),
+                Language::English => {
+                    english_with_ascii_detail("Unsupported source feature", detail)
+                }
             },
             Self::ResponseTooLarge { url, limit } => match lang {
                 Language::Hans => format!("{url} 的响应体积超过上限（{limit} 字节）"),
@@ -854,22 +936,24 @@ impl FailureDetail {
             Self::SystemProxy { detail } => match lang {
                 Language::Hans => format!("系统代理不可用：{detail}"),
                 Language::Hant => format!("系統代理無法使用：{detail}"),
-                Language::English => format!("System proxy unavailable: {detail}"),
+                Language::English => english_with_ascii_detail("System proxy unavailable", detail),
             },
             Self::HttpClientInit { detail } => match lang {
                 Language::Hans => format!("无法初始化 HTTP 客户端：{detail}"),
                 Language::Hant => format!("無法初始化 HTTP 用戶端：{detail}"),
-                Language::English => format!("Failed to initialize HTTP client: {detail}"),
+                Language::English => {
+                    english_with_ascii_detail("Failed to initialize HTTP client", detail)
+                }
             },
             Self::Remux { detail } => match lang {
                 Language::Hans => format!("封装合并失败：{detail}"),
                 Language::Hant => format!("封裝合併失敗：{detail}"),
-                Language::English => format!("Remux failed: {detail}"),
+                Language::English => english_with_ascii_detail("Remux failed", detail),
             },
             Self::InvalidInput { detail } => match lang {
                 Language::Hans => format!("参数不合要求：{detail}"),
                 Language::Hant => format!("參數不符要求：{detail}"),
-                Language::English => format!("Invalid parameters: {detail}"),
+                Language::English => english_with_ascii_detail("Invalid parameters", detail),
             },
             Self::Cancelled => match lang {
                 Language::Hans => "任务已取消".to_owned(),
@@ -883,6 +967,19 @@ impl FailureDetail {
             } => explain_connection(*kind, *direct, detail, lang),
             Self::Raw { text } => text.clone(),
         }
+    }
+}
+
+fn english_with_ascii_detail(prefix: &str, detail: &str) -> String {
+    let trimmed = detail.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        })
+    {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}: {trimmed}")
     }
 }
 

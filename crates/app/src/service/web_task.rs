@@ -1224,15 +1224,23 @@ impl Shared {
             crate::batch::http_origin_key(&media_url)
                 == crate::batch::http_origin_key(&manifest_url)
         });
+        let can_fallback_plugin = format.download == solen_plugin::DownloadBy::Plugin;
+        let part_dir = ctx.work_dir.join(format!("{}.hsdl", lane.role));
+        let work_file = lane.file(ctx.work_dir);
+
         let mut source = Source::new(manifest_url);
         source.http.headers = format
             .headers
             .iter()
             .filter(|(name, _)| {
-                if name.eq_ignore_ascii_case("cookie") {
+                // 剥离 hs-m3u8-core 禁止的逐跳/编码协商头（防止插件默认 Accept-Encoding 等触发 InvalidInput）
+                if is_forbidden_core_header(name) {
                     return false;
                 }
-                if name.eq_ignore_ascii_case("authorization") && !same_origin {
+                if name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("cookie2") {
+                    return false;
+                }
+                if !same_origin && crate::browser::is_sensitive_header_name(name) {
                     return false;
                 }
                 true
@@ -1259,20 +1267,34 @@ impl Shared {
         };
         let master = match listed {
             Ok(Some(master)) => master,
-            Ok(None) => return Err(DashFallback::ToPlugin),
-            Err(error) if dash_should_fallback_to_plugin(&error) => {
+            Ok(None) => {
+                if can_fallback_plugin {
+                    cleanup_dash_fallback(&part_dir, &work_file).await;
+                }
+                return Err(DashFallback::ToPlugin);
+            }
+            Err(error)
+                if dash_should_fallback_to_plugin(&error)
+                    || (can_fallback_plugin
+                        && (matches!(error, hs_m3u8_core::Error::InvalidInput(_))
+                            || is_dash_auth_denied(&error))) =>
+            {
+                if can_fallback_plugin {
+                    cleanup_dash_fallback(&part_dir, &work_file).await;
+                }
                 return Err(DashFallback::ToPlugin);
             }
             Err(error) => return Err(DashFallback::Stop(Stop::core(&error))),
         };
 
         let Some((preference, audio_only)) = dash_track_preference(&master, lane, format) else {
+            if can_fallback_plugin {
+                cleanup_dash_fallback(&part_dir, &work_file).await;
+            }
             return Err(DashFallback::ToPlugin);
         };
         source.preference = preference;
 
-        let work_file = lane.file(ctx.work_dir);
-        let part_dir = ctx.work_dir.join(format!("{}.hsdl", lane.role));
         let mut output = OutputOptions::new(Target::File(MergedFile {
             path: work_file.clone(),
             container: ctx.spec.container.mux(),
@@ -1288,9 +1310,25 @@ impl Shared {
                 let bytes = size_of(&work_file).await.map_err(DashFallback::Stop)?;
                 Ok((work_file, bytes, net_read))
             }
-            Err(error) if dash_should_fallback_to_plugin(&error) => {
-                let _ = remove_work_dir(&part_dir).await;
-                let _ = tokio::fs::remove_file(&work_file).await;
+            Err(error)
+                if !can_fallback_plugin
+                    && matches!(
+                        error,
+                        hs_m3u8_core::Error::Unsupported(hs_m3u8_core::Unsupported::Merge(_))
+                    ) =>
+            {
+                // Auto 路线遇容器不支持（如 MP4 不收该编码）须保留已下分片并按 web 归类为 Mp4Unsupported，支持零重下改存 MKV
+                Err(DashFallback::Stop(Stop::core(&error)))
+            }
+            Err(error)
+                if dash_should_fallback_to_plugin(&error)
+                    || (can_fallback_plugin
+                        && (matches!(error, hs_m3u8_core::Error::InvalidInput(_))
+                            || (!same_origin && is_dash_auth_denied(&error)))) =>
+            {
+                if can_fallback_plugin {
+                    cleanup_dash_fallback(&part_dir, &work_file).await;
+                }
                 Err(DashFallback::ToPlugin)
             }
             Err(error) => {
@@ -2028,6 +2066,38 @@ impl Reporter {
 enum DashFallback {
     ToPlugin,
     Stop(Stop),
+}
+
+async fn cleanup_dash_fallback(part_dir: &Path, work_file: &Path) {
+    let _ = remove_work_dir(part_dir).await;
+    let _ = tokio::fs::remove_file(work_file).await;
+}
+
+/// `hs-m3u8-core` 禁止调用方传入的逐跳/编码协商头（由核心自行管理）。
+fn is_forbidden_core_header(name: &str) -> bool {
+    [
+        "accept-encoding",
+        "host",
+        "content-length",
+        "connection",
+        "transfer-encoding",
+        "range",
+    ]
+    .iter()
+    .any(|bad| name.eq_ignore_ascii_case(bad))
+}
+
+fn is_dash_auth_denied(error: &hs_m3u8_core::Error) -> bool {
+    match error {
+        hs_m3u8_core::Error::Http {
+            kind: hs_m3u8_core::HttpErrorKind::Status(401 | 403),
+            ..
+        } => true,
+        hs_m3u8_core::Error::Segment { cause, .. } | hs_m3u8_core::Error::Key { cause, .. } => {
+            is_dash_auth_denied(cause)
+        }
+        _ => false,
+    }
 }
 
 /// 当 MPD 存在 DRM、缺分段索引、使用不受支持的 DASH 特性、选轨未命中或目标封装不兼容时，安全回退原插件下载链路。

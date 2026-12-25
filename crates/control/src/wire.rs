@@ -24,7 +24,7 @@ fn millis(duration: Duration) -> u64 {
 
 /// `tasks.list` 与 `tasks.get` 给的任务：[`task`] 的内容加上准备的进展或可选项、换源状态与此刻能做的。
 pub fn snapshot(snapshot: &Snapshot, lang: solen_app::Language) -> Value {
-    let mut value = task(&snapshot.task);
+    let mut value = task(&snapshot.task, lang);
     value["stage"] = snapshot.stage.as_ref().map_or(Value::Null, stage);
     value["actions"] = snapshot
         .plan
@@ -107,7 +107,7 @@ fn action_code(action: Action) -> Option<&'static str> {
     }
 }
 
-pub fn task(task: &Task) -> Value {
+pub fn task(task: &Task, lang: solen_app::Language) -> Value {
     let kind = match &task.spec.kind {
         Kind::Pending(_) => "pending",
         Kind::Hls(_) => "hls",
@@ -125,7 +125,7 @@ pub fn task(task: &Task) -> Value {
         "sourcePage": task.spec.openable_source_page().map(|url| url.as_str()),
         "sourceBrowser": task.spec.source_browser.map(solen_app::BrowserKind::code),
         "expired": solen_app::is_expired_download(task),
-        "status": status(&task.status),
+        "status": status(&task.status, lang),
         "outputs": task.spec.outputs(),
         "createdAt": task.created_at,
         "finishedAt": task.finished_at,
@@ -168,7 +168,7 @@ pub fn task(task: &Task) -> Value {
     })
 }
 
-fn status(status: &Status) -> Value {
+fn status(status: &Status, lang: solen_app::Language) -> Value {
     match status {
         Status::Preparing => json!({ "kind": "preparing" }),
         Status::Waiting(ask) => json!({ "kind": "waiting", "for": ask.code() }),
@@ -185,7 +185,7 @@ fn status(status: &Status) -> Value {
                 _ => json!({}),
             },
             "retryHelps": failure.kind.retry_helps(),
-            "text": failure.message,
+            "text": failure.text(lang),
         }),
         Status::Done => json!({ "kind": "done" }),
         Status::DiscardUnfinished => json!({ "kind": "discard-unfinished" }),
@@ -786,12 +786,12 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         Event::Added { task } => plain(
             Some(task.id),
             "task.added",
-            json!({ "task": self::task(task) }),
+            json!({ "task": self::task(task, lang) }),
         ),
         Event::Changed { task } => plain(
             Some(task.id),
             "task.changed",
-            json!({ "task": self::task(task) }),
+            json!({ "task": self::task(task, lang) }),
         ),
         Event::Stage { id, stage } => plain(
             Some(*id),
@@ -850,14 +850,12 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             "task.ended",
             json!({
                 "id": id.0,
-                "status": self::status(status),
+                "status": self::status(status, lang),
                 "leftovers": leftovers.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "unsaved": unsaved,
             }),
         ),
-        Event::MediaWarning { id, warning } => {
-            note(Some(*id), warning.text(solen_app::Language::Hans))
-        }
+        Event::MediaWarning { id, warning } => note(Some(*id), warning.text(lang)),
         Event::TotalUnsaved { id, error } => {
             note(Some(*id), format!("任务的分片数未能保存：{error}"))
         }

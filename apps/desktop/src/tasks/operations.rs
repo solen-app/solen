@@ -799,7 +799,7 @@ impl Tasks {
             };
             let has_sidecars = sidecars
                 .iter()
-                .any(|p| std::fs::symlink_metadata(p).is_ok());
+                .any(|p| std::fs::symlink_metadata(p).is_ok_and(|meta| !meta.file_type().is_dir()));
             (
                 check_paths(&paths, playable, located, expected.as_deref(), size),
                 has_sidecars,

@@ -1120,6 +1120,7 @@ pub(crate) async fn verify_hls_workdir_segments(
     work_dir: &Path,
     source: &Source,
     audio_only: bool,
+    clip: Option<crate::ClipRange>,
     verify_target: HlsVerifyTarget,
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
@@ -1221,6 +1222,7 @@ pub(crate) async fn verify_hls_workdir_segments(
     out_opts.overwrite = true;
     let mut req = JobRequest::new(source.clone(), out_opts);
     req.audio_only = audio_only;
+    req.clip = clip.map(Into::into);
 
     let job = engine.start(req)?;
     let control = job.control();

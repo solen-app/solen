@@ -58,7 +58,7 @@ pub struct AppendSubtitlesOutcome {
     pub task: Box<Task>,
 }
 
-/// 仅对原清单同源主机提供只读内存 Cookie，避免在本地清单模式下的请求头中携带 Cookie 触发校验或跨源泄漏。
+/// 仅对任务原始清单同源主机提供只读内存 Cookie（严格匹配 scheme，不向重定向第三方或明文降级连接发送）。
 struct ScopedCookies {
     host: String,
     secure: bool,
@@ -71,7 +71,7 @@ impl CookieStore for ScopedCookies {
         if !host.eq_ignore_ascii_case(&self.host) {
             return None;
         }
-        if self.secure && url.scheme() != "https" && !is_loopback_host(host) {
+        if self.secure && url.scheme() != "https" {
             return None;
         }
         CookieHeader::new(&self.header).ok()
@@ -80,11 +80,15 @@ impl CookieStore for ScopedCookies {
     fn set_cookies(&self, _url: &Url, _headers: &[&str]) {}
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host == "[::1]"
+struct AppendSubtitlesGuard {
+    id: TaskId,
+    shared: Arc<Shared>,
+}
+
+impl Drop for AppendSubtitlesGuard {
+    fn drop(&mut self) {
+        lock(&self.shared.appending_subtitles).remove(&self.id);
+    }
 }
 
 impl Shared {
@@ -109,7 +113,8 @@ impl Shared {
             ));
         }
 
-        let (task, proxy, headers) = {
+        let (_guard, task, proxy, headers) = {
+            let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
             }
@@ -119,11 +124,18 @@ impl Shared {
             if lock(&self.discarding).contains(&id) {
                 return Err(Error::Discarding(id));
             }
-            let task = self.task(id)?;
-            let settings = self.settings()?;
+            if !lock(&self.appending_subtitles).insert(id) {
+                return Err(Error::Running(id));
+            }
+            let guard = AppendSubtitlesGuard {
+                id,
+                shared: Arc::clone(self),
+            };
+            let task = self.task_in(&mut store, id)?;
+            let settings = store::settings(&store.transaction()?)?;
             let proxy = task.proxy.effective(settings.proxy);
             let headers = self.effective_headers(id, &task.spec.url, &task.spec.headers);
-            (task, proxy, headers)
+            (guard, task, proxy, headers)
         };
 
         if task.status != Status::Done {
@@ -217,21 +229,44 @@ impl Shared {
 
         let local_master_url = Url::from_file_path(&local_master)
             .map_err(|()| Error::InvalidInput("无法构造本地占位清单地址".to_owned()))?;
+        // 解析本地占位清单并以显式 `Renditions::These` 点名全部所选字幕，确保不支持格式明确报错而非静默跳过
+        let local_probe_source = Source::new(local_master_url.clone());
+        let Some(local_master_info) = self
+            .engine
+            .list_tracks_local(&local_probe_source, None)
+            .await?
+        else {
+            return Err(Error::InvalidInput("本地占位清单格式无效".to_owned()));
+        };
+        if local_master_info.subtitles.len() != selected_subs.len() {
+            return Err(Error::InvalidInput(
+                "本地占位清单中的字幕轨数量与所选不一致".to_owned(),
+            ));
+        }
+        let explicit_subs = Renditions::These(
+            local_master_info
+                .subtitles
+                .iter()
+                .map(hs_m3u8_core::SubtitleInfo::choice)
+                .collect(),
+        );
+
         let mut sub_source = Source::new(local_master_url);
         sub_source.preference = Preference {
             variant: VariantChoice::Best,
             audio: Renditions::Default,
-            subtitles: Renditions::All,
+            subtitles: explicit_subs,
         };
         sub_source.http.proxy = proxy;
         let (safe_headers, cookie_header) = split_headers_for_local_manifest(&headers);
         sub_source.http.headers = safe_headers;
+        // Cookie 严格绑定任务原始清单源（绝不绑定重定向后的第三方主机或明文降级协议）
         if let Some(cookie) = cookie_header
-            && let Some(host) = fetched.url.host_str()
+            && let Some(host) = task.spec.url.host_str()
         {
             sub_source.http.cookies = Some(Arc::new(ScopedCookies {
                 host: host.to_owned(),
-                secure: fetched.url.scheme() == "https",
+                secure: task.spec.url.scheme() == "https",
                 header: cookie,
             }));
         }
@@ -258,16 +293,23 @@ impl Shared {
                 "未能从所选字幕轨生成有效字幕内容".to_owned(),
             ));
         }
+        if output.subtitle_files.len() != selected_subs.len() {
+            return Err(Error::InvalidInput(format!(
+                "所选 {} 条字幕仅成功生成 {} 条，请检查是否存在不支持或为空的字幕轨",
+                selected_subs.len(),
+                output.subtitle_files.len()
+            )));
+        }
 
-        // 5. 原子落盘外挂 .srt 至成品同目录，绝不覆盖原视频或已有文件
+        // 5. 原子排他落盘外挂 .srt 至成品同目录，绝不覆盖原视频或任何已有文件
         let final_files = install_sidecar_subtitles(&primary_video, &output.subtitle_files)?;
         let total_cues: usize = output.subtitle_files.iter().map(|f| f.cues).sum();
         let total_discarded: u64 = output.subtitle_files.iter().map(|f| f.discarded_cues).sum();
 
-        // 6. 原子更新任务 MediaSummary 并广播 Event::Changed
+        // 6. 原子更新任务 MediaSummary 并广播 Event::Changed；写库失败时回滚清理本次新落盘文件
         let updated = {
             let mut store = lock(&self.store);
-            self.write_in(&mut store, |tx| {
+            let write_res = self.write_in(&mut store, |tx| {
                 let current = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
                 if current.status != Status::Done {
                     return Err(Error::NotFinished(id));
@@ -307,7 +349,16 @@ impl Shared {
                 }
                 store::update_media_summary(tx, id, &media, None)?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
-            })?
+            });
+            match write_res {
+                Ok(task) => task,
+                Err(error) => {
+                    for path in &final_files {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(error);
+                }
+            }
         };
         self.events.send(Event::Changed {
             task: Box::new(updated.clone()),
@@ -361,15 +412,20 @@ fn placeholder_duration_secs(
     clip: Option<crate::ClipRange>,
 ) -> u64 {
     let finished_secs = finished_duration.map_or(0, |d| d.as_secs().saturating_add(2));
-    let clip_end_secs = clip.map_or(0, |c| {
-        let base = c
-            .end
-            .unwrap_or(c.start.saturating_add(Duration::from_secs(10)));
-        base.as_secs().saturating_add(2)
-    });
-    finished_secs
-        .max(clip_end_secs)
-        .clamp(4, MAX_PLACEHOLDER_SECONDS)
+    let needed = match clip {
+        Some(c) => {
+            let from_end = c.end.map_or(0, |e| e.as_secs().saturating_add(2));
+            // 开放结尾裁切（start..None）时，成品时长是从 start 往后算的，占位总长必须覆盖 start + finished_duration
+            let from_start_plus_finished = c
+                .start
+                .as_secs()
+                .saturating_add(finished_secs.max(10))
+                .saturating_add(2);
+            from_end.max(from_start_plus_finished)
+        }
+        None => finished_secs,
+    };
+    needed.clamp(4, MAX_PLACEHOLDER_SECONDS)
 }
 
 fn split_headers_for_local_manifest(
@@ -593,42 +649,65 @@ fn install_sidecar_subtitles(
         // stub.<lang>[.forced].srt -> 替换为 <video_stem>.<lang>[.forced].srt
         let suffix = src_name.strip_prefix("stub").unwrap_or(".und.srt");
         let base_target = format!("{video_stem}{suffix}");
-        let target_path = pick_free_subtitle_path(dir, &base_target, &mut used_names)?;
-
-        let tmp_name = format!(
-            ".{}.solen-sub-tmp",
-            target_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("sub.srt")
-        );
-        let tmp_path = dir.join(tmp_name);
         let bytes = std::fs::read(&sub.path).map_err(|cause| Error::Io {
             action: crate::IoAction::Read,
             path: sub.path.clone(),
             cause,
         })?;
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&tmp_path, &target_path)?;
-            Ok(())
-        })();
-        if let Err(cause) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
+
+        // 使用带随机后缀的 NamedTempFile + persist_noclobber，彻底避免固定临时名碰撞及 POSIX rename 静默覆盖 TOCTOU
+        let mut persisted: Option<PathBuf> = None;
+        let mut last_err: Option<(PathBuf, std::io::Error)> = None;
+        for _attempt in 0..32 {
+            let target_path = pick_free_subtitle_path(dir, &base_target, &mut used_names)?;
+            let mut tmp = match tempfile::Builder::new()
+                .prefix(".solen-sub-")
+                .suffix(".tmp")
+                .tempfile_in(dir)
+            {
+                Ok(f) => f,
+                Err(cause) => {
+                    last_err = Some((target_path, cause));
+                    break;
+                }
+            };
+            if let Err(cause) = tmp
+                .as_file_mut()
+                .write_all(&bytes)
+                .and_then(|()| tmp.as_file().sync_all())
+            {
+                last_err = Some((target_path, cause));
+                break;
+            }
+            match tmp.persist_noclobber(&target_path) {
+                Ok(_) => {
+                    persisted = Some(target_path);
+                    break;
+                }
+                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
+                Err(err) => {
+                    last_err = Some((target_path, err.error));
+                    break;
+                }
+            }
+        }
+        let Some(target_path) = persisted else {
             for done in installed {
                 let _ = std::fs::remove_file(done);
             }
-            return Err(Error::Io {
-                action: crate::IoAction::Create,
-                path: target_path,
-                cause,
-            });
-        }
+            if let Some((path, cause)) = last_err {
+                return Err(Error::Io {
+                    action: crate::IoAction::Create,
+                    path,
+                    cause,
+                });
+            }
+            return Err(Error::InvalidInput(
+                "无法为外挂字幕排他分配空闲文件名".to_owned(),
+            ));
+        };
         installed.push(target_path);
     }
     Ok(installed)

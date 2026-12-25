@@ -127,10 +127,10 @@ pub use schedule::{
 pub use service::{
     AddOptions, Answer, AppendSubtitles, AppendSubtitlesOutcome, BrowserVideo, CloudPhase,
     CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events, GitHub, Handle,
-    MediaStreamKind, MediaWarning, MismatchItem, Offer, OutputEntries, OutputPreview, PikPakLogin,
-    PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot,
-    Stage, Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload,
-    WebProgress,
+    MediaStreamKind, MediaStreamOrigin, MediaWarning, MismatchItem, Offer, OutputEntries,
+    OutputPreview, PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved,
+    Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
+    UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme, UpdateMode,

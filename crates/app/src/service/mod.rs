@@ -233,12 +233,38 @@ impl MediaStreamKind {
     }
 }
 
+/// 媒体流来源位置（供结构化三语告警使用，避免暴露 Rust Debug 格式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaStreamOrigin {
+    Track { group: usize, track: usize },
+    Input(usize),
+}
+
+impl MediaStreamOrigin {
+    pub fn label(self, lang: crate::Language) -> String {
+        match (self, lang) {
+            (Self::Track { group, track }, crate::Language::Hans) => {
+                format!("第 {} 组第 {} 条轨", group + 1, track + 1)
+            }
+            (Self::Track { group, track }, crate::Language::Hant) => {
+                format!("第 {} 組第 {} 條軌", group + 1, track + 1)
+            }
+            (Self::Track { group, track }, crate::Language::English) => {
+                format!("group {} track {}", group + 1, track + 1)
+            }
+            (Self::Input(index), crate::Language::Hans) => format!("第 {} 个输入", index + 1),
+            (Self::Input(index), crate::Language::Hant) => format!("第 {} 個輸入", index + 1),
+            (Self::Input(index), crate::Language::English) => format!("input #{}", index + 1),
+        }
+    }
+}
+
 /// 合并未写入轨道或直播字幕中断的结构化三语告警。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaWarning {
     /// 输入流中未合入成品的额外轨道（来自 `MediaReport::unused`）
     UnusedStream {
-        origin: String,
+        origin: MediaStreamOrigin,
         stream_kind: MediaStreamKind,
         index: usize,
         codec: String,
@@ -263,6 +289,7 @@ impl MediaWarning {
                 codec,
                 language,
             } => {
+                let origin = origin.label(lang);
                 let kind = stream_kind.label(lang);
                 let lang_suffix = language
                     .as_deref()
@@ -537,10 +564,16 @@ impl Outbox {
                 Shape::Audio { .. } => MediaStreamKind::Audio,
                 Shape::Subtitle { .. } => MediaStreamKind::Subtitle,
             };
+            let origin = match stream.at {
+                hs_m3u8_core::remux::Origin::Track { group, track } => {
+                    MediaStreamOrigin::Track { group, track }
+                }
+                hs_m3u8_core::remux::Origin::Input(index) => MediaStreamOrigin::Input(index),
+            };
             self.send(Event::MediaWarning {
                 id,
                 warning: MediaWarning::UnusedStream {
-                    origin: format!("{:?}", stream.at),
+                    origin,
                     stream_kind,
                     index: stream.index,
                     codec: stream.shape.codec().to_owned(),
@@ -996,6 +1029,8 @@ struct Shared {
     running: Mutex<HashMap<TaskId, Running>>,
     /// 正在放弃的任务：放弃做完（成功或失败）之前不能继续或移除
     discarding: Mutex<HashSet<TaskId>>,
+    /// 正在执行零流量补字幕的任务：与删除/移除及自身并发严格互斥
+    appending_subtitles: Mutex<HashSet<TaskId>>,
     /// 正在执行通用「重新下载」流程的任务集合（覆盖全流程含 Done 非 BT 分支，防并发重复建单）
     pub(super) redownloading: Mutex<HashSet<TaskId>>,
     /// 停下了、但状态没能写进存储的任务：下一次写存储时补写
@@ -1322,6 +1357,7 @@ impl Service {
             closed: AtomicBool::new(false),
             running: Mutex::new(HashMap::new()),
             discarding: Mutex::new(HashSet::new()),
+            appending_subtitles: Mutex::new(HashSet::new()),
             redownloading: Mutex::new(HashSet::new()),
             unsaved: Mutex::new(HashMap::new()),
             unsaved_checksums: Mutex::new(HashMap::new()),
@@ -3415,6 +3451,10 @@ impl Handle {
         let _entered = self.runtime().enter();
         self.shared.tracker.spawn(async move {
             {
+                let _store = lock(&shared.store);
+                if lock(&shared.appending_subtitles).contains(&id) {
+                    return Err(Error::Running(id));
+                }
                 let mut discarding = lock(&shared.discarding);
                 if !discarding.insert(id) {
                     return Err(Error::Discarding(id));
@@ -5278,7 +5318,9 @@ impl Shared {
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
             }
-            if lock(&self.running).contains_key(&id) {
+            if lock(&self.running).contains_key(&id)
+                || lock(&self.appending_subtitles).contains(&id)
+            {
                 return Err(Error::Running(id));
             }
             let task = self.task_in(&mut store, id)?;
@@ -5303,7 +5345,9 @@ impl Shared {
         let mut store = lock(&self.store);
         let discarding_snapshot = lock(&self.discarding).clone();
         let (part, effects) = self.write_in(&mut store, |tx| {
-            if lock(&self.running).contains_key(&id) {
+            if lock(&self.running).contains_key(&id)
+                || lock(&self.appending_subtitles).contains(&id)
+            {
                 return Err(Error::Running(id));
             }
             if !allow_discarding && lock(&self.discarding).contains(&id) {

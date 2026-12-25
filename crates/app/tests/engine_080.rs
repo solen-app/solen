@@ -19,8 +19,9 @@ use axum::routing::get;
 use hs_m3u8_core::Url;
 use solen_app::{
     Answer, AppendSubtitles, ClipRange, ConnectionKind, Event, Failure, FailureDetail, FailureKind,
-    HttpFailureDetail, Language, MediaStreamKind, MediaWarning, Offer, OutputKind, OutputSpec,
-    Service, Setting, Status, Store, SubtitleDelivery, TaskId, sha256_hex, track_preference_multi,
+    HttpFailureDetail, Language, MediaStreamKind, MediaStreamOrigin, MediaWarning, Offer,
+    OutputKind, OutputSpec, Service, Setting, Status, Store, SubtitleDelivery, TaskId, sha256_hex,
+    track_preference_multi,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -720,14 +721,14 @@ fn trilingual_failure_detail_and_media_warning_never_leak_cjk_in_english() {
 
     let warnings = [
         MediaWarning::UnusedStream {
-            origin: "video.ts".to_owned(),
+            origin: MediaStreamOrigin::Input(0),
             stream_kind: MediaStreamKind::Audio,
             index: 2,
             codec: "eac3".to_owned(),
             language: Some("en".to_owned()),
         },
         MediaWarning::UnusedStream {
-            origin: "sub.vtt".to_owned(),
+            origin: MediaStreamOrigin::Track { group: 0, track: 1 },
             stream_kind: MediaStreamKind::Subtitle,
             index: 0,
             codec: "webvtt".to_owned(),
@@ -744,5 +745,140 @@ fn trilingual_failure_detail_and_media_warning_never_leak_cjk_in_english() {
         assert!(!w.text(Language::Hans).is_empty());
         assert!(!w.text(Language::Hant).is_empty());
         assert!(!contains_cjk(&en), "英文媒体活动警告不应包含汉字: {en}");
+        assert!(
+            !en.contains("Input(") && !en.contains("Track {"),
+            "不应泄漏 Debug 格式: {en}"
+        );
     }
+}
+
+#[test]
+fn failure_detail_redacts_secrets_before_sqlite_persistence_and_supports_new_unsupported_variants()
+{
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("tasks.sqlite");
+    let secret_err = hs_m3u8_core::Error::Http {
+        url: Box::new(Url::parse("https://cdn.example/video.m3u8?token=topsecret").unwrap()),
+        retry_after: None,
+        kind: hs_m3u8_core::HttpErrorKind::Proxy(
+            "proxy http://alice:supersecretpass@127.0.0.1:8080 refused".to_owned(),
+        ),
+    };
+    let failure = Failure::of(&secret_err);
+    let detail_json = serde_json::to_string(&failure.detail).unwrap();
+    assert!(
+        !detail_json.contains("supersecretpass") && !detail_json.contains("topsecret"),
+        "持久化前 FailureDetail 必须脱敏，实际: {detail_json}"
+    );
+    let en = failure.text(Language::English);
+    assert!(!en.contains("supersecretpass"));
+
+    // 验证新增的 5 个 Unsupported 变体与含中文 detail 的 Remux 在英文下零汉字泄漏
+    let extra_details = [
+        FailureDetail::UnsupportedInitChangesWithinGroup {
+            track: 0,
+            discontinuity: 2,
+        },
+        FailureDetail::UnsupportedDiscontinuityMismatch { track: 1 },
+        FailureDetail::UnsupportedNoMergeableGroup {
+            url: "https://cdn.example/gap.m3u8".to_owned(),
+        },
+        FailureDetail::UnsupportedFmp4BaseDataOffset {
+            url: "https://cdn.example/seg.m4s".to_owned(),
+            at: 128,
+        },
+        FailureDetail::UnsupportedTsInit {
+            url: "https://cdn.example/init.ts".to_owned(),
+        },
+        FailureDetail::Remux {
+            detail: "第 0 组音频流下标越界".to_owned(),
+        },
+    ];
+    for d in extra_details {
+        let f = Failure::with_detail(FailureKind::Unsupported, d);
+        let en = f.text(Language::English);
+        assert!(
+            !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "英文文案不应包含汉字: {en}"
+        );
+    }
+    let _ = db;
+}
+
+#[test]
+fn append_subtitles_preserves_existing_srt_on_repeat_and_handles_open_ended_clip() {
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out");
+    let db = dir.path().join("tasks.sqlite");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (base, video_hits, _video_bytes) = rt.block_on(start_dual_media_server());
+
+    let (service, mut events) = open_service(&db);
+    service
+        .configure(vec![Setting::ConfirmBeforeStart(true)])
+        .unwrap();
+
+    // 开放结尾裁切 start=4s..None（12s 样本应产出约 8s 成片，尾部字幕在 9s-11s 必须保留而非被占位截断）
+    let url = base.join("hls/master.m3u8").unwrap();
+    let task = add_url(&rt, &service, &url, &out);
+    let Offer::Quality(probe) = rt.block_on(wait_offer(&mut events, task.id)) else {
+        panic!("应停在选轨");
+    };
+    let pref = track_preference_multi(&probe, Some(0), None, None).unwrap();
+    service
+        .choose(
+            task.id,
+            Answer::Hls {
+                preference: pref,
+                output: OutputKind::Mp4,
+                subtitles: SubtitleDelivery::default(),
+                audio_only: false,
+                folder: out.clone(),
+                clip: Some(ClipRange {
+                    start: Duration::from_secs(4),
+                    end: None,
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(rt.block_on(wait_ended(&mut events, task.id)), Status::Done);
+
+    video_hits.store(0, Ordering::SeqCst);
+    let first = rt
+        .block_on(service.append_subtitles(
+            task.id,
+            AppendSubtitles {
+                subtitles: vec![0],
+                delivery: SubtitleDelivery::SidecarSrt,
+            },
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(video_hits.load(Ordering::SeqCst), 0);
+    let first_srt = std::fs::read_to_string(&first.subtitle_files[0]).unwrap();
+    assert!(
+        first_srt.contains("裁切后越界字幕"),
+        "开放结尾裁切 4s..None 补字幕应完整保留 9s-11s 尾部字幕，实际:\n{first_srt}"
+    );
+
+    // 再次补同一条字幕，不得覆盖已有的 .srt（persist_noclobber 排他顺延新文件名）
+    let second = rt
+        .block_on(service.append_subtitles(
+            task.id,
+            AppendSubtitles {
+                subtitles: vec![0],
+                delivery: SubtitleDelivery::SidecarSrt,
+            },
+        ))
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        first.subtitle_files[0], second.subtitle_files[0],
+        "重复补字幕不得覆盖既有外挂字幕文件"
+    );
+    assert!(first.subtitle_files[0].is_file());
+    assert!(second.subtitle_files[0].is_file());
+    assert_eq!(video_hits.load(Ordering::SeqCst), 0);
+
+    service.close().unwrap();
 }
