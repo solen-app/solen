@@ -1698,6 +1698,19 @@ impl Shared {
         plugin_id: Option<&str>,
         url: &str,
     ) -> Result<ProxiedImage, Error> {
+        if url == solen_plugin::PLUGIN_MANIFEST_ICON_URI {
+            let pid = plugin_id.ok_or_else(|| {
+                Error::InvalidInput("读取插件图标时必须提供所属插件编号".to_owned())
+            })?;
+            let (plugin_dir, rel) = self
+                .plugins
+                .icon_target(pid)
+                .ok_or_else(|| Error::InvalidInput(format!("插件 {pid} 未声明图标或未安装")))?;
+            return self
+                .image_proxy
+                .fetch_plugin_manifest_icon(pid, &plugin_dir, &rel)
+                .await;
+        }
         if url.starts_with(solen_plugin::PLUGIN_CACHE_IMAGE_PREFIX) {
             let pid = plugin_id.ok_or_else(|| {
                 Error::InvalidInput("读取插件本地缓存图片时必须提供所属插件编号".to_owned())

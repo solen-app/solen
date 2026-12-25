@@ -150,11 +150,6 @@ impl ImageProxy {
     }
 
     /// 严格受限于指定插件自身 `cache/` 沙箱目录的本地光栅缩略图读取。
-    ///
-    /// 安全不变量：
-    /// - 仅接受通过 [`solen_plugin::validate_contract_image_ref`] 校验的 `cache://<相对路径>`；
-    /// - 对 `cache_dir` 与目标文件执行 `canonicalize`，严格校验真实路径位于 `cache_dir` 之内，彻底阻断目录穿越与软链接逃逸；
-    /// - 仅允许体积 `1..=MAX_IMAGE_BYTES` 的普通文件，且必须通过光栅图片魔数校验（拒绝 SVG/HTML/非图片）。
     pub(crate) async fn fetch_plugin_cache(
         &self,
         plugin_id: &str,
@@ -166,10 +161,42 @@ impl ImageProxy {
         let rel = raw_ref
             .strip_prefix(solen_plugin::PLUGIN_CACHE_IMAGE_PREFIX)
             .ok_or_else(|| Error::InvalidInput("仅支持 cache:// 插件沙箱图片引用".to_owned()))?;
-
-        let canonical_root = tokio::fs::canonicalize(cache_dir)
+        self.fetch_sandboxed_image("cache", plugin_id, cache_dir, rel, raw_ref)
             .await
-            .map_err(|_| Error::InvalidInput("插件缓存目录不存在或不可访问".to_owned()))?;
+    }
+
+    /// 严格受限于插件包根目录的清单图标读取（`rel` 须来自已校验的 `manifest.icon`）。
+    pub(crate) async fn fetch_plugin_manifest_icon(
+        &self,
+        plugin_id: &str,
+        plugin_dir: &Path,
+        rel: &str,
+    ) -> Result<ProxiedImage, Error> {
+        self.fetch_sandboxed_image(
+            "icon",
+            plugin_id,
+            plugin_dir,
+            rel,
+            solen_plugin::PLUGIN_MANIFEST_ICON_URI,
+        )
+        .await
+    }
+
+    /// 统一沙箱内本地光栅图片读取：
+    /// - 逐级检查中间路径分量禁止符号链接 + `canonicalize` 边界断言 + Unix `O_NOFOLLOW` 打开句柄；
+    /// - 基于已打开 fd 校验普通文件与体积上限，并使用 `AsyncReadExt::take` 严格有界读取；
+    /// - 经光栅魔数校验（拒绝 SVG/HTML/非图片）并按 `(scope, plugin_id, raw_ref, len, mtime)` 写入内存 LRU 缓存。
+    async fn fetch_sandboxed_image(
+        &self,
+        scope: &str,
+        plugin_id: &str,
+        root_dir: &Path,
+        rel: &str,
+        raw_ref: &str,
+    ) -> Result<ProxiedImage, Error> {
+        let canonical_root = tokio::fs::canonicalize(root_dir)
+            .await
+            .map_err(|_| Error::InvalidInput("插件目录不存在或不可访问".to_owned()))?;
 
         // 逐级检查中间路径分量禁止符号链接，再配合内核级 O_NOFOLLOW 打开文件句柄，消除路径到读取之间的软链 TOCTOU。
         let mut cursor = canonical_root.clone();
@@ -177,19 +204,19 @@ impl ImageProxy {
             cursor.push(segment);
             let sym_meta = tokio::fs::symlink_metadata(&cursor)
                 .await
-                .map_err(|_| Error::InvalidInput("插件缓存图片不存在或不可访问".to_owned()))?;
+                .map_err(|_| Error::InvalidInput("插件图片不存在或不可访问".to_owned()))?;
             if sym_meta.file_type().is_symlink() {
                 return Err(Error::InvalidInput(
-                    "插件缓存图片路径包含符号链接，已拒绝读取".to_owned(),
+                    "插件图片路径包含符号链接，已拒绝读取".to_owned(),
                 ));
             }
         }
         let canonical_file = tokio::fs::canonicalize(&cursor)
             .await
-            .map_err(|_| Error::InvalidInput("插件缓存图片不存在或不可访问".to_owned()))?;
+            .map_err(|_| Error::InvalidInput("插件图片不存在或不可访问".to_owned()))?;
         if !canonical_file.starts_with(&canonical_root) || canonical_file == canonical_root {
             return Err(Error::InvalidInput(
-                "插件缓存图片路径越界，已拒绝读取".to_owned(),
+                "插件图片路径越界，已拒绝读取".to_owned(),
             ));
         }
 
@@ -200,21 +227,19 @@ impl ImageProxy {
         let file = open_opts
             .open(&canonical_file)
             .await
-            .map_err(|_| Error::InvalidInput("打开插件缓存图片失败".to_owned()))?;
+            .map_err(|_| Error::InvalidInput("打开插件图片失败".to_owned()))?;
 
         // 仅信任已打开文件描述符上的元数据，杜绝打开前后被替换为目录、设备文件或超大文件。
         let meta = file
             .metadata()
             .await
-            .map_err(|err| Error::InvalidInput(format!("读取插件缓存图片元数据失败：{err}")))?;
+            .map_err(|err| Error::InvalidInput(format!("读取插件图片元数据失败：{err}")))?;
         if !meta.is_file() {
-            return Err(Error::InvalidInput(
-                "插件缓存图片目标不是普通文件".to_owned(),
-            ));
+            return Err(Error::InvalidInput("插件图片目标不是普通文件".to_owned()));
         }
         if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
             return Err(Error::InvalidInput(format!(
-                "插件缓存图片体积 {} 字节超出允许范围",
+                "插件图片体积 {} 字节超出允许范围",
                 meta.len()
             )));
         }
@@ -225,7 +250,7 @@ impl ImageProxy {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
         let mem_key = format!(
-            "plugin:{plugin_id}\0{raw_ref}\0{}\0{mtime_nanos}",
+            "plugin:{scope}:{plugin_id}\0{raw_ref}\0{}\0{mtime_nanos}",
             meta.len()
         );
         if let Some((bytes, content_type)) = self
@@ -247,9 +272,9 @@ impl ImageProxy {
         file.take((MAX_IMAGE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .await
-            .map_err(|err| Error::InvalidInput(format!("读取插件缓存图片失败：{err}")))?;
+            .map_err(|err| Error::InvalidInput(format!("读取插件图片失败：{err}")))?;
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-            return Err(Error::InvalidInput("插件缓存图片体积超出上限".to_owned()));
+            return Err(Error::InvalidInput("插件图片体积超出上限".to_owned()));
         }
         let content_type = detect_safe_image_type(None, &bytes)?;
         self.memory.lock().expect("image_proxy 锁不会中毒").insert(

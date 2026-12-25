@@ -346,6 +346,10 @@ pub struct PluginInfo {
     /// 清单的名字；还没装上时为索引里的，索引里也没有时为编号
     pub name: String,
     pub name_i18n: solen_plugin::Translations,
+    /// 清单声明的可选短徽标（1–4 个 ASCII 字母数字，如 `TG`）
+    pub badge: Option<String>,
+    /// 插件是否声明了包内光栅图标（存在时可经受控哨兵 `icon://manifest` 安全加载）
+    pub has_icon: bool,
     /// 清单里的作者；还没装上或未声明时为 None
     pub author: Option<String>,
     /// 清单里的一句说明；还没装上或未声明时为 None

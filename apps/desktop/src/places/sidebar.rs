@@ -12,17 +12,18 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, Context, CursorStyle, Div, FontWeight, InteractiveElement as _, IntoElement as _,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px,
 };
-use solen_app::plugin::{Op, StorageRootKind};
+use solen_app::plugin::{Op, PLUGIN_MANIFEST_ICON_URI, StorageRootKind};
 use solen_app::{
     BulkDownloadSummary, PinnedPlace, PlaceAccountListEntry, PluginAccountState, PluginInfo,
     PluginState, RecentPlace,
 };
 
 use super::dataset::{BreadcrumbTarget, DatasetBody, DatasetHost, DatasetState};
-use super::image_cache::{place_glyph_code, render_circle_avatar, render_glyph};
+use super::image_cache::{plugin_badge_code, render_circle_avatar, render_glyph};
 use super::{
     AccountGenericListReq, BrowsePluginCategory, BrowseRoute, PlacesEvent, PlacesState,
     StorageRailState,
@@ -32,6 +33,14 @@ use crate::{format, i18n, theme};
 
 /// 平铺总览页与单插件页的最大居中内容宽度。
 const BROWSE_MAX_WIDTH: f32 = 1060.;
+/// 轨道栏收起宽度（仅图标 / 短标）。
+const RAIL_COLLAPSED_W: f32 = 56.;
+/// 轨道栏展开默认宽度（图标 + 完整名称）。
+const RAIL_EXPANDED_DEFAULT_W: f32 = 176.;
+/// 轨道栏展开后的最小/最大宽度与吸附阈值。
+const RAIL_EXPANDED_MIN_W: f32 = 148.;
+const RAIL_EXPANDED_MAX_W: f32 = 240.;
+const RAIL_SNAP_THRESHOLD_W: f32 = 96.;
 
 /// 两阶段整体下载（文件夹递归 / 频道筛选结果）的确认面板状态。
 #[derive(Debug, Clone)]
@@ -76,6 +85,7 @@ impl PlacesState {
         let launcher_modal = self
             .launcher_open
             .then(|| self.render_plugin_launcher_modal(&all_plugins, cx));
+        let dragging_rail = self.rail_drag.is_some();
 
         div()
             .relative()
@@ -83,6 +93,34 @@ impl PlacesState {
             .min_w_0()
             .min_h_0()
             .flex()
+            .when(dragging_rail, |root| {
+                root.cursor(CursorStyle::ResizeLeftRight)
+            })
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_w)) = this.rail_drag {
+                    let cur_x = f32::from(event.position.x);
+                    let next_w =
+                        (start_w + (cur_x - start_x)).clamp(RAIL_COLLAPSED_W, RAIL_EXPANDED_MAX_W);
+                    if (next_w - this.rail_width).abs() >= 0.5 {
+                        this.rail_width = next_w;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.rail_drag.take().is_some() {
+                        this.rail_width = if this.rail_width < RAIL_SNAP_THRESHOLD_W {
+                            RAIL_COLLAPSED_W
+                        } else {
+                            this.rail_width
+                                .clamp(RAIL_EXPANDED_MIN_W, RAIL_EXPANDED_MAX_W)
+                        };
+                        cx.notify();
+                    }
+                }),
+            )
             .when(has_open_dropdown, |root| {
                 root.child(
                     div()
@@ -108,13 +146,52 @@ impl PlacesState {
             .children(launcher_modal)
     }
 
-    /// 方向 A：56px 左侧来源轨道栏（顶部跨插件搜索 + 常用/活跃来源图标槽 + 底部全部插件启动器）。
-    fn render_orbital_rail(&self, all_plugins: &[PluginInfo], cx: &Context<Self>) -> Div {
+    /// 渲染插件紧凑图标或短标（优先插件包内光栅图标 > 清单 `badge` > 自动提取两字母缩写）。
+    fn render_plugin_mark(
+        &mut self,
+        info: &PluginInfo,
+        pname: &str,
+        box_size: f32,
+        font_size: f32,
+    ) -> AnyElement {
+        if info.has_icon
+            && let Some(decoded) = self
+                .images
+                .get_or_queue_for_plugin(Some(&info.id), PLUGIN_MANIFEST_ICON_URI)
+        {
+            return div()
+                .w(px(box_size))
+                .h(px(box_size))
+                .flex_none()
+                .rounded(px((box_size * 0.25).clamp(5., 8.)))
+                .overflow_hidden()
+                .child(img(decoded).size_full().object_fit(ObjectFit::Cover))
+                .into_any_element();
+        }
+        let code = plugin_badge_code(info.badge.as_deref(), pname);
+        widgets::mono(div())
+            .w(px(box_size))
+            .h(px(box_size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(font_size))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(code)
+            .into_any_element()
+    }
+
+    /// 方向 A：左侧来源轨道栏（默认 56px 图标/短标，向右拖拉右边框或双击手柄可展开为带全名的宽栏，左拉自动吸附回 56px）。
+    fn render_orbital_rail(&mut self, all_plugins: &[PluginInfo], cx: &Context<Self>) -> Div {
         let is_search_active = matches!(self.route, BrowseRoute::Overview);
         let active_plugin_id = match &self.route {
-            BrowseRoute::Plugin { plugin_id } => Some(plugin_id.as_str()),
+            BrowseRoute::Plugin { plugin_id } => Some(plugin_id.clone()),
             BrowseRoute::Overview => None,
         };
+        let rail_w = self.rail_width.clamp(RAIL_COLLAPSED_W, RAIL_EXPANDED_MAX_W);
+        let expanded = rail_w >= RAIL_SNAP_THRESHOLD_W;
+        let dragging = self.rail_drag.is_some();
 
         let mut rail_plugins: Vec<&PluginInfo> = Vec::new();
         for pinned_id in &self.pinned_rail_plugins {
@@ -133,7 +210,7 @@ impl PlacesState {
                 rail_plugins.push(p);
             }
         }
-        if let Some(active_id) = active_plugin_id
+        if let Some(active_id) = active_plugin_id.as_deref()
             && !rail_plugins.iter().any(|p| p.id == active_id)
             && let Some(active_plugin) = all_plugins.iter().find(|p| p.id == active_id)
         {
@@ -147,18 +224,121 @@ impl PlacesState {
         for info in rail_plugins {
             let pid = info.id.clone();
             let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
-            let code = place_glyph_code(&pname);
-            let active = active_plugin_id == Some(info.id.as_str());
+            let active = active_plugin_id.as_deref() == Some(info.id.as_str());
             let signed_in = !info.accounts.is_empty();
             let expired = info
                 .accounts
                 .iter()
                 .any(|a| a.state == PluginAccountState::Expired);
+            let mark = self.render_plugin_mark(
+                info,
+                &pname,
+                if expanded { 24. } else { 26. },
+                if expanded { 10.5 } else { 11.5 },
+            );
+
+            let btn = if expanded {
+                div()
+                    .id(SharedString::from(format!("orbital-rail-plugin-{pid}")))
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(9.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(if active {
+                        theme::alpha(theme::accent(), 0.50)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .bg(if active {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .text_color(if active { theme::ink() } else { theme::ink_2() })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                    }))
+                    .child(mark)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .child(pname),
+                    )
+                    .when(signed_in, |row| {
+                        row.child(widgets::dot(
+                            if expired {
+                                theme::warn()
+                            } else {
+                                theme::accent()
+                            },
+                            5.,
+                        ))
+                    })
+            } else {
+                div()
+                    .id(SharedString::from(format!("orbital-rail-plugin-{pid}")))
+                    .relative()
+                    .w(px(38.))
+                    .h(px(38.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if active {
+                        theme::alpha(theme::accent(), 0.50)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .bg(if active {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(if active { theme::ink() } else { theme::ink_2() })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                    }))
+                    .child(mark)
+                    .when(signed_in, |btn| {
+                        btn.child(
+                            div()
+                                .absolute()
+                                .right(px(4.))
+                                .bottom(px(4.))
+                                .w(px(5.))
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(if expired {
+                                    theme::warn()
+                                } else {
+                                    theme::accent()
+                                }),
+                        )
+                    })
+            };
 
             slots.push(
                 div()
                     .relative()
                     .w_full()
+                    .when(expanded, |w| w.px(px(8.)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -174,60 +354,209 @@ impl PlacesState {
                                 .bg(theme::accent()),
                         )
                     })
-                    .child(
-                        widgets::mono(div())
-                            .id(SharedString::from(format!("orbital-rail-plugin-{pid}")))
-                            .relative()
-                            .w(px(38.))
-                            .h(px(38.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(if active {
-                                theme::alpha(theme::accent(), 0.50)
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .bg(if active {
-                                theme::alpha(theme::accent(), 0.14)
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if active { theme::ink() } else { theme::ink_2() })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.enter_plugin_page(pid.clone(), None, false, window, cx);
-                            }))
-                            .child(code)
-                            .when(signed_in, |btn| {
-                                btn.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(4.))
-                                        .bottom(px(4.))
-                                        .w(px(5.))
-                                        .h(px(5.))
-                                        .rounded_full()
-                                        .bg(if expired {
-                                            theme::warn()
-                                        } else {
-                                            theme::accent()
-                                        }),
-                                )
-                            }),
-                    )
+                    .child(btn)
                     .into_any_element(),
             );
         }
 
         let total_count = all_plugins.len();
+        let search_btn = if expanded {
+            div()
+                .id("orbital-rail-search")
+                .w_full()
+                .h(px(36.))
+                .px(px(9.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(if is_search_active {
+                    theme::alpha(theme::accent(), 0.50)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .bg(if is_search_active {
+                    theme::alpha(theme::accent(), 0.14)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .text_color(if is_search_active {
+                    theme::ink()
+                } else {
+                    theme::ink_2()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.return_to_browse_overview(window, cx);
+                    this.overview
+                        .input
+                        .update(cx, |inp, cx| inp.focus(window, cx));
+                }))
+                .child(
+                    div()
+                        .w(px(24.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Search).size(px(15.))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(tr!("跨插件搜索", "跨外掛搜尋", "Search all")),
+                )
+        } else {
+            div()
+                .id("orbital-rail-search")
+                .w(px(38.))
+                .h(px(38.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(if is_search_active {
+                    theme::alpha(theme::accent(), 0.50)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .bg(if is_search_active {
+                    theme::alpha(theme::accent(), 0.14)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(if is_search_active {
+                    theme::ink()
+                } else {
+                    theme::ink_2()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.return_to_browse_overview(window, cx);
+                    this.overview
+                        .input
+                        .update(cx, |inp, cx| inp.focus(window, cx));
+                }))
+                .child(Icon::new(IconName::Search).size(px(16.)))
+        };
+
+        let launcher_btn = if expanded {
+            div()
+                .id("orbital-rail-launcher")
+                .w_full()
+                .h(px(36.))
+                .px(px(9.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(if self.launcher_open {
+                    theme::alpha(theme::accent(), 0.50)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .bg(if self.launcher_open {
+                    theme::alpha(theme::accent(), 0.14)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .text_color(if self.launcher_open {
+                    theme::ink()
+                } else {
+                    theme::ink_2()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.launcher_open {
+                        this.close_plugin_launcher(window, cx);
+                    } else {
+                        this.open_plugin_launcher(window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(24.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::LayoutDashboard).size(px(15.))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(tr!("全部来源", "全部來源", "All sources")),
+                )
+                .child(
+                    widgets::mono(div())
+                        .text_size(px(11.))
+                        .text_color(theme::ink_3())
+                        .child(total_count.to_string()),
+                )
+        } else {
+            div()
+                .id("orbital-rail-launcher")
+                .relative()
+                .w(px(38.))
+                .h(px(38.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(if self.launcher_open {
+                    theme::alpha(theme::accent(), 0.50)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .bg(if self.launcher_open {
+                    theme::alpha(theme::accent(), 0.14)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(if self.launcher_open {
+                    theme::ink()
+                } else {
+                    theme::ink_2()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.launcher_open {
+                        this.close_plugin_launcher(window, cx);
+                    } else {
+                        this.open_plugin_launcher(window, cx);
+                    }
+                }))
+                .child(Icon::new(IconName::LayoutDashboard).size(px(16.)))
+                .child(
+                    widgets::mono(div())
+                        .absolute()
+                        .right(px(3.))
+                        .bottom(px(2.))
+                        .text_size(px(9.))
+                        .text_color(theme::ink_3())
+                        .child(total_count.to_string()),
+                )
+        };
+
         div()
-            .w(px(56.))
+            .relative()
+            .w(px(rail_w))
             .flex_none()
             .border_r_1()
             .border_color(theme::rule())
@@ -241,6 +570,7 @@ impl PlacesState {
                 div()
                     .relative()
                     .w_full()
+                    .when(expanded, |w| w.px(px(8.)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -256,102 +586,81 @@ impl PlacesState {
                                 .bg(theme::accent()),
                         )
                     })
-                    .child(
-                        div()
-                            .id("orbital-rail-search")
-                            .w(px(38.))
-                            .h(px(38.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(if is_search_active {
-                                theme::alpha(theme::accent(), 0.50)
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .bg(if is_search_active {
-                                theme::alpha(theme::accent(), 0.14)
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(if is_search_active {
-                                theme::ink()
-                            } else {
-                                theme::ink_2()
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.return_to_browse_overview(window, cx);
-                                this.overview
-                                    .input
-                                    .update(cx, |inp, cx| inp.focus(window, cx));
-                            }))
-                            .child(Icon::new(IconName::Search).size(px(16.))),
-                    ),
+                    .child(search_btn),
             )
-            .child(div().w(px(22.)).h(px(1.)).my(px(4.)).bg(theme::rule()))
+            .child(
+                div()
+                    .w(px(if expanded { rail_w - 24. } else { 22. }))
+                    .h(px(1.))
+                    .my(px(4.))
+                    .bg(theme::rule()),
+            )
             .children(slots)
             .child(div().flex_1())
             .child(
                 div()
-                    .id("orbital-rail-launcher")
-                    .relative()
-                    .w(px(38.))
-                    .h(px(38.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(if self.launcher_open {
-                        theme::alpha(theme::accent(), 0.50)
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .bg(if self.launcher_open {
-                        theme::alpha(theme::accent(), 0.14)
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .w_full()
+                    .when(expanded, |w| w.px(px(8.)))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(if self.launcher_open {
-                        theme::ink()
-                    } else {
-                        theme::ink_2()
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.launcher_open {
-                            this.close_plugin_launcher(window, cx);
-                        } else {
-                            this.open_plugin_launcher(window, cx);
-                        }
-                    }))
-                    .child(Icon::new(IconName::LayoutDashboard).size(px(16.)))
+                    .child(launcher_btn),
+            )
+            // 右边缘隐形拖拽手柄：向右拉展开全名、向左拉吸附回 56px 紧凑短标，双击可一键切换。
+            .child(
+                div()
+                    .id("orbital-rail-resize-handle")
+                    .group("rail-resizer")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(-3.))
+                    .w(px(6.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count >= 2 {
+                                this.rail_drag = None;
+                                this.rail_width = if this.rail_width >= RAIL_SNAP_THRESHOLD_W {
+                                    RAIL_COLLAPSED_W
+                                } else {
+                                    RAIL_EXPANDED_DEFAULT_W
+                                };
+                            } else {
+                                this.rail_drag =
+                                    Some((f32::from(event.position.x), this.rail_width));
+                            }
+                            cx.notify();
+                        }),
+                    )
                     .child(
-                        widgets::mono(div())
-                            .absolute()
-                            .right(px(3.))
-                            .bottom(px(2.))
-                            .text_size(px(9.))
-                            .text_color(theme::ink_3())
-                            .child(total_count.to_string()),
+                        div()
+                            .w(px(2.))
+                            .h_full()
+                            .when(dragging, |bar| bar.bg(theme::alpha(theme::accent(), 0.72)))
+                            .when(!dragging, |bar| {
+                                bar.group_hover("rail-resizer", |s| {
+                                    s.bg(theme::alpha(theme::accent(), 0.52))
+                                })
+                            }),
                     ),
             )
     }
 
     /// 方向 A：全部已安装来源速切弹窗（支持 20-30 个插件即时过滤、秒切与星标固定到轨道）。
     fn render_plugin_launcher_modal(
-        &self,
+        &mut self,
         all_plugins: &[PluginInfo],
         cx: &Context<Self>,
     ) -> AnyElement {
         let q = self.launcher_filter_query.trim().to_ascii_lowercase();
         let active_pid = match &self.route {
-            BrowseRoute::Plugin { plugin_id } => Some(plugin_id.as_str()),
+            BrowseRoute::Plugin { plugin_id } => Some(plugin_id.clone()),
             BrowseRoute::Overview => None,
         };
         let filtered: Vec<&PluginInfo> = all_plugins
@@ -372,8 +681,8 @@ impl PlacesState {
                 let pid = info.id.clone();
                 let pid_pin = info.id.clone();
                 let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
-                let code = place_glyph_code(&pname);
-                let is_active = active_pid == Some(info.id.as_str());
+                let mark = self.render_plugin_mark(info, &pname, 26., 11.);
+                let is_active = active_pid.as_deref() == Some(info.id.as_str());
                 let is_pinned = self.pinned_rail_plugins.iter().any(|id| id == &info.id);
                 let status_text = if !info.accounts.is_empty() {
                     format!(
@@ -419,7 +728,7 @@ impl PlacesState {
                             this.enter_plugin_page(pid.clone(), None, false, window, cx);
                         }))
                         .child(
-                            widgets::mono(div())
+                            div()
                                 .w(px(30.))
                                 .h(px(30.))
                                 .rounded(px(8.))
@@ -428,10 +737,8 @@ impl PlacesState {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::BOLD)
                                 .text_color(theme::ink())
-                                .child(code),
+                                .child(mark),
                         )
                         .child(
                             div()

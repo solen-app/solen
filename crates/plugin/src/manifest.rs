@@ -738,6 +738,12 @@ pub struct Manifest {
     pub name: String,
     #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
     pub name_i18n: crate::Translations,
+    /// 可选短徽标（1–4 个 ASCII 字母或数字，如 `TG`、`S3`），供紧凑轨道槽位展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    /// 可选插件包内光栅图标相对路径（仅允许 `.png` / `.jpg` / `.jpeg` / `.webp`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -904,6 +910,32 @@ impl Manifest {
         validate_identifier(&self.id, "插件编号 id")?;
         if self.name.trim().is_empty() {
             return Err(ManifestError::new("插件名称 name 不能为空"));
+        }
+        if let Some(badge) = &self.badge
+            && (badge.is_empty()
+                || badge.len() > 4
+                || !badge.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(ManifestError::new(
+                "badge 存在时须为 1–4 个 ASCII 字母或数字",
+            ));
+        }
+        if let Some(icon) = &self.icon {
+            validate_rel_path(icon, "icon")?;
+            let allowed_ext = std::path::Path::new(icon)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "webp"
+                    )
+                });
+            if !allowed_ext {
+                return Err(ManifestError::new(
+                    "icon 仅支持 .png / .jpg / .jpeg / .webp 光栅图片",
+                ));
+            }
         }
         validate_version(&self.version)?;
         if let Some(desc) = &self.description

@@ -243,6 +243,8 @@ pub struct PlacesState {
     pub(super) launcher_filter_input: Entity<InputState>,
     pub(super) launcher_filter_query: String,
     pub(super) pinned_rail_plugins: Vec<String>,
+    pub(super) rail_width: f32,
+    pub(super) rail_drag: Option<(f32, f32)>,
     pub(super) last_active_plugin: Option<String>,
     pub(super) storage_view_pref: Option<StorageViewMode>,
     pub(super) sidebar: PlacesSidebar,
@@ -631,6 +633,8 @@ impl PlacesState {
             launcher_filter_input,
             launcher_filter_query: String::new(),
             pinned_rail_plugins: Vec::new(),
+            rail_width: 56.,
+            rail_drag: None,
             last_active_plugin: None,
             storage_view_pref: None,
             sidebar,
@@ -750,6 +754,7 @@ impl PlacesState {
             self.plugin_switcher_open = false;
             self.account_menu_open = false;
             self.launcher_open = false;
+            self.rail_drag = None;
             self.invalidate_overview_async();
             self.invalidate_plugin_search_async();
             self.abort_inline_login(keep_backend_for_plugin, window, cx);
