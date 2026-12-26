@@ -379,6 +379,7 @@ impl Player {
             "--cache=yes",
             "--demuxer-max-bytes=64MiB",
             "--demuxer-max-back-bytes=16MiB",
+            "--sub-auto=fuzzy",
             "--sub-font=sans-serif",
             "--sub-font-size=40",
             "--sub-border-size=2.0",

@@ -856,6 +856,8 @@ mod tests {
             container: web::Container::Mp4,
             path: PathBuf::from("/tmp/demo.mp4"),
             plugin: "probe".to_owned(),
+            subtitles: Vec::new(),
+            subtitle_delivery: solen_app::SubtitleDelivery::Embed,
         });
         r.web_progress = progress;
         r

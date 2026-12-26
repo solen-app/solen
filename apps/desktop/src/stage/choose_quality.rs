@@ -388,6 +388,7 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
     }
     let tier = web_tier(option);
     let mut groups = Vec::new();
+    groups.extend(web_subtitle_groups(resolved, picks));
     if let Some(container_group) = web_containers(option, picks.web_container) {
         groups.push(container_group);
     }
@@ -615,6 +616,87 @@ pub(crate) fn subtitle_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
                     Pick::SubtitleDelivery(SubtitleDelivery::Both),
                 ),
             ]),
+        });
+    }
+    groups
+}
+
+/// 网页视频（插件解析）的多选文本字幕轨与字幕交付方式。
+pub(crate) fn web_subtitle_groups(resolved: &Resolved, picks: &Picks) -> Vec<Group> {
+    let Some(option) = resolved.choices.get(picks.tier) else {
+        return Vec::new();
+    };
+    if option.video.is_none() || option.is_generic_asset() || resolved.media.subtitles.is_empty() {
+        return Vec::new();
+    }
+    let total = resolved.media.subtitles.len();
+    let mut chips = vec![Chip::new(
+        tr!("不下载字幕", "不下載字幕", "No subtitles").to_owned(),
+        picks.subtitles.is_empty(),
+        Pick::ClearSubtitles,
+    )];
+    if total >= 2 {
+        chips.push(Chip::new(
+            tr!("全选", "全選", "Select all").to_owned(),
+            picks.subtitles.len() == total,
+            Pick::SelectAllSubtitles,
+        ));
+    }
+    for (idx, sub) in resolved.media.subtitles.iter().enumerate() {
+        let mut label = sub.name.clone().unwrap_or_else(|| sub.language.clone());
+        if sub.auto {
+            label = tr_format!("{label} · 自动", "{label} · 自動", "{label} · Auto");
+        }
+        chips.push(Chip::new(
+            label,
+            picks.subtitles.contains(&idx),
+            Pick::ToggleSubtitle(idx),
+        ));
+    }
+    let mut groups = vec![Group {
+        caption: tr!("字幕", "字幕", "Subtitles"),
+        body: GroupBody::Chips(chips),
+    }];
+    if !picks.subtitles.is_empty() {
+        let can_embed = super::picks::web_choice_supports_embed(option, picks.web_container);
+        let delivery_chips = if can_embed {
+            vec![
+                Chip::new(
+                    tr!("内封", "內封", "Embedded").to_owned(),
+                    picks.subtitle_delivery == SubtitleDelivery::Embed,
+                    Pick::SubtitleDelivery(SubtitleDelivery::Embed),
+                ),
+                Chip::new(
+                    tr!("外挂 .srt", "外掛 .srt", "Sidecar .srt").to_owned(),
+                    picks.subtitle_delivery == SubtitleDelivery::SidecarSrt,
+                    Pick::SubtitleDelivery(SubtitleDelivery::SidecarSrt),
+                ),
+                Chip::new(
+                    tr!("内封 + 外挂 .srt", "內封 + 外掛 .srt", "Embedded + .srt").to_owned(),
+                    picks.subtitle_delivery == SubtitleDelivery::Both,
+                    Pick::SubtitleDelivery(SubtitleDelivery::Both),
+                ),
+            ]
+        } else {
+            vec![
+                Chip::disabled(
+                    tr!(
+                        "内封 · 需 MP4/MKV",
+                        "內封 · 需 MP4/MKV",
+                        "Embedded · MP4/MKV"
+                    )
+                    .to_owned(),
+                ),
+                Chip::new(
+                    tr!("外挂 .srt", "外掛 .srt", "Sidecar .srt").to_owned(),
+                    true,
+                    Pick::SubtitleDelivery(SubtitleDelivery::SidecarSrt),
+                ),
+            ]
+        };
+        groups.push(Group {
+            caption: tr!("字幕方式", "字幕方式", "Subtitle delivery"),
+            body: GroupBody::Chips(delivery_chips),
         });
     }
     groups

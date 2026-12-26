@@ -54,7 +54,7 @@ pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
     Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, PasteProbeHandle,
     PasteVideoPreview, PasteVideoProbe, Recognized, RequiredTracksCheck, Stage, Step, StreamOption,
-    StreamSource, resolve_required_hls_tracks, resolve_required_web_tracks,
+    StreamSource, default_web_subtitles, resolve_required_hls_tracks, resolve_required_web_tracks,
 };
 pub use replace::{MismatchItem, ReplaceInput, ReplaceOutcome, UnconfirmedSource};
 pub use resolve::Resolved;
@@ -6001,6 +6001,8 @@ impl Shared {
                             container: web.container,
                             path,
                             plugin: web.plugin.clone(),
+                            subtitles: web.subtitles.clone(),
+                            subtitle_delivery: web.subtitle_delivery,
                         });
                         (base.clone(), Some(work_dir), None, kind, None)
                     } else {
@@ -6039,6 +6041,8 @@ impl Shared {
                             container: web.container,
                             path,
                             plugin: web.plugin.clone(),
+                            subtitles: web.subtitles.clone(),
+                            subtitle_delivery: web.subtitle_delivery,
                         });
                         (name, Some(work_dir), None, kind, renamed)
                     }

@@ -138,7 +138,7 @@ pub use service::{
     OutputEntries, OutputPreview, PasteProbeHandle, PasteVideoPreview, PasteVideoProbe,
     PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, RequiredTracksCheck,
     Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
-    UnconfirmedSource, UpdateDownload, WebProgress, can_append_subtitles,
+    UnconfirmedSource, UpdateDownload, WebProgress, can_append_subtitles, default_web_subtitles,
     resolve_required_hls_tracks, resolve_required_web_tracks, subtitle_format_label,
 };
 pub use settings::{
@@ -158,6 +158,7 @@ pub use task::{
     FlvLiveSpec, HlsSpec, Kind, LiveRecordOptions, LiveStartMode, LiveTailGap, MediaSummary,
     OutputKind, OutputSpec, PageAsk, PendingSpec, Status, SubtitleDelivery, SubtitleOutcome, Task,
     TaskId, TaskProxy, TaskSpec, TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
+    WebSubtitleSpec,
 };
 pub use toolbox::{ToolboxJob, ToolboxJobId, ToolboxJobKind, ToolboxJobStatus};
 pub use torrent::{

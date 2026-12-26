@@ -31,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 41] = [
+const MIGRATIONS: [Migration; 42] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -73,7 +73,19 @@ const MIGRATIONS: [Migration; 41] = [
     add_hls_clip,
     add_live_dvr_and_flv_live,
     add_required_track_languages,
+    add_web_subtitles,
 ];
+
+/// 第 42 版：网页视频任务新增已选字幕轨 JSON 数组列（`web_subtitles`）与字幕交付方式列（`web_subtitle_delivery`）。
+fn add_web_subtitles(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN web_subtitles TEXT
+             CHECK (web_subtitles IS NULL OR (kind = 'web' AND json_valid(web_subtitles) AND json_type(web_subtitles) = 'array'));
+         ALTER TABLE task ADD COLUMN web_subtitle_delivery TEXT
+             CHECK (web_subtitle_delivery IS NULL OR (kind = 'web' AND web_subtitle_delivery IN ('embed', 'srt', 'both')));",
+    )?;
+    Ok(())
+}
 
 /// 第 41 版：设置新增必选音轨语言与必选字幕语言 JSON 数组列（`required_audio_languages`、`required_subtitle_languages`）。
 fn add_required_track_languages(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1934,7 +1946,8 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
                        plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
                        hls_container, hls_subtitles, media_summary, scheduled_at, torrent_sequential, torrent_first_last, \
-                       hls_clip_start_ms, hls_clip_end_ms, failure_detail, live_options, flv_live, flv_segments";
+                       hls_clip_start_ms, hls_clip_end_ms, failure_detail, live_options, flv_live, flv_segments, \
+                       web_subtitles, web_subtitle_delivery";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2557,6 +2570,8 @@ struct Columns<'a> {
     web_container: Option<&'static str>,
     web_path: Option<String>,
     web_plugin: Option<&'a str>,
+    web_subtitles: Option<String>,
+    web_subtitle_delivery: Option<&'static str>,
     work_dir: Option<String>,
 }
 
@@ -2611,6 +2626,8 @@ impl<'a> Columns<'a> {
             web_container: None,
             web_path: None,
             web_plugin: None,
+            web_subtitles: None,
+            web_subtitle_delivery: None,
             work_dir: work_dir.map(utf8).transpose()?,
         };
         match &spec.kind {
@@ -2738,6 +2755,9 @@ impl<'a> Columns<'a> {
                 columns.web_container = Some(container_code(web.container));
                 columns.web_path = Some(named_utf8(&web.path)?);
                 columns.web_plugin = Some(web.plugin.as_str());
+                columns.web_subtitles =
+                    (!web.subtitles.is_empty()).then(|| to_json(&web.subtitles));
+                columns.web_subtitle_delivery = Some(web.subtitle_delivery.code());
             }
         }
         Ok(columns)
@@ -2992,7 +3012,8 @@ pub fn settle_with(
                          plugin_account = ?45, browser_videos = NULL, reselect_video = 0,
                          hls_container = ?46, hls_subtitles = ?47,
                          hls_clip_start_ms = ?48, hls_clip_end_ms = ?49,
-                         live_options = ?50, flv_live = ?51, flv_segments = NULL
+                         live_options = ?50, flv_live = ?51, flv_segments = NULL,
+                         web_subtitles = ?52, web_subtitle_delivery = ?53
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -3046,6 +3067,8 @@ pub fn settle_with(
             columns.hls_clip_end_ms,
             columns.live_options,
             columns.flv_live,
+            columns.web_subtitles,
+            columns.web_subtitle_delivery,
         ],
     )?;
     if settled == 0 {
@@ -4373,6 +4396,8 @@ struct Row {
     live_options: Option<String>,
     flv_live: bool,
     flv_segments: Option<String>,
+    web_subtitles: Option<String>,
+    web_subtitle_delivery: Option<String>,
 }
 
 impl Row {
@@ -4458,6 +4483,8 @@ impl Row {
             live_options: row.get(77)?,
             flv_live: row.get(78)?,
             flv_segments: row.get(79)?,
+            web_subtitles: row.get(80)?,
+            web_subtitle_delivery: row.get(81)?,
         })
     }
 
@@ -4528,6 +4555,22 @@ impl Row {
                     })
                     .transpose()
                 };
+                let subtitles: Vec<crate::WebSubtitleSpec> = self
+                    .web_subtitles
+                    .map(|text| {
+                        serde_json::from_str(&text).map_err(|_| corrupt("网页视频的字幕选择"))
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let subtitle_delivery = self
+                    .web_subtitle_delivery
+                    .as_deref()
+                    .map(|code| {
+                        crate::SubtitleDelivery::parse(code)
+                            .ok_or_else(|| corrupt("网页视频的字幕交付方式"))
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
                 Some(WebSpec {
                     extractor,
                     video_id,
@@ -4536,6 +4579,8 @@ impl Row {
                     container: parse_container(&container).ok_or_else(|| corrupt("容器"))?,
                     path,
                     plugin,
+                    subtitles,
+                    subtitle_delivery,
                 })
             }
             _ => return Err(corrupt("网页视频的各列")),
@@ -6642,6 +6687,8 @@ mod tests {
                 container: Container::Mp4,
                 path: m("节目.mp4"),
                 plugin: "yt-dlp".into(),
+                subtitles: Vec::new(),
+                subtitle_delivery: crate::SubtitleDelivery::Embed,
             }),
         }
     }
@@ -9139,6 +9186,77 @@ mod tests {
         let loaded = settings(&tx).unwrap();
         assert_eq!(loaded.required_audio_languages, audio_langs);
         assert_eq!(loaded.required_subtitle_languages, sub_langs);
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_v42_adds_web_subtitles_with_v41_backup() {
+        let dir = scratch("v42");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..41] {
+                migration(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 41).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            backup_file_path(&path, 41).is_file(),
+            "升级至 v42 前应自动生成 v41 备份"
+        );
+        let tx = store.transaction().unwrap();
+        let pending = NewPending {
+            title: "sub-web",
+            url: &"https://www.youtube.com/watch?v=B1r1grQiLdk"
+                .parse()
+                .unwrap(),
+            headers: &[],
+            folder: &m("out"),
+            auto_categorize: false,
+            source_page: None,
+            source_browser: None,
+            torrent: None,
+            plugin_account: None,
+        };
+        let id = insert_pending(&tx, &pending, 500).unwrap();
+        let mut spec = web_spec(Some("137"), Some("140"));
+        if let Kind::Web(web) = &mut spec.kind {
+            web.subtitles = vec![
+                crate::WebSubtitleSpec {
+                    language: "en".to_owned(),
+                    name: Some("English".to_owned()),
+                    auto: false,
+                },
+                crate::WebSubtitleSpec {
+                    language: "es".to_owned(),
+                    name: Some("Spanish".to_owned()),
+                    auto: false,
+                },
+            ];
+            web.subtitle_delivery = crate::SubtitleDelivery::Both;
+        }
+        settle(&tx, id, &spec, Some(&m("节目.mp4.hsdl")), None).unwrap();
+        let loaded = get(&tx, id).unwrap().unwrap();
+        let web = loaded.spec.web().unwrap();
+        assert_eq!(web.subtitles.len(), 2);
+        assert_eq!(web.subtitles[0].language, "en");
+        assert_eq!(web.subtitles[1].language, "es");
+        assert_eq!(web.subtitle_delivery, crate::SubtitleDelivery::Both);
+
+        // 非 web 任务写入 web_subtitles 须被 CHECK 约束拒绝
+        let bad = tx.execute(
+            "INSERT INTO task (kind, title, url, headers, file_path, file_accepts_ranges, work_dir, status, created_at, web_subtitles)
+             VALUES ('file', 'a.bin', 'https://a.example/a.bin', '[]', '/m/a.bin', 1, '/m/a.bin.hsdl', 'paused', 501, '[]')",
+            [],
+        );
+        assert!(bad.is_err());
 
         drop(tx);
         drop(store);

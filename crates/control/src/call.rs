@@ -338,6 +338,12 @@ pub enum Answer {
         choice: usize,
         /// 可选封装格式覆盖：`original`、`mp4` 或 `mkv`
         container: Option<WebContainer>,
+        /// 选中的字幕轨下标列表（省略时为空）
+        #[serde(default)]
+        subtitles: Vec<usize>,
+        /// 字幕交付方式（`embed` / `srt` / `both`，省略时默认 `embed`）
+        #[serde(default, rename = "subtitleDelivery")]
+        subtitle_delivery: Option<SubtitleDeliveryParam>,
         folder: Option<PathBuf>,
         name: Option<String>,
     },

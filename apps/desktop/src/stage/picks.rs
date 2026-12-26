@@ -20,6 +20,26 @@ pub enum FolderSource {
     Manual,
 }
 
+/// 判断网页视频当前画质与目标容器是否支持内封文本软字幕（MP4 `mov_text` / MKV `subrip`·`ass`）。
+pub(crate) fn web_choice_supports_embed(
+    option: &solen_app::web::Choice,
+    override_container: Option<Container>,
+) -> bool {
+    let effective = override_container
+        .filter(|c| option.allowed_containers().contains(c))
+        .unwrap_or(option.container);
+    match effective {
+        Container::Mp4 | Container::Matroska => true,
+        Container::Original => matches!(
+            option
+                .output_extension_for(Container::Original)
+                .to_ascii_lowercase()
+                .as_str(),
+            "mp4" | "m4v" | "mov" | "mkv"
+        ),
+    }
+}
+
 /// 一个等用户的任务此刻的选择。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picks {
@@ -182,7 +202,27 @@ impl Picks {
             if audios.is_empty() && req_aud.is_empty() {
                 audios = default_variant_audios(probe, tier);
             }
+        } else if let Offer::WebQuality(resolved) = offer {
+            let ui_lang = settings
+                .and_then(|s| s.language)
+                .unwrap_or_else(solen_app::Language::system);
+            let req_sub = settings
+                .map(|s| s.required_subtitle_languages.as_slice())
+                .unwrap_or(&[]);
+            subtitles = solen_app::default_web_subtitles(resolved, tier, ui_lang, req_sub);
         }
+
+        let subtitle_delivery = if let Offer::WebQuality(resolved) = offer
+            && !subtitles.is_empty()
+            && resolved
+                .choices
+                .get(tier)
+                .is_some_and(|opt| !web_choice_supports_embed(opt, None))
+        {
+            SubtitleDelivery::SidecarSrt
+        } else {
+            SubtitleDelivery::default()
+        };
 
         Picks {
             since,
@@ -195,7 +235,7 @@ impl Picks {
             muxed_all_audio: false,
             show_alternate_audio,
             subtitles,
-            subtitle_delivery: SubtitleDelivery::default(),
+            subtitle_delivery,
             output: OutputKind::Mp4,
             audio_only: false,
             more_formats: false,
@@ -385,8 +425,22 @@ impl Picks {
                             .is_some_and(|s| Some(&s.group) == target_sub_group)
                     });
                 }
-                if matches!(offer, Offer::WebQuality(_)) {
+                if let Offer::WebQuality(resolved) = offer {
                     self.web_container = None;
+                    if resolved
+                        .choices
+                        .get(tier)
+                        .is_some_and(|opt| opt.video.is_none() || opt.is_generic_asset())
+                    {
+                        self.subtitles.clear();
+                    } else if !self.subtitles.is_empty()
+                        && resolved
+                            .choices
+                            .get(tier)
+                            .is_some_and(|opt| !web_choice_supports_embed(opt, None))
+                    {
+                        self.subtitle_delivery = SubtitleDelivery::SidecarSrt;
+                    }
                 }
             }
             Pick::Sound(audio) => {
@@ -453,6 +507,27 @@ impl Picks {
                             self.subtitles.sort_unstable();
                         }
                     }
+                } else if let Offer::WebQuality(resolved) = offer
+                    && index < resolved.media.subtitles.len()
+                    && resolved
+                        .choices
+                        .get(self.tier)
+                        .is_some_and(|opt| opt.video.is_some() && !opt.is_generic_asset())
+                {
+                    if let Some(pos) = self.subtitles.iter().position(|&x| x == index) {
+                        self.subtitles.remove(pos);
+                    } else {
+                        self.subtitles.push(index);
+                        self.subtitles.sort_unstable();
+                    }
+                    if !self.subtitles.is_empty()
+                        && resolved
+                            .choices
+                            .get(self.tier)
+                            .is_some_and(|opt| !web_choice_supports_embed(opt, self.web_container))
+                    {
+                        self.subtitle_delivery = SubtitleDelivery::SidecarSrt;
+                    }
                 }
             }
             Pick::SelectAllSubtitles => {
@@ -472,6 +547,21 @@ impl Picks {
                             })
                             .map(|s| s.index)
                             .collect();
+                    }
+                } else if let Offer::WebQuality(resolved) = offer
+                    && resolved
+                        .choices
+                        .get(self.tier)
+                        .is_some_and(|opt| opt.video.is_some() && !opt.is_generic_asset())
+                {
+                    self.subtitles = (0..resolved.media.subtitles.len()).collect();
+                    if !self.subtitles.is_empty()
+                        && resolved
+                            .choices
+                            .get(self.tier)
+                            .is_some_and(|opt| !web_choice_supports_embed(opt, self.web_container))
+                    {
+                        self.subtitle_delivery = SubtitleDelivery::SidecarSrt;
                     }
                 }
             }
@@ -499,6 +589,15 @@ impl Picks {
             }
             Pick::WebContainer(container) => {
                 self.web_container = Some(container);
+                if let Offer::WebQuality(resolved) = offer
+                    && !self.subtitles.is_empty()
+                    && resolved
+                        .choices
+                        .get(self.tier)
+                        .is_some_and(|opt| !web_choice_supports_embed(opt, Some(container)))
+                {
+                    self.subtitle_delivery = SubtitleDelivery::SidecarSrt;
+                }
             }
             Pick::ToggleClip => {
                 self.clip_enabled = !self.clip_enabled;
@@ -591,11 +690,38 @@ impl Picks {
                     folder,
                 }
             }
-            Offer::WebQuality(_) => Answer::Web {
-                choice: self.tier,
-                container: self.web_container,
-                folder,
-            },
+            Offer::WebQuality(resolved) => {
+                let can_sub = resolved
+                    .choices
+                    .get(self.tier)
+                    .is_some_and(|opt| opt.video.is_some() && !opt.is_generic_asset());
+                let subtitles = if can_sub {
+                    self.subtitles
+                        .iter()
+                        .copied()
+                        .filter(|&idx| idx < resolved.media.subtitles.len())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let delivery = if !subtitles.is_empty()
+                    && resolved
+                        .choices
+                        .get(self.tier)
+                        .is_some_and(|opt| !web_choice_supports_embed(opt, self.web_container))
+                {
+                    SubtitleDelivery::SidecarSrt
+                } else {
+                    self.subtitle_delivery
+                };
+                Answer::Web {
+                    choice: self.tier,
+                    container: self.web_container,
+                    subtitles,
+                    subtitle_delivery: delivery,
+                    folder,
+                }
+            }
             Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)) => {
                 let wanted: Vec<i32> = info
                     .files

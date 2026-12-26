@@ -61,7 +61,7 @@ pub use crate::protocol::{
     ClaimAnswer, ConnectionFault, Cookie, CookieReason, DownloadBy, DownloadRequest, Entry, Format,
     FormatKey, HelloAck, HookKind, KEY_RAW_LIMIT, KeyRequest, Live, Media, OptionItem, PluginError,
     Protocol, Redirect, ResolveOutput, ResolveRequest, SearchItem, SearchOutput, SegmentRequest,
-    Size, Track,
+    Size, SubtitleTrack, Track,
 };
 pub use crate::registry::{
     ChannelSelectionError, History, Index, Listing, Release, UpdateCandidate, Wheels,

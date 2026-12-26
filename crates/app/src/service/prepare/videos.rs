@@ -583,6 +583,8 @@ pub(super) fn pair_draft(
             audio: Some(audio),
             container: crate::web::Container::Mp4,
             ext: "mp4".into(),
+            subtitles: Vec::new(),
+            subtitle_delivery: crate::SubtitleDelivery::Embed,
         })),
     })
 }

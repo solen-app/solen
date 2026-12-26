@@ -283,6 +283,21 @@ fn offer(offer: &Offer) -> Value {
                 .map(millis),
             "choices": resolved.choices.iter().map(choice).collect::<Vec<_>>(),
             "preferred": resolved.preferred,
+            "subtitles": resolved
+                .media
+                .subtitles
+                .iter()
+                .enumerate()
+                .map(|(index, sub)| {
+                    json!({
+                        "index": index,
+                        "language": sub.language,
+                        "name": sub.name,
+                        "auto": sub.auto,
+                        "ext": sub.ext,
+                    })
+                })
+                .collect::<Vec<_>>(),
         }),
         Offer::Files { info, pikpak } => json!({
             "kind": "files",

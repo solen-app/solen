@@ -351,6 +351,19 @@ pub(crate) enum DraftKind {
     Web(Box<WebDraft>),
 }
 
+/// 网页视频任务选中的单条字幕轨标识（持久化于任务库，续传/重解析时按 `(language, auto)` 匹配最新字幕直链）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WebSubtitleSpec {
+    /// 字幕语言标签（如 `zh-Hans`、`zh-Hant`、`en`、`ja`）。
+    pub language: String,
+    /// 可选的人类可读语言名（如 `English`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 是否为站点自动生成字幕。
+    #[serde(default)]
+    pub auto: bool,
+}
+
 /// 网页视频任务的定稿内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WebDraft {
@@ -366,6 +379,10 @@ pub(crate) struct WebDraft {
     pub audio: Option<solen_plugin::FormatKey>,
     pub container: crate::web::Container,
     pub ext: String,
+    /// 选中的文本字幕轨（空表示不下载字幕）
+    pub subtitles: Vec<WebSubtitleSpec>,
+    /// 选中字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
+    pub subtitle_delivery: SubtitleDelivery,
 }
 
 /// 新建任务时给定的内容，续传与续录照它重建请求；之后只有请求头可在任务停着时改（[`crate::Handle::set_headers`]）。
@@ -484,6 +501,10 @@ pub struct WebSpec {
     pub path: PathBuf,
     /// 解析它的插件的编号，重新解析时找同一个
     pub plugin: String,
+    /// 选中的文本字幕轨（空表示不下载字幕）
+    pub subtitles: Vec<WebSubtitleSpec>,
+    /// 选中字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
+    pub subtitle_delivery: SubtitleDelivery,
 }
 
 impl WebSpec {
@@ -1348,6 +1369,8 @@ mod tests {
                 container: crate::web::Container::Mp4,
                 path: PathBuf::from("/tmp/demo.mp4"),
                 plugin: "demo-plugin".to_owned(),
+                subtitles: Vec::new(),
+                subtitle_delivery: SubtitleDelivery::Embed,
             }),
         );
         assert_eq!(web.copyable_source_page_url(), None);

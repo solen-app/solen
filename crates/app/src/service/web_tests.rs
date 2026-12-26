@@ -385,6 +385,8 @@ fn web_draft(
             audio,
             container,
             ext: ext.to_owned(),
+            subtitles: Vec::new(),
+            subtitle_delivery: crate::SubtitleDelivery::Embed,
         })),
     }
 }
@@ -1388,6 +1390,8 @@ fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
             audio: Some(audio_key),
             container: Container::Mp4,
             path: out.clone(),
+            subtitles: Vec::new(),
+            subtitle_delivery: crate::SubtitleDelivery::Embed,
         }),
     };
     let id = service
@@ -2410,6 +2414,8 @@ if __name__ == "__main__":
                     Answer::Web {
                         choice: 0,
                         container: None,
+                        subtitles: Vec::new(),
+                        subtitle_delivery: crate::SubtitleDelivery::Embed,
                         folder: out_dir.clone(),
                     },
                 )
@@ -2455,6 +2461,8 @@ if __name__ == "__main__":
                     Answer::Web {
                         choice: 0,
                         container: None,
+                        subtitles: Vec::new(),
+                        subtitle_delivery: crate::SubtitleDelivery::Embed,
                         folder: out_dir.clone(),
                     },
                 )
@@ -2471,6 +2479,277 @@ if __name__ == "__main__":
     );
     let fallback_bytes = std::fs::read(out_dir.join("Dash DRM Fallback.mp4")).unwrap();
     assert_eq!(fallback_bytes, sample_mp4_bytes);
+
+    service.close().unwrap();
+    server.abort();
+}
+
+/// 端到端验证通用插件字幕链路：
+/// 1. 未开开始前确认时，自动选中人工字幕并默认软内封至 MP4（同源携带 Cookie，产物经 `solen_toolbox::probe` 真实核验含字幕流）；
+/// 2. 显式多选 `.srt` + `.vtt` 字幕并以 `SubtitleDelivery::Both` 交付时，MP4 内封 2 条软字幕轨且同目录写出 2 份标准 `.srt` 并登记入 `sidecar_files`。
+#[test]
+fn web_plugin_subtitles_embed_and_sidecar_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let plugins_root = dir.path().join("plugins");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let mut store = Store::open(&dir.path().join("tasks.sqlite")).unwrap();
+
+    let mp4_bytes = video_only_mp4_sample();
+    let srt_en = "1\n00:00:00,000 --> 00:00:01,500\nHello linguistics\n\n".to_owned();
+    let vtt_es = "WEBVTT\n\n00:00:00.200 --> 00:00:01.800\n<b>Hola lingüística</b>\n\n".to_owned();
+    let seen_sub_cookies = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (base, server) = {
+        let mp4 = mp4_bytes.clone();
+        let en = srt_en.clone();
+        let es = vtt_es.clone();
+        let cookies = Arc::clone(&seen_sub_cookies);
+        runtime.block_on(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/video.mp4",
+                    axum::routing::get({
+                        let mp4 = mp4.clone();
+                        move || {
+                            let mp4 = mp4.clone();
+                            async move { ([(axum::http::header::CONTENT_TYPE, "video/mp4")], mp4) }
+                        }
+                    }),
+                )
+                .route(
+                    "/subs/en.srt",
+                    axum::routing::get({
+                        let en = en.clone();
+                        let cookies = Arc::clone(&cookies);
+                        move |headers: axum::http::HeaderMap| {
+                            let en = en.clone();
+                            let cookies = Arc::clone(&cookies);
+                            async move {
+                                let ck = headers
+                                    .get(axum::http::header::COOKIE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                cookies.lock().unwrap().push(ck);
+                                (
+                                    [(
+                                        axum::http::header::CONTENT_TYPE,
+                                        "text/plain; charset=utf-8",
+                                    )],
+                                    en,
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/subs/es.vtt",
+                    axum::routing::get({
+                        let es = es.clone();
+                        move || {
+                            let es = es.clone();
+                            async move {
+                                (
+                                    [
+                                        (
+                                            axum::http::header::CONTENT_TYPE,
+                                            "text/vtt; charset=utf-8",
+                                        ),
+                                    ],
+                                    es,
+                                )
+                            }
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), task)
+        })
+    };
+
+    lay_out(&plugins_root, &mut store);
+    let pkg = plugins_root
+        .join("installed")
+        .join(TEST_PLUGIN)
+        .join("v1/package");
+    let manifest = serde_json::json!({
+        "protocol": 1,
+        "id": TEST_PLUGIN,
+        "name": "Subtitle Test",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["127.0.0.1"] }]
+    });
+    std::fs::write(pkg.join("plugin.json"), manifest.to_string()).unwrap();
+    let py = format!(
+        r#"from solen_plugin import Plugin
+
+plugin = Plugin("html5", "1.0.0")
+BASE = {base:?}
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    url = req["url"]
+    is_both = url.endswith("/both")
+    vid = "sub-both" if is_both else "sub-auto"
+    title = "Subtitles Both" if is_both else "Subtitles Auto"
+    return {{
+        "media": {{
+            "id": vid,
+            "title": title,
+            "source": "SubTest",
+            "duration": 2.0,
+            "formats": [
+                {{
+                    "id": "18",
+                    "url": BASE + "/video.mp4",
+                    "protocol": "http",
+                    "ext": "mp4",
+                    "video": "avc1.64000c",
+                    "audio": "mp4a.40.2",
+                    "width": 320,
+                    "height": 180,
+                    "size": {{"bytes": {mp4_len}, "exact": True}},
+                }}
+            ],
+            "subtitles": [
+                {{
+                    "language": "en",
+                    "name": "English",
+                    "auto": False,
+                    "ext": "srt",
+                    "url": BASE + "/subs/en.srt",
+                    "headers": {{"X-Sub": "1"}},
+                    "cookie": "sub_tok=ok",
+                }},
+                {{
+                    "language": "es",
+                    "name": "Spanish",
+                    "auto": False,
+                    "ext": "vtt",
+                    "url": BASE + "/subs/es.vtt",
+                }},
+            ],
+        }}
+    }}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+        base = base,
+        mp4_len = mp4_bytes.len(),
+    );
+    std::fs::write(pkg.join("main.py"), py).unwrap();
+
+    let (service, mut events) = open_with_events(
+        store,
+        plugin_config(
+            plugins_root,
+            Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+        ),
+    );
+    service.set_confirm_before_start(false).unwrap();
+
+    // 1. 自动直下：默认匹配首条人工字幕（en）并无损软封入 MP4
+    let auto_task = runtime
+        .block_on(service.paste(&format!("{base}/watch/auto"), &out_dir, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runtime.block_on(ended(&mut events, auto_task.id)),
+        Status::Done
+    );
+    let auto_done = service.task(auto_task.id).unwrap();
+    let auto_summary = auto_done
+        .result
+        .as_ref()
+        .and_then(|r| r.media.as_deref())
+        .expect("应生成 MediaSummary");
+    assert_eq!(auto_summary.subtitle_tracks.len(), 1);
+    assert!(auto_summary.sidecar_files.is_empty());
+    let auto_mp4 = out_dir.join("Subtitles Auto.mp4");
+    let probed_auto = solen_toolbox::probe_media(&auto_mp4).unwrap();
+    let auto_sub_tracks: Vec<_> = probed_auto
+        .tracks
+        .iter()
+        .filter(|t| t.kind == solen_toolbox::StreamKind::Subtitle)
+        .collect();
+    assert_eq!(
+        auto_sub_tracks.len(),
+        1,
+        "自动直下产物 MP4 应内封 1 条软字幕轨"
+    );
+    assert_eq!(auto_sub_tracks[0].language.as_deref(), Some("eng"));
+    assert!(
+        seen_sub_cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_deref() == Some("sub_tok=ok")),
+        "同源字幕请求应携带 Cookie"
+    );
+
+    // 2. 确认选轨：同时选 en (.srt) 与 es (.vtt)，以 Both 交付（内封 2 轨 + 外挂 2 份 .srt）
+    service.set_confirm_before_start(true).unwrap();
+    let both_task = runtime
+        .block_on(service.paste(&format!("{base}/watch/both"), &out_dir, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runtime.block_on(ended(&mut events, both_task.id)),
+        Status::Waiting(Ask::Quality)
+    );
+    service
+        .choose(
+            both_task.id,
+            Answer::Web {
+                choice: 0,
+                container: Some(Container::Mp4),
+                subtitles: vec![0, 1],
+                subtitle_delivery: crate::SubtitleDelivery::Both,
+                folder: out_dir.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.block_on(ended(&mut events, both_task.id)),
+        Status::Done
+    );
+    let both_done = service.task(both_task.id).unwrap();
+    let both_summary = both_done
+        .result
+        .as_ref()
+        .and_then(|r| r.media.as_deref())
+        .expect("应生成 MediaSummary");
+    assert_eq!(both_summary.subtitle_tracks.len(), 2);
+    assert_eq!(both_summary.sidecar_files.len(), 2);
+    for sidecar in &both_summary.sidecar_files {
+        assert!(sidecar.is_file(), "外挂字幕应落盘：{}", sidecar.display());
+    }
+    let es_sidecar = std::fs::read_to_string(out_dir.join("Subtitles Both.es.srt")).unwrap();
+    assert!(es_sidecar.contains("Hola lingüística"));
+    assert!(es_sidecar.contains("00:00:00,200 --> 00:00:01,800"));
+    let probed_both = solen_toolbox::probe_media(&out_dir.join("Subtitles Both.mp4")).unwrap();
+    let both_sub_tracks: Vec<_> = probed_both
+        .tracks
+        .iter()
+        .filter(|t| t.kind == solen_toolbox::StreamKind::Subtitle)
+        .collect();
+    assert_eq!(both_sub_tracks.len(), 2, "MP4 应内封 2 条软字幕轨");
 
     service.close().unwrap();
     server.abort();
