@@ -1132,3 +1132,186 @@ fn review_regressions_source_sha_lock_on_retry_and_live_recording_crash_recovery
         reopened.close().unwrap();
     }
 }
+
+#[test]
+fn live_reservation_rotates_segments_on_schedule() {
+    let dir = test_dir("live_segment_rotation");
+    let db_path = dir.join("solen.db");
+    let ts_bytes = Arc::new(std::fs::read(fixture_ts()).unwrap());
+
+    let rt = Runtime::new().unwrap();
+    let addr = rt.block_on(async {
+        let ts_for_seg = Arc::clone(&ts_bytes);
+        let app = Router::new()
+            .route(
+                "/live.m3u8",
+                get(|| async {
+                    let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\n/seg.ts\n#EXTINF:2.0,\n/seg.ts\n";
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/vnd.apple.mpegurl")],
+                        body,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/seg.ts",
+                get(move || {
+                    let body = Arc::clone(&ts_for_seg);
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [("content-type", "video/mp2t")],
+                            body.as_ref().clone(),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let (service, mut events) = open_service(&db_path);
+    let handle = (*service).clone();
+    let save_dir = dir.join("out");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let now = jiff::Timestamp::now().as_second();
+
+    let res = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "定时分段切换测试".to_owned(),
+            url: format!("http://{addr}/live.m3u8"),
+            headers: Vec::new(),
+            folder: Some(save_dir),
+            start_at: now,
+            end_at: Some(now + 600),
+            segment_minutes: Some(1),
+            poll_interval_secs: 1,
+            max_wait_minutes: 5,
+        })
+        .unwrap();
+
+    rt.block_on(async {
+        let mut first_task_id = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待定时分段切换超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(snap) = ev
+                && snap.id == res.id
+                && snap.status == LiveReservationStatus::Recording
+            {
+                if first_task_id.is_none() {
+                    first_task_id = snap.active_task_id;
+                    assert_eq!(snap.recorded_task_ids.len(), 1);
+                    // 回拨 segment_started_at 超过 segment_minutes(1m) 触发真实分段轮换
+                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    conn.execute(
+                        "UPDATE live_reservation SET segment_started_at = ?2 WHERE id = ?1",
+                        rusqlite::params![res.id.0, now - 120],
+                    )
+                    .unwrap();
+                } else if snap.recorded_task_ids.len() >= 2 {
+                    assert_ne!(snap.active_task_id, first_task_id);
+                    break;
+                }
+            }
+        }
+    });
+
+    let cancelled = handle.live_reservation_cancel(res.id).unwrap().unwrap();
+    assert_eq!(cancelled.status, LiveReservationStatus::Cancelled);
+    service.close().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn transcode_cancels_queued_and_running_jobs_with_mock_ffmpeg() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = test_dir("transcode_cancel_mock");
+    let src = dir.join("clip.ts");
+    std::fs::copy(fixture_ts(), &src).unwrap();
+
+    let mock_ffmpeg = dir.join("mock-ffmpeg.sh");
+    std::fs::write(
+        &mock_ffmpeg,
+        "#!/bin/sh\ncase \"$*\" in\n  *-version*) echo 'ffmpeg version 7.1-mock Copyright (c) 2000-2025 the FFmpeg developers'; exit 0 ;;\n  *-encoders*) echo ' V..... libx264 H.264'; echo ' A..... aac AAC'; exit 0 ;;\n  *) echo 'out_time_us=500000'; sleep 10; exit 0 ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = open_service(&dir.join("solen.db"));
+    let handle = (*service).clone();
+    handle
+        .set_transcode_config(TranscodeConfig {
+            engine_mode: TranscodeEngineMode::CustomPath,
+            custom_ffmpeg_path: Some(mock_ffmpeg),
+            component_manifest_url: None,
+            max_concurrent: 1,
+            min_free_bytes: 0,
+            prefer_hw_accel: false,
+        })
+        .unwrap();
+
+    let job1 = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src.clone(),
+            preset: TranscodePreset::CompatibleMp4,
+            output_dir: Some(dir.clone()),
+            output_name: Some("first.mp4".to_owned()),
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(false),
+        })
+        .unwrap();
+    let job2 = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src,
+            preset: TranscodePreset::CompatibleMp4,
+            output_dir: Some(dir),
+            output_name: Some("second.mp4".to_owned()),
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(false),
+        })
+        .unwrap();
+
+    // 等 job1 进入运行中并推送进度后，先取消排队中的 job2，再取消运行中的 job1
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待 job1 进入运行超时")
+                .expect("事件通道关闭");
+            if let Event::TranscodeChanged(snap) = ev
+                && snap.id == job1.id
+                && snap.status == TranscodeJobStatus::Running
+                && snap.progress_permille > 0
+            {
+                break;
+            }
+        }
+
+        assert!(handle.transcode_cancel(job2.id).unwrap());
+        assert_eq!(
+            handle.transcode_get(job2.id).unwrap().unwrap().status,
+            TranscodeJobStatus::Cancelled
+        );
+
+        assert!(handle.transcode_cancel(job1.id).unwrap());
+        let final1 = wait_transcode_terminal(&mut events, &handle, job1.id).await;
+        assert_eq!(final1.status, TranscodeJobStatus::Cancelled);
+    });
+
+    service.close().unwrap();
+}
