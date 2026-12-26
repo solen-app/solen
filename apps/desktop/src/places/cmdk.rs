@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement as _,
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    Subscription, Task, Window, div, px,
 };
 use solen_app::plugin::{
     ContractDownloadItem, GenericItem, GenericItemOpen, ImageAspect, StorageRootKind,
@@ -117,6 +117,41 @@ pub enum CmdKSearchHit {
 impl CmdKSearchHit {
     pub fn is_places_hit(&self) -> bool {
         !matches!(self, CmdKSearchHit::RemoteGeneric { .. })
+    }
+}
+
+/// `⌘K` 粘贴单条视频/流媒体链接时的零写库选轨预览状态。
+pub enum CmdKVodState {
+    Probing { seq: u64, _task: Task<()> },
+    Ready(Box<CmdKVodPicker>),
+    FallbackToStage,
+}
+
+/// `⌘K` 浮层内嵌的统一视频选轨控制器状态。
+pub struct CmdKVodPicker {
+    pub seq: u64,
+    pub preview: solen_app::PasteVideoPreview,
+    pub picks: crate::stage::Picks,
+    pub name_input: Entity<InputState>,
+    pub clip_start_input: Entity<InputState>,
+    pub clip_end_input: Entity<InputState>,
+    pub custom_name: Option<String>,
+    pub initial_stem: Option<String>,
+    pub suffix: String,
+    pub user_expanded: bool,
+    pub output_result: Option<Result<solen_app::OutputPreview, String>>,
+    pub free_space: Option<Result<u64, String>>,
+    pub check_task: Option<Task<()>>,
+    pub submitting: bool,
+    pub _subs: Vec<Subscription>,
+}
+
+impl CmdKVodPicker {
+    pub fn ready(&self) -> bool {
+        matches!(self.output_result, Some(Ok(_)))
+            && matches!(self.free_space, Some(Ok(_)))
+            && self.picks.clip_validation(&self.preview.offer).is_ok()
+            && !self.picks.requires_manual_audio_choice(&self.preview.offer)
     }
 }
 
@@ -993,11 +1028,73 @@ impl PlacesState {
     }
 
     fn render_cmdk_legacy_or_plain(
-        &self,
+        &mut self,
         url: String,
         plugin_id: Option<String>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> (Option<Div>, AnyElement, Option<Div>) {
+        if let Some(CmdKVodState::Probing { .. }) = &self.cmdk_vod {
+            let plain_url = url.clone();
+            let plain_pid = plugin_id;
+            let body = div()
+                .p(px(20.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::ink())
+                                .child(tr!(
+                                    "正在探测媒体画质与音轨字幕…",
+                                    "正在探測媒體畫質與音軌字幕…",
+                                    "Probing media quality, audio & subtitles…"
+                                )),
+                        )
+                        .child(
+                            widgets::mono(div())
+                                .max_w(px(560.))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(theme::ink_3())
+                                .child(url),
+                        ),
+                )
+                .child(
+                    Button::new(
+                        "cmdk-vod-probing-direct",
+                        tr!(
+                            "直接转入下载舞台",
+                            "直接轉入下載舞台",
+                            "Send to download stage"
+                        ),
+                        Kind::Secondary,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.submit_plain_from_cmdk(
+                            plain_url.clone(),
+                            plain_pid.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+                .into_any_element();
+            return (None, body, None);
+        }
+
+        if matches!(self.cmdk_vod, Some(CmdKVodState::Ready(_))) {
+            return self.render_cmdk_vod_picker(url, plugin_id, cx);
+        }
+
         let title = match &plugin_id {
             Some(pid) => {
                 let pname = self.plugin_display_name(pid);
@@ -1068,6 +1165,362 @@ impl PlacesState {
             theme::accent(),
         );
         (None, div().p(px(14.)).child(row).into_any_element(), None)
+    }
+
+    /// 在 `⌘K` 浮层内挂载与主下载舞台完全同源的 `vod_picker` 统一视频选轨组件。
+    fn render_cmdk_vod_picker(
+        &mut self,
+        raw_url: String,
+        plugin_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, AnyElement, Option<Div>) {
+        let (
+            meta,
+            spec,
+            clip_enabled,
+            has_clip_text,
+            clip_validation,
+            start_input,
+            end_input,
+            name_input,
+            custom_name,
+            initial_stem,
+            raw_suffix,
+            folder,
+            folder_source,
+            output_result,
+            free_space,
+            user_expanded,
+            picker_ready,
+            submitting,
+        ) = {
+            let settings = self.tasks.read(cx).settings().clone();
+            let Some(CmdKVodState::Ready(picker)) = &self.cmdk_vod else {
+                return (None, div().into_any_element(), None);
+            };
+            let meta = crate::vod_picker::VodMediaMeta::from_offer(
+                &picker.preview.offer,
+                &picker.preview.title,
+                &picker.preview.url,
+                picker.preview.thumbnail.as_deref(),
+                picker.preview.uploader.as_deref(),
+            );
+            let spec = crate::vod_picker::build_standalone_vod_spec(
+                &picker.preview.offer,
+                &picker.picks,
+                Some(&settings),
+            );
+            let clip_validation = picker.picks.clip_validation(&picker.preview.offer);
+            let has_clip_text = !picker.picks.clip_start_text.trim().is_empty()
+                || !picker.picks.clip_end_text.trim().is_empty();
+            (
+                meta,
+                spec,
+                picker.picks.clip_enabled,
+                has_clip_text,
+                clip_validation,
+                picker.clip_start_input.clone(),
+                picker.clip_end_input.clone(),
+                picker.name_input.clone(),
+                picker.custom_name.clone(),
+                picker.initial_stem.clone(),
+                picker.suffix.clone(),
+                picker.picks.folder.clone(),
+                picker.picks.folder_source,
+                picker.output_result.clone(),
+                picker.free_space.clone(),
+                picker.user_expanded,
+                picker.ready(),
+                picker.submitting,
+            )
+        };
+
+        let decoded_thumb = meta
+            .thumbnail_url
+            .as_deref()
+            .and_then(|u| self.images.get_or_queue(u));
+        let on_duplicate = self.tasks.read(cx).settings().on_duplicate;
+        let recent_folder = self
+            .cmdk_recent_folders
+            .iter()
+            .find(|p| **p != folder)
+            .cloned();
+
+        let crate::vod_picker::StandaloneVodSpec {
+            choosing:
+                crate::stage::Choosing {
+                    options,
+                    groups,
+                    can_clip,
+                    missing_required,
+                },
+            notes,
+            primary_label,
+            primary_detail,
+            ready: spec_ready,
+            total_duration,
+        } = spec;
+
+        let entity = cx.entity();
+        let mut sections: Vec<AnyElement> = Vec::new();
+        sections.push(
+            crate::vod_picker::render_media_header(&meta, decoded_thumb, true).into_any_element(),
+        );
+        if let Some(ref missing) = missing_required {
+            sections.push(
+                crate::vod_picker::render_missing_required_banner(missing).into_any_element(),
+            );
+        }
+        if let crate::stage::Options::Tiers { items, .. } = options
+            && !items.is_empty()
+        {
+            let ent = entity.clone();
+            sections.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(widgets::caption(tr!(
+                        "清晰度与画质",
+                        "清晰度與畫質",
+                        "Quality"
+                    )))
+                    .child(crate::vod_picker::render_options_list(
+                        "cmdk-vod",
+                        items,
+                        Toward::Left,
+                        move |at, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.apply_cmdk_vod_pick(crate::stage::Pick::Tier(at), window, cx);
+                            });
+                        },
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if !groups.is_empty() {
+            let ent_pick = entity.clone();
+            let ent_folder = entity.clone();
+            sections.push(
+                crate::vod_picker::render_groups_row(
+                    "cmdk-vod",
+                    groups,
+                    Toward::Left,
+                    move |pick, window, cx| {
+                        ent_pick.update(cx, |this, cx| {
+                            this.apply_cmdk_vod_pick(pick, window, cx);
+                        });
+                    },
+                    move |window, cx| {
+                        ent_folder.update(cx, |this, cx| {
+                            this.pick_cmdk_vod_folder(window, cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+        if can_clip {
+            let ent_toggle = entity.clone();
+            let ent_clear = entity.clone();
+            let s_clear = start_input.clone();
+            let e_clear = end_input.clone();
+            sections.push(
+                crate::vod_picker::render_clip_section(
+                    crate::vod_picker::ClipSectionSpec {
+                        id_prefix: "cmdk-vod",
+                        clip_enabled,
+                        has_input_text: has_clip_text,
+                        start_input: &start_input,
+                        end_input: &end_input,
+                        validation: clip_validation,
+                        total_duration,
+                        toward: Toward::Left,
+                    },
+                    move |window, cx| {
+                        ent_toggle.update(cx, |this, cx| {
+                            this.apply_cmdk_vod_pick(crate::stage::Pick::ToggleClip, window, cx);
+                        });
+                    },
+                    move |window, cx| {
+                        ent_clear.update(cx, |this, cx| {
+                            s_clear.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                            e_clear.update(cx, |e, cx| e.set_value(String::new(), window, cx));
+                            this.apply_cmdk_vod_pick(
+                                crate::stage::Pick::ClipTimes {
+                                    start: String::new(),
+                                    end: String::new(),
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+        if !notes.is_empty() {
+            sections.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(notes.into_iter().map(|n| widgets::note(n.text, n.warn)))
+                    .into_any_element(),
+            );
+        }
+        let name_input_for_expand = name_input.clone();
+        sections.push(
+            crate::vod_picker::render_destination_bar(
+                crate::vod_picker::DestinationBarSpec {
+                    id_prefix: "cmdk-vod",
+                    input: &name_input,
+                    custom_name: custom_name.as_deref(),
+                    initial_stem: initial_stem.as_deref(),
+                    raw_suffix: &raw_suffix,
+                    folder: &folder,
+                    folder_source,
+                    recent_folder,
+                    home: self.home.as_deref(),
+                    on_duplicate,
+                    over_limit: None,
+                    result: output_result.as_ref(),
+                    free: free_space.as_ref(),
+                    user_expanded,
+                },
+                crate::vod_picker::DestinationBarCallbacks {
+                    on_set_expanded: {
+                        let ent = entity.clone();
+                        Box::new(move |expanded, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                if let Some(CmdKVodState::Ready(picker)) = &mut this.cmdk_vod {
+                                    picker.user_expanded = expanded;
+                                    if expanded {
+                                        name_input_for_expand.update(cx, |st, cx| {
+                                            st.focus(window, cx);
+                                            st.select_all(window, cx);
+                                        });
+                                    } else {
+                                        this.cmdk.input.update(cx, |st, cx| st.focus(window, cx));
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        })
+                    },
+                    on_pick_folder: {
+                        let ent = entity.clone();
+                        Box::new(move |window, cx| {
+                            ent.update(cx, |this, cx| this.pick_cmdk_vod_folder(window, cx));
+                        })
+                    },
+                    on_reset_folder: {
+                        let ent = entity.clone();
+                        Box::new(move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.apply_cmdk_vod_pick(
+                                    crate::stage::Pick::DefaultFolder,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                    },
+                    on_use_recent_folder: {
+                        let ent = entity.clone();
+                        Box::new(move |path, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.apply_cmdk_vod_pick(
+                                    crate::stage::Pick::Folder(path),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                    },
+                    on_use_suggested_stem: {
+                        let ent = entity.clone();
+                        Box::new(move |stem, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                if let Some(CmdKVodState::Ready(picker)) = &mut this.cmdk_vod {
+                                    picker.custom_name = Some(stem.clone());
+                                    picker.name_input.update(cx, |st, cx| {
+                                        st.set_value(stem, window, cx);
+                                    });
+                                    this.check_cmdk_vod_output(false, window, cx);
+                                }
+                            });
+                        })
+                    },
+                    on_recheck: {
+                        let ent = entity.clone();
+                        Box::new(move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.check_cmdk_vod_output(false, window, cx);
+                            });
+                        })
+                    },
+                },
+            )
+            .into_any_element(),
+        );
+
+        let body = div()
+            .id("cmdk-vod-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .children(sections)
+            .into_any_element();
+
+        let mod_hint = if cfg!(target_os = "macos") {
+            "⌘↵"
+        } else {
+            "Ctrl+↵"
+        };
+        let btn_text = match &primary_detail {
+            Some(det) if !det.is_empty() => format!("{primary_label} · {det}  {mod_hint}"),
+            _ => format!("{primary_label}  {mod_hint}"),
+        };
+        let can_submit = spec_ready && picker_ready && !submitting;
+
+        let footer = div()
+            .px(px(18.))
+            .py(px(11.))
+            .border_t_1()
+            .border_color(theme::rule())
+            .bg(theme::wash())
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                Button::new(
+                    "cmdk-vod-open-stage",
+                    tr!("在下载舞台打开", "在下載舞台開啟", "Open in download stage"),
+                    Kind::Text,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_plain_from_cmdk(raw_url.clone(), plugin_id.clone(), window, cx);
+                })),
+            )
+            .child(
+                Button::new("cmdk-vod-confirm", btn_text, Kind::Primary)
+                    .size(Size::Small)
+                    .disabled(!can_submit)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_cmdk_vod_picker(window, cx);
+                    })),
+            );
+
+        (None, body, Some(footer))
     }
 
     /// 渲染统一搜索与空查询速跳视图（范围页签 + 计数 + 来源状态 + 结果列表）。

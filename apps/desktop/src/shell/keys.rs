@@ -429,6 +429,7 @@ impl Shell {
                             .is_none_or(|d| d.picks.cloud || d.ready())
                 }
                 Act::ShowPage
+                | Act::ReconfigureClip { .. }
                 | Act::PluginLogin { .. }
                 | Act::OpenDiskAccessSettings { primary: true }
                 | Act::RecheckDiskAccess { primary: true }

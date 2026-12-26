@@ -76,7 +76,7 @@ impl Shell {
             id,
             since: row.since,
             index: picks.tier,
-            audio: picks.audio,
+            audio: picks.paired_sound,
             sound_only: tracks.video.is_none(),
             language: crate::i18n::current(),
         })

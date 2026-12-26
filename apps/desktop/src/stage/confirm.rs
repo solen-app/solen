@@ -2,11 +2,15 @@
 //! 什么与大小；下面是输出（HLS）与保存到。
 
 use solen_app::web::Container;
-use solen_app::{Ask, Recognized};
+use solen_app::{Ask, Offer, Recognized};
 
 use super::choose::{self, Chip, Choosing, Group, GroupBody, Options};
-use super::choose_quality::{outputs, subtitle_groups};
-use super::{Act, Around, Big, DISCARD, Pick, Picks, Readout, Scene, live_options, steps, tone};
+use super::choose_quality::{
+    format_missing_required_warning, hls_audio_groups, outputs, subtitle_groups,
+};
+use super::{
+    Act, Around, Big, DISCARD, Note, Pick, Picks, Readout, Scene, live_options, steps, tone,
+};
 use crate::format;
 use crate::tasks::Row;
 
@@ -18,6 +22,10 @@ pub(super) fn scene(
 ) -> Scene {
     let mut groups = Vec::new();
     let mut live = false;
+    let mut can_clip = false;
+    let mut missing_required = None;
+    let mut ready = true;
+    let mut start_detail = None;
     let (state, big, line) = match recognized {
         Recognized::Paired { bytes } => {
             let container = picks.web_container.unwrap_or(Container::Mp4);
@@ -66,6 +74,26 @@ pub(super) fn scene(
         }
         Recognized::Hls(probe) => {
             live = probe.live;
+            can_clip = !probe.live;
+            let offer_ref = Offer::Confirm(Recognized::Hls(probe.clone()));
+            missing_required = picks.missing_required_languages(&offer_ref, around.settings);
+            if picks.requires_manual_audio_choice(&offer_ref) {
+                ready = false;
+            }
+            match picks.clip_validation(&offer_ref) {
+                Ok(Some(range)) => {
+                    let s = format::clock_ms(range.start_ms());
+                    let e = range
+                        .end_ms()
+                        .map_or_else(|| tr!("结尾", "結尾", "end").to_owned(), format::clock_ms);
+                    start_detail = Some(tr_format!("截取 {s}–{e}", "截取 {s}–{e}", "Clip {s}–{e}"));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    ready = false;
+                }
+            }
+            groups.extend(hls_audio_groups(probe, picks));
             groups.extend(live_options::hls_groups(probe, picks));
             groups.extend(subtitle_groups(probe, picks));
             groups.push(outputs(picks.output, picks.audio_only, picks.more_formats));
@@ -123,7 +151,7 @@ pub(super) fn scene(
         ),
     };
     groups.push(choose::folder(picks, around));
-    choose::waiting(
+    let mut scene = choose::waiting(
         Readout {
             state: state.into(),
             tone: tone(),
@@ -134,6 +162,8 @@ pub(super) fn scene(
         Some(Choosing {
             options: Options::None,
             groups,
+            can_clip,
+            missing_required: missing_required.clone(),
         }),
         vec![
             DISCARD,
@@ -144,9 +174,15 @@ pub(super) fn scene(
                     tr!("开始下载", "開始下載", "Start download")
                 }
                 .to_owned(),
-                detail: None,
-                ready: true,
+                detail: start_detail,
+                ready,
             },
         ],
-    )
+    );
+    if let Some(ref missing) = missing_required {
+        scene
+            .notes
+            .push(Note::warn(format_missing_required_warning(missing)));
+    }
+    scene
 }

@@ -92,6 +92,10 @@ pub use failure::{
     ConnectionKind, Failure, FailureDetail, FailureKind, HttpFailureDetail, LiveOfflineState,
     is_expired_download, live_offline_state, maybe_a_page,
 };
+pub use failure_detail::{
+    format_integrity_failure, format_leftover, format_merge_unsupported,
+    translate_stream_probe_reason,
+};
 pub use flv_live::{FlvLiveProgress, FlvLiveStage};
 pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
@@ -128,16 +132,20 @@ pub use schedule::{
     ScheduleLimit, ScheduleRule, evaluate_after_queue_gate,
 };
 pub use service::{
-    AddOptions, Answer, AppendSubtitles, AppendSubtitlesOutcome, BrowserVideo, CloudPhase,
-    CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events, GitHub, Handle,
-    MediaStreamKind, MediaStreamOrigin, MediaWarning, MismatchItem, Offer, OutputEntries,
-    OutputPreview, PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved,
-    Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
-    UnconfirmedSource, UpdateDownload, WebProgress,
+    AddOptions, Answer, AppendSubtitles, AppendSubtitlesOutcome, AppendableSubtitleTrack,
+    BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event,
+    Events, GitHub, Handle, MediaStreamKind, MediaStreamOrigin, MediaWarning, MismatchItem, Offer,
+    OutputEntries, OutputPreview, PasteProbeHandle, PasteVideoPreview, PasteVideoProbe,
+    PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, RequiredTracksCheck,
+    Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
+    UnconfirmedSource, UpdateDownload, WebProgress, can_append_subtitles,
+    resolve_required_hls_tracks, resolve_required_web_tracks, subtitle_format_label,
 };
 pub use settings::{
-    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme, UpdateMode,
-    normalize_dht_bootstrap_nodes, parse_dht_bootstrap_text,
+    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme,
+    TrackLanguageError, UpdateMode, normalize_dht_bootstrap_nodes, normalize_track_language_tag,
+    normalize_track_languages, parse_dht_bootstrap_text, parse_track_languages_text,
+    track_language_matches,
 };
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;

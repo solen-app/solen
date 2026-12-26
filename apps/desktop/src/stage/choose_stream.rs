@@ -17,51 +17,67 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
             title: title(stream, index, streams),
             detail: describe_stream(stream),
             tag: stream_tag(stream),
+            tooltip: Some(hs_m3u8_core::bare_url(&stream.url)),
             selected: index == picks.tier,
             usable: stream.probed.is_ok(),
         })
         .collect();
+    disambiguate_colliding_items(&mut items, streams);
     items.sort_by_key(|item| rank(&streams[item.at]));
     let current = streams.get(picks.tier);
     let start_detail = current.and_then(picked_detail);
     let tracks = current.and_then(StreamOption::tracks);
     let is_direct_file = current.is_some_and(|s| s.file().is_some());
-    let action = if picks.audio.is_some() {
+    let is_live = current.is_some_and(|s| matches!(&s.probed, Ok(StreamMedia::Hls(p)) if p.live));
+    let needs_track_step = current.is_some_and(|s| match &s.probed {
+        Ok(StreamMedia::Hls(p)) => p.master.as_ref().is_some_and(|m| {
+            m.variants.len() > 1
+                || m.audio.iter().filter(|a| !a.alternate).nth(1).is_some()
+                || !m.subtitles.is_empty()
+        }),
+        Ok(StreamMedia::Web(w)) => w.choices.len() > 1,
+        _ => false,
+    });
+    let action = if picks.paired_sound.is_some() {
         tr!("合并音画", "合併影音", "Combine tracks")
+    } else if is_live {
+        tr!("开始录制", "開始錄製", "Start recording")
+    } else if needs_track_step {
+        tr!("下一步 · 选轨", "下一步 · 選軌", "Next · Select tracks")
     } else if tracks.is_some_and(|t| t.video_only()) && !is_direct_file {
-        tr!("仅保存画面", "僅儲存畫面", "Video only")
+        tr!("下载画面", "下載畫面", "Download video")
     } else if tracks.is_some_and(|t| t.audio_only()) {
-        tr!("仅保存音频", "僅儲存音訊", "Audio only")
+        tr!("下载音频", "下載音訊", "Download audio")
     } else {
-        tr!("选择视频", "選擇影片", "Choose video")
+        tr!("开始下载", "開始下載", "Start download")
     };
     choose::waiting(
         Readout {
-            state: tr!("选择视频", "選擇影片", "Choose video").into(),
+            state: tr!("选择媒体", "選擇媒體", "Select media").into(),
             tone: tone(),
             big: Big::Figure {
                 number: streams.len().to_string(),
                 unit: Some(
                     if streams.len() == 1 {
-                        tr!("个来源", "個來源", "source")
+                        tr!("个候选", "個候選", "candidate")
                     } else {
-                        tr!("个来源", "個來源", "sources")
+                        tr!("个候选", "個候選", "candidates")
                     }
                     .to_owned(),
                 ),
             },
             line: tr!(
-                "选择要下载的视频来源",
-                "選擇要下載的影片來源",
-                "Select a video source"
+                "检测到多个媒体内容，请选择要下载的一项",
+                "偵測到多個媒體內容，請選擇要下載的一項",
+                "Multiple media items detected. Select one to continue."
             )
             .to_owned(),
         },
         steps::waiting(row, Ask::Stream, &[tr!("下载", "下載", "Download")]),
-        Some(Choosing {
-            options: Options::Streams(items),
-            groups: sounds(streams, picks).into_iter().collect(),
-        }),
+        Some(Choosing::new(
+            Options::Streams(items),
+            sounds(streams, picks).into_iter().collect(),
+        )),
         choose::headers(row)
             .filter(|_| streams.iter().all(|s| s.probed.is_err()))
             .into_iter()
@@ -70,7 +86,7 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
                 DISCARD,
                 Act::Start {
                     label: action.to_owned(),
-                    detail: if picks.audio.is_some() {
+                    detail: if picks.paired_sound.is_some() {
                         None
                     } else {
                         start_detail
@@ -102,46 +118,61 @@ fn time(ms: u64) -> String {
     format::clock(std::time::Duration::from_secs(((ms + 500) / 1000).max(1)))
 }
 
+fn best_hls_tier_label(probe: &hs_m3u8_core::Probe) -> Option<String> {
+    let master = probe.master.as_ref()?;
+    let best = master.variants.iter().max_by_key(|v| {
+        let pixels = v
+            .resolution
+            .map_or(0, |r| u64::from(r.width) * u64::from(r.height));
+        (pixels, v.bandwidth.unwrap_or(0))
+    })?;
+    Some(format::variant(best))
+}
+
 fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> String {
     let mut parts = Vec::new();
     if stream.previous {
         parts.push(tr!("上次选择", "上次選擇", "Previous").to_owned());
     }
     if let Some(t) = stream.tracks() {
-        parts.push(match (t.video, t.audio) {
-            (Some(_), true) => match &stream.probed {
-                Ok(StreamMedia::File(_)) => tr!("保存原片", "儲存原片", "Save original").to_owned(),
-                Ok(StreamMedia::Hls(probe)) if probe.live => {
-                    tr!("直播流", "直播串流", "Live stream").to_owned()
-                }
-                Ok(StreamMedia::Hls(probe))
-                    if probe
-                        .master
-                        .as_ref()
-                        .is_some_and(|master| master.variants.len() > 1) =>
+        match (t.video, t.audio) {
+            (Some((w, h)), true) => {
+                if matches!(&stream.probed, Ok(StreamMedia::Hls(probe)) if probe.live) {
+                    parts.push(tr!("直播流", "直播串流", "Live stream").to_owned());
+                    parts.push(format!("{w} × {h}"));
+                } else if let Ok(StreamMedia::Hls(probe)) = &stream.probed
+                    && let Some(master) = &probe.master
+                    && master.variants.len() > 1
                 {
-                    tr!("可选画质", "可選畫質", "Choose quality").to_owned()
+                    let count = master.variants.len();
+                    parts.push(tr_format!(
+                        "{count} 档画质",
+                        "{count} 檔畫質",
+                        "{count} qualities"
+                    ));
+                    parts.push(format!("{w} × {h}"));
+                } else {
+                    parts.push(format!("{w} × {h}"));
                 }
-                _ => tr!("有声视频", "有聲影片", "Video with audio").to_owned(),
-            },
-            (Some(_), false) if stream.paired_audio.is_some() => tr!(
-                "视频 + 独立音轨",
-                "影片 + 獨立音軌",
-                "Video + separate audio"
-            )
-            .to_owned(),
-            (Some(_), false) if stream.file().is_some() => tr!(
-                "保存原片 · 无声",
-                "儲存原片 · 無聲",
-                "Save original · Silent"
-            )
-            .to_owned(),
-            (Some(_), false) => tr!("仅画面", "僅畫面", "Video only").to_owned(),
-            (None, _) if t.single => audio_label(streams, index),
-            (None, _) => tr!("多音轨音频", "多音軌音訊", "Multiple audio tracks").to_owned(),
-        });
-        if let Some((w, h)) = t.video {
-            parts.push(format!("{w} × {h}"));
+            }
+            (None, true) => {
+                if t.single {
+                    parts.push(audio_label(streams, index));
+                } else {
+                    parts.push(tr!("多音轨音频", "多音軌音訊", "Multi-track audio").to_owned());
+                }
+            }
+            (Some((w, h)), false) if stream.paired_audio.is_some() => {
+                parts.push(format!("{w} × {h}"));
+                parts.push(tr!("含独立音轨", "含獨立音軌", "With separate audio").to_owned());
+            }
+            (Some((w, h)), false) => {
+                parts.push(format!("{w} × {h}"));
+                parts.push(tr!("无声画面", "無聲畫面", "Muted video").to_owned());
+            }
+            (None, false) => {
+                parts.push(audio_label(streams, index));
+            }
         }
         parts.extend(t.duration_ms.map(time));
     } else {
@@ -150,22 +181,37 @@ fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> Strin
             Ok(StreamMedia::Hls(probe)) => {
                 if probe.live {
                     parts.push(tr!("直播流", "直播串流", "Live stream").to_owned());
+                    if let Some(best) = best_hls_tier_label(probe) {
+                        parts.push(best);
+                    }
                 } else if let Some(master) = &probe.master
                     && master.variants.len() > 1
                 {
                     let count = master.variants.len();
                     parts.push(tr_format!(
-                        "可选画质 · {count} 档",
-                        "可選畫質 · {count} 檔",
-                        "Choose quality · {count} options"
+                        "{count} 档画质",
+                        "{count} 檔畫質",
+                        "{count} qualities"
                     ));
+                    if let Some(best) = best_hls_tier_label(probe) {
+                        parts.push(tr_format!("最高 {best}", "最高 {best}", "Up to {best}"));
+                    }
                 } else if let Some(master) = &probe.master
                     && let [only] = master.variants.as_slice()
                 {
-                    parts.push(tr!("视频流", "影音串流", "Video stream").to_owned());
                     parts.push(format::variant(only));
                 } else {
-                    parts.push(tr!("视频流", "影音串流", "Video stream").to_owned());
+                    let dur = format::probe_duration(probe);
+                    if !dur.is_zero() {
+                        parts.push(tr_format!(
+                            "视频流 · {}",
+                            "影音串流 · {}",
+                            "Video stream · {}",
+                            format::clock(dur)
+                        ));
+                    } else {
+                        parts.push(tr!("视频流", "影音串流", "Video stream").to_owned());
+                    }
                 }
             }
             Ok(StreamMedia::File(f)) => match f.tracks {
@@ -173,8 +219,16 @@ fn title(stream: &StreamOption, index: usize, streams: &[StreamOption]) -> Strin
                     parts.push(tr!("受保护的媒体", "受保護的媒體", "Protected media").to_owned())
                 }
                 _ => {
-                    parts.push(tr!("保存原片", "儲存原片", "Save original").to_owned());
-                    parts.push(file_format_tag(f));
+                    if let Some(label) = stream
+                        .label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.contains("://"))
+                    {
+                        parts.push(label.to_owned());
+                    } else {
+                        parts.push(file_format_tag(f));
+                    }
                     if let Some(len) = f.length {
                         parts.push(format::bytes(len));
                     }
@@ -195,7 +249,7 @@ fn audio_label(streams: &[StreamOption], index: usize) -> String {
         .iter()
         .filter(|s| s.tracks().is_some_and(|t| t.audio_only()))
         .count();
-    tr_format!("仅音频 {n}", "僅音訊 {n}", "Audio only {n}")
+    tr_format!("音频轨 {n}", "音訊軌 {n}", "Audio track {n}")
 }
 
 fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
@@ -204,7 +258,7 @@ fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
     let paired = selected.paired_audio;
     let mut chips = vec![Chip::new(
         tr!("不合并", "不合併", "None").to_owned(),
-        picks.audio.is_none(),
+        picks.paired_sound.is_none(),
         Pick::Sound(None),
     )];
     for (i, s) in streams.iter().enumerate() {
@@ -221,7 +275,7 @@ fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
         }
         chips.push(Chip::new(
             label.join(" · "),
-            picks.audio == Some(i),
+            picks.paired_sound == Some(i),
             Pick::Sound(Some(i)),
         ));
     }
@@ -231,7 +285,7 @@ fn sounds(streams: &[StreamOption], picks: &Picks) -> Option<Group> {
     })
 }
 
-/// 一条流的详情说明：清晰度线索 + HLS 档数/时长 或 直链视频大小/续传能力，失败时写原因。
+/// 一条流的详情说明：来源渠道 + 媒体参数（档数/时长/编码/体积/续传能力），默认不拼入冗长的技术 URL。
 fn describe_stream(stream: &StreamOption) -> String {
     let mut parts = vec![match &stream.source {
         StreamSource::Page => tr!("内置网页", "內建網頁", "In-app browser").to_owned(),
@@ -246,19 +300,20 @@ fn describe_stream(stream: &StreamOption) -> String {
         Ok(StreamMedia::Hls(probe)) => {
             if let Some(master) = &probe.master
                 && let [only] = master.variants.as_slice()
+                && let Some(codec) = format::variant_codec(only)
             {
-                parts.push(format::variant(only));
+                parts.push(codec.to_owned());
             }
             parts.extend(format::describe(probe));
         }
         Ok(StreamMedia::File(info)) => {
-            if let Some(label) = &stream.label
-                && !label
-                    .strip_suffix(['p', 'P'])
-                    .is_some_and(|n| n.parse::<u32>().is_ok())
-                && !label.contains("://")
+            if let Some(name) = info
+                .file_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
             {
-                parts.push(label.clone());
+                parts.push(name.to_owned());
             }
             parts.push(info.length.map_or_else(
                 || tr!("大小未知", "大小未知", "Unknown size").to_owned(),
@@ -279,13 +334,77 @@ fn describe_stream(stream: &StreamOption) -> String {
                 tr!("未找到可用视频", "未找到可用影片", "No video available").to_owned()
             }
             StreamSource::PluginSearch(kind) => format::failure(kind).reason.to_owned(),
-            _ => reason.clone(),
+            _ => solen_app::translate_stream_probe_reason(reason, crate::i18n::current()),
         }),
     }
-    if stream.file().is_some() || matches!(stream.probed, Ok(StreamMedia::Hls(_)) | Err(_)) {
-        parts.push(short(&stream.url));
-    }
     parts.join(" · ")
+}
+
+/// 仅当多条候选的 `(title, detail, tag)` 完全相同时，向发生碰撞的行追加最短可区分 URL 路径，日常保持列表降噪。
+fn disambiguate_colliding_items(items: &mut [Item], streams: &[StreamOption]) {
+    let mut groups: std::collections::HashMap<(String, String, Option<String>), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        groups
+            .entry((item.title.clone(), item.detail.clone(), item.tag.clone()))
+            .or_default()
+            .push(idx);
+    }
+    for indices in groups.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let urls: Vec<&Url> = indices.iter().map(|&i| &streams[items[i].at].url).collect();
+        let all_same_host = urls
+            .first()
+            .and_then(|u| u.host_str())
+            .is_some_and(|h0| urls.iter().all(|u| u.host_str() == Some(h0)));
+        for (pos, &item_idx) in indices.iter().enumerate() {
+            let url = urls[pos];
+            let hint = if !all_same_host {
+                short(url)
+            } else {
+                differentiating_path_hint(url, &urls)
+            };
+            if !hint.is_empty() {
+                items[item_idx].detail = format!("{} · {hint}", items[item_idx].detail);
+            }
+        }
+    }
+}
+
+fn differentiating_path_hint(target: &Url, peers: &[&Url]) -> String {
+    let segs: Vec<&str> = target
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    if segs.is_empty() {
+        return short(target);
+    }
+    // 找首个与任一同伴不同的路径段位置，展示从该差异段至末尾的紧凑路径
+    for idx in 0..segs.len() {
+        let differs = peers.iter().any(|other| {
+            let other_segs: Vec<&str> = other
+                .path_segments()
+                .map(|s| s.filter(|p| !p.is_empty()).collect())
+                .unwrap_or_default();
+            other_segs.get(idx) != Some(&segs[idx])
+        });
+        if differs {
+            let tail = &segs[idx..];
+            let joined = if tail.len() <= 2 {
+                tail.join("/")
+            } else {
+                format!("{}/…/{}", tail[0], tail[tail.len() - 1])
+            };
+            return if idx > 0 {
+                format!("…/{joined}")
+            } else {
+                format!("/{joined}")
+            };
+        }
+    }
+    short(target)
 }
 
 /// 选中流的按钮副标签：HLS 为清晰度档数，直链视频为清晰度线索与文件大小（或格式标签）。
@@ -438,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_file_tags_and_details_show_format_size_and_label() {
+    fn stream_file_tags_and_details_describe_entity_without_raw_url_noise_or_action_verbs() {
         let info = FileInfo {
             url: Url::parse("https://cdn.example.com/media/clip.webm").unwrap(),
             length: Some(12_500_000),
@@ -460,11 +579,45 @@ mod tests {
                 tracks: Err(solen_app::page::Inspection::Unknown),
             }))),
         };
+        let streams = [option.clone()];
+        let row_title = title(&option, 0, &streams);
+        assert_eq!(row_title, "1080p · 12.5 MB");
+        assert!(!row_title.contains("保存原片"));
         assert_eq!(stream_tag(&option).as_deref(), Some("WebM"));
-        assert_eq!(
-            describe_stream(&option),
-            "内置网页 · 12.5 MB · cdn.example.com/…/clip.webm"
-        );
+        // 日常无碰撞时副标题不露出 cdn.example.com/…/clip.webm
+        assert_eq!(describe_stream(&option), "内置网页 · 12.5 MB");
         assert_eq!(picked_detail(&option).as_deref(), Some("1080p · 12.5 MB"));
+
+        // 多条同名同参数候选碰撞时自动追加最短差异路径消歧
+        let mut second = option.clone();
+        second.url = Url::parse("https://cdn.example.com/trailer/clip.webm").unwrap();
+        if let Ok(StreamMedia::File(ref mut f)) = second.probed {
+            f.info.url = second.url.clone();
+        }
+        let pair = [option, second];
+        let mut items: Vec<Item> = pair
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| Item {
+                at: idx,
+                title: title(s, idx, &pair),
+                detail: describe_stream(s),
+                tag: stream_tag(s),
+                tooltip: Some(hs_m3u8_core::bare_url(&s.url)),
+                selected: idx == 0,
+                usable: true,
+            })
+            .collect();
+        disambiguate_colliding_items(&mut items, &pair);
+        assert!(
+            items[0].detail.contains("/media/clip.webm"),
+            "{}",
+            items[0].detail
+        );
+        assert!(
+            items[1].detail.contains("/trailer/clip.webm"),
+            "{}",
+            items[1].detail
+        );
     }
 }

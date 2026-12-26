@@ -21,7 +21,7 @@ pub(super) fn probe_window_duration(probe: &Probe) -> Option<Duration> {
 }
 
 /// 为 HLS / DASH 直播构建「录制起点（滑窗回看）」与「定时收尾」控件组。
-pub(super) fn hls_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
+pub(crate) fn hls_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
     if !probe.live {
         return Vec::new();
     }
@@ -105,7 +105,7 @@ pub(super) fn hls_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
 }
 
 /// 为 HTTP-FLV 直播确认页构建「成品格式（MP4 / MKV）」与「定时收尾」控件组。
-pub(super) fn flv_groups(picks: &Picks) -> Vec<Group> {
+pub(crate) fn flv_groups(picks: &Picks) -> Vec<Group> {
     let max_secs = picks.live_options.max_duration_secs;
     vec![
         Group {

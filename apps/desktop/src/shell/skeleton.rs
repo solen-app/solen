@@ -66,10 +66,11 @@ const ASIDE_TOP_SHARE: f32 = 300. / 900.;
 const ASIDE_LIST_GAP: f32 = 48.;
 const ASIDE_LIST_TOP: f32 = 72.;
 const ASIDE_BELOW: f32 = 302.;
-/// 各档的一列：宽、离圆盘（HLS 为最外一环）多远、一档的高。
-const TIER_WIDTH: f32 = 210.;
+/// 各档的一列：最小宽、最大宽、离圆盘（HLS 为最外一环）多远、一档的高。
+const TIER_MIN_WIDTH: f32 = 216.;
+const TIER_MAX_WIDTH: f32 = 296.;
 const TIER_GAP: f32 = 24.;
-const TIER_HEIGHT: f32 = 54.;
+const TIER_HEIGHT: f32 = 60.;
 /// 文件列表一行的高。
 const FILE_HEIGHT: f32 = 40.;
 
@@ -169,12 +170,24 @@ pub(super) struct TorrentFilesPanel {
     _task: Task<()>,
 }
 
+/// 已完成点播视频零视频流量补字幕的展开面板状态。
+pub(super) struct SubtitleAppendPanel {
+    id: TaskId,
+    open: bool,
+    tracks: Option<Result<Vec<solen_app::AppendableSubtitleTrack>, String>>,
+    selected: std::collections::BTreeSet<usize>,
+    appending: bool,
+    feedback: Option<Result<String, String>>,
+    _task: Option<Task<()>>,
+}
+
 impl Shell {
     /// 任务 `row` 的舞台：`scene` 为它此刻要填的，放在 `layout`。返回的一层撑满窗口（原点即窗口的原点）。
     pub(super) fn render_stage(
         &self,
         row: &Row,
         scene: Scene,
+        stage_thumb: Option<std::sync::Arc<gpui_kit::RenderImage>>,
         layout: Layout,
         cx: &Context<Self>,
     ) -> Div {
@@ -197,13 +210,22 @@ impl Shell {
         } = scene;
         let output = self.outputs.get(&row.task.id);
         let editing = output.is_some_and(|d| !d.picks.cloud);
-        let compact_actions = layout.right - layout.left < 700. && acts.len() >= 4;
+        let stage_width = layout.right - layout.left;
+        let wide_start_button = acts.iter().any(|a| match a {
+            stage::Act::Start { label, detail, .. } => {
+                label.chars().count() + detail.as_ref().map_or(0, |d| d.chars().count()) > 22
+            }
+            _ => false,
+        });
+        let compact_actions =
+            (stage_width < 700. && acts.len() >= 4) || (wide_start_button && stage_width < 780.);
+        let drop_start_detail = stage_width < 620.;
         for act in &mut acts {
             if let stage::Act::Start { ready, detail, .. } = act {
                 if editing && output.is_some_and(|d| !d.ready()) {
                     *ready = false;
                 }
-                if compact_actions {
+                if drop_start_detail {
                     *detail = None;
                 }
             }
@@ -215,38 +237,60 @@ impl Shell {
                 ..
             })
         );
-        let layout = if editing || choosing_stream {
-            let radius = (layout.height * 0.118).clamp(78., 124.);
+        let clip_expanded = self.picks.get(&row.task.id).is_some_and(|p| p.clip_enabled);
+        let done_panel_expanded = row.task.status == Status::Done
+            && (self
+                .subtitle_append
+                .as_ref()
+                .is_some_and(|p| p.id == row.task.id && p.open)
+                || row
+                    .task
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.media.as_deref())
+                    .is_some_and(|m| m.clip.is_some()));
+        let layout = if editing || choosing_stream || done_panel_expanded {
+            let radius = (layout.height * 0.105).clamp(72., 106.);
             let top = if layout.single || self.return_to_batch.is_some() {
-                SINGLE_TITLE_BOTTOM + 12.
+                SINGLE_TITLE_BOTTOM + 8.
             } else {
-                TITLE_HEIGHT + 104.
+                TITLE_HEIGHT + 86.
+            };
+            let share = if clip_expanded || done_panel_expanded {
+                0.255
+            } else {
+                0.295
             };
             Layout {
                 radius,
-                center: (layout.center.0, (layout.height * 0.34).max(top + radius)),
+                center: (layout.center.0, (layout.height * share).max(top + radius)),
                 ..layout
             }
         } else {
             layout
         };
         let id = row.task.id;
-        // 各档列在圆盘（HLS 为最外一环）右边：舞台右边放不下时圆盘往左挪，至多挪到最外一环贴着舞台的左边
-        let layout = match &choosing {
+        // 各档列在圆盘（HLS 为最外一环）右边：根据舞台剩余宽度自适应拓宽画质卡片，舞台右边放不下时圆盘往左挪
+        let (layout, tier_col_width) = match &choosing {
             Some(Choosing {
                 options: Options::Tiers { rings, .. },
                 ..
             }) => {
                 let extent = rings.iter().map(|(_, ratio)| *ratio).fold(1., f32::max);
                 let reach = layout.radius * extent;
-                let fits = layout.right - TIER_WIDTH - TIER_GAP - reach;
+                let max_avail = layout.right - layout.left - 2. * reach - TIER_GAP;
+                let col_w = max_avail.clamp(TIER_MIN_WIDTH, TIER_MAX_WIDTH);
+                let fits = layout.right - col_w - TIER_GAP - reach;
                 let x = layout.center.0.min(fits).max(layout.left + reach);
-                Layout {
-                    center: (x, layout.center.1),
-                    ..layout
-                }
+                (
+                    Layout {
+                        center: (x, layout.center.1),
+                        ..layout
+                    },
+                    col_w,
+                )
             }
-            _ => layout,
+            _ => (layout, TIER_MIN_WIDTH),
         };
         let (center, radius) = match at {
             DiscAt::Stage { scale } => (layout.center, layout.radius * scale),
@@ -295,8 +339,40 @@ impl Shell {
         if let Some(Choosing {
             options,
             mut groups,
+            can_clip,
+            missing_required,
         }) = choosing
         {
+            if let Some(offer) = stage::offer(row)
+                && matches!(
+                    offer,
+                    solen_app::Offer::Quality(_)
+                        | solen_app::Offer::WebQuality(_)
+                        | solen_app::Offer::Confirm(solen_app::Recognized::Hls(_))
+                )
+            {
+                let meta = crate::vod_picker::VodMediaMeta::from_offer(
+                    offer,
+                    &row.task.spec.title,
+                    &row.task.spec.url,
+                    None,
+                    None,
+                );
+                // 舞台左上与圆盘已展示标题、来源域名和当前档位；仅当来源带有 HTTPS 封面图时补充封面条，释放一屏纵向呼吸空间
+                if meta.thumbnail_url.is_some() {
+                    content.push(
+                        crate::vod_picker::render_media_header(&meta, stage_thumb, false)
+                            .into_any_element(),
+                    );
+                }
+            }
+            if let Some(ref missing) = missing_required {
+                let warn_text = stage::format_missing_required_warning(missing);
+                deferred_notes.retain(|n| n.text != warn_text);
+                content.push(
+                    crate::vod_picker::render_missing_required_banner(missing).into_any_element(),
+                );
+            }
             match options {
                 Options::None => {}
                 Options::Tiers { items, rings } => {
@@ -305,41 +381,46 @@ impl Shell {
                     let selected = items.iter().find(|item| item.selected).map(|item| item.at);
                     placed.extend(rings_around(&rings, selected, layout, cx));
                     let left = layout.center.0 + layout.radius * extent + TIER_GAP;
-                    if left + TIER_WIDTH <= layout.right {
+                    if left + tier_col_width <= layout.right {
                         const TIER_GAP_Y: f32 = 4.;
                         const TIER_PAD_Y: f32 = 4.;
                         let row_step = TIER_HEIGHT + TIER_GAP_Y;
-                        let min_top = TITLE_HEIGHT + ASIDE_LIST_TOP;
-                        let bottom = layout.center.1 + layout.radius * extent;
+                        let min_top = TITLE_HEIGHT + 56.;
+                        let bottom = layout.center.1 + layout.radius * extent + 28.;
                         let available = (bottom - min_top).max(TIER_HEIGHT + TIER_PAD_Y * 2.);
                         let total = (items.len() as f32 * row_step - TIER_GAP_Y).max(TIER_HEIGHT)
                             + TIER_PAD_Y * 2.;
-                        let viewport_h = if total > available {
+                        let needs_scroll = total > available;
+                        let viewport_h = if needs_scroll {
                             let visible = ((available - TIER_PAD_Y * 2. + TIER_GAP_Y) / row_step)
                                 .floor()
                                 .max(1.);
                             (visible * row_step - TIER_GAP_Y + TIER_PAD_Y * 2.).min(available)
                         } else {
-                            total
+                            total + 6.
                         };
                         let top = (layout.center.1 - viewport_h / 2.)
                             .clamp(min_top, (bottom - viewport_h).max(min_top));
+                        let list_el = self.options_list(id, items, cx).py(px(TIER_PAD_Y)).h_auto();
+                        let list_child: AnyElement = if needs_scroll {
+                            list_el
+                                .pr(px(6.))
+                                .overflow_y_scrollbar()
+                                .id(("tiers", id.0 as u64))
+                                .into_any_element()
+                        } else {
+                            list_el.into_any_element()
+                        };
                         placed.push(
                             div()
                                 .absolute()
                                 .left(px(left))
                                 .top(px(top))
-                                .w(px(TIER_WIDTH))
+                                .w(px(tier_col_width))
                                 .max_h(px(viewport_h))
                                 .flex()
                                 .flex_col()
-                                .child(
-                                    self.options_list(id, items, cx)
-                                        .py(px(TIER_PAD_Y))
-                                        .h_auto()
-                                        .overflow_y_scrollbar()
-                                        .id(("tiers", id.0 as u64)),
-                                )
+                                .child(list_child)
                                 .into_any_element(),
                         );
                     } else {
@@ -390,6 +471,77 @@ impl Shell {
             if !groups.is_empty() {
                 content.push(self.groups_row(id, groups, cx).into_any_element());
             }
+            if can_clip
+                && let Some(offer) = stage::offer(row)
+                && let Some(clip_st) = self.clip_inputs.as_ref().filter(|st| st.id == id)
+            {
+                let start_input = &clip_st.start;
+                let end_input = &clip_st.end;
+                let tasks_ref = self.tasks.read(cx);
+                let picks = self
+                    .picks
+                    .get(&id)
+                    .filter(|p| p.since == row.since)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        stage::default_picks(row, offer, Some(tasks_ref.settings()))
+                    });
+                let total_duration = match offer {
+                    solen_app::Offer::Quality(probe)
+                    | solen_app::Offer::Confirm(solen_app::Recognized::Hls(probe)) => {
+                        let d = format::probe_duration(probe);
+                        (!probe.live && !d.is_zero()).then_some(d)
+                    }
+                    _ => None,
+                };
+                let validation = picks.clip_validation(offer);
+                let has_input_text = !picks.clip_start_text.trim().is_empty()
+                    || !picks.clip_end_text.trim().is_empty();
+                let entity_toggle = cx.entity();
+                let entity_clear = cx.entity();
+                let start_for_clear = start_input.clone();
+                let end_for_clear = end_input.clone();
+                content.push(
+                    crate::vod_picker::render_clip_section(
+                        crate::vod_picker::ClipSectionSpec {
+                            id_prefix: "stage",
+                            clip_enabled: picks.clip_enabled,
+                            has_input_text,
+                            start_input,
+                            end_input,
+                            validation,
+                            total_duration,
+                            toward: Toward::Left,
+                        },
+                        move |window, cx| {
+                            entity_toggle.update(cx, |this, cx| {
+                                this.pick(id, Pick::ToggleClip, cx);
+                                this.sync_output(window, cx);
+                            });
+                        },
+                        move |window, cx| {
+                            entity_clear.update(cx, |this, cx| {
+                                start_for_clear.update(cx, |s, cx| {
+                                    s.set_value(String::new(), window, cx);
+                                });
+                                end_for_clear.update(cx, |e, cx| {
+                                    e.set_value(String::new(), window, cx);
+                                });
+                                this.pick(
+                                    id,
+                                    Pick::ClipTimes {
+                                        start: String::new(),
+                                        end: String::new(),
+                                    },
+                                    cx,
+                                );
+                                this.sync_output(window, cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
         }
         if editing {
             content.push(self.output_editor(id, cx).into_any_element());
@@ -408,10 +560,14 @@ impl Shell {
             content.push(self.source_recovery_section(row, cx).into_any_element());
         }
         if !stats.is_empty() {
+            let has_done_media = row.task.status == Status::Done
+                && row.task.result.as_ref().is_some_and(|r| r.media.is_some());
             let columns = if layout.single {
                 stats.len().min(2)
+            } else if has_done_media {
+                3
             } else {
-                stats.len()
+                stats.len().min(4)
             };
             content.push(
                 widgets::stats_with_limit(
@@ -426,6 +582,23 @@ impl Shell {
         }
         if let Some(review) = stage::recording_review(row, &self.tasks) {
             content.push(review.into_any_element());
+        }
+        if !deferred_notes.is_empty() {
+            content.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(
+                        deferred_notes
+                            .into_iter()
+                            .map(|note| widgets::note(note.text, note.warn)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(section) = self.subtitle_append_section(row, cx) {
+            content.push(section.into_any_element());
         }
         if show_checksum {
             content.push(self.checksum_section(row, cx).into_any_element());
@@ -456,20 +629,6 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        if !deferred_notes.is_empty() {
-            content.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .children(
-                        deferred_notes
-                            .into_iter()
-                            .map(|note| widgets::note(note.text, note.warn)),
-                    )
-                    .into_any_element(),
-            );
-        }
         if !files.is_empty() {
             content.push(cloud_files(files, &self.cloud_scroll).into_any_element());
         }
@@ -492,7 +651,11 @@ impl Shell {
             _ => theme::accent(),
         };
         let compact_unconfirmed = source_recovery && row.unconfirmed_source.is_some();
-        let below_disc_gap = if compact_unconfirmed { 16. } else { BELOW_DISC };
+        let below_disc_gap = if editing || done_panel_expanded || compact_unconfirmed {
+            16.
+        } else {
+            BELOW_DISC
+        };
         let below_top = match at {
             DiscAt::Aside => layout.height - BOTTOM - ASIDE_BELOW,
             DiscAt::Stage { .. } => center.1 + reach + below_disc_gap,
@@ -516,6 +679,7 @@ impl Shell {
                     | stage::Act::OpenDiskAccessSettings { primary: true }
                     | stage::Act::RecheckDiskAccess { primary: true }
                     | stage::Act::RelaunchForDiskAccess { primary: true }
+                    | stage::Act::ReconfigureClip { .. }
                     | stage::Act::DownloadWebView2
             )
         });
@@ -551,11 +715,13 @@ impl Shell {
             .flex()
             .flex_col()
             .justify_end()
-            .gap(px(if editing || compact_unconfirmed {
-                12.
-            } else {
-                20.
-            }))
+            .gap(px(
+                if editing || done_panel_expanded || compact_unconfirmed {
+                    10.
+                } else {
+                    20.
+                },
+            ))
             .when(
                 !(editing || choosing_stream) || layout.height >= 800.,
                 |col| col.child(widgets::steps(steps, now).flex_none()),
@@ -568,7 +734,11 @@ impl Shell {
                         .pr(px(14.))
                         .flex()
                         .flex_col()
-                        .gap(px(if editing { 10. } else { 16. }))
+                        .gap(px(if editing || done_panel_expanded {
+                            9.
+                        } else {
+                            16.
+                        }))
                         .children(content)
                         .overflow_y_scrollbar()
                         .id(("stage-content", id.0 as u64)),
@@ -702,126 +872,29 @@ impl Shell {
             })
     }
 
-    /// 一列可选的（各档、各条流）：选中的照「选中」的画法，朝圆盘的左边亮；不能用的写原因、点不了。
+    /// 一列可选的（各档、各条流）：复用统一选轨列表组件（含悬停原始技术地址 Tooltip 与键盘焦点激活）。
     fn options_list(&self, id: TaskId, items: Vec<Item>, cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .children(items.into_iter().map(|item| {
-                let at = item.at;
-                let row = div()
-                    .id(("option", at))
-                    .flex()
-                    .items_center()
-                    .gap(px(16.))
-                    .px(px(14.))
-                    .py(px(8.))
-                    .rounded(px(CONTROL_RADIUS))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .text_color(if item.usable {
-                                        theme::ink()
-                                    } else {
-                                        theme::ink_3()
-                                    })
-                                    .child(item.title),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.))
-                                    .text_size(px(12.))
-                                    .truncate()
-                                    .text_color(if item.usable {
-                                        theme::ink_2()
-                                    } else {
-                                        theme::warn()
-                                    })
-                                    .child(item.detail),
-                            ),
-                    )
-                    .children(item.tag.map(|tag| {
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(theme::ink_2())
-                            .child(tag)
-                    }));
-                let row = if item.selected && item.usable {
-                    widgets::lit(row, Toward::Left, theme::accent())
-                } else {
-                    row.border_1().border_color(gpui_kit::transparent_black())
-                };
-                if item.usable {
-                    row.cursor_pointer()
-                        .hover(|style| style.bg(theme::wash()))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.pick(id, Pick::Tier(at), cx)),
-                        )
-                } else {
-                    row
-                }
-            }))
+        let entity = cx.entity();
+        crate::vod_picker::render_options_list("stage", items, Toward::Left, move |at, _, cx| {
+            entity.update(cx, |this, cx| this.pick(id, Pick::Tier(at), cx));
+        })
     }
 
-    /// 内容区里的几组选项，横排：小标题与可选的几项，或保存目录与「更改」。
+    /// 内容区里的几组选项：复用统一选轨芯片组组件。
     fn groups_row(&self, id: TaskId, groups: Vec<Group>, cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_x(px(32.))
-            .gap_y(px(16.))
-            .children(groups.into_iter().enumerate().map(|(index, group)| {
-                let body: AnyElement = match group.body {
-                    GroupBody::Chips(chips) => div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .children(chips.into_iter().enumerate().map(|(at, chip)| {
-                            let chip_id = ("chip", index * 100 + at);
-                            if let Some(pick) = chip.pick {
-                                widgets::chip(
-                                    chip_id,
-                                    chip.label,
-                                    chip.selected,
-                                    Toward::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.pick(id, pick.clone(), cx)
-                                    }),
-                                )
-                            } else {
-                                widgets::chip_disabled(chip_id, chip.label)
-                            }
-                        }))
-                        .into_any_element(),
-                    GroupBody::Folder(path) => div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(widgets::field(path).w(px(220.)))
-                        .child(
-                            Button::new("folder", tr!("更改", "更改", "Change"), Kind::Secondary)
-                                .size(Size::Small)
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.pick_folder(id, cx)),
-                                ),
-                        )
-                        .into_any_element(),
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(widgets::caption(group.caption))
-                    .child(body)
-            }))
+        let entity_pick = cx.entity();
+        let entity_folder = cx.entity();
+        crate::vod_picker::render_groups_row(
+            "stage",
+            groups,
+            Toward::Left,
+            move |pick, _, cx| {
+                entity_pick.update(cx, |this, cx| this.pick(id, pick, cx));
+            },
+            move |_, cx| {
+                entity_folder.update(cx, |this, cx| this.pick_folder(id, cx));
+            },
+        )
     }
 
     /// 舞台的底：点舞台上没有控件的地方，键盘焦点落到舞台上（上下键换一档，见 keys）。
@@ -1554,6 +1627,478 @@ impl Shell {
             col = col.child(panel_body);
         }
         Some(col)
+    }
+
+    fn subtitle_append_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
+        if !solen_app::can_append_subtitles(&row.task)
+            || !row.idle()
+            || row.present.as_ref().is_none_or(|p| p.shown.is_none())
+        {
+            return None;
+        }
+        let id = row.task.id;
+        let panel = self.subtitle_append.as_ref().filter(|p| p.id == id);
+        let is_open = panel.is_some_and(|p| p.open);
+        let feedback = panel.and_then(|p| p.feedback.clone());
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.5))
+                    .text_color(theme::ink_2())
+                    .child(tr!(
+                        "零视频流量追加外挂字幕（仅读取来源字幕分片，0 B 视频流量）",
+                        "零視訊流量追加外掛字幕（僅讀取來源字幕片段，0 B 視訊流量）",
+                        "Zero-video-traffic subtitle backfill (fetches subtitle segments only, 0 B video)"
+                    )),
+            )
+            .child(
+                Button::new(
+                    "toggle-append-subtitles",
+                    if is_open {
+                        tr!("收起", "收合", "Hide")
+                    } else {
+                        tr!("补充字幕", "補充字幕", "Add subtitles")
+                    },
+                    Kind::Secondary,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_subtitle_append_panel(id, cx);
+                })),
+            );
+
+        let mut col = div()
+            .p(px(12.))
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::wash())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(header);
+
+        if let Some(panel) = panel.filter(|p| p.open) {
+            let body: AnyElement = match &panel.tracks {
+                None => div()
+                    .text_size(px(12.5))
+                    .text_color(theme::ink_3())
+                    .child(tr!(
+                        "正在核对来源清单与可用字幕轨…",
+                        "正在核對來源清單與可用字幕軌…",
+                        "Checking source manifest for available subtitle tracks…"
+                    ))
+                    .into_any_element(),
+                Some(Err(reason)) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(widgets::note(reason.clone(), true))
+                    .child(
+                        div().child(
+                            Button::new(
+                                "retry-probe-append-subs",
+                                tr!("重试探测", "重試探測", "Retry"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.probe_subtitle_append_tracks(id, cx);
+                                },
+                            )),
+                        ),
+                    )
+                    .into_any_element(),
+                Some(Ok(tracks)) if tracks.is_empty() => widgets::note(
+                    tr!(
+                        "来源主播放列表中未声明独立字幕轨",
+                        "來源主播放清單中未宣告獨立字幕軌",
+                        "Source manifest declares no subtitle tracks"
+                    ),
+                    false,
+                )
+                .into_any_element(),
+                Some(Ok(tracks)) => {
+                    let addable_count = tracks
+                        .iter()
+                        .filter(|t| t.supported && !t.already_downloaded)
+                        .count();
+                    let downloaded_any = tracks.iter().any(|t| t.already_downloaded);
+                    let unsupported_any =
+                        tracks.iter().any(|t| !t.supported && !t.already_downloaded);
+                    let chips = tracks.iter().enumerate().map(|(at, track)| {
+                        let mut label = track
+                            .name
+                            .clone()
+                            .or_else(|| track.language.clone())
+                            .unwrap_or_else(|| {
+                                tr_format!("字幕 {}", "字幕 {}", "Subtitle {}", track.index + 1)
+                            });
+                        if let Some(lang) = &track.language
+                            && track
+                                .name
+                                .as_ref()
+                                .is_some_and(|n| !n.eq_ignore_ascii_case(lang))
+                        {
+                            label = format!("{label} ({lang})");
+                        }
+                        if !track.format_label.is_empty() {
+                            label = format!("{label} · {}", track.format_label);
+                        }
+                        if track.forced {
+                            label =
+                                tr_format!("{label} · 强制", "{label} · 強制", "{label} · Forced");
+                        }
+                        let chip_id = ("append-sub-chip", at);
+                        if !track.supported {
+                            widgets::chip_disabled(
+                                chip_id,
+                                tr_format!(
+                                    "{label} · 格式不支持",
+                                    "{label} · 格式不支援",
+                                    "{label} · Unsupported"
+                                ),
+                            )
+                        } else if track.already_downloaded {
+                            widgets::chip_disabled(
+                                chip_id,
+                                tr_format!(
+                                    "{label} · 已下载",
+                                    "{label} · 已下載",
+                                    "{label} · Downloaded"
+                                ),
+                            )
+                        } else {
+                            let idx = track.index;
+                            let checked = panel.selected.contains(&idx);
+                            widgets::chip(
+                                chip_id,
+                                label,
+                                checked,
+                                Toward::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_appendable_subtitle_track(id, idx, cx);
+                                }),
+                            )
+                        }
+                    });
+
+                    let selected_count = panel.selected.len();
+                    let appending = panel.appending;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .when(addable_count >= 2, |left| {
+                                            left.child(
+                                                Button::new(
+                                                    "append-subs-select-all",
+                                                    tr!(
+                                                        "全选可新增",
+                                                        "全選可新增",
+                                                        "Select all new"
+                                                    ),
+                                                    Kind::Text,
+                                                )
+                                                .size(Size::Small)
+                                                .disabled(appending)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_all_new_appendable_subtitles(
+                                                        id, cx,
+                                                    );
+                                                })),
+                                            )
+                                        })
+                                        .when(addable_count == 0, |left| {
+                                            let zero_hint = match (downloaded_any, unsupported_any) {
+                                                (false, true) => tr!(
+                                                    "来源中的字幕轨格式暂不支持提取为 .srt",
+                                                    "來源中的字幕軌格式暫不支援擷取為 .srt",
+                                                    "Subtitle tracks in source use unsupported formats"
+                                                ),
+                                                (true, true) => tr!(
+                                                    "可提取的字幕轨均已下载，其余格式暂不支持",
+                                                    "可擷取的字幕軌均已下載，其餘格式暫不支援",
+                                                    "All supported subtitle tracks are already downloaded"
+                                                ),
+                                                _ => tr!(
+                                                    "全部可用字幕轨均已下载",
+                                                    "全部可用字幕軌均已下載",
+                                                    "All available subtitle tracks are already downloaded"
+                                                ),
+                                            };
+                                            left.child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(theme::ink_3())
+                                                    .child(zero_hint),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new(
+                                        "submit-append-subtitles",
+                                        if appending {
+                                            tr!(
+                                                "正在拉取字幕…",
+                                                "正在拉取字幕…",
+                                                "Downloading subtitles…"
+                                            )
+                                            .to_owned()
+                                        } else if selected_count > 0 {
+                                            tr_format!(
+                                                "下载所选字幕 ({selected_count}) · .srt",
+                                                "下載所選字幕 ({selected_count}) · .srt",
+                                                "Download subtitles ({selected_count}) · .srt"
+                                            )
+                                        } else {
+                                            tr!(
+                                                "选择要补充的字幕",
+                                                "選擇要補充的字幕",
+                                                "Select subtitles to add"
+                                            )
+                                            .to_owned()
+                                        },
+                                        Kind::Primary,
+                                    )
+                                    .size(Size::Small)
+                                    .disabled(appending || selected_count == 0)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.submit_subtitle_append(id, cx);
+                                    })),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            };
+            col = col.child(body);
+        }
+
+        if let Some(fb) = feedback {
+            col = col.child(match fb {
+                Ok(msg) => widgets::note(msg, false),
+                Err(err) => widgets::note(err, true),
+            });
+        }
+        Some(col)
+    }
+
+    pub(super) fn set_subtitle_append_panel_open(
+        &mut self,
+        id: TaskId,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if open {
+            let already_open = self
+                .subtitle_append
+                .as_ref()
+                .is_some_and(|p| p.id == id && p.open);
+            if !already_open {
+                self.probe_subtitle_append_tracks(id, cx);
+            }
+        } else if let Some(panel) = &mut self.subtitle_append
+            && panel.id == id
+        {
+            panel.open = false;
+            cx.notify();
+        }
+    }
+
+    fn toggle_subtitle_append_panel(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.subtitle_append
+            && panel.id == id
+        {
+            panel.open = !panel.open;
+            let need_probe = panel.open && panel.tracks.is_none() && panel._task.is_none();
+            if need_probe {
+                self.probe_subtitle_append_tracks(id, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        self.probe_subtitle_append_tracks(id, cx);
+    }
+
+    fn probe_subtitle_append_tracks(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let handle = self.tasks.read(cx).service().probe_appendable_subtitles(id);
+        let task = cx.spawn(async move |this, cx| {
+            let result = match handle.await {
+                Ok(Ok(tracks)) => Ok(tracks),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(join.to_string()),
+            };
+            let _gone = this.update(cx, |this, cx| {
+                if let Some(panel) = &mut this.subtitle_append
+                    && panel.id == id
+                {
+                    let mut preselect = std::collections::BTreeSet::new();
+                    if let Ok(tracks) = &result {
+                        for t in tracks {
+                            if t.supported && !t.already_downloaded && preselect.is_empty() {
+                                preselect.insert(t.index);
+                            }
+                        }
+                    }
+                    panel.selected = preselect;
+                    panel.tracks = Some(result);
+                    panel._task = None;
+                    cx.notify();
+                }
+            });
+        });
+        self.subtitle_append = Some(SubtitleAppendPanel {
+            id,
+            open: true,
+            tracks: None,
+            selected: std::collections::BTreeSet::new(),
+            appending: false,
+            feedback: None,
+            _task: Some(task),
+        });
+        cx.notify();
+    }
+
+    fn toggle_appendable_subtitle_track(
+        &mut self,
+        id: TaskId,
+        sub_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .subtitle_append
+            .as_mut()
+            .filter(|p| p.id == id && !p.appending)
+        else {
+            return;
+        };
+        if !panel.selected.remove(&sub_idx) {
+            panel.selected.insert(sub_idx);
+        }
+        panel.feedback = None;
+        cx.notify();
+    }
+
+    fn select_all_new_appendable_subtitles(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .subtitle_append
+            .as_mut()
+            .filter(|p| p.id == id && !p.appending)
+        else {
+            return;
+        };
+        if let Some(Ok(tracks)) = &panel.tracks {
+            panel.selected = tracks
+                .iter()
+                .filter(|t| t.supported && !t.already_downloaded)
+                .map(|t| t.index)
+                .collect();
+            panel.feedback = None;
+            cx.notify();
+        }
+    }
+
+    fn submit_subtitle_append(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .subtitle_append
+            .as_mut()
+            .filter(|p| p.id == id && !p.appending && !p.selected.is_empty())
+        else {
+            return;
+        };
+        let subtitles: Vec<usize> = panel.selected.iter().copied().collect();
+        panel.appending = true;
+        panel.feedback = None;
+        let appended_indices = panel.selected.clone();
+        let handle = self.tasks.read(cx).service().append_subtitles(
+            id,
+            solen_app::AppendSubtitles {
+                subtitles,
+                delivery: solen_app::SubtitleDelivery::SidecarSrt,
+            },
+        );
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = match handle.await {
+                Ok(Ok(out)) => Ok(out),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(join.to_string()),
+            };
+            let _gone = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(out) => {
+                        let files_count = out.subtitle_files.len();
+                        let cues_count = out.cues;
+                        this.tasks.update(cx, |tasks, cx| {
+                            tasks.record_subtitles_appended(id, files_count, cues_count, cx);
+                        });
+                        if let Some(panel) = &mut this.subtitle_append
+                            && panel.id == id
+                        {
+                            panel.appending = false;
+                            panel._task = None;
+                            panel.selected.clear();
+                            if let Some(Ok(tracks)) = &mut panel.tracks {
+                                for t in tracks {
+                                    if appended_indices.contains(&t.index) {
+                                        t.already_downloaded = true;
+                                    }
+                                }
+                            }
+                            let names: Vec<String> = out
+                                .subtitle_files
+                                .iter()
+                                .filter_map(|p| {
+                                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                                })
+                                .collect();
+                            panel.feedback = Some(Ok(tr_format!(
+                                "已写入 {files_count} 个外挂字幕（{cues_count} 条）：{}",
+                                "已寫入 {files_count} 個外掛字幕（{cues_count} 條）：{}",
+                                "Saved {files_count} sidecar subtitle(s) ({cues_count} cues): {}",
+                                names.join(", ")
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(panel) = &mut this.subtitle_append
+                            && panel.id == id
+                        {
+                            panel.appending = false;
+                            panel._task = None;
+                            panel.feedback = Some(Err(err));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if let Some(panel) = &mut self.subtitle_append
+            && panel.id == id
+        {
+            panel._task = Some(task);
+        }
+        cx.notify();
     }
 
     fn toggle_torrent_options(

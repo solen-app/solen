@@ -219,6 +219,29 @@ pub enum FailureDetail {
         direct: bool,
         detail: String,
     },
+    ExpectedMediaGotPage,
+    DrmProtected,
+    PostBodyTooLarge {
+        max_mib: usize,
+    },
+    PostRedirect {
+        status: u16,
+    },
+    PostGotHtml,
+    PostCancelled,
+    PluginReplacing,
+    PluginTimedOut {
+        secs: u64,
+    },
+    PluginCrashed {
+        detail: String,
+    },
+    PluginBroken {
+        detail: String,
+    },
+    PluginSystem {
+        detail: String,
+    },
     Raw {
         text: String,
     },
@@ -965,6 +988,84 @@ impl FailureDetail {
                 direct,
                 detail,
             } => explain_connection(*kind, *direct, detail, lang),
+            Self::ExpectedMediaGotPage => match lang {
+                Language::Hans => "地址返回的是网页，不是视频流或文件".to_owned(),
+                Language::Hant => "位址回傳的是網頁，不是影音串流或檔案".to_owned(),
+                Language::English => {
+                    "The URL returned a web page instead of a media stream or file".to_owned()
+                }
+            },
+            Self::DrmProtected => match lang {
+                Language::Hans => "该网站的内容受 DRM 保护，无法下载".to_owned(),
+                Language::Hant => "該網站的內容受 DRM 保護，無法下載".to_owned(),
+                Language::English => {
+                    "This content is DRM-protected and cannot be downloaded".to_owned()
+                }
+            },
+            Self::PostBodyTooLarge { max_mib } => match lang {
+                Language::Hans => format!("POST 请求体超过上限（{max_mib} MiB）"),
+                Language::Hant => format!("POST 請求體超過上限（{max_mib} MiB）"),
+                Language::English => format!("POST request body exceeds limit ({max_mib} MiB)"),
+            },
+            Self::PostRedirect { status } => match lang {
+                Language::Hans => {
+                    format!("服务器返回重定向 HTTP {status}（显式 POST 下载不自动跟随重定向）")
+                }
+                Language::Hant => {
+                    format!("伺服器回傳重新導向 HTTP {status}（明確 POST 下載不自動跟隨重新導向）")
+                }
+                Language::English => format!(
+                    "Server returned redirect HTTP {status} (explicit POST downloads do not follow redirects)"
+                ),
+            },
+            Self::PostGotHtml => match lang {
+                Language::Hans => "服务器返回了网页（HTML）而非可下载文件，已拒绝写入".to_owned(),
+                Language::Hant => "伺服器回傳了網頁（HTML）而非可下載檔案，已拒絕寫入".to_owned(),
+                Language::English => {
+                    "Server returned an HTML page instead of a downloadable file".to_owned()
+                }
+            },
+            Self::PostCancelled => match lang {
+                Language::Hans => {
+                    "显式 POST 下载已取消（不自动重放，如需重试请重新提交）".to_owned()
+                }
+                Language::Hant => {
+                    "明確 POST 下載已取消（不自動重播，如需重試請重新提交）".to_owned()
+                }
+                Language::English => {
+                    "Explicit POST download cancelled (not replayed automatically; resubmit to retry)"
+                        .to_owned()
+                }
+            },
+            Self::PluginReplacing => match lang {
+                Language::Hans => "插件正在更换版本，请稍后再试".to_owned(),
+                Language::Hant => "外掛正在更換版本，請稍後再試".to_owned(),
+                Language::English => {
+                    "Plugin is updating to a new version; try again shortly".to_owned()
+                }
+            },
+            Self::PluginTimedOut { secs } => match lang {
+                Language::Hans => format!("插件操作超过 {secs} 秒未完成"),
+                Language::Hant => format!("外掛操作超過 {secs} 秒未完成"),
+                Language::English => format!("Plugin operation timed out after {secs} s"),
+            },
+            Self::PluginCrashed { detail } => match lang {
+                Language::Hans => format!("插件进程异常：{detail}"),
+                Language::Hant => format!("外掛行程異常：{detail}"),
+                Language::English => english_with_ascii_detail("Plugin process crashed", detail),
+            },
+            Self::PluginBroken { detail } => match lang {
+                Language::Hans => format!("插件无法运行：{detail}"),
+                Language::Hant => format!("外掛無法執行：{detail}"),
+                Language::English => english_with_ascii_detail("Plugin cannot run", detail),
+            },
+            Self::PluginSystem { detail } => match lang {
+                Language::Hans => format!("无法启动插件进程：{detail}"),
+                Language::Hant => format!("無法啟動外掛行程：{detail}"),
+                Language::English => {
+                    english_with_ascii_detail("Failed to launch plugin process", detail)
+                }
+            },
             Self::Raw { text } => text.clone(),
         }
     }
@@ -1061,15 +1162,362 @@ fn merge_unsupported_code(reason: &MergeUnsupported) -> String {
     match reason {
         MergeUnsupported::Codec {
             codec, container, ..
-        } => format!("{codec:?} -> {container:?}"),
+        } => format!("{codec} -> {container:?}"),
         MergeUnsupported::Mp3SampleRate { sample_rate, .. } => {
             format!("mp3-{sample_rate}Hz")
         }
         MergeUnsupported::SubtitleTooLong { bytes, .. } => format!("subtitle-{bytes}B"),
         MergeUnsupported::Eac3ShortFrames { .. } => "eac3-short-frames".to_owned(),
         MergeUnsupported::Eac3Substreams { .. } => "eac3-substreams".to_owned(),
-        _ => reason.to_string(),
+        MergeUnsupported::ParamsUnknown { .. } => "params-unknown".to_owned(),
+        MergeUnsupported::LayoutChanged { .. } => "layout-changed".to_owned(),
+        MergeUnsupported::ParamsChanged { .. } => "params-changed".to_owned(),
+        MergeUnsupported::ConfigChanged { .. } => "config-changed".to_owned(),
+        MergeUnsupported::StreamChangedInGroup { .. } => "stream-changed".to_owned(),
+        MergeUnsupported::ParamsChangedInGroup { .. } => "params-changed-in-group".to_owned(),
+        MergeUnsupported::FormatChangedInGroup { .. } => "format-changed-in-group".to_owned(),
+        MergeUnsupported::DtsNotIncreasing { .. } => "dts-not-increasing".to_owned(),
+        MergeUnsupported::TimestampJump { .. } => "timestamp-jump".to_owned(),
+        MergeUnsupported::NoKeyframe { .. } => "no-keyframe".to_owned(),
+        MergeUnsupported::UntimedPackedAudio { .. } => "untimed-packed-audio".to_owned(),
+        MergeUnsupported::NoStreams => "no-streams".to_owned(),
     }
+}
+
+/// 按生效语言渲染 `hs_m3u8_core::MergeUnsupported`（用于实时活动日志与完成/失败提示，零简体中文穿透）。
+pub fn format_merge_unsupported(reason: &MergeUnsupported, lang: Language) -> String {
+    match (reason, lang) {
+        (
+            MergeUnsupported::Codec {
+                codec, container, ..
+            },
+            Language::Hans,
+        ) => {
+            format!("编码 {codec} 无法写入 {container:?}")
+        }
+        (
+            MergeUnsupported::Codec {
+                codec, container, ..
+            },
+            Language::Hant,
+        ) => {
+            format!("編碼 {codec} 無法寫入 {container:?}")
+        }
+        (
+            MergeUnsupported::Codec {
+                codec, container, ..
+            },
+            Language::English,
+        ) => {
+            format!("Codec {codec} is not supported in {container:?}")
+        }
+        (MergeUnsupported::Mp3SampleRate { sample_rate, .. }, Language::Hans) => {
+            format!("MP3 采样率 {sample_rate} Hz 无法写入当前容器")
+        }
+        (MergeUnsupported::Mp3SampleRate { sample_rate, .. }, Language::Hant) => {
+            format!("MP3 取樣率 {sample_rate} Hz 無法寫入目前容器")
+        }
+        (MergeUnsupported::Mp3SampleRate { sample_rate, .. }, Language::English) => {
+            format!("MP3 sample rate {sample_rate} Hz is incompatible with container")
+        }
+        (MergeUnsupported::SubtitleTooLong { bytes, .. }, Language::Hans) => {
+            format!("单条字幕过长（{bytes} 字节）")
+        }
+        (MergeUnsupported::SubtitleTooLong { bytes, .. }, Language::Hant) => {
+            format!("單條字幕過長（{bytes} 位元組）")
+        }
+        (MergeUnsupported::SubtitleTooLong { bytes, .. }, Language::English) => {
+            format!("Subtitle packet too large ({bytes} bytes)")
+        }
+        (
+            MergeUnsupported::Eac3ShortFrames { .. } | MergeUnsupported::Eac3Substreams { .. },
+            Language::Hans,
+        ) => "E-AC-3 帧结构与 MP4 容器不兼容".to_owned(),
+        (
+            MergeUnsupported::Eac3ShortFrames { .. } | MergeUnsupported::Eac3Substreams { .. },
+            Language::Hant,
+        ) => "E-AC-3 音訊框結構與 MP4 容器不相容".to_owned(),
+        (
+            MergeUnsupported::Eac3ShortFrames { .. } | MergeUnsupported::Eac3Substreams { .. },
+            Language::English,
+        ) => "E-AC-3 frame layout is incompatible with MP4".to_owned(),
+        (MergeUnsupported::ParamsUnknown { .. }, Language::Hans) => {
+            "无法识别轨道编码参数".to_owned()
+        }
+        (MergeUnsupported::ParamsUnknown { .. }, Language::Hant) => {
+            "無法識別軌道編碼參數".to_owned()
+        }
+        (MergeUnsupported::ParamsUnknown { .. }, Language::English) => {
+            "Unknown stream codec parameters".to_owned()
+        }
+        (
+            MergeUnsupported::LayoutChanged { .. }
+            | MergeUnsupported::ParamsChanged { .. }
+            | MergeUnsupported::ConfigChanged { .. }
+            | MergeUnsupported::StreamChangedInGroup { .. }
+            | MergeUnsupported::ParamsChangedInGroup { .. }
+            | MergeUnsupported::FormatChangedInGroup { .. },
+            Language::Hans,
+        ) => "流编码参数或轨道布局中途发生变化".to_owned(),
+        (
+            MergeUnsupported::LayoutChanged { .. }
+            | MergeUnsupported::ParamsChanged { .. }
+            | MergeUnsupported::ConfigChanged { .. }
+            | MergeUnsupported::StreamChangedInGroup { .. }
+            | MergeUnsupported::ParamsChangedInGroup { .. }
+            | MergeUnsupported::FormatChangedInGroup { .. },
+            Language::Hant,
+        ) => "串流編碼參數或軌道佈局中途發生變化".to_owned(),
+        (
+            MergeUnsupported::LayoutChanged { .. }
+            | MergeUnsupported::ParamsChanged { .. }
+            | MergeUnsupported::ConfigChanged { .. }
+            | MergeUnsupported::StreamChangedInGroup { .. }
+            | MergeUnsupported::ParamsChangedInGroup { .. }
+            | MergeUnsupported::FormatChangedInGroup { .. },
+            Language::English,
+        ) => "Stream codec parameters or track layout changed mid-stream".to_owned(),
+        (
+            MergeUnsupported::DtsNotIncreasing { .. } | MergeUnsupported::TimestampJump { .. },
+            Language::Hans,
+        ) => "媒体时间戳跳变或非单调递增".to_owned(),
+        (
+            MergeUnsupported::DtsNotIncreasing { .. } | MergeUnsupported::TimestampJump { .. },
+            Language::Hant,
+        ) => "媒體時間戳記跳變或非單調遞增".to_owned(),
+        (
+            MergeUnsupported::DtsNotIncreasing { .. } | MergeUnsupported::TimestampJump { .. },
+            Language::English,
+        ) => "Non-monotonic or discontinuous media timestamps".to_owned(),
+        (MergeUnsupported::NoKeyframe { .. }, Language::Hans) => "视频流缺少关键帧".to_owned(),
+        (MergeUnsupported::NoKeyframe { .. }, Language::Hant) => "視訊串流缺少關鍵影格".to_owned(),
+        (MergeUnsupported::NoKeyframe { .. }, Language::English) => {
+            "Video stream contains no keyframes".to_owned()
+        }
+        (MergeUnsupported::UntimedPackedAudio { .. }, Language::Hans) => {
+            "打包音频分片缺少同步时间戳".to_owned()
+        }
+        (MergeUnsupported::UntimedPackedAudio { .. }, Language::Hant) => {
+            "打包音訊分片缺少同步時間戳記".to_owned()
+        }
+        (MergeUnsupported::UntimedPackedAudio { .. }, Language::English) => {
+            "Packed audio segment lacks sync timestamp".to_owned()
+        }
+        (MergeUnsupported::NoStreams, Language::Hans) => "没有可合并的音视频流".to_owned(),
+        (MergeUnsupported::NoStreams, Language::Hant) => "沒有可合併的影音串流".to_owned(),
+        (MergeUnsupported::NoStreams, Language::English) => {
+            "No mergeable media streams found".to_owned()
+        }
+    }
+}
+
+/// 按生效语言渲染 `hs_m3u8_core::IntegrityFailure`（用于分片重试信号与校验提示）。
+pub fn format_integrity_failure(kind: &IntegrityFailure, lang: Language) -> String {
+    match (kind, lang) {
+        (IntegrityFailure::Padding | IntegrityFailure::CipherLength(_), Language::Hans) => {
+            "解密数据校验失败".to_owned()
+        }
+        (IntegrityFailure::Padding | IntegrityFailure::CipherLength(_), Language::Hant) => {
+            "解密資料驗證失敗".to_owned()
+        }
+        (IntegrityFailure::Padding | IntegrityFailure::CipherLength(_), Language::English) => {
+            "Decryption padding or length mismatch".to_owned()
+        }
+        (IntegrityFailure::RangeLength { expected, found }, Language::Hans) => {
+            format!("字节长度不符（期望 {expected}，收到 {found}）")
+        }
+        (IntegrityFailure::RangeLength { expected, found }, Language::Hant) => {
+            format!("位元組長度不符（期望 {expected}，收到 {found}）")
+        }
+        (IntegrityFailure::RangeLength { expected, found }, Language::English) => {
+            format!("Byte length mismatch (expected {expected}, got {found})")
+        }
+        (IntegrityFailure::UnrecognizedSegment(_), Language::Hans) => {
+            "不是有效的媒体分片".to_owned()
+        }
+        (IntegrityFailure::UnrecognizedSegment(_), Language::Hant) => {
+            "不是有效的媒體分片".to_owned()
+        }
+        (IntegrityFailure::UnrecognizedSegment(_), Language::English) => {
+            "Unrecognized media segment".to_owned()
+        }
+        (IntegrityFailure::NotWebVtt(_), Language::Hans) => "字幕分片格式无效".to_owned(),
+        (IntegrityFailure::NotWebVtt(_), Language::Hant) => "字幕分片格式無效".to_owned(),
+        (IntegrityFailure::NotWebVtt(_), Language::English) => {
+            "Invalid subtitle segment".to_owned()
+        }
+        (
+            IntegrityFailure::NotFmp4(_)
+            | IntegrityFailure::Fmp4BoxTooSmall { .. }
+            | IntegrityFailure::Fmp4TrailingBytes { .. }
+            | IntegrityFailure::Fmp4Malformed { .. }
+            | IntegrityFailure::Fmp4OpenBoxTooLarge { .. },
+            Language::Hans,
+        ) => "fMP4 分片结构损坏".to_owned(),
+        (
+            IntegrityFailure::NotFmp4(_)
+            | IntegrityFailure::Fmp4BoxTooSmall { .. }
+            | IntegrityFailure::Fmp4TrailingBytes { .. }
+            | IntegrityFailure::Fmp4Malformed { .. }
+            | IntegrityFailure::Fmp4OpenBoxTooLarge { .. },
+            Language::Hant,
+        ) => "fMP4 分片結構損壞".to_owned(),
+        (
+            IntegrityFailure::NotFmp4(_)
+            | IntegrityFailure::Fmp4BoxTooSmall { .. }
+            | IntegrityFailure::Fmp4TrailingBytes { .. }
+            | IntegrityFailure::Fmp4Malformed { .. }
+            | IntegrityFailure::Fmp4OpenBoxTooLarge { .. },
+            Language::English,
+        ) => "Malformed fMP4 segment".to_owned(),
+    }
+}
+
+/// 按生效语言渲染 `hs_m3u8_core::Leftover`（消除 `Leftover::Display` 的硬编码简体中文）。
+pub fn format_leftover(item: &hs_m3u8_core::Leftover, lang: Language) -> String {
+    let path = item.path.display();
+    let cause = &item.cause;
+    match (&item.kind, lang) {
+        (hs_m3u8_core::LeftoverKind::Removable, Language::Hans) => {
+            format!("删除 {path} 失败：{cause}")
+        }
+        (hs_m3u8_core::LeftoverKind::Removable, Language::Hant) => {
+            format!("刪除 {path} 失敗：{cause}")
+        }
+        (hs_m3u8_core::LeftoverKind::Removable, Language::English) => {
+            english_with_ascii_detail(&format!("Failed to delete {path}"), cause)
+        }
+        (hs_m3u8_core::LeftoverKind::Displaced { target }, Language::Hans) => {
+            format!(
+                "旧输出未能放回 {}，现位于 {path}：{cause}",
+                target.display()
+            )
+        }
+        (hs_m3u8_core::LeftoverKind::Displaced { target }, Language::Hant) => {
+            format!(
+                "舊輸出未能放回 {}，現位於 {path}：{cause}",
+                target.display()
+            )
+        }
+        (hs_m3u8_core::LeftoverKind::Displaced { target }, Language::English) => {
+            english_with_ascii_detail(
+                &format!(
+                    "Previous output could not be restored to {}, left at {path}",
+                    target.display()
+                ),
+                cause,
+            )
+        }
+        (hs_m3u8_core::LeftoverKind::Installed, Language::Hans) => {
+            format!("撤下新输出 {path} 失败：{cause}")
+        }
+        (hs_m3u8_core::LeftoverKind::Installed, Language::Hant) => {
+            format!("撤下新輸出 {path} 失敗：{cause}")
+        }
+        (hs_m3u8_core::LeftoverKind::Installed, Language::English) => {
+            english_with_ascii_detail(&format!("Failed to roll back output {path}"), cause)
+        }
+        (hs_m3u8_core::LeftoverKind::WorkDir, Language::Hans) => {
+            format!("任务目录 {path} 未完全清理：{cause}")
+        }
+        (hs_m3u8_core::LeftoverKind::WorkDir, Language::Hant) => {
+            format!("任務目錄 {path} 未完全清理：{cause}")
+        }
+        (hs_m3u8_core::LeftoverKind::WorkDir, Language::English) => english_with_ascii_detail(
+            &format!("Working directory {path} was not fully cleaned"),
+            cause,
+        ),
+    }
+}
+
+/// 将选流候选探测失败原因（`StreamOption::probed` 的 `Err`）按生效界面语言渲染。
+pub fn translate_stream_probe_reason(raw: &str, lang: Language) -> String {
+    let trimmed = raw.trim();
+    if lang == Language::Hans {
+        return trimmed.to_owned();
+    }
+    match trimmed {
+        "还没轮到探测它" => {
+            return match lang {
+                Language::Hant => "尚未輪到探測".to_owned(),
+                Language::English => "Not probed yet".to_owned(),
+                Language::Hans => unreachable!(),
+            };
+        }
+        "不支持受保护的媒体" => {
+            return match lang {
+                Language::Hant => "不支援受保護的媒體".to_owned(),
+                Language::English => "Protected media is not supported".to_owned(),
+                Language::Hans => unreachable!(),
+            };
+        }
+        "视频文件为空" => {
+            return match lang {
+                Language::Hant => "影片檔案為空".to_owned(),
+                Language::English => "Video file is empty".to_owned(),
+                Language::Hans => unreachable!(),
+            };
+        }
+        "这是媒体分片，不是完整的视频文件" => {
+            return match lang {
+                Language::Hant => "這是媒體分片，不是完整的影片檔案".to_owned(),
+                Language::English => "Media segment, not a standalone video file".to_owned(),
+                Language::Hans => unreachable!(),
+            };
+        }
+        "返回的内容不是已知的视频格式" => {
+            return match lang {
+                Language::Hant => "回傳的內容不是已知的影片格式".to_owned(),
+                Language::English => "Unrecognized media format".to_owned(),
+                Language::Hans => unreachable!(),
+            };
+        }
+        _ => {}
+    }
+    if let Some(rest) = trimmed.strip_prefix("返回的是网页（")
+        && let Some(ct) = rest.strip_suffix("），不是视频流")
+    {
+        return match lang {
+            Language::Hant => format!("回傳的是網頁（{ct}），不是影音串流"),
+            Language::English => format!("Returned a web page ({ct}), not a media stream"),
+            Language::Hans => unreachable!(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("检测超过 ")
+        && let Some(secs) = rest.strip_suffix(" 秒没有结果，已停止")
+    {
+        return match lang {
+            Language::Hant => format!("檢測超過 {secs} 秒沒有結果，已停止"),
+            Language::English => format!("Probe timed out after {secs} s"),
+            Language::Hans => unreachable!(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("不是视频文件（")
+        && let Some(ct) = rest.strip_suffix('）')
+    {
+        return match lang {
+            Language::Hant => format!("不是影片檔案（{ct}）"),
+            Language::English => format!("Not a video file ({ct})"),
+            Language::Hans => unreachable!(),
+        };
+    }
+    if lang == Language::English
+        && trimmed.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        })
+    {
+        if let Some(code_pos) = trimmed.find("HTTP 状态 ") {
+            let digits: String = trimmed[code_pos + "HTTP 状态 ".len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if !digits.is_empty() {
+                return format!("HTTP {digits}");
+            }
+        }
+        return "Stream probe failed".to_owned();
+    }
+    trimmed.to_owned()
 }
 
 #[cfg(test)]
@@ -1325,6 +1773,23 @@ mod tests {
                 direct: false,
                 detail: "proxy".to_owned(),
             },
+            FailureDetail::ExpectedMediaGotPage,
+            FailureDetail::DrmProtected,
+            FailureDetail::PostBodyTooLarge { max_mib: 16 },
+            FailureDetail::PostRedirect { status: 302 },
+            FailureDetail::PostGotHtml,
+            FailureDetail::PostCancelled,
+            FailureDetail::PluginReplacing,
+            FailureDetail::PluginTimedOut { secs: 30 },
+            FailureDetail::PluginCrashed {
+                detail: "exit code 1".to_owned(),
+            },
+            FailureDetail::PluginBroken {
+                detail: "missing script".to_owned(),
+            },
+            FailureDetail::PluginSystem {
+                detail: "spawn error".to_owned(),
+            },
             FailureDetail::Raw {
                 text: "upstream raw error".to_owned(),
             },
@@ -1341,6 +1806,300 @@ mod tests {
             let encoded = serde_json::to_string(detail).unwrap();
             let decoded: FailureDetail = serde_json::from_str(&encoded).unwrap();
             assert_eq!(&decoded, detail);
+        }
+
+        let leftover = hs_m3u8_core::Leftover {
+            path: std::path::PathBuf::from("/tmp/out.hsdl"),
+            kind: hs_m3u8_core::LeftoverKind::WorkDir,
+            cause: "directory not empty".to_owned(),
+        };
+        assert!(!has_cjk(&format_leftover(&leftover, Language::English)));
+        assert!(format_leftover(&leftover, Language::Hant).contains("任務目錄"));
+
+        assert!(!has_cjk(&format_merge_unsupported(
+            &MergeUnsupported::NoStreams,
+            Language::English
+        )));
+        assert!(!has_cjk(&format_integrity_failure(
+            &IntegrityFailure::Padding,
+            Language::English
+        )));
+        for probe_err in [
+            "还没轮到探测它",
+            "不支持受保护的媒体",
+            "视频文件为空",
+            "这是媒体分片，不是完整的视频文件",
+            "返回的内容不是已知的视频格式",
+            "返回的是网页（text/html），不是视频流",
+            "检测超过 30 秒没有结果，已停止",
+            "不是视频文件（image/png）",
+            "请求 https://cdn.example/a.m3u8 失败：HTTP 状态 403",
+            "其他未知中文探测原因",
+        ] {
+            let hans = translate_stream_probe_reason(probe_err, Language::Hans);
+            let hant = translate_stream_probe_reason(probe_err, Language::Hant);
+            let en = translate_stream_probe_reason(probe_err, Language::English);
+            assert!(!hans.is_empty() && !hant.is_empty() && !en.is_empty());
+            assert!(!has_cjk(&en), "English probe error leaked CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn core_conversions_merge_integrity_and_leftovers_never_leak_cjk_in_english() {
+        use hs_m3u8_core::remux::{Container, Origin, StreamKind};
+        use hs_m3u8_core::{Leftover, LeftoverKind, Url};
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        let u = || Box::new(Url::parse("https://cdn.example/item.m3u8?token=secret123").unwrap());
+        let at = Origin::Track { group: 0, track: 0 };
+
+        let merge_reasons = [
+            MergeUnsupported::Codec {
+                at,
+                kind: StreamKind::Audio,
+                codec: "vorbis",
+                container: Container::Mp4,
+            },
+            MergeUnsupported::Mp3SampleRate {
+                at,
+                sample_rate: 11_025,
+            },
+            MergeUnsupported::SubtitleTooLong { at, bytes: 70_000 },
+            MergeUnsupported::Eac3ShortFrames { at },
+            MergeUnsupported::Eac3Substreams { at },
+            MergeUnsupported::ParamsUnknown {
+                at,
+                kind: StreamKind::Video,
+            },
+            MergeUnsupported::LayoutChanged { at },
+            MergeUnsupported::ConfigChanged {
+                at,
+                kind: StreamKind::Video,
+            },
+            MergeUnsupported::StreamChangedInGroup {
+                at,
+                kind: StreamKind::Audio,
+            },
+            MergeUnsupported::ParamsChangedInGroup {
+                at,
+                kind: StreamKind::Audio,
+            },
+            MergeUnsupported::FormatChangedInGroup { at },
+            MergeUnsupported::DtsNotIncreasing {
+                at,
+                kind: StreamKind::Video,
+            },
+            MergeUnsupported::TimestampJump {
+                at,
+                kind: StreamKind::Video,
+                segment: 2,
+                jump_us: 9_000_000,
+            },
+            MergeUnsupported::NoKeyframe { at },
+            MergeUnsupported::UntimedPackedAudio { at },
+            MergeUnsupported::NoStreams,
+        ];
+        for reason in &merge_reasons {
+            for lang in [Language::Hans, Language::Hant, Language::English] {
+                let s = format_merge_unsupported(reason, lang);
+                assert!(!s.is_empty());
+                if lang == Language::English {
+                    assert!(!has_cjk(&s), "MergeUnsupported leaked CJK: {s}");
+                }
+            }
+            let fd = FailureDetail::from_core(&CoreError::Unsupported(Unsupported::Merge(
+                reason.clone(),
+            )));
+            assert!(!has_cjk(&fd.text(Language::English)));
+        }
+
+        let integrity_items = [
+            IntegrityFailure::Padding,
+            IntegrityFailure::CipherLength(15),
+            IntegrityFailure::RangeLength {
+                expected: 100,
+                found: 42,
+            },
+            IntegrityFailure::UnrecognizedSegment("<html>".to_owned()),
+            IntegrityFailure::NotFmp4("bad".to_owned()),
+            IntegrityFailure::Fmp4BoxTooSmall { at: 0, size: 4 },
+            IntegrityFailure::Fmp4TrailingBytes { at: 8, len: 3 },
+            IntegrityFailure::Fmp4Malformed { at: 16 },
+            IntegrityFailure::Fmp4OpenBoxTooLarge {
+                at: 0,
+                size: 5_000_000_000,
+            },
+        ];
+        for item in &integrity_items {
+            for lang in [Language::Hans, Language::Hant, Language::English] {
+                let s = format_integrity_failure(item, lang);
+                assert!(!s.is_empty());
+                if lang == Language::English {
+                    assert!(!has_cjk(&s), "IntegrityFailure leaked CJK: {s}");
+                }
+            }
+            let fd = FailureDetail::from_core(&CoreError::Integrity {
+                url: u(),
+                kind: item.clone(),
+            });
+            assert!(!fd.text(Language::Hans).contains("secret123"));
+            assert!(!has_cjk(&fd.text(Language::English)));
+        }
+
+        let leftovers = [
+            Leftover {
+                path: PathBuf::from("/tmp/a.tmp"),
+                kind: LeftoverKind::Removable,
+                cause: "permission denied".to_owned(),
+            },
+            Leftover {
+                path: PathBuf::from("/tmp/old.mp4"),
+                kind: LeftoverKind::Displaced {
+                    target: PathBuf::from("/tmp/final.mp4"),
+                },
+                cause: "cross-device link".to_owned(),
+            },
+            Leftover {
+                path: PathBuf::from("/tmp/new.mp4"),
+                kind: LeftoverKind::Installed,
+                cause: "busy".to_owned(),
+            },
+            Leftover {
+                path: PathBuf::from("/tmp/job.hsdl"),
+                kind: LeftoverKind::WorkDir,
+                cause: "底层中文原因".to_owned(),
+            },
+        ];
+        for lo in &leftovers {
+            assert!(!format_leftover(lo, Language::Hans).is_empty());
+            assert!(!format_leftover(lo, Language::Hant).is_empty());
+            let en = format_leftover(lo, Language::English);
+            assert!(!has_cjk(&en), "Leftover leaked CJK: {en}");
+        }
+
+        let core_errors = [
+            CoreError::KeyLength {
+                url: u(),
+                length: 12,
+            },
+            CoreError::Mpd {
+                url: u(),
+                line: 9,
+                what: "缺少属性".to_owned(),
+            },
+            CoreError::NotMediaPlaylist { url: u() },
+            CoreError::LiveNotEnabled,
+            CoreError::ClipBeyondEnd {
+                duration: Duration::from_millis(8_500),
+            },
+            CoreError::ClipLive,
+            CoreError::Unsupported(Unsupported::EmptyPlaylist(u())),
+            CoreError::Unsupported(Unsupported::NoTargetDuration(u())),
+            CoreError::Unsupported(Unsupported::NoSegmentIndex(u())),
+            CoreError::Unsupported(Unsupported::KeyWithoutUri(u())),
+            CoreError::Unsupported(Unsupported::Hls(HlsUnsupported::MixedInit { track: 0 })),
+            CoreError::Unsupported(Unsupported::Hls(HlsUnsupported::FormatChangedInGroup {
+                group: 1,
+                track: 0,
+            })),
+            CoreError::Unsupported(Unsupported::Hls(HlsUnsupported::BandwidthUnknown)),
+            CoreError::Unsupported(Unsupported::InitChangesWithinGroup {
+                track: 0,
+                discontinuity: 2,
+            }),
+            CoreError::Unsupported(Unsupported::DiscontinuityMismatch {
+                track: 1,
+                first: vec![0, 1],
+                found: vec![0],
+            }),
+            CoreError::Unsupported(Unsupported::NoMergeableGroup(u())),
+            CoreError::Unsupported(Unsupported::Fmp4BaseDataOffset { url: u(), at: 64 }),
+            CoreError::Unsupported(Unsupported::TsInit(u())),
+            CoreError::Incomplete { url: u() },
+            CoreError::OutputExists(PathBuf::from("/tmp/v.mp4")),
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::NotEmpty,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::Locked,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::Corrupt("bad json".to_owned()),
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::UnsupportedVersion {
+                    file: "plan.json",
+                    found: 9,
+                    supported: 2,
+                },
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::KindMismatch {
+                    recorded: JobType::Live,
+                    current: JobType::Vod,
+                },
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::NotLiveRecording,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::PreferenceChanged,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::TracksMismatch,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::PlanChanged,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::SelectionGone,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::SourceUnverified,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::FileChanged,
+            },
+            CoreError::WorkDir {
+                path: PathBuf::from("/tmp/v.hsdl"),
+                problem: WorkDirProblem::Unaligned { track: 0 },
+            },
+            CoreError::NothingRecorded,
+            CoreError::NotExpected { url: u() },
+            CoreError::NoSpace {
+                path: PathBuf::from("/tmp"),
+                needed: 4096,
+                available: 512,
+            },
+            CoreError::SystemProxy("代理语法无效".to_owned()),
+            CoreError::HttpClientInit("TLS 初始化失败".to_owned()),
+            CoreError::InvalidInput("起点晚于终点".to_owned()),
+            CoreError::Cancelled,
+        ];
+
+        for err in &core_errors {
+            let fd = FailureDetail::from_core(err);
+            for lang in [Language::Hans, Language::Hant, Language::English] {
+                let s = fd.text(lang);
+                assert!(!s.is_empty());
+                assert!(!s.contains("secret123"), "Query token leaked: {s}");
+                if lang == Language::English {
+                    assert!(!has_cjk(&s), "CoreError English leaked CJK: {s}");
+                }
+            }
         }
     }
 }

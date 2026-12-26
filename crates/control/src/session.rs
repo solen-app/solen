@@ -358,6 +358,15 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             }
             Done::Now(json!({}))
         }
+        Call::ListAppendableSubtitles(call::Id { id }) => {
+            let task = handle.probe_appendable_subtitles(TaskId(id));
+            Done::Later(Box::pin(async move {
+                let tracks = task
+                    .await
+                    .map_err(|_| Fault::internal("探测可补字幕任务意外终止"))??;
+                Ok(json!({ "tracks": tracks }))
+            }))
+        }
         Call::AppendSubtitles(call::AppendSubtitlesParam {
             id,
             subtitles,
@@ -1108,6 +1117,11 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 places_category: req.places_category,
                 toolbox_open: req.toolbox_open,
                 toolbox_path: req.toolbox_path,
+                task_id: req.task_id.map(solen_app::TaskId),
+                clip_open: req.clip_open,
+                clip_start: req.clip_start,
+                clip_end: req.clip_end,
+                append_subtitles_open: req.append_subtitles_open,
                 resize,
             });
             Done::Later(
@@ -1669,6 +1683,8 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         aria2_enabled,
         aria2_port,
         stream_player,
+        required_audio_languages,
+        required_subtitle_languages,
     } = patch;
     let proxy = proxy.as_deref().map(parse_proxy).transpose()?;
     let torrent_proxy = match torrent_proxy {
@@ -1798,6 +1814,8 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         aria2_enabled.map(Setting::Aria2Enabled),
         aria2_port.map(Setting::Aria2Port),
         stream_player.map(Setting::StreamPlayer),
+        required_audio_languages.map(Setting::RequiredAudioLanguages),
+        required_subtitle_languages.map(Setting::RequiredSubtitleLanguages),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }

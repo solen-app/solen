@@ -257,6 +257,8 @@ pub struct Tasks {
     browser_statuses: Vec<solen_app::BrowserStatus>,
     /// 会话级「全部必选任务完成后睡眠/关机」实时状态与倒计时缓存
     after_queue: solen_app::AfterQueueState,
+    /// 已在本次会话触发过离线媒体摘要回填探测的已完成直链任务集合
+    probed_file_summaries: std::collections::HashSet<TaskId>,
     pikpak: PikPak,
     /// 收得了后打开的实例转交来的（再次打开应用会回到窗口）；macOS 上总能点程序坞回到窗口，用不到
     #[cfg(not(target_os = "macos"))]
@@ -401,6 +403,7 @@ impl Tasks {
             plugin_updates,
             browser_statuses,
             after_queue: solen_app::AfterQueueState::default(),
+            probed_file_summaries: std::collections::HashSet::new(),
             pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
             receives_handoffs,
@@ -615,13 +618,15 @@ impl Tasks {
                     row.task.recording = recording;
                 }
                 let title = self.title(id);
+                let lang = crate::i18n::current();
                 let mut problems: Vec<String> = leftovers
                     .iter()
                     .map(|leftover| {
+                        let detail = solen_app::format_leftover(leftover, lang);
                         tr_format!(
-                            "「{title}」完成后未能删除：{leftover}",
-                            "「{title}」完成後未能刪除：{leftover}",
-                            "Could not remove {leftover} after completing “{title}”"
+                            "「{title}」完成后未能删除：{detail}",
+                            "「{title}」完成後未能刪除：{detail}",
+                            "Could not remove {detail} after completing “{title}”"
                         )
                     })
                     .collect();
@@ -1025,13 +1030,15 @@ impl Tasks {
         let problems = match result {
             Ok(leftovers) => {
                 self.rows.retain(|row| row.task.id != id);
+                let lang = crate::i18n::current();
                 leftovers
                     .iter()
                     .map(|leftover| {
+                        let detail = solen_app::format_leftover(leftover, lang);
                         tr_format!(
-                            "放弃「{title}」时未能删除：{leftover}",
-                            "放棄「{title}」時未能刪除：{leftover}",
-                            "Could not remove {leftover} when discarding “{title}”"
+                            "放弃「{title}」时未能删除：{detail}",
+                            "放棄「{title}」時未能刪除：{detail}",
+                            "Could not remove {detail} when discarding “{title}”"
                         )
                     })
                     .collect()

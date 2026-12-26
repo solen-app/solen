@@ -114,6 +114,7 @@ impl super::super::Handle {
                         speed_limit: None,
                         start_paused: false,
                         plugin_account: None,
+                        expected_checksum: None,
                         redownload_preset: None,
                     },
                     Entry::Browser(videos),

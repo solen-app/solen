@@ -302,6 +302,81 @@ impl Shell {
         cx.notify();
     }
 
+    /// 针对裁切越界、直播误设裁切或播放列表计划变更的任务：重新探测并强制停在选轨预览舞台供用户修改参数。
+    pub(super) fn reconfigure_clip_task(
+        &mut self,
+        id: TaskId,
+        adjust_clip: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prefill = if adjust_clip {
+            let tasks_ref = self.tasks.read(cx);
+            tasks_ref.row(id).and_then(|row| {
+                let clip = row.task.spec.hls().and_then(|h| h.clip)?;
+                let duration_ms = match &row.task.status {
+                    solen_app::Status::Failed(f) => match f.detail.as_deref() {
+                        Some(solen_app::FailureDetail::ClipBeyondEnd { duration_ms }) => {
+                            Some(*duration_ms)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let suggested_start = match duration_ms {
+                    Some(dur) if dur > 0 && clip.start_ms() >= dur => dur.saturating_sub(5_000),
+                    _ => clip.start_ms(),
+                };
+                let suggested_end = match (clip.end_ms(), duration_ms) {
+                    (Some(e), Some(dur)) if dur > 0 && e > dur => Some(dur),
+                    (Some(e), _) if e > suggested_start => Some(e),
+                    _ => duration_ms.filter(|d| *d > suggested_start),
+                };
+                Some((
+                    crate::format::clock_ms(suggested_start),
+                    suggested_end
+                        .map(crate::format::clock_ms)
+                        .unwrap_or_default(),
+                ))
+            })
+        } else {
+            None
+        };
+        let rx = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.reconfigure_redownload(id, cx))
+        {
+            Ok(rx) => rx,
+            Err(reason) => {
+                self.tell(reason, cx);
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _closed = this.update_in(cx, |this, _, cx| {
+                match result {
+                    Ok(new_id) => {
+                        if let Some(times) = prefill {
+                            this.pending_clip_prefill.insert(new_id, times);
+                        }
+                        this.return_to_batch = None;
+                        this.select(new_id, super::By::Paste, cx);
+                    }
+                    Err(reason) => {
+                        this.tell(reason, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// 换源核对不符时点击「重新下载 · 另存」：保留原任务全部已下数据，新建自动编号任务并选中新任务。
     pub(super) fn redownload_unconfirmed(
         &mut self,

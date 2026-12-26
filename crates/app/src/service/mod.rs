@@ -52,13 +52,17 @@ pub use cloud::{CloudPhase, CloudProgress};
 pub use output::{OutputEntries, OutputPreview};
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
-    Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step,
-    StreamOption, StreamSource,
+    Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, PasteProbeHandle,
+    PasteVideoPreview, PasteVideoProbe, Recognized, RequiredTracksCheck, Stage, Step, StreamOption,
+    StreamSource, resolve_required_hls_tracks, resolve_required_web_tracks,
 };
 pub use replace::{MismatchItem, ReplaceInput, ReplaceOutcome, UnconfirmedSource};
 pub use resolve::Resolved;
 pub use settings::Setting;
-pub use subtitles::{AppendSubtitles, AppendSubtitlesOutcome};
+pub use subtitles::{
+    AppendSubtitles, AppendSubtitlesOutcome, AppendableSubtitleTrack, can_append_subtitles,
+    subtitle_format_label,
+};
 pub use web_task::WebProgress;
 
 use crate::intake::{self, Intake, Rejected};
@@ -1627,6 +1631,16 @@ impl Handle {
         &self.shared.runtime
     }
 
+    /// 零音视频流量探测已完成点播视频在来源清单中可追加的字幕轨列表（视频数据网络请求严格为 0 字节）。
+    pub fn probe_appendable_subtitles(
+        &self,
+        id: TaskId,
+    ) -> JoinHandle<Result<Vec<AppendableSubtitleTrack>, Error>> {
+        let shared = self.shared.clone();
+        self.runtime()
+            .spawn(async move { shared.probe_appendable_subtitles(id).await })
+    }
+
     /// 对身份可核实的已完成点播视频零视频流量追加/补齐字幕轨（视频数据网络请求严格为 0 字节）。
     pub fn append_subtitles(
         &self,
@@ -1636,6 +1650,16 @@ impl Handle {
         let shared = self.shared.clone();
         self.runtime()
             .spawn(async move { shared.append_subtitles(id, request).await })
+    }
+
+    /// 对已完成但缺少 `MediaSummary` 的普通直链音视频文件（`Kind::File`）执行零网络流量离线探测回填并持久化。
+    pub fn backfill_file_media_summary(
+        &self,
+        id: TaskId,
+    ) -> JoinHandle<Result<Option<Task>, Error>> {
+        let shared = self.shared.clone();
+        self.runtime()
+            .spawn(async move { shared.backfill_file_media_summary(id).await })
     }
 
     /// 订阅事件：之后发生的事件各订阅方都收到一份；释放接收端即退订。
@@ -8301,6 +8325,7 @@ impl Shared {
     /// 文件任务的 [`Shared::track`]。
     fn track_file(self: &Arc<Self>, task: &Task, run: FileRun, occupies_slot: bool) {
         let id = task.id;
+        let output_path = task.spec.file().map(|f| f.path.clone());
         let guard = self.register(
             id,
             Control::File {
@@ -8314,7 +8339,18 @@ impl Shared {
             let result = run.work.await;
             let (status, result, leftovers) = match result {
                 Ok(output) => {
-                    let result = Finished::files(output.bytes);
+                    let bytes = output.bytes;
+                    let result = if let Some(path) = output_path
+                        && crate::is_playable_media(&path)
+                    {
+                        tokio::task::spawn_blocking(move || {
+                            probe_playable_file_finished(&path, bytes)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Finished::files(bytes))
+                    } else {
+                        Finished::files(bytes)
+                    };
                     (Status::Done, Some(result), output.leftovers)
                 }
                 Err(hs_m3u8_core::Error::Cancelled) => (Status::Paused, None, Vec::new()),
@@ -8326,6 +8362,89 @@ impl Shared {
             };
             shared.conclude(id, ending, leftovers, guard);
         });
+    }
+
+    /// 对已完成但尚未记录 `MediaSummary` 的可播放直链单文件任务执行离线探测回填。
+    async fn backfill_file_media_summary(
+        self: &Arc<Self>,
+        id: TaskId,
+    ) -> Result<Option<Task>, Error> {
+        let (path, expected_bytes) = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if lock(&self.discarding).contains(&id) {
+                return Ok(None);
+            }
+            let task = self.task_in(&mut store, id)?;
+            if task.status != Status::Done {
+                return Ok(None);
+            }
+            let Some(file) = task.spec.file() else {
+                return Ok(None);
+            };
+            if !crate::is_playable_media(&file.path) {
+                return Ok(None);
+            }
+            let Some(res) = task.result.as_ref() else {
+                return Ok(None);
+            };
+            if res.media.is_some() {
+                return Ok(None);
+            }
+            (file.path.clone(), res.bytes)
+        };
+
+        let path_for_probe = path.clone();
+        let probed = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::symlink_metadata(&path_for_probe).ok()?;
+            if !meta.file_type().is_file() || meta.len() != expected_bytes {
+                return None;
+            }
+            let finished = probe_playable_file_finished(&path_for_probe, expected_bytes);
+            finished.media.is_some().then_some(finished)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(finished) = probed else {
+            return Ok(None);
+        };
+
+        let updated = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if lock(&self.discarding).contains(&id) {
+                return Ok(None);
+            }
+            let written = self.write_in(&mut store, |tx| {
+                let Some(current) = store::get(tx, id)? else {
+                    return Ok(None);
+                };
+                if current.status != Status::Done
+                    || current.spec.file().is_none_or(|f| f.path != path)
+                    || current
+                        .result
+                        .as_ref()
+                        .is_none_or(|r| r.media.is_some() || r.bytes != expected_bytes)
+                {
+                    return Ok(None);
+                }
+                store::set_result(tx, id, &finished)?;
+                store::get(tx, id)
+            })?;
+            if let Some(ref task) = written {
+                self.events.send(Event::Changed {
+                    task: Box::new(task.clone()),
+                });
+            }
+            written
+        };
+        Ok(updated)
     }
 
     /// BT 任务的 [`Shared::track`]：停下时要到的续传数据随结束状态写进存储。
@@ -9595,6 +9714,129 @@ async fn finished_result(
             .filter(|&(width, height)| width > 0 && height > 0),
         media: Some(Box::new(media)),
     })
+}
+
+/// 离线零网络流量探测已完成的可播放直链单文件（`Kind::File`），提取对称的 `Finished` 与 `MediaSummary`。
+pub(crate) fn probe_playable_file_finished(path: &Path, bytes: u64) -> Finished {
+    if !crate::is_playable_media(path) {
+        return Finished::files(bytes);
+    }
+    let Ok(probe) = solen_toolbox::probe_media(path) else {
+        return Finished::files(bytes);
+    };
+    let duration = probe
+        .duration_us
+        .filter(|&us| us > 0)
+        .map(|us| Duration::from_micros(us as u64));
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let fmt_lower = probe.container.to_ascii_lowercase();
+    let container = match ext_lower.as_deref() {
+        Some("m4a") if fmt_lower.contains("mp4") || fmt_lower.contains("mov") => "M4A".to_owned(),
+        Some("m4v") if fmt_lower.contains("mp4") || fmt_lower.contains("mov") => "M4V".to_owned(),
+        Some("mov") if fmt_lower.contains("mov") => "MOV".to_owned(),
+        Some("3gp") if fmt_lower.contains("3gp") => "3GP".to_owned(),
+        Some("webm") if fmt_lower.contains("webm") || fmt_lower.contains("matroska") => {
+            "WebM".to_owned()
+        }
+        Some("mka") if fmt_lower.contains("matroska") => "MKA".to_owned(),
+        Some("opus") if fmt_lower.contains("ogg") || fmt_lower.contains("opus") => {
+            "Opus".to_owned()
+        }
+        _ if fmt_lower.contains("mp4") => "MP4".to_owned(),
+        _ if fmt_lower.contains("webm") && !fmt_lower.contains("matroska") => "WebM".to_owned(),
+        _ if fmt_lower.contains("matroska") => "MKV".to_owned(),
+        _ if fmt_lower == "flv" => "FLV".to_owned(),
+        _ if fmt_lower.contains("mpegts") => "MPEG-TS".to_owned(),
+        _ if fmt_lower == "mp3" => "MP3".to_owned(),
+        _ if fmt_lower == "flac" => "FLAC".to_owned(),
+        _ if fmt_lower == "aac" => "AAC".to_owned(),
+        _ if fmt_lower == "wav" => "WAV".to_owned(),
+        _ if fmt_lower == "ogg" => "OGG".to_owned(),
+        _ if fmt_lower == "avi" => "AVI".to_owned(),
+        _ => ext_lower
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                probe
+                    .container
+                    .split(',')
+                    .next()
+                    .unwrap_or(&probe.container)
+                    .to_owned()
+            })
+            .to_ascii_uppercase(),
+    };
+    let mut resolution = None;
+    let video = probe
+        .tracks
+        .iter()
+        .find(|t| t.kind == solen_toolbox::StreamKind::Video && !t.is_attached_pic)
+        .map_or(crate::TrackOutcome::Absent, |v| {
+            if let (Some(w), Some(h)) = (v.width, v.height)
+                && w > 0
+                && h > 0
+            {
+                resolution = Some((w, h));
+            }
+            crate::TrackOutcome::Present {
+                codec: v.codec.clone(),
+                width: v.width,
+                height: v.height,
+                sample_rate: None,
+                channels: None,
+                language: v.language.clone(),
+            }
+        });
+    let audio_tracks: Vec<crate::TrackOutcome> = probe
+        .tracks
+        .iter()
+        .filter(|t| t.kind == solen_toolbox::StreamKind::Audio)
+        .map(|a| crate::TrackOutcome::Present {
+            codec: a.codec.clone(),
+            width: None,
+            height: None,
+            sample_rate: a.sample_rate,
+            channels: a.channels,
+            language: a.language.clone(),
+        })
+        .collect();
+    let audio = audio_tracks
+        .first()
+        .cloned()
+        .unwrap_or(crate::TrackOutcome::Absent);
+    let subtitle_tracks: Vec<crate::SubtitleOutcome> = probe
+        .tracks
+        .iter()
+        .filter(|t| t.kind == solen_toolbox::StreamKind::Subtitle)
+        .map(|s| crate::SubtitleOutcome::Produced {
+            embedded_codec: Some(s.codec.clone()),
+            sidecar_format: None,
+            language: s.language.clone(),
+            cues: None,
+        })
+        .collect();
+    let subtitle = subtitle_tracks
+        .first()
+        .cloned()
+        .unwrap_or(crate::SubtitleOutcome::None);
+    let media = crate::MediaSummary {
+        container: Some(container),
+        video,
+        audio,
+        audio_tracks,
+        subtitle,
+        subtitle_tracks,
+        ..Default::default()
+    };
+    Finished {
+        duration,
+        bytes,
+        segment_bytes: false,
+        resolution,
+        media: Some(Box::new(media)),
+    }
 }
 
 /// 切换输出和继续下载是两个独立操作。切换后 MP4 封装失败的任务可直接继续，其他失败原因仍然有效。

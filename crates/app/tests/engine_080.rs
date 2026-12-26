@@ -887,3 +887,395 @@ fn append_subtitles_preserves_existing_srt_on_repeat_and_handles_open_ended_clip
 
     service.close().unwrap();
 }
+
+#[test]
+fn vod_stage_63_cmdk_probe_clip_zero_traffic_subtitles_and_file_media_symmetry() {
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out");
+    let db = dir.path().join("tasks.sqlite");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (base, video_hits, video_bytes) = rt.block_on(start_dual_media_server());
+
+    let (service, mut events) = open_service(&db);
+
+    // 1. 必选语言缺失时，即使 ConfirmBeforeStart(false)，也必须强制停在选轨舞台绝不静默替换
+    service
+        .configure(vec![
+            Setting::ConfirmBeforeStart(false),
+            Setting::RequiredAudioLanguages(vec!["ja".to_owned()]),
+        ])
+        .unwrap();
+    let master_url = base.join("hls/master.m3u8").unwrap();
+    let paused_task = add_url(&rt, &service, &master_url, &out);
+    let Offer::Quality(_) = rt.block_on(wait_offer(&mut events, paused_task.id)) else {
+        panic!("源流缺少预设必选音轨 ja 时必须停在选轨舞台");
+    };
+    rt.block_on(service.discard(paused_task.id))
+        .unwrap()
+        .unwrap();
+    service
+        .configure(vec![Setting::RequiredAudioLanguages(Vec::new())])
+        .unwrap();
+
+    // 2. ⌘K 纯内存选轨探测（零写库）+ 场景 F：25fps 双音轨保留 + 跨界字幕 + 3s–7s 关键帧裁切
+    let probed = rt
+        .block_on(service.probe_paste_video(master_url.as_str(), None))
+        .unwrap()
+        .unwrap();
+    assert!(
+        service.tasks().unwrap().is_empty(),
+        "⌘K 选轨探测在确认入队前不得写入任何数据库任务"
+    );
+    let solen_app::PasteVideoProbe::Ready(preview) = probed else {
+        panic!("点播 HLS 清单应返回 PasteVideoProbe::Ready");
+    };
+    let Offer::Quality(ref probe) = preview.offer else {
+        panic!("应为 Offer::Quality");
+    };
+    let mut pref = track_preference_multi(probe, Some(0), None, Some(&[0])).unwrap();
+    pref.audio = hs_m3u8_core::hls::Renditions::All;
+    let answer = Answer::Hls {
+        preference: pref,
+        output: OutputKind::Mp4,
+        subtitles: SubtitleDelivery::SidecarSrt,
+        audio_only: false,
+        folder: out.clone(),
+        clip: Some(ClipRange {
+            start: Duration::from_secs(3),
+            end: Some(Duration::from_secs(7)),
+        }),
+        live_options: Default::default(),
+    };
+    let out_preview = service
+        .preview_probed_output(&preview, &answer, Some("scene_f_clip"))
+        .unwrap();
+    assert_eq!(out_preview.stem, "scene_f_clip");
+    assert_eq!(out_preview.suffix, ".mp4");
+
+    let enqueued = rt
+        .block_on(service.enqueue_probed_video(*preview, answer, Some("scene_f_clip".into()), 10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, enqueued.id)),
+        Status::Done
+    );
+
+    let done_task = service.task(enqueued.id).unwrap();
+    assert!(
+        solen_app::can_append_subtitles(&done_task),
+        "已完成的点播 HLS 合并视频应具备零视频流量补字幕资格"
+    );
+    let mut dash_like = done_task.clone();
+    dash_like.spec.url = Url::parse("https://example.com/vod/manifest.mpd").unwrap();
+    assert!(
+        !solen_app::can_append_subtitles(&dash_like),
+        "DASH .mpd 任务不应展示 HLS 专属的零流量补字幕入口"
+    );
+    let result = done_task.result.as_ref().expect("应有完成结果");
+    let media = result.media.as_ref().expect("应有 MediaSummary");
+    assert_eq!(media.container.as_deref(), Some("MP4"));
+    assert_eq!(media.audio_tracks.len(), 2, "应完整保留双音轨");
+    let clip_summary = media.clip.expect("应记录实际裁切关键帧区间");
+    assert!(
+        clip_summary.start_ms <= 3_000,
+        "起点应向后对齐至不晚于 3000ms 的最近关键帧: {:?}",
+        clip_summary
+    );
+    let actual_end = clip_summary.end_ms.expect("应记录实际裁切终点毫秒");
+    assert!(
+        (7_000..=7_050).contains(&actual_end),
+        "实际裁切终点应落在 7s 音频帧边界附近: {actual_end}"
+    );
+    let mp4_path = out.join("scene_f_clip.mp4");
+    let mp4_info = inspect_mp4(&mp4_path);
+    assert_eq!(mp4_info.video_tracks, 1);
+    assert_eq!(mp4_info.audio_tracks, 2);
+    assert_eq!(
+        mp4_info.video_samples, 100,
+        "25fps 3s–7s 精确裁切应输出 100 帧视频"
+    );
+
+    // 3. 已完成视频零视频流量探测可用字幕轨 + 零视频字节补齐英文外挂字幕
+    video_hits.store(0, Ordering::SeqCst);
+    video_bytes.store(0, Ordering::SeqCst);
+    let appendable = rt
+        .block_on(service.probe_appendable_subtitles(enqueued.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(video_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(video_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(appendable.len(), 2);
+    assert!(
+        appendable.iter().all(|t| t.supported),
+        "标准 HLS WebVTT 字幕轨在零流量探测下应标记为 supported: {:?}",
+        appendable
+    );
+    assert!(
+        appendable[0].already_downloaded,
+        "已下载过的 zh 字幕轨应标记 already_downloaded"
+    );
+    assert!(
+        !appendable[1].already_downloaded,
+        "尚未下载的 en 字幕轨应标记为可新增"
+    );
+
+    let appended = rt
+        .block_on(service.append_subtitles(
+            enqueued.id,
+            AppendSubtitles {
+                subtitles: vec![1],
+                delivery: SubtitleDelivery::SidecarSrt,
+            },
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        video_hits.load(Ordering::SeqCst),
+        0,
+        "补字幕期间视频分片 HTTP 请求数必须为 0"
+    );
+    assert_eq!(
+        video_bytes.load(Ordering::SeqCst),
+        0,
+        "补字幕期间视频流量字节数必须为 0"
+    );
+    assert_eq!(appended.subtitle_files.len(), 1);
+    let en_srt = std::fs::read_to_string(&appended.subtitle_files[0]).unwrap();
+    assert!(en_srt.contains("English cue"));
+
+    let appendable_after = rt
+        .block_on(service.probe_appendable_subtitles(enqueued.id))
+        .unwrap()
+        .unwrap();
+    assert!(appendable_after.iter().all(|t| t.already_downloaded));
+
+    // 校验零流量补字幕在英文/繁中下的参数与磁盘成品篡改防护
+    service
+        .configure(vec![Setting::Language(Some(solen_app::Language::English))])
+        .unwrap();
+    let solen_app::Error::InvalidInput(empty_reason) = rt
+        .block_on(service.append_subtitles(
+            enqueued.id,
+            AppendSubtitles {
+                subtitles: Vec::new(),
+                delivery: SubtitleDelivery::SidecarSrt,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+    else {
+        panic!("应为 InvalidInput");
+    };
+    assert!(
+        empty_reason.is_ascii(),
+        "英文界面下空字幕选择详情不应含中文: {empty_reason}"
+    );
+    let solen_app::Error::InvalidInput(dup_reason) = rt
+        .block_on(service.append_subtitles(
+            enqueued.id,
+            AppendSubtitles {
+                subtitles: vec![0, 0],
+                delivery: SubtitleDelivery::SidecarSrt,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+    else {
+        panic!("应为 InvalidInput");
+    };
+    assert!(dup_reason.is_ascii());
+    let solen_app::Error::InvalidInput(embed_reason) = rt
+        .block_on(service.append_subtitles(
+            enqueued.id,
+            AppendSubtitles {
+                subtitles: vec![0],
+                delivery: SubtitleDelivery::Embed,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+    else {
+        panic!("应为 InvalidInput");
+    };
+    assert!(embed_reason.is_ascii());
+
+    // 篡改磁盘视频大小时必须拒绝写字幕，防止张冠李戴
+    let original_mp4 = std::fs::read(&mp4_path).unwrap();
+    std::fs::write(&mp4_path, b"tampered").unwrap();
+    let solen_app::Error::InvalidInput(tamper_reason) = rt
+        .block_on(service.probe_appendable_subtitles(enqueued.id))
+        .unwrap()
+        .unwrap_err()
+    else {
+        panic!("应为 InvalidInput");
+    };
+    assert!(
+        tamper_reason.is_ascii() && tamper_reason.contains("does not match"),
+        "磁盘视频大小被篡改时应拒绝补字幕并返回英文错误: {tamper_reason}"
+    );
+    std::fs::write(&mp4_path, &original_mp4).unwrap();
+    service
+        .configure(vec![Setting::Language(Some(solen_app::Language::Hans))])
+        .unwrap();
+
+    // 4. 直链音视频单文件（Kind::File）对称生成 MediaSummary + ⌘K 直链探测与历史记录懒回填
+    let mp4_bytes = Arc::new(original_mp4);
+    let direct_url = rt.block_on(async {
+        let data = mp4_bytes.clone();
+        let app = Router::new()
+            .route(
+                "/direct_dual.mp4",
+                get(move || {
+                    let body = (*data).clone();
+                    async move {
+                        (
+                            [
+                                (header::CONTENT_TYPE, "video/mp4"),
+                                (header::ACCEPT_RANGES, "bytes"),
+                            ],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/page.html",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<!doctype html><html><body>page</body></html>",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Url::parse(&format!("http://{addr}/direct_dual.mp4")).unwrap()
+    });
+    let page_url = direct_url.join("/page.html").unwrap();
+    let direct_probe = rt
+        .block_on(service.probe_paste_video(direct_url.as_str(), None))
+        .unwrap()
+        .unwrap();
+    let solen_app::PasteVideoProbe::Ready(mut preview) = direct_probe else {
+        panic!("直链视频应返回 PasteVideoProbe::Ready");
+    };
+    preview.headers = vec![(
+        "Authorization".to_owned(),
+        "Bearer persist_across_restart".to_owned(),
+    )];
+    let expected_sha = {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::digest(mp4_bytes.as_slice());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
+    };
+    preview.expected_checksum = Some(expected_sha.clone());
+    let probed_direct_task = rt
+        .block_on(service.enqueue_probed_video(
+            *preview,
+            Answer::File {
+                folder: out.clone(),
+            },
+            Some("probed_direct_verified".to_owned()),
+            15,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        probed_direct_task.expected_checksum.as_deref(),
+        Some(expected_sha.as_str()),
+        "enqueue_probed_video 必须在建表同一事务内原子持久化 expected_checksum"
+    );
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, probed_direct_task.id)),
+        Status::Done
+    );
+    let persisted_direct = service.task(probed_direct_task.id).unwrap();
+    assert!(
+        persisted_direct
+            .spec
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v.contains("persist_across_restart")),
+        "⌘K 探测任务非浏览器无痕交接，鉴权请求头应正常落盘供重启后续传"
+    );
+    let page_probe = rt
+        .block_on(service.probe_paste_video(page_url.as_str(), None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(page_probe, solen_app::PasteVideoProbe::NeedsStage);
+    let scheme_err = rt
+        .block_on(service.probe_paste_video("ftp://example.com/a.mp4", None))
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(scheme_err, solen_app::Error::InvalidInput(_)));
+    let file_task = add_url(&rt, &service, &direct_url, &out);
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, file_task.id)),
+        Status::Done
+    );
+    let finished_file = service.task(file_task.id).unwrap();
+    assert!(finished_file.spec.file().is_some());
+    let file_res = finished_file.result.as_ref().expect("直链视频应有完成结果");
+    assert_eq!(file_res.resolution, Some((320, 180)));
+    assert!(file_res.duration.is_some());
+    let file_media = file_res
+        .media
+        .as_ref()
+        .expect("直链视频应经离线探测产出对称 MediaSummary");
+    assert_eq!(file_media.container.as_deref(), Some("MP4"));
+    assert_eq!(file_media.audio_tracks.len(), 2);
+    // 已具备 MediaSummary 的文件任务调用 backfill_file_media_summary 应幂等返回 None
+    assert!(
+        rt.block_on(service.backfill_file_media_summary(file_task.id))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+
+    // 5. ClipBeyondEnd 失败后调用 reconfigure_redownload，即使 ConfirmBeforeStart(false) 也强制停在选轨舞台
+    service
+        .configure(vec![Setting::ConfirmBeforeStart(true)])
+        .unwrap();
+    let bad_clip_task = add_url(&rt, &service, &master_url, &out);
+    let Offer::Quality(bad_probe) = rt.block_on(wait_offer(&mut events, bad_clip_task.id)) else {
+        panic!("应停在选轨");
+    };
+    let bad_pref = track_preference_multi(&bad_probe, Some(0), None, None).unwrap();
+    service
+        .choose(
+            bad_clip_task.id,
+            Answer::Hls {
+                preference: bad_pref,
+                output: OutputKind::Mp4,
+                subtitles: SubtitleDelivery::default(),
+                audio_only: false,
+                folder: out.clone(),
+                clip: Some(ClipRange {
+                    start: Duration::from_secs(99),
+                    end: Some(Duration::from_secs(120)),
+                }),
+                live_options: Default::default(),
+            },
+        )
+        .unwrap();
+    let ended = rt.block_on(wait_ended(&mut events, bad_clip_task.id));
+    assert!(matches!(ended, Status::Failed(_)));
+
+    service
+        .configure(vec![Setting::ConfirmBeforeStart(false)])
+        .unwrap();
+    let reconfigured = rt
+        .block_on(service.reconfigure_redownload(bad_clip_task.id, 20))
+        .unwrap()
+        .unwrap();
+    let Offer::Quality(_) = rt.block_on(wait_offer(&mut events, reconfigured.id)) else {
+        panic!("reconfigure_redownload 应强制停在选轨舞台供用户调整裁切");
+    };
+
+    service.close().unwrap();
+}

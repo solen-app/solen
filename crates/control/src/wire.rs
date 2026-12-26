@@ -659,6 +659,8 @@ pub fn settings(settings: &Settings) -> Value {
         "aria2Enabled": settings.aria2_enabled,
         "aria2Port": settings.aria2_port,
         "streamPlayer": settings.stream_player.code(),
+        "requiredAudioLanguages": settings.required_audio_languages,
+        "requiredSubtitleLanguages": settings.required_subtitle_languages,
     })
 }
 
