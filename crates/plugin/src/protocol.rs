@@ -1207,7 +1207,7 @@ mod tests {
         }))
         .unwrap();
 
-        let ResolveOutput::Media(media) = raw.into_output("yt-dlp").unwrap() else {
+        let ResolveOutput::Media(media) = raw.into_output("example").unwrap() else {
             panic!("应解析为 Media");
         };
         assert_eq!(media.subtitles.len(), 2);

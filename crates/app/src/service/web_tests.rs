@@ -2629,7 +2629,12 @@ def resolve(ctx, req):
                     "auto": False,
                     "ext": "srt",
                     "url": BASE + "/subs/en.srt",
-                    "headers": {{"X-Sub": "1"}},
+                    "headers": {{
+                        "X-Sub": "1",
+                        "Accept-Encoding": "gzip, deflate",
+                        "Range": "bytes=0-10",
+                        "Cookie2": "bad=1",
+                    }},
                     "cookie": "sub_tok=ok",
                 }},
                 {{

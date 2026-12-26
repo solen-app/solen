@@ -328,27 +328,33 @@ pub fn resolve_required_web_tracks(
             out.missing_audio_languages.push(req_lang.clone());
         }
     }
-    for req_sub in required_subs {
-        let found_idx = resolved
-            .media
-            .subtitles
-            .iter()
-            .enumerate()
-            .find(|(_, s)| {
-                !s.auto && crate::settings::track_language_matches(req_sub, Some(&s.language))
-            })
-            .or_else(|| {
-                resolved.media.subtitles.iter().enumerate().find(|(_, s)| {
-                    crate::settings::track_language_matches(req_sub, Some(&s.language))
+    let can_have_subtitles = resolved
+        .choices
+        .get(choice_idx)
+        .is_some_and(|c| c.video.is_some() && !c.is_generic_asset());
+    if can_have_subtitles {
+        for req_sub in required_subs {
+            let found_idx = resolved
+                .media
+                .subtitles
+                .iter()
+                .enumerate()
+                .find(|(_, s)| {
+                    !s.auto && crate::settings::track_language_matches(req_sub, Some(&s.language))
                 })
-            })
-            .map(|(idx, _)| idx);
-        if let Some(idx) = found_idx {
-            if !out.matched_subtitle_indices.contains(&idx) {
-                out.matched_subtitle_indices.push(idx);
+                .or_else(|| {
+                    resolved.media.subtitles.iter().enumerate().find(|(_, s)| {
+                        crate::settings::track_language_matches(req_sub, Some(&s.language))
+                    })
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = found_idx {
+                if !out.matched_subtitle_indices.contains(&idx) {
+                    out.matched_subtitle_indices.push(idx);
+                }
+            } else {
+                out.missing_subtitle_languages.push(req_sub.clone());
             }
-        } else {
-            out.missing_subtitle_languages.push(req_sub.clone());
         }
     }
     out
@@ -422,18 +428,13 @@ fn web_subtitle_specs(
     Ok(specs)
 }
 
-fn web_embed_container(
-    container: crate::web::Container,
-    ext: &str,
-) -> Option<crate::web::Container> {
+fn web_embed_supported(container: crate::web::Container, ext: &str) -> bool {
     match container {
-        crate::web::Container::Mp4 => Some(crate::web::Container::Mp4),
-        crate::web::Container::Matroska => Some(crate::web::Container::Matroska),
-        crate::web::Container::Original => match ext.to_ascii_lowercase().as_str() {
-            "mp4" | "m4v" | "mov" => Some(crate::web::Container::Mp4),
-            "mkv" => Some(crate::web::Container::Matroska),
-            _ => None,
-        },
+        crate::web::Container::Mp4 | crate::web::Container::Matroska => true,
+        crate::web::Container::Original => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mp4" | "m4v" | "mov" | "mkv"
+        ),
     }
 }
 
@@ -1476,10 +1477,8 @@ fn apply_web_subtitles(
             crate::SubtitleDelivery::Embed | crate::SubtitleDelivery::Both
         );
         let mut effective_delivery = delivery;
-        if wants_embed {
-            if let Some(target_container) = web_embed_container(web.container, &web.ext) {
-                web.container = target_container;
-            } else if fallback_sidecar_if_unsupported {
+        if wants_embed && !web_embed_supported(web.container, &web.ext) {
+            if fallback_sidecar_if_unsupported {
                 effective_delivery = crate::SubtitleDelivery::SidecarSrt;
             } else {
                 return Err(Error::InvalidInput(
@@ -5037,9 +5036,14 @@ impl Shared {
                         resolved.choices.len()
                     )));
                 }
+                let option = &resolved.choices[choice];
+                if !subtitles.is_empty() && (option.video.is_none() || option.is_generic_asset()) {
+                    return Err(Error::InvalidInput(
+                        "纯音频或通用文件不支持附加字幕".to_owned(),
+                    ));
+                }
                 let mut draft = web_draft(task, resolved, choice, folder);
                 if let Some(want) = container {
-                    let option = &resolved.choices[choice];
                     if !option.allowed_containers().contains(&want) {
                         let reason = option
                             .mp4_incompatible_reason()

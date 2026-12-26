@@ -469,32 +469,16 @@ impl Shared {
             None
         };
 
-        let mut candidate_sources: Vec<PathBuf> = Vec::new();
-        if let Some(sub_muxed) = &sub_muxed_target {
-            candidate_sources.push(sub_muxed.clone());
-        }
-        match &merged_target {
-            Some(merged) => candidate_sources.push(merged.clone()),
-            None => {
-                candidate_sources.push(lanes[0].file(&verified_dir));
-                candidate_sources.push(lanes[0].file(&work_dir));
+        let candidate_sources: Vec<PathBuf> = if let Some(sub_muxed) = &sub_muxed_target {
+            // 需内封字幕时，仅 `sub-muxed.<ext>` 才是最终交予 `place()` 落盘的源；
+            // 不能将仍留在 work_dir 的中间产物 `merged.<ext>` / `lanes[0]` 混入候选，避免崩溃恢复误判。
+            vec![sub_muxed.clone()]
+        } else {
+            match &merged_target {
+                Some(merged) => vec![merged.clone()],
+                None => vec![lanes[0].file(&verified_dir), lanes[0].file(&work_dir)],
             }
-        }
-        if placed(&work_dir, &candidate_sources, &target_output).await? {
-            return Ok(Finished::files(size_of(&target_output).await?));
-        }
-
-        if let Some(parent) = target_output.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|error| Stop::disk(parent, &error))?;
-        }
-        tokio::fs::create_dir_all(&work_dir)
-            .await
-            .map_err(|error| Stop::disk(&work_dir, &error))?;
-        let mut resolution = None;
-        let mut duration = None;
-        let mut merge_report: Option<hs_m3u8_core::remux::MediaReport> = None;
+        };
 
         // 构造插件解析上下文（音视频与字幕共用同一次解析与出口代理，避免重复解析）
         let account_id = current_task.plugin_account.clone();
@@ -523,6 +507,64 @@ impl Shared {
 
         let mut active_runner = runner;
         let mut resolved_media: Option<(Media, Proxy)> = None;
+
+        if placed(&work_dir, &candidate_sources, &target_output).await? {
+            if !has_subtitles {
+                return Ok(Finished::files(size_of(&target_output).await?));
+            }
+            let runner = active_runner.as_ref().ok_or_else(|| {
+                Stop::failed(FailureKind::Malformed, "仅插件网页任务支持下载字幕轨")
+            })?;
+            let sub_ctx = Ctx {
+                pinned: current_task.proxy.0.is_some(),
+                id: current_task.id,
+                spec,
+                account_id: account_id.as_deref(),
+                request: &resolve_request,
+                work_dir: &work_dir,
+                verified_dir: &verified_dir,
+                runner,
+                proxy: &resolved_proxy,
+                speed_limit,
+                saved_bytes,
+                cancel,
+                leftovers,
+            };
+            let ready_subs = self.fetch_web_subtitles(sub_ctx, None).await?;
+            let sidecar_files = if wants_sidecar_subs {
+                write_web_sidecar_srts(
+                    current_task.id,
+                    &ready_subs,
+                    &target_output,
+                    current_task.overwrite,
+                    true,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+            let media =
+                Self::web_media_summary(spec, &target_output, None, &ready_subs, sidecar_files);
+            return Ok(Finished {
+                duration: None,
+                bytes: size_of(&target_output).await?,
+                segment_bytes: false,
+                resolution: None,
+                media: Some(Box::new(media)),
+            });
+        }
+
+        if let Some(parent) = target_output.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| Stop::disk(parent, &error))?;
+        }
+        tokio::fs::create_dir_all(&work_dir)
+            .await
+            .map_err(|error| Stop::disk(&work_dir, &error))?;
+        let mut resolution = None;
+        let mut duration = None;
+        let mut merge_report: Option<hs_m3u8_core::remux::MediaReport> = None;
 
         let mut source = if let Some(sub_muxed) = &sub_muxed_target
             && exists(sub_muxed).await?
@@ -643,7 +685,14 @@ impl Shared {
 
         place(&work_dir, &source, &target_output, current_task.overwrite).await?;
         let sidecar_files = if wants_sidecar_subs {
-            write_web_sidecar_srts(&ready_subs, &target_output, current_task.overwrite).await?
+            write_web_sidecar_srts(
+                current_task.id,
+                &ready_subs,
+                &target_output,
+                current_task.overwrite,
+                false,
+            )
+            .await?
         } else {
             Vec::new()
         };
@@ -1131,7 +1180,17 @@ impl Shared {
             })?;
         let mut source = Source::new(url.clone());
         source.http.proxy = effective_proxy.clone();
-        source.http.headers = track.headers.clone();
+        source.http.headers = track
+            .headers
+            .iter()
+            .filter(|(name, value)| {
+                !is_forbidden_core_header(name)
+                    && !name.eq_ignore_ascii_case("cookie")
+                    && !name.eq_ignore_ascii_case("cookie2")
+                    && hs_m3u8_core::check_option_header(name, value).is_ok()
+            })
+            .cloned()
+            .collect();
         if let Some(cookie) = track.cookie.as_ref().filter(|c| !c.is_empty())
             && let Some(host) = url.host_str()
         {
@@ -1948,18 +2007,26 @@ impl Shared {
                 SubtitleDelivery::Embed | SubtitleDelivery::Both
             );
         let sidecar = !sidecar_files.is_empty();
+        let is_mkv_output = spec.container == Container::Matroska
+            || (spec.container == Container::Original
+                && output_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mkv")));
         let subtitle_tracks: Vec<crate::SubtitleOutcome> = ready_subs
             .iter()
             .enumerate()
             .map(|(idx, sub)| {
-                let embedded_codec = embedded.then(|| match spec.container {
-                    Container::Matroska
-                        if sub.format == solen_toolbox::subtitles::SubtitleFormat::Ass =>
-                    {
-                        "ass".to_owned()
+                let embedded_codec = embedded.then(|| {
+                    if is_mkv_output {
+                        if sub.format == solen_toolbox::subtitles::SubtitleFormat::Ass {
+                            "ass".to_owned()
+                        } else {
+                            "subrip".to_owned()
+                        }
+                    } else {
+                        "mov_text".to_owned()
                     }
-                    Container::Matroska => "subrip".to_owned(),
-                    Container::Mp4 | Container::Original => "mov_text".to_owned(),
                 });
                 let sidecar_format =
                     (sidecar && idx < sidecar_files.len()).then(|| "srt".to_owned());
@@ -2820,7 +2887,16 @@ fn match_web_subtitle<'a>(
 ) -> Option<&'a SubtitleTrack> {
     tracks
         .iter()
-        .find(|t| t.language.eq_ignore_ascii_case(&wanted.language) && t.auto == wanted.auto)
+        .find(|t| {
+            t.language.eq_ignore_ascii_case(&wanted.language)
+                && t.auto == wanted.auto
+                && t.name == wanted.name
+        })
+        .or_else(|| {
+            tracks.iter().find(|t| {
+                t.language.eq_ignore_ascii_case(&wanted.language) && t.auto == wanted.auto
+            })
+        })
         .or_else(|| {
             tracks
                 .iter()
@@ -2850,10 +2926,10 @@ async fn mux_web_subtitles(
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if ext == "mkv" {
-                solen_toolbox::TargetContainer::Mkv
-            } else {
-                solen_toolbox::TargetContainer::Mp4
+            match ext.as_str() {
+                "mkv" => solen_toolbox::TargetContainer::Mkv,
+                "mov" => solen_toolbox::TargetContainer::Mov,
+                _ => solen_toolbox::TargetContainer::Mp4,
             }
         }
     };
@@ -2961,9 +3037,11 @@ fn render_parsed_as_srt(parsed: &solen_toolbox::subtitles::ParsedSubtitle) -> St
 }
 
 async fn write_web_sidecar_srts(
+    task_id: TaskId,
     subs: &[ReadyWebSubtitle],
     video_output: &Path,
     overwrite: bool,
+    recovering_placed: bool,
 ) -> Result<Vec<PathBuf>, Stop> {
     let parent = video_output
         .parent()
@@ -2976,6 +3054,7 @@ async fn write_web_sidecar_srts(
         .ok_or_else(|| Stop::failed(FailureKind::Malformed, "输出文件名无效"))?
         .to_owned();
     let mut written = Vec::with_capacity(subs.len());
+    let mut newly_created = Vec::with_capacity(subs.len());
     let mut used = std::collections::HashSet::with_capacity(subs.len());
     for (idx, sub) in subs.iter().enumerate() {
         let src_path = sub.path.clone();
@@ -2989,6 +3068,7 @@ async fn write_web_sidecar_srts(
         let srt_text = render_parsed_as_srt(&parsed);
         let lang_suffix = safe_subtitle_lang_suffix(&sub.spec.language);
         let mut seq = 1usize;
+        let mut reused_existing = false;
         let target = loop {
             let file_name = if seq == 1 {
                 format!("{stem}.{lang_suffix}.srt")
@@ -2997,29 +3077,49 @@ async fn write_web_sidecar_srts(
             };
             let candidate = parent.join(&file_name);
             let key = naming::path_key(&candidate.to_string_lossy());
-            let taken_disk = !overwrite && exists(&candidate).await?;
-            if !used.contains(&key) && !taken_disk {
-                used.insert(key);
-                break candidate;
+            if used.contains(&key) {
+                seq += 1;
+                continue;
             }
-            seq += 1;
+            if exists(&candidate).await? {
+                if recovering_placed
+                    && let Ok(existing) = tokio::fs::read(&candidate).await
+                    && existing == srt_text.as_bytes()
+                {
+                    // 断点恢复：若上次中断前已写出完全相同的外挂字幕，直接复用而不重复编号
+                    used.insert(key);
+                    reused_existing = true;
+                    break candidate;
+                }
+                if !overwrite {
+                    seq += 1;
+                    continue;
+                }
+            }
+            used.insert(key);
+            break candidate;
         };
-        let tmp_name = format!(".solen-sub-{}-{idx}.tmp", std::process::id());
+        if reused_existing {
+            written.push(target);
+            continue;
+        }
+        let tmp_name = format!(".solen-sub-{}-t{}-{idx}.tmp", std::process::id(), task_id.0);
         let tmp_path = parent.join(tmp_name);
         if let Err(error) = tokio::fs::write(&tmp_path, srt_text.as_bytes()).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            for prev in &written {
+            for prev in &newly_created {
                 let _ = tokio::fs::remove_file(prev).await;
             }
             return Err(Stop::disk(&tmp_path, &error));
         }
         if let Err(error) = tokio::fs::rename(&tmp_path, &target).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            for prev in &written {
+            for prev in &newly_created {
                 let _ = tokio::fs::remove_file(prev).await;
             }
             return Err(Stop::disk(&target, &error));
         }
+        newly_created.push(target.clone());
         written.push(target);
     }
     Ok(written)
