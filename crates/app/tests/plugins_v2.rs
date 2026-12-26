@@ -909,6 +909,8 @@ if __name__ == "__main__":
                 solen_app::Answer::Web {
                     choice: 0,
                     container: None,
+                    subtitles: Vec::new(),
+                    subtitle_delivery: solen_app::SubtitleDelivery::Embed,
                     folder: out_dir.clone(),
                 },
             )
@@ -994,6 +996,8 @@ if __name__ == "__main__":
             solen_app::Answer::Web {
                 choice: 0,
                 container: None,
+                subtitles: Vec::new(),
+                subtitle_delivery: solen_app::SubtitleDelivery::Embed,
                 folder: out_dir.clone(),
             },
         )
@@ -1760,6 +1764,8 @@ if __name__ == "__main__":
     let answer = solen_app::Answer::Web {
         choice,
         container: None,
+        subtitles: Vec::new(),
+        subtitle_delivery: solen_app::SubtitleDelivery::Embed,
         folder: out_dir.clone(),
     };
     let original = service.preview_output(tid_ov, &answer, None).unwrap();

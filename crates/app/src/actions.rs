@@ -933,6 +933,8 @@ mod tests {
                 container: Container::Mp4,
                 path: "/m/v.mp4".into(),
                 plugin: "example".into(),
+                subtitles: Vec::new(),
+                subtitle_delivery: crate::SubtitleDelivery::Embed,
             }),
             page,
             Status::Failed(Failure {

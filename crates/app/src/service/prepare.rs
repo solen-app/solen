@@ -328,10 +328,114 @@ pub fn resolve_required_web_tracks(
             out.missing_audio_languages.push(req_lang.clone());
         }
     }
-    // 网页视频 Choice 当前不含独立字幕轨选择，设置必选字幕时明确标记缺失以停下提示用户
-    out.missing_subtitle_languages
-        .extend_from_slice(required_subs);
+    let can_have_subtitles = resolved
+        .choices
+        .get(choice_idx)
+        .is_some_and(|c| c.video.is_some() && !c.is_generic_asset());
+    if can_have_subtitles {
+        for req_sub in required_subs {
+            let found_idx = resolved
+                .media
+                .subtitles
+                .iter()
+                .enumerate()
+                .find(|(_, s)| {
+                    !s.auto && crate::settings::track_language_matches(req_sub, Some(&s.language))
+                })
+                .or_else(|| {
+                    resolved.media.subtitles.iter().enumerate().find(|(_, s)| {
+                        crate::settings::track_language_matches(req_sub, Some(&s.language))
+                    })
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = found_idx {
+                if !out.matched_subtitle_indices.contains(&idx) {
+                    out.matched_subtitle_indices.push(idx);
+                }
+            } else {
+                out.missing_subtitle_languages.push(req_sub.clone());
+            }
+        }
+    }
     out
+}
+
+/// 为网页视频画质计算默认选中的字幕轨下标列表（供自动直下与选轨预览界面共用）。
+///
+/// - 纯音频或无音视频轨通用资产不默认附加字幕；
+/// - 若设置了必选字幕语言，仅返回命中的必选字幕下标；
+/// - 否则优先按界面语言匹配人工字幕，其次选首条人工字幕，再其次选首条原始自动字幕。
+pub fn default_web_subtitles(
+    resolved: &Resolved,
+    choice_idx: usize,
+    ui_lang: crate::Language,
+    required_subs: &[String],
+) -> Vec<usize> {
+    let Some(option) = resolved.choices.get(choice_idx) else {
+        return Vec::new();
+    };
+    if option.video.is_none() || option.is_generic_asset() || resolved.media.subtitles.is_empty() {
+        return Vec::new();
+    }
+    if !required_subs.is_empty() {
+        return resolve_required_web_tracks(resolved, choice_idx, &[], required_subs)
+            .matched_subtitle_indices;
+    }
+    let preferred_tag = ui_lang.tag();
+    let picked = resolved
+        .media
+        .subtitles
+        .iter()
+        .enumerate()
+        .find(|(_, s)| {
+            !s.auto && crate::settings::track_language_matches(preferred_tag, Some(&s.language))
+        })
+        .or_else(|| {
+            resolved
+                .media
+                .subtitles
+                .iter()
+                .enumerate()
+                .find(|(_, s)| !s.auto)
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    vec![picked]
+}
+
+fn web_subtitle_specs(
+    resolved: &Resolved,
+    indices: &[usize],
+) -> Result<Vec<crate::WebSubtitleSpec>, Error> {
+    let mut specs = Vec::with_capacity(indices.len());
+    let mut seen = std::collections::HashSet::with_capacity(indices.len());
+    for &idx in indices {
+        if !seen.insert(idx) {
+            return Err(Error::InvalidInput("不能重复选择同一条字幕轨".to_owned()));
+        }
+        let track = resolved.media.subtitles.get(idx).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "没有第 {idx} 条字幕：只有 {} 条",
+                resolved.media.subtitles.len()
+            ))
+        })?;
+        specs.push(crate::WebSubtitleSpec {
+            language: track.language.clone(),
+            name: track.name.clone(),
+            auto: track.auto,
+        });
+    }
+    Ok(specs)
+}
+
+fn web_embed_supported(container: crate::web::Container, ext: &str) -> bool {
+    match container {
+        crate::web::Container::Mp4 | crate::web::Container::Matroska => true,
+        crate::web::Container::Original => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mp4" | "m4v" | "mov" | "mkv"
+        ),
+    }
 }
 
 /// `⌘K` 粘贴单条链接经纯内存探测（零写库）得到的视频/媒体选轨预览上下文。
@@ -405,10 +509,12 @@ pub enum Answer {
         max_duration_secs: Option<u64>,
         folder: PathBuf,
     },
-    /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标、可选封装容器覆盖与保存目录
+    /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标、可选封装容器覆盖、选中的字幕下标、字幕交付方式与保存目录
     Web {
         choice: usize,
         container: Option<crate::web::Container>,
+        subtitles: Vec<usize>,
+        subtitle_delivery: crate::SubtitleDelivery,
         folder: PathBuf,
     },
     /// 浏览器配对音视频流（认出配对流的 [`Offer::Confirm`]）：输出容器（MP4 或 MKV）与保存目录
@@ -1350,8 +1456,40 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
             audio: option.audio.clone(),
             container: option.container,
             ext: option.ext.clone(),
+            subtitles: Vec::new(),
+            subtitle_delivery: crate::SubtitleDelivery::Embed,
         })),
     }
+}
+
+fn apply_web_subtitles(
+    draft: &mut Draft,
+    subtitles: Vec<crate::WebSubtitleSpec>,
+    delivery: crate::SubtitleDelivery,
+    fallback_sidecar_if_unsupported: bool,
+) -> Result<(), Error> {
+    if subtitles.is_empty() {
+        return Ok(());
+    }
+    if let DraftKind::Web(web) = &mut draft.kind {
+        let wants_embed = matches!(
+            delivery,
+            crate::SubtitleDelivery::Embed | crate::SubtitleDelivery::Both
+        );
+        let mut effective_delivery = delivery;
+        if wants_embed && !web_embed_supported(web.container, &web.ext) {
+            if fallback_sidecar_if_unsupported {
+                effective_delivery = crate::SubtitleDelivery::SidecarSrt;
+            } else {
+                return Err(Error::InvalidInput(
+                    "当前原格式容器不支持内封软字幕，请改选 MP4 / MKV 或外挂 .srt".to_owned(),
+                ));
+            }
+        }
+        web.subtitles = subtitles;
+        web.subtitle_delivery = effective_delivery;
+    }
+    Ok(())
 }
 
 /// 把还没定下的任务 `task` 定下为 BT 任务的草稿：下种子（续传数据 `resume`）里的 `wanted`。
@@ -4058,9 +4196,21 @@ impl Shared {
             let option = &resolved.choices[chosen];
             let cat = settings.categories.classify_web(option);
             let folder = categorized(task, folder, settings, cat);
-            return Ok(Next::Settle(Box::new(web_draft(
-                task, &resolved, chosen, folder,
-            ))));
+            let mut draft = web_draft(task, &resolved, chosen, folder);
+            let ui_lang = settings.language.unwrap_or_else(crate::Language::system);
+            let sub_indices = default_web_subtitles(
+                &resolved,
+                chosen,
+                ui_lang,
+                &settings.required_subtitle_languages,
+            );
+            if !sub_indices.is_empty()
+                && let Ok(specs) = web_subtitle_specs(&resolved, &sub_indices)
+            {
+                let _ =
+                    apply_web_subtitles(&mut draft, specs, crate::SubtitleDelivery::Embed, true);
+            }
+            return Ok(Next::Settle(Box::new(draft)));
         }
         if let Some((want_audio_only, _)) = self.redownload_preset(task.id).and_then(|p| p.web_mode)
             && !settings.confirm_before_start
@@ -4101,12 +4251,21 @@ impl Shared {
             let option = &resolved.choices[resolved.preferred];
             let cat = settings.categories.classify_web(option);
             let folder = categorized(task, folder, settings, cat);
-            Next::Settle(Box::new(web_draft(
-                task,
+            let mut draft = web_draft(task, &resolved, resolved.preferred, folder);
+            let ui_lang = settings.language.unwrap_or_else(crate::Language::system);
+            let sub_indices = default_web_subtitles(
                 &resolved,
                 resolved.preferred,
-                folder,
-            )))
+                ui_lang,
+                &settings.required_subtitle_languages,
+            );
+            if !sub_indices.is_empty()
+                && let Ok(specs) = web_subtitle_specs(&resolved, &sub_indices)
+            {
+                let _ =
+                    apply_web_subtitles(&mut draft, specs, crate::SubtitleDelivery::Embed, true);
+            }
+            Next::Settle(Box::new(draft))
         } else {
             Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
         })
@@ -4865,6 +5024,8 @@ impl Shared {
                 Answer::Web {
                     choice,
                     container,
+                    subtitles,
+                    subtitle_delivery,
                     folder,
                 },
             ) => {
@@ -4875,9 +5036,14 @@ impl Shared {
                         resolved.choices.len()
                     )));
                 }
+                let option = &resolved.choices[choice];
+                if !subtitles.is_empty() && (option.video.is_none() || option.is_generic_asset()) {
+                    return Err(Error::InvalidInput(
+                        "纯音频或通用文件不支持附加字幕".to_owned(),
+                    ));
+                }
                 let mut draft = web_draft(task, resolved, choice, folder);
                 if let Some(want) = container {
-                    let option = &resolved.choices[choice];
                     if !option.allowed_containers().contains(&want) {
                         let reason = option
                             .mp4_incompatible_reason()
@@ -4890,6 +5056,8 @@ impl Shared {
                         web.ext = option.output_extension_for(want);
                     }
                 }
+                let sub_specs = web_subtitle_specs(resolved, &subtitles)?;
+                apply_web_subtitles(&mut draft, sub_specs, subtitle_delivery, false)?;
                 if let Some(origin) = origin {
                     draft.headers.clone_from(&origin.headers);
                 }

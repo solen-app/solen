@@ -207,6 +207,8 @@ pub struct Media {
     pub uploader: Option<String>,
     /// 可下载的格式，按插件给出的顺序排列。
     pub formats: Vec<Format>,
+    /// 可下载的文本字幕轨（人工字幕与原始自动字幕，按插件给出的顺序排列）。
+    pub subtitles: Vec<SubtitleTrack>,
     /// 是否有部分格式因 DRM 保护被插件滤除。
     pub has_drm: bool,
     /// 插件诊断警告。
@@ -224,6 +226,25 @@ impl Media {
     pub fn find(&self, key: &FormatKey) -> Option<&Format> {
         self.formats.iter().find(|format| format.key() == *key)
     }
+}
+
+/// 单条可由宿主直接拉取的单文件文本字幕轨（`.srt` / `.vtt` / `.ass` / `.ssa`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    /// 语言标识（如 `zh-Hans`、`zh-Hant`、`en`、`ja`）。
+    pub language: String,
+    /// 可选的人类可读语言名称（如 `English`、`中文（简体）`）。
+    pub name: Option<String>,
+    /// 是否为站点自动生成字幕。
+    pub auto: bool,
+    /// 小写文本字幕扩展名（白名单：`srt`、`vtt`、`ass`、`ssa`）。
+    pub ext: String,
+    /// 经严格校验的 `http(s)://` 单文件直链。
+    pub url: String,
+    /// 请求字幕时附加的请求头（已剔除 `Cookie`）。
+    pub headers: Vec<(String, String)>,
+    /// 发往 `url` 时附带的同源 `Cookie` 请求头值。
+    pub cookie: Option<String>,
 }
 
 /// 媒体的直播状态。
@@ -748,6 +769,8 @@ pub(crate) struct WireMedia {
     #[serde(default)]
     pub formats: Vec<WireFormat>,
     #[serde(default)]
+    pub subtitles: Vec<WireSubtitleTrack>,
+    #[serde(default)]
     pub has_drm: bool,
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -811,6 +834,21 @@ pub(crate) struct WireFormat {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct WireSubtitleTrack {
+    pub language: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub auto: bool,
+    pub ext: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cookie: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct WireSize {
     pub bytes: f64,
     #[serde(default = "default_true")]
@@ -862,6 +900,12 @@ impl WireMedia {
                 .formats
                 .into_iter()
                 .map(WireFormat::into_format)
+                .collect(),
+            subtitles: self
+                .subtitles
+                .into_iter()
+                .filter_map(WireSubtitleTrack::into_track)
+                .take(MAX_SUBTITLE_TRACKS)
                 .collect(),
             has_drm: self.has_drm,
             warnings: self.warnings,
@@ -931,6 +975,57 @@ impl WireFormat {
             segment_query: self.segment_query.filter(|q| !q.is_empty()),
             key_query: self.key_query.filter(|q| !q.is_empty()),
         }
+    }
+}
+
+/// 单个媒体允许透出的最大字幕轨条数。
+const MAX_SUBTITLE_TRACKS: usize = 64;
+/// 宿主可直接解析与封装的文本字幕扩展名白名单。
+const ALLOWED_SUBTITLE_EXTS: &[&str] = &["srt", "vtt", "ass", "ssa"];
+
+impl WireSubtitleTrack {
+    fn into_track(self) -> Option<SubtitleTrack> {
+        let language = self.language.trim();
+        if language.is_empty() || language.len() > 64 || language.chars().any(char::is_control) {
+            return None;
+        }
+        let ext = self.ext.trim().to_ascii_lowercase();
+        if !ALLOWED_SUBTITLE_EXTS.contains(&ext.as_str()) {
+            return None;
+        }
+        let url = sanitize_http_url(Some(self.url))?;
+        let name = self.name.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.chars().any(char::is_control))
+                .then(|| trimmed.to_owned())
+        });
+        let headers = self
+            .headers
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim();
+                if key.is_empty()
+                    || key.eq_ignore_ascii_case("cookie")
+                    || key.chars().any(char::is_control)
+                    || v.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                Some((key.to_owned(), v))
+            })
+            .collect();
+        let cookie = self
+            .cookie
+            .filter(|c| !c.is_empty() && !c.chars().any(char::is_control));
+        Some(SubtitleTrack {
+            language: language.to_owned(),
+            name,
+            auto: self.auto,
+            ext,
+            url,
+            headers,
+            cookie,
+        })
     }
 }
 
@@ -1065,5 +1160,68 @@ mod tests {
         assert_eq!(hls.download, DownloadBy::Plugin);
         assert_eq!(hls.hooks, vec![HookKind::Key]);
         assert_eq!(hls.segment_query.as_deref(), Some("token=1"));
+        assert!(media.subtitles.is_empty());
+    }
+
+    #[test]
+    fn wire_media_sanitizes_subtitles_and_filters_unsafe_entries() {
+        let raw: WireResolveOk = serde_json::from_value(serde_json::json!({
+            "media": {
+                "source": "Youtube",
+                "id": "B1r1grQiLdk",
+                "title": "Linguistics",
+                "formats": [],
+                "subtitles": [
+                    {
+                        "language": " en ",
+                        "name": " English ",
+                        "auto": false,
+                        "ext": "SRT",
+                        "url": "https://subs.example.test/en.srt",
+                        "headers": { "Referer": "https://www.youtube.com/", " Cookie ": "leak=1" },
+                        "cookie": "sid=1"
+                    },
+                    {
+                        "language": "ja",
+                        "auto": true,
+                        "ext": "vtt",
+                        "url": "https://subs.example.test/ja.vtt"
+                    },
+                    {
+                        "language": "bad-ext",
+                        "ext": "json3",
+                        "url": "https://subs.example.test/x.json3"
+                    },
+                    {
+                        "language": "bad-url",
+                        "ext": "srt",
+                        "url": "file:///etc/passwd"
+                    },
+                    {
+                        "language": "bad-userinfo",
+                        "ext": "vtt",
+                        "url": "https://user:pass@subs.example.test/a.vtt"
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let ResolveOutput::Media(media) = raw.into_output("example").unwrap() else {
+            panic!("应解析为 Media");
+        };
+        assert_eq!(media.subtitles.len(), 2);
+        assert_eq!(media.subtitles[0].language, "en");
+        assert_eq!(media.subtitles[0].name.as_deref(), Some("English"));
+        assert!(!media.subtitles[0].auto);
+        assert_eq!(media.subtitles[0].ext, "srt");
+        assert_eq!(
+            media.subtitles[0].headers,
+            vec![("Referer".to_owned(), "https://www.youtube.com/".to_owned())]
+        );
+        assert_eq!(media.subtitles[0].cookie.as_deref(), Some("sid=1"));
+        assert_eq!(media.subtitles[1].language, "ja");
+        assert!(media.subtitles[1].auto);
+        assert_eq!(media.subtitles[1].ext, "vtt");
     }
 }

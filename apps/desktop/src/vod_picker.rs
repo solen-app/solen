@@ -406,6 +406,7 @@ pub fn build_standalone_vod_spec(
                 .collect();
             let option = &resolved.choices[picks.tier];
             let mut groups = Vec::new();
+            groups.extend(crate::stage::web_subtitle_groups(resolved, picks));
             if let Some(container_group) = crate::stage::web_containers(option, picks.web_container)
             {
                 groups.push(container_group);

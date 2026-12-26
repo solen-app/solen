@@ -1633,6 +1633,8 @@ mod tests {
                     container: crate::web::Container::Mp4,
                     path: PathBuf::from("/dl/Keynote-2026-1080p.mp4"),
                     plugin: "example".to_owned(),
+                    subtitles: Vec::new(),
+                    subtitle_delivery: crate::SubtitleDelivery::Embed,
                 }),
             },
             status: Status::Done,

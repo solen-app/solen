@@ -1556,6 +1556,8 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         call::Answer::Web {
             choice,
             container,
+            subtitles,
+            subtitle_delivery,
             folder,
             ..
         } => {
@@ -1572,6 +1574,8 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
             Answer::Web {
                 choice,
                 container: container.map(Into::into),
+                subtitles,
+                subtitle_delivery: subtitle_delivery.map(Into::into).unwrap_or_default(),
                 folder: place(folder, cat)?,
             }
         }

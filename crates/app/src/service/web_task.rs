@@ -13,21 +13,56 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hs_m3u8_core::remux::{Container as Mux, FileInput, Streams, WriteProgress};
 use hs_m3u8_core::{
-    CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, MergedFile,
-    OutputOptions, Proxy, Source, Target, Url,
+    CancellationToken, CookieHeader, CookieStore, FileOutputOptions, FileRequest, JobRequest,
+    Leftover, MergedFile, OutputOptions, Proxy, Source, Target, Url,
 };
 use solen_plugin::{
     AccountReason, Cookie, Format, FormatKey, Media, Op, PluginError, Protocol, ResolveOutput,
-    ResolveRequest, Runner, Track,
+    ResolveRequest, Runner, SubtitleTrack, Track,
 };
 
 use super::{Event, PROGRESS_INTERVAL, Shared, Work, lock, throttled};
 use crate::store;
 use crate::web::{Container, Route, route};
 use crate::{
-    AccountWait, AccountWaitTarget, Ask, DuplicatePolicy, Failure, FailureKind, Finished, Task,
-    TaskId, WebSpec, naming,
+    AccountWait, AccountWaitTarget, Ask, DuplicatePolicy, Failure, FailureKind, Finished,
+    SubtitleDelivery, Task, TaskId, WebSpec, WebSubtitleSpec, naming,
 };
+
+/// 单条网页文本字幕文件大小上限（32 MiB，与 `solen_toolbox::subtitles` 对齐）。
+const MAX_WEB_SUBTITLE_BYTES: u64 = 32 * 1024 * 1024;
+/// 缓存字幕探测候选后缀列表。
+const CACHED_SUBTITLE_EXTS: &[&str] = &["srt", "vtt", "ass", "ssa"];
+
+/// 仅对字幕直链原主机发出的同源只读 Cookie（防止 302 跨站跳转或降级明文 HTTP 时泄露凭据）。
+struct ScopedSubtitleCookies {
+    host: String,
+    secure: bool,
+    header: String,
+}
+
+impl CookieStore for ScopedSubtitleCookies {
+    fn cookies(&self, url: &Url) -> Option<CookieHeader> {
+        let host = url.host_str()?;
+        if !host.eq_ignore_ascii_case(&self.host) {
+            return None;
+        }
+        if self.secure && url.scheme() != "https" {
+            return None;
+        }
+        CookieHeader::new(&self.header).ok()
+    }
+
+    fn set_cookies(&self, _url: &Url, _headers: &[&str]) {}
+}
+
+/// 已经下载并通过纯 Rust 解析核验的单条网页文本字幕。
+struct ReadyWebSubtitle {
+    spec: WebSubtitleSpec,
+    path: PathBuf,
+    cues: usize,
+    format: solen_toolbox::subtitles::SubtitleFormat,
+}
 
 /// 换上输出前在任务目录里写下的标记（见 [`placed`]）。
 const PLACING: &str = "placing";
@@ -75,6 +110,7 @@ pub(super) enum Outcome {
 }
 
 /// 一次运行停下的原因。
+#[derive(Debug)]
 enum Stop {
     Paused,
     Failed(Failure),
@@ -395,29 +431,128 @@ impl Shared {
             .verified_task_dir(&spec.plugin, task.id.0);
         let mut target_output = spec.path.clone();
         let lanes = lanes(spec);
+        let has_subtitles = !spec.subtitles.is_empty();
+        let wants_embed_subs = has_subtitles
+            && matches!(
+                spec.subtitle_delivery,
+                SubtitleDelivery::Embed | SubtitleDelivery::Both
+            );
+        let wants_sidecar_subs = has_subtitles
+            && matches!(
+                spec.subtitle_delivery,
+                SubtitleDelivery::SidecarSrt | SubtitleDelivery::Both
+            );
         let single_original = lanes.len() == 1 && spec.container == Container::Original;
+        let output_ext = target_output
+            .extension()
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| ext.to_string_lossy().into_owned());
         let merged_target = if single_original {
             None
         } else {
-            let ext = target_output
-                .extension()
-                .filter(|ext| !ext.is_empty())
-                .ok_or_else(|| {
-                    Stop::failed(
-                        FailureKind::Malformed,
-                        format!("输出文件缺少扩展名 · {}", target_output.display()),
-                    )
-                })?
-                .to_string_lossy();
+            let ext = output_ext.as_deref().ok_or_else(|| {
+                Stop::failed(
+                    FailureKind::Malformed,
+                    format!("输出文件缺少扩展名 · {}", target_output.display()),
+                )
+            })?;
             Some(work_dir.join(format!("merged.{ext}")))
         };
-
-        let candidate_sources: Vec<PathBuf> = match &merged_target {
-            Some(merged) => vec![merged.clone()],
-            None => vec![lanes[0].file(&verified_dir), lanes[0].file(&work_dir)],
+        let sub_muxed_target = if wants_embed_subs {
+            let ext = output_ext.as_deref().ok_or_else(|| {
+                Stop::failed(
+                    FailureKind::Malformed,
+                    format!("输出文件缺少扩展名 · {}", target_output.display()),
+                )
+            })?;
+            Some(work_dir.join(format!("sub-muxed.{ext}")))
+        } else {
+            None
         };
+
+        let candidate_sources: Vec<PathBuf> = if let Some(sub_muxed) = &sub_muxed_target {
+            // 需内封字幕时，仅 `sub-muxed.<ext>` 才是最终交予 `place()` 落盘的源；
+            // 不能将仍留在 work_dir 的中间产物 `merged.<ext>` / `lanes[0]` 混入候选，避免崩溃恢复误判。
+            vec![sub_muxed.clone()]
+        } else {
+            match &merged_target {
+                Some(merged) => vec![merged.clone()],
+                None => vec![lanes[0].file(&verified_dir), lanes[0].file(&work_dir)],
+            }
+        };
+
+        // 构造插件解析上下文（音视频与字幕共用同一次解析与出口代理，避免重复解析）
+        let account_id = current_task.plugin_account.clone();
+        let effective_headers = self.effective_headers(
+            current_task.id,
+            &current_task.spec.url,
+            &current_task.spec.headers,
+        );
+        let resolve_request = ResolveRequest {
+            url: current_task.spec.url.clone(),
+            cookies: self.effective_plugin_cookies(
+                Some(current_task.id),
+                &current_task.spec.url,
+                &effective_headers,
+            ),
+            expected_id: Some(spec.video_id.clone()),
+            account_id: account_id.clone(),
+        };
+        let resolved_proxy = match proxy {
+            Proxy::System => hs_m3u8_core::system_proxy()
+                .map_err(|error| Stop::core(&error))?
+                .and_then(|system| system.proxy_for(&current_task.spec.url).cloned())
+                .map_or(Proxy::Direct, Proxy::Url),
+            Proxy::Direct | Proxy::Url(_) => proxy.clone(),
+        };
+
+        let mut active_runner = runner;
+        let mut resolved_media: Option<(Media, Proxy)> = None;
+
         if placed(&work_dir, &candidate_sources, &target_output).await? {
-            return Ok(Finished::files(size_of(&target_output).await?));
+            if !has_subtitles {
+                return Ok(Finished::files(size_of(&target_output).await?));
+            }
+            let runner = active_runner.as_ref().ok_or_else(|| {
+                Stop::failed(FailureKind::Malformed, "仅插件网页任务支持下载字幕轨")
+            })?;
+            let sub_ctx = Ctx {
+                pinned: current_task.proxy.0.is_some(),
+                id: current_task.id,
+                spec,
+                account_id: account_id.as_deref(),
+                request: &resolve_request,
+                work_dir: &work_dir,
+                verified_dir: &verified_dir,
+                runner,
+                proxy: &resolved_proxy,
+                speed_limit,
+                saved_bytes,
+                cancel,
+                leftovers,
+            };
+            let ready_subs = self.fetch_web_subtitles(sub_ctx, None).await?;
+            let sidecar_files = if wants_sidecar_subs {
+                write_web_sidecar_srts(
+                    current_task.id,
+                    &ready_subs,
+                    &target_output,
+                    current_task.overwrite,
+                    true,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+            let media =
+                Self::web_media_summary(spec, &target_output, None, &ready_subs, sidecar_files);
+            return Ok(Finished {
+                duration: None,
+                bytes: size_of(&target_output).await?,
+                segment_bytes: false,
+                resolution: None,
+                media: Some(Box::new(media)),
+            });
         }
 
         if let Some(parent) = target_output.parent() {
@@ -431,13 +566,17 @@ impl Shared {
         let mut resolution = None;
         let mut duration = None;
         let mut merge_report: Option<hs_m3u8_core::remux::MediaReport> = None;
-        let source = if let Some(merged) = &merged_target
+
+        let mut source = if let Some(sub_muxed) = &sub_muxed_target
+            && exists(sub_muxed).await?
+        {
+            sub_muxed.clone()
+        } else if let Some(merged) = &merged_target
             && exists(merged).await?
         {
             merged.clone()
         } else {
-            let mut files = if let Some(runner) = runner {
-                let account_id = current_task.plugin_account.clone();
+            let mut files = if let Some(runner) = active_runner.as_ref() {
                 if let Some(ref bound) = account_id {
                     let exists = {
                         let mut store = lock(&self.store);
@@ -459,46 +598,27 @@ impl Shared {
                         }));
                     }
                 }
-                let effective = self.effective_headers(
-                    current_task.id,
-                    &current_task.spec.url,
-                    &current_task.spec.headers,
-                );
-                let request = ResolveRequest {
-                    url: current_task.spec.url.clone(),
-                    cookies: self.effective_plugin_cookies(
-                        Some(current_task.id),
-                        &current_task.spec.url,
-                        &effective,
-                    ),
-                    expected_id: Some(spec.video_id.clone()),
-                    account_id: account_id.clone(),
-                };
-                // 启动时按网页地址选择出口。常驻插件会在每次解析时重新选路，签发的直链沿用该次出口。
-                let proxy = match proxy {
-                    Proxy::System => hs_m3u8_core::system_proxy()
-                        .map_err(|error| Stop::core(&error))?
-                        .and_then(|system| system.proxy_for(&current_task.spec.url).cloned())
-                        .map_or(Proxy::Direct, Proxy::Url),
-                    Proxy::Direct | Proxy::Url(_) => proxy.clone(),
-                };
 
                 let initial = Ctx {
                     pinned: current_task.proxy.0.is_some(),
                     id: current_task.id,
                     spec,
                     account_id: account_id.as_deref(),
-                    request: &request,
+                    request: &resolve_request,
                     work_dir: &work_dir,
                     verified_dir: &verified_dir,
-                    runner: &runner,
-                    proxy: &proxy,
+                    runner,
+                    proxy: &resolved_proxy,
                     speed_limit,
                     saved_bytes,
                     cancel,
                     leftovers,
                 };
-                self.fetch_lanes(initial, &lanes).await?.1
+                let (updated_runner, lane_files, maybe_media) =
+                    self.fetch_lanes(initial, &lanes).await?;
+                active_runner = Some(updated_runner);
+                resolved_media = maybe_media;
+                lane_files
             } else {
                 self.fetch_page_tracks(&current_task, &lanes, &work_dir, exec)
                     .await?
@@ -515,6 +635,38 @@ impl Shared {
                 files.remove(0)
             }
         };
+
+        let ready_subs = if has_subtitles {
+            let runner = active_runner.as_ref().ok_or_else(|| {
+                Stop::failed(FailureKind::Malformed, "仅插件网页任务支持下载字幕轨")
+            })?;
+            let sub_ctx = Ctx {
+                pinned: current_task.proxy.0.is_some(),
+                id: current_task.id,
+                spec,
+                account_id: account_id.as_deref(),
+                request: &resolve_request,
+                work_dir: &work_dir,
+                verified_dir: &verified_dir,
+                runner,
+                proxy: &resolved_proxy,
+                speed_limit,
+                saved_bytes,
+                cancel,
+                leftovers,
+            };
+            self.fetch_web_subtitles(sub_ctx, resolved_media).await?
+        } else {
+            Vec::new()
+        };
+
+        if let Some(sub_muxed) = &sub_muxed_target
+            && source != *sub_muxed
+        {
+            mux_web_subtitles(&source, sub_muxed, spec.container, &ready_subs, cancel).await?;
+            source = sub_muxed.clone();
+        }
+
         // 落盘前对齐第 6 批重名策略：若非覆盖模式下目标路径在下载期间被外部新文件占用，
         // 自动编号策略生成空闲路径并记录 renamed_from；询问策略报 OutputTaken 并完整保留 verified/ 与 work_dir。
         if !current_task.overwrite && exists(&target_output).await? {
@@ -533,7 +685,25 @@ impl Shared {
         }
 
         place(&work_dir, &source, &target_output, current_task.overwrite).await?;
-        let media = Self::web_media_summary(spec, &target_output, merge_report.as_ref());
+        let sidecar_files = if wants_sidecar_subs {
+            write_web_sidecar_srts(
+                current_task.id,
+                &ready_subs,
+                &target_output,
+                current_task.overwrite,
+                false,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        let media = Self::web_media_summary(
+            spec,
+            &target_output,
+            merge_report.as_ref(),
+            &ready_subs,
+            sidecar_files,
+        );
         Ok(Finished {
             duration,
             bytes: size_of(&target_output).await?,
@@ -802,7 +972,7 @@ impl Shared {
         self: &Arc<Self>,
         base: Ctx<'_>,
         lanes: &[Lane<'_>],
-    ) -> Result<(Arc<Runner>, Vec<PathBuf>), Stop> {
+    ) -> Result<(Arc<Runner>, Vec<PathBuf>, Option<(Media, Proxy)>), Stop> {
         let mut runner = base.runner.clone();
         let staging_dir = runner.slot_staging_task_dir(base.account_id, base.id.0);
         let mut have: Vec<Option<(PathBuf, u64)>> = Vec::with_capacity(lanes.len());
@@ -864,7 +1034,7 @@ impl Shared {
                 .into_iter()
                 .map(|opt| opt.expect("上面已核对全部存在").0)
                 .collect();
-            return Ok((runner, paths));
+            return Ok((runner, paths, None));
         }
 
         let done_sum: u64 = have.iter().flatten().map(|(_, sz)| *sz).sum();
@@ -944,7 +1114,133 @@ impl Shared {
             .into_iter()
             .map(|opt| opt.expect("所有分轨均已就绪").0)
             .collect();
-        Ok((runner, paths))
+        Ok((runner, paths, Some((info, proxy))))
+    }
+
+    /// 拉取并纯 Rust 校验所有选中的网页文本字幕（优先复用 `work_dir` 中已核验的缓存文件，零冗余重下）。
+    async fn fetch_web_subtitles(
+        self: &Arc<Self>,
+        base: Ctx<'_>,
+        mut resolved: Option<(Media, Proxy)>,
+    ) -> Result<Vec<ReadyWebSubtitle>, Stop> {
+        let mut runner = base.runner.clone();
+        let mut ready = Vec::with_capacity(base.spec.subtitles.len());
+        for (idx, wanted) in base.spec.subtitles.iter().enumerate() {
+            if base.cancel.is_cancelled() {
+                return Err(Stop::Paused);
+            }
+            if let Some(cached) = find_cached_web_subtitle(base.work_dir, idx, wanted).await? {
+                ready.push(cached);
+                continue;
+            }
+            if resolved.is_none() {
+                resolved = Some(self.resolve_web(base, &mut runner).await?);
+            }
+            let mut relinks = 0usize;
+            let fetched = loop {
+                let (media, effective_proxy) = resolved.as_ref().expect("上方已确保解析就绪");
+                let track = match_web_subtitle(&media.subtitles, wanted).ok_or_else(|| {
+                    Stop::failed(
+                        FailureKind::WebChanged,
+                        format!(
+                            "网站未提供所选的字幕（{}），请重试；仍然失败时请放弃后重新粘贴",
+                            wanted.name.as_deref().unwrap_or(&wanted.language)
+                        ),
+                    )
+                })?;
+                match self
+                    .fetch_one_web_subtitle(base, idx, wanted, track, effective_proxy)
+                    .await
+                {
+                    Ok(item) => break item,
+                    Err(Stop::Failed(failure)) if relinkable(failure.kind) && relinks < RELINKS => {
+                        relinks += 1;
+                        resolved = Some(self.resolve_web(base, &mut runner).await?);
+                    }
+                    Err(stop) => return Err(stop),
+                }
+            };
+            ready.push(fetched);
+        }
+        Ok(ready)
+    }
+
+    async fn fetch_one_web_subtitle(
+        &self,
+        base: Ctx<'_>,
+        idx: usize,
+        wanted: &WebSubtitleSpec,
+        track: &SubtitleTrack,
+        effective_proxy: &Proxy,
+    ) -> Result<ReadyWebSubtitle, Stop> {
+        let url = Url::parse(&track.url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .ok_or_else(|| {
+                Stop::failed(FailureKind::Malformed, "字幕地址不是有效的 HTTP(S) 链接")
+            })?;
+        let mut source = Source::new(url.clone());
+        source.http.proxy = effective_proxy.clone();
+        source.http.headers = track
+            .headers
+            .iter()
+            .filter(|(name, value)| {
+                !is_forbidden_core_header(name)
+                    && !name.eq_ignore_ascii_case("cookie")
+                    && !name.eq_ignore_ascii_case("cookie2")
+                    && hs_m3u8_core::check_option_header(name, value).is_ok()
+            })
+            .cloned()
+            .collect();
+        if let Some(cookie) = track.cookie.as_ref().filter(|c| !c.is_empty())
+            && let Some(host) = url.host_str()
+        {
+            source.http.cookies = Some(Arc::new(ScopedSubtitleCookies {
+                host: host.to_owned(),
+                secure: url.scheme() == "https",
+                header: cookie.clone(),
+            }));
+        }
+        let fetched = tokio::select! {
+            () = base.cancel.cancelled() => return Err(Stop::Paused),
+            res = self.engine.fetch(&source, MAX_WEB_SUBTITLE_BYTES) => {
+                res.map_err(|error| Stop::core(&error))?
+            }
+        };
+        let ext = track.ext.as_str();
+        let part_path = base.work_dir.join(format!("sub-{idx}.{ext}.part"));
+        let final_path = base.work_dir.join(format!("sub-{idx}.{ext}"));
+        tokio::fs::write(&part_path, &fetched.body)
+            .await
+            .map_err(|error| Stop::disk(&part_path, &error))?;
+        let part_for_parse = part_path.clone();
+        let parsed = tokio::task::spawn_blocking(move || {
+            solen_toolbox::parse_subtitle_file(&part_for_parse)
+        })
+        .await
+        .map_err(|error| Stop::failed(FailureKind::Unrecoverable, error.to_string()))?;
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(Stop::failed(
+                    FailureKind::Integrity,
+                    format!(
+                        "字幕（{}）内容无效：{error}",
+                        wanted.name.as_deref().unwrap_or(&wanted.language)
+                    ),
+                ));
+            }
+        };
+        tokio::fs::rename(&part_path, &final_path)
+            .await
+            .map_err(|error| Stop::disk(&final_path, &error))?;
+        Ok(ReadyWebSubtitle {
+            spec: wanted.clone(),
+            path: final_path,
+            cues: parsed.cues.len(),
+            format: parsed.format,
+        })
     }
 
     /// 下一路 `lane`（这次解析的结果 `media` 里认出的格式为 `format`），返回 `(已核验成品路径, 文件大小, 本次网络读取字节)`。
@@ -1632,6 +1928,8 @@ impl Shared {
         spec: &WebSpec,
         output_path: &Path,
         report: Option<&hs_m3u8_core::remux::MediaReport>,
+        ready_subs: &[ReadyWebSubtitle],
+        sidecar_files: Vec<PathBuf>,
     ) -> crate::MediaSummary {
         let audio_only = spec.video.is_none();
         let container = match spec.container {
@@ -1704,6 +2002,47 @@ impl Shared {
                 (video, audio, Vec::new())
             }
         };
+        let embedded = !ready_subs.is_empty()
+            && matches!(
+                spec.subtitle_delivery,
+                SubtitleDelivery::Embed | SubtitleDelivery::Both
+            );
+        let sidecar = !sidecar_files.is_empty();
+        let is_mkv_output = spec.container == Container::Matroska
+            || (spec.container == Container::Original
+                && output_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mkv")));
+        let subtitle_tracks: Vec<crate::SubtitleOutcome> = ready_subs
+            .iter()
+            .enumerate()
+            .map(|(idx, sub)| {
+                let embedded_codec = embedded.then(|| {
+                    if is_mkv_output {
+                        if sub.format == solen_toolbox::subtitles::SubtitleFormat::Ass {
+                            "ass".to_owned()
+                        } else {
+                            "subrip".to_owned()
+                        }
+                    } else {
+                        "mov_text".to_owned()
+                    }
+                });
+                let sidecar_format =
+                    (sidecar && idx < sidecar_files.len()).then(|| "srt".to_owned());
+                crate::SubtitleOutcome::Produced {
+                    embedded_codec,
+                    sidecar_format,
+                    language: Some(sub.spec.language.clone()),
+                    cues: Some(sub.cues),
+                }
+            })
+            .collect();
+        let subtitle = subtitle_tracks
+            .first()
+            .cloned()
+            .unwrap_or(crate::SubtitleOutcome::None);
         crate::MediaSummary {
             container,
             video,
@@ -1713,13 +2052,13 @@ impl Shared {
             } else {
                 Vec::new()
             },
-            subtitle: crate::SubtitleOutcome::None,
-            subtitle_tracks: Vec::new(),
+            subtitle,
+            subtitle_tracks,
             clip: None,
             unpreserved,
             live_tails: Vec::new(),
             live_segments: Vec::new(),
-            sidecar_files: Vec::new(),
+            sidecar_files,
         }
     }
 
@@ -2510,6 +2849,283 @@ pub(super) fn cookies(page: &Url, headers: &[(String, String)]) -> Vec<Cookie> {
         .collect()
 }
 
+async fn find_cached_web_subtitle(
+    work_dir: &Path,
+    idx: usize,
+    wanted: &WebSubtitleSpec,
+) -> Result<Option<ReadyWebSubtitle>, Stop> {
+    for ext in CACHED_SUBTITLE_EXTS {
+        let candidate = work_dir.join(format!("sub-{idx}.{ext}"));
+        if !exists(&candidate).await? {
+            continue;
+        }
+        let path_for_parse = candidate.clone();
+        let parsed = tokio::task::spawn_blocking(move || {
+            solen_toolbox::parse_subtitle_file(&path_for_parse)
+        })
+        .await
+        .map_err(|error| Stop::failed(FailureKind::Unrecoverable, error.to_string()))?;
+        match parsed {
+            Ok(parsed) => {
+                return Ok(Some(ReadyWebSubtitle {
+                    spec: wanted.clone(),
+                    path: candidate,
+                    cues: parsed.cues.len(),
+                    format: parsed.format,
+                }));
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&candidate).await;
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn match_web_subtitle<'a>(
+    tracks: &'a [SubtitleTrack],
+    wanted: &WebSubtitleSpec,
+) -> Option<&'a SubtitleTrack> {
+    tracks
+        .iter()
+        .find(|t| {
+            t.language.eq_ignore_ascii_case(&wanted.language)
+                && t.auto == wanted.auto
+                && t.name == wanted.name
+        })
+        .or_else(|| {
+            tracks.iter().find(|t| {
+                t.language.eq_ignore_ascii_case(&wanted.language) && t.auto == wanted.auto
+            })
+        })
+        .or_else(|| {
+            tracks
+                .iter()
+                .find(|t| t.language.eq_ignore_ascii_case(&wanted.language))
+        })
+}
+
+async fn mux_web_subtitles(
+    input: &Path,
+    output: &Path,
+    container: Container,
+    subs: &[ReadyWebSubtitle],
+    cancel: &CancellationToken,
+) -> Result<(), Stop> {
+    if cancel.is_cancelled() {
+        return Err(Stop::Paused);
+    }
+    if exists(output).await? {
+        remove(output).await?;
+    }
+    let target_container = match container {
+        Container::Mp4 => solen_toolbox::TargetContainer::Mp4,
+        Container::Matroska => solen_toolbox::TargetContainer::Mkv,
+        Container::Original => {
+            let ext = output
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match ext.as_str() {
+                "mkv" => solen_toolbox::TargetContainer::Mkv,
+                "mov" => solen_toolbox::TargetContainer::Mov,
+                _ => solen_toolbox::TargetContainer::Mp4,
+            }
+        }
+    };
+    let external_subtitles: Vec<solen_toolbox::ExternalSubtitleInput> = subs
+        .iter()
+        .enumerate()
+        .map(|(idx, sub)| solen_toolbox::ExternalSubtitleInput {
+            path: sub.path.clone(),
+            language: Some(sub.spec.language.clone()),
+            title: sub
+                .spec
+                .name
+                .clone()
+                .or_else(|| Some(sub.spec.language.clone())),
+            default: idx == 0,
+            forced: false,
+        })
+        .collect();
+    let req = solen_toolbox::RemuxRequest {
+        input: input.to_path_buf(),
+        output: Some(output.to_path_buf()),
+        container: target_container,
+        tracks: Vec::new(),
+        external_audios: Vec::new(),
+        external_subtitles,
+        clip: None,
+        preserve_chapters: true,
+        preserve_cover: true,
+        preserve_metadata: true,
+        subtitle_policy: solen_toolbox::SubtitleCompatPolicy::ConvertToMovText,
+        conflict: solen_toolbox::ConflictPolicy::Fail,
+    };
+    let tb_cancel = solen_toolbox::CancelToken::new();
+    let tb_cancel_watch = tb_cancel.clone();
+    let cancel_token = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        cancel_token.cancelled().await;
+        tb_cancel_watch.cancel();
+    });
+    let outcome = tokio::task::spawn_blocking(move || {
+        solen_toolbox::execute(
+            &solen_toolbox::ToolboxRequest::Remux(req),
+            &tb_cancel,
+            &mut |_| {},
+        )
+    })
+    .await;
+    watcher.abort();
+    match outcome {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(solen_toolbox::ToolboxError::Cancelled)) => Err(Stop::Paused),
+        Ok(Err(error)) => {
+            if cancel.is_cancelled() {
+                Err(Stop::Paused)
+            } else {
+                Err(Stop::failed(
+                    FailureKind::Unrecoverable,
+                    format!("内封字幕失败：{error}"),
+                ))
+            }
+        }
+        Err(error) => Err(Stop::failed(FailureKind::Unrecoverable, error.to_string())),
+    }
+}
+
+fn safe_subtitle_lang_suffix(language: &str) -> String {
+    let cleaned: String = language
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "sub".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn format_srt_timestamp_us(us: i64) -> String {
+    let clamped = us.max(0) as u64;
+    let total_ms = clamped / 1_000;
+    let ms = total_ms % 1_000;
+    let total_secs = total_ms / 1_000;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3600;
+    format!("{hours:02}:{mins:02}:{secs:02},{ms:03}")
+}
+
+fn render_parsed_as_srt(parsed: &solen_toolbox::subtitles::ParsedSubtitle) -> String {
+    let mut out = String::new();
+    for (idx, cue) in parsed.cues.iter().enumerate() {
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{}\n{} --> {}\n{}\n\n",
+                idx + 1,
+                format_srt_timestamp_us(cue.start_us),
+                format_srt_timestamp_us(cue.end_us),
+                cue.text
+            ),
+        );
+    }
+    out
+}
+
+async fn write_web_sidecar_srts(
+    task_id: TaskId,
+    subs: &[ReadyWebSubtitle],
+    video_output: &Path,
+    overwrite: bool,
+    recovering_placed: bool,
+) -> Result<Vec<PathBuf>, Stop> {
+    let parent = video_output
+        .parent()
+        .ok_or_else(|| Stop::failed(FailureKind::Malformed, "输出路径缺少父目录"))?
+        .to_path_buf();
+    let stem = video_output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Stop::failed(FailureKind::Malformed, "输出文件名无效"))?
+        .to_owned();
+    let mut written = Vec::with_capacity(subs.len());
+    let mut newly_created = Vec::with_capacity(subs.len());
+    let mut used = std::collections::HashSet::with_capacity(subs.len());
+    for (idx, sub) in subs.iter().enumerate() {
+        let src_path = sub.path.clone();
+        let parsed =
+            tokio::task::spawn_blocking(move || solen_toolbox::parse_subtitle_file(&src_path))
+                .await
+                .map_err(|error| Stop::failed(FailureKind::Unrecoverable, error.to_string()))?
+                .map_err(|error| {
+                    Stop::failed(FailureKind::Integrity, format!("生成外挂字幕失败：{error}"))
+                })?;
+        let srt_text = render_parsed_as_srt(&parsed);
+        let lang_suffix = safe_subtitle_lang_suffix(&sub.spec.language);
+        let mut seq = 1usize;
+        let mut reused_existing = false;
+        let target = loop {
+            let file_name = if seq == 1 {
+                format!("{stem}.{lang_suffix}.srt")
+            } else {
+                format!("{stem}.{lang_suffix}.{seq}.srt")
+            };
+            let candidate = parent.join(&file_name);
+            let key = naming::path_key(&candidate.to_string_lossy());
+            if used.contains(&key) {
+                seq += 1;
+                continue;
+            }
+            if exists(&candidate).await? {
+                if recovering_placed
+                    && let Ok(existing) = tokio::fs::read(&candidate).await
+                    && existing == srt_text.as_bytes()
+                {
+                    // 断点恢复：若上次中断前已写出完全相同的外挂字幕，直接复用而不重复编号
+                    used.insert(key);
+                    reused_existing = true;
+                    break candidate;
+                }
+                if !overwrite {
+                    seq += 1;
+                    continue;
+                }
+            }
+            used.insert(key);
+            break candidate;
+        };
+        if reused_existing {
+            written.push(target);
+            continue;
+        }
+        let tmp_name = format!(".solen-sub-{}-t{}-{idx}.tmp", std::process::id(), task_id.0);
+        let tmp_path = parent.join(tmp_name);
+        if let Err(error) = tokio::fs::write(&tmp_path, srt_text.as_bytes()).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            for prev in &newly_created {
+                let _ = tokio::fs::remove_file(prev).await;
+            }
+            return Err(Stop::disk(&tmp_path, &error));
+        }
+        if let Err(error) = tokio::fs::rename(&tmp_path, &target).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            for prev in &newly_created {
+                let _ = tokio::fs::remove_file(prev).await;
+            }
+            return Err(Stop::disk(&target, &error));
+        }
+        newly_created.push(target.clone());
+        written.push(target);
+    }
+    Ok(written)
+}
+
 /// 网页视频任务停下的结果对应的状态、完成结果与可选的账号等待信息。
 pub(super) fn ending(outcome: Outcome) -> (crate::Status, Option<Finished>, Option<AccountWait>) {
     match outcome {
@@ -2733,5 +3349,138 @@ mod tests {
         )));
         // 取消不应回退插件
         assert!(!dash_should_fallback_to_plugin(&CoreError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn subtitle_helpers_cover_matching_scoped_cookies_caching_and_sidecar_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        // 1. match_web_subtitle 优先精确匹配 (language, auto, name)，再回退
+        let tracks = vec![
+            SubtitleTrack {
+                language: "en".to_owned(),
+                name: Some("English".to_owned()),
+                auto: false,
+                ext: "srt".to_owned(),
+                url: "https://subs.example/en.srt".to_owned(),
+                headers: Vec::new(),
+                cookie: None,
+            },
+            SubtitleTrack {
+                language: "en".to_owned(),
+                name: Some("English - CC".to_owned()),
+                auto: false,
+                ext: "vtt".to_owned(),
+                url: "https://subs.example/en-cc.vtt".to_owned(),
+                headers: Vec::new(),
+                cookie: None,
+            },
+        ];
+        let cc = WebSubtitleSpec {
+            language: "EN".to_owned(),
+            name: Some("English - CC".to_owned()),
+            auto: false,
+        };
+        assert_eq!(
+            match_web_subtitle(&tracks, &cc).unwrap().url,
+            "https://subs.example/en-cc.vtt"
+        );
+        let fallback_auto = WebSubtitleSpec {
+            language: "en".to_owned(),
+            name: None,
+            auto: true,
+        };
+        assert_eq!(
+            match_web_subtitle(&tracks, &fallback_auto).unwrap().url,
+            "https://subs.example/en.srt"
+        );
+
+        // 2. ScopedSubtitleCookies 严守同源与防降级
+        let scoped = ScopedSubtitleCookies {
+            host: "subs.example".to_owned(),
+            secure: true,
+            header: "tok=1".to_owned(),
+        };
+        assert!(
+            scoped
+                .cookies(&Url::parse("https://SUBS.EXAMPLE/a.srt").unwrap())
+                .is_some()
+        );
+        assert!(
+            scoped
+                .cookies(&Url::parse("http://subs.example/a.srt").unwrap())
+                .is_none()
+        );
+        assert!(
+            scoped
+                .cookies(&Url::parse("https://evil.example/a.srt").unwrap())
+                .is_none()
+        );
+
+        // 3. safe_subtitle_lang_suffix 防路径穿越
+        assert_eq!(safe_subtitle_lang_suffix("../../etc/passwd"), "etcpasswd");
+        assert_eq!(safe_subtitle_lang_suffix("!!!"), "sub");
+        assert_eq!(safe_subtitle_lang_suffix("zh-Hant"), "zh-Hant");
+
+        // 4. find_cached_web_subtitle 复用有效缓存并清理损坏文件
+        let bad_sub = work.join("sub-0.srt");
+        std::fs::write(&bad_sub, b"not a valid subtitle").unwrap();
+        assert!(
+            find_cached_web_subtitle(&work, 0, &cc)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!bad_sub.exists());
+
+        let valid_vtt = work.join("sub-0.vtt");
+        std::fs::write(
+            &valid_vtt,
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello\n\n",
+        )
+        .unwrap();
+        let cached = find_cached_web_subtitle(&work, 0, &cc)
+            .await
+            .unwrap()
+            .expect("应命中有效缓存");
+        assert_eq!(cached.cues, 1);
+
+        // 5. write_web_sidecar_srts：首次写出、非恢复遇重名编号、断点恢复内容一致复用
+        let video_out = dir.path().join("demo.mp4");
+        std::fs::write(&video_out, b"mp4").unwrap();
+        let first = write_web_sidecar_srts(
+            TaskId(1),
+            std::slice::from_ref(&cached),
+            &video_out,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, vec![dir.path().join("demo.EN.srt")]);
+
+        let recovered = write_web_sidecar_srts(
+            TaskId(1),
+            std::slice::from_ref(&cached),
+            &video_out,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered, first, "断点恢复应复用已有同内容外挂字幕");
+
+        let numbered = write_web_sidecar_srts(
+            TaskId(2),
+            std::slice::from_ref(&cached),
+            &video_out,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(numbered, vec![dir.path().join("demo.EN.2.srt")]);
     }
 }

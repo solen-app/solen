@@ -681,6 +681,7 @@ mod tests {
             live: Live::No,
             uploader: None,
             formats,
+            subtitles: Vec::new(),
             has_drm: false,
             warnings: Vec::new(),
             incomplete: false,

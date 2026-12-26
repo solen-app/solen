@@ -359,6 +359,8 @@ fn youtube_downloads_pauses_resumes_and_plays() {
             Answer::Web {
                 choice,
                 container: None,
+                subtitles: Vec::new(),
+                subtitle_delivery: solen_app::SubtitleDelivery::Embed,
                 folder,
             },
         )
@@ -406,6 +408,8 @@ fn bilibili_downloads_over_a_direct_connection() {
             Answer::Web {
                 choice,
                 container: None,
+                subtitles: Vec::new(),
+                subtitle_delivery: solen_app::SubtitleDelivery::Embed,
                 folder,
             },
         )

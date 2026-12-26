@@ -41,7 +41,7 @@ use self::acts::{DISCARD, disk_access_acts, planned, push_more, source_acts};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub(crate) use self::choose_quality::{
     format_missing_required_warning, hls_audio_groups, hls_variant_detail, outputs,
-    subtitle_groups, web_choice_detail, web_containers, web_tier,
+    subtitle_groups, web_choice_detail, web_containers, web_subtitle_groups, web_tier,
 };
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::done::recording_review;
