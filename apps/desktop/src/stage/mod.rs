@@ -14,6 +14,7 @@ mod done;
 mod duplicate;
 mod files;
 mod live;
+mod live_options;
 mod page;
 mod picks;
 mod preparing;
@@ -219,6 +220,7 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         Status::Running => match &row.task.spec.kind {
             Kind::File(_) => running_file::scene(row, around),
             Kind::Hls(_) => running_hls::scene(row, around),
+            Kind::FlvLive(_) => live::scene(row, around),
             Kind::Web(_) => running_web::scene(row, around),
             Kind::Torrent(_) => running_torrent::scene(row, around),
             Kind::Cloud(_) => running_cloud::scene(row, around),
@@ -393,7 +395,9 @@ pub fn refresh_folder(
         Offer::Files { .. } | Offer::Confirm(solen_app::Recognized::Torrent(_)) => {
             solen_app::Category::Torrent
         }
-        Offer::Confirm(solen_app::Recognized::Paired { .. }) => solen_app::Category::Video,
+        Offer::Confirm(
+            solen_app::Recognized::Paired { .. } | solen_app::Recognized::FlvLive(_),
+        ) => solen_app::Category::Video,
         Offer::Confirm(solen_app::Recognized::File(_)) => {
             settings.categories.classify_file(&row.task.spec.title)
         }

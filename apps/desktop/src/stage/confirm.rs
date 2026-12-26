@@ -6,7 +6,7 @@ use solen_app::{Ask, Recognized};
 
 use super::choose::{self, Chip, Choosing, Group, GroupBody, Options};
 use super::choose_quality::{outputs, subtitle_groups};
-use super::{Act, Around, Big, DISCARD, Pick, Picks, Readout, Scene, steps, tone};
+use super::{Act, Around, Big, DISCARD, Pick, Picks, Readout, Scene, live_options, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
@@ -66,6 +66,7 @@ pub(super) fn scene(
         }
         Recognized::Hls(probe) => {
             live = probe.live;
+            groups.extend(live_options::hls_groups(probe, picks));
             groups.extend(subtitle_groups(probe, picks));
             groups.push(outputs(picks.output, picks.audio_only, picks.more_formats));
             let big = if probe.live {
@@ -83,6 +84,36 @@ pub(super) fn scene(
                 },
                 big,
                 format::describe(probe).join(" · "),
+            )
+        }
+        Recognized::FlvLive(probed) => {
+            live = true;
+            groups.extend(live_options::flv_groups(picks));
+            let detail = match (probed.has_video, probed.has_audio) {
+                (true, true) => tr!(
+                    "HTTP-FLV 实时音视频流 · 断流自动重连并分段安全保存",
+                    "HTTP-FLV 即時影音串流 · 斷流自動重連並分段安全儲存",
+                    "HTTP-FLV live A/V stream · Auto-reconnect & segmented capture"
+                ),
+                (true, false) => tr!(
+                    "HTTP-FLV 实时视频流 · 断流自动重连并分段安全保存",
+                    "HTTP-FLV 即時影片串流 · 斷流自動重連並分段安全儲存",
+                    "HTTP-FLV live video stream · Auto-reconnect & segmented capture"
+                ),
+                _ => tr!(
+                    "HTTP-FLV 实时直播流 · 断流自动重连并分段安全保存",
+                    "HTTP-FLV 即時直播串流 · 斷流自動重連並分段安全儲存",
+                    "HTTP-FLV live stream · Auto-reconnect & segmented capture"
+                ),
+            };
+            (
+                tr!(
+                    "识别为 HTTP-FLV 直播",
+                    "識別為 HTTP-FLV 直播",
+                    "HTTP-FLV live detected"
+                ),
+                Big::Phrase(tr!("直播", "直播", "Live").to_owned()),
+                detail.to_owned(),
             )
         }
         Recognized::Torrent(info) => (

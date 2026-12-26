@@ -343,6 +343,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             let id = TaskId(id);
             let name = match &mut answer {
                 call::Answer::Hls { name, .. }
+                | call::Answer::FlvLive { name, .. }
                 | call::Answer::Web { name, .. }
                 | call::Answer::Paired { name, .. }
                 | call::Answer::Files { name, .. }
@@ -1450,6 +1451,9 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
             audio_only,
             clip_start_ms,
             clip_end_ms,
+            live_start,
+            live_from_end_secs,
+            live_max_duration_secs,
             folder,
             ..
         } => {
@@ -1468,6 +1472,33 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
                     Some(solen_app::ClipRange::from_millis(0, Some(end)).map_err(Fault::from)?)
                 }
             };
+            let start = match (live_start, live_from_end_secs) {
+                (None, None) | (Some(call::LiveStartParam::LiveEdge), None) => {
+                    solen_app::LiveStartMode::LiveEdge
+                }
+                (Some(call::LiveStartParam::WindowStart), None) => {
+                    solen_app::LiveStartMode::WindowStart
+                }
+                (Some(call::LiveStartParam::FromEnd), Some(secs)) if secs > 0 => {
+                    solen_app::LiveStartMode::FromEnd { secs }
+                }
+                (None, Some(secs)) if secs > 0 => solen_app::LiveStartMode::FromEnd { secs },
+                (Some(call::LiveStartParam::FromEnd), _) => {
+                    return Err(Fault::invalid_params(
+                        "liveStart 为 from-end 时必须指定大于 0 的 liveFromEndSecs",
+                    ));
+                }
+                (_, Some(_)) => {
+                    return Err(Fault::invalid_params(
+                        "liveFromEndSecs 仅可与 liveStart = from-end 同用且须大于 0",
+                    ));
+                }
+            };
+            let live_options = solen_app::LiveRecordOptions {
+                start,
+                max_duration_secs: live_max_duration_secs,
+            };
+            live_options.validate().map_err(Fault::from)?;
             let audio_list = audios.or_else(|| audio.map(|idx| vec![idx]));
             let sub_list = subtitles.or_else(|| subtitle.map(|idx| vec![idx]));
             Answer::Hls {
@@ -1482,6 +1513,7 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
                 subtitles: subtitle_delivery.into(),
                 audio_only,
                 clip,
+                live_options,
                 folder: place(
                     folder,
                     Some(if audio_only {
@@ -1490,6 +1522,21 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
                         solen_app::Category::Video
                     }),
                 )?,
+            }
+        }
+        call::Answer::FlvLive {
+            container,
+            max_duration_secs,
+            folder,
+            ..
+        } => {
+            if max_duration_secs == Some(0) {
+                return Err(Fault::invalid_params("maxDurationSecs 必须大于 0"));
+            }
+            Answer::FlvLive {
+                container: container.into(),
+                max_duration_secs,
+                folder: place(folder, Some(solen_app::Category::Video))?,
             }
         }
         call::Answer::Web {

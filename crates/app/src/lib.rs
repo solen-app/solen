@@ -17,6 +17,7 @@ mod error;
 mod failure;
 mod failure_detail;
 mod file;
+pub mod flv_live;
 pub mod image_proxy;
 pub mod intake;
 mod language;
@@ -91,6 +92,7 @@ pub use failure::{
     ConnectionKind, Failure, FailureDetail, FailureKind, HttpFailureDetail, LiveOfflineState,
     is_expired_download, live_offline_state, maybe_a_page,
 };
+pub use flv_live::{FlvLiveProgress, FlvLiveStage};
 pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
@@ -144,7 +146,8 @@ pub use store::Store;
 pub use stream::{StreamTarget, is_playable_media, is_streamable_media};
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, ClipRange, ClipSummary, CloudFile,
-    CloudProvider, CloudSpec, Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary,
+    CloudProvider, CloudSpec, Expected, FileSpec, Finished, FlvLiveContainer, FlvLiveSegment,
+    FlvLiveSpec, HlsSpec, Kind, LiveRecordOptions, LiveStartMode, LiveTailGap, MediaSummary,
     OutputKind, OutputSpec, PageAsk, PendingSpec, Status, SubtitleDelivery, SubtitleOutcome, Task,
     TaskId, TaskProxy, TaskSpec, TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
 };

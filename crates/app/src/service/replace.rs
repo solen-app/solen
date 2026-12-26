@@ -303,13 +303,15 @@ impl RedownloadPreset {
                 web_mode: Some((web.video.is_none(), web.container)),
                 duplicate,
             },
-            Kind::Pending(_) | Kind::Torrent(_) | Kind::Cloud(_) => RedownloadPreset {
-                chunk_size: None,
-                custom_name: task.spec.title.clone(),
-                hls_mode: None,
-                web_mode: None,
-                duplicate,
-            },
+            Kind::Pending(_) | Kind::FlvLive(_) | Kind::Torrent(_) | Kind::Cloud(_) => {
+                RedownloadPreset {
+                    chunk_size: None,
+                    custom_name: task.spec.title.clone(),
+                    hls_mode: None,
+                    web_mode: None,
+                    duplicate,
+                }
+            }
         };
         (preset, suggested_filename)
     }
@@ -474,7 +476,7 @@ impl Shared {
                     _ => return None,
                 }
             }
-            Kind::Pending(_) | Kind::Torrent(_) | Kind::Cloud(_) => return None,
+            Kind::Pending(_) | Kind::FlvLive(_) | Kind::Torrent(_) | Kind::Cloud(_) => return None,
         };
         let (name, name_i18n) = self.plugins.name(&plugin_id);
         Some((plugin_id, name, name_i18n))
@@ -2803,7 +2805,7 @@ fn is_replaceable_spec(spec: &crate::TaskSpec, work_dir: Option<&Path>) -> bool 
         Kind::File(_) => true,
         Kind::Web(web) => !web.page_tracks(),
         Kind::Hls(hls) => !hls.live,
-        Kind::Pending(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
+        Kind::Pending(_) | Kind::FlvLive(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
     }
 }
 

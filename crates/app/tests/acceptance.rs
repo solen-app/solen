@@ -467,6 +467,7 @@ fn an_hls_stream_downloads_and_plays() {
         audio_only: false,
         folder: rig.out(),
         clip: None,
+        live_options: Default::default(),
     };
     rig.service.choose(id, answer).unwrap();
     assert_eq!(rig.ended(id, |_| false), Status::Done);

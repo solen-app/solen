@@ -111,10 +111,19 @@ pub fn task(task: &Task, lang: solen_app::Language) -> Value {
     let kind = match &task.spec.kind {
         Kind::Pending(_) => "pending",
         Kind::Hls(_) => "hls",
+        Kind::FlvLive(_) => "flv-live",
         Kind::File(_) => "file",
         Kind::Torrent(_) => "torrent",
         Kind::Cloud(_) => "cloud",
         Kind::Web(_) => "web",
+    };
+    let live_options = match &task.spec.kind {
+        Kind::Hls(hls) if hls.live => Some(live_record_options(hls.live_options)),
+        Kind::FlvLive(flv) => Some(live_record_options(solen_app::LiveRecordOptions {
+            start: solen_app::LiveStartMode::LiveEdge,
+            max_duration_secs: flv.max_duration_secs,
+        })),
+        _ => None,
     };
     json!({
         "id": task.id.0,
@@ -137,6 +146,9 @@ pub fn task(task: &Task, lang: solen_app::Language) -> Value {
             "startMs": clip.start_ms(),
             "endMs": clip.end_ms(),
         })),
+        "live": task.spec.is_live(),
+        "liveOptions": live_options,
+        "flvSegments": task.flv_segments,
         "seeding": task.seeding,
         "torrentSequential": task.spec.torrent().map(|t| t.sequential),
         "torrentPrioritizeFirstLast": task.spec.torrent().map(|t| t.prioritize_first_last),
@@ -291,6 +303,15 @@ fn offer(offer: &Offer) -> Value {
                     });
                 }
                 Recognized::Hls(probe) => value["hls"] = self::probe(probe),
+                Recognized::FlvLive(probed) => {
+                    value["flvLive"] = json!({
+                        "url": probed.final_url.as_str(),
+                        "contentType": probed.content_type,
+                        "hasVideo": probed.has_video,
+                        "hasAudio": probed.has_audio,
+                        "title": probed.title,
+                    });
+                }
                 Recognized::Torrent(info) => value["torrent"] = torrent(info),
             }
             value
@@ -508,6 +529,7 @@ fn probe(probe: &Probe) -> Value {
     json!({
         "live": probe.live,
         "duration": probe.tracks.first().map(|track| millis(track.duration)),
+        "windowDurationMs": probe.live.then(|| probe.tracks.first().map(|track| millis(track.duration))).flatten(),
         "selectedVariant": selected_variant,
         "selectedAudio": selected_audio,
         "selectedSubtitles": selected_subtitles,
@@ -800,6 +822,7 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         ),
         Event::Removed { id } => plain(Some(*id), "task.removed", json!({ "id": id.0 })),
         Event::Progress { id, progress: now } => progress(id, hls_progress(now)),
+        Event::FlvLiveProgress { id, progress: now } => progress(id, flv_live_progress(now)),
         Event::FileProgress { id, progress: now } => progress(id, file_progress(now)),
         Event::TorrentProgress { id, progress: now } => progress(id, torrent_progress(now)),
         Event::CloudProgress { id, progress: now } => progress(id, cloud_progress(now)),
@@ -1335,6 +1358,40 @@ fn segments(count: SegmentCounts) -> Value {
         "failed": count.failed,
         "expired": count.expired,
         "gap": count.gap,
+    })
+}
+
+fn live_record_options(opts: solen_app::LiveRecordOptions) -> Value {
+    let (start, from_end_secs) = match opts.start {
+        solen_app::LiveStartMode::LiveEdge => ("live-edge", None),
+        solen_app::LiveStartMode::WindowStart => ("window-start", None),
+        solen_app::LiveStartMode::FromEnd { secs } => ("from-end", Some(secs)),
+    };
+    json!({
+        "start": start,
+        "fromEndSecs": from_end_secs,
+        "maxDurationSecs": opts.max_duration_secs,
+    })
+}
+
+fn flv_live_progress(progress: &solen_app::FlvLiveProgress) -> Value {
+    let stage = match progress.stage {
+        solen_app::FlvLiveStage::Connecting => "connecting",
+        solen_app::FlvLiveStage::Recording => "recording",
+        solen_app::FlvLiveStage::Reconnecting => "reconnecting",
+        solen_app::FlvLiveStage::Finalizing => "finalizing",
+    };
+    json!({
+        "kind": "flv-live",
+        "stage": stage,
+        "duration": millis(progress.duration),
+        "bytes": progress.bytes,
+        "currentSegment": progress.current_segment,
+        "completedSegments": progress.completed_segments,
+        "reconnectAttempts": progress.reconnect_attempts,
+        "interruptions": progress.interruptions,
+        "lastError": progress.last_error,
+        "maxDuration": progress.max_duration.map(millis),
     })
 }
 

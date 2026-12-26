@@ -1717,6 +1717,8 @@ impl Shared {
             subtitle_tracks: Vec::new(),
             clip: None,
             unpreserved,
+            live_tails: Vec::new(),
+            live_segments: Vec::new(),
             sidecar_files: Vec::new(),
         }
     }

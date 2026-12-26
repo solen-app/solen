@@ -100,6 +100,8 @@ pub struct Row {
     pub task: Task,
     /// HLS 任务这次运行最近的进度；继续时清掉
     pub progress: Option<Progress>,
+    /// HTTP-FLV 直播任务这次运行最近的进度；继续时清掉
+    pub flv_live_progress: Option<solen_app::FlvLiveProgress>,
     /// 文件任务这次运行最近的进度；继续时清掉
     pub file_progress: Option<FileProgress>,
     /// BT 任务这次运行最近的进度；继续时清掉
@@ -187,6 +189,7 @@ impl Row {
         Row {
             task,
             progress: None,
+            flv_live_progress: None,
             file_progress: None,
             torrent_progress: None,
             cloud_progress: None,
@@ -310,6 +313,7 @@ impl Row {
         }
         self.breaks = solen_app::RecordingRun::resume(self.task.recording.clone());
         self.progress = None;
+        self.flv_live_progress = None;
         self.file_progress = None;
         self.torrent_progress = None;
         self.cloud_progress = None;
@@ -375,6 +379,9 @@ impl Row {
         if self.task.status == Status::Running && self.task.write_only {
             return false;
         }
+        if self.task.spec.flv_live().is_some() {
+            return true;
+        }
         if let Some(p) = &self.progress
             && self.task.status == Status::Running
         {
@@ -406,6 +413,36 @@ impl Amount {
     /// HLS 任务的：运行中取这次运行的进度；停下的取任务目录里读到的（与存储里的总片数），还没读到时取这次运行留下的
     /// 进度。文件任务为 None（见 [`FileAmount`]）。
     pub fn of(row: &Row) -> Option<Amount> {
+        if row.task.spec.flv_live().is_some() {
+            if row.task.status == Status::Running
+                && let Some(p) = row.flv_live_progress.as_ref()
+            {
+                return Some(Amount {
+                    done: p.completed_segments,
+                    total: 0,
+                    bytes: p.bytes,
+                    duration: p.duration,
+                });
+            }
+            let ms: u64 = row
+                .task
+                .flv_segments
+                .iter()
+                .map(|s| s.duration_ms)
+                .fold(0, u64::saturating_add);
+            let bytes: u64 = row
+                .task
+                .flv_segments
+                .iter()
+                .map(|s| s.bytes)
+                .fold(0, u64::saturating_add);
+            return Some(Amount {
+                done: row.task.flv_segments.len(),
+                total: 0,
+                bytes,
+                duration: Duration::from_millis(ms),
+            });
+        }
         row.task.spec.hls()?;
         let from_progress = |p: &Progress| Amount {
             done: p.segments.done,
@@ -468,7 +505,7 @@ impl FileAmount {
     /// 列出文件时（网盘还在下）为 None。HLS 任务为 None（见 [`Amount`]）。
     pub fn of(row: &Row) -> Option<FileAmount> {
         match &row.task.spec.kind {
-            Kind::Pending(_) | Kind::Hls(_) => None,
+            Kind::Pending(_) | Kind::Hls(_) | Kind::FlvLive(_) => None,
             Kind::File(_) => Self::of_file(row),
             Kind::Torrent(_) => Self::of_torrent(row),
             Kind::Cloud(_) => Self::of_cloud(row),
@@ -614,7 +651,10 @@ pub fn folder(spec: &TaskSpec) -> PathBuf {
             .to_path_buf(),
         (None, Kind::Cloud(cloud)) => cloud.folder.clone(),
         (None, Kind::Pending(pending)) => pending.folder.clone(),
-        (None, Kind::Hls(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Web(_)) => {
+        (
+            None,
+            Kind::Hls(_) | Kind::FlvLive(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Web(_),
+        ) => {
             unreachable!("定下了的任务除云离线外都有输出")
         }
     }
@@ -655,6 +695,10 @@ pub fn finished_text(spec: &TaskSpec, result: &Finished) -> String {
 fn output_label(spec: &TaskSpec) -> &'static str {
     match &spec.kind {
         Kind::Hls(hls) => hls_label(&hls.output),
+        Kind::FlvLive(flv) => match flv.container {
+            solen_app::FlvLiveContainer::Mp4 => "MP4",
+            solen_app::FlvLiveContainer::Matroska => "MKV",
+        },
         Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
         Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
@@ -707,6 +751,7 @@ pub mod sample {
                     live,
                     audio_only: false,
                     clip: None,
+                    live_options: solen_app::LiveRecordOptions::default(),
                 }),
             },
             status,
@@ -730,6 +775,7 @@ pub mod sample {
             proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
+            flv_segments: Vec::new(),
             scheduled_at: None,
         };
         Row::new(task, Instant::now(), 0)

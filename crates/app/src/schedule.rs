@@ -452,6 +452,7 @@ mod tests {
                 audio_only: false,
                 subtitles: crate::SubtitleDelivery::Embed,
                 clip: None,
+                live_options: crate::LiveRecordOptions::default(),
             })
         } else {
             Kind::File(FileSpec {
@@ -491,6 +492,7 @@ mod tests {
             account_wait: None,
             web_saved_bytes: 0,
             recording: crate::RecordingLog::default(),
+            flv_segments: Vec::new(),
             scheduled_at,
         }
     }

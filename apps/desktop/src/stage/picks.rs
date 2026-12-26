@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use hs_m3u8_core::Probe;
 use hs_m3u8_core::hls::Preference;
 use solen_app::web::Container;
-use solen_app::{Answer, Offer, OutputKind, Recognized, StreamOption, SubtitleDelivery};
+use solen_app::{
+    Answer, FlvLiveContainer, LiveRecordOptions, LiveStartMode, Offer, OutputKind, Recognized,
+    StreamOption, SubtitleDelivery,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderSource {
@@ -37,6 +40,10 @@ pub struct Picks {
     pub more_formats: bool,
     /// 网页视频 / 配对流：用户显式选择的封装格式覆盖（`None` 跟随所选画质默认容器）
     pub web_container: Option<Container>,
+    /// 直播录制滑窗起点与定时收尾选项
+    pub live_options: LiveRecordOptions,
+    /// HTTP-FLV 直播输出容器（MP4 / MKV）
+    pub flv_container: FlvLiveContainer,
     /// 种子：与 `TorrentInfo::files` 一一对应，要下
     pub wanted: Vec<bool>,
     /// 种子：交给 PikPak 云离线（整个种子），而不是本机 BT
@@ -58,6 +65,10 @@ pub enum Pick {
     AudioOnly(OutputKind),
     MoreFormats,
     WebContainer(Container),
+    LiveStart(LiveStartMode),
+    LiveMaxDuration(Option<u64>),
+    LiveCurrentWindow(u64),
+    FlvContainer(FlvLiveContainer),
     /// 勾上或去掉种子里第几个文件（在 `TorrentInfo::files` 里的位置）
     File(usize),
     /// 全选（true）或全不选
@@ -116,6 +127,8 @@ impl Picks {
                 Offer::Confirm(Recognized::Paired { .. }) => Some(Container::Mp4),
                 _ => None,
             },
+            live_options: LiveRecordOptions::default(),
+            flv_container: FlvLiveContainer::Mp4,
             wanted,
             cloud: false,
             folder,
@@ -240,6 +253,19 @@ impl Picks {
                 }
             }
             Pick::Cloud(cloud) => self.cloud = cloud,
+            Pick::LiveStart(start) => {
+                self.live_options.start = start;
+            }
+            Pick::LiveMaxDuration(max_secs) => {
+                self.live_options.max_duration_secs = max_secs;
+            }
+            Pick::LiveCurrentWindow(window_secs) => {
+                self.live_options = LiveRecordOptions {
+                    start: LiveStartMode::WindowStart,
+                    max_duration_secs: Some(window_secs.max(1)),
+                };
+            }
+            Pick::FlvContainer(container) => self.flv_container = container,
             Pick::Folder(folder) => {
                 self.folder = folder;
                 self.folder_source = FolderSource::Manual;
@@ -271,6 +297,11 @@ impl Picks {
                 },
                 audio_only: self.audio_only,
                 clip: None,
+                live_options: if probe.live {
+                    self.live_options
+                } else {
+                    LiveRecordOptions::default()
+                },
                 folder,
             },
             Offer::WebQuality(_) => Answer::Web {
@@ -310,6 +341,16 @@ impl Picks {
                 },
                 audio_only: self.audio_only,
                 clip: None,
+                live_options: if probe.live {
+                    self.live_options
+                } else {
+                    LiveRecordOptions::default()
+                },
+                folder,
+            },
+            Offer::Confirm(Recognized::FlvLive(_)) => Answer::FlvLive {
+                container: self.flv_container,
+                max_duration_secs: self.live_options.max_duration_secs,
                 folder,
             },
             Offer::Streams(streams) if self.stream_usable_in(streams) => Answer::Tracks {

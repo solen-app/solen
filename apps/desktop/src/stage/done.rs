@@ -285,6 +285,49 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
         };
         notes.push(Note::warn(text));
     }
+    for tail in &media.live_tails {
+        let track_num = tail.track + 1;
+        let at_text = tail
+            .at_ms
+            .map(|ms| format::clock(std::time::Duration::from_millis(ms)));
+        let cause_text = match tail.cause.as_deref() {
+            Some("ended") => tr!("源已结束", "來源已結束", "source ended"),
+            Some("failed") => tr!(
+                "拉取失败或停滞",
+                "擷取失敗或停滯",
+                "fetch failed or stalled"
+            ),
+            Some("broken") => tr!("时间线不连续", "時間軸不連續", "timeline discontinuity"),
+            _ => tr!("中断", "中斷", "interrupted"),
+        };
+        let line = match at_text {
+            Some(at) => tr_format!(
+                "字幕轨 #{track_num} 约 {at} 后未录到（{cause_text}）",
+                "字幕軌 #{track_num} 約 {at} 後未錄到（{cause_text}）",
+                "Subtitle track #{track_num} unrecorded after ~{at} ({cause_text})"
+            ),
+            None => tr_format!(
+                "字幕轨 #{track_num} 尾部未录到（{cause_text}）",
+                "字幕軌 #{track_num} 尾部未錄到（{cause_text}）",
+                "Subtitle track #{track_num} tail unrecorded ({cause_text})"
+            ),
+        };
+        notes.push(Note::warn(line));
+    }
+    if media.live_segments.len() > 1 {
+        let count = media.live_segments.len();
+        let names: Vec<String> = media
+            .live_segments
+            .iter()
+            .filter_map(|s| s.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        notes.push(Note::plain(tr_format!(
+            "本次直播安全保存为 {count} 个分段：{}",
+            "本次直播安全儲存為 {count} 個分段：{}",
+            "Safely saved as {count} live segments: {}",
+            names.join(", ")
+        )));
+    }
 }
 
 /// 一页只创建少量行，长时间断续的录制也能逐页核对。

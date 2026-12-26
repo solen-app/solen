@@ -10,6 +10,7 @@ pub mod compat;
 pub mod error;
 pub mod ffi;
 pub mod flv;
+pub mod flv_mux;
 pub mod lang;
 pub mod ops;
 pub mod probe;
@@ -20,6 +21,10 @@ pub mod types;
 pub use compat::check_remux_compatibility;
 pub use error::ToolboxError;
 pub use ffi::{MediaVerificationDigest, StreamVerificationDigest, verify_media_digest};
+pub use flv_mux::{
+    FinishedFlvSegment, FlvLiveSegmentWriter, FlvStreamParser, LiveFlvHeader, LiveFlvTag,
+    LiveSplitReason, LiveTagAction,
+};
 pub use ops::{ProgressCallback, execute, run_concat, run_extract_audio, run_remux};
 pub use probe::{probe_keyframe_before, probe_media};
 pub use safety::{default_output_path, resolve_output_path, sha256_file};

@@ -138,7 +138,8 @@ solen --control-port 0    # 0 为由系统分配端口
 
 | `offer.kind` | `answer` |
 |---|---|
-| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, subtitle?, subtitleDelivery?: "embed" \| "srt" \| "both", output?: "mp4" \| "mkv" \| "hls" \| "both", audioOnly?, folder?, name? }` |
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, audios?, subtitle?, subtitles?, subtitleDelivery?: "embed" \| "srt" \| "both", output?: "mp4" \| "mkv" \| "hls" \| "both", audioOnly?, clipStartMs?, clipEndMs?, liveStart?: "live-edge" \| "window-start" \| "from-end", liveFromEndSecs?, liveMaxDurationSecs?, folder?, name? }` |
+| `confirm`（有 `flvLive`） | `{ kind: "flv-live", container?: "mp4" \| "mkv", maxDurationSecs?, folder?, name? }` |
 | `web-quality` | `{ kind: "web", choice, container?: "original" \| "mp4" \| "mkv", folder?, name? }`：`choices` 的下标 |
 | `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder?, name? }` |
 | `confirm`（有 `file`） | `{ kind: "file", folder?, name? }`；配对合并流另支持 `{ kind: "paired", container?: "mp4" \| "mkv", folder?, name? }` |
@@ -186,7 +187,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batch.removed` | `id`：批次被放弃或其全部子任务均已移除 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
 
-HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按轨号列出各轨的种类、分片数、字节数和直播字幕是否中断（`unrecordedTail`）。`refreshErrors` 按轨号列出直播清单最近一次刷新的错误，刷新成功后清空。录制内容无法按当前格式合并时，`mergeUnsupported` 给出原因，录制仍会继续。
+HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按轨号列出各轨的种类、分片数、字节数和直播字幕是否中断（`unrecordedTail`）。`refreshErrors` 按轨号列出直播清单最近一次刷新的错误，刷新成功后清空。录制内容无法按当前格式合并时，`mergeUnsupported` 给出原因，录制仍会继续。HTTP-FLV 直播任务通过 `kind: "flv-live"` 报告实时阶段（`connecting` / `recording` / `reconnecting` / `finalizing`）、累计时长、字节、当前分段号、已封尾分段数、重连次数与断流原因；任务快照同时暴露 `live`、`liveOptions`（`start`、`fromEndSecs`、`maxDurationSecs`）、`flvSegments`（已安全封尾的分段列表）以及 `result.media.live_tails`（分轨字幕中断明细：`session`、`track`、`at_ms`、`cause`）与 `result.media.live_segments`（最终全部分段输出列表）。
 
 同一任务或同一批次的通知按发生的先后到。`tasks.list`、`tasks.get`、`batches.list` 与 `batches.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
 

@@ -388,6 +388,11 @@ pub enum Event {
     },
     /// 运行中的 HLS 任务的进度快照；同一任务两次之间至少隔 100 毫秒，进度没变时不发
     Progress { id: TaskId, progress: Box<Progress> },
+    /// 运行中的 HTTP-FLV 直播任务的实时进度快照（时长、字节、分段数与断流重连状态）
+    FlvLiveProgress {
+        id: TaskId,
+        progress: Box<crate::FlvLiveProgress>,
+    },
     /// 运行中的文件任务的进度快照，节流同上
     FileProgress {
         id: TaskId,
@@ -775,6 +780,11 @@ enum Control {
         stop: CancellationToken,
         active: Arc<Mutex<Option<JobControl>>>,
     },
+    /// HTTP-FLV 实时直播流录制控制（支持取消暂停保全分段与手动停止写出）
+    FlvLive {
+        cancel: CancellationToken,
+        stop: CancellationToken,
+    },
     File {
         cancel: CancellationToken,
         speed_limit: watch::Sender<Option<NonZeroU64>>,
@@ -815,6 +825,9 @@ impl Control {
                     control.cancel();
                 }
             }
+            Control::FlvLive { cancel, .. } => {
+                cancel.cancel();
+            }
             Control::File { cancel, .. }
             | Control::Torrent { cancel, .. }
             | Control::Cloud { cancel, .. }
@@ -836,6 +849,9 @@ impl Control {
                     control.stop();
                 }
             }
+            Control::FlvLive { stop, .. } => {
+                stop.cancel();
+            }
             Control::File { .. }
             | Control::Torrent { .. }
             | Control::Cloud { .. }
@@ -849,7 +865,7 @@ impl Control {
     fn set_speed_limit(&self, limit: Option<NonZeroU64>) {
         match self {
             Control::Hls(control) => control.set_speed_limit(limit),
-            Control::HlsLive { .. } | Control::Prepare(_) => {}
+            Control::HlsLive { .. } | Control::FlvLive { .. } | Control::Prepare(_) => {}
             Control::File { speed_limit, .. }
             | Control::Torrent { speed_limit, .. }
             | Control::Cloud { speed_limit, .. }
@@ -878,10 +894,18 @@ type Work<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 enum Launched {
     Hls(Job),
     HlsLive(LiveRun),
+    FlvLive(FlvLiveRun),
     File(FileRun),
     Torrent(TorrentRun),
     Cloud(cloud::CloudRun),
     Web(web_task::WebRun),
+}
+
+/// HTTP-FLV 直播录制运行对象。
+struct FlvLiveRun {
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    work: Work<crate::flv_live::FlvLiveOutcome>,
 }
 
 /// 需先刷新直播流地址再启动录制的运行对象。
@@ -932,6 +956,7 @@ impl Launched {
                     control.cancel();
                 }
             }
+            Launched::FlvLive(run) => run.cancel.cancel(),
             Launched::File(run) => run.cancel.cancel(),
             Launched::Torrent(run) => run.cancel.cancel(),
             Launched::Cloud(run) => run.cancel.cancel(),
@@ -961,6 +986,8 @@ struct Ending {
     web_saved_bytes: Option<u64>,
     /// 直播本次停下时的全部记录，包含续录前的部分。
     recording: Option<crate::RecordingLog>,
+    /// HTTP-FLV 直播本次停下时的全部分段清单。
+    flv_segments: Option<Vec<crate::FlvLiveSegment>>,
 }
 
 impl Ending {
@@ -977,6 +1004,7 @@ impl Ending {
             account_wait: None,
             web_saved_bytes: None,
             recording: None,
+            flv_segments: None,
         }
     }
 
@@ -987,6 +1015,7 @@ impl Ending {
         self.resume = self.resume.or_else(|| earlier.resume.clone());
         self.web_saved_bytes = self.web_saved_bytes.or(earlier.web_saved_bytes);
         self.recording = self.recording.or_else(|| earlier.recording.clone());
+        self.flv_segments = self.flv_segments.or_else(|| earlier.flv_segments.clone());
         self
     }
 
@@ -1014,6 +1043,9 @@ impl Ending {
         };
         if let Some(bytes) = self.web_saved_bytes {
             task.web_saved_bytes = bytes;
+        }
+        if let Some(segments) = &self.flv_segments {
+            task.flv_segments.clone_from(segments);
         }
     }
 }
@@ -4045,6 +4077,40 @@ async fn run_discard(
         });
         task
     };
+    if task.spec.flv_live().is_some() {
+        let work_dir = task.work_dir.clone();
+        let seg_paths: Vec<PathBuf> = task
+            .flv_segments
+            .iter()
+            .map(|seg| seg.path.clone())
+            .collect();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            for path in &seg_paths {
+                remove_single_managed_file(path)?;
+            }
+            if let Some(dir) = work_dir.as_deref()
+                && let Err(err) = std::fs::remove_dir_all(dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("删除工作目录 {} 失败：{err}", dir.display()));
+            }
+            Ok(())
+        })
+        .await
+        .expect("删除 HTTP-FLV 未完成文件不会 panic")
+        .map_err(|reason| Error::ContentLeft {
+            id,
+            cause: Box::new(Error::InvalidInput(reason)),
+        })?;
+        return shared
+            .remove(id)
+            .map(|()| Vec::new())
+            .map_err(|cause| Error::RecordNotDeleted {
+                id,
+                leftovers: Vec::new(),
+                cause: Box::new(cause),
+            });
+    }
     if task.spec.web().is_some() {
         shared.discard_web(&task).await?;
         return shared
@@ -5237,6 +5303,15 @@ impl Shared {
                 }
                 None
             }
+            Kind::FlvLive(_) => {
+                // HTTP-FLV 受管文件始终以实存分段列表为准（单段归并后 flv_segments[0].path 即主路径），绝不触碰未写入的 spec.path
+                for seg in &task.flv_segments {
+                    if !files.contains(&seg.path) {
+                        files.push(seg.path.clone());
+                    }
+                }
+                None
+            }
             Kind::Torrent(spec) => {
                 let resume = store::torrent_resume(&tx, id)?.data;
                 Some((spec.info_hash.clone(), resume, spec.root.clone()))
@@ -5467,7 +5542,7 @@ impl Shared {
                         .expect("读种子信息不会 panic，运行时关闭时本任务也一起丢弃")?;
                 Some(info)
             }
-            DraftKind::Hls { .. } | DraftKind::File { .. } => None,
+            DraftKind::Hls { .. } | DraftKind::FlvLive { .. } | DraftKind::File { .. } => None,
             DraftKind::Web(_) => {
                 web_task::check_headers(&draft.headers)?;
                 None
@@ -5491,7 +5566,8 @@ impl Shared {
         let base = output::draft_base(&draft, info.as_ref(), batch_rule)?;
         let preference = match &draft.kind {
             DraftKind::Hls { preference, .. } => Some(StoredPreference::try_from(preference)?),
-            DraftKind::File { .. }
+            DraftKind::FlvLive { .. }
+            | DraftKind::File { .. }
             | DraftKind::Torrent { .. }
             | DraftKind::Cloud { .. }
             | DraftKind::Web(_) => None,
@@ -5522,10 +5598,11 @@ impl Shared {
                     live,
                     audio_only,
                     clip,
+                    live_options,
                     ..
                 } => {
-                    let (output_kind, subtitles, audio_only, clip) =
-                        (*output, *subtitles, *audio_only, *clip);
+                    let (output_kind, subtitles, audio_only, clip, live_options) =
+                        (*output, *subtitles, *audio_only, *clip, *live_options);
                     if audio_only && !matches!(output_kind, OutputKind::Mp4 | OutputKind::Matroska)
                     {
                         return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
@@ -5572,6 +5649,7 @@ impl Shared {
                             live: *live,
                             audio_only,
                             clip,
+                            live_options,
                         });
                         (base.clone(), Some(work_dir), None, kind, None)
                     } else {
@@ -5638,6 +5716,101 @@ impl Shared {
                             live: *live,
                             audio_only,
                             clip,
+                            live_options,
+                        });
+                        (title, Some(work_dir), None, kind, renamed)
+                    }
+                }
+                DraftKind::FlvLive {
+                    container,
+                    max_duration_secs,
+                    ..
+                } => {
+                    let (container, max_duration_secs) = (*container, *max_duration_secs);
+                    let output_kind = match container {
+                        crate::FlvLiveContainer::Mp4 => OutputKind::Mp4,
+                        crate::FlvLiveContainer::Matroska => OutputKind::Matroska,
+                    };
+                    let ext = container.ext();
+                    let orig_names = naming::hls_names(&base);
+                    if draft.overwrite {
+                        let folder_c = folder.clone();
+                        let names_c = orig_names.clone();
+                        let active_c = taken_active.clone();
+                        let conflict = named(&draft.folder, move || {
+                            Ok(names_c
+                                .into_iter()
+                                .find(|n| {
+                                    active_c.contains(&naming::path_key(
+                                        &folder_c.join(n).to_string_lossy(),
+                                    ))
+                                })
+                                .map(|n| folder_c.join(n)))
+                        })
+                        .await?;
+                        if let Some(path) = conflict {
+                            return Err(Error::PathTaken(path));
+                        }
+                        let merged = folder.join(format!("{base}.{ext}"));
+                        let output_spec = match container {
+                            crate::FlvLiveContainer::Mp4 => OutputSpec::Mp4(merged.clone()),
+                            crate::FlvLiveContainer::Matroska => {
+                                OutputSpec::Matroska(merged.clone())
+                            }
+                        };
+                        let work_dir = output_spec.options().resolved_work_dir()?;
+                        let kind = Kind::FlvLive(crate::FlvLiveSpec {
+                            path: merged,
+                            container,
+                            max_duration_secs,
+                        });
+                        (base.clone(), Some(work_dir), None, kind, None)
+                    } else {
+                        let orig_display = format!("{base}.{ext}");
+                        let targets = vec![orig_display.clone()];
+                        let folder_c = folder.clone();
+                        let base_c = base.clone();
+                        let taken_c = taken.clone();
+                        let active_c = taken_active.clone();
+                        let ((title, output_spec), can_overwrite) =
+                            named(&draft.folder, move || {
+                                let res = naming::output_for(
+                                    &folder_c,
+                                    &base_c,
+                                    output_kind,
+                                    false,
+                                    &taken_c,
+                                )?;
+                                let can_ow = ask_duplicate
+                                    && res.0 != base_c
+                                    && orig_names.iter().all(|n| {
+                                        !active_c.contains(&naming::path_key(
+                                            &folder_c.join(n).to_string_lossy(),
+                                        ))
+                                    })
+                                    && naming::any_occupied(&folder_c, &targets, &HashSet::new())?;
+                                Ok((res, can_ow))
+                            })
+                            .await?;
+                        if ask_duplicate && title != base {
+                            let suggested = format!("{title}.{ext}");
+                            return Ok(EstablishOutcome::Duplicate(DuplicateOffer {
+                                folder,
+                                name: orig_display,
+                                suggested,
+                                can_overwrite,
+                            }));
+                        }
+                        let renamed = (title != base).then_some(orig_display);
+                        let work_dir = output_spec.options().resolved_work_dir()?;
+                        let path = match output_spec {
+                            OutputSpec::Mp4(p) | OutputSpec::Matroska(p) => p,
+                            _ => unreachable!("HTTP-FLV 仅支持 MP4 或 MKV 输出"),
+                        };
+                        let kind = Kind::FlvLive(crate::FlvLiveSpec {
+                            path,
+                            container,
+                            max_duration_secs,
                         });
                         (title, Some(work_dir), None, kind, renamed)
                     }
@@ -5938,6 +6111,9 @@ impl Shared {
                 &headers(),
                 self.max_requests,
             )?)?),
+            Kind::FlvLive(flv) => {
+                Launched::FlvLive(self.launch_flv_live(task, flv, proxy()?, headers())?)
+            }
             Kind::File(file) => {
                 Launched::File(self.launch_file(task, file, proxy()?, &headers())?)
             }
@@ -6381,7 +6557,11 @@ impl Shared {
                 }
             }
             Run::WriteRecorded => {
-                Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
+                if let Some(flv) = task.spec.flv_live() {
+                    Launched::FlvLive(self.launch_flv_live_write_recorded(&task, flv))
+                } else {
+                    Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
+                }
             }
             Run::InstallPlugin => self.launch(&tx, &task, true, None)?,
         };
@@ -6424,6 +6604,7 @@ impl Shared {
             let written = match job {
                 Launched::Hls(job) => job.wait().await.map(|output| written(&output)),
                 Launched::HlsLive(_)
+                | Launched::FlvLive(_)
                 | Launched::File(_)
                 | Launched::Torrent(_)
                 | Launched::Cloud(_)
@@ -6460,6 +6641,7 @@ impl Shared {
         match job {
             Launched::Hls(job) => self.track_hls(task, job, run, occupies_slot),
             Launched::HlsLive(live) => self.track_live_refresh(task, live, occupies_slot),
+            Launched::FlvLive(flv) => self.track_flv_live(task, flv, occupies_slot),
             Launched::File(job) => self.track_file(task, job, occupies_slot),
             Launched::Torrent(job) => self.track_torrent(task, job, occupies_slot),
             Launched::Cloud(run) => self.track_cloud(task, run, occupies_slot),
@@ -6558,7 +6740,7 @@ impl Shared {
     /// 在 `store` 锁内二次核对关闭状态与任务存在性并登记取消令牌，避免与 `forget` / `Service::close` 竞态；
     /// 读文件或写库失败均明确发出 [`Event::ChecksumFailed`]，写库失败时将结果记入待补写并在读取时叠加返回。
     fn maybe_start_checksum(self: &Arc<Self>, task: &Task) {
-        let Some(path) = single_checksum_path(&task.spec) else {
+        let Some(path) = single_checksum_path(task) else {
             return;
         };
         let id = task.id;
@@ -7598,6 +7780,460 @@ impl Shared {
         });
     }
 
+    /// 启动 HTTP-FLV 直播录制任务：实时流式无损封装、断流自动重连、分段落盘固化与跨重启续录。
+    fn launch_flv_live(
+        self: &Arc<Self>,
+        task: &Task,
+        spec: &crate::FlvLiveSpec,
+        proxy: Proxy,
+        headers: Vec<(String, String)>,
+    ) -> Result<FlvLiveRun, Error> {
+        let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?;
+        let cancel = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let id = task.id;
+        let shared = self.clone();
+        let url = task.spec.url.clone();
+        let output_path = spec.path.clone();
+        let container = spec.container;
+        let overwrite = task.overwrite;
+        let max_duration = spec.max_duration_secs.map(Duration::from_secs);
+        let existing_segments = task.flv_segments.clone();
+        let recording_log = task.recording.clone();
+        let refresh_source = self.flv_live_refresh_plugin(task);
+        let task_clone = task.clone();
+
+        let (progress_tx, progress_rx) = watch::channel(crate::FlvLiveProgress {
+            stage: crate::FlvLiveStage::Connecting,
+            duration: Duration::from_millis(
+                existing_segments
+                    .iter()
+                    .map(|s| s.duration_ms)
+                    .fold(0, u64::saturating_add),
+            ),
+            bytes: existing_segments
+                .iter()
+                .map(|s| s.bytes)
+                .fold(0, u64::saturating_add),
+            current_segment: existing_segments
+                .iter()
+                .map(|s| s.index)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+            completed_segments: existing_segments.len(),
+            reconnect_attempts: 0,
+            interruptions: 0,
+            last_error: None,
+            max_duration,
+        });
+
+        let on_segment_sealed: crate::flv_live::SegmentSealedFn = {
+            let shared = self.clone();
+            Arc::new(move |segs: &[crate::FlvLiveSegment]| {
+                if let Ok(Some(updated)) = shared.write(|tx| {
+                    store::set_flv_segments(tx, id, segs)?;
+                    store::get(tx, id)
+                }) {
+                    shared.events.send(Event::Changed {
+                        task: Box::new(updated),
+                    });
+                }
+            })
+        };
+
+        let on_bytes: crate::flv_live::BytesCallbackFn = {
+            let speed = self.speed.clone();
+            Arc::new(move |delta: u64| {
+                speed.record_live_bytes(id, delta);
+            })
+        };
+
+        let refresh_url: Option<crate::flv_live::RefreshUrlFn> =
+            refresh_source.map(|(source_page, plugin_id)| {
+                let shared = self.clone();
+                let proxy_for_refresh = proxy.clone();
+                let plugin_account = task_clone.plugin_account.clone();
+                let task_proxy = task_clone.proxy.clone();
+                // 仅在启动时按原始任务地址与来源页同站规则快照一次页面 Cookie，
+                // 避免后续重解析切到跨源 CDN 后将 CDN Cookie 泄露给来源页或误清页面 Cookie。
+                let same_site_page = crate::page::same_site(&task_clone.spec.url, &source_page)
+                    && !(task_clone.spec.url.scheme() == "https" && source_page.scheme() == "http");
+                let initial_page_cookie_headers: Vec<(String, String)> = if same_site_page {
+                    self.persistent_base_headers(id, &task_clone.spec.headers)
+                        .into_iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let fn_arc: crate::flv_live::RefreshUrlFn =
+                    Arc::new(move |refresh_cancel: CancellationToken| {
+                        let shared = shared.clone();
+                        let source_page = source_page.clone();
+                        let plugin_id = plugin_id.clone();
+                        let plugin_account = plugin_account.clone();
+                        let task_proxy = task_proxy.clone();
+                        let proxy_ref = proxy_for_refresh.clone();
+                        let page_cookie_headers = initial_page_cookie_headers.clone();
+                        Box::pin(async move {
+                            let Ok(settings) = shared.settings() else {
+                                return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                    "无法读取应用设置".to_owned(),
+                                );
+                            };
+                            let Some(runner) = shared.plugins.runner(&plugin_id) else {
+                                return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                    shared.plugins.unavailable_reason(&plugin_id),
+                                );
+                            };
+                            let fut = match shared.resolving_with(
+                                runner,
+                                source_page.clone(),
+                                &page_cookie_headers,
+                                refresh_cancel.child_token(),
+                                resolve::ResolveOptions {
+                                    task_id: Some(id),
+                                    account_id: plugin_account,
+                                    preference: settings.web_preference,
+                                    max_height: settings.max_height,
+                                    route: task_proxy,
+                                },
+                            ) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                        e.to_string(),
+                                    );
+                                }
+                            };
+
+                            let persist_and_return =
+                                |new_url: Url, new_headers: Vec<(String, String)>| {
+                                    // 严格遵循与 run_live_refresh 一致的零落盘安全边界：
+                                    // 私密任务拆分敏感头进内存；持有扩展内存 Cookie 的任务绝不将 Cookie/Cookie2 落盘。
+                                    let is_ephemeral = shared.is_ephemeral(id);
+                                    let has_ext_cookies = shared.has_extension_cookies(id);
+                                    let (mut stored_headers, secret_headers) = if is_ephemeral {
+                                        let (safe, secret) =
+                                            crate::browser::split_sensitive_headers(&new_headers);
+                                        (safe, Some(secret))
+                                    } else {
+                                        (new_headers.clone(), None)
+                                    };
+                                    if !is_ephemeral && has_ext_cookies {
+                                        stored_headers.retain(|(name, _)| {
+                                            !name.eq_ignore_ascii_case("cookie")
+                                                && !name.eq_ignore_ascii_case("cookie2")
+                                        });
+                                    }
+                                    {
+                                        let mut store = lock(&shared.store);
+                                        if refresh_cancel.is_cancelled()
+                                            || shared.closed.load(Ordering::Relaxed)
+                                            || lock(&shared.discarding).contains(&id)
+                                        {
+                                            return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                                "已取消刷新直播地址".to_owned(),
+                                            );
+                                        }
+                                        if let Err(err) = shared.write_in(&mut store, |tx| {
+                                            store::replace_hls_source_and_preference(
+                                                tx,
+                                                id,
+                                                &new_url,
+                                                &stored_headers,
+                                                None,
+                                            )
+                                        }) {
+                                            return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                                format!("保存刷新后的直播地址失败：{err}"),
+                                            );
+                                        }
+                                        if let Some(secret) = secret_headers {
+                                            lock(&shared.ephemeral_headers).insert(id, secret);
+                                        }
+                                    }
+                                    // 直接基于本次新解析出的 new_headers 构造当次请求头，不经 stored_headers 回读旧源 ephemeral_headers，
+                                    // 彻底杜绝旧源凭据跨源串流与 Cookie2 丢失。
+                                    let eff = if new_headers.iter().any(|(name, _)| {
+                                        name.eq_ignore_ascii_case("cookie")
+                                            || name.eq_ignore_ascii_case("cookie2")
+                                    }) {
+                                        new_headers
+                                    } else {
+                                        shared.with_extension_cookies_for_url(
+                                            id,
+                                            &new_url,
+                                            &new_headers,
+                                        )
+                                    };
+                                    crate::flv_live::FlvUrlRefresh::Updated {
+                                        url: new_url,
+                                        headers: eff,
+                                    }
+                                };
+
+                            match fut.await {
+                                Ok(resolve::PluginResolved::Media(resolved)) => {
+                                    match resolved.media.live {
+                                        solen_plugin::Live::Now
+                                        | solen_plugin::Live::Processing => {
+                                            match shared
+                                                .probe_flv_live_candidates(
+                                                    id,
+                                                    &resolved.media.formats,
+                                                    &proxy_ref,
+                                                    &settings,
+                                                    Some(resolved.media.title.as_str()),
+                                                    &refresh_cancel,
+                                                )
+                                                .await
+                                            {
+                                                Ok((new_url, new_headers, _)) => {
+                                                    persist_and_return(new_url, new_headers)
+                                                }
+                                                Err(err) => {
+                                                    crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                                        err.message,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        solen_plugin::Live::No
+                                        | solen_plugin::Live::Recorded
+                                        | solen_plugin::Live::Upcoming => {
+                                            crate::flv_live::FlvUrlRefresh::Offline
+                                        }
+                                    }
+                                }
+                                Ok(resolve::PluginResolved::Redirect(r)) => {
+                                    let Ok(new_url) = Url::parse(&r.url) else {
+                                        return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                            "插件返回的重定向地址无效".to_owned(),
+                                        );
+                                    };
+                                    if !matches!(new_url.scheme(), "http" | "https") {
+                                        return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                            "插件返回了不支持的直播协议".to_owned(),
+                                        );
+                                    }
+                                    for (name, value) in &r.headers {
+                                        if let Err(reason) =
+                                            hs_m3u8_core::check_option_header(name, value)
+                                        {
+                                            return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                                format!("插件返回的请求头无效（{name}）：{reason}"),
+                                            );
+                                        }
+                                    }
+                                    let redirect_headers = prepare::merge_redirect_headers(
+                                        &source_page,
+                                        &new_url,
+                                        &page_cookie_headers,
+                                        &r.headers,
+                                    );
+                                    let probe_headers = if redirect_headers
+                                        .iter()
+                                        .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                                    {
+                                        redirect_headers.clone()
+                                    } else {
+                                        shared.with_extension_cookies_for_url(
+                                            id,
+                                            &new_url,
+                                            &redirect_headers,
+                                        )
+                                    };
+                                    match crate::flv_live::probe_http_flv(
+                                        &new_url,
+                                        &probe_headers,
+                                        &proxy_ref,
+                                        None,
+                                        &refresh_cancel,
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => persist_and_return(new_url, redirect_headers),
+                                        Err(err) => crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                            err.message,
+                                        ),
+                                    }
+                                }
+                                Ok(resolve::PluginResolved::Entries(_)) => {
+                                    crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                        "插件返回了列表而非直播流".to_owned(),
+                                    )
+                                }
+                                Err(e) => {
+                                    crate::flv_live::FlvUrlRefresh::TemporaryError(e.to_string())
+                                }
+                            }
+                        })
+                    });
+                fn_arc
+            });
+
+        let work = Box::pin({
+            let cancel = cancel.clone();
+            let stop = stop.clone();
+            async move {
+                let done = CancellationToken::new();
+                let shared_fwd = shared.clone();
+                let forwarding = tokio::spawn(throttled(progress_rx, done.clone(), move |p| {
+                    shared_fwd.events.send(Event::FlvLiveProgress {
+                        id,
+                        progress: Box::new(p),
+                    });
+                }));
+                let outcome = crate::flv_live::record_http_flv(crate::flv_live::FlvLiveRunInput {
+                    url,
+                    headers,
+                    proxy,
+                    output_path,
+                    work_dir,
+                    container,
+                    overwrite,
+                    max_duration,
+                    existing_segments,
+                    recording_log,
+                    policy: crate::flv_live::FlvLivePolicy::default(),
+                    cancel,
+                    stop,
+                    progress_tx,
+                    refresh_url,
+                    on_segment_sealed: Some(on_segment_sealed),
+                    on_bytes: Some(on_bytes),
+                })
+                .await;
+                done.cancel();
+                let _ = forwarding.await;
+                shared.speed.clear_live_rate(id);
+                shared.speed.notify();
+                outcome
+            }
+        });
+
+        Ok(FlvLiveRun { cancel, stop, work })
+    }
+
+    /// 离线写出 HTTP-FLV 已安全封尾的分段清单并结单。
+    fn launch_flv_live_write_recorded(&self, task: &Task, spec: &crate::FlvLiveSpec) -> FlvLiveRun {
+        let cancel = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let output_path = spec.path.clone();
+        let container = spec.container;
+        let overwrite = task.overwrite;
+        let segments = task.flv_segments.clone();
+        let recording = task.recording.clone();
+        let work_dir = task.work_dir.clone();
+        let work = Box::pin(async move {
+            if let Some(dir) = work_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            match crate::flv_live::finalize_flv_segments(
+                &output_path,
+                container,
+                overwrite,
+                segments.clone(),
+            ) {
+                Ok(fin) => crate::flv_live::FlvLiveOutcome::Done {
+                    segments: fin.segments,
+                    duration: fin.duration,
+                    bytes: fin.bytes,
+                    resolution: fin.resolution,
+                    media: fin.media,
+                    recording: recording.valid().then_some(recording),
+                },
+                Err(failure) => crate::flv_live::FlvLiveOutcome::Failed {
+                    failure,
+                    segments,
+                    recording: recording.valid().then_some(recording),
+                },
+            }
+        });
+        FlvLiveRun { cancel, stop, work }
+    }
+
+    fn flv_live_refresh_plugin(&self, task: &Task) -> Option<(Url, String)> {
+        task.spec.flv_live()?;
+        let source_page = task.spec.openable_source_page()?;
+        if source_page == &task.spec.url {
+            return None;
+        }
+        let Ok(solen_plugin::ClaimDecision::Plugin(plugin_id)) =
+            self.plugins.claims().lookup_sync(source_page)
+        else {
+            return None;
+        };
+        if self.plugins.runner(&plugin_id).is_some()
+            || self
+                .plugins
+                .state(&plugin_id)
+                .is_some_and(|state| state.busy())
+        {
+            Some((source_page.clone(), plugin_id))
+        } else {
+            None
+        }
+    }
+
+    /// HTTP-FLV 直播任务的 [`Shared::track`]。
+    fn track_flv_live(self: &Arc<Self>, task: &Task, run: FlvLiveRun, occupies_slot: bool) {
+        let id = task.id;
+        let guard = self.register(
+            id,
+            Control::FlvLive {
+                cancel: run.cancel,
+                stop: run.stop,
+            },
+            occupies_slot,
+        );
+        let shared = self.clone();
+        self.tracker.spawn(async move {
+            let outcome = run.work.await;
+            let ending = match outcome {
+                crate::flv_live::FlvLiveOutcome::Done {
+                    segments,
+                    duration,
+                    bytes,
+                    resolution,
+                    media,
+                    recording,
+                } => Ending {
+                    result: Some(Finished {
+                        duration: (duration > Duration::ZERO).then_some(duration),
+                        bytes,
+                        segment_bytes: false,
+                        resolution,
+                        media: Some(media),
+                    }),
+                    recording,
+                    flv_segments: Some(segments),
+                    ..Ending::of(Status::Done)
+                },
+                crate::flv_live::FlvLiveOutcome::Paused {
+                    segments,
+                    recording,
+                } => Ending {
+                    recording,
+                    flv_segments: Some(segments),
+                    ..Ending::of(Status::Paused)
+                },
+                crate::flv_live::FlvLiveOutcome::Failed {
+                    failure,
+                    segments,
+                    recording,
+                } => Ending {
+                    recording,
+                    flv_segments: Some(segments),
+                    ..Ending::of(Status::Failed(failure))
+                },
+            };
+            shared.conclude(id, ending, Vec::new(), guard);
+        });
+    }
+
     /// HLS 任务的 [`Shared::track`]：下载开始后的点播总片数与存储里记着的不同时记下。
     fn track_hls(self: &Arc<Self>, task: &Task, job: Job, run: Run, occupies_slot: bool) {
         let (id, total) = (task.id, task.total);
@@ -7886,16 +8522,16 @@ fn spec_occupies_slot(spec: &TaskSpec, run: Run) -> bool {
         return false;
     }
     match &spec.kind {
-        Kind::Pending(_) => false,
+        Kind::Pending(_) | Kind::FlvLive(_) => false,
         Kind::Hls(hls) => !hls.live,
         Kind::Cloud(cloud) => cloud.root.is_some(),
         Kind::File(_) | Kind::Torrent(_) | Kind::Web(_) => true,
     }
 }
 
-/// 返回适合做完成后单文件校验的路径（含单文件 BT 种子；多文件种子/云离线目录会在读取元数据时自动跳过）。
-fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
-    match &spec.kind {
+/// 返回适合做完成后单文件校验的路径（含单文件 BT 种子；多文件种子/多段直播/云离线目录会在读取元数据时自动跳过）。
+fn single_checksum_path(task: &Task) -> Option<PathBuf> {
+    match &task.spec.kind {
         Kind::File(file) => Some(file.path.clone()),
         Kind::Hls(hls) => match &hls.output {
             OutputSpec::Mp4(path)
@@ -7904,6 +8540,9 @@ fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
             OutputSpec::Hls(_) => None,
         },
         Kind::Web(web) => Some(web.path.clone()),
+        Kind::FlvLive(_) => {
+            (task.flv_segments.len() == 1).then(|| task.flv_segments[0].path.clone())
+        }
         Kind::Cloud(cloud) => cloud.root.clone(),
         Kind::Torrent(torrent) => Some(torrent.root.clone()),
         Kind::Pending(_) => None,
@@ -8898,10 +9537,31 @@ async fn finished_result(
         });
     }
     let missing_segments: usize = output.missed.iter().map(|m| m.count()).sum();
-    let unrecorded_subtitle_tails = output
+    let live_tails: Vec<crate::LiveTailGap> = output
         .live
         .as_ref()
-        .map_or(0, |live| live.unrecorded_tails.len());
+        .map(|live| {
+            live.unrecorded_tails
+                .iter()
+                .map(|tail| crate::LiveTailGap {
+                    session: tail.session,
+                    track: tail.track,
+                    at_ms: tail
+                        .at
+                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                    cause: tail.cause.as_ref().map(|c| {
+                        match c {
+                            hs_m3u8_core::TailCause::Ended(_) => "ended",
+                            hs_m3u8_core::TailCause::Failed(_) => "failed",
+                            hs_m3u8_core::TailCause::Broken(_) => "broken",
+                        }
+                        .to_owned()
+                    }),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let unrecorded_subtitle_tails = live_tails.len();
     if missing_segments > 0 || unrecorded_subtitle_tails > 0 {
         unpreserved.push(crate::UnpreservedItem::LiveGap {
             missing_segments,
@@ -8918,6 +9578,8 @@ async fn finished_result(
         subtitle_tracks,
         clip,
         unpreserved,
+        live_tails,
+        live_segments: Vec::new(),
         sidecar_files,
     };
 
@@ -8952,6 +9614,12 @@ fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), 
     store::add_run(tx, id, ending.ran, ending.finished_at)?;
     if let Some(recording) = &ending.recording {
         store::set_recording(tx, id, recording)?;
+    }
+    if let Some(flv_segments) = &ending.flv_segments {
+        match store::set_flv_segments(tx, id, flv_segments) {
+            Ok(()) | Err(Error::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
     }
     if let Some(result) = &ending.result {
         store::set_result(tx, id, result)?;
@@ -8991,7 +9659,9 @@ fn request(
     request.concurrency = JobRequest::DEFAULT_CONCURRENCY.min(max_requests);
     request.audio_only = hls.audio_only;
     request.clip = hls.clip.map(Into::into);
-    if !hls.live {
+    if hls.live {
+        request.live = Some(hls.live_options.to_core_options());
+    } else {
         request.live = None;
         request.speed_limit = task.speed_limit;
     }
@@ -9083,7 +9753,7 @@ fn format_batch_base(
 ) -> String {
     let source_url = draft.source_page.as_ref().unwrap_or(&draft.url);
     match &draft.kind {
-        DraftKind::Hls { .. } => rule.format_title(base, source_url),
+        DraftKind::Hls { .. } | DraftKind::FlvLive { .. } => rule.format_title(base, source_url),
         DraftKind::Web(web) => {
             let suffix = format!(".{}", web.ext);
             let stem = strip_ascii_suffix_ignore_case(base, &suffix);

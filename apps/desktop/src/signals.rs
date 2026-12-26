@@ -63,6 +63,8 @@ pub enum Message {
     Started(Option<Box<hs_m3u8_core::VariantInfo>>, Option<usize>),
     CannotMerge(String),
     SubtitleInterrupted(usize),
+    FlvReconnecting(u32),
+    FlvSegmentSealed(usize),
     Gap(usize),
     Missed(usize),
     Expired(usize),
@@ -157,6 +159,18 @@ impl Message {
                 "軌道 {} 的字幕已中斷",
                 "Subtitles interrupted on track {}",
                 n
+            ),
+            Self::FlvReconnecting(attempt) => tr_format!(
+                "HTTP-FLV 直播断流，正在第 {} 次重连",
+                "HTTP-FLV 直播斷流，正在第 {} 次重連",
+                "HTTP-FLV stream dropped, reconnect attempt {}",
+                attempt
+            ),
+            Self::FlvSegmentSealed(count) => tr_format!(
+                "已安全封尾保存第 {} 段直播文件",
+                "已安全封尾儲存第 {} 段直播檔案",
+                "Safely sealed live segment #{}",
+                count
             ),
             Self::Gap(n) => tr_format!(
                 "{} 片被来源标记为缺失，不下载",
@@ -601,6 +615,30 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, Message
     }
     if now.stage == Stage::Writing && before.is_none_or(|b| b.stage != Stage::Writing) {
         found.push((Level::Info, Message::Saving(now.segments.done)));
+    }
+    found
+}
+
+/// HTTP-FLV 直播从 `before` 到 `now` 之间新发生的事：断流重连与分段安全封尾。
+pub fn between_flv_live(
+    before: Option<&solen_app::FlvLiveProgress>,
+    now: &solen_app::FlvLiveProgress,
+) -> Vec<(Level, Message)> {
+    let mut found = Vec::new();
+    let prev_sealed = before.map_or(0, |b| b.completed_segments);
+    if now.completed_segments > prev_sealed {
+        found.push((
+            Level::Info,
+            Message::FlvSegmentSealed(now.completed_segments),
+        ));
+    }
+    let prev_attempts = before.map_or(0, |b| b.reconnect_attempts);
+    if now.stage == solen_app::FlvLiveStage::Reconnecting && now.reconnect_attempts > prev_attempts
+    {
+        found.push((
+            Level::Warn,
+            Message::FlvReconnecting(now.reconnect_attempts),
+        ));
     }
     found
 }

@@ -357,6 +357,7 @@ fn scenario_f_multi_audio_ts_and_dash_fmp4_preserve_all_selected_tracks() {
                 audio_only: false,
                 folder: out.clone(),
                 clip: None,
+                live_options: Default::default(),
             },
         )
         .unwrap();
@@ -403,6 +404,7 @@ fn scenario_f_multi_audio_ts_and_dash_fmp4_preserve_all_selected_tracks() {
                 audio_only: false,
                 folder: out.clone(),
                 clip: None,
+                live_options: Default::default(),
             },
         )
         .unwrap();
@@ -460,6 +462,7 @@ fn scenario_f_25fps_dual_audio_cross_boundary_subtitle_clip_3s_to_7s() {
                 audio_only: false,
                 folder: out.clone(),
                 clip: Some(clip),
+                live_options: Default::default(),
             },
         )
         .unwrap();
@@ -553,6 +556,7 @@ fn scenario_f_append_subtitles_uses_zero_video_bytes_and_preserves_video() {
                 audio_only: false,
                 folder: out.clone(),
                 clip: None,
+                live_options: Default::default(),
             },
         )
         .unwrap();
@@ -838,6 +842,7 @@ fn append_subtitles_preserves_existing_srt_on_repeat_and_handles_open_ended_clip
                     start: Duration::from_secs(4),
                     end: None,
                 }),
+                live_options: Default::default(),
             },
         )
         .unwrap();

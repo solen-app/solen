@@ -312,6 +312,23 @@ pub enum Answer {
         /// 点播时间段裁切终点（毫秒，不含终点；不写时裁至结尾）
         #[serde(default, rename = "clipEndMs")]
         clip_end_ms: Option<u64>,
+        /// 直播录制起点模式：`live-edge`（当前实时，默认）、`window-start`（可用滑窗最早起点）或 `from-end`（回看指定秒数）
+        #[serde(default, rename = "liveStart")]
+        live_start: Option<LiveStartParam>,
+        /// 当 `liveStart` 为 `from-end` 时指定回看秒数（须 > 0）
+        #[serde(default, rename = "liveFromEndSecs")]
+        live_from_end_secs: Option<u64>,
+        /// 直播最大录制时长（秒，须 > 0；配合 `window-start` 实现「只下当前滑窗」且跨重启续录）
+        #[serde(default, rename = "liveMaxDurationSecs")]
+        live_max_duration_secs: Option<u64>,
+        folder: Option<PathBuf>,
+        name: Option<String>,
+    },
+    FlvLive {
+        #[serde(default)]
+        container: FlvContainerParam,
+        #[serde(default, rename = "maxDurationSecs")]
+        max_duration_secs: Option<u64>,
         folder: Option<PathBuf>,
         name: Option<String>,
     },
@@ -403,6 +420,31 @@ impl From<SubtitleDeliveryParam> for solen_app::SubtitleDelivery {
             SubtitleDeliveryParam::Embed => Self::Embed,
             SubtitleDeliveryParam::Srt => Self::SidecarSrt,
             SubtitleDeliveryParam::Both => Self::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LiveStartParam {
+    LiveEdge,
+    WindowStart,
+    FromEnd,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FlvContainerParam {
+    #[default]
+    Mp4,
+    Mkv,
+}
+
+impl From<FlvContainerParam> for solen_app::FlvLiveContainer {
+    fn from(value: FlvContainerParam) -> Self {
+        match value {
+            FlvContainerParam::Mp4 => Self::Mp4,
+            FlvContainerParam::Mkv => Self::Matroska,
         }
     }
 }
