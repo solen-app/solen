@@ -185,6 +185,30 @@ impl ToolboxView {
                     "Lossless keyframe trim or concat"
                 ),
             ),
+            (
+                ToolboxMode::Transcode,
+                "tb-mode-transcode",
+                tr!(
+                    "有损硬件转码队列",
+                    "有損硬體轉碼佇列",
+                    "Lossy Transcode Queue"
+                ),
+                tr!(
+                    "兼容 MP4 / HEVC / 限大小 / MP3",
+                    "相容 MP4 / HEVC / 限大小 / MP3",
+                    "MP4 / HEVC / Target Size / MP3"
+                ),
+            ),
+            (
+                ToolboxMode::LiveReservation,
+                "tb-mode-live-res",
+                tr!("直播预约录制", "直播預約錄製", "Live Reservations"),
+                tr!(
+                    "等待开播 · 自动开录 · 定时收尾",
+                    "等待開播 · 自動開錄 · 定時收尾",
+                    "Wait · Auto-record · Timed split/stop"
+                ),
+            ),
         ];
 
         let mode_items: Vec<AnyElement> = modes
@@ -559,7 +583,11 @@ impl ToolboxView {
             );
         }
 
-        if self.probe.is_none()
+        if self.mode == ToolboxMode::Transcode {
+            inner = inner.child(self.render_transcode_workspace(cx));
+        } else if self.mode == ToolboxMode::LiveReservation {
+            inner = inner.child(self.render_live_reservation_workspace(cx));
+        } else if self.probe.is_none()
             && !(self.mode == ToolboxMode::ClipConcat
                 && self.clip_submode == ClipConcatSubmode::Concat)
         {
@@ -576,6 +604,7 @@ impl ToolboxView {
                 ToolboxMode::ExtractAudio => self.render_extract_controls(cx),
                 ToolboxMode::MuxExternal => self.render_mux_controls(cx),
                 ToolboxMode::ClipConcat => self.render_clip_concat_controls(cx),
+                ToolboxMode::Transcode | ToolboxMode::LiveReservation => div(),
             });
             inner = inner.child(self.render_compat_banner(cx));
             inner = inner.child(self.render_output_and_execute(cx));

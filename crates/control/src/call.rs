@@ -102,6 +102,23 @@ pub enum Call {
     ToolboxGet(ToolboxJobIdParam),
     ToolboxList,
     ListAppendableSubtitles(Id),
+    TranscodeStatus,
+    TranscodeConfigure(TranscodeConfigureParam),
+    TranscodeProbeEnv,
+    TranscodeRollbackComponent,
+    TranscodeUninstallComponent,
+    TranscodeEnqueue(TranscodeEnqueueParam),
+    TranscodeRetry(Id),
+    TranscodeCancel(Id),
+    TranscodeRemove(Id),
+    TranscodeGet(Id),
+    TranscodeList,
+    TranscodeClearFinished,
+    LiveReservationCreate(LiveReservationCreateParam),
+    LiveReservationCancel(Id),
+    LiveReservationRemove(Id),
+    LiveReservationGet(Id),
+    LiveReservationList,
     Info,
     Quit(Quit),
     DiskAccessGuide(DiskAccessGuide),
@@ -203,6 +220,29 @@ impl Call {
             "toolbox.cancel" => Call::ToolboxCancel(read(params)?),
             "toolbox.get" => Call::ToolboxGet(read(params)?),
             "toolbox.list" => read::<Nothing>(params).map(|_| Call::ToolboxList)?,
+            "transcode.status" => read::<Nothing>(params).map(|_| Call::TranscodeStatus)?,
+            "transcode.configure" => Call::TranscodeConfigure(read(params)?),
+            "transcode.probeEnv" => read::<Nothing>(params).map(|_| Call::TranscodeProbeEnv)?,
+            "transcode.rollbackComponent" => {
+                read::<Nothing>(params).map(|_| Call::TranscodeRollbackComponent)?
+            }
+            "transcode.uninstallComponent" => {
+                read::<Nothing>(params).map(|_| Call::TranscodeUninstallComponent)?
+            }
+            "transcode.enqueue" => Call::TranscodeEnqueue(read(params)?),
+            "transcode.retry" => Call::TranscodeRetry(read(params)?),
+            "transcode.cancel" => Call::TranscodeCancel(read(params)?),
+            "transcode.remove" => Call::TranscodeRemove(read(params)?),
+            "transcode.get" => Call::TranscodeGet(read(params)?),
+            "transcode.list" => read::<Nothing>(params).map(|_| Call::TranscodeList)?,
+            "transcode.clearFinished" => {
+                read::<Nothing>(params).map(|_| Call::TranscodeClearFinished)?
+            }
+            "liveReservation.create" => Call::LiveReservationCreate(read(params)?),
+            "liveReservation.cancel" => Call::LiveReservationCancel(read(params)?),
+            "liveReservation.remove" => Call::LiveReservationRemove(read(params)?),
+            "liveReservation.get" => Call::LiveReservationGet(read(params)?),
+            "liveReservation.list" => read::<Nothing>(params).map(|_| Call::LiveReservationList)?,
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             "app.diskAccessGuide" => Call::DiskAccessGuide(read(params)?),
@@ -1137,6 +1177,24 @@ pub struct ToolboxStartParam {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolboxJobIdParam {
     pub id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TranscodeConfigureParam {
+    pub config: solen_app::TranscodeConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TranscodeEnqueueParam {
+    pub request: solen_app::NewTranscodeRequest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LiveReservationCreateParam {
+    pub request: solen_app::NewLiveReservation,
 }
 
 #[derive(Debug, Deserialize)]

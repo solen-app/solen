@@ -917,6 +917,15 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         Event::PluginReposChanged => plain(None, "plugin.reposChanged", json!({})),
         Event::BrowserChanged => plain(None, "browser.changed", json!({})),
         Event::ToolboxChanged(job) => plain(None, "toolbox.changed", json!({ "job": job })),
+        Event::TranscodeChanged(job) => plain(None, "transcode.changed", json!({ "job": job })),
+        Event::TranscodeConfigChanged(config) => {
+            plain(None, "transcode.configChanged", json!({ "config": config }))
+        }
+        Event::LiveReservationChanged(reservation) => plain(
+            None,
+            "liveReservation.changed",
+            json!({ "reservation": reservation }),
+        ),
         Event::BrowserHandoffFailed { browser, reason } => note(
             None,
             format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),

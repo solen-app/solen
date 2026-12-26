@@ -31,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 42] = [
+const MIGRATIONS: [Migration; 43] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -74,6 +74,7 @@ const MIGRATIONS: [Migration; 42] = [
     add_live_dvr_and_flv_live,
     add_required_track_languages,
     add_web_subtitles,
+    crate::transcode_store::migrate_v43,
 ];
 
 /// 第 42 版：网页视频任务新增已选字幕轨 JSON 数组列（`web_subtitles`）与字幕交付方式列（`web_subtitle_delivery`）。

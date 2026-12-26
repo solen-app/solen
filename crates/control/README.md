@@ -180,6 +180,9 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
 | `browser.changed` | 浏览器扩展注册状态、最近连接状态或会话内存站点 Cookie 变了，用 `browser.status` 取新的 |
 | `toolbox.changed` | `{ job }`：离线无损工具箱作业进度或终态（完成/失败/取消）更新 |
+| `transcode.changed` | `{ job }`：独立后台有损转码队列作业进度、编码器选择或终态更新 |
+| `transcode.configChanged` | `{ config }`：后台有损转码引擎策略、自定义 FFmpeg 或并发/磁盘预留配置更新 |
+| `liveReservation.changed` | `{ reservation }`：直播预约状态（等待开播/探活中/录制中/完成/失败/取消）或分段任务列表更新 |
 | `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |
 | `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
 | `schedule.changed` | `{}`：分时段规则生效边界切换或直播占满总限速提示状态变化，用 `schedule.status` 取最新状态 |
