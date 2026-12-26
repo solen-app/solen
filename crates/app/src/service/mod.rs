@@ -5303,16 +5303,11 @@ impl Shared {
                 }
                 None
             }
-            Kind::FlvLive(spec) => {
-                if task.flv_segments.is_empty() {
-                    if !files.contains(&spec.path) {
-                        files.push(spec.path.clone());
-                    }
-                } else {
-                    for seg in &task.flv_segments {
-                        if !files.contains(&seg.path) {
-                            files.push(seg.path.clone());
-                        }
+            Kind::FlvLive(_) => {
+                // HTTP-FLV 受管文件始终以实存分段列表为准（单段归并后 flv_segments[0].path 即主路径），绝不触碰未写入的 spec.path
+                for seg in &task.flv_segments {
+                    if !files.contains(&seg.path) {
+                        files.push(seg.path.clone());
                     }
                 }
                 None
@@ -7934,32 +7929,44 @@ impl Shared {
                                     }
                                     {
                                         let mut store = lock(&shared.store);
-                                        if !refresh_cancel.is_cancelled()
-                                            && !shared.closed.load(Ordering::Relaxed)
-                                            && !lock(&shared.discarding).contains(&id)
-                                            && shared
-                                                .write_in(&mut store, |tx| {
-                                                    store::replace_hls_source_and_preference(
-                                                        tx,
-                                                        id,
-                                                        &new_url,
-                                                        &stored_headers,
-                                                        None,
-                                                    )
-                                                })
-                                                .is_ok()
-                                            && let Some(secret) = secret_headers
+                                        if refresh_cancel.is_cancelled()
+                                            || shared.closed.load(Ordering::Relaxed)
+                                            || lock(&shared.discarding).contains(&id)
                                         {
+                                            return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                                "已取消刷新直播地址".to_owned(),
+                                            );
+                                        }
+                                        if let Err(err) = shared.write_in(&mut store, |tx| {
+                                            store::replace_hls_source_and_preference(
+                                                tx,
+                                                id,
+                                                &new_url,
+                                                &stored_headers,
+                                                None,
+                                            )
+                                        }) {
+                                            return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                                format!("保存刷新后的直播地址失败：{err}"),
+                                            );
+                                        }
+                                        if let Some(secret) = secret_headers {
                                             lock(&shared.ephemeral_headers).insert(id, secret);
                                         }
                                     }
-                                    let eff = if new_headers
-                                        .iter()
-                                        .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-                                    {
+                                    // 直接基于本次新解析出的 new_headers 构造当次请求头，不经 stored_headers 回读旧源 ephemeral_headers，
+                                    // 彻底杜绝旧源凭据跨源串流与 Cookie2 丢失。
+                                    let eff = if new_headers.iter().any(|(name, _)| {
+                                        name.eq_ignore_ascii_case("cookie")
+                                            || name.eq_ignore_ascii_case("cookie2")
+                                    }) {
                                         new_headers
                                     } else {
-                                        shared.effective_headers(id, &new_url, &stored_headers)
+                                        shared.with_extension_cookies_for_url(
+                                            id,
+                                            &new_url,
+                                            &new_headers,
+                                        )
                                     };
                                     crate::flv_live::FlvUrlRefresh::Updated {
                                         url: new_url,

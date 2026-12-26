@@ -528,6 +528,8 @@ fn try_publish_exclusive(temp_path: &Path, dest_path: &Path) -> Result<PublishEx
         }
         Err(_) => {}
     }
+    let mut src =
+        std::fs::File::open(temp_path).map_err(|e| format!("打开临时分段文件失败：{e}"))?;
     let mut dst = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -539,8 +541,6 @@ fn try_publish_exclusive(temp_path: &Path, dest_path: &Path) -> Result<PublishEx
         }
         Err(err) => return Err(format!("创建分段文件失败：{err}")),
     };
-    let mut src =
-        std::fs::File::open(temp_path).map_err(|e| format!("打开临时分段文件失败：{e}"))?;
     if let Err(err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
         drop(dst);
         let _ = std::fs::remove_file(dest_path);
@@ -731,6 +731,7 @@ struct ConnWorkerConfig {
     got_media: Arc<AtomicBool>,
     reached_max: Arc<AtomicBool>,
     worker_failed: Arc<AtomicBool>,
+    worker_done: CancellationToken,
 }
 
 struct ConnWorkerResult {
@@ -897,9 +898,11 @@ fn run_blocking_flv_worker(
             }
         }
         if reached_max_duration || fatal_error.is_some() {
+            cfg.worker_done.cancel();
             break;
         }
     }
+    cfg.worker_done.cancel();
 
     if let Some(w) = writer.take() {
         let reason = if reached_max_duration {
@@ -1258,6 +1261,7 @@ pub(crate) async fn record_http_flv(input: FlvLiveRunInput) -> FlvLiveOutcome {
         let got_media = Arc::new(AtomicBool::new(false));
         let reached_max = Arc::new(AtomicBool::new(false));
         let worker_failed = Arc::new(AtomicBool::new(false));
+        let worker_done = CancellationToken::new();
         let (done_dur_before, _) = sum_segments(&existing_segments);
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>(32);
         let worker_cfg = ConnWorkerConfig {
@@ -1274,6 +1278,7 @@ pub(crate) async fn record_http_flv(input: FlvLiveRunInput) -> FlvLiveOutcome {
             got_media: got_media.clone(),
             reached_max: reached_max.clone(),
             worker_failed: worker_failed.clone(),
+            worker_done: worker_done.clone(),
         };
         let worker_handle =
             tokio::task::spawn_blocking(move || run_blocking_flv_worker(cmd_rx, worker_cfg));
@@ -1297,6 +1302,14 @@ pub(crate) async fn record_http_flv(input: FlvLiveRunInput) -> FlvLiveOutcome {
                 }
                 () = stop.cancelled() => {
                     conn_end_reason = "stopped";
+                    break;
+                }
+                () = worker_done.cancelled() => {
+                    conn_end_reason = if reached_max.load(Ordering::Acquire) {
+                        "duration-reached"
+                    } else {
+                        "network"
+                    };
                     break;
                 }
                 next = tokio::time::timeout(policy.read_idle_timeout, resp.chunk()) => next,
