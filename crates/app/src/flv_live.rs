@@ -120,8 +120,9 @@ pub enum FlvUrlRefresh {
     TemporaryError(String),
 }
 
-pub type RefreshUrlFn =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = FlvUrlRefresh> + Send>> + Send + Sync>;
+pub type RefreshUrlFn = Arc<
+    dyn Fn(CancellationToken) -> Pin<Box<dyn Future<Output = FlvUrlRefresh> + Send>> + Send + Sync,
+>;
 
 pub type SegmentSealedFn = Arc<dyn Fn(&[FlvLiveSegment]) + Send + Sync>;
 pub type BytesCallbackFn = Arc<dyn Fn(u64) + Send + Sync>;
@@ -489,35 +490,14 @@ pub(crate) async fn probe_http_flv(
     })
 }
 
-/// 生成分段安全输出路径（`<stem>-part-<idx:03>.<ext>`），严格防覆盖。
-fn next_segment_target_path(
-    base_output: &Path,
-    container: FlvLiveContainer,
-    segment_index: u32,
-    overwrite: bool,
-) -> PathBuf {
-    let dir = base_output.parent().unwrap_or_else(|| Path::new("."));
-    let stem = base_output
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("live");
-    let ext = container.ext();
-    let candidate = dir.join(format!("{stem}-part-{segment_index:03}.{ext}"));
-    if overwrite || !candidate.exists() {
-        return candidate;
-    }
-    for n in 2..10000u32 {
-        let numbered = dir.join(format!("{stem}-part-{segment_index:03} ({n}).{ext}"));
-        if !numbered.exists() {
-            return numbered;
-        }
-    }
-    candidate
+/// 独占发布结果：成功独占创建目标路径，或目标路径已存在。
+enum PublishExclusive {
+    Published,
+    AlreadyExists,
 }
 
-/// 将临时封尾文件原子移入最终目标路径（同盘 rename，跨盘 copy+remove）。
-fn publish_segment_file(temp_path: &Path, dest_path: &Path) -> Result<(), String> {
+/// 以覆盖模式将临时封尾文件发布到目标路径（同盘 rename，跨盘 copy+remove）。
+fn publish_file_overwrite(temp_path: &Path, dest_path: &Path) -> Result<(), String> {
     if let Some(parent) = dest_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
     }
@@ -529,6 +509,87 @@ fn publish_segment_file(temp_path: &Path, dest_path: &Path) -> Result<(), String
             Ok(())
         }
     }
+}
+
+/// 原子独占发布（绝不覆盖已存在文件，闭合 `exists()` + `rename()` 的 TOCTOU 竞态窗口）：
+/// - 同盘优先使用 `hard_link`（若目标已存在原子返回 `AlreadyExists`）再删除临时文件；
+/// - 跨文件系统或不支持硬链接时，回退至 `OpenOptions::create_new(true)` 流式复制并同步，失败时清理残留目标。
+fn try_publish_exclusive(temp_path: &Path, dest_path: &Path) -> Result<PublishExclusive, String> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    }
+    match std::fs::hard_link(temp_path, dest_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(temp_path);
+            return Ok(PublishExclusive::Published);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(PublishExclusive::AlreadyExists);
+        }
+        Err(_) => {}
+    }
+    let mut dst = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(PublishExclusive::AlreadyExists);
+        }
+        Err(err) => return Err(format!("创建分段文件失败：{err}")),
+    };
+    let mut src =
+        std::fs::File::open(temp_path).map_err(|e| format!("打开临时分段文件失败：{e}"))?;
+    if let Err(err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+        drop(dst);
+        let _ = std::fs::remove_file(dest_path);
+        return Err(format!("写入分段文件失败：{err}"));
+    }
+    drop(dst);
+    drop(src);
+    let _ = std::fs::remove_file(temp_path);
+    Ok(PublishExclusive::Published)
+}
+
+/// 按分段序号与覆盖策略原子发布临时封尾文件并返回最终落盘路径（`overwrite == false` 时绝不覆盖已有文件）。
+fn publish_segment_with_policy(
+    temp_path: &Path,
+    base_output: &Path,
+    container: FlvLiveContainer,
+    segment_index: u32,
+    overwrite: bool,
+) -> Result<PathBuf, String> {
+    let dir = base_output.parent().unwrap_or_else(|| Path::new("."));
+    let stem = base_output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("live");
+    let ext = container.ext();
+    let candidate = dir.join(format!("{stem}-part-{segment_index:03}.{ext}"));
+    if overwrite {
+        publish_file_overwrite(temp_path, &candidate)?;
+        return Ok(candidate);
+    }
+    if matches!(
+        try_publish_exclusive(temp_path, &candidate)?,
+        PublishExclusive::Published
+    ) {
+        return Ok(candidate);
+    }
+    for n in 2..10000u32 {
+        let numbered = dir.join(format!("{stem}-part-{segment_index:03} ({n}).{ext}"));
+        if matches!(
+            try_publish_exclusive(temp_path, &numbered)?,
+            PublishExclusive::Published
+        ) {
+            return Ok(numbered);
+        }
+    }
+    Err(format!(
+        "分段 {segment_index} 输出路径重名次数超过上限，拒绝覆盖已有文件"
+    ))
 }
 
 /// 计算已完成分段列表的总时长与总字节。
@@ -568,10 +629,17 @@ pub(crate) fn finalize_flv_segments(
         });
     }
 
-    // 只有 1 个分段时，尽可能重命名为干净的主输出路径（不覆盖已有文件，除非用户允许 overwrite）
+    // 只有 1 个分段时，尽可能归并到干净的主输出路径；overwrite == false 时严格原子独占，绝不覆盖已有文件
     if segments.len() == 1 && segments[0].path != base_output {
-        let can_rename = overwrite || !base_output.exists();
-        if can_rename && publish_segment_file(&segments[0].path, base_output).is_ok() {
+        let moved = if overwrite {
+            publish_file_overwrite(&segments[0].path, base_output).is_ok()
+        } else {
+            matches!(
+                try_publish_exclusive(&segments[0].path, base_output),
+                Ok(PublishExclusive::Published)
+            )
+        };
+        if moved {
             segments[0].path = base_output.to_path_buf();
         }
     }
@@ -662,6 +730,7 @@ struct ConnWorkerConfig {
     active_us: Arc<AtomicU64>,
     got_media: Arc<AtomicBool>,
     reached_max: Arc<AtomicBool>,
+    worker_failed: Arc<AtomicBool>,
 }
 
 struct ConnWorkerResult {
@@ -707,7 +776,7 @@ fn run_blocking_flv_worker(
             }
         };
         if reached_max_duration || fatal_error.is_some() {
-            continue;
+            break;
         }
         parser.push(&bytes);
         loop {
@@ -775,6 +844,7 @@ fn run_blocking_flv_worker(
                                     Ok(None) => {}
                                     Err(e) => {
                                         fatal_error = Some(e);
+                                        cfg.worker_failed.store(true, Ordering::Release);
                                         break;
                                     }
                                 }
@@ -803,6 +873,7 @@ fn run_blocking_flv_worker(
                                 };
                                 if let Err(e) = next_writer.push_tag(&tag) {
                                     fatal_error = Some(e.to_string());
+                                    cfg.worker_failed.store(true, Ordering::Release);
                                     let _ = next_writer.finish();
                                     break;
                                 }
@@ -810,6 +881,7 @@ fn run_blocking_flv_worker(
                             }
                             Err(e) => {
                                 fatal_error = Some(e.to_string());
+                                cfg.worker_failed.store(true, Ordering::Release);
                                 let _ = w.finish();
                                 break;
                             }
@@ -819,9 +891,13 @@ fn run_blocking_flv_worker(
                 Ok(None) => break,
                 Err(e) => {
                     fatal_error = Some(e.to_string());
+                    cfg.worker_failed.store(true, Ordering::Release);
                     break;
                 }
             }
+        }
+        if reached_max_duration || fatal_error.is_some() {
+            break;
         }
     }
 
@@ -881,8 +957,8 @@ fn seal_writer(
     let Some(seg) = finished else {
         return Ok(None);
     };
-    let dest = next_segment_target_path(base_output, container, segment_index, overwrite);
-    publish_segment_file(&seg.path, &dest)?;
+    let dest =
+        publish_segment_with_policy(&seg.path, base_output, container, segment_index, overwrite)?;
     Ok(Some(FlvLiveSegment {
         index: segment_index,
         path: dest,
@@ -1046,22 +1122,59 @@ pub(crate) async fn record_http_flv(input: FlvLiveRunInput) -> FlvLiveOutcome {
                 };
             }
             Err(OpenStreamError::Status { code, reason }) => {
-                // 401/403/404/410 时若绑定插件源则自动重新 resolve 刷新新鲜地址
+                // 401/403/404/410 时若绑定插件源则自动重新 resolve 刷新新鲜地址（同步响应 cancel/stop）
                 if matches!(code, 401 | 403 | 404 | 410)
                     && let Some(ref refresh) = refresh_url
                 {
-                    match refresh().await {
-                        FlvUrlRefresh::Updated {
+                    let refresh_cancel = cancel.child_token();
+                    let refreshed = tokio::select! {
+                        res = refresh(refresh_cancel.clone()) => Some(res),
+                        () = stop.cancelled() => {
+                            refresh_cancel.cancel();
+                            None
+                        }
+                        () = cancel.cancelled() => {
+                            refresh_cancel.cancel();
+                            None
+                        }
+                    };
+                    if cancel.is_cancelled() {
+                        return FlvLiveOutcome::Paused {
+                            segments: existing_segments,
+                            recording: recording.finish(),
+                        };
+                    }
+                    if stop.is_cancelled() {
+                        return finish_done(finish_ctx, existing_segments, recording.finish());
+                    }
+                    match refreshed {
+                        Some(FlvUrlRefresh::Updated {
                             url: new_url,
                             headers: new_headers,
-                        } => {
+                        }) => {
                             url = new_url;
                             headers = new_headers;
-                            reconnect_attempts = reconnect_attempts.saturating_add(1);
                             last_error = Some(reason);
+                            // 首次失效立即用新地址重连一次，但从首次失效就开始计算 stall_timeout；
+                            // 若连续多次刷新仍反复失效，必须退避并受 stall_timeout 约束，防止死循环打爆接口。
+                            if reconnect_attempts == 0 {
+                                stall_since.get_or_insert_with(Instant::now);
+                                reconnect_attempts = reconnect_attempts.saturating_add(1);
+                                continue;
+                            }
+                            if check_stall_exceeded(&mut stall_since, policy.stall_timeout) {
+                                return finish_or_fail_stalled(
+                                    finish_ctx,
+                                    existing_segments,
+                                    recording.finish(),
+                                    last_error,
+                                );
+                            }
+                            reconnect_attempts = reconnect_attempts.saturating_add(1);
+                            wait_backoff(reconnect_attempts, policy, &cancel, &stop).await;
                             continue;
                         }
-                        FlvUrlRefresh::Offline => {
+                        Some(FlvUrlRefresh::Offline) => {
                             if !existing_segments.is_empty() {
                                 return finish_done(
                                     finish_ctx,
@@ -1079,8 +1192,14 @@ pub(crate) async fn record_http_flv(input: FlvLiveRunInput) -> FlvLiveOutcome {
                                 recording: recording.finish(),
                             };
                         }
-                        FlvUrlRefresh::TemporaryError(err) => {
+                        Some(FlvUrlRefresh::TemporaryError(err)) => {
                             last_error = Some(err);
+                        }
+                        None => {
+                            return FlvLiveOutcome::Paused {
+                                segments: existing_segments,
+                                recording: recording.finish(),
+                            };
                         }
                     }
                 } else {
@@ -1138,6 +1257,7 @@ pub(crate) async fn record_http_flv(input: FlvLiveRunInput) -> FlvLiveOutcome {
         let active_us = Arc::new(AtomicU64::new(0));
         let got_media = Arc::new(AtomicBool::new(false));
         let reached_max = Arc::new(AtomicBool::new(false));
+        let worker_failed = Arc::new(AtomicBool::new(false));
         let (done_dur_before, _) = sum_segments(&existing_segments);
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>(32);
         let worker_cfg = ConnWorkerConfig {
@@ -1153,6 +1273,7 @@ pub(crate) async fn record_http_flv(input: FlvLiveRunInput) -> FlvLiveOutcome {
             active_us: active_us.clone(),
             got_media: got_media.clone(),
             reached_max: reached_max.clone(),
+            worker_failed: worker_failed.clone(),
         };
         let worker_handle =
             tokio::task::spawn_blocking(move || run_blocking_flv_worker(cmd_rx, worker_cfg));
@@ -1163,6 +1284,10 @@ pub(crate) async fn record_http_flv(input: FlvLiveRunInput) -> FlvLiveOutcome {
         loop {
             if reached_max.load(Ordering::Acquire) {
                 conn_end_reason = "duration-reached";
+                break;
+            }
+            if worker_failed.load(Ordering::Acquire) {
+                conn_end_reason = "network";
                 break;
             }
             let chunk_res = tokio::select! {
@@ -1489,13 +1614,29 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let base = dir.path().join("live.mp4");
-        let p1 = next_segment_target_path(&base, FlvLiveContainer::Mp4, 1, false);
+        let tmp1 = dir.path().join("tmp1.mp4");
+        std::fs::write(&tmp1, b"seg1").unwrap();
+        let p1 = publish_segment_with_policy(&tmp1, &base, FlvLiveContainer::Mp4, 1, false)
+            .expect("首次独占发布应成功");
         assert_eq!(p1, dir.path().join("live-part-001.mp4"));
-        std::fs::write(&p1, b"occupied").unwrap();
-        let p1_no_ow = next_segment_target_path(&base, FlvLiveContainer::Mp4, 1, false);
-        assert_eq!(p1_no_ow, dir.path().join("live-part-001 (2).mp4"));
-        let p1_ow = next_segment_target_path(&base, FlvLiveContainer::Mp4, 1, true);
-        assert_eq!(p1_ow, p1);
+        assert_eq!(std::fs::read(&p1).unwrap(), b"seg1");
+
+        // overwrite == false 时绝不覆盖已有文件，自动递增编号
+        let tmp2 = dir.path().join("tmp2.mp4");
+        std::fs::write(&tmp2, b"seg2").unwrap();
+        let p2 = publish_segment_with_policy(&tmp2, &base, FlvLiveContainer::Mp4, 1, false)
+            .expect("非覆盖冲突时应顺延编号");
+        assert_eq!(p2, dir.path().join("live-part-001 (2).mp4"));
+        assert_eq!(std::fs::read(&p1).unwrap(), b"seg1");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"seg2");
+
+        // overwrite == true 时允许覆盖原目标路径
+        let tmp3 = dir.path().join("tmp3.mp4");
+        std::fs::write(&tmp3, b"seg3").unwrap();
+        let p3 = publish_segment_with_policy(&tmp3, &base, FlvLiveContainer::Mp4, 1, true)
+            .expect("允许覆盖时应写入原分段路径");
+        assert_eq!(p3, p1);
+        assert_eq!(std::fs::read(&p1).unwrap(), b"seg3");
 
         // 0 分段定稿必须报 NothingToWrite
         let err = finalize_flv_segments(&base, FlvLiveContainer::Mp4, false, Vec::new())
@@ -1683,7 +1824,7 @@ mod tests {
             max_duration: Some(Duration::from_secs(1)),
         });
         let refreshed_url = Url::parse(&cdn_target).unwrap();
-        let refresh_cb: RefreshUrlFn = Arc::new(move || {
+        let refresh_cb: RefreshUrlFn = Arc::new(move |_cancel| {
             let u = refreshed_url.clone();
             Box::pin(async move {
                 FlvUrlRefresh::Updated {
@@ -1739,7 +1880,8 @@ mod tests {
             last_error: None,
             max_duration: None,
         });
-        let offline_cb: RefreshUrlFn = Arc::new(|| Box::pin(async { FlvUrlRefresh::Offline }));
+        let offline_cb: RefreshUrlFn =
+            Arc::new(|_cancel| Box::pin(async { FlvUrlRefresh::Offline }));
         let out_offline = record_http_flv(FlvLiveRunInput {
             url: f403_url,
             headers: Vec::new(),
@@ -1806,6 +1948,208 @@ mod tests {
         .await;
         assert!(matches!(
             out_stalled,
+            FlvLiveOutcome::Failed { failure, .. } if failure.kind == FailureKind::Stalled
+        ));
+
+        // 6. H4 回归：持久 200 OK 发送非法非 FLV 垃圾流时，工作线程报错后读流循环必须立即终止并触发 stall_timeout，绝不挂死
+        let garbage_router = Router::new().route(
+            "/garbage.flv",
+            get(|| async {
+                let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    for _ in 0..200 {
+                        if tx
+                            .send(Ok(b"NOT_A_VALID_FLV_STREAM_HEADER_XXXX".to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                });
+                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                    let item = rx.recv().await?;
+                    Some((item, rx))
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "video/x-flv")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }),
+        );
+        let g_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let g_addr = g_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(g_listener, garbage_router).await.unwrap() });
+        let garbage_url = Url::parse(&format!("http://{g_addr}/garbage.flv")).unwrap();
+        let (ptx4, _) = watch::channel(FlvLiveProgress {
+            stage: FlvLiveStage::Connecting,
+            duration: Duration::ZERO,
+            bytes: 0,
+            current_segment: 1,
+            completed_segments: 0,
+            reconnect_attempts: 0,
+            interruptions: 0,
+            last_error: None,
+            max_duration: None,
+        });
+        let out_garbage = tokio::time::timeout(
+            Duration::from_secs(3),
+            record_http_flv(FlvLiveRunInput {
+                url: garbage_url,
+                headers: Vec::new(),
+                proxy: Proxy::Direct,
+                output_path: dir.path().join("garbage.mp4"),
+                work_dir: dir.path().join("garbage.hsdl"),
+                container: FlvLiveContainer::Mp4,
+                overwrite: false,
+                max_duration: None,
+                existing_segments: Vec::new(),
+                recording_log: RecordingLog::default(),
+                policy: FlvLivePolicy {
+                    connect_timeout: Duration::from_secs(2),
+                    read_idle_timeout: Duration::from_secs(5),
+                    stall_timeout: Duration::from_millis(80),
+                    backoff_base: Duration::from_millis(20),
+                    backoff_max: Duration::from_millis(40),
+                },
+                cancel: CancellationToken::new(),
+                stop: CancellationToken::new(),
+                progress_tx: ptx4,
+                refresh_url: None,
+                on_segment_sealed: None,
+                on_bytes: None,
+            }),
+        )
+        .await
+        .expect("持久非 FLV 垃圾流必须在有限时间内中止，绝不挂死");
+        assert!(matches!(
+            out_garbage,
+            FlvLiveOutcome::Failed { failure, .. } if failure.kind == FailureKind::Stalled
+        ));
+
+        // 7. H5a 回归：慢速 refresh_url 必须立即响应 stop 取消，且传入的子取消令牌同步置位
+        let captured_token: Arc<std::sync::Mutex<Option<CancellationToken>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let captured_token_c = captured_token.clone();
+        let slow_refresh: RefreshUrlFn = Arc::new(move |child_cancel| {
+            *captured_token_c.lock().unwrap() = Some(child_cancel.clone());
+            Box::pin(async move {
+                child_cancel.cancelled().await;
+                FlvUrlRefresh::TemporaryError("cancelled".to_owned())
+            })
+        });
+        let stop_tok = CancellationToken::new();
+        let stop_trigger = stop_tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            stop_trigger.cancel();
+        });
+        let (ptx5, _) = watch::channel(FlvLiveProgress {
+            stage: FlvLiveStage::Connecting,
+            duration: Duration::ZERO,
+            bytes: 0,
+            current_segment: 1,
+            completed_segments: 0,
+            reconnect_attempts: 0,
+            interruptions: 0,
+            last_error: None,
+            max_duration: None,
+        });
+        let f403_slow = Url::parse(&format!("http://{origin_addr}/forbidden.flv")).unwrap();
+        let out_stop_refresh = tokio::time::timeout(
+            Duration::from_secs(2),
+            record_http_flv(FlvLiveRunInput {
+                url: f403_slow.clone(),
+                headers: Vec::new(),
+                proxy: Proxy::Direct,
+                output_path: dir.path().join("stop-refresh.mp4"),
+                work_dir: dir.path().join("stop-refresh.hsdl"),
+                container: FlvLiveContainer::Mp4,
+                overwrite: false,
+                max_duration: None,
+                existing_segments: Vec::new(),
+                recording_log: RecordingLog::default(),
+                policy: FlvLivePolicy::default(),
+                cancel: CancellationToken::new(),
+                stop: stop_tok,
+                progress_tx: ptx5,
+                refresh_url: Some(slow_refresh),
+                on_segment_sealed: None,
+                on_bytes: None,
+            }),
+        )
+        .await
+        .expect("stop 必须立即打断慢速 refresh_url");
+        assert!(matches!(
+            out_stop_refresh,
+            FlvLiveOutcome::Failed { failure, .. } if failure.kind == FailureKind::NothingToWrite
+        ));
+        let child_tok = captured_token
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("refresh_url 应已收到子取消令牌");
+        assert!(
+            child_tok.is_cancelled(),
+            "stop 必须级联取消传给 refresh_url 的子取消令牌"
+        );
+
+        // 8. H5b 回归：403 刷新反复返回仍报 403 的地址必须受 stall_timeout 约束并退避，绝不死循环
+        let bad_refresh_url = f403_slow.clone();
+        let looping_refresh: RefreshUrlFn = Arc::new(move |_cancel| {
+            let u = bad_refresh_url.clone();
+            Box::pin(async move {
+                FlvUrlRefresh::Updated {
+                    url: u,
+                    headers: Vec::new(),
+                }
+            })
+        });
+        let (ptx6, _) = watch::channel(FlvLiveProgress {
+            stage: FlvLiveStage::Connecting,
+            duration: Duration::ZERO,
+            bytes: 0,
+            current_segment: 1,
+            completed_segments: 0,
+            reconnect_attempts: 0,
+            interruptions: 0,
+            last_error: None,
+            max_duration: None,
+        });
+        let out_loop_refresh = tokio::time::timeout(
+            Duration::from_secs(2),
+            record_http_flv(FlvLiveRunInput {
+                url: f403_slow,
+                headers: Vec::new(),
+                proxy: Proxy::Direct,
+                output_path: dir.path().join("loop-refresh.mp4"),
+                work_dir: dir.path().join("loop-refresh.hsdl"),
+                container: FlvLiveContainer::Mp4,
+                overwrite: false,
+                max_duration: None,
+                existing_segments: Vec::new(),
+                recording_log: RecordingLog::default(),
+                policy: FlvLivePolicy {
+                    connect_timeout: Duration::from_secs(2),
+                    read_idle_timeout: Duration::from_secs(2),
+                    stall_timeout: Duration::from_millis(80),
+                    backoff_base: Duration::from_millis(20),
+                    backoff_max: Duration::from_millis(40),
+                },
+                cancel: CancellationToken::new(),
+                stop: CancellationToken::new(),
+                progress_tx: ptx6,
+                refresh_url: Some(looping_refresh),
+                on_segment_sealed: None,
+                on_bytes: None,
+            }),
+        )
+        .await
+        .expect("反复返回失效地址的 refresh_url 必须受 stall_timeout 约束");
+        assert!(matches!(
+            out_loop_refresh,
             FlvLiveOutcome::Failed { failure, .. } if failure.kind == FailureKind::Stalled
         ));
     }

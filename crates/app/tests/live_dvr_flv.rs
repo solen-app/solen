@@ -1155,6 +1155,110 @@ fn http_flv_codec_change_splits_segment_and_discard_cleans_all_files() {
     service.close().unwrap();
 }
 
+/// 场景 G-6（安全防覆盖与误删回归）：`overwrite = false` 时若主路径已存在用户的无关文件，
+/// 单段 HTTP-FLV 绝不覆盖该文件；后续 `delete_with_files` 仅删任务自身分段，用户旧文件完好无损。
+#[test]
+fn http_flv_delete_with_files_preserves_preexisting_user_file() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let db = dir.path().join("tasks.sqlite");
+
+    let stream_bytes = Arc::new(build_decodable_flv_bytes(dir.path(), 1_000, true));
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/live/protected.flv",
+            get(
+                |State((bytes, count)): State<(Arc<Vec<u8>>, Arc<AtomicUsize>)>| async move {
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+                    tokio::spawn(async move {
+                        let _ = tx.send(Ok(bytes.as_ref().clone())).await;
+                        if n >= 2 {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "video/x-flv")
+                        .body(Body::from_stream(tokio_stream_from_rx(rx)))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state((stream_bytes, conn_count));
+
+    let addr = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        addr
+    });
+
+    let (service, mut events) = open_service(&db);
+    service
+        .configure(vec![Setting::ConfirmBeforeStart(false)])
+        .unwrap();
+    let url = Url::parse(&format!("http://{addr}/live/protected.flv")).unwrap();
+    let task = rt
+        .block_on(service.paste(url.as_str(), &out, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待录制进度超时")
+                .expect("事件通道关闭");
+            if let Event::FlvLiveProgress { id, progress } = ev
+                && id == task.id
+                && progress.stage == FlvLiveStage::Recording
+                && progress.bytes > 0
+            {
+                break;
+            }
+        }
+    });
+
+    // 在录制中、收尾前，模拟用户在任务的 spec.path 位置放入了自己的重要文件
+    let live_task = service.task(task.id).unwrap();
+    let spec_path = live_task.spec.flv_live().unwrap().path.clone();
+    std::fs::write(&spec_path, b"user-important-file-do-not-touch").unwrap();
+
+    service.stop(task.id);
+    assert_eq!(rt.block_on(wait_ended(&mut events, task.id)), Status::Done);
+    let done = service.task(task.id).unwrap();
+    assert_eq!(done.flv_segments.len(), 1);
+    let seg_path = done.flv_segments[0].path.clone();
+    assert_ne!(
+        seg_path, spec_path,
+        "overwrite=false 时单段绝不能覆盖主路径已有的用户文件"
+    );
+    assert!(seg_path.is_file());
+    assert_eq!(
+        std::fs::read(&spec_path).unwrap(),
+        b"user-important-file-do-not-touch"
+    );
+
+    rt.block_on(service.delete_with_files(task.id))
+        .unwrap()
+        .unwrap();
+    assert!(!seg_path.exists(), "任务自身分段应被删除");
+    assert_eq!(
+        std::fs::read(&spec_path).unwrap(),
+        b"user-important-file-do-not-touch",
+        "delete_with_files 绝不能误删 spec.path 处用户的无关文件"
+    );
+
+    service.close().unwrap();
+}
+
 fn tokio_stream_from_rx(
     rx: mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
 ) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {

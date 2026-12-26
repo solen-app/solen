@@ -1044,6 +1044,9 @@ impl Ending {
         if let Some(bytes) = self.web_saved_bytes {
             task.web_saved_bytes = bytes;
         }
+        if let Some(segments) = &self.flv_segments {
+            task.flv_segments.clone_from(segments);
+        }
     }
 }
 
@@ -4075,12 +4078,30 @@ async fn run_discard(
         task
     };
     if task.spec.flv_live().is_some() {
-        if let Some(work_dir) = task.work_dir.as_deref() {
-            let _ = std::fs::remove_dir_all(work_dir);
-        }
-        for seg in &task.flv_segments {
-            let _ = std::fs::remove_file(&seg.path);
-        }
+        let work_dir = task.work_dir.clone();
+        let seg_paths: Vec<PathBuf> = task
+            .flv_segments
+            .iter()
+            .map(|seg| seg.path.clone())
+            .collect();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            for path in &seg_paths {
+                remove_single_managed_file(path)?;
+            }
+            if let Some(dir) = work_dir.as_deref()
+                && let Err(err) = std::fs::remove_dir_all(dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("删除工作目录 {} 失败：{err}", dir.display()));
+            }
+            Ok(())
+        })
+        .await
+        .expect("删除 HTTP-FLV 未完成文件不会 panic")
+        .map_err(|reason| Error::ContentLeft {
+            id,
+            cause: Box::new(Error::InvalidInput(reason)),
+        })?;
         return shared
             .remove(id)
             .map(|()| Vec::new())
@@ -5283,12 +5304,15 @@ impl Shared {
                 None
             }
             Kind::FlvLive(spec) => {
-                if !files.contains(&spec.path) {
-                    files.push(spec.path.clone());
-                }
-                for seg in &task.flv_segments {
-                    if !files.contains(&seg.path) {
-                        files.push(seg.path.clone());
+                if task.flv_segments.is_empty() {
+                    if !files.contains(&spec.path) {
+                        files.push(spec.path.clone());
+                    }
+                } else {
+                    for seg in &task.flv_segments {
+                        if !files.contains(&seg.path) {
+                            files.push(seg.path.clone());
+                        }
                     }
                 }
                 None
@@ -6721,7 +6745,7 @@ impl Shared {
     /// 在 `store` 锁内二次核对关闭状态与任务存在性并登记取消令牌，避免与 `forget` / `Service::close` 竞态；
     /// 读文件或写库失败均明确发出 [`Event::ChecksumFailed`]，写库失败时将结果记入待补写并在读取时叠加返回。
     fn maybe_start_checksum(self: &Arc<Self>, task: &Task) {
-        let Some(path) = single_checksum_path(&task.spec) else {
+        let Some(path) = single_checksum_path(task) else {
             return;
         };
         let id = task.id;
@@ -7833,88 +7857,88 @@ impl Shared {
         let refresh_url: Option<crate::flv_live::RefreshUrlFn> =
             refresh_source.map(|(source_page, plugin_id)| {
                 let shared = self.clone();
-                let task_for_refresh = task_clone.clone();
-                let cancel_for_refresh = cancel.clone();
                 let proxy_for_refresh = proxy.clone();
-                let fn_arc: crate::flv_live::RefreshUrlFn = Arc::new(move || {
-                    let shared = shared.clone();
-                    let source_page = source_page.clone();
-                    let plugin_id = plugin_id.clone();
-                    let task_ref = task_for_refresh.clone();
-                    let cancel_ref = cancel_for_refresh.clone();
-                    let proxy_ref = proxy_for_refresh.clone();
-                    Box::pin(async move {
-                        let Ok(settings) = shared.settings() else {
-                            return crate::flv_live::FlvUrlRefresh::TemporaryError(
-                                "无法读取应用设置".to_owned(),
-                            );
-                        };
-                        let Some(runner) = shared.plugins.runner(&plugin_id) else {
-                            return crate::flv_live::FlvUrlRefresh::TemporaryError(
-                                shared.plugins.unavailable_reason(&plugin_id),
-                            );
-                        };
-                        let same_site_page =
-                            crate::page::same_site(&task_ref.spec.url, &source_page)
-                                && !(task_ref.spec.url.scheme() == "https"
-                                    && source_page.scheme() == "http");
-                        let page_cookie_headers: Vec<(String, String)> = if same_site_page {
-                            shared
-                                .persistent_base_headers(id, &task_ref.spec.headers)
-                                .into_iter()
-                                .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        let fut = match shared.resolving_with(
-                            runner,
-                            source_page,
-                            &page_cookie_headers,
-                            cancel_ref.child_token(),
-                            resolve::ResolveOptions {
-                                task_id: Some(id),
-                                account_id: task_ref.plugin_account.clone(),
-                                preference: settings.web_preference,
-                                max_height: settings.max_height,
-                                route: task_ref.proxy.clone(),
-                            },
-                        ) {
-                            Ok(f) => f,
-                            Err(e) => {
+                let plugin_account = task_clone.plugin_account.clone();
+                let task_proxy = task_clone.proxy.clone();
+                // 仅在启动时按原始任务地址与来源页同站规则快照一次页面 Cookie，
+                // 避免后续重解析切到跨源 CDN 后将 CDN Cookie 泄露给来源页或误清页面 Cookie。
+                let same_site_page = crate::page::same_site(&task_clone.spec.url, &source_page)
+                    && !(task_clone.spec.url.scheme() == "https" && source_page.scheme() == "http");
+                let initial_page_cookie_headers: Vec<(String, String)> = if same_site_page {
+                    self.persistent_base_headers(id, &task_clone.spec.headers)
+                        .into_iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let fn_arc: crate::flv_live::RefreshUrlFn =
+                    Arc::new(move |refresh_cancel: CancellationToken| {
+                        let shared = shared.clone();
+                        let source_page = source_page.clone();
+                        let plugin_id = plugin_id.clone();
+                        let plugin_account = plugin_account.clone();
+                        let task_proxy = task_proxy.clone();
+                        let proxy_ref = proxy_for_refresh.clone();
+                        let page_cookie_headers = initial_page_cookie_headers.clone();
+                        Box::pin(async move {
+                            let Ok(settings) = shared.settings() else {
                                 return crate::flv_live::FlvUrlRefresh::TemporaryError(
-                                    e.to_string(),
+                                    "无法读取应用设置".to_owned(),
                                 );
-                            }
-                        };
-                        match fut.await {
-                            Ok(resolve::PluginResolved::Media(resolved)) => {
-                                match resolved.media.live {
-                                    solen_plugin::Live::Now | solen_plugin::Live::Processing => {
-                                        match shared
-                                            .probe_flv_live_candidates(
-                                                id,
-                                                &resolved.media.formats,
-                                                &proxy_ref,
-                                                &settings,
-                                                Some(resolved.media.title.as_str()),
-                                                &cancel_ref,
-                                            )
-                                            .await
-                                        {
-                                            Ok((new_url, new_headers, _)) => {
-                                                let stored_headers = if shared.is_ephemeral(id) {
-                                                    let (safe, secret) =
-                                                        crate::browser::split_sensitive_headers(
-                                                            &new_headers,
-                                                        );
-                                                    lock(&shared.ephemeral_headers)
-                                                        .insert(id, secret);
-                                                    safe
-                                                } else {
-                                                    new_headers.clone()
-                                                };
-                                                let _ = shared.write(|tx| {
+                            };
+                            let Some(runner) = shared.plugins.runner(&plugin_id) else {
+                                return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                    shared.plugins.unavailable_reason(&plugin_id),
+                                );
+                            };
+                            let fut = match shared.resolving_with(
+                                runner,
+                                source_page.clone(),
+                                &page_cookie_headers,
+                                refresh_cancel.child_token(),
+                                resolve::ResolveOptions {
+                                    task_id: Some(id),
+                                    account_id: plugin_account,
+                                    preference: settings.web_preference,
+                                    max_height: settings.max_height,
+                                    route: task_proxy,
+                                },
+                            ) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                        e.to_string(),
+                                    );
+                                }
+                            };
+
+                            let persist_and_return =
+                                |new_url: Url, new_headers: Vec<(String, String)>| {
+                                    // 严格遵循与 run_live_refresh 一致的零落盘安全边界：
+                                    // 私密任务拆分敏感头进内存；持有扩展内存 Cookie 的任务绝不将 Cookie/Cookie2 落盘。
+                                    let is_ephemeral = shared.is_ephemeral(id);
+                                    let has_ext_cookies = shared.has_extension_cookies(id);
+                                    let (mut stored_headers, secret_headers) = if is_ephemeral {
+                                        let (safe, secret) =
+                                            crate::browser::split_sensitive_headers(&new_headers);
+                                        (safe, Some(secret))
+                                    } else {
+                                        (new_headers.clone(), None)
+                                    };
+                                    if !is_ephemeral && has_ext_cookies {
+                                        stored_headers.retain(|(name, _)| {
+                                            !name.eq_ignore_ascii_case("cookie")
+                                                && !name.eq_ignore_ascii_case("cookie2")
+                                        });
+                                    }
+                                    {
+                                        let mut store = lock(&shared.store);
+                                        if !refresh_cancel.is_cancelled()
+                                            && !shared.closed.load(Ordering::Relaxed)
+                                            && !lock(&shared.discarding).contains(&id)
+                                            && shared
+                                                .write_in(&mut store, |tx| {
                                                     store::replace_hls_source_and_preference(
                                                         tx,
                                                         id,
@@ -7922,51 +7946,124 @@ impl Shared {
                                                         &stored_headers,
                                                         None,
                                                     )
-                                                });
-                                                let eff = shared.effective_headers(
-                                                    id,
-                                                    &new_url,
-                                                    &stored_headers,
-                                                );
-                                                crate::flv_live::FlvUrlRefresh::Updated {
-                                                    url: new_url,
-                                                    headers: eff,
-                                                }
-                                            }
-                                            Err(err) => {
-                                                crate::flv_live::FlvUrlRefresh::TemporaryError(
-                                                    err.message,
-                                                )
-                                            }
+                                                })
+                                                .is_ok()
+                                            && let Some(secret) = secret_headers
+                                        {
+                                            lock(&shared.ephemeral_headers).insert(id, secret);
                                         }
                                     }
-                                    solen_plugin::Live::No
-                                    | solen_plugin::Live::Recorded
-                                    | solen_plugin::Live::Upcoming => {
-                                        crate::flv_live::FlvUrlRefresh::Offline
-                                    }
-                                }
-                            }
-                            Ok(resolve::PluginResolved::Redirect(r)) => match Url::parse(&r.url) {
-                                Ok(new_url) if matches!(new_url.scheme(), "http" | "https") => {
+                                    let eff = if new_headers
+                                        .iter()
+                                        .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                                    {
+                                        new_headers
+                                    } else {
+                                        shared.effective_headers(id, &new_url, &stored_headers)
+                                    };
                                     crate::flv_live::FlvUrlRefresh::Updated {
                                         url: new_url,
-                                        headers: r.headers,
+                                        headers: eff,
+                                    }
+                                };
+
+                            match fut.await {
+                                Ok(resolve::PluginResolved::Media(resolved)) => {
+                                    match resolved.media.live {
+                                        solen_plugin::Live::Now
+                                        | solen_plugin::Live::Processing => {
+                                            match shared
+                                                .probe_flv_live_candidates(
+                                                    id,
+                                                    &resolved.media.formats,
+                                                    &proxy_ref,
+                                                    &settings,
+                                                    Some(resolved.media.title.as_str()),
+                                                    &refresh_cancel,
+                                                )
+                                                .await
+                                            {
+                                                Ok((new_url, new_headers, _)) => {
+                                                    persist_and_return(new_url, new_headers)
+                                                }
+                                                Err(err) => {
+                                                    crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                                        err.message,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        solen_plugin::Live::No
+                                        | solen_plugin::Live::Recorded
+                                        | solen_plugin::Live::Upcoming => {
+                                            crate::flv_live::FlvUrlRefresh::Offline
+                                        }
                                     }
                                 }
-                                _ => crate::flv_live::FlvUrlRefresh::TemporaryError(
-                                    "插件返回的重定向地址无效".to_owned(),
-                                ),
-                            },
-                            Ok(resolve::PluginResolved::Entries(_)) => {
-                                crate::flv_live::FlvUrlRefresh::TemporaryError(
-                                    "插件返回了列表而非直播流".to_owned(),
-                                )
+                                Ok(resolve::PluginResolved::Redirect(r)) => {
+                                    let Ok(new_url) = Url::parse(&r.url) else {
+                                        return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                            "插件返回的重定向地址无效".to_owned(),
+                                        );
+                                    };
+                                    if !matches!(new_url.scheme(), "http" | "https") {
+                                        return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                            "插件返回了不支持的直播协议".to_owned(),
+                                        );
+                                    }
+                                    for (name, value) in &r.headers {
+                                        if let Err(reason) =
+                                            hs_m3u8_core::check_option_header(name, value)
+                                        {
+                                            return crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                                format!("插件返回的请求头无效（{name}）：{reason}"),
+                                            );
+                                        }
+                                    }
+                                    let redirect_headers = prepare::merge_redirect_headers(
+                                        &source_page,
+                                        &new_url,
+                                        &page_cookie_headers,
+                                        &r.headers,
+                                    );
+                                    let probe_headers = if redirect_headers
+                                        .iter()
+                                        .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                                    {
+                                        redirect_headers.clone()
+                                    } else {
+                                        shared.with_extension_cookies_for_url(
+                                            id,
+                                            &new_url,
+                                            &redirect_headers,
+                                        )
+                                    };
+                                    match crate::flv_live::probe_http_flv(
+                                        &new_url,
+                                        &probe_headers,
+                                        &proxy_ref,
+                                        None,
+                                        &refresh_cancel,
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => persist_and_return(new_url, redirect_headers),
+                                        Err(err) => crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                            err.message,
+                                        ),
+                                    }
+                                }
+                                Ok(resolve::PluginResolved::Entries(_)) => {
+                                    crate::flv_live::FlvUrlRefresh::TemporaryError(
+                                        "插件返回了列表而非直播流".to_owned(),
+                                    )
+                                }
+                                Err(e) => {
+                                    crate::flv_live::FlvUrlRefresh::TemporaryError(e.to_string())
+                                }
                             }
-                            Err(e) => crate::flv_live::FlvUrlRefresh::TemporaryError(e.to_string()),
-                        }
-                    })
-                });
+                        })
+                    });
                 fn_arc
             });
 
@@ -8425,9 +8522,9 @@ fn spec_occupies_slot(spec: &TaskSpec, run: Run) -> bool {
     }
 }
 
-/// 返回适合做完成后单文件校验的路径（含单文件 BT 种子；多文件种子/云离线目录会在读取元数据时自动跳过）。
-fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
-    match &spec.kind {
+/// 返回适合做完成后单文件校验的路径（含单文件 BT 种子；多文件种子/多段直播/云离线目录会在读取元数据时自动跳过）。
+fn single_checksum_path(task: &Task) -> Option<PathBuf> {
+    match &task.spec.kind {
         Kind::File(file) => Some(file.path.clone()),
         Kind::Hls(hls) => match &hls.output {
             OutputSpec::Mp4(path)
@@ -8436,7 +8533,9 @@ fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
             OutputSpec::Hls(_) => None,
         },
         Kind::Web(web) => Some(web.path.clone()),
-        Kind::FlvLive(flv) => flv.path.is_file().then(|| flv.path.clone()),
+        Kind::FlvLive(_) => {
+            (task.flv_segments.len() == 1).then(|| task.flv_segments[0].path.clone())
+        }
         Kind::Cloud(cloud) => cloud.root.clone(),
         Kind::Torrent(torrent) => Some(torrent.root.clone()),
         Kind::Pending(_) => None,

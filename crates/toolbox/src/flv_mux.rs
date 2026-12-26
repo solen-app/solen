@@ -21,8 +21,8 @@ use crate::types::{CancelToken, StreamKind, TargetContainer};
 
 /// FLV 头部允许的最大 `data_offset`（64 KiB），防止恶意畸形流导致无限跳过或堆分配。
 pub const MAX_LIVE_FLV_HEADER_OFFSET: usize = 64 * 1024;
-/// 实时 FLV 单条 Tag 载荷最大允许字节数（16 MiB），超出即拒绝防 OOM。
-pub const MAX_LIVE_FLV_TAG_BYTES: usize = 16 * 1024 * 1024;
+/// 实时 FLV 单条 Tag 载荷最大允许字节数（8 MiB，小于 24 位 FLV DataSize 上限 16 MiB - 1），超出即拒绝防 OOM。
+pub const MAX_LIVE_FLV_TAG_BYTES: usize = 8 * 1024 * 1024;
 /// 探测阶段（等待音视频配置头齐备）最多暂存的媒体帧数量。
 const MAX_PROBE_PACKETS: usize = 256;
 /// 探测阶段最多暂存的字节总量（16 MiB）。
@@ -341,7 +341,7 @@ impl FlvLiveSegmentWriter {
             if let Some(vt) = parse_video_seq_header(&tag.payload) {
                 if let Some(existing) = &self.video_track {
                     if existing.codec_id != vt.codec_id || existing.extradata != vt.extradata {
-                        if self.out.is_some() && self.packet_count > 0 {
+                        if self.out.is_some() {
                             return Ok(LiveTagAction::SplitRequired(LiveSplitReason::CodecChanged));
                         }
                         self.video_track = Some(vt);
@@ -379,7 +379,7 @@ impl FlvLiveSegmentWriter {
                     || existing.sample_rate != at.sample_rate
                     || existing.channels != at.channels
                 {
-                    if self.out.is_some() && self.packet_count > 0 {
+                    if self.out.is_some() {
                         return Ok(LiveTagAction::SplitRequired(LiveSplitReason::CodecChanged));
                     }
                     self.audio_track = Some(at);
@@ -432,12 +432,18 @@ impl FlvLiveSegmentWriter {
         }
 
         let pkt_len = pkt.data.len();
-        if self.pending.len() < MAX_PROBE_PACKETS
-            && self.pending_bytes.saturating_add(pkt_len) <= MAX_PROBE_BYTES
-        {
-            self.pending_bytes = self.pending_bytes.saturating_add(pkt_len);
-            self.pending.push(pkt);
+        let exceeds_budget = self.pending.len() >= MAX_PROBE_PACKETS
+            || self.pending_bytes.saturating_add(pkt_len) > MAX_PROBE_BYTES;
+        if exceeds_budget {
+            self.maybe_open_output(true)?;
+            if self.out.is_some() {
+                self.write_media_packet(&pkt)?;
+            }
+            return Ok(LiveTagAction::Consumed);
         }
+
+        self.pending_bytes = self.pending_bytes.saturating_add(pkt_len);
+        self.pending.push(pkt);
         let force_open =
             self.pending.len() >= MAX_PROBE_PACKETS || self.pending_bytes >= MAX_PROBE_BYTES;
         self.maybe_open_output(force_open)?;
@@ -526,6 +532,15 @@ impl FlvLiveSegmentWriter {
     }
 
     fn write_media_packet(&mut self, pkt: &PendingMediaPacket) -> Result<(), ToolboxError> {
+        let has_target_stream = match pkt.kind {
+            StreamKind::Video => self.video_stream.is_some(),
+            StreamKind::Audio => self.audio_stream.is_some(),
+            _ => false,
+        };
+        if !has_target_stream || self.out.is_none() {
+            return Ok(());
+        }
+
         // 有视频轨时，必须等首个视频关键帧再落盘，确保分段起播零花屏。
         if let Some(vs) = &mut self.video_stream
             && !vs.seen_keyframe
@@ -690,10 +705,13 @@ mod tests {
         parser.push(&[b'F', b'L', b'V', 1, 0x05, 0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(parser.next_tag().is_err());
 
+        // 单条 Tag DataSize = 9 MiB (0x900000) > MAX_LIVE_FLV_TAG_BYTES (8 MiB)，必须立即拒绝防 OOM
         let mut parser2 = FlvStreamParser::new();
         parser2.push(&[b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9]);
-        // Tag size = 0xFFFFFF (~16 MiB - 1 is ok, wait: 16 MiB = 0x1000000, max 24-bit is 16777215 < 16 MiB)
-        // 验证非 FLV 魔数直接拒
+        parser2.push(&[0, 0, 0, 0, 18, 0x90, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(parser2.next_tag().is_err());
+
+        // 非 FLV 魔数直接拒绝
         let mut bad = FlvStreamParser::new();
         bad.push(b"<html>bad");
         assert!(bad.next_tag().is_err());
@@ -757,6 +775,62 @@ mod tests {
             assert!(probed.tracks.iter().any(|t| t.kind == StreamKind::Video));
             assert!(probed.tracks.iter().any(|t| t.kind == StreamKind::Audio));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codec_change_splits_even_when_container_opened_with_zero_packets() {
+        let dir =
+            std::env::temp_dir().join(format!("solen-flv-mux-zero-pkt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let avcc1 = sample_avcc();
+        let out_path = dir.join("empty-split.mp4");
+        let mut writer = FlvLiveSegmentWriter::new(out_path, TargetContainer::Mp4, true, true);
+
+        // 先喂入初始视频与音频 Sequence Header（此时容器已打开，但尚未写入任何媒体帧，packet_count == 0）
+        let mut vseq1 = vec![0x17, 0x00, 0, 0, 0];
+        vseq1.extend_from_slice(&avcc1);
+        assert_eq!(
+            writer
+                .push_tag(&LiveFlvTag {
+                    tag_type: 9,
+                    dts_us: 0,
+                    payload: vseq1,
+                })
+                .unwrap(),
+            LiveTagAction::Consumed
+        );
+        assert_eq!(
+            writer
+                .push_tag(&LiveFlvTag {
+                    tag_type: 8,
+                    dts_us: 0,
+                    payload: vec![0xAF, 0x00, 0x11, 0x90],
+                })
+                .unwrap(),
+            LiveTagAction::Consumed
+        );
+
+        // 尚未写出媒体包前就收到变更后的 AVCC，必须要求切段（确保新容器写入新 extradata）
+        let mut avcc2 = avcc1;
+        avcc2.push(0x00);
+        let mut vseq2 = vec![0x17, 0x00, 0, 0, 0];
+        vseq2.extend_from_slice(&avcc2);
+        assert_eq!(
+            writer
+                .push_tag(&LiveFlvTag {
+                    tag_type: 9,
+                    dts_us: 40_000,
+                    payload: vseq2,
+                })
+                .unwrap(),
+            LiveTagAction::SplitRequired(LiveSplitReason::CodecChanged)
+        );
+        // 0 包分段 finish 应安全清理并返回 None
+        assert!(writer.finish().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

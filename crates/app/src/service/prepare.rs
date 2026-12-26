@@ -4332,8 +4332,10 @@ impl Shared {
             let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
             sanitized.headers = safe;
             let changed = lock(&self.video_choices).contains_key(&id)
-                || (matches!(spec.kind, crate::Kind::Hls(_) | crate::Kind::File(_))
-                    && store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
+                || (matches!(
+                    spec.kind,
+                    crate::Kind::Hls(_) | crate::Kind::FlvLive(_) | crate::Kind::File(_)
+                ) && store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
             (changed || !secret.is_empty()).then_some(secret)
         } else {
             if self.has_extension_cookies(id) {

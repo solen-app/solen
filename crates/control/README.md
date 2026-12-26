@@ -187,7 +187,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batch.removed` | `id`：批次被放弃或其全部子任务均已移除 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
 
-HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按轨号列出各轨的种类、分片数、字节数和直播字幕是否中断（`unrecordedTail`）。`refreshErrors` 按轨号列出直播清单最近一次刷新的错误，刷新成功后清空。录制内容无法按当前格式合并时，`mergeUnsupported` 给出原因，录制仍会继续。HTTP-FLV 直播任务通过 `kind: "flv-live"` 报告实时阶段（`connecting` / `recording` / `reconnecting` / `finalizing`）、累计时长、字节、当前分段号、已封尾分段数、重连次数与断流原因；任务快照同时暴露 `live`、`liveOptions`（`start`、`fromEndSecs`、`maxDurationSecs`）、`flvSegments`（已安全封尾的分段列表）以及 `result.media.liveTails`（分轨字幕中断明细：`session`、`track`、`at_ms`、`cause`）与 `result.media.live_segments`（最终全部分段输出列表）。
+HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按轨号列出各轨的种类、分片数、字节数和直播字幕是否中断（`unrecordedTail`）。`refreshErrors` 按轨号列出直播清单最近一次刷新的错误，刷新成功后清空。录制内容无法按当前格式合并时，`mergeUnsupported` 给出原因，录制仍会继续。HTTP-FLV 直播任务通过 `kind: "flv-live"` 报告实时阶段（`connecting` / `recording` / `reconnecting` / `finalizing`）、累计时长、字节、当前分段号、已封尾分段数、重连次数与断流原因；任务快照同时暴露 `live`、`liveOptions`（`start`、`fromEndSecs`、`maxDurationSecs`）、`flvSegments`（已安全封尾的分段列表）以及 `result.media.live_tails`（分轨字幕中断明细：`session`、`track`、`at_ms`、`cause`）与 `result.media.live_segments`（最终全部分段输出列表）。
 
 同一任务或同一批次的通知按发生的先后到。`tasks.list`、`tasks.get`、`batches.list` 与 `batches.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
 

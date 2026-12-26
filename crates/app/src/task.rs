@@ -975,13 +975,15 @@ impl Task {
 
     /// 返回主输出路径、HTTP-FLV 已固化分段路径与已完成结果中登记的全部外挂字幕路径（用于文件存在性核验与统一管理）。
     pub fn managed_output_paths(&self) -> Vec<&std::path::Path> {
-        let mut paths = self.spec.outputs();
-        for seg in &self.flv_segments {
-            let p = seg.path.as_path();
-            if !paths.contains(&p) {
-                paths.push(p);
-            }
-        }
+        let mut paths = if self.spec.flv_live().is_some() && !self.flv_segments.is_empty() {
+            // HTTP-FLV 已有实存分段时只管理实际产出的分段路径，绝不触碰未被本任务写入或覆盖的主基础路径
+            self.flv_segments
+                .iter()
+                .map(|seg| seg.path.as_path())
+                .collect()
+        } else {
+            self.spec.outputs()
+        };
         if let Some(media) = self.result.as_ref().and_then(|r| r.media.as_deref()) {
             for seg in &media.live_segments {
                 let p = seg.path.as_path();

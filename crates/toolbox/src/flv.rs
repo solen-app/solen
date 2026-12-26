@@ -626,7 +626,10 @@ pub(crate) fn parse_avcc_dimensions(avcc: &[u8]) -> Option<(u32, u32)> {
                     for _ in 0..size {
                         if next_scale != 0 {
                             let delta = br.read_se()?;
-                            next_scale = (last_scale + delta + 256) % 256;
+                            if !(-128..=127).contains(&delta) {
+                                return None;
+                            }
+                            next_scale = (last_scale + delta).rem_euclid(256);
                         }
                         if next_scale != 0 {
                             last_scale = next_scale;
@@ -789,5 +792,27 @@ mod tests {
         let res = probe_flv(&path);
         let _ = std::fs::remove_file(&path);
         assert!(matches!(res, Err(ToolboxError::UnsupportedFormat { .. })));
+    }
+
+    #[test]
+    fn avcc_sps_with_out_of_range_scaling_delta_returns_none_without_panic() {
+        // 构造 High Profile (100) SPS，chroma_format_idc=1，seq_scaling_matrix_present_flag=1，
+        // 第一个 scaling list 的 delta_scale 为极大的负 se(v)（超出 -128..=127 合法范围）。
+        // 比特流：
+        // NAL header: 0x67
+        // profile_idc=100 (0x64), constraint=0x00, level_idc=31 (0x1F)
+        // sps_id=0 (1), chroma_format_idc=1 (010), bit_depth_luma=0 (1), bit_depth_chroma=0 (1),
+        // qpprime_y_zero_transform_bypass=0 (0), seq_scaling_matrix_present_flag=1 (1),
+        // scaling_list_present[0]=1 (1), delta_scale = se(v) 极小值（00000000001 + 10 bits -> code_num > 1024 -> delta < -512）
+        let sps: &[u8] = &[
+            0x67, 0x64, 0x00, 0x1F, // header + profile/level
+            0xAC, 0xC0, 0x00, 0x20, // sps_id..scaling_list_present + large code_num prefix
+            0x00, 0x01, 0x00, 0x00,
+        ];
+        let mut avcc = vec![1, 0x64, 0x00, 0x1F, 0xFF, 0xE1];
+        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(sps);
+        avcc.push(0);
+        assert_eq!(parse_avcc_dimensions(&avcc), None);
     }
 }
