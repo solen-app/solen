@@ -734,6 +734,7 @@ impl Tasks {
                 solen_app::OutputSpec::Hls(_) => PlayableOutput::HlsDir,
                 solen_app::OutputSpec::Both { .. } => PlayableOutput::FileOrHlsDir,
             },
+            Kind::FlvLive(_) => PlayableOutput::File,
             Kind::Web(web) => {
                 let has_media = web
                     .video

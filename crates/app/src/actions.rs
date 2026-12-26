@@ -219,7 +219,7 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
 /// 只能从列表移除。
 fn unresumable(task: &Task) -> bool {
     match task.spec.kind {
-        Kind::Hls(_) | Kind::File(_) | Kind::Web(_) => task.work_dir.is_none(),
+        Kind::Hls(_) | Kind::FlvLive(_) | Kind::File(_) | Kind::Web(_) => task.work_dir.is_none(),
         Kind::Pending(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
     }
 }
@@ -354,7 +354,7 @@ fn effective_done_target(task: &Task, hint: DoneTarget) -> DoneTarget {
         return hint;
     }
     match &task.spec.kind {
-        Kind::Hls(_) => DoneTarget::Playable,
+        Kind::Hls(_) | Kind::FlvLive(_) => DoneTarget::Playable,
         Kind::Web(web) => {
             let has_media = web
                 .video
@@ -421,6 +421,7 @@ fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, head
         Kind::Web(web) if web.container == Container::Mp4 => Instead::Matroska,
         Kind::Pending(_)
         | Kind::Hls(_)
+        | Kind::FlvLive(_)
         | Kind::File(_)
         | Kind::Torrent(_)
         | Kind::Cloud(_)
@@ -754,6 +755,7 @@ mod tests {
             proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
+            flv_segments: Vec::new(),
             scheduled_at: None,
         }
     }
@@ -766,6 +768,7 @@ mod tests {
             audio_only: false,
             subtitles: SubtitleDelivery::default(),
             clip: None,
+            live_options: crate::LiveRecordOptions::default(),
         });
         task(kind, "https://a.example/talk.m3u8", status)
     }
@@ -822,6 +825,7 @@ mod tests {
                 audio_only: false,
                 subtitles: SubtitleDelivery::default(),
                 clip: None,
+                live_options: crate::LiveRecordOptions::default(),
             }),
             "https://a.example/talk.m3u8",
             Status::Done,

@@ -473,6 +473,17 @@ impl Tasks {
                     row.progress = Some(*progress);
                 }
             }
+            Event::FlvLiveProgress { id, progress } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.rate.update(Instant::now(), progress.bytes, 0);
+                    for (level, text) in
+                        crate::signals::between_flv_live(row.flv_live_progress.as_ref(), &progress)
+                    {
+                        row.signal(level, text);
+                    }
+                    row.flv_live_progress = Some(*progress);
+                }
+            }
             Event::FileProgress { id, progress } => {
                 if let Some(row) = self.row_mut(id) {
                     // 文件没有片数：剩余时间另按字节算

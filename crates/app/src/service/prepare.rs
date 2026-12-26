@@ -183,6 +183,8 @@ pub enum Recognized {
     File(Box<FileInfo>),
     /// 只有一档的 HLS（含直播）
     Hls(Box<Probe>),
+    /// HTTP-FLV 实时直播流
+    FlvLive(Box<crate::flv_live::FlvProbeInfo>),
     /// 只有一个文件的种子
     Torrent(Box<TorrentInfo>),
 }
@@ -208,13 +210,20 @@ impl Offer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// HLS / DASH（[`Offer::Quality`] 与认出播放列表的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
-    /// 下标）、输出种类、字幕输出方式、是否只要音频、可选点播裁切区间与保存目录
+    /// 下标）、输出种类、字幕输出方式、是否只要音频、可选点播裁切区间、直播录制选项与保存目录
     Hls {
         preference: Preference,
         output: OutputKind,
         subtitles: crate::SubtitleDelivery,
         audio_only: bool,
         clip: Option<crate::ClipRange>,
+        live_options: crate::LiveRecordOptions,
+        folder: PathBuf,
+    },
+    /// HTTP-FLV 直播流确认（认出 FLV 直播的 [`Offer::Confirm`]）：输出容器、可选最大录制时长与保存目录
+    FlvLive {
+        container: crate::FlvLiveContainer,
+        max_duration_secs: Option<u64>,
         folder: PathBuf,
     },
     /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标、可选封装容器覆盖与保存目录
@@ -668,6 +677,21 @@ pub(super) fn live_candidates(formats: &[Format], max_height: Option<NonZeroU32>
     ranked
 }
 
+/// 按画质偏好与可用性排序并按 URL 去重后的 HTTP-FLV 直播候选列表。
+pub(super) fn flv_live_candidates(
+    formats: &[Format],
+    max_height: Option<NonZeroU32>,
+) -> Vec<&Format> {
+    let mut ranked: Vec<&Format> = formats
+        .iter()
+        .filter(|format| crate::flv_live::is_plugin_flv_live_format(format))
+        .collect();
+    ranked.sort_by(|a, b| compare_live_format(b, a, max_height));
+    let mut seen = BTreeSet::new();
+    ranked.retain(|format| seen.insert(format.url.as_str()));
+    ranked
+}
+
 /// 种子文件取文件主名，其余由地址得出。磁力链接在校验时取显示名或信息哈希。
 pub(super) fn pending_title(url: &Url) -> String {
     match url.scheme() {
@@ -848,6 +872,7 @@ struct HlsDraftMode {
     subtitles: crate::SubtitleDelivery,
     audio_only: bool,
     clip: Option<crate::ClipRange>,
+    live_options: crate::LiveRecordOptions,
 }
 
 /// 把还没定下的任务 `task` 定下为 HLS 任务的草稿：地址、请求头照 `origin`（网页里找到的流；任务照网页的标题取名），
@@ -882,6 +907,45 @@ fn hls_draft(
             live: probe.live,
             audio_only: mode.audio_only,
             clip: mode.clip,
+            live_options: if probe.live {
+                mode.live_options
+            } else {
+                crate::LiveRecordOptions::default()
+            },
+        },
+    }
+}
+
+/// 把还没定下的任务 `task` 定下为 HTTP-FLV 直播录制草稿。
+fn flv_live_draft(
+    task: &Task,
+    probe: &crate::flv_live::FlvProbeInfo,
+    container: crate::FlvLiveContainer,
+    max_duration_secs: Option<u64>,
+    folder: PathBuf,
+    origin: Option<&Origin>,
+) -> Draft {
+    let title = origin
+        .and_then(|o| o.title.clone())
+        .or_else(|| probe.title.clone());
+    Draft {
+        url: origin.map_or_else(|| task.spec.url.clone(), |origin| origin.url.clone()),
+        headers: origin.map_or_else(
+            || task.spec.headers.clone(),
+            |origin| origin.headers.clone(),
+        ),
+        folder,
+        source_page: source_page_of(task, origin),
+        source_browser: task.spec.source_browser,
+        overwrite: false,
+        auto_number: false,
+        ask_duplicate: false,
+        custom_name: None,
+        plugin_account: None,
+        kind: DraftKind::FlvLive {
+            title,
+            container,
+            max_duration_secs,
         },
     }
 }
@@ -937,6 +1001,7 @@ fn hls_next_with_rule(
                 subtitles: crate::SubtitleDelivery::default(),
                 audio_only: rule.audio_only,
                 clip: None,
+                live_options: crate::LiveRecordOptions::default(),
             },
             folder,
             origin.as_ref(),
@@ -964,6 +1029,7 @@ fn hls_next_with_rule(
                 subtitles: crate::SubtitleDelivery::default(),
                 audio_only: false,
                 clip: None,
+                live_options: crate::LiveRecordOptions::default(),
             },
             folder,
             origin.as_ref(),
@@ -1909,6 +1975,7 @@ impl Shared {
             && !matches!(
                 answer,
                 Answer::Hls { .. }
+                    | Answer::FlvLive { .. }
                     | Answer::Web { .. }
                     | Answer::Paired { .. }
                     | Answer::Files { .. }
@@ -2496,6 +2563,7 @@ impl Shared {
                         subtitles: crate::SubtitleDelivery::default(),
                         audio_only: preset_audio_only,
                         clip: if probe.live { None } else { preset_clip },
+                        live_options: crate::LiveRecordOptions::default(),
                     },
                     folder,
                     origin.as_ref(),
@@ -2863,8 +2931,10 @@ impl Shared {
         }
     }
 
-    /// 认出文件 `info`（照 `source` 取的）之后：可能是种子文件的（见 [`maybe_torrent`]）取回来，是种子就记下、转去
-    /// 取种子信息的那一路（种子已在别的任务里时失败）；不是种子、超过 [`TORRENT_LIMIT`] 的与别的文件照文件任务走。
+    /// 认出文件 `info`（照 `source` 取的）之后：
+    /// - 若为无固定长度的 HTTP-FLV 实时直播流，轻探测 `FLV\x01` 魔数后转入原生 HTTP-FLV 直播录制；
+    /// - 可能是种子文件的（见 [`maybe_torrent`]）取回来，是种子就记下、转去取种子信息的那一路；
+    /// - 其余按常规文件任务走。
     async fn file_or_torrent(
         self: &Arc<Self>,
         flow: &Flow,
@@ -2874,6 +2944,37 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
+        if crate::flv_live::is_http_flv_live_file(&info) {
+            let target_url = origin
+                .as_ref()
+                .map_or_else(|| task.spec.url.clone(), |o| o.url.clone());
+            let target_headers = match origin.as_ref() {
+                Some(o) => self.effective_headers(task.id, &target_url, &o.headers),
+                None => self.effective_headers(task.id, &target_url, &task.spec.headers),
+            };
+            let title = origin
+                .as_ref()
+                .and_then(|o| o.title.clone())
+                .or_else(|| info.file_name.clone());
+            self.step(flow, Step::Probing);
+            match crate::flv_live::probe_http_flv(
+                &target_url,
+                &target_headers,
+                &settings.proxy,
+                title,
+                &flow.cancel,
+            )
+            .await
+            {
+                Ok(probed) => {
+                    return self.flv_live_next(flow, task, probed, origin, folder, settings);
+                }
+                Err(_) if flow.cancel.is_cancelled() => return Err(Stop::Cancelled),
+                Err(_) => {
+                    // 不是有效 FLV 流（如无 Content-Length 的普通文件），回退常规文件链路
+                }
+            }
+        }
         if !maybe_torrent(&info) {
             return self.file_next(flow, task, info, origin, folder, settings);
         }
@@ -3040,6 +3141,43 @@ impl Shared {
                 folder,
                 origin.as_ref(),
                 suggested.as_deref(),
+            )))
+        })
+    }
+
+    /// 认出 HTTP-FLV 实时直播流之后：开了开始前确认时停下让用户选容器/定时收尾，否则直接定稿开始录制。
+    fn flv_live_next(
+        &self,
+        flow: &Flow,
+        task: &Task,
+        probed: crate::flv_live::FlvProbeInfo,
+        origin: Option<Origin>,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Next, Stop> {
+        let title = origin
+            .as_ref()
+            .and_then(|o| o.title.as_deref())
+            .or(probed.title.as_deref())
+            .map(naming::clean_title)
+            .filter(|s| !s.is_empty());
+        if let Some(title) = title {
+            self.rename(flow, task, title)?;
+        }
+        Ok(if settings.confirm_before_start {
+            Next::ask(Asked {
+                origin,
+                ..Asked::plain(Offer::Confirm(Recognized::FlvLive(Box::new(probed))))
+            })
+        } else {
+            let folder = categorized(task, folder, settings, crate::Category::Video);
+            Next::Settle(Box::new(flv_live_draft(
+                task,
+                &probed,
+                crate::FlvLiveContainer::Mp4,
+                None,
+                folder,
+                origin.as_ref(),
             )))
         })
     }
@@ -3857,8 +3995,73 @@ impl Shared {
         }
     }
 
-    /// 插件解析出的是直播（正在播，或回放还在处理）：按画质偏好依次探测可由宿主引擎录制的 HLS / DASH 直播清单，
-    /// 首个可用流按探测结果定稿；若无可用清单候选（或探测结果疑似网页拦截）则转交内置网页找流。
+    /// 按序探测插件返回的 HTTP-FLV 直播流候选，返回首个探测成功并验证为合法 FLV 头的流。
+    pub(super) async fn probe_flv_live_candidates(
+        &self,
+        task_id: TaskId,
+        formats: &[Format],
+        proxy: &Proxy,
+        settings: &Settings,
+        title: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(Url, Vec<(String, String)>, crate::flv_live::FlvProbeInfo), Failure> {
+        let candidates = flv_live_candidates(formats, settings.max_height);
+        let mut first_error: Option<Failure> = None;
+        for format in candidates {
+            let Ok(url) = Url::parse(&format.url) else {
+                continue;
+            };
+            let mut headers = format.headers.clone();
+            headers.extend(
+                format
+                    .cookie
+                    .as_ref()
+                    .map(|cookie| ("Cookie".to_owned(), cookie.clone())),
+            );
+            if headers
+                .iter()
+                .any(|(name, value)| check_option_header(name, value).is_err())
+            {
+                continue;
+            }
+            let probe_headers = if headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            {
+                headers.clone()
+            } else {
+                self.with_extension_cookies_for_url(task_id, &url, &headers)
+            };
+            match crate::flv_live::probe_http_flv(
+                &url,
+                &probe_headers,
+                proxy,
+                title.map(str::to_owned),
+                cancel,
+            )
+            .await
+            {
+                Ok(probed) => return Ok((url, headers, probed)),
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return Err(err);
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| Failure {
+            kind: FailureKind::Unsupported,
+            message: "直播没有可直接录制的 HLS、DASH 或 HTTP-FLV 流".to_owned(),
+            detail: None,
+        }))
+    }
+
+    /// 插件解析出的是直播（正在播，或回放还在处理）：
+    /// 优先按画质偏好探测 HLS / DASH 直播清单；若无可用清单但存在 HTTP-FLV 直播候选，则无缝接管为原生 HTTP-FLV 直播录制；
+    /// 仍无可用流时转交内置网页找流。
     async fn live_stream(
         self: &Arc<Self>,
         flow: &Flow,
@@ -3867,10 +4070,13 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
-        if live_candidates(&resolved.media.formats, settings.max_height).is_empty() {
+        let has_hls_or_dash =
+            !live_candidates(&resolved.media.formats, settings.max_height).is_empty();
+        let has_flv = !flv_live_candidates(&resolved.media.formats, settings.max_height).is_empty();
+        if !has_hls_or_dash && !has_flv {
             let failure = Failure {
                 kind: FailureKind::Unsupported,
-                message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                message: "直播没有可直接录制的 HLS、DASH 或 HTTP-FLV 流".to_owned(),
                 detail: None,
             };
             return self
@@ -3880,65 +4086,108 @@ impl Shared {
         self.step(flow, Step::Probing);
         let proxy = task.proxy.effective(settings.proxy.clone());
         let require_live = resolved.media.live == Live::Now;
-        let ProbedLiveStream {
-            url,
-            headers,
-            probe,
-        } = match self
-            .probe_live_candidates(
+        let title = naming::clean_title(&resolved.media.title);
+
+        if has_hls_or_dash {
+            match self
+                .probe_live_candidates(
+                    task.id,
+                    &resolved.media.formats,
+                    &proxy,
+                    settings,
+                    require_live,
+                    &flow.cancel,
+                )
+                .await
+            {
+                Ok(ProbedLiveStream {
+                    url,
+                    headers,
+                    probe,
+                }) => {
+                    let origin = Origin {
+                        url,
+                        headers,
+                        title: (!title.is_empty()).then_some(title.clone()),
+                        quality: Some((settings.web_preference, settings.max_height)),
+                    };
+                    if let Some(previous) = self.saved_videos(flow.id) {
+                        return previous.with_video(
+                            StreamSource::Plugin(resolved.plugin.clone()),
+                            origin,
+                            Ok(StreamMedia::Hls(Box::new(probe))),
+                        );
+                    }
+                    self.rename(flow, task, title)?;
+                    return Ok(self.hls_next(
+                        task,
+                        Box::new(probe),
+                        Some(origin),
+                        folder,
+                        settings,
+                    ));
+                }
+                Err(LiveProbeError::Cancelled) => return Err(Stop::Cancelled),
+                Err(_) if has_flv => {
+                    // HLS/DASH 候选不可用时继续尝试 HTTP-FLV 直播候选
+                }
+                Err(LiveProbeError::Core(error)) if maybe_a_page(&error) => {
+                    return self
+                        .in_page(flow, task, folder, settings, Failure::of(&error), false)
+                        .await;
+                }
+                Err(LiveProbeError::Core(error)) => {
+                    return Err(Stop::Failed(Failure::of(&error)));
+                }
+                Err(LiveProbeError::InvalidHeaders(reason)) => {
+                    return Err(Stop::failed(FailureKind::Plugin, reason));
+                }
+                Err(LiveProbeError::NotLive) => {
+                    return Err(Stop::failed(
+                        FailureKind::WebGone,
+                        "主播当前未开播或直播已结束",
+                    ));
+                }
+                Err(LiveProbeError::Empty) => {
+                    let failure = Failure {
+                        kind: FailureKind::Unsupported,
+                        message: "直播没有可直接录制的 HLS、DASH 或 HTTP-FLV 流".to_owned(),
+                        detail: None,
+                    };
+                    return self
+                        .in_page(flow, task, folder, settings, failure, false)
+                        .await;
+                }
+            }
+        }
+
+        // HTTP-FLV 直播流候选探测
+        match self
+            .probe_flv_live_candidates(
                 task.id,
                 &resolved.media.formats,
                 &proxy,
                 settings,
-                require_live,
+                (!title.is_empty()).then_some(title.as_str()),
                 &flow.cancel,
             )
             .await
         {
-            Ok(probed) => probed,
-            Err(LiveProbeError::Cancelled) => return Err(Stop::Cancelled),
-            Err(LiveProbeError::Core(error)) if maybe_a_page(&error) => {
-                return self
-                    .in_page(flow, task, folder, settings, Failure::of(&error), false)
-                    .await;
-            }
-            Err(LiveProbeError::Core(error)) => return Err(Stop::Failed(Failure::of(&error))),
-            Err(LiveProbeError::InvalidHeaders(reason)) => {
-                return Err(Stop::failed(FailureKind::Plugin, reason));
-            }
-            Err(LiveProbeError::NotLive) => {
-                return Err(Stop::failed(
-                    FailureKind::WebGone,
-                    "主播当前未开播或直播已结束",
-                ));
-            }
-            Err(LiveProbeError::Empty) => {
-                let failure = Failure {
-                    kind: FailureKind::Unsupported,
-                    message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
-                    detail: None,
+            Ok((url, headers, probed)) => {
+                let origin = Origin {
+                    url,
+                    headers,
+                    title: (!title.is_empty()).then_some(title),
+                    quality: Some((settings.web_preference, settings.max_height)),
                 };
-                return self
-                    .in_page(flow, task, folder, settings, failure, false)
-                    .await;
+                self.flv_live_next(flow, task, probed, Some(origin), folder, settings)
             }
-        };
-        let title = naming::clean_title(&resolved.media.title);
-        let origin = Origin {
-            url,
-            headers,
-            title: (!title.is_empty()).then_some(title),
-            quality: Some((settings.web_preference, settings.max_height)),
-        };
-        if let Some(previous) = self.saved_videos(flow.id) {
-            return previous.with_video(
-                StreamSource::Plugin(resolved.plugin.clone()),
-                origin,
-                Ok(StreamMedia::Hls(Box::new(probe))),
-            );
+            Err(_) if flow.cancel.is_cancelled() => Err(Stop::Cancelled),
+            Err(failure) => {
+                self.in_page(flow, task, folder, settings, failure, false)
+                    .await
+            }
         }
-        self.rename(flow, task, naming::clean_title(&resolved.media.title))?;
-        Ok(self.hls_next(task, Box::new(probe), Some(origin), folder, settings))
     }
 
     /// 种子：续传数据已存着（种子文件转成的、从任务的地址取回的，或上次取到的）时用它，没有时磁力链接去取、取到即存下；有两个以上文件时
@@ -4211,6 +4460,7 @@ impl Shared {
                     subtitles,
                     audio_only,
                     clip,
+                    live_options,
                     folder,
                 },
             ) => {
@@ -4222,6 +4472,11 @@ impl Shared {
                     if range.is_empty() {
                         return Err(Error::InvalidInput("裁切终点必须晚于起点".to_owned()));
                     }
+                }
+                if probe.live {
+                    live_options.validate()?;
+                } else if !live_options.is_default() {
+                    return Err(Error::InvalidInput("点播任务不支持直播录制选项".to_owned()));
                 }
                 if !offered(probe, &preference) {
                     return Err(Error::InvalidInput(
@@ -4253,10 +4508,25 @@ impl Shared {
                         subtitles,
                         audio_only,
                         clip,
+                        live_options,
                     },
                     folder,
                     origin,
                 )
+            }
+            (
+                Offer::Confirm(Recognized::FlvLive(probed)),
+                Answer::FlvLive {
+                    container,
+                    max_duration_secs,
+                    folder,
+                },
+            ) => {
+                absolute(&folder)?;
+                if max_duration_secs == Some(0) {
+                    return Err(Error::InvalidInput("最大录制时长必须大于 0 秒".to_owned()));
+                }
+                flv_live_draft(task, probed, container, max_duration_secs, folder, origin)
             }
             (
                 Offer::WebQuality(resolved),

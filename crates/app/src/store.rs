@@ -31,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 39] = [
+const MIGRATIONS: [Migration; 40] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -71,7 +71,21 @@ const MIGRATIONS: [Migration; 39] = [
     crate::batch_store::migrate_v37,
     crate::places_store::migrate_v38,
     add_hls_clip,
+    add_live_dvr_and_flv_live,
 ];
+
+/// 第 40 版：支持 HLS / DASH 直播滑窗回看与定时收尾选项（`live_options`），以及 HTTP-FLV 原生直播流与分段记录（`flv_live`、`flv_segments`）。
+fn add_live_dvr_and_flv_live(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN live_options TEXT
+             CHECK (live_options IS NULL OR (kind = 'hls' AND live = 1 AND json_valid(live_options) AND json_type(live_options) = 'object'));
+         ALTER TABLE task ADD COLUMN flv_live INTEGER NOT NULL DEFAULT 0
+             CHECK (flv_live IN (0, 1) AND (flv_live = 0 OR (kind = 'hls' AND live = 1)));
+         ALTER TABLE task ADD COLUMN flv_segments TEXT
+             CHECK (flv_segments IS NULL OR (flv_live = 1 AND json_valid(flv_segments) AND json_type(flv_segments) = 'array'));",
+    )?;
+    Ok(())
+}
 
 /// 第 39 版：支持点播 HLS / DASH 关键帧时间段裁切（`hls_clip_start_ms`、`hls_clip_end_ms`）与结构化三语失败详情（`failure_detail`）。
 fn add_hls_clip(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1908,7 +1922,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
                        plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
                        hls_container, hls_subtitles, media_summary, scheduled_at, torrent_sequential, torrent_first_last, \
-                       hls_clip_start_ms, hls_clip_end_ms, failure_detail";
+                       hls_clip_start_ms, hls_clip_end_ms, failure_detail, live_options, flv_live, flv_segments";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2502,6 +2516,8 @@ struct Columns<'a> {
     hls_subtitles: &'static str,
     hls_clip_start_ms: Option<i64>,
     hls_clip_end_ms: Option<i64>,
+    live_options: Option<String>,
+    flv_live: bool,
     file_path: Option<String>,
     file_length: Option<i64>,
     file_accepts_ranges: Option<bool>,
@@ -2556,6 +2572,8 @@ impl<'a> Columns<'a> {
             hls_subtitles: "embed",
             hls_clip_start_ms: None,
             hls_clip_end_ms: None,
+            live_options: None,
+            flv_live: false,
             file_path: None,
             file_length: None,
             file_accepts_ranges: None,
@@ -2618,6 +2636,35 @@ impl<'a> Columns<'a> {
                                 .map_err(|_| Error::InvalidInput("裁切终点超出范围".to_owned()))
                         })
                         .transpose()?;
+                }
+                if hls.live {
+                    hls.live_options.validate()?;
+                    if !hls.live_options.is_default() {
+                        columns.live_options = Some(to_json(&hls.live_options));
+                    }
+                } else if !hls.live_options.is_default() {
+                    return Err(Error::InvalidInput("点播任务不支持直播录制选项".to_owned()));
+                }
+            }
+            Kind::FlvLive(flv) => {
+                if flv.max_duration_secs == Some(0) {
+                    return Err(Error::InvalidInput("最大录制时长必须大于 0 秒".to_owned()));
+                }
+                columns.preference = Some(to_json(
+                    &StoredPreference::try_from(&hs_m3u8_core::hls::Preference::default())
+                        .expect("默认偏好总是可存"),
+                ));
+                columns.output_kind = Some("mp4");
+                columns.mp4 = Some(named_utf8(&flv.path)?);
+                columns.live = Some(true);
+                columns.hls_container = flv.container.code();
+                columns.flv_live = true;
+                let live_opts = crate::LiveRecordOptions {
+                    start: crate::LiveStartMode::LiveEdge,
+                    max_duration_secs: flv.max_duration_secs,
+                };
+                if !live_opts.is_default() {
+                    columns.live_options = Some(to_json(&live_opts));
                 }
             }
             Kind::File(file) => {
@@ -2932,7 +2979,8 @@ pub fn settle_with(
                          source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44,
                          plugin_account = ?45, browser_videos = NULL, reselect_video = 0,
                          hls_container = ?46, hls_subtitles = ?47,
-                         hls_clip_start_ms = ?48, hls_clip_end_ms = ?49
+                         hls_clip_start_ms = ?48, hls_clip_end_ms = ?49,
+                         live_options = ?50, flv_live = ?51, flv_segments = NULL
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -2984,6 +3032,8 @@ pub fn settle_with(
             columns.hls_subtitles,
             columns.hls_clip_start_ms,
             columns.hls_clip_end_ms,
+            columns.live_options,
+            columns.flv_live,
         ],
     )?;
     if settled == 0 {
@@ -3398,6 +3448,27 @@ pub(crate) fn set_recording(
         serde_json::to_string(recording).expect("录制记录只含时长、分片数、会话编号和重连标志");
     if tx.execute(
         "UPDATE task SET recording = ?2 WHERE id = ?1",
+        params![id.0, data],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 持久化 HTTP-FLV 直播任务已安全封尾落盘的分段清单。
+pub(crate) fn set_flv_segments(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    segments: &[crate::FlvLiveSegment],
+) -> Result<(), Error> {
+    let data = if segments.is_empty() {
+        None
+    } else {
+        Some(to_json(segments))
+    };
+    if tx.execute(
+        "UPDATE task SET flv_segments = ?2 WHERE id = ?1 AND flv_live = 1",
         params![id.0, data],
     )? == 0
     {
@@ -4287,6 +4358,9 @@ struct Row {
     hls_clip_start_ms: Option<i64>,
     hls_clip_end_ms: Option<i64>,
     failure_detail: Option<String>,
+    live_options: Option<String>,
+    flv_live: bool,
+    flv_segments: Option<String>,
 }
 
 impl Row {
@@ -4369,6 +4443,9 @@ impl Row {
             hls_clip_start_ms: row.get(74)?,
             hls_clip_end_ms: row.get(75)?,
             failure_detail: row.get(76)?,
+            live_options: row.get(77)?,
+            flv_live: row.get(78)?,
+            flv_segments: row.get(79)?,
         })
     }
 
@@ -4507,14 +4584,42 @@ impl Row {
                     }
                     _ => return Err(corrupt("裁切区间")),
                 };
-                Kind::Hls(HlsSpec {
-                    preference,
-                    output,
-                    live,
-                    audio_only: self.audio_only,
-                    subtitles,
-                    clip,
-                })
+                let live_options = match self.live_options {
+                    Some(ref text) if live => {
+                        let parsed: crate::LiveRecordOptions =
+                            serde_json::from_str(text).map_err(|_| corrupt("直播录制选项"))?;
+                        parsed.validate().map_err(|_| corrupt("直播录制选项"))?;
+                        parsed
+                    }
+                    None => crate::LiveRecordOptions::default(),
+                    Some(_) => return Err(corrupt("直播录制选项")),
+                };
+                if self.flv_live {
+                    if !live {
+                        return Err(corrupt("HTTP-FLV 直播标志"));
+                    }
+                    let path = match output {
+                        OutputSpec::Mp4(path) | OutputSpec::Matroska(path) => path,
+                        _ => return Err(corrupt("HTTP-FLV 输出路径")),
+                    };
+                    let container = crate::FlvLiveContainer::parse(&self.hls_container)
+                        .ok_or_else(|| corrupt("HTTP-FLV 容器"))?;
+                    Kind::FlvLive(crate::FlvLiveSpec {
+                        path,
+                        container,
+                        max_duration_secs: live_options.max_duration_secs,
+                    })
+                } else {
+                    Kind::Hls(HlsSpec {
+                        preference,
+                        output,
+                        live,
+                        audio_only: self.audio_only,
+                        subtitles,
+                        clip,
+                        live_options,
+                    })
+                }
             }
             ("file", None, None, None, Some(path), Some(accepts_ranges), None, None)
                 if cloud.is_none() && web.is_none() =>
@@ -4685,12 +4790,23 @@ impl Row {
         let recording = if let Some(text) = self.recording {
             let log: crate::RecordingLog =
                 serde_json::from_str(&text).map_err(|_| corrupt("录制记录"))?;
-            if !log.valid() || !matches!(&kind, Kind::Hls(hls) if hls.live) {
+            if !log.valid()
+                || !(matches!(&kind, Kind::Hls(hls) if hls.live)
+                    || matches!(&kind, Kind::FlvLive(_)))
+            {
                 return Err(corrupt("录制记录"));
             }
             log
         } else {
             crate::RecordingLog::default()
+        };
+        let flv_segments = if let Some(text) = self.flv_segments {
+            if !matches!(&kind, Kind::FlvLive(_)) {
+                return Err(corrupt("HTTP-FLV 分段记录"));
+            }
+            serde_json::from_str(&text).map_err(|_| corrupt("HTTP-FLV 分段记录"))?
+        } else {
+            Vec::new()
         };
         Ok(Task {
             id,
@@ -4726,6 +4842,7 @@ impl Row {
             account_wait,
             web_saved_bytes,
             recording,
+            flv_segments,
             scheduled_at: self.scheduled_at,
         })
     }
@@ -4766,7 +4883,7 @@ fn named_absolute(path: &Path) -> bool {
 fn kind_code(kind: &Kind) -> &'static str {
     match kind {
         Kind::Pending(_) => "pending",
-        Kind::Hls(_) => "hls",
+        Kind::Hls(_) | Kind::FlvLive(_) => "hls",
         Kind::File(_) => "file",
         Kind::Torrent(_) => "torrent",
         Kind::Cloud(_) => "cloud",
@@ -5636,7 +5753,7 @@ impl From<StoredFormat> for FormatKey {
     }
 }
 
-fn to_json(value: &impl serde::Serialize) -> String {
+fn to_json(value: &(impl serde::Serialize + ?Sized)) -> String {
     serde_json::to_string(value).expect("只含字符串、整数、数组与枚举，序列化不会失败")
 }
 
@@ -5728,6 +5845,7 @@ mod tests {
                 live: true,
                 audio_only: false,
                 clip: None,
+                live_options: crate::LiveRecordOptions::default(),
             }),
         }
     }
@@ -8451,6 +8569,8 @@ mod tests {
                 cues: Some(12),
             },
             unpreserved: vec![crate::UnpreservedItem::DiscardedCues { count: 1 }],
+            live_tails: Vec::new(),
+            live_segments: Vec::new(),
             sidecar_files: vec![m("movie.zh.srt")],
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
@@ -8850,6 +8970,84 @@ mod tests {
             });
         }
         assert!(insert(&tx, &live_clip, Some(&m("live.hsdl")), None, 301).is_err());
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_v40_adds_live_options_and_flv_live_with_v39_backup() {
+        let dir = scratch("v40");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..39] {
+                migration(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 39).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            backup_file_path(&path, 39).is_file(),
+            "升级至 v40 前应自动生成 v39 备份"
+        );
+        let tx = store.transaction().unwrap();
+
+        // 1. HLS 直播「只下当前滑窗」采用 WindowStart + max_duration 持久化往返
+        let mut dvr = spec(OutputSpec::Mp4(m("dvr-live.mp4")));
+        if let Kind::Hls(hls) = &mut dvr.kind {
+            hls.live = true;
+            hls.live_options = crate::LiveRecordOptions::current_window(Duration::from_secs(900));
+        }
+        let dvr_id = insert(&tx, &dvr, Some(&m("dvr-live.hsdl")), None, 400).unwrap();
+        let dvr_loaded = get(&tx, dvr_id).unwrap().unwrap();
+        assert_eq!(
+            dvr_loaded.spec.hls().unwrap().live_options,
+            crate::LiveRecordOptions {
+                start: crate::LiveStartMode::WindowStart,
+                max_duration_secs: Some(900),
+            }
+        );
+
+        // 2. HTTP-FLV 直播规格与分段清单持久化往返
+        let flv_spec = TaskSpec {
+            title: "直播间".into(),
+            url: "https://live.example.com/room/1.flv".parse().unwrap(),
+            headers: vec![("Referer".into(), "https://live.example.com/".into())],
+            source_page: Some("https://live.example.com/room/1".parse().unwrap()),
+            source_browser: None,
+            kind: Kind::FlvLive(crate::FlvLiveSpec {
+                path: m("直播间.mkv"),
+                container: crate::FlvLiveContainer::Matroska,
+                max_duration_secs: Some(3600),
+            }),
+        };
+        let flv_id = insert(&tx, &flv_spec, Some(&m("直播间.hsdl")), None, 401).unwrap();
+        let segs = vec![
+            crate::FlvLiveSegment {
+                index: 1,
+                path: m("直播间-part-001.mkv"),
+                duration_ms: 120_000,
+                bytes: 5_000_000,
+                split_reason: Some("network".into()),
+            },
+            crate::FlvLiveSegment {
+                index: 2,
+                path: m("直播间-part-002.mkv"),
+                duration_ms: 95_000,
+                bytes: 4_100_000,
+                split_reason: Some("stopped".into()),
+            },
+        ];
+        set_flv_segments(&tx, flv_id, &segs).unwrap();
+        let flv_loaded = get(&tx, flv_id).unwrap().unwrap();
+        assert!(flv_loaded.spec.is_live());
+        assert_eq!(flv_loaded.spec, flv_spec);
+        assert_eq!(flv_loaded.flv_segments, segs);
 
         drop(tx);
         drop(store);

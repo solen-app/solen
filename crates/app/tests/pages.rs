@@ -669,6 +669,7 @@ fn several_streams_stop_for_a_choice() {
         audio_only: false,
         folder: rig.folder.clone(),
         clip: None,
+        live_options: Default::default(),
     };
     rig.service.choose(id, answer).unwrap();
     rig.status(id, &Status::Done);

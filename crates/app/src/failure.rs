@@ -235,7 +235,10 @@ pub fn is_expired_download(task: &crate::Task) -> bool {
         crate::Kind::File(_) => true,
         crate::Kind::Web(web) => !web.page_tracks(),
         crate::Kind::Hls(hls) => !hls.live,
-        crate::Kind::Pending(_) | crate::Kind::Torrent(_) | crate::Kind::Cloud(_) => false,
+        crate::Kind::Pending(_)
+        | crate::Kind::FlvLive(_)
+        | crate::Kind::Torrent(_)
+        | crate::Kind::Cloud(_) => false,
     };
     if !replaceable_kind || task.work_dir.is_none() {
         return false;

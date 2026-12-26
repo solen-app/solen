@@ -947,6 +947,7 @@ fn hls_vod_replace_verifies_track_identity_live_mode_and_rolls_back_on_segment_m
                     folder: downloads.clone(),
                     audio_only: false,
                     clip: None,
+                    live_options: Default::default(),
                 },
             )
             .unwrap();
@@ -2022,6 +2023,7 @@ fn hls_gap_audio_only_redownload_and_source_page_stream_filtering() {
                     audio_only: true,
                     folder: downloads.clone(),
                     clip: None,
+                    live_options: Default::default(),
                 },
             )
             .unwrap();
@@ -2351,6 +2353,7 @@ fn local_hls_output_target_replace_source_verifies_segments_without_mp4_merge_ch
                     audio_only: false,
                     folder: downloads.clone(),
                     clip: None,
+                    live_options: Default::default(),
                 },
             )
             .unwrap();

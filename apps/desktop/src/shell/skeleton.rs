@@ -2770,6 +2770,7 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
     let kind = match &spec.kind {
         solen_app::Kind::Pending(_) => None,
         solen_app::Kind::Hls(_) => Some(format::stream_kind(&spec.url).label()),
+        solen_app::Kind::FlvLive(_) => Some("HTTP-FLV"),
         solen_app::Kind::File(_) => Some(tr!("文件", "檔案", "File")),
         solen_app::Kind::Torrent(_) => Some("BT"),
         solen_app::Kind::Cloud(_) => Some(tr!(

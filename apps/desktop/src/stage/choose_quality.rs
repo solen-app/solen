@@ -101,6 +101,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
             body: GroupBody::Chips(audio),
         });
     }
+    groups.extend(super::live_options::hls_groups(probe, picks));
     groups.extend(subtitle_groups(probe, picks));
     groups.push(outputs(picks.output, picks.audio_only, picks.more_formats));
     groups.push(choose::folder(picks, around));

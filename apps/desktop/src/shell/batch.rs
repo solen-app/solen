@@ -4650,6 +4650,7 @@ fn build_active_row_data(
         Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
         Kind::Hls(h) if h.audio_only => tr!("只要音频", "只要音訊", "Audio only"),
         Kind::Hls(_) => format::stream_kind(&row.task.spec.url).label(),
+        Kind::FlvLive(_) => "HTTP-FLV",
         Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
         Kind::Cloud(_) => tr!("云离线", "雲離線", "Cloud"),

@@ -510,6 +510,30 @@ fn kept(row: &Row) -> Kept {
     match &row.task.spec.kind {
         Kind::Pending(_) => Kept::nothing(""),
         Kind::Hls(_) => kept_hls(row),
+        Kind::FlvLive(_) => {
+            let segs = &row.task.flv_segments;
+            if segs.is_empty() {
+                Kept::nothing(tr!(
+                    "尚未保存完整分段",
+                    "尚未儲存完整分段",
+                    "No completed segments yet"
+                ))
+            } else {
+                let count = segs.len();
+                let dur = format::clock(std::time::Duration::from_millis(
+                    segs.iter()
+                        .map(|s| s.duration_ms)
+                        .fold(0, u64::saturating_add),
+                ));
+                let size = format::bytes(segs.iter().map(|s| s.bytes).fold(0, u64::saturating_add));
+                let text = tr_format!(
+                    "已安全保存 {count} 段 · {dur} · {size}",
+                    "已安全儲存 {count} 段 · {dur} · {size}",
+                    "{count} segments saved · {dur} · {size}"
+                );
+                Kept::nothing(&text)
+            }
+        }
         Kind::File(_) if !row.resumable() => Kept {
             note: Some(
                 tr!(

@@ -25,6 +25,8 @@ pub struct FlvTrack {
     pub codec: &'static str,
     pub codec_id: u32,
     pub extradata: Vec<u8>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
 }
@@ -309,27 +311,35 @@ impl FlvStreamReader {
     }
 }
 
-fn parse_video_seq_header(payload: &[u8]) -> Option<FlvTrack> {
+pub(crate) fn parse_video_seq_header(payload: &[u8]) -> Option<FlvTrack> {
     let first = *payload.first()?;
     if (first & 0x80) != 0 {
         if payload.len() >= 5 && &payload[1..5] == b"hvc1" && (first & 0x0F) == 0 {
+            let extradata = payload[5..].to_vec();
+            let (width, height) = parse_hvcc_dimensions(&extradata).unzip();
             return Some(FlvTrack {
                 index: 0,
                 kind: StreamKind::Video,
                 codec: "hevc",
                 codec_id: codec_ids::HEVC,
-                extradata: payload[5..].to_vec(),
+                extradata,
+                width,
+                height,
                 sample_rate: None,
                 channels: None,
             });
         }
     } else if (first & 0x0F) == 7 && payload.len() >= 5 && payload[1] == 0 {
+        let extradata = payload[5..].to_vec();
+        let (width, height) = parse_avcc_dimensions(&extradata).unzip();
         return Some(FlvTrack {
             index: 0,
             kind: StreamKind::Video,
             codec: "h264",
             codec_id: codec_ids::H264,
-            extradata: payload[5..].to_vec(),
+            extradata,
+            width,
+            height,
             sample_rate: None,
             channels: None,
         });
@@ -337,7 +347,7 @@ fn parse_video_seq_header(payload: &[u8]) -> Option<FlvTrack> {
     None
 }
 
-fn parse_video_frame(payload: &[u8], dts_us: i64) -> Option<(i64, bool, &[u8])> {
+pub(crate) fn parse_video_frame(payload: &[u8], dts_us: i64) -> Option<(i64, bool, &[u8])> {
     let first = *payload.first()?;
     if (first & 0x80) != 0 {
         if payload.len() < 5 || &payload[1..5] != b"hvc1" {
@@ -364,7 +374,7 @@ fn parse_video_frame(payload: &[u8], dts_us: i64) -> Option<(i64, bool, &[u8])> 
     }
 }
 
-fn parse_audio_header(prefix: &[u8], full_len: usize) -> Option<FlvTrack> {
+pub(crate) fn parse_audio_header(prefix: &[u8], full_len: usize) -> Option<FlvTrack> {
     let first = *prefix.first()?;
     let sound_format = (first >> 4) & 0x0F;
     if sound_format == 10 && prefix.len() >= 2 && prefix[1] == 0 {
@@ -377,6 +387,8 @@ fn parse_audio_header(prefix: &[u8], full_len: usize) -> Option<FlvTrack> {
             codec: "aac",
             codec_id: codec_ids::AAC,
             extradata: asc,
+            width: None,
+            height: None,
             sample_rate: sr,
             channels: ch,
         });
@@ -395,6 +407,8 @@ fn parse_audio_header(prefix: &[u8], full_len: usize) -> Option<FlvTrack> {
             codec: "mp3",
             codec_id: codec_ids::MP3,
             extradata: Vec::new(),
+            width: None,
+            height: None,
             sample_rate: sr,
             channels: ch,
         });
@@ -402,7 +416,7 @@ fn parse_audio_header(prefix: &[u8], full_len: usize) -> Option<FlvTrack> {
     None
 }
 
-fn parse_audio_frame(payload: &[u8]) -> Option<&[u8]> {
+pub(crate) fn parse_audio_frame(payload: &[u8]) -> Option<&[u8]> {
     let first = *payload.first()?;
     let sound_format = (first >> 4) & 0x0F;
     if sound_format == 10 && payload.len() > 2 && payload[1] == 1 {
@@ -432,8 +446,8 @@ pub fn probe_flv(path: &Path) -> Result<MediaProbe, ToolboxError> {
             is_forced: false,
             is_attached_pic: false,
             bitrate: None,
-            width: None,
-            height: None,
+            width: t.width,
+            height: t.height,
             frame_rate_milli: None,
             pixel_format: None,
             dynamic_range: None,
@@ -487,6 +501,277 @@ pub fn parse_aac_asc(asc: &[u8]) -> (Option<u32>, Option<u32>) {
     let sr = SAMPLE_RATES.get(sr_idx).copied();
     let channels = (ch > 0).then_some(if ch == 7 { 8 } else { ch });
     (sr, channels)
+}
+
+/// 去除 H.264 / HEVC NAL 单元中的防竞争字节（`0x00 0x00 0x03` → `0x00 0x00`），返回 RBSP 字节流。
+fn remove_emulation_prevention(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut zeros = 0usize;
+    for &b in nal {
+        if zeros == 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte_idx = self.bit_pos / 8;
+        let bit_offset = 7 - (self.bit_pos % 8);
+        let byte = *self.data.get(byte_idx)?;
+        self.bit_pos += 1;
+        Some(((byte >> bit_offset) & 1) as u32)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        if n > 32 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Some(val)
+    }
+
+    fn skip_bits(&mut self, n: usize) -> Option<()> {
+        let end = self.bit_pos.checked_add(n)?;
+        if end > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        self.bit_pos = end;
+        Some(())
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(zeros)?;
+        (1u32.checked_shl(zeros as u32))?
+            .checked_sub(1)?
+            .checked_add(suffix)
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let code = self.read_ue()?;
+        let mag = (code / 2) as i32;
+        Some(if code % 2 == 1 { mag + 1 } else { -mag })
+    }
+}
+
+/// 从 H.264 `AVCDecoderConfigurationRecord` 提取首个 SPS 并解析视频显示宽高。
+pub(crate) fn parse_avcc_dimensions(avcc: &[u8]) -> Option<(u32, u32)> {
+    if avcc.len() < 8 || avcc[0] != 1 {
+        return None;
+    }
+    let num_sps = (avcc[5] & 0x1F) as usize;
+    if num_sps == 0 {
+        return None;
+    }
+    let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+    let sps_nal = avcc.get(8..8usize.checked_add(sps_len)?)?;
+    if sps_nal.is_empty() || (sps_nal[0] & 0x1F) != 7 {
+        return None;
+    }
+    let rbsp = remove_emulation_prevention(&sps_nal[1..]);
+    let mut br = BitReader::new(&rbsp);
+    let profile_idc = br.read_bits(8)?;
+    br.skip_bits(16)?; // constraint_set flags + level_idc
+    let _sps_id = br.read_ue()?;
+    let mut chroma_format_idc = 1u32;
+    let mut separate_colour_plane = false;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = br.read_ue()?;
+        if chroma_format_idc == 3 {
+            separate_colour_plane = br.read_bit()? == 1;
+        }
+        let _bit_depth_luma = br.read_ue()?;
+        let _bit_depth_chroma = br.read_ue()?;
+        br.skip_bits(1)?; // qpprime_y_zero_transform_bypass_flag
+        if br.read_bit()? == 1 {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if br.read_bit()? == 1 {
+                    let size = if i < 6 { 16 } else { 64 };
+                    let mut last_scale = 8i32;
+                    let mut next_scale = 8i32;
+                    for _ in 0..size {
+                        if next_scale != 0 {
+                            let delta = br.read_se()?;
+                            next_scale = (last_scale + delta + 256) % 256;
+                        }
+                        if next_scale != 0 {
+                            last_scale = next_scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _log2_max_frame_num = br.read_ue()?;
+    let pic_order_cnt_type = br.read_ue()?;
+    if pic_order_cnt_type == 0 {
+        let _log2_max_poc = br.read_ue()?;
+    } else if pic_order_cnt_type == 1 {
+        br.skip_bits(1)?;
+        let _ = br.read_se()?;
+        let _ = br.read_se()?;
+        let num_ref = br.read_ue()? as usize;
+        if num_ref > 256 {
+            return None;
+        }
+        for _ in 0..num_ref {
+            let _ = br.read_se()?;
+        }
+    }
+    let _max_num_ref_frames = br.read_ue()?;
+    br.skip_bits(1)?; // gaps_in_frame_num_value_allowed_flag
+    let pic_width_in_mbs_minus1 = br.read_ue()?;
+    let pic_height_in_map_units_minus1 = br.read_ue()?;
+    let frame_mbs_only_flag = br.read_bit()?;
+    if frame_mbs_only_flag == 0 {
+        br.skip_bits(1)?; // mb_adaptive_frame_field_flag
+    }
+    br.skip_bits(1)?; // direct_8x8_inference_flag
+    let frame_cropping_flag = br.read_bit()?;
+    let (crop_left, crop_right, crop_top, crop_bottom) = if frame_cropping_flag == 1 {
+        (br.read_ue()?, br.read_ue()?, br.read_ue()?, br.read_ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    let raw_w = pic_width_in_mbs_minus1.checked_add(1)?.checked_mul(16)?;
+    let raw_h = pic_height_in_map_units_minus1
+        .checked_add(1)?
+        .checked_mul(16)?
+        .checked_mul(2 - frame_mbs_only_flag)?;
+    let (sub_w, sub_h) = if separate_colour_plane || chroma_format_idc == 0 {
+        (1u32, 1u32)
+    } else {
+        match chroma_format_idc {
+            1 => (2, 2),
+            2 => (2, 1),
+            3 => (1, 1),
+            _ => (1, 1),
+        }
+    };
+    let crop_unit_x = sub_w;
+    let crop_unit_y = sub_h.checked_mul(2 - frame_mbs_only_flag)?;
+    let w = raw_w.checked_sub(
+        crop_left
+            .checked_add(crop_right)?
+            .checked_mul(crop_unit_x)?,
+    )?;
+    let h = raw_h.checked_sub(
+        crop_top
+            .checked_add(crop_bottom)?
+            .checked_mul(crop_unit_y)?,
+    )?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// 从 HEVC `HEVCDecoderConfigurationRecord` 提取首个 SPS 并解析视频显示宽高。
+pub(crate) fn parse_hvcc_dimensions(hvcc: &[u8]) -> Option<(u32, u32)> {
+    if hvcc.len() < 23 {
+        return None;
+    }
+    let num_arrays = hvcc[22] as usize;
+    let mut pos = 23usize;
+    for _ in 0..num_arrays {
+        let array_header = *hvcc.get(pos)?;
+        let nal_type = array_header & 0x3F;
+        let num_nalus = u16::from_be_bytes([*hvcc.get(pos + 1)?, *hvcc.get(pos + 2)?]) as usize;
+        pos += 3;
+        for _ in 0..num_nalus {
+            let nalu_len = u16::from_be_bytes([*hvcc.get(pos)?, *hvcc.get(pos + 1)?]) as usize;
+            pos += 2;
+            let nalu = hvcc.get(pos..pos.checked_add(nalu_len)?)?;
+            pos += nalu_len;
+            if nal_type == 33 && nalu.len() > 2 {
+                // HEVC SPS NAL 头 2 字节
+                let rbsp = remove_emulation_prevention(&nalu[2..]);
+                return parse_hevc_sps_dimensions(&rbsp);
+            }
+        }
+    }
+    None
+}
+
+fn parse_hevc_sps_dimensions(rbsp: &[u8]) -> Option<(u32, u32)> {
+    let mut br = BitReader::new(rbsp);
+    br.skip_bits(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = br.read_bits(3)? as usize;
+    br.skip_bits(1)?; // sps_temporal_id_nesting_flag
+    // profile_tier_level(1, max_sub_layers_minus1)
+    br.skip_bits(88)?; // general profile + flags + level_idc (11 bytes)
+    let mut sub_layer_profile = [false; 8];
+    let mut sub_layer_level = [false; 8];
+    for i in 0..max_sub_layers_minus1 {
+        sub_layer_profile[i] = br.read_bit()? == 1;
+        sub_layer_level[i] = br.read_bit()? == 1;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            br.skip_bits(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_layer_profile[i] {
+            br.skip_bits(88)?;
+        }
+        if sub_layer_level[i] {
+            br.skip_bits(8)?;
+        }
+    }
+    let _sps_id = br.read_ue()?;
+    let chroma_format_idc = br.read_ue()?;
+    if chroma_format_idc == 3 {
+        br.skip_bits(1)?; // separate_colour_plane_flag
+    }
+    let pic_w = br.read_ue()?;
+    let pic_h = br.read_ue()?;
+    let conf_win = br.read_bit()? == 1;
+    let (left, right, top, bottom) = if conf_win {
+        (br.read_ue()?, br.read_ue()?, br.read_ue()?, br.read_ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let (sub_w, sub_h) = match chroma_format_idc {
+        1 => (2u32, 2u32),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    let w = pic_w.checked_sub(left.checked_add(right)?.checked_mul(sub_w)?)?;
+    let h = pic_h.checked_sub(top.checked_add(bottom)?.checked_mul(sub_h)?)?;
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 #[cfg(test)]
