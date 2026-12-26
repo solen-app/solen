@@ -1094,6 +1094,127 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             let jobs = handle.toolbox_jobs();
             Done::Now(json!({ "jobs": jobs }))
         }
+        Call::TranscodeStatus => {
+            let join = handle.transcode_probe_env();
+            let jobs = handle.transcode_list().map_err(Fault::from)?;
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(env)) => Ok(json!({ "env": env, "jobs": jobs })),
+                        Ok(Err(err)) => Err(Fault::from(err)),
+                        Err(_) => Err(Fault::internal("转码环境探测异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::TranscodeConfigure(call::TranscodeConfigureParam { config }) => {
+            let saved = handle.set_transcode_config(config).map_err(Fault::from)?;
+            Done::Now(json!({ "config": saved }))
+        }
+        Call::TranscodeProbeEnv => {
+            let join = handle.transcode_probe_env();
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(env)) => Ok(json!({ "env": env })),
+                        Ok(Err(err)) => Err(Fault::from(err)),
+                        Err(_) => Err(Fault::internal("转码环境探测异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::TranscodeRollbackComponent => {
+            let join = handle.transcode_rollback_component();
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(component)) => Ok(json!({ "component": component })),
+                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Err(_) => Err(Fault::internal("转码组件回退异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::TranscodeUninstallComponent => {
+            let join = handle.transcode_uninstall_component();
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(())) => Ok(json!({ "uninstalled": true })),
+                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Err(_) => Err(Fault::internal("转码组件卸载异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::TranscodeEnqueue(call::TranscodeEnqueueParam { request }) => {
+            let job = handle.transcode_enqueue(request).map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::TranscodeRetry(call::Id { id }) => {
+            let job = handle
+                .transcode_retry(solen_app::TranscodeJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::TranscodeCancel(call::Id { id }) => {
+            let cancelled = handle
+                .transcode_cancel(solen_app::TranscodeJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "cancelled": cancelled }))
+        }
+        Call::TranscodeRemove(call::Id { id }) => {
+            let removed = handle
+                .transcode_remove(solen_app::TranscodeJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "removed": removed }))
+        }
+        Call::TranscodeGet(call::Id { id }) => {
+            let job = handle
+                .transcode_get(solen_app::TranscodeJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::TranscodeList => {
+            let jobs = handle.transcode_list().map_err(Fault::from)?;
+            Done::Now(json!({ "jobs": jobs }))
+        }
+        Call::TranscodeClearFinished => {
+            let cleared = handle.transcode_clear_finished().map_err(Fault::from)?;
+            Done::Now(json!({ "cleared": cleared }))
+        }
+        Call::LiveReservationCreate(call::LiveReservationCreateParam { request }) => {
+            let reservation = handle
+                .live_reservation_create(request)
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "reservation": reservation }))
+        }
+        Call::LiveReservationCancel(call::Id { id }) => {
+            let reservation = handle
+                .live_reservation_cancel(solen_app::LiveReservationId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "reservation": reservation }))
+        }
+        Call::LiveReservationRemove(call::Id { id }) => {
+            let removed = handle
+                .live_reservation_remove(solen_app::LiveReservationId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "removed": removed }))
+        }
+        Call::LiveReservationGet(call::Id { id }) => {
+            let reservation = handle
+                .live_reservation_get(solen_app::LiveReservationId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "reservation": reservation }))
+        }
+        Call::LiveReservationList => {
+            let reservations = handle.live_reservation_list().map_err(Fault::from)?;
+            Done::Now(json!({ "reservations": reservations }))
+        }
         Call::Navigate(req) => {
             let resize = match (req.width, req.height) {
                 (Some(w), Some(h)) => {

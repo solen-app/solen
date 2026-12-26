@@ -475,7 +475,9 @@ impl Shell {
                         BatchCreatedFocus::Keep => {}
                     }
                 }
-                TasksEvent::ToolboxChanged => {
+                TasksEvent::ToolboxChanged
+                | TasksEvent::TranscodeChanged
+                | TasksEvent::LiveReservationChanged => {
                     cx.notify();
                 }
                 TasksEvent::HandedOver(_)

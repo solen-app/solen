@@ -3,8 +3,10 @@
 //! 离线探测轨道并执行无损转封装、提取原音轨、混流外挂音轨与软字幕、关键帧截取与同规格拼接。
 
 mod render;
+mod transcode;
 
 pub use self::render::is_toolbox_media_file;
+pub use self::transcode::TranscodePresetChoice;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -19,7 +21,10 @@ use solen_app::toolbox::{
     RemuxRequest, StreamKind, SubtitleCompatPolicy, TargetContainer, ToolboxRequest,
     TrackSelection, default_output_path, parse_user_timestamp_us,
 };
-use solen_app::{ToolboxJob, ToolboxJobId, ToolboxJobStatus};
+use solen_app::{
+    LiveReservation, TargetVideoCodec, ToolboxJob, ToolboxJobId, ToolboxJobStatus,
+    TranscodeEnvReport, TranscodeJob,
+};
 
 use crate::tasks::{Tasks, TasksEvent};
 
@@ -28,13 +33,15 @@ pub enum ToolboxEvent {
     Dismissed,
 }
 
-/// 左侧四大无损工作模式。
+/// 左侧工作模式（4 项离线无损模式 + 独立后台有损硬件转码队列 + 直播预约）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolboxMode {
     Remux,
     ExtractAudio,
     MuxExternal,
     ClipConcat,
+    Transcode,
+    LiveReservation,
 }
 
 /// 截取 / 拼接模式的子页签。
@@ -116,10 +123,26 @@ pub struct ToolboxView {
     pub(super) feedback: Option<(String, bool)>,
     /// 会话内离线工具箱作业快照列表
     pub(super) jobs: Vec<ToolboxJob>,
+    /// 后台有损转码环境探测结果与状态
+    pub(super) transcode_env: Option<TranscodeEnvReport>,
+    pub(super) transcode_probing: bool,
+    pub(super) transcode_jobs: Vec<TranscodeJob>,
+    pub(super) transcode_preset: TranscodePresetChoice,
+    pub(super) target_size_mb_input: Entity<InputState>,
+    pub(super) target_size_codec: TargetVideoCodec,
+    pub(super) mp3_bitrate_kbps: u16,
+    /// 直播预约表单输入与持久化列表
+    pub(super) live_reservations: Vec<LiveReservation>,
+    pub(super) live_url_input: Entity<InputState>,
+    pub(super) live_title_input: Entity<InputState>,
+    pub(super) live_delay_mins_input: Entity<InputState>,
+    pub(super) live_duration_mins_input: Entity<InputState>,
+    pub(super) live_segment_mins_input: Entity<InputState>,
     /// 后台异步探测任务句柄（换文件时自动取消旧探测）
     probe_task: Option<Task<()>>,
     compat_task: Option<Task<()>>,
     keyframe_task: Option<Task<()>>,
+    transcode_probe_task: Option<Task<()>>,
     keyframe_cancel: Option<CancelToken>,
     _tasks_sub: Subscription,
 }
@@ -153,11 +176,83 @@ impl ToolboxView {
             })
         });
 
-        let jobs = tasks.read(cx).service().toolbox_jobs();
+        let target_size_mb_input = cx.new(|cx| {
+            let mut state = crate::i18n::input(window, cx, || "25");
+            state.set_value("25", window, cx);
+            state
+        });
+        let live_url_input = cx.new(|cx| {
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "直播流地址（https://…/live.m3u8）",
+                    "直播串流網址（https://…/live.m3u8）",
+                    "Live stream URL (https://…/live.m3u8)"
+                )
+            })
+        });
+        let live_title_input = cx.new(|cx| {
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "标题（留空自动识别）",
+                    "標題（留空自動識別）",
+                    "Title (optional)"
+                )
+            })
+        });
+        let live_delay_mins_input = cx.new(|cx| {
+            let mut state = crate::i18n::input(window, cx, || {
+                tr!(
+                    "延迟开始（分钟，0=立即）",
+                    "延遲開始（分鐘，0=立即）",
+                    "Start delay (min, 0=now)"
+                )
+            });
+            state.set_value("0", window, cx);
+            state
+        });
+        let live_duration_mins_input = cx.new(|cx| {
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "定时停止（分钟，可空）",
+                    "定時停止（分鐘，可空）",
+                    "Stop after (min, optional)"
+                )
+            })
+        });
+        let live_segment_mins_input = cx.new(|cx| {
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "定时分段（分钟，可空）",
+                    "定時分段（分鐘，可空）",
+                    "Split every (min, optional)"
+                )
+            })
+        });
+
+        let service_init = tasks.read(cx).service().clone();
+        let jobs = service_init.toolbox_jobs();
+        let transcode_jobs = service_init.transcode_list().unwrap_or_default();
+        let live_reservations = service_init.live_reservation_list().unwrap_or_default();
         let _tasks_sub = cx.subscribe(&tasks, |this: &mut Self, tasks, event: &TasksEvent, cx| {
-            if matches!(event, TasksEvent::ToolboxChanged) {
-                this.jobs = tasks.read(cx).service().toolbox_jobs();
-                cx.notify();
+            let svc = tasks.read(cx).service();
+            match event {
+                TasksEvent::ToolboxChanged => {
+                    this.jobs = svc.toolbox_jobs();
+                    cx.notify();
+                }
+                TasksEvent::TranscodeChanged => {
+                    if let Ok(list) = svc.transcode_list() {
+                        this.transcode_jobs = list;
+                    }
+                    cx.notify();
+                }
+                TasksEvent::LiveReservationChanged => {
+                    if let Ok(list) = svc.live_reservation_list() {
+                        this.live_reservations = list;
+                    }
+                    cx.notify();
+                }
+                _ => {}
             }
         });
 
@@ -193,15 +288,30 @@ impl ToolboxView {
             conflict: ConflictPolicy::AutoNumber,
             feedback: None,
             jobs,
+            transcode_env: None,
+            transcode_probing: false,
+            transcode_jobs,
+            transcode_preset: TranscodePresetChoice::CompatibleMp4,
+            target_size_mb_input,
+            target_size_codec: TargetVideoCodec::H264,
+            mp3_bitrate_kbps: 192,
+            live_reservations,
+            live_url_input,
+            live_title_input,
+            live_delay_mins_input,
+            live_duration_mins_input,
+            live_segment_mins_input,
             probe_task: None,
             compat_task: None,
             keyframe_task: None,
+            transcode_probe_task: None,
             keyframe_cancel: None,
             _tasks_sub,
         };
         if let Some(path) = initial_path {
             view.load_source(path, cx);
         }
+        view.refresh_transcode_env(cx);
         view
     }
 
@@ -437,6 +547,10 @@ impl ToolboxView {
     /// 后台刷新容器与轨道兼容性预检。
     pub(super) fn refresh_compatibility(&mut self, cx: &mut Context<Self>) {
         if self.mode == ToolboxMode::ExtractAudio
+            || matches!(
+                self.mode,
+                ToolboxMode::Transcode | ToolboxMode::LiveReservation
+            )
             || (self.mode == ToolboxMode::ClipConcat
                 && self.clip_submode == ClipConcatSubmode::Concat)
         {
@@ -636,6 +750,7 @@ impl ToolboxView {
                 ClipConcatSubmode::Clip => "clip",
                 ClipConcatSubmode::Concat => "concat",
             },
+            ToolboxMode::Transcode | ToolboxMode::LiveReservation => return None,
         };
         let ext = self.target_container.extension();
         let mut path = default_output_path(input, suffix, ext).ok()?;
@@ -828,6 +943,7 @@ impl ToolboxView {
                     })
                 }
             },
+            ToolboxMode::Transcode | ToolboxMode::LiveReservation => return,
         };
 
         let service = self.tasks.read(cx).service().clone();
@@ -870,9 +986,16 @@ impl ToolboxView {
     }
 
     pub(super) fn running_jobs_count(&self) -> usize {
-        self.jobs
+        let lossless = self
+            .jobs
             .iter()
             .filter(|j| j.status == ToolboxJobStatus::Running)
-            .count()
+            .count();
+        let transcode = self
+            .transcode_jobs
+            .iter()
+            .filter(|j| j.status.is_active())
+            .count();
+        lossless + transcode
     }
 }

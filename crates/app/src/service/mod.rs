@@ -42,6 +42,7 @@ mod settings;
 mod speed;
 mod subtitles;
 mod toolbox;
+mod transcode;
 mod web_task;
 /// 符号链接只在类 Unix 系统上建
 #[cfg(all(test, unix))]
@@ -505,6 +506,12 @@ pub enum Event {
     AfterQueueChanged { state: crate::AfterQueueState },
     /// 全部完成后睡眠/关机的可取消倒计时归零且复核安全门禁通过，由宿主界面执行系统安全原语
     AfterQueueTriggered { action: crate::AfterQueueAction },
+    /// 后台有损转码队列作业状态或进度发生变化
+    TranscodeChanged(Box<crate::TranscodeJob>),
+    /// 后台有损转码配置或组件状态发生变化
+    TranscodeConfigChanged(Box<crate::TranscodeConfig>),
+    /// 直播预约状态发生变化
+    LiveReservationChanged(Box<crate::LiveReservation>),
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -632,6 +639,17 @@ impl Outbox {
                 self.checksum_failures.fetch_add(1, Ordering::AcqRel);
                 wake = true;
             }
+            Event::TranscodeChanged(job) => match job.status {
+                crate::TranscodeJobStatus::Done | crate::TranscodeJobStatus::Cancelled => {
+                    wake = true;
+                }
+                crate::TranscodeJobStatus::Failed => {
+                    self.saw_failed_or_waiting.store(true, Ordering::Release);
+                    self.checksum_failures.fetch_add(1, Ordering::AcqRel);
+                    wake = true;
+                }
+                crate::TranscodeJobStatus::Queued | crate::TranscodeJobStatus::Running => {}
+            },
             _ => {}
         }
         record_event_log(&self.app_log, &event);
@@ -1099,6 +1117,12 @@ struct Shared {
     stream: crate::stream::StreamServer,
     /// 本地已完成文件离线无损工具箱作业管理器（不落盘、不占下载并发名额）
     toolbox: Arc<crate::toolbox::ToolboxManager>,
+    /// 应用数据根目录（用于按需安装、验签与回退官方转码组件）
+    data_dir: PathBuf,
+    /// 独立后台有损转码队列运行时（不占下载与直播并发名额）
+    transcode: Arc<transcode::TranscodeRuntime>,
+    /// 独立后台有损转码队列调度协程；关闭时取消
+    transcode_task: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 取公共 tracker 列表的任务（BT 会话建起时开始，取到为止）；关闭时取消
     public_fetch: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 定期持久化 BT DHT 状态（及首次随机端口）的后台任务；关闭时取消
@@ -1383,6 +1407,9 @@ impl Service {
                 .map(NonZeroU64::get),
         )?;
         let data_root = store.path().and_then(Path::parent).map(Path::to_path_buf);
+        let transcode_data_dir = data_root.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("solen-transcode-{}", std::process::id()))
+        });
         let image_cache_dir = data_root
             .as_deref()
             .map(|dir| dir.join("cache").join("images"));
@@ -1419,6 +1446,9 @@ impl Service {
             )),
             stream: crate::stream::StreamServer::new(),
             toolbox: Arc::new(crate::toolbox::ToolboxManager::new()),
+            data_dir: transcode_data_dir,
+            transcode: Arc::new(transcode::TranscodeRuntime::new()),
+            transcode_task: Mutex::new(None),
             public_fetch: Mutex::new(None),
             dht_save: Mutex::new(None),
             plugin_startup: Mutex::new(None),
@@ -1488,6 +1518,13 @@ impl Service {
             let weak_schedule = Arc::downgrade(&service.shared);
             *lock(&service.shared.schedule_task) = Some(AbortOnDropHandle::new(
                 service.runtime().spawn(run_scheduler(weak_schedule)),
+            ));
+            service.shared.recover_transcode_on_start();
+            let weak_transcode = Arc::downgrade(&service.shared);
+            *lock(&service.shared.transcode_task) = Some(AbortOnDropHandle::new(
+                service
+                    .runtime()
+                    .spawn(transcode::run_transcode_queue(weak_transcode)),
             ));
             service.shared.speed.notify();
             let shared = service.shared.clone();
@@ -1570,6 +1607,7 @@ impl Service {
         self.shared.cancel_all_batch_probers();
         self.shared.bulk_downloads.cancel_all();
         self.shared.toolbox.cancel_all_and_close();
+        self.shared.transcode.cancel_all();
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());
@@ -1577,6 +1615,7 @@ impl Service {
         drop(lock(&self.shared.plugin_startup).take());
         drop(lock(&self.shared.speed_task).take());
         drop(lock(&self.shared.schedule_task).take());
+        drop(lock(&self.shared.transcode_task).take());
         drop(lock(&self.shared.proxy_probe).take());
         let runtime = self.runtime.as_ref().expect("运行时只在释放时取走");
         runtime.block_on(self.shared.cancel_all_plugin_flows());
@@ -8978,7 +9017,8 @@ async fn run_scheduler(shared: Weak<Shared>) {
                     }
                 }
                 Ok(tasks) => {
-                    let active_post_processing = lock(&strong.checksums).len();
+                    let active_post_processing =
+                        lock(&strong.checksums).len() + strong.transcode_active_count();
                     let now = Instant::now();
                     let mut aq = lock(&strong.after_queue);
                     if aq.action != crate::AfterQueueAction::None {
@@ -9053,6 +9093,9 @@ async fn run_scheduler(shared: Weak<Shared>) {
                 strong.events.send(Event::AfterQueueTriggered { action });
             }
         }
+
+        // 4. 巡检直播预约（到点转探活、检测到开播自动建单开录、定时分段保存与到达结束时间优雅停录）
+        transcode::poll_live_reservations(&strong).await;
 
         let wake = strong.schedule_wake.clone();
         drop(strong);

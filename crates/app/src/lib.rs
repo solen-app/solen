@@ -22,6 +22,7 @@ pub mod image_proxy;
 pub mod intake;
 mod language;
 mod legacy;
+pub mod live_reservation;
 pub mod local_cookies;
 mod naming;
 mod netcheck;
@@ -45,6 +46,8 @@ mod stream_hls;
 mod task;
 pub mod toolbox;
 mod torrent;
+pub mod transcode;
+mod transcode_store;
 mod update;
 mod update_live;
 pub mod web;
@@ -100,6 +103,10 @@ pub use flv_live::{FlvLiveProgress, FlvLiveStage};
 pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
+pub use live_reservation::{
+    DEFAULT_LIVE_MAX_WAIT_MINUTES, DEFAULT_LIVE_POLL_INTERVAL_SECS, LiveReservation,
+    LiveReservationId, LiveReservationStatus, MAX_ACTIVE_LIVE_RESERVATIONS, NewLiveReservation,
+};
 pub use local_cookies::{LocalBrowserKind, LocalBrowserProfile, discover_local_browsers};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport, default_dht_bootstrap_nodes, fuzz_bencode};
@@ -164,6 +171,13 @@ pub use toolbox::{ToolboxJob, ToolboxJobId, ToolboxJobKind, ToolboxJobStatus};
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,
     TorrentPhase, TorrentProgress,
+};
+pub use transcode::{
+    ComponentState, DEFAULT_COMPONENT_MANIFEST_URL, DEFAULT_MIN_FREE_BYTES,
+    DEFAULT_TRANSCODE_CONCURRENT, EncoderChoice, FfmpegCapabilities, FfmpegSource, HwAccelKind,
+    MAX_TRANSCODE_CONCURRENT, NewTranscodeRequest, TargetVideoCodec, TranscodeConfig,
+    TranscodeEngineMode, TranscodeEnvReport, TranscodeError, TranscodeJob, TranscodeJobId,
+    TranscodeJobStatus, TranscodePreset,
 };
 pub use update::{
     INSTALLED_BEFORE_RESTART, MANAGED_BY_FILE, ManagedBy, OFFICIAL_GITHUB_LATEST, OFFICIAL_LIVE_WS,

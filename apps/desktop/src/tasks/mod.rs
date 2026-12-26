@@ -71,6 +71,10 @@ pub enum TasksEvent {
     BrowserChanged,
     /// 离线无损工具箱作业进度或终态发生了变化
     ToolboxChanged,
+    /// 后台有损转码队列或引擎配置发生了变化
+    TranscodeChanged,
+    /// 直播预约状态发生了变化
+    LiveReservationChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
     BrowserUi(crate::native_messaging::BrowserUiAction),
     /// 新建了预览态批次；若由单任务解析返回 `Entries` 转化而来，附带被替换的原占位 `TaskId`
@@ -712,6 +716,12 @@ impl Tasks {
             }
             Event::ToolboxChanged(_) => {
                 cx.emit(TasksEvent::ToolboxChanged);
+            }
+            Event::TranscodeChanged(_) | Event::TranscodeConfigChanged(_) => {
+                cx.emit(TasksEvent::TranscodeChanged);
+            }
+            Event::LiveReservationChanged(_) => {
+                cx.emit(TasksEvent::LiveReservationChanged);
             }
             Event::BrowserHandoffFailed { browser, reason } => {
                 let name = browser.display_name();

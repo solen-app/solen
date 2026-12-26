@@ -1,0 +1,563 @@
+//! `solen#66` 场景 J（独立后台有损硬件转码队列、组件缺失、磁盘不足、断电重启零流量重试）与直播预约端到端集成测试。
+
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use solen_app::toolbox::{ConflictPolicy, StreamKind};
+use solen_app::transcode::probe::discover_system_ffmpeg;
+use solen_app::{
+    AfterQueueAction, Event, LiveReservationStatus, NewLiveReservation, NewTranscodeRequest,
+    Service, Store, TargetVideoCodec, TorrentNetwork, TranscodeConfig, TranscodeEngineMode,
+    TranscodeJob, TranscodeJobId, TranscodeJobStatus, TranscodePreset,
+};
+use solen_toolbox::probe_media;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+fn test_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("app-transcode")
+        .join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn fixture_ts() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/media/ts_a/seg0.ts")
+        .canonicalize()
+        .expect("测试媒体样本存在")
+}
+
+fn open_service(store_path: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
+    Service::new(
+        Store::open(store_path).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        solen_app::PluginConfig::without_plugins(std::env::temp_dir().join("solen-no-plugins")),
+    )
+    .unwrap()
+}
+
+async fn wait_transcode_terminal(
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    handle: &solen_app::Handle,
+    id: TranscodeJobId,
+) -> TranscodeJob {
+    if let Ok(Some(job)) = handle.transcode_get(id)
+        && job.status.is_terminal()
+    {
+        return job;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("等待后台转码作业终态超时")
+            .expect("事件通道提前关闭");
+        if let Event::TranscodeChanged(job) = ev
+            && job.id == id
+            && job.status.is_terminal()
+        {
+            return *job;
+        }
+    }
+}
+
+/// 生成场景 J 要求的 12 秒 300 帧（25fps）双音轨（400 Hz 英文 + 800 Hz 中文）MKV 测试样本。
+fn generate_scenario_j_sample(ffmpeg: &Path, out_mkv: &Path) {
+    let status = std::process::Command::new(ffmpeg)
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=400:sample_rate=48000:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=800:sample_rate=48000:duration=12",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:a:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "25",
+            "-b:v",
+            "900k",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=zho",
+        ])
+        .arg(out_mkv)
+        .status()
+        .expect("生成场景 J 样本调用 ffmpeg 失败");
+    assert!(status.success(), "生成场景 J 12 秒双音轨样本失败");
+}
+
+#[test]
+fn scenario_j_real_media_transcode_presets_and_size_limit() {
+    let Some(ffmpeg) = discover_system_ffmpeg() else {
+        // 无本机 ffmpeg 的极简环境跳过外部编码实跑，由下方确定性测试覆盖队列/恢复/预算契约
+        return;
+    };
+
+    let dir = test_dir("scenario_j");
+    let sample_mkv = dir.join("dual_12s_300f.mkv");
+    generate_scenario_j_sample(&ffmpeg, &sample_mkv);
+    let source_sha_before = solen_toolbox::safety::sha256_file(&sample_mkv).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = open_service(&dir.join("tasks.sqlite"));
+    let handle = (*service).clone();
+
+    // 绑定本机 FFmpeg，降低最小磁盘余量阈值以适应容器/小盘环境
+    let cfg = TranscodeConfig {
+        engine_mode: TranscodeEngineMode::CustomPath,
+        custom_ffmpeg_path: Some(ffmpeg),
+        component_manifest_url: None,
+        max_concurrent: 1,
+        min_free_bytes: 16 * 1024 * 1024,
+        prefer_hw_accel: true,
+    };
+    handle.set_transcode_config(cfg).unwrap();
+
+    rt.block_on(async {
+        let env = handle.transcode_probe_env().await.unwrap().unwrap();
+        assert!(env.active_ffmpeg.is_some());
+
+        // 1. 兼容播放（MP4 H.264 + AAC）：保留双音轨、原件 SHA-256 严格不变
+        let j_compat = handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: sample_mkv.clone(),
+                preset: TranscodePreset::CompatibleMp4,
+                output_dir: Some(dir.clone()),
+                output_name: Some("compat_out.mp4".to_owned()),
+                conflict: ConflictPolicy::Fail,
+                prefer_hw_accel: Some(true),
+            })
+            .unwrap();
+        let done_compat = wait_transcode_terminal(&mut events, &handle, j_compat.id).await;
+        assert_eq!(
+            done_compat.status,
+            TranscodeJobStatus::Done,
+            "{done_compat:?}"
+        );
+        let compat_path = done_compat.final_path.as_ref().unwrap();
+        let compat_probe = probe_media(compat_path).unwrap();
+        assert_eq!(
+            compat_probe
+                .tracks
+                .iter()
+                .filter(|t| t.kind == StreamKind::Audio)
+                .count(),
+            2,
+            "兼容播放预设必须保留全部双音轨"
+        );
+
+        // 2. 限制目标文件大小（上限 650 KiB）：实际成品必须严格 <= 上限且保留双音轨
+        let limit_bytes = 650 * 1024;
+        let j_size = handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: sample_mkv.clone(),
+                preset: TranscodePreset::TargetSize {
+                    max_bytes: limit_bytes,
+                    codec: TargetVideoCodec::H264,
+                },
+                output_dir: Some(dir.clone()),
+                output_name: Some("sized_out.mp4".to_owned()),
+                conflict: ConflictPolicy::Fail,
+                prefer_hw_accel: Some(false),
+            })
+            .unwrap();
+        let done_size = wait_transcode_terminal(&mut events, &handle, j_size.id).await;
+        assert_eq!(done_size.status, TranscodeJobStatus::Done, "{done_size:?}");
+        let actual_size = done_size.output_bytes.unwrap();
+        assert!(
+            actual_size <= limit_bytes,
+            "限制大小输出 {actual_size} 不得超过声明上限 {limit_bytes}"
+        );
+        let sized_probe = probe_media(done_size.final_path.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            sized_probe
+                .tracks
+                .iter()
+                .filter(|t| t.kind == StreamKind::Audio)
+                .count(),
+            2
+        );
+
+        // 3. 限制目标文件大小物理不可行（150 KiB 压 12 秒双音轨）：严禁标为成功，必须报 target-size-impossible
+        let j_impossible = handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: sample_mkv.clone(),
+                preset: TranscodePreset::TargetSize {
+                    max_bytes: 150 * 1024,
+                    codec: TargetVideoCodec::H264,
+                },
+                output_dir: Some(dir.clone()),
+                output_name: Some("never.mp4".to_owned()),
+                conflict: ConflictPolicy::Fail,
+                prefer_hw_accel: Some(false),
+            })
+            .unwrap();
+        let failed_size = wait_transcode_terminal(&mut events, &handle, j_impossible.id).await;
+        assert_eq!(failed_size.status, TranscodeJobStatus::Failed);
+        assert_eq!(
+            failed_size.error_kind.as_deref(),
+            Some("target-size-impossible")
+        );
+        assert!(!dir.join("never.mp4").exists());
+
+        // 4. 节省空间（HEVC hvc1）与导出 MP3（192 kbps）
+        let j_hevc = handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: sample_mkv.clone(),
+                preset: TranscodePreset::CompactHevc,
+                output_dir: Some(dir.clone()),
+                output_name: Some("compact_hevc.mp4".to_owned()),
+                conflict: ConflictPolicy::Fail,
+                prefer_hw_accel: Some(true),
+            })
+            .unwrap();
+        let done_hevc = wait_transcode_terminal(&mut events, &handle, j_hevc.id).await;
+        assert_eq!(done_hevc.status, TranscodeJobStatus::Done, "{done_hevc:?}");
+        let hevc_probe = probe_media(done_hevc.final_path.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            hevc_probe
+                .tracks
+                .iter()
+                .filter(|t| t.kind == StreamKind::Audio)
+                .count(),
+            2
+        );
+
+        let j_mp3 = handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: sample_mkv.clone(),
+                preset: TranscodePreset::ExportMp3 {
+                    bitrate_kbps: 192,
+                    audio_stream_index: None,
+                },
+                output_dir: Some(dir.clone()),
+                output_name: Some("exported.mp3".to_owned()),
+                conflict: ConflictPolicy::Fail,
+                prefer_hw_accel: None,
+            })
+            .unwrap();
+        let done_mp3 = wait_transcode_terminal(&mut events, &handle, j_mp3.id).await;
+        assert_eq!(done_mp3.status, TranscodeJobStatus::Done, "{done_mp3:?}");
+        let mp3_probe = probe_media(done_mp3.final_path.as_ref().unwrap()).unwrap();
+        assert!(mp3_probe.tracks.iter().any(|t| t.kind == StreamKind::Audio));
+
+        // 5. 移除单条历史记录与清空已结束作业
+        assert!(handle.transcode_remove(j_mp3.id).unwrap());
+        assert!(handle.transcode_get(j_mp3.id).unwrap().is_none());
+        let cleared = handle.transcode_clear_finished().unwrap();
+        assert!(cleared >= 3);
+        assert!(handle.transcode_list().unwrap().is_empty());
+    });
+
+    // 原件 SHA-256 在四轮有损操作后严格分毫不差
+    let source_sha_after = solen_toolbox::safety::sha256_file(&sample_mkv).unwrap();
+    assert_eq!(source_sha_before, source_sha_after);
+    service.close().unwrap();
+}
+
+#[test]
+fn transcode_missing_component_disk_full_and_power_loss_retry() {
+    let dir = test_dir("faults_and_recovery");
+    let db_path = dir.join("tasks.sqlite");
+    let src = dir.join("sample.ts");
+    std::fs::copy(fixture_ts(), &src).unwrap();
+    let src_sha = solen_toolbox::safety::sha256_file(&src).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = open_service(&db_path);
+    let handle = (*service).clone();
+
+    rt.block_on(async {
+        // 1. 强制组件模式但未安装官方组件：返回明确 component-missing 且原件不受影响
+        handle
+            .set_transcode_config(TranscodeConfig {
+                engine_mode: TranscodeEngineMode::Component,
+                custom_ffmpeg_path: None,
+                component_manifest_url: None,
+                max_concurrent: 1,
+                min_free_bytes: 1024,
+                prefer_hw_accel: true,
+            })
+            .unwrap();
+        // 启用全部完成后关机动作：转码失败后应自动触发拦截取消关机
+        handle.set_after_queue_action(AfterQueueAction::Shutdown);
+
+        let j_missing = handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: src.clone(),
+                preset: TranscodePreset::CompatibleMp4,
+                output_dir: Some(dir.clone()),
+                output_name: None,
+                conflict: ConflictPolicy::AutoNumber,
+                prefer_hw_accel: None,
+            })
+            .unwrap();
+        let failed = wait_transcode_terminal(&mut events, &handle, j_missing.id).await;
+        assert_eq!(failed.status, TranscodeJobStatus::Failed);
+        assert_eq!(failed.error_kind.as_deref(), Some("component-missing"));
+
+        // 2. 若本机有 ffmpeg，进一步验证磁盘余量不足保护（min_free_bytes 超大）
+        if let Some(ffmpeg) = discover_system_ffmpeg() {
+            handle
+                .set_transcode_config(TranscodeConfig {
+                    engine_mode: TranscodeEngineMode::CustomPath,
+                    custom_ffmpeg_path: Some(ffmpeg),
+                    component_manifest_url: None,
+                    max_concurrent: 1,
+                    min_free_bytes: u64::MAX / 4,
+                    prefer_hw_accel: false,
+                })
+                .unwrap();
+            let retried = handle.transcode_retry(j_missing.id).unwrap();
+            assert_eq!(retried.status, TranscodeJobStatus::Queued);
+            let disk_fail = wait_transcode_terminal(&mut events, &handle, j_missing.id).await;
+            assert_eq!(disk_fail.status, TranscodeJobStatus::Failed);
+            assert_eq!(
+                disk_fail.error_kind.as_deref(),
+                Some("insufficient-disk-space")
+            );
+        }
+    });
+
+    service.close().unwrap();
+    drop(events);
+    drop(handle);
+    drop(service);
+
+    // 3. 模拟断电崩溃：直接将库中一条记录置为 running，再重启 Service 验证自动恢复为 failed 并可重试
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE transcode_job SET status = 'running', stage = 'encoding', error_kind = NULL, error = NULL",
+            [],
+        )
+        .unwrap();
+    }
+
+    let (reopened, mut events2) = open_service(&db_path);
+    let handle2 = (*reopened).clone();
+    let recovered = handle2.transcode_list().unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, TranscodeJobStatus::Failed);
+    assert_eq!(recovered[0].error_kind.as_deref(), Some("interrupted"));
+
+    // 若本机有 ffmpeg，放开磁盘预留后一键重试（零源下载流量）成功完成
+    if let Some(ffmpeg) = discover_system_ffmpeg() {
+        handle2
+            .set_transcode_config(TranscodeConfig {
+                engine_mode: TranscodeEngineMode::CustomPath,
+                custom_ffmpeg_path: Some(ffmpeg),
+                component_manifest_url: None,
+                max_concurrent: 1,
+                min_free_bytes: 16 * 1024 * 1024,
+                prefer_hw_accel: false,
+            })
+            .unwrap();
+        let retried = handle2.transcode_retry(recovered[0].id).unwrap();
+        assert_eq!(retried.status, TranscodeJobStatus::Queued);
+        let done = rt.block_on(wait_transcode_terminal(&mut events2, &handle2, retried.id));
+        assert_eq!(done.status, TranscodeJobStatus::Done, "{done:?}");
+    }
+
+    assert_eq!(solen_toolbox::safety::sha256_file(&src).unwrap(), src_sha);
+
+    // 4. 组件回退（未安装报错）与卸载幂等
+    assert!(
+        rt.block_on(handle2.transcode_rollback_component())
+            .unwrap()
+            .is_err()
+    );
+    rt.block_on(handle2.transcode_uninstall_component())
+        .unwrap()
+        .unwrap();
+    reopened.close().unwrap();
+}
+
+#[test]
+fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
+    let dir = test_dir("live_reservation");
+    let ts_bytes = Arc::new(std::fs::read(fixture_ts()).unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    let rt = Runtime::new().unwrap();
+    let addr = rt.block_on(async {
+        let hits_for_pl = Arc::clone(&hits);
+        let ts_for_seg = Arc::clone(&ts_bytes);
+        let app = Router::new()
+            .route(
+                "/live.m3u8",
+                get(move || {
+                    let count = hits_for_pl.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if count < 1 {
+                            (StatusCode::NOT_FOUND, "offline").into_response()
+                        } else {
+                            let seq = count - 1;
+                            let body = format!(
+                                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1.0,\n/seg.ts\n"
+                            );
+                            (StatusCode::OK, body).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/seg.ts",
+                get(move || {
+                    let data = Arc::clone(&ts_for_seg);
+                    async move { (StatusCode::OK, (*data).clone()) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let (service, mut events) = open_service(&dir.join("tasks.sqlite"));
+    let handle = (*service).clone();
+
+    let now = jiff::Timestamp::now().as_second();
+    // 1. 未来预约：保持 Waiting，取消与删除生效
+    let future = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "未来场次".to_owned(),
+            url: format!("http://{addr}/live.m3u8"),
+            headers: Vec::new(),
+            folder: Some(dir.clone()),
+            start_at: now + 3600,
+            end_at: Some(now + 7200),
+            segment_minutes: Some(30),
+            poll_interval_secs: 30,
+            max_wait_minutes: 60,
+        })
+        .unwrap();
+    assert_eq!(future.status, LiveReservationStatus::Waiting);
+    let cancelled = handle.live_reservation_cancel(future.id).unwrap().unwrap();
+    assert_eq!(cancelled.status, LiveReservationStatus::Cancelled);
+    assert!(handle.live_reservation_remove(future.id).unwrap());
+    assert!(handle.live_reservation_get(future.id).unwrap().is_none());
+
+    // 1b. 非法直播预约参数校验
+    assert!(
+        handle
+            .live_reservation_create(NewLiveReservation {
+                title: String::new(),
+                url: "ftp://example.com/live.m3u8".to_owned(),
+                headers: Vec::new(),
+                folder: Some(dir.clone()),
+                start_at: now,
+                end_at: None,
+                segment_minutes: None,
+                poll_interval_secs: 10,
+                max_wait_minutes: 10,
+            })
+            .is_err()
+    );
+    assert!(
+        handle
+            .live_reservation_create(NewLiveReservation {
+                title: String::new(),
+                url: format!("http://{addr}/live.m3u8"),
+                headers: Vec::new(),
+                folder: Some(dir.clone()),
+                start_at: now + 100,
+                end_at: Some(now + 50),
+                segment_minutes: None,
+                poll_interval_secs: 10,
+                max_wait_minutes: 10,
+            })
+            .is_err()
+    );
+
+    // 2. 立即预约（首次 404 → 下轮探测上线自动开录 → 到达 end_at 自动优雅停录收尾）
+    let active = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "实测开播场次".to_owned(),
+            url: format!("http://{addr}/live.m3u8"),
+            headers: Vec::new(),
+            folder: Some(dir.clone()),
+            start_at: now,
+            end_at: Some(now + 6),
+            segment_minutes: None,
+            poll_interval_secs: 1,
+            max_wait_minutes: 5,
+        })
+        .unwrap();
+    assert_eq!(active.status, LiveReservationStatus::Polling);
+
+    rt.block_on(async {
+        let mut saw_recording = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待直播预约自动开录与收尾超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(res) = ev
+                && res.id == active.id
+            {
+                if res.status == LiveReservationStatus::Recording {
+                    saw_recording = true;
+                    assert_eq!(res.recorded_task_ids.len(), 1);
+                }
+                if res.status == LiveReservationStatus::Done {
+                    assert!(saw_recording, "预约必须在收尾前进入过 Recording 状态");
+                    assert_eq!(res.recorded_task_ids.len(), 1);
+                    break;
+                }
+            }
+        }
+    });
+
+    service.close().unwrap();
+}
