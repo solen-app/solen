@@ -1243,3 +1243,145 @@ fn compute_already_downloaded_flags(
     }
     flags
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_video_workspace_rewrites_uris_rejects_unsafe_schemes_and_allocates_sidecars_trilingually()
+     {
+        assert!(is_image_subtitle_codec("stpp.ttml.im1i"));
+        assert!(is_image_subtitle_codec("STPP|im2i"));
+        assert!(!is_image_subtitle_codec("stpp.ttml.im1t"));
+        assert!(!is_image_subtitle_codec("wvtt"));
+
+        assert_eq!(
+            placeholder_duration_secs(
+                Some(Duration::from_secs(10)),
+                Some(crate::ClipRange {
+                    start: Duration::from_secs(30),
+                    end: None,
+                })
+            ),
+            44
+        );
+        assert_eq!(
+            placeholder_duration_secs(
+                Some(Duration::from_secs(10)),
+                Some(crate::ClipRange {
+                    start: Duration::from_secs(2),
+                    end: Some(Duration::from_secs(8)),
+                })
+            ),
+            16
+        );
+
+        let base = Url::parse("https://cdn.example/vod/master.m3u8").unwrap();
+        let rewritten = rewrite_hls_subtitle_media_line(
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s1\",NAME=\"English\",LANGUAGE=\"en\",URI=\"subs/en.m3u8\"",
+            &base,
+            Language::English,
+        )
+        .unwrap();
+        assert!(rewritten.contains("GROUP-ID=\"subs\""));
+        assert!(rewritten.contains("URI=\"https://cdn.example/vod/subs/en.m3u8\""));
+
+        for lang in [Language::Hans, Language::Hant, Language::English] {
+            let no_prefix = rewrite_hls_subtitle_media_line("INVALID", &base, lang).unwrap_err();
+            let no_uri = rewrite_hls_subtitle_media_line(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s1\",NAME=\"en\"",
+                &base,
+                lang,
+            )
+            .unwrap_err();
+            let bad_scheme = rewrite_hls_subtitle_media_line(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s1\",URI=\"file:///etc/passwd\"",
+                &base,
+                lang,
+            )
+            .unwrap_err();
+            if lang == Language::English {
+                for err in [no_prefix, no_uri, bad_scheme] {
+                    let Error::InvalidInput(msg) = err else {
+                        panic!("expected InvalidInput");
+                    };
+                    assert!(msg.is_ascii(), "English leaked CJK: {msg}");
+                }
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let origin_m3u8 = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-VERSION:3\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"orig\",NAME=\"zh\",LANGUAGE=\"zh\",URI=\"zh.m3u8\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=800000,SUBTITLES=\"orig\"\n",
+            "v.m3u8\n",
+        );
+        let built =
+            build_zero_video_hls_workspace(dir.path(), origin_m3u8, &base, &[0], 4, Language::Hans)
+                .unwrap();
+        let master_txt = std::fs::read_to_string(&built).unwrap();
+        assert!(master_txt.contains("URI=\"https://cdn.example/vod/zh.m3u8\""));
+        assert!(dir.path().join("p0.aac").is_file());
+
+        let out_of_range = build_zero_video_hls_workspace(
+            dir.path(),
+            origin_m3u8,
+            &base,
+            &[3],
+            4,
+            Language::English,
+        )
+        .unwrap_err();
+        let Error::InvalidInput(msg) = out_of_range else {
+            panic!("expected InvalidInput");
+        };
+        assert!(msg.is_ascii());
+
+        // 验证排他落盘不覆盖已有视频或已有 .srt
+        let out_dir = TempDir::new().unwrap();
+        let video_path = out_dir.path().join("movie.mp4");
+        std::fs::write(&video_path, b"video-bytes").unwrap();
+        let existing_srt = out_dir.path().join("movie.en.srt");
+        std::fs::write(&existing_srt, b"existing-srt").unwrap();
+        let gen_srt = dir.path().join("stub.en.srt");
+        std::fs::write(&gen_srt, b"1\n00:00:00,000 --> 00:00:01,000\nHi\n").unwrap();
+        let installed = install_sidecar_subtitles(
+            &video_path,
+            &[hs_m3u8_core::SubtitleFile {
+                path: gen_srt,
+                cues: 1,
+                discarded_cues: 0,
+            }],
+            Language::English,
+        )
+        .unwrap();
+        assert_eq!(installed, vec![out_dir.path().join("movie.en.2.srt")]);
+        assert_eq!(std::fs::read(&existing_srt).unwrap(), b"existing-srt");
+
+        let cookies = ScopedCookies {
+            host: "cdn.example".to_owned(),
+            secure: true,
+            header: "sid=abc".to_owned(),
+        };
+        assert!(
+            cookies
+                .cookies(&Url::parse("https://cdn.example/sub.vtt").unwrap())
+                .is_some()
+        );
+        assert!(
+            cookies
+                .cookies(&Url::parse("http://cdn.example/sub.vtt").unwrap())
+                .is_none(),
+            "HTTPS 任务不得向明文 HTTP 降级发送 Cookie"
+        );
+        assert!(
+            cookies
+                .cookies(&Url::parse("https://other.example/sub.vtt").unwrap())
+                .is_none(),
+            "不得跨主机泄露 Cookie"
+        );
+    }
+}

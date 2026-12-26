@@ -1267,3 +1267,79 @@ fn tokio_stream_from_rx(
         Some((item, rx))
     })
 }
+
+#[test]
+fn cmdk_probe_paste_video_recognizes_http_flv_live_and_previews_output() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let db = dir.path().join("tasks.sqlite");
+
+    let flv_bytes = Arc::new(build_decodable_flv_bytes(dir.path(), 0, true));
+    let flv_for_route = flv_bytes.clone();
+    let router = Router::new().route(
+        "/live/cmdk_room.flv",
+        get(move || {
+            let bytes = flv_for_route.clone();
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(bytes.as_ref().clone())).await;
+                });
+                let body = Body::from_stream(tokio_stream_from_rx(rx));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "video/x-flv")
+                    .body(body)
+                    .unwrap()
+            }
+        }),
+    );
+
+    let addr = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        addr
+    });
+
+    let (service, _events) = open_service(&db);
+    let url = format!("http://{addr}/live/cmdk_room.flv");
+    let probed = rt
+        .block_on(service.probe_paste_video(&url, None))
+        .unwrap()
+        .unwrap();
+    assert!(
+        service.tasks().unwrap().is_empty(),
+        "⌘K HTTP-FLV 探测在确认前必须零数据库写入"
+    );
+    let solen_app::PasteVideoProbe::Ready(preview) = probed else {
+        panic!("HTTP-FLV 实时直播流应返回 PasteVideoProbe::Ready");
+    };
+    assert!(
+        matches!(
+            preview.offer,
+            solen_app::Offer::Confirm(solen_app::Recognized::FlvLive(_))
+        ),
+        "应识别为 Recognized::FlvLive 而非普通静态文件: {:?}",
+        preview.offer
+    );
+    let out_preview = service
+        .preview_probed_output(
+            &preview,
+            &Answer::FlvLive {
+                container: FlvLiveContainer::Matroska,
+                max_duration_secs: Some(1800),
+                folder: out,
+            },
+            Some("cmdk_live_capture"),
+        )
+        .unwrap();
+    assert_eq!(out_preview.stem, "cmdk_live_capture");
+    assert_eq!(out_preview.suffix, ".mkv");
+
+    service.close().unwrap();
+}
