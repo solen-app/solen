@@ -217,8 +217,15 @@ impl Shell {
             }
             _ => false,
         });
-        let compact_actions =
-            (stage_width < 700. && acts.len() >= 4) || (wide_start_button && stage_width < 780.);
+        let has_wide_primary = acts.iter().any(|act| {
+            matches!(
+                act,
+                stage::Act::DuplicateAutoNumber(_) | stage::Act::ReplaceViaPlugin { .. }
+            )
+        });
+        let compact_actions = (stage_width < 700. && acts.len() >= 4)
+            || (wide_start_button && stage_width < 780.)
+            || (has_wide_primary && stage_width < 760. && acts.len() >= 4);
         let drop_start_detail = stage_width < 620.;
         for act in &mut acts {
             if let stage::Act::Start { ready, detail, .. } = act {
@@ -638,7 +645,7 @@ impl Shell {
         if diagnose && let Some(section) = self.diagnosis_section(row, cx) {
             content.push(section.into_any_element());
         }
-        if layout.single && !editing {
+        if (layout.single || compact_actions) && !editing {
             content.push(stage::record(row).into_any_element());
         }
         if let Some(gaps) = gaps {
@@ -758,12 +765,11 @@ impl Shell {
                     .child(
                         div()
                             .flex()
-                            .flex_none()
+                            .min_w_0()
+                            .max_w_full()
                             .items_center()
                             .gap(px(10.))
-                            .when(compact_actions, |bar| {
-                                bar.max_w_full().flex_wrap().justify_end()
-                            })
+                            .when(compact_actions, |bar| bar.flex_wrap().justify_end())
                             .children(foot_buttons),
                     ),
             );

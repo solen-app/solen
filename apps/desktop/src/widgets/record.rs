@@ -20,6 +20,7 @@ pub struct Line {
 /// 各行按给的顺序（新的在前）排下来。`id` 区分同一窗口里的几条时间线（「复制」要各自的 id）。
 pub fn record(id: &'static str, lines: impl IntoIterator<Item = Line>) -> Div {
     div()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(6.))

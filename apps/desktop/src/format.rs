@@ -320,6 +320,19 @@ pub fn path_keep_filename(file_path: &Path, home: Option<&Path>, max_dir_chars: 
     format!("{prefix}…{suffix}{sep}{file_name}")
 }
 
+/// 对过长的文件名或动态名称做中间省略，保留开头辨识字与尾部编号/扩展名。
+pub fn middle_ellipsis(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return text.to_owned();
+    }
+    let tail = (max_chars / 2).min(12);
+    let head = max_chars.saturating_sub(tail + 1);
+    let prefix: String = chars[..head].iter().collect();
+    let suffix: String = chars[chars.len().saturating_sub(tail)..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
 /// 插件安装的这一步在做什么，下载的带字节进度，如「下载依赖库 · 12 MB / 30 MB（40%）」；还没收到字节时为
 /// 「正在连接」。
 pub fn plugin_install(progress: &InstallProgress) -> String {
@@ -994,5 +1007,21 @@ mod tests {
             stream_kind(&parse("https://a.example/live/12345")),
             StreamKind::Generic
         );
+    }
+
+    #[test]
+    fn middle_ellipsis_preserves_head_and_suffix_for_long_names() {
+        assert_eq!(middle_ellipsis("short 2.mp4", 24), "short 2.mp4");
+        let long = "Syntax - Morphosyntax_ Crash Course Linguistics #3 2.mp4";
+        let shortened = middle_ellipsis(long, 24);
+        assert_eq!(shortened.chars().count(), 24);
+        assert!(shortened.starts_with("Syntax - Mo"));
+        assert!(shortened.ends_with("cs #3 2.mp4"));
+        assert!(shortened.contains('…'));
+
+        let cjk = "十分钟速成课语言学句法形态学第三集高清完整版 2.mp4";
+        let cjk_short = middle_ellipsis(cjk, 18);
+        assert_eq!(cjk_short.chars().count(), 18);
+        assert!(cjk_short.ends_with("2.mp4"));
     }
 }

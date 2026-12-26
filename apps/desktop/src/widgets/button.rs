@@ -2,6 +2,8 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Refineable as _, RenderOnce, SharedString, StatefulInteractiveElement as _,
@@ -41,6 +43,7 @@ pub struct Button {
     id: ElementId,
     label: SharedString,
     detail: Option<SharedString>,
+    tooltip: Option<SharedString>,
     kind: Kind,
     size: Size,
     fill: Option<Hsla>,
@@ -55,6 +58,7 @@ impl Button {
             id: id.into(),
             label: label.into(),
             detail: None,
+            tooltip: None,
             kind,
             size: Size::Regular,
             fill: None,
@@ -72,6 +76,12 @@ impl Button {
     /// 写在名字后面的小字：按下去的后果（「开始下载 · 1080p」后面的「约 810 MB」）。
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Button {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// 悬停提示：按钮文本被截断时用于展示完整内容。
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Button {
+        self.tooltip = Some(tooltip.into());
         self
     }
 
@@ -196,6 +206,19 @@ impl RenderOnce for Button {
         };
         button.style().refine(&self.style);
         button
+            .when_some(self.tooltip, |el, tip| {
+                el.tooltip(move |window, cx| {
+                    let tip = tip.clone();
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .max_w(px(460.))
+                            .text_size(px(12.))
+                            .text_color(theme::ink())
+                            .child(tip.clone())
+                    })
+                    .build(window, cx)
+                })
+            })
             .child(div().min_w_0().truncate().child(self.label))
             .children(self.detail.map(|detail| {
                 div()

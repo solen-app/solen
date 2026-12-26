@@ -171,6 +171,7 @@ impl Shell {
                 ready,
             } => Button::new("start", label.clone(), Kind::Primary)
                 .size(Size::Large)
+                .max_w(px(360.))
                 .when_some(detail.clone(), |button, detail| button.detail(detail))
                 .disabled(!ready),
             Act::SkipInstall => Button::new(
@@ -233,16 +234,20 @@ impl Shell {
             Act::DuplicateRename => {
                 Button::new("dup-rename", tr!("改名", "改名", "Rename"), Kind::Secondary)
             }
-            Act::DuplicateAutoNumber(suggested) => Button::new(
-                "dup-auto",
-                tr_format!(
-                    "另存为 {suggested}",
-                    "另存為 {suggested}",
-                    "Save as {suggested}"
-                ),
-                Kind::Primary,
-            )
-            .size(Size::Large),
+            Act::DuplicateAutoNumber(suggested) => {
+                let short = format::middle_ellipsis(suggested, 24);
+                let mut btn = Button::new(
+                    "dup-auto",
+                    tr_format!("另存为 {short}", "另存為 {short}", "Save as {short}"),
+                    Kind::Primary,
+                )
+                .size(Size::Large)
+                .max_w(px(300.));
+                if short != *suggested {
+                    btn = btn.tooltip(suggested.clone());
+                }
+                btn
+            }
             Act::ReplaceFromSourcePage { primary } => Button::new(
                 "replace-from-page",
                 tr!(
@@ -270,6 +275,7 @@ impl Shell {
                     Kind::Secondary
                 },
             )
+            .max_w(px(280.))
             .when(*primary, |button| button.size(Size::Large)),
             Act::ReplaceSubmitInput => {
                 let ready = !self.replace_submission(id, cx).trim().is_empty();
