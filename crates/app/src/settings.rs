@@ -422,14 +422,29 @@ fn canonical_primary_lang(subtag: &str) -> String {
     lower
 }
 
+/// 必选音轨/字幕语言标签解析错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TrackLanguageError {
+    #[error("语言标签不能为空")]
+    Empty,
+    #[error("语言标签过长：{0}")]
+    TooLong(String),
+    #[error("无效的语言标签：{0}")]
+    InvalidTag(String),
+    #[error("无效的主语言代码：{0}")]
+    InvalidPrimary(String),
+    #[error("必选语言最多设置 16 项（当前 {0} 项）")]
+    TooMany(usize),
+}
+
 /// 规范化单个轨道必选语言标签（BCP 47 / ISO 639），如 `zho` → `zh`、`zh_CN` → `zh-Hans`、`zh-TW` → `zh-Hant`。
-pub fn normalize_track_language_tag(raw: &str) -> Result<String, String> {
+pub fn normalize_track_language_tag(raw: &str) -> Result<String, TrackLanguageError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("语言标签不能为空".to_owned());
+        return Err(TrackLanguageError::Empty);
     }
     if trimmed.len() > 32 {
-        return Err(format!("语言标签过长：{trimmed}"));
+        return Err(TrackLanguageError::TooLong(trimmed.to_owned()));
     }
     let lower_whole = trimmed.to_ascii_lowercase();
     if lower_whole == "chs" {
@@ -443,14 +458,14 @@ pub fn normalize_track_language_tag(raw: &str) -> Result<String, String> {
         .iter()
         .any(|p| p.is_empty() || p.len() > 8 || !p.bytes().all(|b| b.is_ascii_alphanumeric()))
     {
-        return Err(format!("无效的语言标签：{trimmed}"));
+        return Err(TrackLanguageError::InvalidTag(trimmed.to_owned()));
     }
     let first = parts[0].to_ascii_lowercase();
     if first == "und"
         || !(2..=3).contains(&first.len())
         || !first.bytes().all(|b| b.is_ascii_alphabetic())
     {
-        return Err(format!("无效的主语言代码：{trimmed}"));
+        return Err(TrackLanguageError::InvalidPrimary(trimmed.to_owned()));
     }
     let primary = canonical_primary_lang(&first);
     if parts.len() == 1 {
@@ -490,7 +505,9 @@ pub fn normalize_track_language_tag(raw: &str) -> Result<String, String> {
 }
 
 /// 校验、规范化并保序去重必选轨道语言标签列表（最多 16 项）。
-pub fn normalize_track_languages<S: AsRef<str>>(tags: &[S]) -> Result<Vec<String>, String> {
+pub fn normalize_track_languages<S: AsRef<str>>(
+    tags: &[S],
+) -> Result<Vec<String>, TrackLanguageError> {
     let mut out = Vec::new();
     for raw in tags {
         let s = raw.as_ref().trim();
@@ -506,13 +523,13 @@ pub fn normalize_track_languages<S: AsRef<str>>(tags: &[S]) -> Result<Vec<String
         }
     }
     if out.len() > 16 {
-        return Err("必选语言最多设置 16 项".to_owned());
+        return Err(TrackLanguageError::TooMany(out.len()));
     }
     Ok(out)
 }
 
 /// 从逗号、分号、空格或换行分隔的输入文本解析必选轨道语言标签列表。
-pub fn parse_track_languages_text(text: &str) -> Result<Vec<String>, String> {
+pub fn parse_track_languages_text(text: &str) -> Result<Vec<String>, TrackLanguageError> {
     let parts: Vec<&str> = text
         .split(['\n', '\r', ',', '，', ';', '；', ' '])
         .map(str::trim)

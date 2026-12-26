@@ -423,7 +423,7 @@ impl SettingsView {
     fn apply_required_langs(
         &mut self,
         is_audio: bool,
-        parsed: Result<Vec<String>, String>,
+        parsed: Result<Vec<String>, solen_app::TrackLanguageError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -434,8 +434,8 @@ impl SettingsView {
         };
         let normalized = match parsed {
             Ok(list) => list,
-            Err(reason) => {
-                self.flow.error = Some((line, reason));
+            Err(problem) => {
+                self.flow.error = Some((line, crate::i18n::track_language_error(&problem)));
                 cx.notify();
                 return;
             }

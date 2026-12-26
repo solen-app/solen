@@ -43,12 +43,10 @@ pub(crate) use self::choose_quality::{
     format_missing_required_warning, hls_audio_groups, hls_variant_detail, outputs,
     subtitle_groups, web_choice_detail, web_containers, web_tier,
 };
-pub(crate) use self::live_options::{
-    flv_groups as live_flv_groups, hls_groups as live_hls_groups,
-};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::done::recording_review;
 pub use self::files::FileLine;
+pub(crate) use self::live_options::{flv_groups as live_flv_groups, hls_groups as live_hls_groups};
 pub use self::page::{Heading, heading};
 pub use self::picks::{FolderSource, Pick, Picks, has_excludable_junk, has_video_files};
 pub use self::record::record;

@@ -9107,4 +9107,41 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn migration_v41_adds_required_track_languages_with_v40_backup() {
+        let dir = scratch("v41");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..40] {
+                migration(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 40).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            backup_file_path(&path, 40).is_file(),
+            "升级至 v41 前应自动生成 v40 备份"
+        );
+        let tx = store.transaction().unwrap();
+        let initial = settings(&tx).unwrap();
+        assert!(initial.required_audio_languages.is_empty());
+        assert!(initial.required_subtitle_languages.is_empty());
+
+        let audio_langs = vec!["zh".to_owned(), "ja".to_owned()];
+        let sub_langs = vec!["zh-Hans".to_owned(), "en".to_owned()];
+        set_required_audio_languages(&tx, &audio_langs).unwrap();
+        set_required_subtitle_languages(&tx, &sub_langs).unwrap();
+        let loaded = settings(&tx).unwrap();
+        assert_eq!(loaded.required_audio_languages, audio_langs);
+        assert_eq!(loaded.required_subtitle_languages, sub_langs);
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

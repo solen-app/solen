@@ -215,6 +215,28 @@ impl Picks {
         }
     }
 
+    /// 当前选定的 HLS/DASH 变体关联了可选独立音轨组、但因必选音轨语言缺失导致尚未勾选任何音轨（须由用户手动点选确认，绝不静默替换为默认轨）。
+    pub fn requires_manual_audio_choice(&self, offer: &Offer) -> bool {
+        if !self.audios.is_empty() {
+            return false;
+        }
+        let probe = match offer {
+            Offer::Quality(p) | Offer::Confirm(Recognized::Hls(p)) => p,
+            _ => return false,
+        };
+        let Some(master) = &probe.master else {
+            return false;
+        };
+        let selected = master
+            .variants
+            .get(self.tier)
+            .unwrap_or(&master.selected.variant);
+        let Some(group) = selected.audio_group.as_ref() else {
+            return false;
+        };
+        master.audio.iter().any(|a| &a.group == group)
+    }
+
     /// 检查当前选择下是否存在预设必选音轨或字幕语言在源流中缺失。
     pub fn missing_required_languages(
         &self,
@@ -336,6 +358,7 @@ impl Picks {
                 {
                     self.paired_sound = streams[tier].paired_audio;
                 }
+                let was_waiting_manual_audio = self.requires_manual_audio_choice(offer);
                 self.tier = tier;
                 // 换了变体、音频组或字幕组跟着换了时同步归属
                 if let Offer::Quality(probe) = offer
@@ -348,7 +371,10 @@ impl Picks {
                             .get(idx)
                             .is_some_and(|a| Some(&a.group) == target_audio_group)
                     });
-                    if self.audios.is_empty() && target_audio_group.is_some() {
+                    if self.audios.is_empty()
+                        && target_audio_group.is_some()
+                        && !was_waiting_manual_audio
+                    {
                         self.audios = default_variant_audios(probe, tier);
                     }
                     let target_sub_group = master.variants[tier].subtitle_group.as_ref();
@@ -538,6 +564,14 @@ impl Picks {
         let folder = self.folder.clone();
         Ok(match offer {
             Offer::Quality(probe) => {
+                if self.requires_manual_audio_choice(offer) {
+                    return Err(tr!(
+                        "源流缺少预设必选音轨语言，请先手动选择至少一条音轨",
+                        "來源串流缺少預設必選音軌語言，請先手動選擇至少一條音軌",
+                        "Required audio language is missing; select at least one audio track"
+                    )
+                    .to_owned());
+                }
                 let clip = self.clip_validation(offer)?;
                 Answer::Hls {
                     preference: self.preference(probe).map_err(str::to_owned)?,
@@ -586,6 +620,14 @@ impl Picks {
                 folder,
             },
             Offer::Confirm(Recognized::Hls(probe)) => {
+                if self.requires_manual_audio_choice(offer) {
+                    return Err(tr!(
+                        "源流缺少预设必选音轨语言，请先手动选择至少一条音轨",
+                        "來源串流缺少預設必選音軌語言，請先手動選擇至少一條音軌",
+                        "Required audio language is missing; select at least one audio track"
+                    )
+                    .to_owned());
+                }
                 let clip = self.clip_validation(offer)?;
                 Answer::Hls {
                     preference: self.preference(probe).map_err(str::to_owned)?,
@@ -634,6 +676,31 @@ impl Picks {
                 )
             }
         })
+    }
+
+    /// 仅供只读输出文件名、扩展名与磁盘空间预览的回答：跳过必选音轨未选门禁与未完成的裁切时间框输入，避免将选轨待确认态误当作保存目录故障展开。
+    pub fn preview_answer(&self, offer: &Offer) -> Result<Answer, String> {
+        let folder = self.folder.clone();
+        match offer {
+            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) => Ok(Answer::Hls {
+                preference: self.preference(probe).map_err(str::to_owned)?,
+                output: self.output,
+                subtitles: if self.output == OutputKind::Hls {
+                    SubtitleDelivery::Embed
+                } else {
+                    self.subtitle_delivery
+                },
+                audio_only: self.audio_only,
+                clip: self.clip_validation(offer).ok().flatten(),
+                live_options: if probe.live {
+                    self.live_options
+                } else {
+                    LiveRecordOptions::default()
+                },
+                folder,
+            }),
+            _ => self.answer_checked(offer),
+        }
     }
 
     /// 兼容静态借用的回答入口（内部转发至 [`Self::answer_checked`]）。

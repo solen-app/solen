@@ -2517,7 +2517,18 @@ impl Shell {
             self.open_cmdk_palette(Some(q), window, cx);
         }
         if let Some(tid) = action.task_id {
+            if action.section.is_none() {
+                if self.overlay.is_some() {
+                    self.close_overlay(window, cx);
+                }
+                if self.section != WorkspaceSection::Download {
+                    self.switch_workspace_section(WorkspaceSection::Download, window, cx);
+                }
+            }
             self.reveal_task(tid, By::Click, window, cx);
+            if single_column(window) {
+                self.viewing = true;
+            }
             self.sync_stage_inputs(window, cx);
             self.sync_output(window, cx);
         }
@@ -2530,28 +2541,39 @@ impl Shell {
                     places.set_cmdk_vod_clip(c_open, c_start, c_end, window, cx);
                 });
             } else if let Some(id) = self.selected(cx) {
-                let cur_enabled = self.picks.get(&id).is_some_and(|p| p.clip_enabled);
+                let row_since = self.tasks.read(cx).row(id).map(|r| r.since);
+                let cur_enabled = self
+                    .picks
+                    .get(&id)
+                    .filter(|p| Some(p.since) == row_since)
+                    .is_some_and(|p| p.clip_enabled);
                 if let Some(flag) = action.clip_open
                     && cur_enabled != flag
                 {
                     self.pick(id, stage::Pick::ToggleClip, cx);
                 }
                 if action.clip_start.is_some() || action.clip_end.is_some() {
-                    if !self.picks.get(&id).is_some_and(|p| p.clip_enabled) {
-                        self.pick(id, stage::Pick::ToggleClip, cx);
-                    }
-                    let prev_start = self
-                        .picks
-                        .get(&id)
+                    let valid_pick = self.picks.get(&id).filter(|p| Some(p.since) == row_since);
+                    let prev_start = valid_pick
                         .map(|p| p.clip_start_text.clone())
                         .unwrap_or_default();
-                    let prev_end = self
-                        .picks
-                        .get(&id)
+                    let prev_end = valid_pick
                         .map(|p| p.clip_end_text.clone())
                         .unwrap_or_default();
                     let next_start = action.clip_start.unwrap_or(prev_start);
                     let next_end = action.clip_end.unwrap_or(prev_end);
+                    let has_non_empty =
+                        !next_start.trim().is_empty() || !next_end.trim().is_empty();
+                    if action.clip_open != Some(false)
+                        && has_non_empty
+                        && !self
+                            .picks
+                            .get(&id)
+                            .filter(|p| Some(p.since) == row_since)
+                            .is_some_and(|p| p.clip_enabled)
+                    {
+                        self.pick(id, stage::Pick::ToggleClip, cx);
+                    }
                     self.pick(
                         id,
                         stage::Pick::ClipTimes {

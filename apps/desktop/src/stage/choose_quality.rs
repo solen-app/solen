@@ -146,11 +146,7 @@ pub(crate) fn hls_audio_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
             } else if audio.default {
                 name = tr_format!("{name} · 默认", "{name} · 預設", "{name} · Default");
             }
-            let is_selected = if picks.audios.is_empty() {
-                audio.default && !audio.alternate
-            } else {
-                picks.audios.contains(&audio.index)
-            };
+            let is_selected = picks.audios.contains(&audio.index);
             Chip::new(name, is_selected, Pick::Audio(audio.index))
         })
         .collect();
@@ -256,7 +252,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
     let offer_ref = Offer::Quality(Box::new(probe.clone()));
     let missing_required = picks.missing_required_languages(&offer_ref, around.settings);
     let clip_check = picks.clip_validation(&offer_ref);
-    let clip_ready = clip_check.is_ok();
+    let clip_ready = clip_check.is_ok() && !picks.requires_manual_audio_choice(&offer_ref);
     let start_detail = match &clip_check {
         Ok(Some(range)) => {
             let s = format::clock_ms_compact(range.start_ms());

@@ -1382,6 +1382,29 @@ pub(super) struct ExplicitPostStart {
     suggested_filename: Option<String>,
 }
 
+/// `⌘K` 纯内存视频探测异步句柄：丢弃时触发协作取消令牌，使常驻多路复用插件子进程收到 `cancel` 控制帧并释放并发槽位。
+pub struct PasteProbeHandle {
+    cancel: CancellationToken,
+    join: tokio::task::JoinHandle<Result<PasteVideoProbe, Error>>,
+}
+
+impl Drop for PasteProbeHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl std::future::Future for PasteProbeHandle {
+    type Output = Result<Result<PasteVideoProbe, Error>, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.join).poll(cx)
+    }
+}
+
 /// 准备任务时带的附加信息。
 pub(super) struct AddMeta {
     pub expires_at: Option<std::time::SystemTime>,
@@ -1392,6 +1415,7 @@ pub(super) struct AddMeta {
     pub incognito: bool,
     /// 预绑定的 `(owner_plugin_id, account_id)`，编译期确保所有预绑定调用方显式指明真实源插件
     pub plugin_account: Option<(String, String)>,
+    pub expected_checksum: Option<String>,
     pub proxy: crate::TaskProxy,
     pub speed_limit: Option<std::num::NonZeroU64>,
     pub start_paused: bool,
@@ -1519,18 +1543,22 @@ impl super::Handle {
         output::preview(&draft, &base, torrent, &taken)
     }
 
-    /// 在 `⌘K` 粘贴浮层中对单条网址执行零写库纯内存探测（取消或关闭浮层释放句柄即中止在途请求，数据库零残留）。
+    /// 在 `⌘K` 粘贴浮层中对单条网址执行零写库纯内存探测（取消或关闭浮层释放句柄即触发协作取消，数据库零残留）。
     pub fn probe_paste_video(
         &self,
         raw_url: &str,
         preferred_plugin: Option<String>,
-    ) -> tokio_util::task::AbortOnDropHandle<Result<PasteVideoProbe, Error>> {
+    ) -> PasteProbeHandle {
         let shared = self.shared.clone();
         let raw_url = raw_url.trim().to_owned();
-        tokio_util::task::AbortOnDropHandle::new(
-            self.runtime()
-                .spawn(async move { shared.probe_paste_video(&raw_url, preferred_plugin).await }),
-        )
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let join = self.runtime().spawn(async move {
+            shared
+                .probe_paste_video(&raw_url, preferred_plugin, task_cancel)
+                .await
+        });
+        PasteProbeHandle { cancel, join }
     }
 
     /// 预览 `⌘K` 纯内存选轨结果的输出路径与重名状态（复用与主下载舞台一致的草稿规则，零写库）。
@@ -1607,6 +1635,7 @@ impl Shared {
                 speed_limit: options.speed_limit,
                 start_paused: options.start_paused,
                 plugin_account: None,
+                expected_checksum: None,
                 redownload_preset: None,
             },
         )
@@ -1634,6 +1663,7 @@ impl Shared {
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: None,
+                expected_checksum: None,
                 redownload_preset: None,
             },
         )
@@ -1665,6 +1695,7 @@ impl Shared {
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: None,
+                expected_checksum: None,
                 redownload_preset: None,
             },
             entry,
@@ -1705,6 +1736,7 @@ impl Shared {
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: None,
+                expected_checksum: None,
                 redownload_preset: None,
             },
         )
@@ -1916,6 +1948,7 @@ impl Shared {
             suggested_filename,
             incognito,
             plugin_account,
+            expected_checksum,
             redownload_preset,
             proxy,
             speed_limit,
@@ -2046,6 +2079,9 @@ impl Shared {
         }
         if incognito {
             store::mark_private(&tx, id)?;
+        }
+        if let Some(ref expected) = expected_checksum {
+            store::set_expected_checksum(&tx, id, Some(expected))?;
         }
         if start_paused {
             store::set_status(&tx, id, &Status::Paused)?;
@@ -5146,6 +5182,7 @@ impl Shared {
     ) -> Result<Draft, Error> {
         let folder = match &answer {
             Answer::Hls { folder, .. }
+            | Answer::FlvLive { folder, .. }
             | Answer::Web { folder, .. }
             | Answer::Paired { folder, .. }
             | Answer::Files { folder, .. }
@@ -5193,13 +5230,14 @@ impl Shared {
             web_saved_bytes: 0,
             recording: Default::default(),
             scheduled_at: None,
+            flv_segments: Vec::new(),
         };
         let origin = if preview.media_url != preview.url
             || !preview.headers.is_empty()
             || (!preview.title.is_empty()
                 && matches!(
                     preview.offer,
-                    Offer::Quality(_) | Offer::Confirm(Recognized::Hls(_))
+                    Offer::Quality(_) | Offer::Confirm(Recognized::Hls(_) | Recognized::FlvLive(_))
                 )) {
             Some(Origin {
                 url: preview.media_url.clone(),
@@ -5225,7 +5263,11 @@ impl Shared {
         self: &Arc<Self>,
         raw_url: &str,
         preferred_plugin: Option<String>,
+        cancel: CancellationToken,
     ) -> Result<PasteVideoProbe, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Core(CoreError::Cancelled));
+        }
         let settings = self.settings()?;
         let lang = settings.language.unwrap_or_else(crate::Language::system);
 
@@ -5250,8 +5292,10 @@ impl Shared {
             return Ok(PasteVideoProbe::NeedsStage);
         }
 
-        let cancel = CancellationToken::new();
         let (installed_drm, _) = self.check_installed_drm_or_claim(&url, &cancel).await;
+        if cancel.is_cancelled() {
+            return Err(Error::Core(CoreError::Cancelled));
+        }
         if installed_drm {
             return Err(Error::InvalidInput(
                 match lang {
@@ -5268,6 +5312,8 @@ impl Shared {
         let mut target_url = url.clone();
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut plugin_used: Option<String> = None;
+        let mut resolved_account_id: Option<String> = None;
+        let mut resolved_checksum: Option<String> = None;
 
         if let Some(pid) = preferred_plugin {
             if !self.plugin_claims_url_for_paste(&pid, &url, &cancel).await {
@@ -5364,6 +5410,11 @@ impl Shared {
                     headers = merge_redirect_headers(&url, &redir_url, &[], &redirect.headers);
                     target_url = redir_url;
                     plugin_used = Some(pid);
+                    resolved_account_id = account_id;
+                    resolved_checksum = redirect
+                        .expected_checksum
+                        .as_deref()
+                        .and_then(solen_plugin::protocol::normalize_expected_checksum);
                 }
                 Ok(PluginResolved::Entries(_))
                 | Err(PluginError::Login(_) | PluginError::AccountRequired { .. }) => {
@@ -5382,12 +5433,17 @@ impl Shared {
         source.preference = crate::preference::probe_preference(&settings);
         source.http.headers.clone_from(&headers);
         source.http.proxy = settings.proxy.clone();
-        let _permit = self
-            .prepare_permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Closed)?;
-        match self.engine.identify(&source).await {
+        let _permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Core(CoreError::Cancelled)),
+            acquired = self.prepare_permits.acquire() => acquired.map_err(|_| Error::Closed)?,
+        };
+        let identified = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Core(CoreError::Cancelled)),
+            res = self.engine.identify(&source) => res,
+        };
+        match identified {
             Ok(Resource::Playlist(probe)) => {
                 let title = pending_title(&url);
                 let offer = if probe.master.is_some() {
@@ -5403,12 +5459,50 @@ impl Shared {
                     thumbnail: None,
                     uploader: None,
                     plugin_id: plugin_used,
-                    account_id: None,
-                    expected_checksum: None,
+                    account_id: resolved_account_id,
+                    expected_checksum: resolved_checksum,
                     offer,
                 })))
             }
             Ok(Resource::File(info)) => {
+                if crate::flv_live::is_http_flv_live_file(&info) {
+                    match crate::flv_live::probe_http_flv(
+                        &target_url,
+                        &headers,
+                        &settings.proxy,
+                        info.file_name.clone(),
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(probed) => {
+                            let title = probed
+                                .title
+                                .as_deref()
+                                .map(naming::clean_title)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| pending_title(&url));
+                            return Ok(PasteVideoProbe::Ready(Box::new(PasteVideoPreview {
+                                url,
+                                media_url: target_url,
+                                headers,
+                                title,
+                                thumbnail: None,
+                                uploader: None,
+                                plugin_id: plugin_used,
+                                account_id: resolved_account_id,
+                                expected_checksum: resolved_checksum,
+                                offer: Offer::Confirm(Recognized::FlvLive(Box::new(probed))),
+                            })));
+                        }
+                        Err(_) if cancel.is_cancelled() => {
+                            return Err(Error::Core(CoreError::Cancelled));
+                        }
+                        Err(_) => {
+                            // 非有效 HTTP-FLV 实时流，回退常规文件链路
+                        }
+                    }
+                }
                 if maybe_torrent(&info) {
                     return Ok(PasteVideoProbe::NeedsStage);
                 }
@@ -5421,8 +5515,8 @@ impl Shared {
                     thumbnail: None,
                     uploader: None,
                     plugin_id: plugin_used,
-                    account_id: None,
-                    expected_checksum: None,
+                    account_id: resolved_account_id,
+                    expected_checksum: resolved_checksum,
                     offer: Offer::Confirm(Recognized::File(Box::new(info))),
                 })))
             }
@@ -5449,7 +5543,7 @@ impl Shared {
         };
         let folder = draft.folder.clone();
         let plugin_account = preview.plugin_id.clone().zip(preview.account_id.clone());
-        let expected_checksum = preview.expected_checksum.clone();
+        let expected_checksum = preview.expected_checksum;
         let source_page = (preview.media_url != preview.url).then(|| preview.url.clone());
         let intake = Intake {
             url: preview.url,
@@ -5457,30 +5551,26 @@ impl Shared {
             post_body: None,
             folder,
         };
-        let task = self
-            .add_starting(
-                intake,
-                created_at,
-                AddMeta {
-                    expires_at: None,
-                    auto_categorize: false,
-                    source_page,
-                    source_browser: None,
-                    suggested_filename: Some(preview.title),
-                    incognito: !preview.headers.is_empty(),
-                    proxy: Default::default(),
-                    speed_limit: None,
-                    start_paused: false,
-                    plugin_account,
-                    redownload_preset: None,
-                },
-                Entry::Settle(Box::new(draft)),
-            )
-            .await?;
-        if let Some(expected) = expected_checksum {
-            let _ = self.write(|tx| store::set_expected_checksum(tx, task.id, Some(&expected)));
-        }
-        Ok(task)
+        self.add_starting(
+            intake,
+            created_at,
+            AddMeta {
+                expires_at: None,
+                auto_categorize: false,
+                source_page,
+                source_browser: None,
+                suggested_filename: Some(preview.title),
+                incognito: false,
+                proxy: Default::default(),
+                speed_limit: None,
+                start_paused: false,
+                plugin_account,
+                expected_checksum,
+                redownload_preset: None,
+            },
+            Entry::Settle(Box::new(draft)),
+        )
+        .await
     }
 }
 

@@ -580,6 +580,7 @@ impl Shared {
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: inherited_account,
+                expected_checksum: None,
                 redownload_preset: Some(preset),
             },
         )
@@ -780,6 +781,7 @@ impl Shared {
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: inherited_account,
+                expected_checksum: None,
                 redownload_preset: Some(preset),
             },
         )

@@ -8,7 +8,9 @@ use super::choose::{self, Chip, Choosing, Group, GroupBody, Options};
 use super::choose_quality::{
     format_missing_required_warning, hls_audio_groups, outputs, subtitle_groups,
 };
-use super::{Act, Around, Big, DISCARD, Note, Pick, Picks, Readout, Scene, live_options, steps, tone};
+use super::{
+    Act, Around, Big, DISCARD, Note, Pick, Picks, Readout, Scene, live_options, steps, tone,
+};
 use crate::format;
 use crate::tasks::Row;
 
@@ -75,6 +77,9 @@ pub(super) fn scene(
             can_clip = !probe.live;
             let offer_ref = Offer::Confirm(Recognized::Hls(probe.clone()));
             missing_required = picks.missing_required_languages(&offer_ref, around.settings);
+            if picks.requires_manual_audio_choice(&offer_ref) {
+                ready = false;
+            }
             match picks.clip_validation(&offer_ref) {
                 Ok(Some(range)) => {
                     let s = format::clock_ms(range.start_ms());

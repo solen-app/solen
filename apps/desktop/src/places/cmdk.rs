@@ -151,6 +151,7 @@ impl CmdKVodPicker {
         matches!(self.output_result, Some(Ok(_)))
             && matches!(self.free_space, Some(Ok(_)))
             && self.picks.clip_validation(&self.preview.offer).is_ok()
+            && !self.picks.requires_manual_audio_choice(&self.preview.offer)
     }
 }
 

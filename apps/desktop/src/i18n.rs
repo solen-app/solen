@@ -538,6 +538,7 @@ pub fn error(err: &solen_app::Error) -> String {
             );
         }
         E::DhtBootstrap(problem) => return dht_bootstrap_error(problem),
+        E::TrackLanguage(problem) => return track_language_error(problem),
         E::Repository(problem) => {
             use solen_app::RepositoryError::*;
             return match problem {
@@ -989,6 +990,39 @@ pub fn dht_bootstrap_error(error: &solen_app::DhtBootstrapError) -> String {
             "DHT 引导节点端口应在 1 到 65535 之间：{entry}",
             "DHT 引導節點連接埠應在 1 到 65535 之間：{entry}",
             "DHT bootstrap node port must be between 1 and 65535: {entry}"
+        ),
+    }
+}
+
+/// 必选音轨/字幕语言标签格式错误的三语提示。
+pub fn track_language_error(error: &solen_app::TrackLanguageError) -> String {
+    use solen_app::TrackLanguageError as E;
+    match error {
+        E::Empty => tr!(
+            "语言标签不能为空",
+            "語言標籤不能為空",
+            "Language tag cannot be empty"
+        )
+        .to_owned(),
+        E::TooLong(tag) => tr_format!(
+            "语言标签过长：{tag}",
+            "語言標籤過長：{tag}",
+            "Language tag is too long: {tag}"
+        ),
+        E::InvalidTag(tag) => tr_format!(
+            "无效的语言标签：{tag}",
+            "無效的語言標籤：{tag}",
+            "Invalid language tag: {tag}"
+        ),
+        E::InvalidPrimary(tag) => tr_format!(
+            "无效的主语言代码：{tag}",
+            "無效的主語言代碼：{tag}",
+            "Invalid primary language code: {tag}"
+        ),
+        E::TooMany(count) => tr_format!(
+            "必选语言最多设置 16 项（当前 {count} 项）",
+            "必選語言最多設定 16 項（目前 {count} 項）",
+            "Up to 16 required languages are allowed (got {count})"
         ),
     }
 }

@@ -1558,7 +1558,12 @@ impl PlacesState {
         picker.check_task = None;
         picker.output_result = None;
         picker.free_space = None;
-        let answer = match picker.picks.answer_checked(&picker.preview.offer) {
+        let answer_res = if start_after_check {
+            picker.picks.answer_checked(&picker.preview.offer)
+        } else {
+            picker.picks.preview_answer(&picker.preview.offer)
+        };
+        let answer = match answer_res {
             Ok(a) => a,
             Err(reason) => {
                 picker.output_result = Some(Err(reason));
@@ -1646,13 +1651,14 @@ impl PlacesState {
                 .apply(crate::stage::Pick::ToggleClip, &picker.preview.offer);
         }
         if start.is_some() || end.is_some() {
-            if !picker.picks.clip_enabled {
+            let next_start = start.unwrap_or_else(|| picker.picks.clip_start_text.clone());
+            let next_end = end.unwrap_or_else(|| picker.picks.clip_end_text.clone());
+            let has_non_empty = !next_start.trim().is_empty() || !next_end.trim().is_empty();
+            if open != Some(false) && has_non_empty && !picker.picks.clip_enabled {
                 picker
                     .picks
                     .apply(crate::stage::Pick::ToggleClip, &picker.preview.offer);
             }
-            let next_start = start.unwrap_or_else(|| picker.picks.clip_start_text.clone());
-            let next_end = end.unwrap_or_else(|| picker.picks.clip_end_text.clone());
             picker
                 .clip_start_input
                 .update(cx, |st, cx| st.set_value(next_start.clone(), window, cx));

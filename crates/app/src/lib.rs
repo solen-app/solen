@@ -135,16 +135,17 @@ pub use service::{
     AddOptions, Answer, AppendSubtitles, AppendSubtitlesOutcome, AppendableSubtitleTrack,
     BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event,
     Events, GitHub, Handle, MediaStreamKind, MediaStreamOrigin, MediaWarning, MismatchItem, Offer,
-    OutputEntries, OutputPreview, PasteVideoPreview, PasteVideoProbe, PikPakLogin, PluginConfig,
-    Recognized, ReplaceInput, ReplaceOutcome, RequiredTracksCheck, Resolved, Service, Setting,
-    Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource,
-    UpdateDownload, WebProgress, can_append_subtitles, resolve_required_hls_tracks,
-    resolve_required_web_tracks, subtitle_format_label,
+    OutputEntries, OutputPreview, PasteProbeHandle, PasteVideoPreview, PasteVideoProbe,
+    PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, RequiredTracksCheck,
+    Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
+    UnconfirmedSource, UpdateDownload, WebProgress, can_append_subtitles,
+    resolve_required_hls_tracks, resolve_required_web_tracks, subtitle_format_label,
 };
 pub use settings::{
-    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme, UpdateMode,
-    normalize_dht_bootstrap_nodes, normalize_track_language_tag, normalize_track_languages,
-    parse_dht_bootstrap_text, parse_track_languages_text, track_language_matches,
+    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme,
+    TrackLanguageError, UpdateMode, normalize_dht_bootstrap_nodes, normalize_track_language_tag,
+    normalize_track_languages, parse_dht_bootstrap_text, parse_track_languages_text,
+    track_language_matches,
 };
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;

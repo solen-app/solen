@@ -523,10 +523,17 @@ impl Shared {
             &fetched.url,
             &req.subtitles,
             target_secs,
+            lang,
         )?;
 
-        let local_master_url = Url::from_file_path(&local_master)
-            .map_err(|()| Error::InvalidInput("无法构造本地占位清单地址".to_owned()))?;
+        let local_master_url = Url::from_file_path(&local_master).map_err(|()| {
+            Error::InvalidInput(tr_sub(
+                lang,
+                "无法构造本地占位清单地址",
+                "無法建立本機佔位清單位址",
+                "Failed to build local placeholder manifest URL",
+            ))
+        })?;
         // 解析本地占位清单并以显式 `Renditions::These` 点名全部所选字幕，确保不支持格式明确报错而非静默跳过
         let local_probe_source = Source::new(local_master_url.clone());
         let Some(local_master_info) = self
@@ -534,12 +541,20 @@ impl Shared {
             .list_tracks_local(&local_probe_source, None)
             .await?
         else {
-            return Err(Error::InvalidInput("本地占位清单格式无效".to_owned()));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "本地占位清单格式无效",
+                "本機佔位清單格式無效",
+                "Local placeholder manifest is invalid",
+            )));
         };
         if local_master_info.subtitles.len() != selected_subs.len() {
-            return Err(Error::InvalidInput(
-                "本地占位清单中的字幕轨数量与所选不一致".to_owned(),
-            ));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "本地占位清单中的字幕轨数量与所选不一致",
+                "本機佔位清單中的字幕軌數量與所選不一致",
+                "Placeholder manifest subtitle track count does not match selection",
+            )));
         }
         let explicit_subs = Renditions::These(
             local_master_info
@@ -615,13 +630,25 @@ impl Shared {
         }
 
         // 5. 原子排他落盘外挂 .srt 至成品同目录，绝不覆盖原视频或任何已有文件
-        let final_files = install_sidecar_subtitles(&primary_video, &output.subtitle_files)?;
+        let final_files = install_sidecar_subtitles(&primary_video, &output.subtitle_files, lang)?;
         let total_cues: usize = output.subtitle_files.iter().map(|f| f.cues).sum();
         let total_discarded: u64 = output.subtitle_files.iter().map(|f| f.discarded_cues).sum();
 
-        // 6. 原子更新任务 MediaSummary 并广播 Event::Changed；写库失败时回滚清理本次新落盘文件
+        // 6. 原子更新任务 MediaSummary 并于 store 锁内广播 Event::Changed；写库失败时回滚清理本次新落盘文件
         let updated = {
             let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                for path in &final_files {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(Error::Closed);
+            }
+            if lock(&self.discarding).contains(&id) {
+                for path in &final_files {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(Error::Discarding(id));
+            }
             let write_res = self.write_in(&mut store, |tx| {
                 let current = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
                 if current.status != Status::Done {
@@ -664,7 +691,12 @@ impl Shared {
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             });
             match write_res {
-                Ok(task) => task,
+                Ok(task) => {
+                    self.events.send(Event::Changed {
+                        task: Box::new(task.clone()),
+                    });
+                    task
+                }
                 Err(error) => {
                     for path in &final_files {
                         let _ = std::fs::remove_file(path);
@@ -673,9 +705,6 @@ impl Shared {
                 }
             }
         };
-        self.events.send(Event::Changed {
-            task: Box::new(updated.clone()),
-        });
 
         Ok(AppendSubtitlesOutcome {
             subtitle_files: final_files,
@@ -812,6 +841,7 @@ fn build_zero_video_hls_workspace(
     base_url: &Url,
     selected_indices: &[usize],
     duration_secs: u64,
+    lang: Language,
 ) -> Result<PathBuf, Error> {
     let mut sub_lines: Vec<String> = Vec::new();
     for raw_line in origin_m3u8.lines() {
@@ -826,9 +856,14 @@ fn build_zero_video_hls_workspace(
     let mut chosen_media_lines = Vec::with_capacity(selected_indices.len());
     for &idx in selected_indices {
         let raw = sub_lines.get(idx).ok_or_else(|| {
-            Error::InvalidInput("无法在来源主播放列表中定位所选字幕声明".to_owned())
+            Error::InvalidInput(tr_sub(
+                lang,
+                "无法在来源主播放列表中定位所选字幕声明",
+                "無法在來源主播放清單中定位所選字幕宣告",
+                "Could not locate the selected subtitle rendition in the master playlist",
+            ))
         })?;
-        let rewritten = rewrite_hls_subtitle_media_line(raw, base_url)?;
+        let rewritten = rewrite_hls_subtitle_media_line(raw, base_url, lang)?;
         chosen_media_lines.push(rewritten);
     }
 
@@ -873,24 +908,48 @@ fn build_zero_video_hls_workspace(
     Ok(master_path)
 }
 
-fn rewrite_hls_subtitle_media_line(raw_line: &str, base_url: &Url) -> Result<String, Error> {
-    let attrs = raw_line
-        .strip_prefix("#EXT-X-MEDIA:")
-        .ok_or_else(|| Error::InvalidInput("字幕声明格式无效".to_owned()))?;
+fn rewrite_hls_subtitle_media_line(
+    raw_line: &str,
+    base_url: &Url,
+    lang: Language,
+) -> Result<String, Error> {
+    let attrs = raw_line.strip_prefix("#EXT-X-MEDIA:").ok_or_else(|| {
+        Error::InvalidInput(tr_sub(
+            lang,
+            "字幕声明格式无效",
+            "字幕宣告格式無效",
+            "Invalid HLS subtitle rendition declaration",
+        ))
+    })?;
     let pairs = parse_hls_attrs(attrs);
     let uri_raw = pairs
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("URI"))
         .map(|(_, v)| v.trim_matches('"'))
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| Error::InvalidInput("所选字幕缺少 URI".to_owned()))?;
-    let resolved = base_url
-        .join(uri_raw)
-        .map_err(|_| Error::InvalidInput("所选字幕 URI 无法解析".to_owned()))?;
+        .ok_or_else(|| {
+            Error::InvalidInput(tr_sub(
+                lang,
+                "所选字幕缺少 URI",
+                "所選字幕缺少 URI",
+                "Selected subtitle rendition has no URI",
+            ))
+        })?;
+    let resolved = base_url.join(uri_raw).map_err(|_| {
+        Error::InvalidInput(tr_sub(
+            lang,
+            "所选字幕 URI 无法解析",
+            "所選字幕 URI 無法解析",
+            "Selected subtitle URI could not be resolved",
+        ))
+    })?;
     if !matches!(resolved.scheme(), "http" | "https") {
-        return Err(Error::InvalidInput(
-            "所选字幕 URI 仅允许 HTTP 或 HTTPS 协议".to_owned(),
-        ));
+        return Err(Error::InvalidInput(tr_sub(
+            lang,
+            "所选字幕 URI 仅允许 HTTP 或 HTTPS 协议",
+            "所選字幕 URI 僅允許 HTTP 或 HTTPS 協定",
+            "Selected subtitle URI must use HTTP or HTTPS",
+        )));
     }
 
     let mut out_parts = Vec::with_capacity(pairs.len());
@@ -956,14 +1015,27 @@ fn parse_hls_attrs(attrs: &str) -> Vec<(&str, &str)> {
 fn install_sidecar_subtitles(
     video_path: &Path,
     generated: &[hs_m3u8_core::SubtitleFile],
+    lang: Language,
 ) -> Result<Vec<PathBuf>, Error> {
-    let dir = video_path
-        .parent()
-        .ok_or_else(|| Error::InvalidInput("已完成视频路径缺少父目录".to_owned()))?;
+    let dir = video_path.parent().ok_or_else(|| {
+        Error::InvalidInput(tr_sub(
+            lang,
+            "已完成视频路径缺少父目录",
+            "已完成影片路徑缺少上層目錄",
+            "Completed video path has no parent directory",
+        ))
+    })?;
     let video_stem = video_path
         .file_stem()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| Error::InvalidInput("已完成视频文件名无效".to_owned()))?;
+        .ok_or_else(|| {
+            Error::InvalidInput(tr_sub(
+                lang,
+                "已完成视频文件名无效",
+                "已完成影片檔案名稱無效",
+                "Completed video file name is invalid",
+            ))
+        })?;
 
     let mut installed = Vec::with_capacity(generated.len());
     let mut used_names: HashMap<String, usize> = HashMap::new();
@@ -973,7 +1045,14 @@ fn install_sidecar_subtitles(
             .path
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| Error::InvalidInput("生成的字幕文件名无效".to_owned()))?;
+            .ok_or_else(|| {
+                Error::InvalidInput(tr_sub(
+                    lang,
+                    "生成的字幕文件名无效",
+                    "產生的字幕檔案名稱無效",
+                    "Generated subtitle file name is invalid",
+                ))
+            })?;
         // stub.<lang>[.forced].srt -> 替换为 <video_stem>.<lang>[.forced].srt
         let suffix = src_name.strip_prefix("stub").unwrap_or(".und.srt");
         let base_target = format!("{video_stem}{suffix}");
@@ -987,7 +1066,7 @@ fn install_sidecar_subtitles(
         let mut persisted: Option<PathBuf> = None;
         let mut last_err: Option<(PathBuf, std::io::Error)> = None;
         for _attempt in 0..32 {
-            let target_path = pick_free_subtitle_path(dir, &base_target, &mut used_names)?;
+            let target_path = pick_free_subtitle_path(dir, &base_target, &mut used_names, lang)?;
             let mut tmp = match tempfile::Builder::new()
                 .prefix(".solen-sub-")
                 .suffix(".tmp")
@@ -1032,9 +1111,12 @@ fn install_sidecar_subtitles(
                     cause,
                 });
             }
-            return Err(Error::InvalidInput(
-                "无法为外挂字幕排他分配空闲文件名".to_owned(),
-            ));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "无法为外挂字幕排他分配空闲文件名",
+                "無法為外掛字幕獨佔分配空閒檔案名稱",
+                "Could not allocate an unused file name for sidecar subtitle",
+            )));
         };
         installed.push(target_path);
     }
@@ -1045,6 +1127,7 @@ fn pick_free_subtitle_path(
     dir: &Path,
     base_name: &str,
     used_names: &mut HashMap<String, usize>,
+    lang: Language,
 ) -> Result<PathBuf, Error> {
     let (stem, ext) = base_name
         .rsplit_once('.')
@@ -1065,9 +1148,12 @@ fn pick_free_subtitle_path(
             return Ok(path);
         }
     }
-    Err(Error::InvalidInput(
-        "无法为外挂字幕分配空闲文件名".to_owned(),
-    ))
+    Err(Error::InvalidInput(tr_sub(
+        lang,
+        "无法为外挂字幕分配空闲文件名",
+        "無法為外掛字幕分配空閒檔案名稱",
+        "Could not find a free file name for sidecar subtitle",
+    )))
 }
 
 fn subtitle_lang_bucket(lang: Option<&str>) -> String {

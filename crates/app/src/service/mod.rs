@@ -52,9 +52,9 @@ pub use cloud::{CloudPhase, CloudProgress};
 pub use output::{OutputEntries, OutputPreview};
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
-    Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, PasteVideoPreview,
-    PasteVideoProbe, Recognized, RequiredTracksCheck, Stage, Step, StreamOption, StreamSource,
-    resolve_required_hls_tracks, resolve_required_web_tracks,
+    Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, PasteProbeHandle,
+    PasteVideoPreview, PasteVideoProbe, Recognized, RequiredTracksCheck, Stage, Step, StreamOption,
+    StreamSource, resolve_required_hls_tracks, resolve_required_web_tracks,
 };
 pub use replace::{MismatchItem, ReplaceInput, ReplaceOutcome, UnconfirmedSource};
 pub use resolve::Resolved;
@@ -8374,6 +8374,9 @@ impl Shared {
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
             }
+            if lock(&self.discarding).contains(&id) {
+                return Ok(None);
+            }
             let task = self.task_in(&mut store, id)?;
             if task.status != Status::Done {
                 return Ok(None);
@@ -8415,7 +8418,10 @@ impl Shared {
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
             }
-            self.write_in(&mut store, |tx| {
+            if lock(&self.discarding).contains(&id) {
+                return Ok(None);
+            }
+            let written = self.write_in(&mut store, |tx| {
                 let Some(current) = store::get(tx, id)? else {
                     return Ok(None);
                 };
@@ -8430,13 +8436,14 @@ impl Shared {
                 }
                 store::set_result(tx, id, &finished)?;
                 store::get(tx, id)
-            })?
+            })?;
+            if let Some(ref task) = written {
+                self.events.send(Event::Changed {
+                    task: Box::new(task.clone()),
+                });
+            }
+            written
         };
-        if let Some(ref task) = updated {
-            self.events.send(Event::Changed {
-                task: Box::new(task.clone()),
-            });
-        }
         Ok(updated)
     }
 
@@ -9821,9 +9828,7 @@ pub(crate) fn probe_playable_file_finished(path: &Path, bytes: u64) -> Finished 
         audio_tracks,
         subtitle,
         subtitle_tracks,
-        clip: None,
-        unpreserved: Vec::new(),
-        sidecar_files: Vec::new(),
+        ..Default::default()
     };
     Finished {
         duration,

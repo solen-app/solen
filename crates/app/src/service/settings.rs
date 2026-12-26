@@ -83,7 +83,7 @@ impl Setting {
             }
             Setting::Schedule(schedule) => schedule.check(),
             Setting::RequiredAudioLanguages(langs) | Setting::RequiredSubtitleLanguages(langs) => {
-                crate::settings::normalize_track_languages(langs).map_err(Error::InvalidInput)?;
+                crate::settings::normalize_track_languages(langs)?;
                 Ok(())
             }
             _ => Ok(()),
@@ -126,13 +126,11 @@ impl Setting {
             Setting::Schedule(schedule) => store::set_schedule(tx, schedule),
             Setting::StreamPlayer(mode) => store::set_stream_player(tx, *mode),
             Setting::RequiredAudioLanguages(langs) => {
-                let normalized = crate::settings::normalize_track_languages(langs)
-                    .map_err(Error::InvalidInput)?;
+                let normalized = crate::settings::normalize_track_languages(langs)?;
                 store::set_required_audio_languages(tx, &normalized)
             }
             Setting::RequiredSubtitleLanguages(langs) => {
-                let normalized = crate::settings::normalize_track_languages(langs)
-                    .map_err(Error::InvalidInput)?;
+                let normalized = crate::settings::normalize_track_languages(langs)?;
                 store::set_required_subtitle_languages(tx, &normalized)
             }
         }

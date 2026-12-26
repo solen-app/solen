@@ -270,7 +270,7 @@ pub fn build_standalone_vod_spec(
 
             let missing_required = picks.missing_required_languages(offer, settings);
             let clip_check = picks.clip_validation(offer);
-            let ready = clip_check.is_ok();
+            let ready = clip_check.is_ok() && !picks.requires_manual_audio_choice(offer);
             let chosen_label = if picks.audio_only {
                 tr!("仅音频", "僅音訊", "Audio only").to_owned()
             } else {
@@ -339,7 +339,7 @@ pub fn build_standalone_vod_spec(
             ));
             let missing_required = picks.missing_required_languages(offer, settings);
             let clip_check = picks.clip_validation(offer);
-            let ready = clip_check.is_ok();
+            let ready = clip_check.is_ok() && !picks.requires_manual_audio_choice(offer);
             let primary_detail = match &clip_check {
                 Ok(Some(range)) => {
                     let s = format::clock_ms_compact(range.start_ms());
@@ -1505,7 +1505,23 @@ mod tests {
 
         let spec = build_standalone_vod_spec(&offer, &picks, Some(&settings));
         assert!(spec.choosing.can_clip);
-        assert!(spec.ready);
+        assert!(
+            !spec.ready,
+            "必选音轨缺失且尚未手动勾选任何音轨时，主按钮必须禁用以防静默替换"
+        );
+        assert!(picks.answer_checked(&offer).is_err());
+        assert!(
+            picks.preview_answer(&offer).is_ok(),
+            "只读输出预览在必选音轨待确认态下仍应正常计算默认文件名与后缀，不误触保存区错误展开"
+        );
+        if let crate::stage::GroupBody::Chips(ref audio_chips) = spec.choosing.groups[0].body {
+            assert!(
+                audio_chips.iter().all(|c| !c.selected),
+                "空选待确认态下不得伪造默认音轨芯片高亮"
+            );
+        } else {
+            panic!("expected audio chips");
+        }
         let missing = spec.choosing.missing_required.expect("ja audio missing");
         assert_eq!(missing.missing_audio_languages, vec!["ja".to_owned()]);
         if let Options::Tiers { items, .. } = &spec.choosing.options {
@@ -1517,6 +1533,20 @@ mod tests {
         } else {
             panic!("expected tier items");
         }
+
+        // 切换画质档位仍保持必选音轨缺失待手动确认，不静默回填默认音轨
+        picks.apply(Pick::Tier(1), &offer);
+        assert!(picks.audios.is_empty());
+        assert!(
+            !build_standalone_vod_spec(&offer, &picks, Some(&settings)).ready,
+            "切档后仍须等待用户显式勾选替代音轨"
+        );
+
+        // 用户手动点选替代音轨后立即可提交
+        picks.apply(Pick::Audio(0), &offer);
+        assert_eq!(picks.audios, vec![0]);
+        assert!(build_standalone_vod_spec(&offer, &picks, Some(&settings)).ready);
+        assert!(picks.answer_checked(&offer).is_ok());
     }
 
     #[test]

@@ -875,6 +875,7 @@ mod tests {
                 language: Some("ja".into()),
             }],
             sidecar_files: vec!["/m/talk.en.srt".into()],
+            ..Default::default()
         };
         done.task.result = Some(Finished {
             duration: Some(Duration::from_secs(5)),

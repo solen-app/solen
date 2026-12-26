@@ -42,7 +42,17 @@ impl Failure {
     /// 按生效界面语言渲染任务失败摘要，消除底层硬编码简体中文透传。
     pub fn text(&self, lang: crate::Language) -> String {
         if let Some(detail) = &self.detail {
-            return crate::redact::redact_text(&detail.text(lang));
+            let rendered = crate::redact::redact_text(&detail.text(lang));
+            if !rendered.trim().is_empty()
+                && !(lang == crate::Language::English
+                    && rendered.chars().any(|c| {
+                        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+                    }))
+            {
+                return rendered;
+            }
+            return self.kind.fallback_text(lang).to_owned();
         }
         if lang == crate::Language::Hans {
             return self.message.clone();
@@ -1194,5 +1204,17 @@ mod tests {
                 "插件错误英文不得混入中文: {en_plugin}"
             );
         }
+
+        let raw_cjk = Failure::with_detail(
+            FailureKind::Other,
+            FailureDetail::Raw {
+                text: "底层钩子抛出的中文错误".to_owned(),
+            },
+        );
+        let en_raw = raw_cjk.text(crate::Language::English);
+        assert!(
+            en_raw.is_ascii() && !en_raw.is_empty(),
+            "FailureDetail::Raw 含中文时英文渲染必须回退兜底句: {en_raw}"
+        );
     }
 }

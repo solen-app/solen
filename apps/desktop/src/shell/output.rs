@@ -212,7 +212,12 @@ impl Shell {
         if draft.picks.cloud {
             return;
         }
-        let answer = match draft.picks.answer(offer) {
+        let answer_res = if start {
+            draft.picks.answer_checked(offer)
+        } else {
+            draft.picks.preview_answer(offer)
+        };
+        let answer = match answer_res {
             Ok(a) => a,
             Err(reason) => {
                 draft.result = Some(Err(reason));

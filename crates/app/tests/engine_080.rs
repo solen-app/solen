@@ -1160,7 +1160,49 @@ fn vod_stage_63_cmdk_probe_clip_zero_traffic_subtitles_and_file_media_symmetry()
         .block_on(service.probe_paste_video(direct_url.as_str(), None))
         .unwrap()
         .unwrap();
-    assert!(matches!(direct_probe, solen_app::PasteVideoProbe::Ready(_)));
+    let solen_app::PasteVideoProbe::Ready(mut preview) = direct_probe else {
+        panic!("直链视频应返回 PasteVideoProbe::Ready");
+    };
+    preview.headers = vec![(
+        "Authorization".to_owned(),
+        "Bearer persist_across_restart".to_owned(),
+    )];
+    let expected_sha = {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::digest(mp4_bytes.as_slice());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
+    };
+    preview.expected_checksum = Some(expected_sha.clone());
+    let probed_direct_task = rt
+        .block_on(service.enqueue_probed_video(
+            *preview,
+            Answer::File {
+                folder: out.clone(),
+            },
+            Some("probed_direct_verified".to_owned()),
+            15,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        probed_direct_task.expected_checksum.as_deref(),
+        Some(expected_sha.as_str()),
+        "enqueue_probed_video 必须在建表同一事务内原子持久化 expected_checksum"
+    );
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, probed_direct_task.id)),
+        Status::Done
+    );
+    let persisted_direct = service.task(probed_direct_task.id).unwrap();
+    assert!(
+        persisted_direct
+            .spec
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v.contains("persist_across_restart")),
+        "⌘K 探测任务非浏览器无痕交接，鉴权请求头应正常落盘供重启后续传"
+    );
     let page_probe = rt
         .block_on(service.probe_paste_video(page_url.as_str(), None))
         .unwrap()
