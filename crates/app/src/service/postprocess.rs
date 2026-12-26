@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -71,6 +71,8 @@ impl PipelineCancel {
 /// 独立多步流水线队列运行时（锁序始终排在 `Shared::store` 之后）。
 pub(super) struct PostprocessRuntime {
     running: Mutex<HashMap<PipelineJobId, PipelineCancel>>,
+    /// 正在异步探测/入队的自动后处理计数（用于关闭 AfterQueueGate 竞态窗口）
+    pending_enqueues: AtomicUsize,
     wake: Arc<Notify>,
 }
 
@@ -78,6 +80,7 @@ impl PostprocessRuntime {
     pub(super) fn new() -> Self {
         Self {
             running: Mutex::new(HashMap::new()),
+            pending_enqueues: AtomicUsize::new(0),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -88,6 +91,18 @@ impl PostprocessRuntime {
 
     pub(super) fn running_count(&self) -> usize {
         lock(&self.running).len()
+    }
+
+    pub(super) fn pending_enqueue_count(&self) -> usize {
+        self.pending_enqueues.load(Ordering::Acquire)
+    }
+
+    fn begin_pending_enqueue(&self) {
+        self.pending_enqueues.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn end_pending_enqueue(&self) {
+        self.pending_enqueues.fetch_sub(1, Ordering::AcqRel);
     }
 
     fn register_running_locked(&self, id: PipelineJobId, cancel: PipelineCancel) {
@@ -123,14 +138,48 @@ impl Drop for WorkDirGuard {
     }
 }
 
+struct PendingEnqueueGuard(Arc<Shared>);
+
+impl Drop for PendingEnqueueGuard {
+    fn drop(&mut self) {
+        self.0.postprocess.end_pending_enqueue();
+        self.0.schedule_wake.notify_one();
+    }
+}
+
+/// 清理指定目录下以给定前缀开头的孤儿临时目录（仅删除匹配前缀的子目录，不动其他文件）。
+fn sweep_orphan_prefixed_dirs(root: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(prefix) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 impl Shared {
-    /// 启动恢复：把上次异常退出时停留在 `running` 的流水线作业标为 `failed`，供零网络流量重试。
+    /// 启动恢复：把上次异常退出时停留在 `running` 的流水线作业标为 `failed`，并扫清强杀残留的孤儿临时目录。
     pub(super) fn recover_postprocess_on_start(&self) {
         let mut store = lock(&self.store);
         let _ = self.write_in(&mut store, |tx| {
             let _ = postprocess_store::recover_interrupted_jobs(tx)?;
             Ok(())
         });
+        drop(store);
+
+        sweep_orphan_prefixed_dirs(
+            &self.data_dir.join("tmp").join("pipeline"),
+            ".solen-pp-work-",
+        );
+        let plugins_cache_root = self.data_dir.join("cache").join("plugins");
+        if let Ok(plugin_dirs) = fs::read_dir(&plugins_cache_root) {
+            for entry in plugin_dirs.flatten() {
+                sweep_orphan_prefixed_dirs(&entry.path().join("postprocess"), ".solen-pp-tmp-");
+            }
+        }
     }
 
     /// 聚合全部可用步骤目录（内置无损 + 内置硬件编码 + 已启用 `provides.postprocess` 插件动作）。
@@ -201,8 +250,12 @@ impl Shared {
         let task_id = task.id;
         let source_sha256 = task.checksums.sha256.clone();
         let shared = Arc::clone(self);
+        // 在 spawn 前即计入 pending_enqueues，关闭 AfterQueueGate 提前进入关机倒计时的竞态窗口
+        shared.postprocess.begin_pending_enqueue();
+        let pending_guard = PendingEnqueueGuard(Arc::clone(&shared));
         self.tracker.spawn_on(
             async move {
+                let _pending = pending_guard;
                 let resolved: Option<(Option<String>, String, Vec<PipelineStep>)> = match binding {
                     TaskPostprocessBinding::None => None,
                     TaskPostprocessBinding::Preset { preset_id } => presets
@@ -1302,16 +1355,38 @@ async fn run_plugin_step(
             },
         })?;
 
-    // 将位于 `.solen-pp-tmp-*` 内的校验成品安全移入目标目录（绝不覆盖原文件），随后 Drop 清理临时目录
-    let ext = lease
+    // 将位于 `.solen-pp-tmp-*` 内的校验成品安全移入目标目录（绝不覆盖原文件），二次核验扩展名安全性
+    let plugin_ext = lease
         .output
         .output
         .extension()
         .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .or_else(|| ctx.original_source.extension().and_then(|e| e.to_str()))
-        .unwrap_or("mp4")
-        .to_ascii_lowercase();
+        .map(str::to_ascii_lowercase);
+    if let Some(ref ext) = plugin_ext
+        && (ext.is_empty()
+            || ext.len() > 16
+            || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            || solen_plugin::is_unsafe_extension(ext))
+    {
+        return Err(PipelineFailure::Failed {
+            kind: "plugin",
+            message: format!("拒绝发布含不安全扩展名的插件后处理输出：{ext:?}"),
+        });
+    }
+    let ext = plugin_ext
+        .or_else(|| {
+            ctx.original_source
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .filter(|e| {
+                    !e.is_empty()
+                        && e.len() <= 16
+                        && e.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && !solen_plugin::is_unsafe_extension(e)
+                })
+        })
+        .unwrap_or_else(|| "mp4".to_owned());
     let desired =
         build_desired_output_in_dir(ctx.original_source, ctx.target_dir, &step.action, &ext)?;
     let protected_inputs = vec![ctx.original_source.to_path_buf(), ctx.input.to_path_buf()];
@@ -1505,7 +1580,7 @@ impl Handle {
                 return Err(Error::Closed);
             }
             self.shared.write_in(&mut store, |tx| {
-                // 1. 解析源媒体文件路径（支持已完成任务 ID 或本地绝对路径）
+                // 1. 解析源媒体文件路径（支持已完成任务 ID 或本地绝对路径；同传时校验路径归属且仅主文件匹配才继承任务 SHA-256）
                 let (source_task_id, source_path, source_sha) =
                     match (request.source_task_id, request.source_path) {
                         (Some(tid), explicit_path) => {
@@ -1513,15 +1588,45 @@ impl Handle {
                             if task.status != Status::Done {
                                 return Err(Error::NotFinished(tid));
                             }
-                            let path = match explicit_path {
-                                Some(p) => p,
-                                None => super::single_checksum_path(&task).ok_or_else(|| {
-                                    Error::InvalidInput(
-                                        "该任务没有单个可处理的本地媒体输出文件".to_owned(),
-                                    )
-                                })?,
-                            };
-                            (Some(tid), path, task.checksums.sha256)
+                            let single_path = super::single_checksum_path(&task);
+                            match explicit_path {
+                                None => {
+                                    let path = single_path.ok_or_else(|| {
+                                        Error::InvalidInput(
+                                            "该任务没有单个可处理的本地媒体输出文件".to_owned(),
+                                        )
+                                    })?;
+                                    (Some(tid), path, task.checksums.sha256)
+                                }
+                                Some(p) => {
+                                    if !p.is_absolute() {
+                                        return Err(Error::InvalidInput(
+                                            "源媒体文件路径必须为绝对路径".to_owned(),
+                                        ));
+                                    }
+                                    let canon_p = fs::canonicalize(&p).map_err(|e| {
+                                        Error::InvalidInput(format!("源媒体文件不可用：{e}"))
+                                    })?;
+                                    let matches_single = single_path.as_ref().is_some_and(|sp| {
+                                        fs::canonicalize(sp).ok().as_ref() == Some(&canon_p)
+                                    });
+                                    let belongs_to_task = matches_single
+                                        || task.spec.outputs().iter().any(|out| {
+                                            fs::canonicalize(out).ok().is_some_and(|co| {
+                                                canon_p == co || canon_p.starts_with(&co)
+                                            })
+                                        });
+                                    if !belongs_to_task {
+                                        return Err(Error::InvalidInput(
+                                            "指定的 sourcePath 不属于该已完成任务的输出文件"
+                                                .to_owned(),
+                                        ));
+                                    }
+                                    let sha =
+                                        matches_single.then_some(task.checksums.sha256).flatten();
+                                    (Some(tid), p, sha)
+                                }
+                            }
                         }
                         (None, Some(path)) => (None, path, None),
                         (None, None) => {

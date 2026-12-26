@@ -60,7 +60,7 @@ pub(super) fn binding_short_label(
         TaskPostprocessBinding::Preset { preset_id } => presets
             .iter()
             .find(|p| p.id == *preset_id)
-            .map(|p| p.name.clone())
+            .map(crate::toolbox::display_preset_name)
             .unwrap_or_else(|| preset_id.clone()),
         TaskPostprocessBinding::Steps { steps } => tr_format!(
             "自定义流水线 ({} 步)",
@@ -1931,7 +1931,7 @@ impl Shell {
                 );
                 make_row(
                     format!("pp-pick-preset-{}", preset.id),
-                    preset.name.clone(),
+                    crate::toolbox::display_preset_name(preset),
                     subtitle,
                     selected,
                     crate::toolbox::auto_trigger_short_badge(&preset.auto_trigger),
@@ -2222,7 +2222,7 @@ impl Shell {
             preset_chips.push(
                 widgets::chip(
                     gpui_kit::SharedString::from(format!("live-res-pp-{pid}")),
-                    preset.name.clone(),
+                    crate::toolbox::display_preset_name(preset),
                     selected,
                     Toward::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -2242,10 +2242,12 @@ impl Shell {
             .map(|res| {
                 let rid: LiveReservationId = res.id;
                 let active = res.status.is_active();
-                let preset_tag = res
-                    .postprocess_preset_id
-                    .as_deref()
-                    .and_then(|pid| presets.iter().find(|p| p.id == pid).map(|p| p.name.clone()));
+                let preset_tag = res.postprocess_preset_id.as_deref().and_then(|pid| {
+                    presets
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(crate::toolbox::display_preset_name)
+                });
                 let status_label = match res.status {
                     LiveReservationStatus::Waiting => tr!("等待定时", "等待定時", "Scheduled"),
                     LiveReservationStatus::Polling => tr!("等待开播", "等待開播", "Waiting"),

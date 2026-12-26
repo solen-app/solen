@@ -9117,8 +9117,10 @@ async fn run_scheduler(shared: Weak<Shared>) {
                     }
                 }
                 Ok((tasks, active_transcodes, active_reservations)) => {
-                    let active_post_processing =
-                        lock(&strong.checksums).len() + active_transcodes + active_reservations;
+                    let active_post_processing = lock(&strong.checksums).len()
+                        + active_transcodes
+                        + strong.postprocess.pending_enqueue_count()
+                        + active_reservations;
                     let now = Instant::now();
                     let mut aq = lock(&strong.after_queue);
                     if aq.action != crate::AfterQueueAction::None {

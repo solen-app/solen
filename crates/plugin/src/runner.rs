@@ -2264,7 +2264,11 @@ impl Runner {
             .validate_and_normalize_params(&request.params)
             .map_err(PluginError::Other)?;
 
-        let (canon_input, before_len, before_sha) = fingerprint_regular_file(&request.input)?;
+        let input_for_before = request.input.clone();
+        let (canon_input, before_len, before_sha) =
+            tokio::task::spawn_blocking(move || fingerprint_regular_file(&input_for_before))
+                .await
+                .map_err(|err| PluginError::Crashed(format!("校验源文件任务异常中止：{err}")))??;
 
         let pp_root = self.config.cache_dir.join("postprocess");
         let roots = [
@@ -2402,12 +2406,19 @@ impl Runner {
         worker.stop().await;
         let ok_val = result?;
 
-        // 严格核验执行前后源输入文件未被任何方式修改或覆盖
-        let (_, after_len, after_sha) = fingerprint_regular_file(&canon_input).map_err(|err| {
-            PluginError::Crashed(format!(
-                "后处理执行后源输入文件不可用，已拒绝采纳输出：{err}"
-            ))
-        })?;
+        // 严格核验执行前后源输入文件未被任何方式修改或覆盖（放入阻塞池，避免大视频阻塞 Tokio worker）
+        let input_for_after = canon_input.clone();
+        let (_, after_len, after_sha) =
+            tokio::task::spawn_blocking(move || fingerprint_regular_file(&input_for_after))
+                .await
+                .map_err(|err| {
+                    PluginError::Crashed(format!("后处理执行后校验源文件任务异常中止：{err}"))
+                })?
+                .map_err(|err| {
+                    PluginError::Crashed(format!(
+                        "后处理执行后源输入文件不可用，已拒绝采纳输出：{err}"
+                    ))
+                })?;
         if after_len != before_len || after_sha != before_sha {
             return Err(PluginError::Crashed(
                 "检测到源输入文件在插件后处理期间被篡改，已中止并清理临时输出".to_owned(),

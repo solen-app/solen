@@ -313,7 +313,8 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     match more.as_slice() {
         [] => {}
         [MoreItem::Action(action)]
-            if !(row.task.status == Status::Done && *action == Action::OpenSourcePage)
+            if !has_media_process
+                && !(row.task.status == Status::Done && *action == Action::OpenSourcePage)
                 && !(!headers_front && *action == Action::EditHeaders) =>
         {
             acts.push(Act::Do(*action, Rank::Minor));
@@ -808,7 +809,7 @@ mod tests {
             planned(&mp4, &a),
             [
                 Act::Do(Action::DeleteFiles, Rank::Minor),
-                Act::Do(Action::Forget, Rank::Minor),
+                Act::More(vec![MoreItem::Action(Action::Forget)]),
                 Act::MediaProcess,
                 Act::Do(Action::Reveal, Rank::Secondary),
                 Act::Do(Action::Play, Rank::Primary),

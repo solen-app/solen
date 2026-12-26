@@ -138,8 +138,8 @@ impl ToolboxView {
                 .active_preset_id
                 .as_deref()
                 .and_then(|id| this.presets.iter().find(|p| p.id == id))
-                .map(|p| p.name.as_str());
-            if saved_name.is_some_and(|n| n != current.trim()) {
+                .map(display_preset_name);
+            if saved_name.as_deref().is_some_and(|n| n != current.trim()) {
                 this.dirty = true;
             }
             cx.notify();
@@ -251,9 +251,10 @@ impl ToolboxView {
         let Some(preset) = self.presets.iter().find(|p| p.id == id).cloned() else {
             return;
         };
+        let shown_name = display_preset_name(&preset);
         self.active_preset_id = Some(preset.id.clone());
         self.preset_name_input.update(cx, |state, cx| {
-            state.set_value(preset.name.clone(), window, cx);
+            state.set_value(shown_name, window, cx);
         });
         self.auto_trigger = preset.auto_trigger;
         self.steps = preset.steps;
@@ -693,24 +694,42 @@ impl ToolboxView {
         cx.notify();
     }
 
-    /// 将当前时间线入出点与轨道勾选同步写入 `trim-tracks` 步骤参数（若尚无该步骤且用户做了筛选则自动插入到首位）。
-    pub(super) fn ensure_trim_tracks_synced(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// 校验并同步时间线入出点与轨道勾选到 `trim-tracks` 步骤（若不含 `trim-tracks` 且存在有效筛选/裁切则自动前置插入）。
+    pub(super) fn sync_trim_tracks_into_steps(&mut self, cx: &Context<Self>) -> Result<(), String> {
         let start_raw = self.clip_start_input.read(cx).value().trim().to_owned();
         let end_raw = self.clip_end_input.read(cx).value().trim().to_owned();
         let start_us = if start_raw.is_empty() || start_raw == "00:00:00" || start_raw == "0:00" {
             None
         } else {
-            parse_user_timestamp_us(&start_raw).ok()
+            Some(parse_user_timestamp_us(&start_raw).map_err(|_| {
+                tr_format!(
+                    "入点时间格式无效（{start_raw}），请使用 HH:MM:SS 或 MM:SS",
+                    "入點時間格式無效（{start_raw}），請使用 HH:MM:SS 或 MM:SS",
+                    "Invalid start timestamp ({start_raw}); use HH:MM:SS or MM:SS"
+                )
+            })?)
         };
         let end_us = if end_raw.is_empty() {
             None
         } else {
-            parse_user_timestamp_us(&end_raw).ok()
+            Some(parse_user_timestamp_us(&end_raw).map_err(|_| {
+                tr_format!(
+                    "出点时间格式无效（{end_raw}），请使用 HH:MM:SS 或 MM:SS",
+                    "出點時間格式無效（{end_raw}），請使用 HH:MM:SS 或 MM:SS",
+                    "Invalid end timestamp ({end_raw}); use HH:MM:SS or MM:SS"
+                )
+            })?)
         };
+        if let (Some(s), Some(e)) = (start_us, end_us)
+            && e <= s
+        {
+            return Err(tr!(
+                "出点时间必须晚于入点时间",
+                "出點時間必須晚於入點時間",
+                "End time must be later than start time"
+            )
+            .to_owned());
+        }
         let total_tracks = self.probe.as_ref().map_or(0, |p| {
             p.tracks.iter().filter(|t| !t.is_attached_pic).count()
         });
@@ -724,19 +743,18 @@ impl ToolboxView {
             Some(i) => i,
             None => {
                 if !tracks_filtered && start_us.is_none() && end_us.is_none() {
-                    return;
+                    return Ok(());
                 }
                 let Some(item) = self
                     .catalog_item(PROCESSOR_LOSSLESS, "trim-tracks")
                     .cloned()
                 else {
-                    return;
+                    return Ok(());
                 };
                 let uid = self.alloc_step_uid();
                 self.steps.insert(0, item.instantiate(uid));
                 self.selected_step = Some(0);
                 self.dirty = true;
-                self.rebuild_param_inputs(window, cx);
                 0
             }
         };
@@ -772,6 +790,24 @@ impl ToolboxView {
             step.params.remove("tracks");
         }
         self.dirty = true;
+        Ok(())
+    }
+
+    /// 将当前时间线入出点与轨道勾选同步写入 `trim-tracks` 步骤参数（同步后重建选中步骤输入框）。
+    pub(super) fn ensure_trim_tracks_synced(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.sync_trim_tracks_into_steps(cx) {
+            Ok(()) => {
+                self.feedback = None;
+                self.rebuild_param_inputs(window, cx);
+            }
+            Err(msg) => {
+                self.feedback = Some((msg, true));
+            }
+        }
     }
 
     /// 切换预设时将步骤内已有的外挂路径与入出点同步到时间线控件。
@@ -908,9 +944,14 @@ impl ToolboxView {
         }
     }
 
-    /// 从当前画布提交一次后台多步流水线处理作业。
+    /// 从当前画布提交一次后台多步流水线处理作业（自动将非默认入出点与轨道勾选同步入流水线，非法时间戳报错阻断）。
     pub(super) fn start_processing(&mut self, cx: &mut Context<Self>) {
         self.sync_steps_from_inputs(cx);
+        if let Err(msg) = self.sync_trim_tracks_into_steps(cx) {
+            self.feedback = Some((msg, true));
+            cx.notify();
+            return;
+        }
         let Some(source_path) = self.source_path.clone() else {
             self.feedback = Some((
                 tr!(
@@ -1019,6 +1060,34 @@ impl ToolboxView {
             .take(12)
             .collect()
     }
+}
+
+/// 将内置默认预设名称按当前界面语言本地化（若用户已自定义改名则保留用户输入）。
+pub fn display_preset_name(preset: &PipelinePreset) -> String {
+    if preset.builtin {
+        match (preset.id.as_str(), preset.name.as_str()) {
+            ("preset-remux-mkv", "无损转封装 MKV") => {
+                return tr!("无损转封装 MKV", "無損轉封裝 MKV", "Lossless Remux MKV").to_owned();
+            }
+            ("preset-compat-mp4", "转码兼容 MP4 (H.264)") => {
+                return tr!(
+                    "转码兼容 MP4 (H.264)",
+                    "轉碼相容 MP4 (H.264)",
+                    "Compatible MP4 (H.264)"
+                )
+                .to_owned();
+            }
+            ("preset-extract-audio", "提取纯音频") => {
+                return tr!("提取纯音频", "提取純音訊", "Extract Audio").to_owned();
+            }
+            ("preset-limit-25m", "压缩至 25 MB 内") => {
+                return tr!("压缩至 25 MB 内", "壓縮至 25 MB 內", "Compress under 25 MB")
+                    .to_owned();
+            }
+            _ => {}
+        }
+    }
+    preset.name.clone()
 }
 
 /// 将自动触发规则格式化为三语简短标签。

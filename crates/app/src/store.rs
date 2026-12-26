@@ -4027,7 +4027,7 @@ pub(crate) fn delete_with_batch_cleanup_with(
 ) -> Result<TaskDeleteBatchEffects, Error> {
     let parent_batch = crate::batch_store::detach_task_from_batch_items(tx, id)?;
     tx.execute("DELETE FROM cloud_file WHERE task_id = ?1", [id.0])?;
-    let _ = crate::postprocess_store::delete_task_binding(tx, id);
+    crate::postprocess_store::delete_task_binding(tx, id)?;
     if tx.execute("DELETE FROM task WHERE id = ?1", [id.0])? == 0 {
         return Err(Error::NotFound(id));
     }

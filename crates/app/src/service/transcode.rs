@@ -604,15 +604,29 @@ async fn start_reservation_segment(
         post_body: None,
         folder: res.folder.clone(),
     };
-    let postprocess = res.postprocess_preset_id.as_deref().map(|raw| {
-        if raw == "none" {
-            crate::TaskPostprocessBinding::None
-        } else {
-            crate::TaskPostprocessBinding::Preset {
-                preset_id: raw.to_owned(),
+    let postprocess = match res.postprocess_preset_id.as_deref() {
+        None => None,
+        Some("none") => Some(crate::TaskPostprocessBinding::None),
+        Some(preset_id) => {
+            // 预设可能在预约创建后被用户删除；此时自动降级为 Auto，绝不阻断直播开播录制
+            let exists = {
+                let mut store = lock(&shared.store);
+                store
+                    .transaction()
+                    .and_then(|tx| crate::postprocess_store::get_preset(&tx, preset_id))
+                    .ok()
+                    .flatten()
+                    .is_some()
+            };
+            if exists {
+                Some(crate::TaskPostprocessBinding::Preset {
+                    preset_id: preset_id.to_owned(),
+                })
+            } else {
+                None
             }
         }
-    });
+    };
     let task = shared
         .add_with_options(
             intake,
@@ -1134,6 +1148,19 @@ impl Handle {
                     "活跃直播预约最多同时保留 {MAX_ACTIVE_LIVE_RESERVATIONS} 条"
                 )));
             }
+            let normalized_preset = request
+                .postprocess_preset_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(pid) = normalized_preset
+                && pid != "none"
+            {
+                crate::postprocess::validate_preset_id(pid)?;
+                if crate::postprocess_store::get_preset(tx, pid)?.is_none() {
+                    return Err(Error::InvalidInput(format!("未找到流水线预设：{pid}")));
+                }
+            }
             transcode_store::insert_live_reservation(
                 tx,
                 &NewLiveReservationRow {
@@ -1146,11 +1173,7 @@ impl Handle {
                     segment_minutes: request.segment_minutes,
                     poll_interval_secs: request.poll_interval_secs,
                     max_wait_minutes: request.max_wait_minutes,
-                    postprocess_preset_id: request
-                        .postprocess_preset_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
+                    postprocess_preset_id: normalized_preset,
                 },
             )
         })?;

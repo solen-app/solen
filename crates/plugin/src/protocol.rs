@@ -58,7 +58,7 @@ const UNSAFE_EXTENSIONS: &[&str] = &[
 ];
 
 /// 判断小写无点号扩展名是否属于禁止作为媒体或后处理输出的不安全扩展名。
-pub(crate) fn is_unsafe_extension(lower_ext: &str) -> bool {
+pub fn is_unsafe_extension(lower_ext: &str) -> bool {
     UNSAFE_EXTENSIONS.contains(&lower_ext)
 }
 

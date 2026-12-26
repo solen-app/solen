@@ -566,6 +566,9 @@ impl Shell {
         if source_recovery {
             content.push(self.source_recovery_section(row, cx).into_any_element());
         }
+        if let Some(section) = self.postprocess_stage_section(row, cx) {
+            content.push(section.into_any_element());
+        }
         if !stats.is_empty() {
             let has_done_media = row.task.status == Status::Done
                 && row.task.result.as_ref().is_some_and(|r| r.media.is_some());
@@ -609,9 +612,6 @@ impl Shell {
         }
         if show_checksum {
             content.push(self.checksum_section(row, cx).into_any_element());
-        }
-        if let Some(section) = self.postprocess_stage_section(row, cx) {
-            content.push(section.into_any_element());
         }
         if duplicate.is_some()
             && let Some((_, _, input)) = self
@@ -2865,7 +2865,7 @@ impl Shell {
                     .enumerate()
                     .map(|(idx, preset)| {
                         let preset_id = preset.id.clone();
-                        let preset_name = preset.name.clone();
+                        let preset_name = crate::toolbox::display_preset_name(preset);
                         let path_for_enqueue = target_path.clone();
                         let steps_n = preset.steps.iter().filter(|s| s.enabled).count();
                         Button::new(

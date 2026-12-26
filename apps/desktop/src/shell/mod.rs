@@ -487,11 +487,24 @@ impl Shell {
                         BatchCreatedFocus::Keep => {}
                     }
                 }
+                TasksEvent::PostprocessPresetsChanged => {
+                    if let solen_app::TaskPostprocessBinding::Preset { preset_id } =
+                        &this.new_download_postprocess
+                        && !this
+                            .tasks
+                            .read(cx)
+                            .pipeline_presets()
+                            .iter()
+                            .any(|p| p.id == *preset_id)
+                    {
+                        this.new_download_postprocess = solen_app::TaskPostprocessBinding::Auto;
+                    }
+                    cx.notify();
+                }
                 TasksEvent::ToolboxChanged
                 | TasksEvent::TranscodeChanged
                 | TasksEvent::TranscodeConfigChanged
                 | TasksEvent::PostprocessChanged
-                | TasksEvent::PostprocessPresetsChanged
                 | TasksEvent::LiveReservationChanged => {
                     cx.notify();
                 }

@@ -1497,14 +1497,22 @@ fn add_single_task(
     filename: Option<String>,
     postprocess: Option<solen_app::TaskPostprocessBinding>,
 ) -> Result<Done, Fault> {
-    let url = solen_app::intake::split(raw_url.trim(), &PathBuf::from("/tmp"))
-        .map_err(|e| Fault::invalid_params(e.to_string()))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Fault::invalid_params("url 不能为空"))?
-        .map_err(|r| Fault::invalid_params(r.reason.to_string()))?
-        .url;
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(Fault::invalid_params("url 不能为空"));
+    }
     let folder = default_or_folder(context, folder)?;
+    let mut parsed = solen_app::intake::split(trimmed, &folder)
+        .map_err(|e| Fault::invalid_params(e.to_string()))?;
+    if parsed.len() != 1 {
+        return Err(Fault::invalid_params(
+            "tasks.add 仅接受单条链接，多条链接请使用 tasks.paste",
+        ));
+    }
+    let mut intake = parsed
+        .remove(0)
+        .map_err(|r| Fault::invalid_params(r.reason.to_string()))?;
+    intake.headers.extend(headers);
     let at = unix_seconds()?;
     let lang = effective_language(&context.handle);
     let options = solen_app::AddOptions {
@@ -1514,16 +1522,7 @@ fn add_single_task(
         start_paused: false,
         postprocess,
     };
-    let adding = context.handle.add_with_options(
-        solen_app::Intake {
-            url,
-            headers,
-            post_body: None,
-            folder,
-        },
-        options,
-        at,
-    );
+    let adding = context.handle.add_with_options(intake, options, at);
     Ok(later(
         adding,
         move |task| json!({ "task": wire::task(&task, lang) }),

@@ -335,9 +335,9 @@ impl ToolboxView {
                     )
                     .child(
                         div()
-                            .w(px(92.))
+                            .w(px(108.))
                             .h(px(28.))
-                            .px(px(6.))
+                            .px(px(7.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(theme::outline())
@@ -354,9 +354,9 @@ impl ToolboxView {
                     )
                     .child(
                         div()
-                            .w(px(96.))
+                            .w(px(134.))
                             .h(px(28.))
-                            .px(px(6.))
+                            .px(px(7.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(theme::outline())
@@ -772,9 +772,35 @@ fn render_subtitle_events_lane(seed: usize, color: gpui_kit::Hsla, checked: bool
         .into_any_element()
 }
 
+fn display_container(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "mpegts" => "MPEG-TS".to_owned(),
+        "matroska" | "mkv" => "MKV".to_owned(),
+        "mp4" | "mov,mp4,m4a,3gp,3g2,mj2" => "MP4".to_owned(),
+        "webm" => "WebM".to_owned(),
+        "flv" => "FLV".to_owned(),
+        "mov" => "MOV".to_owned(),
+        _ => raw.to_ascii_uppercase(),
+    }
+}
+
+fn display_codec(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "avc1" | "avc3" => "H.264".to_owned(),
+        "h265" | "hevc" | "hvc1" | "hev1" => "HEVC".to_owned(),
+        "vp9" | "vp09" => "VP9".to_owned(),
+        "av1" | "av01" => "AV1".to_owned(),
+        "aac" => "AAC".to_owned(),
+        "opus" => "Opus".to_owned(),
+        "flac" => "FLAC".to_owned(),
+        "mp3" => "MP3".to_owned(),
+        _ => raw.to_ascii_uppercase(),
+    }
+}
+
 fn probe_compact_summary(probe: &MediaProbe) -> String {
     let mut parts = Vec::new();
-    parts.push(probe.container.to_ascii_uppercase());
+    parts.push(display_container(&probe.container));
     if let Some(video) = probe
         .tracks
         .iter()
@@ -783,7 +809,7 @@ fn probe_compact_summary(probe: &MediaProbe) -> String {
         if let (Some(w), Some(h)) = (video.width, video.height) {
             parts.push(format!("{w}×{h}"));
         }
-        parts.push(video.codec.to_ascii_uppercase());
+        parts.push(display_codec(&video.codec));
         if let Some(dr) = video.dynamic_range
             && dr != DynamicRange::Sdr
         {
@@ -799,7 +825,7 @@ fn probe_compact_summary(probe: &MediaProbe) -> String {
 
 fn track_compact_label(track: &TrackInfo) -> String {
     let mut parts = Vec::new();
-    parts.push(track.codec.to_ascii_uppercase());
+    parts.push(display_codec(&track.codec));
     if let (Some(w), Some(h)) = (track.width, track.height) {
         parts.push(format!("{w}×{h}"));
     }

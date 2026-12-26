@@ -36,6 +36,7 @@ impl Render for ToolboxView {
             .relative()
             .flex_1()
             .min_h_0()
+            .bg(theme::alpha(theme::bg(), 0.88))
             .flex()
             .flex_col()
             .px(px(SIDE_PAD))

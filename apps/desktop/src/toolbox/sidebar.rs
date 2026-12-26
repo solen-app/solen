@@ -147,7 +147,7 @@ impl ToolboxView {
                                     } else {
                                         theme::ink_2()
                                     })
-                                    .child(preset.name.clone()),
+                                    .child(super::display_preset_name(preset)),
                             ),
                     )
                     .when(selected && can_delete, |row| {
