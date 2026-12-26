@@ -1,18 +1,19 @@
 //! 独立后台有损转码队列调度器、官方组件安装管理与直播预约后台巡检协程。
 //!
-//! 隔离不变量：
+//! 隔离与并发不变量：
+//! - 锁顺序严格遵循 `store -> transcode.running`（与主服务 `store -> running` 一致），绝不反向嵌套或同线程重入；
 //! - 后台有损转码队列拥有完全独立的并发槽位（默认 1，上限 2）与数据库表，绝不抢占下载或直播录制并发名额；
 //! - 作业失败、取消或进程异常退出重启后，原文件完好无损，重试仅重跑转码步骤（0 字节源下载流量）；
-//! - 直播预约在等待开播阶段仅做轻量探测，不占活跃下载名额；开播后自动创建真实直播录制任务，
-//!   支持定时分段优雅保存并无缝续录下一段，到达结束时间自动优雅停录收尾。
+//! - 直播预约每条持有独立取消令牌，写库带前态 SQL 守卫，取消/删除后绝不复活或产生孤儿录制任务。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use hs_m3u8_core::{Source, Url};
+use hs_m3u8_core::{CancellationToken, Source, Url};
 use solen_toolbox::CancelToken;
+use solen_toolbox::safety::validate_regular_input;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -31,17 +32,26 @@ use crate::transcode::{
 use crate::transcode_store::{self, LiveReservationPatch, NewLiveReservationRow, NewTranscodeRow};
 use crate::{Error, Intake, Status, TaskId, store};
 
-/// 后台转码运行时状态（仅存活跃取消令牌、调度唤醒器与在途预约探活集合）。
-#[derive(Default)]
+/// 后台转码与直播预约运行时状态（锁序始终排在 `Shared::store` 之后，且互不嵌套）。
 pub(super) struct TranscodeRuntime {
     running: Mutex<HashMap<TranscodeJobId, CancelToken>>,
     polling_reservations: Mutex<HashSet<LiveReservationId>>,
+    reservation_cancels: Mutex<HashMap<LiveReservationId, CancellationToken>>,
+    live_probe_cancel: CancellationToken,
+    component_lock: Mutex<()>,
     wake: Arc<Notify>,
 }
 
 impl TranscodeRuntime {
     pub(super) fn new() -> Self {
-        Self::default()
+        Self {
+            running: Mutex::new(HashMap::new()),
+            polling_reservations: Mutex::new(HashSet::new()),
+            reservation_cancels: Mutex::new(HashMap::new()),
+            live_probe_cancel: CancellationToken::new(),
+            component_lock: Mutex::new(()),
+            wake: Arc::new(Notify::new()),
+        }
     }
 
     pub(super) fn notify(&self) {
@@ -52,16 +62,18 @@ impl TranscodeRuntime {
         lock(&self.running).len()
     }
 
-    pub(super) fn register_running(&self, id: TranscodeJobId, cancel: CancelToken) {
+    /// 必须在已持有 `Shared::store` 锁期间调用，消除派发与取消之间的窗口。
+    pub(super) fn register_running_locked(&self, id: TranscodeJobId, cancel: CancelToken) {
         lock(&self.running).insert(id, cancel);
     }
 
-    pub(super) fn finish_running(&self, id: TranscodeJobId) {
+    /// 必须在已持有 `Shared::store` 锁期间调用，确保状态落盘与移除活跃令牌原子生效。
+    pub(super) fn finish_running_locked(&self, id: TranscodeJobId) {
         lock(&self.running).remove(&id);
-        self.notify();
     }
 
-    pub(super) fn cancel(&self, id: TranscodeJobId) -> bool {
+    /// 仅在已持有 `Shared::store` 锁期间尝试取消运行中作业的令牌。
+    pub(super) fn cancel_running_locked(&self, id: TranscodeJobId) -> bool {
         if let Some(token) = lock(&self.running).get(&id) {
             token.cancel();
             true
@@ -70,7 +82,25 @@ impl TranscodeRuntime {
         }
     }
 
+    pub(super) fn reservation_token(&self, id: LiveReservationId) -> CancellationToken {
+        lock(&self.reservation_cancels)
+            .entry(id)
+            .or_insert_with(|| self.live_probe_cancel.child_token())
+            .clone()
+    }
+
+    pub(super) fn cancel_reservation_token(&self, id: LiveReservationId) {
+        if let Some(token) = lock(&self.reservation_cancels).remove(&id) {
+            token.cancel();
+        }
+    }
+
     pub(super) fn cancel_all(&self) {
+        self.live_probe_cancel.cancel();
+        for token in lock(&self.reservation_cancels).values() {
+            token.cancel();
+        }
+        lock(&self.reservation_cancels).clear();
         for token in lock(&self.running).values() {
             token.cancel();
         }
@@ -88,13 +118,36 @@ impl Shared {
         );
     }
 
-    /// 返回当前排队中或转码中的后台后处理作业数量（用于安全关机门禁判定）。
-    pub(super) fn transcode_active_count(&self) -> usize {
+    /// 优雅停录正在录制的直播任务；若任务仍处于准备中或排队中，则直接取消/暂停，防止漏停导致无限录制。
+    pub(super) fn stop_or_pause_task(&self, id: TaskId) {
         let mut store = lock(&self.store);
-        store
-            .transaction()
-            .and_then(|tx| transcode_store::count_active_transcode_jobs(&tx))
-            .unwrap_or(0)
+        if let Some(running) = lock(&self.running).get(&id) {
+            match &running.control {
+                super::Control::Hls(_)
+                | super::Control::HlsLive { .. }
+                | super::Control::FlvLive { .. } => {
+                    running.control.stop();
+                }
+                _ => {
+                    running.control.cancel();
+                }
+            }
+            return;
+        }
+        if lock(&self.discarding).contains(&id) {
+            return;
+        }
+        if let Ok(task) = self.task_in(&mut store, id)
+            && matches!(task.status, Status::Queued | Status::Waiting(_))
+        {
+            if matches!(task.status, Status::Waiting(_)) {
+                lock(&self.offers).remove(&id);
+                self.events.send(Event::Stage { id, stage: None });
+            }
+            let ending = super::Ending::of(Status::Paused);
+            let saved = self.save_in(&mut store, id, &ending);
+            self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+        }
     }
 }
 
@@ -108,49 +161,50 @@ pub(super) async fn run_transcode_queue(shared: Weak<Shared>) {
             return;
         }
 
-        let config = {
+        // 在同一把 store 锁内原子校验 closed、读取配置、出队标 running 并注册 CancelToken，
+        // 彻底消除 Service::close() 孤儿 FFmpeg 与 transcode_cancel() 取消丢失竞态。
+        let dispatched: Vec<(TranscodeJob, TranscodeConfig, CancelToken)> = {
             let mut store = lock(&strong.store);
-            store
+            if strong.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let config = store
                 .transaction()
                 .and_then(|tx| transcode_store::load_config(&tx))
-                .unwrap_or_default()
-        };
-        let max_slots = usize::from(config.max_concurrent.clamp(1, 2));
-        let active = strong.transcode.running_count();
-        if active < max_slots {
-            let free = max_slots - active;
-            let queued = {
-                let mut store = lock(&strong.store);
-                store
+                .unwrap_or_default();
+            let max_slots = usize::from(config.max_concurrent.clamp(1, 2));
+            let active = strong.transcode.running_count();
+            let mut batch = Vec::new();
+            if active < max_slots {
+                let free = max_slots - active;
+                let queued = store
                     .transaction()
                     .and_then(|tx| transcode_store::next_queued_transcode_jobs(&tx, free))
-                    .unwrap_or_default()
-            };
-            for job in queued {
-                if strong.closed.load(Ordering::Relaxed) {
-                    return;
-                }
-                if strong.transcode.running_count() >= max_slots {
-                    break;
-                }
-                let marked = {
-                    let mut store = lock(&strong.store);
-                    strong.write_in(&mut store, |tx| {
+                    .unwrap_or_default();
+                for job in queued {
+                    if strong.transcode.running_count() >= max_slots {
+                        break;
+                    }
+                    let marked = strong.write_in(&mut store, |tx| {
                         transcode_store::mark_transcode_running(tx, job.id)
-                    })
-                };
-                let Ok(Some(running_job)) = marked else {
-                    continue;
-                };
-                let cancel = CancelToken::new();
-                strong
-                    .transcode
-                    .register_running(running_job.id, cancel.clone());
-                strong
-                    .events
-                    .send(Event::TranscodeChanged(Box::new(running_job.clone())));
-                spawn_transcode_worker(strong.clone(), running_job, config.clone(), cancel);
+                    });
+                    if let Ok(Some(running_job)) = marked {
+                        let cancel = CancelToken::new();
+                        strong
+                            .transcode
+                            .register_running_locked(running_job.id, cancel.clone());
+                        batch.push((running_job, config.clone(), cancel));
+                    }
+                }
             }
+            batch
+        };
+
+        for (running_job, config, cancel) in dispatched {
+            strong
+                .events
+                .send(Event::TranscodeChanged(Box::new(running_job.clone())));
+            spawn_transcode_worker(strong.clone(), running_job, config, cancel);
         }
 
         let wake = strong.transcode.wake.clone();
@@ -218,9 +272,10 @@ fn spawn_transcode_worker(
             })
             .await;
 
+            // 在同一 store 锁内落盘终态（带 status = 'running' 守卫）并移除 running 令牌，避免取消竞态
             let updated = {
                 let mut store = lock(&shared.store);
-                match join {
+                let res = match join {
                     Ok(Ok(outcome)) => shared.write_in(&mut store, |tx| {
                         transcode_store::mark_transcode_done(
                             tx,
@@ -233,24 +288,32 @@ fn spawn_transcode_worker(
                         )
                     }),
                     Ok(Err(TranscodeError::Cancelled)) => shared.write_in(&mut store, |tx| {
-                        transcode_store::mark_transcode_cancelled(tx, job_id)
+                        transcode_store::mark_transcode_cancelled_if_status(
+                            tx,
+                            job_id,
+                            TranscodeJobStatus::Running,
+                        )
                     }),
                     Ok(Err(err)) => {
                         let kind = err.kind_code().to_owned();
                         let msg = err.to_string();
                         shared.write_in(&mut store, |tx| {
-                            transcode_store::mark_transcode_failed(tx, job_id, &kind, &msg)
+                            transcode_store::mark_transcode_failed(tx, job_id, &kind, &msg, None)
                         })
                     }
                     Err(err) => {
                         let msg = format!("后台转码工作线程异常中止：{err}");
                         shared.write_in(&mut store, |tx| {
-                            transcode_store::mark_transcode_failed(tx, job_id, "aborted", &msg)
+                            transcode_store::mark_transcode_failed(
+                                tx, job_id, "aborted", &msg, None,
+                            )
                         })
                     }
-                }
+                };
+                shared.transcode.finish_running_locked(job_id);
+                res
             };
-            shared.transcode.finish_running(job_id);
+            shared.transcode.notify();
             if let Ok(Some(snap)) = updated {
                 shared.events.send(Event::TranscodeChanged(Box::new(snap)));
             }
@@ -262,6 +325,7 @@ fn spawn_transcode_worker(
 // --- 直播预约后台调度巡检 ---
 
 /// 每秒由 `run_scheduler` 驱动：检查全部活跃直播预约（等待开播 → 轻量探活 → 自动开录 → 定时分段 / 到点收尾）。
+/// 所有网络 I/O 与建单均派发至异步任务执行，绝不阻塞 `run_scheduler` 主循环。
 pub(super) async fn poll_live_reservations(shared: &Arc<Shared>) {
     let now = unix_now();
     let active = {
@@ -284,7 +348,14 @@ pub(super) async fn poll_live_reservations(shared: &Arc<Shared>) {
                 if let Some(end_at) = res.end_at
                     && now >= end_at
                 {
-                    finish_reservation(shared, &res, LiveReservationStatus::Done, None, now);
+                    finish_reservation(
+                        shared,
+                        &res,
+                        &[LiveReservationStatus::Waiting],
+                        LiveReservationStatus::Done,
+                        None,
+                        now,
+                    );
                 } else if now >= res.start_at {
                     let patch = LiveReservationPatch {
                         status: LiveReservationStatus::Polling,
@@ -295,14 +366,26 @@ pub(super) async fn poll_live_reservations(shared: &Arc<Shared>) {
                         last_error: None,
                         finished_at: None,
                     };
-                    apply_reservation_patch(shared, res.id, &patch);
+                    apply_reservation_patch_guarded(
+                        shared,
+                        res.id,
+                        &[LiveReservationStatus::Waiting],
+                        &patch,
+                    );
                 }
             }
             LiveReservationStatus::Polling => {
                 if let Some(end_at) = res.end_at
                     && now >= end_at
                 {
-                    finish_reservation(shared, &res, LiveReservationStatus::Done, None, now);
+                    finish_reservation(
+                        shared,
+                        &res,
+                        &[LiveReservationStatus::Polling],
+                        LiveReservationStatus::Done,
+                        None,
+                        now,
+                    );
                     continue;
                 }
                 let wait_deadline = res
@@ -312,6 +395,7 @@ pub(super) async fn poll_live_reservations(shared: &Arc<Shared>) {
                     finish_reservation(
                         shared,
                         &res,
+                        &[LiveReservationStatus::Polling],
                         LiveReservationStatus::Failed,
                         Some("超过最长等待时间，直播间仍未开播"),
                         now,
@@ -327,18 +411,21 @@ pub(super) async fn poll_live_reservations(shared: &Arc<Shared>) {
                 if !lock(&shared.transcode.polling_reservations).insert(res.id) {
                     continue;
                 }
+                let cancel = shared.transcode.reservation_token(res.id);
                 let strong = Arc::clone(shared);
                 let res_clone = res.clone();
-                shared.tracker.spawn_on(
+                let tracker = shared.tracker.clone();
+                let runtime = shared.runtime.clone();
+                tracker.spawn_on(
                     async move {
-                        probe_and_start_live_reservation(strong.clone(), res_clone).await;
+                        probe_and_start_live_reservation(strong.clone(), res_clone, cancel).await;
                         lock(&strong.transcode.polling_reservations).remove(&res.id);
                     },
-                    &shared.runtime,
+                    &runtime,
                 );
             }
             LiveReservationStatus::Recording => {
-                handle_recording_reservation(shared, &res, now).await;
+                handle_recording_reservation(shared, &res, now);
             }
             LiveReservationStatus::Done
             | LiveReservationStatus::Failed
@@ -347,7 +434,14 @@ pub(super) async fn poll_live_reservations(shared: &Arc<Shared>) {
     }
 }
 
-async fn probe_and_start_live_reservation(shared: Arc<Shared>, res: LiveReservation) {
+async fn probe_and_start_live_reservation(
+    shared: Arc<Shared>,
+    res: LiveReservation,
+    cancel: CancellationToken,
+) {
+    if cancel.is_cancelled() || shared.closed.load(Ordering::Relaxed) {
+        return;
+    }
     let now = unix_now();
     let headers = {
         let mut store = lock(&shared.store);
@@ -364,6 +458,7 @@ async fn probe_and_start_live_reservation(shared: Arc<Shared>, res: LiveReservat
         finish_reservation(
             &shared,
             &res,
+            &[LiveReservationStatus::Polling],
             LiveReservationStatus::Failed,
             Some("直播地址无效"),
             now,
@@ -375,13 +470,43 @@ async fn probe_and_start_live_reservation(shared: Arc<Shared>, res: LiveReservat
     source.http.headers = headers.clone();
     source.http.proxy = proxy;
 
-    // 轻量探测是否开播（只探清单/首包，不占下载并发槽位）
-    let probe_res =
-        tokio::time::timeout(Duration::from_secs(15), shared.engine.probe(&source)).await;
+    // 轻量探测是否开播，受单条预约取消令牌、全局退出与 15 秒超时共同约束
+    let probe_fut = tokio::time::timeout(Duration::from_secs(15), shared.engine.probe(&source));
+    let Some(probe_res) = cancel.run_until_cancelled(probe_fut).await else {
+        return;
+    };
+    if cancel.is_cancelled() || shared.closed.load(Ordering::Relaxed) {
+        return;
+    }
+
     match probe_res {
-        Ok(Ok(_info)) => {
-            // 检测到已开播：自动创建一条直播录制任务并开始录制
-            if let Err(err) = start_reservation_segment(&shared, &res, url, headers, now).await {
+        Ok(Ok(info)) => {
+            if !info.live {
+                finish_reservation(
+                    &shared,
+                    &res,
+                    &[LiveReservationStatus::Polling],
+                    LiveReservationStatus::Failed,
+                    Some("目标地址为点播内容而非直播流，已停止预约监测"),
+                    now,
+                );
+                return;
+            }
+            // 检测到真实直播上线：自动建单开录；若建单期间预约被取消/删除，立即回收该孤儿任务
+            if let Err(err) = start_reservation_segment(
+                &shared,
+                &res,
+                &[LiveReservationStatus::Polling],
+                url,
+                headers,
+                now,
+                &cancel,
+            )
+            .await
+            {
+                if cancel.is_cancelled() || shared.closed.load(Ordering::Relaxed) {
+                    return;
+                }
                 let err_msg = format!("开播后自动建单失败：{err}");
                 let patch = LiveReservationPatch {
                     status: LiveReservationStatus::Polling,
@@ -392,7 +517,12 @@ async fn probe_and_start_live_reservation(shared: Arc<Shared>, res: LiveReservat
                     last_error: Some(&err_msg),
                     finished_at: None,
                 };
-                apply_reservation_patch(&shared, res.id, &patch);
+                apply_reservation_patch_guarded(
+                    &shared,
+                    res.id,
+                    &[LiveReservationStatus::Polling],
+                    &patch,
+                );
             }
         }
         Ok(Err(err)) => {
@@ -406,7 +536,12 @@ async fn probe_and_start_live_reservation(shared: Arc<Shared>, res: LiveReservat
                 last_error: Some(&err_msg),
                 finished_at: None,
             };
-            apply_reservation_patch(&shared, res.id, &patch);
+            apply_reservation_patch_guarded(
+                &shared,
+                res.id,
+                &[LiveReservationStatus::Polling],
+                &patch,
+            );
         }
         Err(_) => {
             let patch = LiveReservationPatch {
@@ -418,7 +553,12 @@ async fn probe_and_start_live_reservation(shared: Arc<Shared>, res: LiveReservat
                 last_error: Some("探活超时，将在下个周期重试"),
                 finished_at: None,
             };
-            apply_reservation_patch(&shared, res.id, &patch);
+            apply_reservation_patch_guarded(
+                &shared,
+                res.id,
+                &[LiveReservationStatus::Polling],
+                &patch,
+            );
         }
     }
 }
@@ -426,10 +566,15 @@ async fn probe_and_start_live_reservation(shared: Arc<Shared>, res: LiveReservat
 async fn start_reservation_segment(
     shared: &Arc<Shared>,
     res: &LiveReservation,
+    expected_from: &[LiveReservationStatus],
     url: Url,
     headers: Vec<(String, String)>,
     now: i64,
+    cancel: &CancellationToken,
 ) -> Result<TaskId, Error> {
+    if cancel.is_cancelled() || shared.closed.load(Ordering::Relaxed) {
+        return Err(Error::Closed);
+    }
     let intake = Intake {
         url,
         headers,
@@ -448,63 +593,106 @@ async fn start_reservation_segment(
         last_error: None,
         finished_at: None,
     };
-    apply_reservation_patch(shared, res.id, &patch);
+    // 强状态守卫更新：若建单期间预约已被取消或删除（更新 0 行），立即停止刚建出的孤儿录制任务
+    let committed = if cancel.is_cancelled() || shared.closed.load(Ordering::Relaxed) {
+        false
+    } else {
+        apply_reservation_patch_guarded(shared, res.id, expected_from, &patch)
+    };
+    if !committed {
+        shared.stop_or_pause_task(task.id);
+        return Err(Error::Closed);
+    }
     Ok(task.id)
 }
 
-async fn handle_recording_reservation(shared: &Arc<Shared>, res: &LiveReservation, now: i64) {
-    // 1. 到达计划结束时间：优雅停录当前分段并标记预约完成
+fn handle_recording_reservation(shared: &Arc<Shared>, res: &LiveReservation, now: i64) {
+    // 1. 到达计划结束时间：优雅停录当前分段（准备中/排队中则取消暂停）并标记预约完成
     if let Some(end_at) = res.end_at
         && now >= end_at
     {
-        if let Some(tid) = res.active_task_id
-            && let Some(running) = lock(&shared.running).get(&tid)
-        {
-            running.control.stop();
+        if let Some(tid) = res.active_task_id {
+            shared.stop_or_pause_task(tid);
         }
-        finish_reservation(shared, res, LiveReservationStatus::Done, None, now);
+        shared.transcode.cancel_reservation_token(res.id);
+        finish_reservation(
+            shared,
+            res,
+            &[LiveReservationStatus::Recording],
+            LiveReservationStatus::Done,
+            None,
+            now,
+        );
         return;
     }
 
-    // 2. 定时分段收尾：当前分段达到设定时长后优雅停录本段，并自动切入下一分段
+    // 2. 定时分段收尾：派发至后台异步任务切段，绝不阻塞 run_scheduler 主循环
     if let (Some(seg_mins), Some(seg_started), Some(tid)) = (
         res.segment_minutes,
         res.segment_started_at,
         res.active_task_id,
     ) && now.saturating_sub(seg_started) >= i64::from(seg_mins) * 60
     {
-        if let Some(running) = lock(&shared.running).get(&tid) {
-            running.control.stop();
-        }
-        let headers = {
-            let mut store = lock(&shared.store);
-            store
-                .transaction()
-                .and_then(|tx| transcode_store::get_live_reservation_headers(&tx, res.id))
-                .unwrap_or_default()
-        };
-        if let Ok(url) = Url::parse(&res.url)
-            && start_reservation_segment(shared, res, url, headers, now)
-                .await
-                .is_ok()
-        {
+        if !lock(&shared.transcode.polling_reservations).insert(res.id) {
             return;
         }
-        // 新分段启动失败时退回 Polling 下个周期继续探测重连
-        let patch = LiveReservationPatch {
-            status: LiveReservationStatus::Polling,
-            active_task_id: None,
-            segment_started_at: None,
-            recorded_task_ids: &res.recorded_task_ids,
-            last_probe_at: Some(now),
-            last_error: Some("分段切换时拉起新录制失败，等待重连"),
-            finished_at: None,
-        };
-        apply_reservation_patch(shared, res.id, &patch);
+        shared.stop_or_pause_task(tid);
+        let cancel = shared.transcode.reservation_token(res.id);
+        let strong = Arc::clone(shared);
+        let res_clone = res.clone();
+        let tracker = shared.tracker.clone();
+        let runtime = shared.runtime.clone();
+        tracker.spawn_on(
+            async move {
+                let headers = {
+                    let mut store = lock(&strong.store);
+                    store
+                        .transaction()
+                        .and_then(|tx| {
+                            transcode_store::get_live_reservation_headers(&tx, res_clone.id)
+                        })
+                        .unwrap_or_default()
+                };
+                let ok = if let Ok(url) = Url::parse(&res_clone.url) {
+                    start_reservation_segment(
+                        &strong,
+                        &res_clone,
+                        &[LiveReservationStatus::Recording],
+                        url,
+                        headers,
+                        now,
+                        &cancel,
+                    )
+                    .await
+                    .is_ok()
+                } else {
+                    false
+                };
+                if !ok && !cancel.is_cancelled() && !strong.closed.load(Ordering::Relaxed) {
+                    let patch = LiveReservationPatch {
+                        status: LiveReservationStatus::Polling,
+                        active_task_id: None,
+                        segment_started_at: None,
+                        recorded_task_ids: &res_clone.recorded_task_ids,
+                        last_probe_at: Some(now),
+                        last_error: Some("分段切换时拉起新录制失败，等待重连"),
+                        finished_at: None,
+                    };
+                    apply_reservation_patch_guarded(
+                        &strong,
+                        res_clone.id,
+                        &[LiveReservationStatus::Recording],
+                        &patch,
+                    );
+                }
+                lock(&strong.transcode.polling_reservations).remove(&res_clone.id);
+            },
+            &runtime,
+        );
         return;
     }
 
-    // 3. 检查关联任务是否已自然结束/断开：未到结束时间则回到 Polling 守候复播
+    // 3. 核查关联任务终态，严格区分用户手动暂停、无结束时间自然下播与断流重连
     let task_status = if let Some(tid) = res.active_task_id {
         let mut store = lock(&shared.store);
         store
@@ -516,26 +704,93 @@ async fn handle_recording_reservation(shared: &Arc<Shared>, res: &LiveReservatio
     } else {
         None
     };
-    if matches!(
-        task_status,
-        None | Some(Status::Done | Status::Failed(_) | Status::Paused)
-    ) {
-        let patch = LiveReservationPatch {
-            status: LiveReservationStatus::Polling,
-            active_task_id: None,
-            segment_started_at: None,
-            recorded_task_ids: &res.recorded_task_ids,
-            last_probe_at: Some(now),
-            last_error: None,
-            finished_at: None,
-        };
-        apply_reservation_patch(shared, res.id, &patch);
+    match task_status {
+        Some(Status::Paused) => {
+            // 用户手动暂停当前录制：尊重用户操作，将预约置为已取消而绝不重复建单
+            shared.transcode.cancel_reservation_token(res.id);
+            finish_reservation(
+                shared,
+                res,
+                &[LiveReservationStatus::Recording],
+                LiveReservationStatus::Cancelled,
+                Some("关联录制任务已由用户手动暂停"),
+                now,
+            );
+        }
+        Some(Status::Done) | None => {
+            if res.end_at.is_some_and(|end| now < end) {
+                // 设定了明确结束时间且尚未到点：回到 Polling 守候复播
+                let patch = LiveReservationPatch {
+                    status: LiveReservationStatus::Polling,
+                    active_task_id: None,
+                    segment_started_at: None,
+                    recorded_task_ids: &res.recorded_task_ids,
+                    last_probe_at: Some(now),
+                    last_error: None,
+                    finished_at: None,
+                };
+                apply_reservation_patch_guarded(
+                    shared,
+                    res.id,
+                    &[LiveReservationStatus::Recording],
+                    &patch,
+                );
+            } else {
+                // 无结束时间限制且本场录制已自然完成：直接收尾为 Done，杜绝永久轮询
+                shared.transcode.cancel_reservation_token(res.id);
+                finish_reservation(
+                    shared,
+                    res,
+                    &[LiveReservationStatus::Recording],
+                    LiveReservationStatus::Done,
+                    None,
+                    now,
+                );
+            }
+        }
+        Some(Status::Failed(_)) => {
+            if res.end_at.is_some_and(|end| now < end) {
+                let patch = LiveReservationPatch {
+                    status: LiveReservationStatus::Polling,
+                    active_task_id: None,
+                    segment_started_at: None,
+                    recorded_task_ids: &res.recorded_task_ids,
+                    last_probe_at: Some(now),
+                    last_error: Some("录制中断，等待自动重连"),
+                    finished_at: None,
+                };
+                apply_reservation_patch_guarded(
+                    shared,
+                    res.id,
+                    &[LiveReservationStatus::Recording],
+                    &patch,
+                );
+            } else {
+                shared.transcode.cancel_reservation_token(res.id);
+                finish_reservation(
+                    shared,
+                    res,
+                    &[LiveReservationStatus::Recording],
+                    LiveReservationStatus::Failed,
+                    Some("直播录制异常中断"),
+                    now,
+                );
+            }
+        }
+        Some(
+            Status::Running
+            | Status::Preparing
+            | Status::Queued
+            | Status::Waiting(_)
+            | Status::DiscardUnfinished,
+        ) => {}
     }
 }
 
 fn finish_reservation(
     shared: &Arc<Shared>,
     res: &LiveReservation,
+    expected_from: &[LiveReservationStatus],
     status: LiveReservationStatus,
     error: Option<&str>,
     now: i64,
@@ -549,24 +804,28 @@ fn finish_reservation(
         last_error: error,
         finished_at: Some(now),
     };
-    apply_reservation_patch(shared, res.id, &patch);
+    apply_reservation_patch_guarded(shared, res.id, expected_from, &patch);
 }
 
-fn apply_reservation_patch(
+fn apply_reservation_patch_guarded(
     shared: &Arc<Shared>,
     id: LiveReservationId,
+    expected_from: &[LiveReservationStatus],
     patch: &LiveReservationPatch<'_>,
-) {
+) -> bool {
     let updated = {
         let mut store = lock(&shared.store);
         shared.write_in(&mut store, |tx| {
-            transcode_store::update_live_reservation_state(tx, id, patch)
+            transcode_store::update_live_reservation_state_guarded(tx, id, expected_from, patch)
         })
     };
     if let Ok(Some(snap)) = updated {
         shared
             .events
             .send(Event::LiveReservationChanged(Box::new(snap)));
+        true
+    } else {
+        false
     }
 }
 
@@ -613,25 +872,20 @@ impl Handle {
         })
     }
 
-    /// 从本地已签名压缩包安装官方转码组件（强校验 minisign 签名与 SHA-256，解压并冒烟验活）。
+    /// 从本地已签名压缩包安装官方转码组件（互斥串行化、单句柄防 TOCTOU 验签、解压并冒烟验活）。
     pub fn transcode_install_component_archive(
         &self,
         spec: ComponentInstallSpec,
     ) -> JoinHandle<Result<ComponentState, TranscodeError>> {
         let shared = Arc::clone(&self.shared);
         self.shared.runtime.spawn_blocking(move || {
+            if shared.closed.load(Ordering::Relaxed) {
+                return Err(TranscodeError::Cancelled);
+            }
+            let _guard = lock(&shared.transcode.component_lock);
             let state = component::install_verified_archive(&shared.data_dir, &spec)?;
             shared.transcode.notify();
-            if let Ok(cfg) = {
-                let mut store = lock(&shared.store);
-                store
-                    .transaction()
-                    .and_then(|tx| transcode_store::load_config(&tx))
-            } {
-                shared
-                    .events
-                    .send(Event::TranscodeConfigChanged(Box::new(cfg)));
-            }
+            emit_config_changed(&shared);
             Ok(state)
         })
     }
@@ -642,8 +896,13 @@ impl Handle {
     ) -> JoinHandle<Result<ComponentState, TranscodeError>> {
         let shared = Arc::clone(&self.shared);
         self.shared.runtime.spawn_blocking(move || {
+            if shared.closed.load(Ordering::Relaxed) {
+                return Err(TranscodeError::Cancelled);
+            }
+            let _guard = lock(&shared.transcode.component_lock);
             let state = component::rollback_component(&shared.data_dir)?;
             shared.transcode.notify();
+            emit_config_changed(&shared);
             Ok(state)
         })
     }
@@ -652,12 +911,17 @@ impl Handle {
     pub fn transcode_uninstall_component(&self) -> JoinHandle<Result<(), TranscodeError>> {
         let shared = Arc::clone(&self.shared);
         self.shared.runtime.spawn_blocking(move || {
+            if shared.closed.load(Ordering::Relaxed) {
+                return Err(TranscodeError::Cancelled);
+            }
+            let _guard = lock(&shared.transcode.component_lock);
             component::uninstall_component(&shared.data_dir)?;
+            emit_config_changed(&shared);
             Ok(())
         })
     }
 
-    /// 提交一条后台有损转码作业（持久化入库并立即唤醒独立转码队列，绝不占用下载名额）。
+    /// 提交一条后台有损转码作业（轻量入队校验，不阻塞 UI/控制面；SHA-256 由后台 worker 首次启动时计算并锁定）。
     pub fn transcode_enqueue(&self, request: NewTranscodeRequest) -> Result<TranscodeJob, Error> {
         if self.shared.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
@@ -665,27 +929,42 @@ impl Handle {
         if !request.source_path.is_absolute() {
             return Err(Error::InvalidInput("源文件必须为绝对路径".to_owned()));
         }
+        // 轻量 stat 校验：拒绝目录、FIFO 管道与设备文件，避免挂起
+        validate_regular_input(&request.source_path)
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
         if let Some(dir) = &request.output_dir
             && !dir.is_absolute()
         {
             return Err(Error::InvalidInput("输出目录必须为绝对路径".to_owned()));
+        }
+        if let Some(name) = request.output_name.as_deref() {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || trimmed.contains(['/', '\\'])
+                || trimmed == "."
+                || trimmed == ".."
+            {
+                return Err(Error::InvalidInput(
+                    "输出文件名不合法（不得为空、含路径分隔符或相对目录名）".to_owned(),
+                ));
+            }
         }
         request
             .preset
             .validate()
             .map_err(|e| Error::InvalidInput(e.to_string()))?;
 
-        // 入队前立即校验原文件可读并锁定其 SHA-256，防止重试时源文件已被偷偷替换
-        let source_sha = component::sha256_file(&request.source_path)
-            .map_err(|e| Error::InvalidInput(e.to_string()))?;
         let mut store = lock(&self.shared.store);
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
         let job = self.shared.write_in(&mut store, |tx| {
             transcode_store::insert_transcode_job(
                 tx,
                 &NewTranscodeRow {
                     source_task_id: request.source_task_id,
                     source_path: &request.source_path,
-                    source_sha256: Some(&source_sha),
+                    source_sha256: None,
                     preset: &request.preset,
                     output_dir: request.output_dir.as_deref(),
                     output_name: request.output_name.as_deref(),
@@ -723,24 +1002,23 @@ impl Handle {
         Ok(job)
     }
 
-    /// 取消排队中或运行中的转码作业（运行中立即终止 FFmpeg 并删除临时文件，原文件不受任何影响）。
+    /// 取消排队中或运行中的转码作业（先锁 `store` 再查 `running`，杜绝竞态与对历史失败项误发事件）。
     pub fn transcode_cancel(&self, id: TranscodeJobId) -> Result<bool, Error> {
+        let mut store = lock(&self.shared.store);
         if self.shared.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
-        if self.shared.transcode.cancel(id) {
+        if self.shared.transcode.cancel_running_locked(id) {
             return Ok(true);
         }
-        let mut store = lock(&self.shared.store);
         let updated = self.shared.write_in(&mut store, |tx| {
-            transcode_store::mark_transcode_cancelled(tx, id)
+            transcode_store::mark_transcode_cancelled_if_status(tx, id, TranscodeJobStatus::Queued)
         })?;
         if let Some(job) = updated {
-            let cancelled = job.status == TranscodeJobStatus::Cancelled;
             self.shared
                 .events
                 .send(Event::TranscodeChanged(Box::new(job)));
-            return Ok(cancelled);
+            return Ok(true);
         }
         Ok(false)
     }
@@ -802,6 +1080,9 @@ impl Handle {
             request.title.trim().to_owned()
         };
         let mut store = lock(&self.shared.store);
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
         let reservation = self.shared.write_in(&mut store, |tx| {
             let active_count = transcode_store::list_active_live_reservations(tx)?.len();
             if active_count >= MAX_ACTIVE_LIVE_RESERVATIONS {
@@ -831,7 +1112,7 @@ impl Handle {
         Ok(reservation)
     }
 
-    /// 取消一条直播预约；若当前正在录制则同时优雅停止录制并保存已录内容。
+    /// 取消一条直播预约；立即中止在途探活并优雅停录/暂停正在准备或录制的关联任务。
     pub fn live_reservation_cancel(
         &self,
         id: LiveReservationId,
@@ -839,35 +1120,46 @@ impl Handle {
         if self.shared.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
+        self.shared.transcode.cancel_reservation_token(id);
         let now = unix_now();
-        let existing = {
+        let (updated, active_tid) = {
             let mut store = lock(&self.shared.store);
-            store
+            let existing = store
                 .transaction()
-                .and_then(|tx| transcode_store::get_live_reservation(&tx, id))?
+                .and_then(|tx| transcode_store::get_live_reservation(&tx, id))?;
+            let Some(res) = existing else {
+                return Ok(None);
+            };
+            let tid = res.active_task_id;
+            let updated = if res.status.is_active() {
+                self.shared.write_in(&mut store, |tx| {
+                    transcode_store::update_live_reservation_state_guarded(
+                        tx,
+                        id,
+                        &[
+                            LiveReservationStatus::Waiting,
+                            LiveReservationStatus::Polling,
+                            LiveReservationStatus::Recording,
+                        ],
+                        &LiveReservationPatch {
+                            status: LiveReservationStatus::Cancelled,
+                            active_task_id: None,
+                            segment_started_at: None,
+                            recorded_task_ids: &res.recorded_task_ids,
+                            last_probe_at: res.last_probe_at,
+                            last_error: None,
+                            finished_at: Some(now),
+                        },
+                    )
+                })?
+            } else {
+                Some(res)
+            };
+            (updated, tid)
         };
-        let Some(res) = existing else {
-            return Ok(None);
-        };
-        if let Some(tid) = res.active_task_id {
-            self.stop(tid);
+        if let Some(tid) = active_tid {
+            self.shared.stop_or_pause_task(tid);
         }
-        let mut store = lock(&self.shared.store);
-        let updated = self.shared.write_in(&mut store, |tx| {
-            transcode_store::update_live_reservation_state(
-                tx,
-                id,
-                &LiveReservationPatch {
-                    status: LiveReservationStatus::Cancelled,
-                    active_task_id: None,
-                    segment_started_at: None,
-                    recorded_task_ids: &res.recorded_task_ids,
-                    last_probe_at: res.last_probe_at,
-                    last_error: None,
-                    finished_at: Some(now),
-                },
-            )
-        })?;
         if let Some(snap) = &updated {
             self.shared
                 .events
@@ -876,7 +1168,7 @@ impl Handle {
         Ok(updated)
     }
 
-    /// 删除一条直播预约记录（若活跃会先取消并停录）。
+    /// 删除一条直播预约记录（若活跃会先取消探活并停录/暂停关联任务）。
     pub fn live_reservation_remove(&self, id: LiveReservationId) -> Result<bool, Error> {
         let _ = self.live_reservation_cancel(id)?;
         let mut store = lock(&self.shared.store);
@@ -902,5 +1194,18 @@ impl Handle {
         store
             .transaction()
             .and_then(|tx| transcode_store::get_live_reservation(&tx, id))
+    }
+}
+
+fn emit_config_changed(shared: &Arc<Shared>) {
+    if let Ok(cfg) = {
+        let mut store = lock(&shared.store);
+        store
+            .transaction()
+            .and_then(|tx| transcode_store::load_config(&tx))
+    } {
+        shared
+            .events
+            .send(Event::TranscodeConfigChanged(Box::new(cfg)));
     }
 }

@@ -4,8 +4,9 @@
 //! - 硬件编码器启动失败自动回退同格式软件编码器；
 //! - 磁盘余量预检 + 同目录临时文件 + 终验可读性与大小上限 + 永不覆盖原文件的原子落盘。
 
+use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -82,14 +83,15 @@ pub fn compute_target_size_budget(
     }
 
     let total_bps = ((payload_bytes as f64 * 8.0) / duration_secs).floor() as u64;
+    let audio_budget_cap = ((u128::from(total_bps) * 35) / 100) as u64;
     let audio_bitrate_per_track_bps = if audio_track_count == 0 {
         0
     } else {
         let mut chosen = 48_000u64;
         for cand in [128_000u64, 96_000, 64_000, 48_000] {
             let total_audio = cand.saturating_mul(audio_track_count as u64);
-            // 音频总码率不超过总预算 35% 且剩余视频码率不低于最低下限
-            if total_audio <= (total_bps * 35) / 100
+            // 音频总码率不超过总预算 35% 且剩余视频码率不低于最低下限（全程 u128 防大上限溢出）
+            if total_audio <= audio_budget_cap
                 && total_bps.saturating_sub(total_audio) >= MIN_VIDEO_BITRATE_BPS
             {
                 chosen = cand;
@@ -155,6 +157,11 @@ pub fn run_transcode(
     params: &RunTranscodeParams<'_>,
     mut on_progress: impl FnMut(TranscodeProgress),
 ) -> Result<TranscodeOutcome, TranscodeError> {
+    if !params.source_path.is_absolute() {
+        return Err(TranscodeError::InvalidInput(
+            "源文件路径必须为绝对路径".to_owned(),
+        ));
+    }
     params.preset.validate()?;
     if params.cancel.is_cancelled() {
         return Err(TranscodeError::Cancelled);
@@ -342,9 +349,21 @@ pub fn run_transcode(
             && actual_bytes > budget.target_bytes
         {
             if size_retries == 0 {
-                // 按实际超标比例压低视频码率再试一次，留 10% 额外收敛裕量
-                let ratio = (budget.target_bytes as f64 * 0.88) / (actual_bytes as f64);
-                let shrunk = ((budget.video_bitrate_bps as f64) * ratio).floor() as u64;
+                // 扣除固定音频流与容器封装开销后，仅按实际视频净占字节与目标净视频预算之比压低视频码率
+                let duration_secs = (duration_us.max(1) as f64) / 1_000_000.0;
+                let audio_bytes = ((budget
+                    .audio_bitrate_per_track_bps
+                    .saturating_mul(budget.audio_track_count as u64)
+                    as f64)
+                    * duration_secs
+                    / 8.0)
+                    .ceil() as u64;
+                let fixed_bytes = audio_bytes.saturating_add(budget.container_overhead_bytes);
+                let target_video_bytes = ((budget.target_bytes as f64 * 0.90).floor() as u64)
+                    .saturating_sub(fixed_bytes);
+                let actual_video_bytes = actual_bytes.saturating_sub(fixed_bytes).max(1);
+                let ratio = (target_video_bytes as f64) / (actual_video_bytes as f64);
+                let shrunk = ((budget.video_bitrate_bps as f64) * ratio.min(0.90)).floor() as u64;
                 if shrunk >= MIN_VIDEO_BITRATE_BPS {
                     size_retries += 1;
                     target_budget = Some(TargetSizeBudget {
@@ -497,18 +516,17 @@ fn order_candidates(list: &[EncoderChoice], prefer_hw: bool) -> Vec<EncoderChoic
     if prefer_hw {
         list.to_vec()
     } else {
-        let mut sw: Vec<EncoderChoice> = list
-            .iter()
+        // 显式关闭硬件加速时仅使用软件编码器，与界面「仅软件编码」语义严格一致
+        list.iter()
             .filter(|e| !e.accel.is_hardware())
             .cloned()
-            .collect();
-        let hw: Vec<EncoderChoice> = list
-            .iter()
-            .filter(|e| e.accel.is_hardware())
-            .cloned()
-            .collect();
-        sw.extend(hw);
-        sw
+            .collect()
+    }
+}
+
+fn push_str_args(args: &mut Vec<OsString>, items: &[&str]) {
+    for item in items {
+        args.push(OsString::from(item));
     }
 }
 
@@ -520,133 +538,144 @@ fn build_ffmpeg_args(
     encoder: &EncoderChoice,
     aac_encoder: &str,
     budget: Option<TargetSizeBudget>,
-) -> Vec<String> {
-    let mut args = vec![
-        "-nostdin".to_owned(),
-        "-hide_banner".to_owned(),
-        "-loglevel".to_owned(),
-        "error".to_owned(),
-        "-progress".to_owned(),
-        "pipe:1".to_owned(),
-        "-y".to_owned(),
-        "-i".to_owned(),
-        source_path.to_string_lossy().into_owned(),
-    ];
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    push_str_args(
+        &mut args,
+        &[
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-y",
+        ],
+    );
+    if encoder.accel == HwAccelKind::Vaapi {
+        push_str_args(&mut args, &["-vaapi_device", "/dev/dri/renderD128"]);
+    }
+    args.push(OsString::from("-i"));
+    args.push(source_path.as_os_str().to_os_string());
 
     match preset {
         TranscodePreset::ExportMp3 {
             bitrate_kbps,
             audio_stream_index,
         } => {
-            args.push("-vn".to_owned());
-            args.push("-map".to_owned());
+            args.push(OsString::from("-vn"));
+            args.push(OsString::from("-map"));
             if let Some(idx) = audio_stream_index {
-                args.push(format!("0:{idx}"));
+                args.push(OsString::from(format!("0:{idx}")));
             } else {
-                args.push("0:a:0".to_owned());
+                args.push(OsString::from("0:a:0"));
             }
-            args.extend([
-                "-map_metadata".to_owned(),
-                "0".to_owned(),
-                "-c:a".to_owned(),
-                encoder.name.clone(),
-                "-b:a".to_owned(),
-                format!("{bitrate_kbps}k"),
-                "-f".to_owned(),
-                "mp3".to_owned(),
-            ]);
+            let br = format!("{bitrate_kbps}k");
+            push_str_args(
+                &mut args,
+                &[
+                    "-map_metadata",
+                    "0",
+                    "-c:a",
+                    &encoder.name,
+                    "-b:a",
+                    &br,
+                    "-f",
+                    "mp3",
+                ],
+            );
         }
         TranscodePreset::CompatibleMp4 => {
             push_video_audio_maps(&mut args, probe);
-            args.extend([
-                "-c:v".to_owned(),
-                encoder.name.clone(),
-                "-pix_fmt".to_owned(),
-                "yuv420p".to_owned(),
-            ]);
+            push_str_args(&mut args, &["-c:v", &encoder.name]);
+            push_video_format_flags(&mut args, encoder);
             push_quality_flags(&mut args, encoder, false);
-            args.extend([
-                "-c:a".to_owned(),
-                aac_encoder.to_owned(),
-                "-b:a".to_owned(),
-                "192k".to_owned(),
-                "-movflags".to_owned(),
-                "+faststart".to_owned(),
-                "-f".to_owned(),
-                "mp4".to_owned(),
-            ]);
+            push_str_args(
+                &mut args,
+                &[
+                    "-c:a",
+                    aac_encoder,
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    "-f",
+                    "mp4",
+                ],
+            );
         }
         TranscodePreset::CompactHevc => {
             push_video_audio_maps(&mut args, probe);
-            args.extend([
-                "-c:v".to_owned(),
-                encoder.name.clone(),
-                "-pix_fmt".to_owned(),
-                "yuv420p".to_owned(),
-                "-tag:v".to_owned(),
-                "hvc1".to_owned(),
-            ]);
+            push_str_args(&mut args, &["-c:v", &encoder.name]);
+            push_video_format_flags(&mut args, encoder);
+            push_str_args(&mut args, &["-tag:v", "hvc1"]);
             push_quality_flags(&mut args, encoder, true);
-            args.extend([
-                "-c:a".to_owned(),
-                aac_encoder.to_owned(),
-                "-b:a".to_owned(),
-                "128k".to_owned(),
-                "-movflags".to_owned(),
-                "+faststart".to_owned(),
-                "-f".to_owned(),
-                "mp4".to_owned(),
-            ]);
+            push_str_args(
+                &mut args,
+                &[
+                    "-c:a",
+                    aac_encoder,
+                    "-b:a",
+                    "128k",
+                    "-movflags",
+                    "+faststart",
+                    "-f",
+                    "mp4",
+                ],
+            );
         }
         TranscodePreset::TargetSize { codec, .. } => {
             let budget = budget.expect("TargetSize 必已计算码率预算");
             push_video_audio_maps(&mut args, probe);
-            args.extend([
-                "-c:v".to_owned(),
-                encoder.name.clone(),
-                "-pix_fmt".to_owned(),
-                "yuv420p".to_owned(),
-            ]);
+            push_str_args(&mut args, &["-c:v", &encoder.name]);
+            push_video_format_flags(&mut args, encoder);
             if *codec == TargetVideoCodec::Hevc {
-                args.extend(["-tag:v".to_owned(), "hvc1".to_owned()]);
+                push_str_args(&mut args, &["-tag:v", "hvc1"]);
             }
             let vb = budget.video_bitrate_bps;
             let maxrate = (vb as f64 * 1.15).round() as u64;
             let bufsize = (vb as f64 * 1.5).round() as u64;
-            args.extend([
-                "-b:v".to_owned(),
-                vb.to_string(),
-                "-maxrate".to_owned(),
-                maxrate.to_string(),
-                "-bufsize".to_owned(),
-                bufsize.to_string(),
-            ]);
+            let vb_s = vb.to_string();
+            let mr_s = maxrate.to_string();
+            let bs_s = bufsize.to_string();
+            push_str_args(
+                &mut args,
+                &["-b:v", &vb_s, "-maxrate", &mr_s, "-bufsize", &bs_s],
+            );
             if budget.audio_track_count > 0 {
-                args.extend([
-                    "-c:a".to_owned(),
-                    aac_encoder.to_owned(),
-                    "-b:a".to_owned(),
-                    budget.audio_bitrate_per_track_bps.to_string(),
-                ]);
+                let ab_s = budget.audio_bitrate_per_track_bps.to_string();
+                push_str_args(&mut args, &["-c:a", aac_encoder, "-b:a", &ab_s]);
             }
-            args.extend([
-                "-movflags".to_owned(),
-                "+faststart".to_owned(),
-                "-f".to_owned(),
-                "mp4".to_owned(),
-            ]);
+            push_str_args(&mut args, &["-movflags", "+faststart", "-f", "mp4"]);
         }
     }
 
-    args.push(temp_output.to_string_lossy().into_owned());
+    args.push(temp_output.as_os_str().to_os_string());
     args
 }
 
-fn push_video_audio_maps(args: &mut Vec<String>, probe: &MediaProbe) {
-    // 映射首条正片视频轨与全部音轨（保留多音轨及其语言、默认轨标记），外加兼容文本软字幕
-    args.extend(["-map".to_owned(), "0:v:0".to_owned()]);
+fn push_video_format_flags(args: &mut Vec<OsString>, encoder: &EncoderChoice) {
+    if encoder.accel == HwAccelKind::Vaapi {
+        push_str_args(args, &["-vf", "format=nv12,hwupload"]);
+    } else {
+        push_str_args(args, &["-pix_fmt", "yuv420p"]);
+    }
+}
+
+fn push_video_audio_maps(args: &mut Vec<OsString>, probe: &MediaProbe) {
+    // 精确映射首条非封面正片视频轨（避免 0:v:0 为封面图时误编码为静态图）与全部音轨及兼容文本软字幕
+    if let Some(video) = probe
+        .tracks
+        .iter()
+        .find(|t| t.kind == StreamKind::Video && !t.is_attached_pic)
+    {
+        args.push(OsString::from("-map"));
+        args.push(OsString::from(format!("0:{}", video.index)));
+    } else {
+        push_str_args(args, &["-map", "0:v:0"]);
+    }
     if probe.tracks.iter().any(|t| t.kind == StreamKind::Audio) {
-        args.extend(["-map".to_owned(), "0:a".to_owned()]);
+        push_str_args(args, &["-map", "0:a"]);
     }
     let text_subs: Vec<usize> = probe
         .tracks
@@ -661,71 +690,60 @@ fn push_video_audio_maps(args: &mut Vec<String>, probe: &MediaProbe) {
         .map(|t| t.index)
         .collect();
     for idx in &text_subs {
-        args.extend(["-map".to_owned(), format!("0:{idx}")]);
+        args.push(OsString::from("-map"));
+        args.push(OsString::from(format!("0:{idx}")));
     }
     if !text_subs.is_empty() {
-        args.extend(["-c:s".to_owned(), "mov_text".to_owned()]);
+        push_str_args(args, &["-c:s", "mov_text"]);
     }
-    args.extend([
-        "-map_metadata".to_owned(),
-        "0".to_owned(),
-        "-map_chapters".to_owned(),
-        "0".to_owned(),
-    ]);
+    push_str_args(args, &["-map_metadata", "0", "-map_chapters", "0"]);
 }
 
-fn push_quality_flags(args: &mut Vec<String>, encoder: &EncoderChoice, is_hevc: bool) {
+fn push_quality_flags(args: &mut Vec<OsString>, encoder: &EncoderChoice, is_hevc: bool) {
     match encoder.accel {
         HwAccelKind::VideoToolbox => {
-            args.extend([
-                "-q:v".to_owned(),
-                if is_hevc { "58" } else { "65" }.to_owned(),
-            ]);
+            push_str_args(args, &["-q:v", if is_hevc { "58" } else { "65" }]);
         }
         HwAccelKind::Nvenc => {
-            args.extend([
-                "-preset".to_owned(),
-                "p5".to_owned(),
-                "-cq".to_owned(),
-                if is_hevc { "26" } else { "22" }.to_owned(),
-            ]);
+            push_str_args(
+                args,
+                &["-preset", "p5", "-cq", if is_hevc { "26" } else { "22" }],
+            );
         }
         HwAccelKind::Qsv => {
-            args.extend([
-                "-global_quality".to_owned(),
-                if is_hevc { "26" } else { "22" }.to_owned(),
-            ]);
+            push_str_args(
+                args,
+                &["-global_quality", if is_hevc { "26" } else { "22" }],
+            );
         }
         HwAccelKind::Amf => {
-            args.extend([
-                "-quality".to_owned(),
-                "balanced".to_owned(),
-                "-rc".to_owned(),
-                "cqp".to_owned(),
-            ]);
+            push_str_args(args, &["-quality", "balanced", "-rc", "cqp"]);
         }
         HwAccelKind::Vaapi => {
-            args.extend([
-                "-qp".to_owned(),
-                if is_hevc { "26" } else { "22" }.to_owned(),
-            ]);
+            push_str_args(args, &["-qp", if is_hevc { "26" } else { "22" }]);
         }
         HwAccelKind::Software => {
             if encoder.name == "libx264" || encoder.name == "libx265" {
-                args.extend([
-                    "-preset".to_owned(),
-                    "medium".to_owned(),
-                    "-crf".to_owned(),
-                    if is_hevc { "26" } else { "21" }.to_owned(),
-                ]);
+                push_str_args(
+                    args,
+                    &[
+                        "-preset",
+                        "medium",
+                        "-crf",
+                        if is_hevc { "26" } else { "21" },
+                    ],
+                );
             }
         }
     }
 }
 
+/// FFmpeg stderr 尾部缓冲上限（64 KiB），防止长片刷错导致内存溢出。
+const MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
+
 fn exec_ffmpeg_with_progress(
     ffmpeg_path: &Path,
-    args: &[String],
+    args: &[OsString],
     duration_us: i64,
     cancel: &CancelToken,
     mut on_permille: impl FnMut(u16),
@@ -764,10 +782,20 @@ fn exec_ffmpeg_with_progress(
         }
     });
     let stderr_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let mut reader = BufReader::new(stderr);
-        let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
-        buf
+        let mut ring = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut reader = stderr;
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            ring.extend_from_slice(&buf[..n]);
+            if ring.len() > MAX_STDERR_TAIL_BYTES * 2 {
+                let drop_n = ring.len() - MAX_STDERR_TAIL_BYTES;
+                ring.drain(..drop_n);
+            }
+        }
+        String::from_utf8_lossy(&ring).into_owned()
     });
 
     let mut last_permille = 0u16;
@@ -853,5 +881,170 @@ mod tests {
         // 120 秒双音轨视频却要求压到 200 KiB：物理上不可行，必须前置拒收
         let err = compute_target_size_budget(200 * 1024, 120_000_000, 2).unwrap_err();
         assert!(matches!(err, TranscodeError::TargetSizeImpossible { .. }));
+
+        // 大上限不发生 u64 乘法溢出
+        let big = compute_target_size_budget(1024 * 1024 * 1024 * 1024, 1_000_000, 2).unwrap();
+        assert_eq!(big.audio_bitrate_per_track_bps, 128_000);
+        assert!(compute_target_size_budget(1024 * 1024, 0, 1).is_err());
+    }
+
+    #[test]
+    fn builds_args_across_hw_backends_skips_attached_pic_and_filters_sw_only() {
+        let probe = MediaProbe {
+            path: PathBuf::from("/tmp/source.mkv"),
+            file_size: 1_000_000,
+            container: "matroska".to_owned(),
+            container_long: "Matroska / WebM".to_owned(),
+            duration_us: Some(12_000_000),
+            bitrate: None,
+            tracks: vec![
+                solen_toolbox::TrackInfo {
+                    index: 0,
+                    kind: StreamKind::Video,
+                    codec: "mjpeg".to_owned(),
+                    codec_id: 7,
+                    language: None,
+                    title: Some("cover".to_owned()),
+                    is_default: false,
+                    is_forced: false,
+                    is_attached_pic: true,
+                    bitrate: None,
+                    width: Some(320),
+                    height: Some(180),
+                    frame_rate_milli: None,
+                    pixel_format: None,
+                    dynamic_range: None,
+                    sample_rate: None,
+                    channels: None,
+                    recommended_audio_ext: None,
+                },
+                solen_toolbox::TrackInfo {
+                    index: 1,
+                    kind: StreamKind::Video,
+                    codec: "h264".to_owned(),
+                    codec_id: 27,
+                    language: None,
+                    title: None,
+                    is_default: true,
+                    is_forced: false,
+                    is_attached_pic: false,
+                    bitrate: None,
+                    width: Some(1920),
+                    height: Some(1080),
+                    frame_rate_milli: Some(25_000),
+                    pixel_format: Some("yuv420p".to_owned()),
+                    dynamic_range: Some(solen_toolbox::DynamicRange::Sdr),
+                    sample_rate: None,
+                    channels: None,
+                    recommended_audio_ext: None,
+                },
+                solen_toolbox::TrackInfo {
+                    index: 2,
+                    kind: StreamKind::Audio,
+                    codec: "aac".to_owned(),
+                    codec_id: 86018,
+                    language: Some("eng".to_owned()),
+                    title: None,
+                    is_default: true,
+                    is_forced: false,
+                    is_attached_pic: false,
+                    bitrate: Some(128_000),
+                    width: None,
+                    height: None,
+                    frame_rate_milli: None,
+                    pixel_format: None,
+                    dynamic_range: None,
+                    sample_rate: Some(48000),
+                    channels: Some(2),
+                    recommended_audio_ext: Some("m4a".to_owned()),
+                },
+                solen_toolbox::TrackInfo {
+                    index: 3,
+                    kind: StreamKind::Subtitle,
+                    codec: "subrip".to_owned(),
+                    codec_id: 94216,
+                    language: Some("zho".to_owned()),
+                    title: None,
+                    is_default: false,
+                    is_forced: false,
+                    is_attached_pic: false,
+                    bitrate: None,
+                    width: None,
+                    height: None,
+                    frame_rate_milli: None,
+                    pixel_format: None,
+                    dynamic_range: None,
+                    sample_rate: None,
+                    channels: None,
+                    recommended_audio_ext: None,
+                },
+            ],
+            chapters: Vec::new(),
+            covers: Vec::new(),
+            metadata: std::collections::BTreeMap::new(),
+        };
+
+        let src = Path::new("/tmp/source.mkv");
+        let dst = Path::new("/tmp/out.mp4");
+        for (name, accel) in [
+            ("h264_videotoolbox", HwAccelKind::VideoToolbox),
+            ("h264_nvenc", HwAccelKind::Nvenc),
+            ("h264_qsv", HwAccelKind::Qsv),
+            ("h264_amf", HwAccelKind::Amf),
+            ("h264_vaapi", HwAccelKind::Vaapi),
+            ("libx264", HwAccelKind::Software),
+        ] {
+            let enc = EncoderChoice {
+                name: name.to_owned(),
+                accel,
+            };
+            let args: Vec<String> = build_ffmpeg_args(
+                src,
+                dst,
+                &probe,
+                &TranscodePreset::CompatibleMp4,
+                &enc,
+                "aac",
+                None,
+            )
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+            // 跳过下标 0 的封面图，精确映射正片 0:1 与软字幕 0:3
+            assert!(args.windows(2).any(|w| w == ["-map", "0:1"]), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["-map", "0:3"]), "{args:?}");
+            assert!(
+                args.windows(2).any(|w| w == ["-c:s", "mov_text"]),
+                "{args:?}"
+            );
+            if accel == HwAccelKind::Vaapi {
+                assert!(args.contains(&"-vaapi_device".to_owned()));
+                assert!(args.contains(&"format=nv12,hwupload".to_owned()));
+            }
+        }
+
+        // 关闭硬件加速时仅保留软件编码器，不混入硬件候选
+        let mixed = vec![
+            EncoderChoice {
+                name: "h264_videotoolbox".to_owned(),
+                accel: HwAccelKind::VideoToolbox,
+            },
+            EncoderChoice {
+                name: "libx264".to_owned(),
+                accel: HwAccelKind::Software,
+            },
+        ];
+        let sw_only = order_candidates(&mixed, false);
+        assert_eq!(sw_only.len(), 1);
+        assert_eq!(sw_only[0].name, "libx264");
+        assert_eq!(
+            parse_progress_out_time_us("out_time_us=123456"),
+            Some(123456)
+        );
+        assert_eq!(
+            parse_progress_out_time_us("out_time_ms=654321"),
+            Some(654321)
+        );
+        assert_eq!(parse_progress_out_time_us("frame=10"), None);
     }
 }

@@ -8,7 +8,7 @@
 //! 防止其他版本或其他文件的合法签名被拿来冒充。
 
 use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ const VERSIONS_DIR: &str = "versions";
 const STATE_FILE: &str = "current.json";
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 1024;
 
 /// 官方转码组件远端清单条目（按目标平台架构匹配）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +89,11 @@ pub fn current_target_triple() -> &'static str {
 
 fn validate_version_id(version: &str) -> Result<&str, TranscodeError> {
     let trimmed = version.trim();
-    if trimmed.is_empty()
+    let first_ok = trimmed
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric());
+    if !first_ok
         || trimmed.len() > 64
         || !trimmed
             .bytes()
@@ -102,6 +107,13 @@ fn validate_version_id(version: &str) -> Result<&str, TranscodeError> {
     Ok(trimmed)
 }
 
+fn random_hex_suffix() -> Result<String, TranscodeError> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| TranscodeError::Component(format!("生成临时随机标识失败：{e}")))?;
+    Ok(hex_lower(&bytes))
+}
+
 fn binary_name() -> &'static str {
     if cfg!(windows) {
         "ffmpeg.exe"
@@ -110,14 +122,34 @@ fn binary_name() -> &'static str {
     }
 }
 
-/// 读取当前已安装的官方转码组件状态；未安装时返回 `Ok(None)`。
+/// 读取当前已安装的官方转码组件状态；未安装或状态文件指向目录外路径时返回 `Ok(None)`。
 pub fn read_state(data_dir: &Path) -> Result<Option<ComponentState>, TranscodeError> {
-    let path = component_root(data_dir).join(STATE_FILE);
+    let root = component_root(data_dir);
+    let path = root.join(STATE_FILE);
     match fs::read_to_string(&path) {
         Ok(text) => {
             let state: ComponentState = serde_json::from_str(&text)
                 .map_err(|e| TranscodeError::Component(format!("组件状态文件损坏：{e}")))?;
-            if !state.binary_path.is_file() {
+            let version = match validate_version_id(&state.installed_version) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            let expected_bin = root.join(VERSIONS_DIR).join(version).join(binary_name());
+            if state.binary_path != expected_bin {
+                return Ok(None);
+            }
+            let meta = match fs::symlink_metadata(&expected_bin) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(cause) => {
+                    return Err(TranscodeError::Io {
+                        action: "检查转码组件二进制",
+                        path: expected_bin,
+                        cause,
+                    });
+                }
+            };
+            if !meta.is_file() {
                 return Ok(None);
             }
             Ok(Some(state))
@@ -132,7 +164,7 @@ pub fn read_state(data_dir: &Path) -> Result<Option<ComponentState>, TranscodeEr
 }
 
 /// 校验 `.minisig` 签名（可信注释须精确等于 `solen-transcode <version> <asset_name>`）与 SHA-256，
-/// 安全解压出 `ffmpeg(.exe)` 并冒烟验活，最后原子切换 `current.json`（保留旧版以支持一键回退）。
+/// 在同一文件句柄上流式验签并安全解压出 `ffmpeg(.exe)`（消除 TOCTOU），冒烟验活后原子切换 `current.json`（保留旧版以支持一键回退）。
 pub fn install_verified_archive(
     data_dir: &Path,
     spec: &ComponentInstallSpec,
@@ -145,18 +177,25 @@ pub fn install_verified_archive(
             spec.asset_name
         )));
     }
-    let archive_meta = fs::metadata(&spec.archive_path).map_err(|cause| TranscodeError::Io {
-        action: "读取组件安装包",
+    let mut archive_file = File::open(&spec.archive_path).map_err(|cause| TranscodeError::Io {
+        action: "打开组件安装包",
         path: spec.archive_path.clone(),
         cause,
     })?;
+    let archive_meta = archive_file
+        .metadata()
+        .map_err(|cause| TranscodeError::Io {
+            action: "读取组件安装包元信息",
+            path: spec.archive_path.clone(),
+            cause,
+        })?;
     if !archive_meta.is_file() || archive_meta.len() > MAX_ARCHIVE_BYTES {
         return Err(TranscodeError::ComponentVerify(
             "组件安装包不是常规文件或超出允许大小上限".to_owned(),
         ));
     }
 
-    // 1. minisign 签名与可信注释强校验 + SHA-256 同步流式计算
+    // 1. 在同一句柄上流式校验 minisign 签名、可信注释与压缩包 SHA-256（杜绝验签后替换文件 TOCTOU）
     let key = parse_public_key(&spec.public_key)?;
     let signature = minisign_verify::Signature::decode(&spec.signature_text)
         .map_err(|e| TranscodeError::ComponentVerify(format!("组件签名解析失败：{e}")))?;
@@ -167,15 +206,23 @@ pub fn install_verified_archive(
             signature.trusted_comment()
         )));
     }
-    let actual_sha = verify_stream_and_sha256(&spec.archive_path, &key, &signature)?;
+    let archive_sha =
+        verify_file_and_sha256(&mut archive_file, &spec.archive_path, &key, &signature)?;
     let expected_sha = spec.expected_sha256.trim().to_ascii_lowercase();
-    if !expected_sha.is_empty() && actual_sha != expected_sha {
+    if !expected_sha.is_empty() && archive_sha != expected_sha {
         return Err(TranscodeError::ComponentVerify(format!(
-            "组件 SHA-256 不匹配（期望 {expected_sha}，实际 {actual_sha}）"
+            "组件 SHA-256 不匹配（期望 {expected_sha}，实际 {archive_sha}）"
         )));
     }
+    archive_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|cause| TranscodeError::Io {
+            action: "重置组件压缩包读取位置",
+            path: spec.archive_path.clone(),
+            cause,
+        })?;
 
-    // 2. 安全解压到临时暂存目录，防止半截目录污染正式版本目录
+    // 2. 使用随机暂存目录安全解压，防止并发碰撞或半截目录污染正式版本目录
     let root = component_root(data_dir);
     let versions_dir = root.join(VERSIONS_DIR);
     fs::create_dir_all(&versions_dir).map_err(|cause| TranscodeError::Io {
@@ -183,27 +230,30 @@ pub fn install_verified_archive(
         path: versions_dir.clone(),
         cause,
     })?;
-    let stage_dir = versions_dir.join(format!(".stage-{version}-{}", unix_now()));
-    if stage_dir.exists() {
-        let _ = fs::remove_dir_all(&stage_dir);
-    }
+    let stage_dir = versions_dir.join(format!(".stage-{version}-{}", random_hex_suffix()?));
     fs::create_dir_all(&stage_dir).map_err(|cause| TranscodeError::Io {
         action: "创建组件暂存目录",
         path: stage_dir.clone(),
         cause,
     })?;
 
+    let final_dir = versions_dir.join(version);
+    let mut moved_to_final = false;
     let install_result = (|| -> Result<ComponentState, TranscodeError> {
-        let extracted_bin = extract_ffmpeg_from_zip(&spec.archive_path, &stage_dir)?;
-        // 3. 冒烟验证解压出的 FFmpeg 二进制真实可执行且返回版本号
+        let extracted_bin = extract_ffmpeg_from_zip_file(archive_file, &stage_dir)?;
+        // 3. 冒烟验证解压出的 FFmpeg 二进制真实可执行且返回版本号，并统一记录二进制 SHA-256
         let _caps = probe_ffmpeg_binary(
             &extracted_bin,
             FfmpegSource::OfficialComponent {
                 version: version.to_owned(),
             },
         )?;
+        let bin_sha = sha256_file(&extracted_bin)?;
 
-        let final_dir = versions_dir.join(version);
+        let previous = read_state(data_dir)?
+            .map(|s| s.installed_version)
+            .filter(|prev| prev != version);
+
         if final_dir.exists() {
             fs::remove_dir_all(&final_dir).map_err(|cause| TranscodeError::Io {
                 action: "替换同版本组件目录",
@@ -216,16 +266,14 @@ pub fn install_verified_archive(
             path: final_dir.clone(),
             cause,
         })?;
+        moved_to_final = true;
         let final_bin = final_dir.join(binary_name());
-        let previous = read_state(data_dir)?
-            .map(|s| s.installed_version)
-            .filter(|prev| prev != version);
 
         let state = ComponentState {
             installed_version: version.to_owned(),
             previous_version: previous,
             binary_path: final_bin,
-            sha256: actual_sha,
+            sha256: bin_sha,
             installed_at: unix_now(),
             source_url: spec.source_url.clone(),
         };
@@ -235,6 +283,9 @@ pub fn install_verified_archive(
 
     if install_result.is_err() {
         let _ = fs::remove_dir_all(&stage_dir);
+        if moved_to_final {
+            let _ = fs::remove_dir_all(&final_dir);
+        }
     }
     install_result
 }
@@ -303,7 +354,8 @@ fn parse_public_key(raw: &str) -> Result<minisign_verify::PublicKey, TranscodeEr
     .map_err(|e| TranscodeError::ComponentVerify(format!("组件验签公钥无效：{e}")))
 }
 
-fn verify_stream_and_sha256(
+fn verify_file_and_sha256(
+    file: &mut File,
     path: &Path,
     key: &minisign_verify::PublicKey,
     signature: &minisign_verify::Signature,
@@ -312,11 +364,6 @@ fn verify_stream_and_sha256(
         .verify_stream(signature)
         .map_err(|e| TranscodeError::ComponentVerify(format!("初始化签名校验器失败：{e}")))?;
     let mut hasher = Sha256::new();
-    let mut file = File::open(path).map_err(|cause| TranscodeError::Io {
-        action: "打开组件压缩包",
-        path: path.to_path_buf(),
-        cause,
-    })?;
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = file.read(&mut buf).map_err(|cause| TranscodeError::Io {
@@ -336,22 +383,21 @@ fn verify_stream_and_sha256(
     Ok(hex_lower(&hasher.finalize()))
 }
 
-fn extract_ffmpeg_from_zip(
-    archive_path: &Path,
-    dest_dir: &Path,
-) -> Result<PathBuf, TranscodeError> {
-    let file = File::open(archive_path).map_err(|cause| TranscodeError::Io {
-        action: "打开组件压缩包",
-        path: archive_path.to_path_buf(),
-        cause,
-    })?;
+fn extract_ffmpeg_from_zip_file(file: File, dest_dir: &Path) -> Result<PathBuf, TranscodeError> {
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| TranscodeError::ComponentVerify(format!("组件压缩包格式无效：{e}")))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(TranscodeError::ComponentVerify(format!(
+            "组件压缩包条目过多（{} > {MAX_ZIP_ENTRIES}）",
+            archive.len()
+        )));
+    }
     let wanted_name = binary_name();
-    let mut found_bin: Option<PathBuf> = None;
+    let mut target_index: Option<usize> = None;
 
+    // 先全量扫描全部条目，杜绝符号链接、路径穿越与超限条目藏在目标文件之后
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| TranscodeError::ComponentVerify(format!("读取压缩包条目失败：{e}")))?;
         let raw_name = entry
@@ -377,61 +423,68 @@ fn extract_ffmpeg_from_zip(
         if entry.is_dir() {
             continue;
         }
-        let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !file_name.eq_ignore_ascii_case(wanted_name) {
-            continue;
-        }
-        if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
-            return Err(TranscodeError::ComponentVerify(
-                "解压出的 FFmpeg 二进制超出大小上限".to_owned(),
-            ));
-        }
-        let target = dest_dir.join(wanted_name);
-        let mut out = File::create(&target).map_err(|cause| TranscodeError::Io {
-            action: "写出 FFmpeg 二进制",
-            path: target.clone(),
-            cause,
-        })?;
-        let mut limited = entry.by_ref().take(MAX_EXTRACTED_BINARY_BYTES + 1);
-        let written = io::copy(&mut limited, &mut out).map_err(|cause| TranscodeError::Io {
-            action: "解压 FFmpeg 二进制",
-            path: target.clone(),
-            cause,
-        })?;
-        if written > MAX_EXTRACTED_BINARY_BYTES {
-            return Err(TranscodeError::ComponentVerify(
-                "解压出的 FFmpeg 二进制超出大小上限".to_owned(),
-            ));
-        }
-        out.sync_all().map_err(|cause| TranscodeError::Io {
-            action: "同步 FFmpeg 二进制",
-            path: target.clone(),
-            cause,
-        })?;
-        #[cfg(unix)]
+        if let Some(file_name) = rel.file_name().and_then(|n| n.to_str())
+            && file_name.eq_ignore_ascii_case(wanted_name)
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).map_err(|cause| {
-                TranscodeError::Io {
-                    action: "设置可执行权限",
-                    path: target.clone(),
-                    cause,
-                }
-            })?;
+            if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+                return Err(TranscodeError::ComponentVerify(
+                    "解压出的 FFmpeg 二进制超出大小上限".to_owned(),
+                ));
+            }
+            if target_index.is_none() {
+                target_index = Some(i);
+            }
         }
-        found_bin = Some(target);
-        break;
     }
 
-    found_bin
-        .ok_or_else(|| TranscodeError::ComponentVerify(format!("组件压缩包内未找到 {wanted_name}")))
+    let Some(idx) = target_index else {
+        return Err(TranscodeError::ComponentVerify(format!(
+            "组件压缩包内未找到 {wanted_name}"
+        )));
+    };
+
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| TranscodeError::ComponentVerify(format!("读取目标条目失败：{e}")))?;
+    let target = dest_dir.join(wanted_name);
+    let mut out = File::create(&target).map_err(|cause| TranscodeError::Io {
+        action: "写出 FFmpeg 二进制",
+        path: target.clone(),
+        cause,
+    })?;
+    let mut limited = entry.by_ref().take(MAX_EXTRACTED_BINARY_BYTES + 1);
+    let written = io::copy(&mut limited, &mut out).map_err(|cause| TranscodeError::Io {
+        action: "解压 FFmpeg 二进制",
+        path: target.clone(),
+        cause,
+    })?;
+    if written > MAX_EXTRACTED_BINARY_BYTES {
+        return Err(TranscodeError::ComponentVerify(
+            "解压出的 FFmpeg 二进制超出大小上限".to_owned(),
+        ));
+    }
+    out.sync_all().map_err(|cause| TranscodeError::Io {
+        action: "同步 FFmpeg 二进制",
+        path: target.clone(),
+        cause,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).map_err(|cause| {
+            TranscodeError::Io {
+                action: "设置可执行权限",
+                path: target.clone(),
+                cause,
+            }
+        })?;
+    }
+    Ok(target)
 }
 
 fn write_state_atomic(root: &Path, state: &ComponentState) -> Result<(), TranscodeError> {
     let target = root.join(STATE_FILE);
-    let temp = root.join(format!(".{STATE_FILE}.part"));
+    let temp = root.join(format!(".{STATE_FILE}.{}.part", random_hex_suffix()?));
     let json = serde_json::to_vec_pretty(state)
         .map_err(|e| TranscodeError::Component(format!("序列化组件状态失败：{e}")))?;
     let mut file = File::create(&temp).map_err(|cause| TranscodeError::Io {
@@ -439,22 +492,29 @@ fn write_state_atomic(root: &Path, state: &ComponentState) -> Result<(), Transco
         path: temp.clone(),
         cause,
     })?;
-    file.write_all(&json).map_err(|cause| TranscodeError::Io {
-        action: "写入组件状态临时文件",
-        path: temp.clone(),
-        cause,
-    })?;
-    file.sync_all().map_err(|cause| TranscodeError::Io {
-        action: "同步组件状态临时文件",
-        path: temp.clone(),
-        cause,
-    })?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(&json)?;
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
-    fs::rename(&temp, &target).map_err(|cause| TranscodeError::Io {
-        action: "更新组件状态文件",
-        path: target,
-        cause,
-    })
+    if let Err(cause) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(TranscodeError::Io {
+            action: "写入组件状态临时文件",
+            path: temp,
+            cause,
+        });
+    }
+    if let Err(cause) = fs::rename(&temp, &target) {
+        let _ = fs::remove_file(&temp);
+        return Err(TranscodeError::Io {
+            action: "更新组件状态文件",
+            path: target,
+            cause,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String, TranscodeError> {
@@ -500,6 +560,8 @@ mod tests {
     #[test]
     fn rejects_invalid_version_and_zip_slip_entries() {
         assert!(validate_version_id("../evil").is_err());
+        assert!(validate_version_id(".").is_err());
+        assert!(validate_version_id(".hidden").is_err());
         assert!(validate_version_id("").is_err());
         assert!(validate_version_id("8.0.1-solen1").is_ok());
         assert!(!current_target_triple().is_empty());
@@ -514,7 +576,8 @@ mod tests {
             zw.write_all(b"evil").unwrap();
             zw.finish().unwrap();
         }
-        let err = extract_ffmpeg_from_zip(&bad_zip, tmp.path()).unwrap_err();
+        let err =
+            extract_ffmpeg_from_zip_file(File::open(&bad_zip).unwrap(), tmp.path()).unwrap_err();
         assert!(matches!(err, TranscodeError::ComponentVerify(_)), "{err:?}");
 
         // 缺少目标二进制文件的压缩包也被拒绝
@@ -527,7 +590,8 @@ mod tests {
             zw.write_all(b"hi").unwrap();
             zw.finish().unwrap();
         }
-        let err = extract_ffmpeg_from_zip(&empty_zip, tmp.path()).unwrap_err();
+        let err =
+            extract_ffmpeg_from_zip_file(File::open(&empty_zip).unwrap(), tmp.path()).unwrap_err();
         assert!(matches!(err, TranscodeError::ComponentVerify(_)), "{err:?}");
     }
 
@@ -599,7 +663,8 @@ mod tests {
             }
             let extract_dir = tmp.path().join("extracted");
             std::fs::create_dir_all(&extract_dir).unwrap();
-            let extracted = extract_ffmpeg_from_zip(&good_zip, &extract_dir).unwrap();
+            let extracted =
+                extract_ffmpeg_from_zip_file(File::open(&good_zip).unwrap(), &extract_dir).unwrap();
             assert!(extracted.is_file());
 
             // 写入 v2 状态（前版本 v1）并执行回退 -> v1，再卸载清空
@@ -624,6 +689,91 @@ mod tests {
 
             uninstall_component(&data_dir).unwrap();
             assert!(read_state(&data_dir).unwrap().is_none());
+        }
+
+        // 校验 read_state 防逃逸：指向受管目录之外的 binary_path 或非法版本号必须返回 None
+        let root = component_root(&data_dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let escaped = ComponentState {
+            installed_version: "8.0.1".to_owned(),
+            previous_version: None,
+            binary_path: tmp.path().join("outside_ffmpeg"),
+            sha256: "00".repeat(32),
+            installed_at: unix_now(),
+            source_url: None,
+        };
+        write_state_atomic(&root, &escaped).unwrap();
+        assert!(read_state(&data_dir).unwrap().is_none());
+
+        let bad_ver = ComponentState {
+            installed_version: "../evil".to_owned(),
+            ..escaped
+        };
+        write_state_atomic(&root, &bad_ver).unwrap();
+        assert!(read_state(&data_dir).unwrap().is_none());
+
+        // 损坏的 current.json 必须返回显式错误而非静默降级
+        std::fs::write(root.join(STATE_FILE), "{bad json").unwrap();
+        assert!(matches!(
+            read_state(&data_dir),
+            Err(TranscodeError::Component(_))
+        ));
+
+        // 压缩包包含符号链接条目必须被拒收，且不依赖宿主 ffmpeg 验证回退路径
+        #[cfg(unix)]
+        {
+            let sym_zip = tmp.path().join("sym.zip");
+            {
+                let f = File::create(&sym_zip).unwrap();
+                let mut zw = zip::ZipWriter::new(f);
+                zw.add_symlink(
+                    "ffmpeg",
+                    "/bin/sh",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zw.finish().unwrap();
+            }
+            let err = extract_ffmpeg_from_zip_file(File::open(&sym_zip).unwrap(), tmp.path())
+                .unwrap_err();
+            assert!(matches!(err, TranscodeError::ComponentVerify(_)), "{err:?}");
+
+            let mock_data = tmp.path().join("mock_data");
+            let mock_root = component_root(&mock_data);
+            let v1_dir = mock_root.join(VERSIONS_DIR).join("1.0.0");
+            let v2_dir = mock_root.join(VERSIONS_DIR).join("1.1.0");
+            std::fs::create_dir_all(&v1_dir).unwrap();
+            std::fs::create_dir_all(&v2_dir).unwrap();
+            let v1_bin = v1_dir.join(binary_name());
+            let v2_bin = v2_dir.join(binary_name());
+            let script = "#!/bin/sh\ncase \"$*\" in\n  *-version*) echo 'ffmpeg version 7.1-mock Copyright (c) 2000-2025 the FFmpeg developers'; exit 0 ;;\n  *) echo ' V..... libx264 H.264'; echo ' A..... aac AAC'; exit 0 ;;\nesac\n";
+            use std::os::unix::fs::PermissionsExt as _;
+            for bin in [&v1_bin, &v2_bin] {
+                std::fs::write(bin, script).unwrap();
+                std::fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let st_no_prev = ComponentState {
+                installed_version: "1.1.0".to_owned(),
+                previous_version: None,
+                binary_path: v2_bin.clone(),
+                sha256: sha256_file(&v2_bin).unwrap(),
+                installed_at: unix_now(),
+                source_url: None,
+            };
+            write_state_atomic(&mock_root, &st_no_prev).unwrap();
+            assert!(rollback_component(&mock_data).is_err());
+
+            let st_with_prev = ComponentState {
+                previous_version: Some("1.0.0".to_owned()),
+                ..st_no_prev
+            };
+            write_state_atomic(&mock_root, &st_with_prev).unwrap();
+            let rolled = rollback_component(&mock_data).unwrap();
+            assert_eq!(rolled.installed_version, "1.0.0");
+            assert_eq!(rolled.previous_version.as_deref(), Some("1.1.0"));
+
+            std::fs::remove_file(&v2_bin).unwrap();
+            assert!(rollback_component(&mock_data).is_err());
         }
     }
 }

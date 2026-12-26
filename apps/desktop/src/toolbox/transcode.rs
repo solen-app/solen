@@ -171,12 +171,12 @@ impl ToolboxView {
                     cx.notify();
                     return;
                 };
-                if !mb.is_finite() || mb < 0.2 {
+                if !mb.is_finite() || mb < 0.2 || mb > 1_048_576.0 {
                     self.feedback = Some((
                         tr!(
-                            "目标体积上限需至少 0.2 MB",
-                            "目標體積上限須至少 0.2 MB",
-                            "Target size must be at least 0.2 MB"
+                            "目标体积上限需在 0.2 MB 至 1 TB 之间",
+                            "目標體積上限須在 0.2 MB 至 1 TB 之間",
+                            "Target size must be between 0.2 MB and 1 TB"
                         )
                         .to_owned(),
                         true,
@@ -252,7 +252,9 @@ impl ToolboxView {
 
     pub(super) fn cancel_transcode_job(&mut self, id: TranscodeJobId, cx: &mut Context<Self>) {
         let service = self.tasks.read(cx).service().clone();
-        let _ = service.transcode_cancel(id);
+        if let Err(err) = service.transcode_cancel(id) {
+            self.feedback = Some((crate::i18n::error(&err), true));
+        }
         if let Ok(list) = service.transcode_list() {
             self.transcode_jobs = list;
         }
@@ -261,7 +263,9 @@ impl ToolboxView {
 
     pub(super) fn clear_finished_transcode_jobs(&mut self, cx: &mut Context<Self>) {
         let service = self.tasks.read(cx).service().clone();
-        let _ = service.transcode_clear_finished();
+        if let Err(err) = service.transcode_clear_finished() {
+            self.feedback = Some((crate::i18n::error(&err), true));
+        }
         if let Ok(list) = service.transcode_list() {
             self.transcode_jobs = list;
         }
@@ -389,7 +393,9 @@ impl ToolboxView {
         cx: &mut Context<Self>,
     ) {
         let service = self.tasks.read(cx).service().clone();
-        let _ = service.live_reservation_cancel(id);
+        if let Err(err) = service.live_reservation_cancel(id) {
+            self.feedback = Some((crate::i18n::error(&err), true));
+        }
         if let Ok(list) = service.live_reservation_list() {
             self.live_reservations = list;
         }
@@ -402,7 +408,9 @@ impl ToolboxView {
         cx: &mut Context<Self>,
     ) {
         let service = self.tasks.read(cx).service().clone();
-        let _ = service.live_reservation_remove(id);
+        if let Err(err) = service.live_reservation_remove(id) {
+            self.feedback = Some((crate::i18n::error(&err), true));
+        }
         if let Ok(list) = service.live_reservation_list() {
             self.live_reservations = list;
         }
@@ -428,11 +436,16 @@ impl ToolboxView {
         let status_text = if self.transcode_probing {
             tr!("正在探测转码引擎…", "正在偵測轉碼引擎…", "Probing FFmpeg…").to_owned()
         } else if let Some(active) = env.and_then(|e| e.active_ffmpeg.as_ref()) {
-            let accel = active
+            let accel = match active
                 .preferred_h264
                 .as_ref()
                 .map_or(HwAccelKind::Software, |e| e.accel)
-                .label();
+            {
+                HwAccelKind::Software => {
+                    tr!("CPU 软件编码", "CPU 軟體編碼", "CPU Software").to_owned()
+                }
+                other => other.label().to_owned(),
+            };
             format!("FFmpeg {} · {accel}", active.version)
         } else {
             tr!(
@@ -442,6 +455,8 @@ impl ToolboxView {
             )
             .to_owned()
         };
+
+        let is_custom_mode = cfg.is_some_and(|c| c.engine_mode != TranscodeEngineMode::Auto);
 
         let is_ready = env.and_then(|e| e.active_ffmpeg.as_ref()).is_some();
 
@@ -503,6 +518,21 @@ impl ToolboxView {
                                     cx.listener(|this, _, _, cx| this.pick_custom_ffmpeg(cx)),
                                 ),
                             )
+                            .when(is_custom_mode, |row| {
+                                row.child(
+                                    Button::new(
+                                        "tc-reset-auto",
+                                        tr!("恢复自动", "恢復自動", "Auto"),
+                                        Kind::Text,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.reset_transcode_engine_auto(cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 Button::new(
                                     "tc-reprobe",
@@ -512,7 +542,7 @@ impl ToolboxView {
                                 .size(Size::Small)
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.reset_transcode_engine_auto(cx);
+                                        this.refresh_transcode_env(cx);
                                     },
                                 )),
                             ),

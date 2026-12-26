@@ -650,6 +650,19 @@ impl Outbox {
                 }
                 crate::TranscodeJobStatus::Queued | crate::TranscodeJobStatus::Running => {}
             },
+            Event::LiveReservationChanged(res) => match res.status {
+                crate::LiveReservationStatus::Done | crate::LiveReservationStatus::Cancelled => {
+                    wake = true;
+                }
+                crate::LiveReservationStatus::Failed => {
+                    self.saw_failed_or_waiting.store(true, Ordering::Release);
+                    self.checksum_failures.fetch_add(1, Ordering::AcqRel);
+                    wake = true;
+                }
+                crate::LiveReservationStatus::Waiting
+                | crate::LiveReservationStatus::Polling
+                | crate::LiveReservationStatus::Recording => {}
+            },
             _ => {}
         }
         record_event_log(&self.app_log, &event);
@@ -1607,7 +1620,6 @@ impl Service {
         self.shared.cancel_all_batch_probers();
         self.shared.bulk_downloads.cancel_all();
         self.shared.toolbox.cancel_all_and_close();
-        self.shared.transcode.cancel_all();
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());
@@ -1616,6 +1628,8 @@ impl Service {
         drop(lock(&self.shared.speed_task).take());
         drop(lock(&self.shared.schedule_task).take());
         drop(lock(&self.shared.transcode_task).take());
+        // 先停调度循环再取消在途转码与探活，杜绝退出瞬间派发出孤儿 FFmpeg 子进程
+        self.shared.transcode.cancel_all();
         drop(lock(&self.shared.proxy_probe).take());
         let runtime = self.runtime.as_ref().expect("运行时只在释放时取走");
         runtime.block_on(self.shared.cancel_all_plugin_flows());
@@ -8994,13 +9008,20 @@ async fn run_scheduler(shared: Weak<Shared>) {
             strong.events.take_after_queue_signals();
         let action_enabled = lock(&strong.after_queue).action != crate::AfterQueueAction::None;
         if action_enabled {
-            let tasks_res = {
+            let snapshot_res = {
                 let mut store = lock(&strong.store);
-                store.transaction().and_then(|tx| store::list(&tx))
+                store.transaction().and_then(|tx| {
+                    let tasks = store::list(&tx)?;
+                    let active_transcodes =
+                        crate::transcode_store::count_active_transcode_jobs(&tx)?;
+                    let active_reservations =
+                        crate::transcode_store::count_active_live_reservations(&tx)?;
+                    Ok((tasks, active_transcodes, active_reservations))
+                })
             };
             let mut emit_state: Option<crate::AfterQueueState> = None;
             let mut trigger_action: Option<crate::AfterQueueAction> = None;
-            match tasks_res {
+            match snapshot_res {
                 Err(_) => {
                     // 读库失败绝不以空列表替代真实状态；若正在倒计时则中止倒计时等待恢复
                     let mut aq = lock(&strong.after_queue);
@@ -9016,9 +9037,9 @@ async fn run_scheduler(shared: Weak<Shared>) {
                         emit_state = Some(aq.snapshot());
                     }
                 }
-                Ok(tasks) => {
+                Ok((tasks, active_transcodes, active_reservations)) => {
                     let active_post_processing =
-                        lock(&strong.checksums).len() + strong.transcode_active_count();
+                        lock(&strong.checksums).len() + active_transcodes + active_reservations;
                     let now = Instant::now();
                     let mut aq = lock(&strong.after_queue);
                     if aq.action != crate::AfterQueueAction::None {

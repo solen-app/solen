@@ -71,8 +71,10 @@ pub enum TasksEvent {
     BrowserChanged,
     /// 离线无损工具箱作业进度或终态发生了变化
     ToolboxChanged,
-    /// 后台有损转码队列或引擎配置发生了变化
+    /// 后台有损转码队列作业发生了变化
     TranscodeChanged,
+    /// 后台有损转码配置或组件状态发生了变化
+    TranscodeConfigChanged,
     /// 直播预约状态发生了变化
     LiveReservationChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
@@ -717,8 +719,11 @@ impl Tasks {
             Event::ToolboxChanged(_) => {
                 cx.emit(TasksEvent::ToolboxChanged);
             }
-            Event::TranscodeChanged(_) | Event::TranscodeConfigChanged(_) => {
+            Event::TranscodeChanged(_) => {
                 cx.emit(TasksEvent::TranscodeChanged);
+            }
+            Event::TranscodeConfigChanged(_) => {
+                cx.emit(TasksEvent::TranscodeConfigChanged);
             }
             Event::LiveReservationChanged(_) => {
                 cx.emit(TasksEvent::LiveReservationChanged);

@@ -72,7 +72,7 @@ impl LiveReservationStatus {
 
 /// 新建直播预约请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewLiveReservation {
     /// 预约标题（留空时从 URL 推导）
     #[serde(default)]
@@ -117,6 +117,9 @@ impl NewLiveReservation {
             return Err(Error::InvalidInput(
                 "直播预约地址须以 http:// 或 https:// 开头".to_owned(),
             ));
+        }
+        for (name, value) in &self.headers {
+            hs_m3u8_core::check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
         if let Some(folder) = &self.folder
             && !folder.is_absolute()

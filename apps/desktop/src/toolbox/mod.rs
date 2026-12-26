@@ -246,6 +246,10 @@ impl ToolboxView {
                     }
                     cx.notify();
                 }
+                TasksEvent::TranscodeConfigChanged => {
+                    this.refresh_transcode_env(cx);
+                    cx.notify();
+                }
                 TasksEvent::LiveReservationChanged => {
                     if let Ok(list) = svc.live_reservation_list() {
                         this.live_reservations = list;

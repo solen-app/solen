@@ -342,6 +342,35 @@ fn transcode_missing_component_disk_full_and_power_loss_retry() {
         let failed = wait_transcode_terminal(&mut events, &handle, j_missing.id).await;
         assert_eq!(failed.status, TranscodeJobStatus::Failed);
         assert_eq!(failed.error_kind.as_deref(), Some("component-missing"));
+        // 审查回归：对已失败的历史作业再次取消必须返回 false，不重发失败事件
+        assert!(!handle.transcode_cancel(j_missing.id).unwrap());
+        // 审查回归：入队时即拦截非法 output_name（路径穿越）与目录输入
+        assert!(
+            handle
+                .transcode_enqueue(NewTranscodeRequest {
+                    source_task_id: None,
+                    source_path: src.clone(),
+                    preset: TranscodePreset::CompatibleMp4,
+                    output_dir: Some(dir.clone()),
+                    output_name: Some("../escape.mp4".to_owned()),
+                    conflict: ConflictPolicy::Fail,
+                    prefer_hw_accel: None,
+                })
+                .is_err()
+        );
+        assert!(
+            handle
+                .transcode_enqueue(NewTranscodeRequest {
+                    source_task_id: None,
+                    source_path: dir.clone(),
+                    preset: TranscodePreset::CompatibleMp4,
+                    output_dir: None,
+                    output_name: None,
+                    conflict: ConflictPolicy::Fail,
+                    prefer_hw_accel: None,
+                })
+                .is_err()
+        );
 
         // 2. 若本机有 ffmpeg，进一步验证磁盘余量不足保护（min_free_bytes 超大）
         if let Some(ffmpeg) = discover_system_ffmpeg() {
@@ -408,7 +437,24 @@ fn transcode_missing_component_disk_full_and_power_loss_retry() {
 
     assert_eq!(solen_toolbox::safety::sha256_file(&src).unwrap(), src_sha);
 
-    // 4. 组件回退（未安装报错）与卸载幂等
+    // 4. 组件坏包安装拒收、回退（未安装报错）与卸载幂等
+    let bad_archive = dir.join("bad-component.zip");
+    std::fs::write(&bad_archive, b"not-a-valid-zip").unwrap();
+    let bad_spec = solen_app::transcode::component::ComponentInstallSpec {
+        version: "0.0.1".to_owned(),
+        asset_name: "bad-component.zip".to_owned(),
+        archive_path: bad_archive,
+        signature_text: "invalid-signature".to_owned(),
+        public_key: "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3".to_owned(),
+        expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+            .to_owned(),
+        source_url: None,
+    };
+    assert!(
+        rt.block_on(handle2.transcode_install_component_archive(bad_spec))
+            .unwrap()
+            .is_err()
+    );
     assert!(
         rt.block_on(handle2.transcode_rollback_component())
             .unwrap()
@@ -487,7 +533,22 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
     assert!(handle.live_reservation_remove(future.id).unwrap());
     assert!(handle.live_reservation_get(future.id).unwrap().is_none());
 
-    // 1b. 非法直播预约参数校验
+    // 1b. 非法直播预约参数与非法请求头校验
+    assert!(
+        handle
+            .live_reservation_create(NewLiveReservation {
+                title: String::new(),
+                url: format!("http://{addr}/live.m3u8"),
+                headers: vec![("Bad\r\nHeader".to_owned(), "v".to_owned())],
+                folder: Some(dir.clone()),
+                start_at: now,
+                end_at: None,
+                segment_minutes: None,
+                poll_interval_secs: 10,
+                max_wait_minutes: 10,
+            })
+            .is_err()
+    );
     assert!(
         handle
             .live_reservation_create(NewLiveReservation {
@@ -519,7 +580,64 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
             .is_err()
     );
 
-    // 2. 立即预约（首次 404 → 下轮探测上线自动开录 → 到达 end_at 自动优雅停录收尾）
+    // 2. 直播预约遇到点播地址（带 EXT-X-ENDLIST）：自动识别为非直播并标为 Failed，绝不循环重下
+    let vod_addr = rt.block_on(async {
+        let ts_for_vod = Arc::clone(&ts_bytes);
+        let app = Router::new()
+            .route(
+                "/vod.m3u8",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\n/seg.ts\n#EXT-X-ENDLIST\n",
+                    )
+                }),
+            )
+            .route(
+                "/seg.ts",
+                get(move || {
+                    let data = Arc::clone(&ts_for_vod);
+                    async move { (StatusCode::OK, (*data).clone()) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+    let vod_res = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "误填点播".to_owned(),
+            url: format!("http://{vod_addr}/vod.m3u8"),
+            headers: Vec::new(),
+            folder: Some(dir.clone()),
+            start_at: now,
+            end_at: Some(now + 30),
+            segment_minutes: None,
+            poll_interval_secs: 1,
+            max_wait_minutes: 5,
+        })
+        .unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待点播预约拒收超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(res) = ev
+                && res.id == vod_res.id
+                && res.status == LiveReservationStatus::Failed
+            {
+                assert!(res.recorded_task_ids.is_empty());
+                break;
+            }
+        }
+    });
+
+    // 3. 立即预约（首次 404 → 下轮探测上线自动开录 → 到达 end_at 自动优雅停录收尾）
     let active = handle
         .live_reservation_create(NewLiveReservation {
             title: "实测开播场次".to_owned(),
@@ -555,6 +673,310 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
                     assert_eq!(res.recorded_task_ids.len(), 1);
                     break;
                 }
+            }
+        }
+    });
+
+    service.close().unwrap();
+}
+
+#[test]
+fn live_reservation_handles_manual_pause_without_restarting() {
+    let dir = test_dir("live_reservation_edge");
+    let ts_bytes = Arc::new(std::fs::read(fixture_ts()).unwrap());
+
+    let rt = Runtime::new().unwrap();
+    let addr = rt.block_on(async {
+        let ts_for_seg = Arc::clone(&ts_bytes);
+        let app = Router::new()
+            .route(
+                "/live.m3u8",
+                get(|| async {
+                    let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\n/seg.ts\n#EXTINF:2.0,\n/seg.ts\n";
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/vnd.apple.mpegurl")],
+                        body,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/seg.ts",
+                get(move || {
+                    let body = Arc::clone(&ts_for_seg);
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [("content-type", "video/mp2t")],
+                            body.as_ref().clone(),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    });
+
+    let (service, mut events) = open_service(&dir.join("solen.db"));
+    let handle = (*service).clone();
+    let save_dir = dir.join("out");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let now = jiff::Timestamp::now().as_second();
+
+    // 预约进入 Recording 后用户手动暂停录制任务：预约应收口为 Cancelled 且不重新开录
+    let live_res = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "手动暂停收口测试".to_owned(),
+            url: format!("http://{addr}/live.m3u8"),
+            headers: Vec::new(),
+            folder: Some(save_dir),
+            start_at: now,
+            end_at: Some(now + 120),
+            segment_minutes: None,
+            poll_interval_secs: 1,
+            max_wait_minutes: 5,
+        })
+        .unwrap();
+
+    rt.block_on(async {
+        let mut paused_once = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待手动暂停收口超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(res) = ev
+                && res.id == live_res.id
+            {
+                if res.status == LiveReservationStatus::Recording && !paused_once {
+                    paused_once = true;
+                    let task_id = res.active_task_id.expect("Recording 必含活跃任务");
+                    handle.pause(task_id);
+                } else if res.status == LiveReservationStatus::Cancelled && paused_once {
+                    assert_eq!(res.recorded_task_ids.len(), 1);
+                    break;
+                }
+            }
+        }
+    });
+
+    service.close().unwrap();
+}
+
+#[test]
+fn transcode_validation_management_and_live_reservation_expiry() {
+    let dir = test_dir("validation_and_expiry");
+    let src = dir.join("input.ts");
+    std::fs::copy(fixture_ts(), &src).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let (service, mut events) = open_service(&dir.join("solen.db"));
+    let handle = (*service).clone();
+
+    // 1. 转码配置边界校验与环境探测
+    let bad_cfg_zero = TranscodeConfig {
+        engine_mode: TranscodeEngineMode::Auto,
+        custom_ffmpeg_path: None,
+        component_manifest_url: None,
+        max_concurrent: 0,
+        min_free_bytes: 0,
+        prefer_hw_accel: true,
+    };
+    assert!(handle.set_transcode_config(bad_cfg_zero).is_err());
+
+    let bad_cfg_rel = TranscodeConfig {
+        engine_mode: TranscodeEngineMode::CustomPath,
+        custom_ffmpeg_path: Some(PathBuf::from("relative/ffmpeg")),
+        component_manifest_url: None,
+        max_concurrent: 1,
+        min_free_bytes: 0,
+        prefer_hw_accel: true,
+    };
+    assert!(handle.set_transcode_config(bad_cfg_rel).is_err());
+
+    // 切为仅官方组件（未安装），稳定测试入队/失败/清理/取消路径（不依赖宿主 ffmpeg）
+    handle
+        .set_transcode_config(TranscodeConfig {
+            engine_mode: TranscodeEngineMode::Component,
+            custom_ffmpeg_path: None,
+            component_manifest_url: None,
+            max_concurrent: 2,
+            min_free_bytes: 0,
+            prefer_hw_accel: false,
+        })
+        .unwrap();
+    let probe_env = rt.block_on(handle.transcode_probe_env()).unwrap().unwrap();
+    assert!(probe_env.active_ffmpeg.is_none());
+
+    // 2. transcode_enqueue 输入边界校验：相对路径、目录源、相对输出目录、非法文件名、超限目标大小
+    assert!(
+        handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: PathBuf::from("relative.ts"),
+                preset: TranscodePreset::CompatibleMp4,
+                output_dir: None,
+                output_name: None,
+                conflict: ConflictPolicy::AutoNumber,
+                prefer_hw_accel: Some(false),
+            })
+            .is_err()
+    );
+    assert!(
+        handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: dir.clone(),
+                preset: TranscodePreset::CompatibleMp4,
+                output_dir: None,
+                output_name: None,
+                conflict: ConflictPolicy::AutoNumber,
+                prefer_hw_accel: Some(false),
+            })
+            .is_err()
+    );
+    assert!(
+        handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: src.clone(),
+                preset: TranscodePreset::CompatibleMp4,
+                output_dir: Some(PathBuf::from("rel_out")),
+                output_name: None,
+                conflict: ConflictPolicy::AutoNumber,
+                prefer_hw_accel: Some(false),
+            })
+            .is_err()
+    );
+    for bad_name in ["", "   ", "a/b.mp4", "..", "."] {
+        assert!(
+            handle
+                .transcode_enqueue(NewTranscodeRequest {
+                    source_task_id: None,
+                    source_path: src.clone(),
+                    preset: TranscodePreset::CompatibleMp4,
+                    output_dir: None,
+                    output_name: Some(bad_name.to_owned()),
+                    conflict: ConflictPolicy::AutoNumber,
+                    prefer_hw_accel: Some(false),
+                })
+                .is_err(),
+            "非法输出名未被拦截: {bad_name:?}"
+        );
+    }
+    assert!(
+        handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: src.clone(),
+                preset: TranscodePreset::TargetSize {
+                    max_bytes: 1024,
+                    codec: TargetVideoCodec::H264,
+                },
+                output_dir: None,
+                output_name: None,
+                conflict: ConflictPolicy::AutoNumber,
+                prefer_hw_accel: Some(false),
+            })
+            .is_err()
+    );
+
+    // 3. 提交一条缺少引擎而失败的作业，验证 get / list / cancel(已失败返回 false) / remove / clear_finished / retry 不存在项
+    let job = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src.clone(),
+            preset: TranscodePreset::ExportMp3 {
+                bitrate_kbps: 192,
+                audio_stream_index: None,
+            },
+            output_dir: Some(dir.clone()),
+            output_name: Some("export.mp3".to_owned()),
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(false),
+        })
+        .unwrap();
+    let failed = rt.block_on(wait_transcode_terminal(&mut events, &handle, job.id));
+    assert_eq!(failed.status, TranscodeJobStatus::Failed);
+    assert_eq!(handle.transcode_get(job.id).unwrap().unwrap().id, job.id);
+    assert_eq!(handle.transcode_list().unwrap().len(), 1);
+    assert!(!handle.transcode_cancel(job.id).unwrap());
+    assert!(handle.transcode_retry(TranscodeJobId(999_999)).is_err());
+
+    // 再提交一条失败后分别验证 remove 与 clear_finished
+    let job2 = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src,
+            preset: TranscodePreset::CompactHevc,
+            output_dir: Some(dir.clone()),
+            output_name: None,
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(false),
+        })
+        .unwrap();
+    let failed2 = rt.block_on(wait_transcode_terminal(&mut events, &handle, job2.id));
+    assert_eq!(failed2.status, TranscodeJobStatus::Failed);
+    assert!(handle.transcode_remove(job.id).unwrap());
+    assert_eq!(handle.transcode_clear_finished().unwrap(), 1);
+    assert!(handle.transcode_list().unwrap().is_empty());
+
+    // 4. 直播预约：起一个持续 404 的本地端点并设置已过最大等待时长，验证自动收口为 Failed（超时未开播）及 list/get
+    let offline_addr = rt.block_on(async {
+        let app = Router::new().route(
+            "/offline.m3u8",
+            get(|| async { (StatusCode::NOT_FOUND, "not live").into_response() }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+    let now = jiff::Timestamp::now().as_second();
+    let expired_res = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "长期未开播过期测试".to_owned(),
+            url: format!("http://{offline_addr}/offline.m3u8"),
+            headers: Vec::new(),
+            folder: Some(dir),
+            start_at: now - 120,
+            end_at: None,
+            segment_minutes: None,
+            poll_interval_secs: 1,
+            max_wait_minutes: 1,
+        })
+        .unwrap();
+    assert_eq!(handle.live_reservation_list().unwrap().len(), 1);
+    assert_eq!(
+        handle
+            .live_reservation_get(expired_res.id)
+            .unwrap()
+            .unwrap()
+            .id,
+        expired_res.id
+    );
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待未开播过期收口超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(res) = ev
+                && res.id == expired_res.id
+                && res.status == LiveReservationStatus::Failed
+            {
+                assert!(res.recorded_task_ids.is_empty());
+                break;
             }
         }
     });

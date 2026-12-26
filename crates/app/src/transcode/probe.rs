@@ -1,13 +1,20 @@
 //! FFmpeg 可执行文件探测与硬件加速编码器识别（Apple VideoToolbox / NVIDIA NVENC / Intel QSV / AMD AMF / VAAPI）。
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::component;
 use super::{
     ComponentState, EncoderChoice, FfmpegCapabilities, FfmpegSource, HwAccelKind, TranscodeConfig,
     TranscodeEngineMode, TranscodeEnvReport, TranscodeError,
 };
+
+/// 探测子进程超时上限（秒），防止绑定挂起脚本卡死阻塞线程池。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 探测 stdout 最大读取字节数（2 MiB），防止高输出恶意程序 OOM。
+const PROBE_MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt as _;
@@ -49,40 +56,18 @@ pub fn probe_ffmpeg_binary(
         )));
     }
 
-    let ver_out = hidden_command(path)
-        .args(["-hide_banner", "-version"])
-        .output()
-        .map_err(|cause| TranscodeError::Io {
-            action: "执行 FFmpeg 版本探测",
-            path: path.to_path_buf(),
-            cause,
-        })?;
-    if !ver_out.status.success() {
-        return Err(TranscodeError::EncoderFailed(format!(
-            "FFmpeg 版本探测返回非零退出码（{}）",
-            ver_out.status
-        )));
-    }
-    let version =
-        parse_version_line(&String::from_utf8_lossy(&ver_out.stdout)).ok_or_else(|| {
-            TranscodeError::EncoderFailed("无法识别目标可执行文件的 FFmpeg 版本输出".to_owned())
-        })?;
+    let ver_stdout =
+        run_bounded_probe(path, &["-hide_banner", "-version"], "执行 FFmpeg 版本探测")?;
+    let version = parse_version_line(&ver_stdout).ok_or_else(|| {
+        TranscodeError::EncoderFailed("无法识别目标可执行文件的 FFmpeg 版本输出".to_owned())
+    })?;
 
-    let enc_out = hidden_command(path)
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .map_err(|cause| TranscodeError::Io {
-            action: "探测 FFmpeg 编码器清单",
-            path: path.to_path_buf(),
-            cause,
-        })?;
-    if !enc_out.status.success() {
-        return Err(TranscodeError::EncoderFailed(format!(
-            "FFmpeg 编码器探测返回非零退出码（{}）",
-            enc_out.status
-        )));
-    }
-    let parsed = parse_encoders(&String::from_utf8_lossy(&enc_out.stdout));
+    let enc_stdout = run_bounded_probe(
+        path,
+        &["-hide_banner", "-encoders"],
+        "探测 FFmpeg 编码器清单",
+    )?;
+    let parsed = parse_encoders(&enc_stdout);
     Ok(FfmpegCapabilities {
         path: path.to_path_buf(),
         source,
@@ -94,6 +79,79 @@ pub fn probe_ffmpeg_binary(
         aac_encoders: parsed.aac,
         mp3_encoders: parsed.mp3,
     })
+}
+
+/// 带超时与输出上限的探测命令执行器：超时自动终止子进程并回收，防止恶意或挂起脚本卡死线程或 OOM。
+fn run_bounded_probe(
+    path: &Path,
+    args: &[&str],
+    action: &'static str,
+) -> Result<String, TranscodeError> {
+    let mut child = hidden_command(path)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|cause| TranscodeError::Io {
+            action,
+            path: path.to_path_buf(),
+            cause,
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| TranscodeError::EncoderFailed(format!("{action}：无法读取标准输出")))?;
+    let reader = std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut reader = stdout;
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let remain = PROBE_MAX_STDOUT_BYTES.saturating_sub(collected.len());
+            if remain > 0 {
+                collected.extend_from_slice(&buf[..n.min(remain)]);
+            }
+        }
+        collected
+    });
+
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err(TranscodeError::EncoderFailed(format!(
+                        "{action}超时（超过 {} 秒）",
+                        PROBE_TIMEOUT.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(cause) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(TranscodeError::Io {
+                    action,
+                    path: path.to_path_buf(),
+                    cause,
+                });
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(TranscodeError::EncoderFailed(format!(
+            "{action}返回非零退出码（{status}）"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// 在系统 `PATH` 与常见安装目录中定位本机 `ffmpeg` 可执行文件。
@@ -366,5 +424,85 @@ Encoders:
         assert!(parsed.hevc[0].accel.is_hardware());
         assert_eq!(parsed.aac, vec!["aac"]);
         assert_eq!(parsed.mp3, vec!["libmp3lame"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_mock_ffmpeg_binary_and_resolves_all_engine_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. 合法 mock ffmpeg 脚本（零外部依赖，任何 Unix 环境均可实测探测全链路）
+        let good = tmp.path().join("fake_ffmpeg");
+        std::fs::write(
+            &good,
+            "#!/bin/sh\n\
+             if [ \"$2\" = \"-version\" ]; then\n\
+               echo \"ffmpeg version 8.0-mock Copyright (c) 2000-2025\"\n\
+             else\n\
+               echo \" V....D libx264 libx264\"\n\
+               echo \" V....D h264_videotoolbox VT\"\n\
+               echo \" V....D libx265 libx265\"\n\
+               echo \" A....D aac AAC\"\n\
+               echo \" A....D libmp3lame MP3\"\n\
+             fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let caps = probe_ffmpeg_binary(&good, FfmpegSource::CustomPath).unwrap();
+        assert_eq!(caps.version, "8.0-mock");
+        assert!(!caps.h264_encoders.is_empty());
+        assert!(!caps.hevc_encoders.is_empty());
+        assert_eq!(caps.aac_encoders, vec!["aac"]);
+        assert_eq!(caps.mp3_encoders, vec!["libmp3lame"]);
+
+        // 2. 相对路径与目录路径拒收
+        assert!(
+            probe_ffmpeg_binary(Path::new("relative/ffmpeg"), FfmpegSource::CustomPath).is_err()
+        );
+        assert!(probe_ffmpeg_binary(tmp.path(), FfmpegSource::CustomPath).is_err());
+
+        // 3. 退出码非零的坏二进制拒收
+        let bad = tmp.path().join("bad_ffmpeg");
+        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe_ffmpeg_binary(&bad, FfmpegSource::CustomPath).is_err());
+
+        // 4. resolve_active_ffmpeg 覆盖 CustomPath / Component / Auto 与 probe_environment
+        let cfg_custom = TranscodeConfig {
+            engine_mode: TranscodeEngineMode::CustomPath,
+            custom_ffmpeg_path: Some(good.clone()),
+            ..TranscodeConfig::default()
+        };
+        let resolved = resolve_active_ffmpeg(&data_dir, &cfg_custom).unwrap();
+        assert_eq!(resolved.path, good);
+        let report = probe_environment(&data_dir, &cfg_custom);
+        assert!(report.active_ffmpeg.is_some());
+        assert!(report.custom_ffmpeg.is_some());
+
+        let cfg_missing_custom = TranscodeConfig {
+            engine_mode: TranscodeEngineMode::CustomPath,
+            custom_ffmpeg_path: None,
+            ..TranscodeConfig::default()
+        };
+        assert!(matches!(
+            resolve_active_ffmpeg(&data_dir, &cfg_missing_custom),
+            Err(TranscodeError::ComponentMissing)
+        ));
+        let cfg_missing_comp = TranscodeConfig {
+            engine_mode: TranscodeEngineMode::Component,
+            ..TranscodeConfig::default()
+        };
+        assert!(matches!(
+            resolve_active_ffmpeg(&data_dir, &cfg_missing_comp),
+            Err(TranscodeError::ComponentMissing)
+        ));
+        let report_missing = probe_environment(&data_dir, &cfg_missing_comp);
+        assert!(report_missing.active_ffmpeg.is_none());
+        assert!(report_missing.probe_error.is_some());
     }
 }

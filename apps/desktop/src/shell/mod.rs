@@ -477,6 +477,7 @@ impl Shell {
                 }
                 TasksEvent::ToolboxChanged
                 | TasksEvent::TranscodeChanged
+                | TasksEvent::TranscodeConfigChanged
                 | TasksEvent::LiveReservationChanged => {
                     cx.notify();
                 }

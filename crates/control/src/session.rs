@@ -1131,7 +1131,10 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 async move {
                     match join.await {
                         Ok(Ok(component)) => Ok(json!({ "component": component })),
-                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Ok(Err(solen_app::TranscodeError::InvalidInput(msg))) => {
+                            Err(Fault::invalid_params(msg))
+                        }
+                        Ok(Err(err)) => Err(Fault::internal(err.to_string())),
                         Err(_) => Err(Fault::internal("转码组件回退异常中止")),
                     }
                 }
@@ -1144,7 +1147,10 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 async move {
                     match join.await {
                         Ok(Ok(())) => Ok(json!({ "uninstalled": true })),
-                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Ok(Err(solen_app::TranscodeError::InvalidInput(msg))) => {
+                            Err(Fault::invalid_params(msg))
+                        }
+                        Ok(Err(err)) => Err(Fault::internal(err.to_string())),
                         Err(_) => Err(Fault::internal("转码组件卸载异常中止")),
                     }
                 }

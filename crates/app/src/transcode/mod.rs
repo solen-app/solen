@@ -64,7 +64,7 @@ impl TranscodeEngineMode {
 
 /// 持久化于独立 `transcode_config` 表的后台转码引擎与调度配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscodeConfig {
     pub engine_mode: TranscodeEngineMode,
     pub custom_ffmpeg_path: Option<PathBuf>,
@@ -215,7 +215,7 @@ pub enum TargetVideoCodec {
 
 /// 首批四项有损后处理预设。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum TranscodePreset {
     /// 兼容播放：MP4（`+faststart`），H.264 `yuv420p` + AAC 192 kbps，保留多音轨与兼容软字幕
     CompatibleMp4,
@@ -241,6 +241,9 @@ pub enum TranscodePreset {
 fn default_mp3_bitrate_kbps() -> u16 {
     192
 }
+
+/// 限大小模式允许的最大目标体积上限（1 TiB，远小于 `i64::MAX`，杜绝 SQLite 与码率乘法溢出）。
+pub const MAX_TARGET_SIZE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 impl TranscodePreset {
     pub fn default_extension(&self) -> &'static str {
@@ -275,6 +278,11 @@ impl TranscodePreset {
                 if *max_bytes < 128 * 1024 {
                     return Err(TranscodeError::InvalidInput(
                         "目标文件大小上限至少需 128 KiB".to_owned(),
+                    ));
+                }
+                if *max_bytes > MAX_TARGET_SIZE_BYTES {
+                    return Err(TranscodeError::InvalidInput(
+                        "目标文件大小上限不能超过 1 TiB".to_owned(),
                     ));
                 }
                 Ok(())
@@ -338,7 +346,7 @@ impl TranscodeJobStatus {
 
 /// 提交有损转码作业的请求参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewTranscodeRequest {
     #[serde(default)]
     pub source_task_id: Option<TaskId>,

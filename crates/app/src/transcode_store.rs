@@ -360,7 +360,7 @@ pub(crate) fn mark_transcode_done(
     source_sha256: &str,
 ) -> Result<Option<TranscodeJob>, Error> {
     let now = unix_now();
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE transcode_job
          SET status = 'done',
              stage = 'done',
@@ -373,7 +373,7 @@ pub(crate) fn mark_transcode_done(
              error_kind = NULL,
              error = NULL,
              finished_at = ?7
-         WHERE id = ?1",
+         WHERE id = ?1 AND status = 'running'",
         params![
             id.0,
             final_path.to_string_lossy().as_ref(),
@@ -384,6 +384,9 @@ pub(crate) fn mark_transcode_done(
             now,
         ],
     )?;
+    if updated == 0 {
+        return Ok(None);
+    }
     get_transcode_job(tx, id)
 }
 
@@ -392,36 +395,45 @@ pub(crate) fn mark_transcode_failed(
     id: TranscodeJobId,
     error_kind: &str,
     error: &str,
+    source_sha256: Option<&str>,
 ) -> Result<Option<TranscodeJob>, Error> {
     let now = unix_now();
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE transcode_job
          SET status = 'failed',
              stage = 'failed',
+             source_sha256 = COALESCE(source_sha256, ?4),
              error_kind = ?2,
              error = ?3,
-             finished_at = ?4
-         WHERE id = ?1",
-        params![id.0, error_kind, error, now],
+             finished_at = ?5
+         WHERE id = ?1 AND status = 'running'",
+        params![id.0, error_kind, error, source_sha256, now],
     )?;
+    if updated == 0 {
+        return Ok(None);
+    }
     get_transcode_job(tx, id)
 }
 
-pub(crate) fn mark_transcode_cancelled(
+pub(crate) fn mark_transcode_cancelled_if_status(
     tx: &Transaction<'_>,
     id: TranscodeJobId,
+    expected: TranscodeJobStatus,
 ) -> Result<Option<TranscodeJob>, Error> {
     let now = unix_now();
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE transcode_job
          SET status = 'cancelled',
              stage = 'cancelled',
              error_kind = NULL,
              error = NULL,
              finished_at = ?2
-         WHERE id = ?1 AND status IN ('queued', 'running')",
-        params![id.0, now],
+         WHERE id = ?1 AND status = ?3",
+        params![id.0, now, expected.code()],
     )?;
+    if updated == 0 {
+        return Ok(None);
+    }
     get_transcode_job(tx, id)
 }
 
@@ -599,14 +611,31 @@ pub(crate) fn list_active_live_reservations(
     Ok(out)
 }
 
-pub(crate) fn update_live_reservation_state(
+pub(crate) fn count_active_live_reservations(tx: &Transaction<'_>) -> Result<usize, Error> {
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM live_reservation WHERE status IN ('waiting', 'polling', 'recording')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+pub(crate) fn update_live_reservation_state_guarded(
     tx: &Transaction<'_>,
     id: LiveReservationId,
+    expected_from: &[LiveReservationStatus],
     patch: &LiveReservationPatch<'_>,
 ) -> Result<Option<LiveReservation>, Error> {
+    if expected_from.is_empty() {
+        return Ok(None);
+    }
     let ids_raw: Vec<i64> = patch.recorded_task_ids.iter().map(|t| t.0).collect();
-    let ids_json = serde_json::to_string(&ids_raw).unwrap_or_else(|_| "[]".to_owned());
-    tx.execute(
+    let ids_json = serde_json::to_string(&ids_raw)
+        .map_err(|e| Error::InvalidInput(format!("序列化录制分段列表失败：{e}")))?;
+    let placeholders: Vec<String> = (0..expected_from.len())
+        .map(|i| format!("?{}", i + 9))
+        .collect();
+    let sql = format!(
         "UPDATE live_reservation
          SET status = ?2,
              active_task_id = ?3,
@@ -615,18 +644,41 @@ pub(crate) fn update_live_reservation_state(
              last_probe_at = ?6,
              last_error = ?7,
              finished_at = ?8
-         WHERE id = ?1",
-        params![
-            id.0,
-            patch.status.code(),
-            patch.active_task_id.map(|t| t.0),
-            patch.segment_started_at,
-            ids_json,
-            patch.last_probe_at,
-            patch.last_error,
-            patch.finished_at,
-        ],
-    )?;
+         WHERE id = ?1 AND status IN ({})",
+        placeholders.join(", ")
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Integer(id.0),
+        rusqlite::types::Value::Text(patch.status.code().to_owned()),
+        patch
+            .active_task_id
+            .map_or(rusqlite::types::Value::Null, |t| {
+                rusqlite::types::Value::Integer(t.0)
+            }),
+        patch.segment_started_at.map_or(
+            rusqlite::types::Value::Null,
+            rusqlite::types::Value::Integer,
+        ),
+        rusqlite::types::Value::Text(ids_json),
+        patch.last_probe_at.map_or(
+            rusqlite::types::Value::Null,
+            rusqlite::types::Value::Integer,
+        ),
+        patch.last_error.map_or(rusqlite::types::Value::Null, |s| {
+            rusqlite::types::Value::Text(s.to_owned())
+        }),
+        patch.finished_at.map_or(
+            rusqlite::types::Value::Null,
+            rusqlite::types::Value::Integer,
+        ),
+    ];
+    for st in expected_from {
+        values.push(rusqlite::types::Value::Text(st.code().to_owned()));
+    }
+    let updated = tx.execute(&sql, rusqlite::params_from_iter(values))?;
+    if updated == 0 {
+        return Ok(None);
+    }
     get_live_reservation(tx, id)
 }
 
@@ -644,8 +696,9 @@ fn map_transcode_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscodeJob> 
     let source_path: String = row.get(2)?;
     let source_sha256: Option<String> = row.get(3)?;
     let preset_json: String = row.get(4)?;
-    let preset: TranscodePreset =
-        serde_json::from_str(&preset_json).unwrap_or(TranscodePreset::CompatibleMp4);
+    let preset: TranscodePreset = serde_json::from_str(&preset_json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err))
+    })?;
     let output_dir: Option<String> = row.get(5)?;
     let output_name: Option<String> = row.get(6)?;
     let conflict_str: String = row.get(7)?;
@@ -710,7 +763,9 @@ fn map_live_reservation(row: &rusqlite::Row<'_>) -> rusqlite::Result<LiveReserva
     let active_task_id: Option<i64> = row.get(10)?;
     let segment_started_at: Option<i64> = row.get(11)?;
     let recorded_json: String = row.get(12)?;
-    let recorded_raw: Vec<i64> = serde_json::from_str(&recorded_json).unwrap_or_default();
+    let recorded_raw: Vec<i64> = serde_json::from_str(&recorded_json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(err))
+    })?;
     let last_probe_at: Option<i64> = row.get(13)?;
     let last_error: Option<String> = row.get(14)?;
     let created_at: i64 = row.get(15)?;
