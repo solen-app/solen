@@ -143,6 +143,10 @@ fn build_profile(policy: &Policy) -> Result<String, Error> {
         let resolved = resolve_and_record_ancestors(dir, &mut metadata_literals)?;
         read_subpaths.insert(escape_sbpl_path(&resolved)?);
     }
+    for file in &policy.read_only_files {
+        let resolved = resolve_and_record_ancestors(file, &mut metadata_literals)?;
+        read_literals.insert(escape_sbpl_path(&resolved)?);
+    }
     for dir in &policy.read_map_dirs {
         let resolved = resolve_and_record_ancestors(dir, &mut metadata_literals)?;
         let escaped = escape_sbpl_path(&resolved)?;
@@ -646,6 +650,15 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_only_file_grants_literal_read_without_write() {
+        let mut policy = Policy::new();
+        policy.allow_read_only_file("/etc/hosts");
+        let profile = build_profile(&policy).unwrap();
+        assert!(profile.contains("(literal \"/private/etc/hosts\")"));
+        assert!(!profile.contains("(allow file-write*"));
     }
 
     #[test]

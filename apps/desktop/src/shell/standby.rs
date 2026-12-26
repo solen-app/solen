@@ -146,6 +146,123 @@ impl Shell {
             })
             .collect();
 
+        let pp_open = self.popover == Some(super::Popover::StandbyPostprocess);
+        let pp_label = super::popovers::binding_short_label(
+            &self.new_download_postprocess,
+            tasks.pipeline_presets(),
+        );
+        let pp_explicit = matches!(
+            self.new_download_postprocess,
+            solen_app::TaskPostprocessBinding::Preset { .. }
+                | solen_app::TaskPostprocessBinding::Steps { .. }
+        );
+        let live_open = self.popover == Some(super::Popover::LiveReservation);
+        let active_live_count = tasks
+            .service()
+            .live_reservation_list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.status.is_active())
+            .count();
+
+        let postprocess_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("standby-postprocess-trigger")
+                    .h(px(30.))
+                    .px(px(11.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(if pp_open || pp_explicit {
+                        theme::alpha(theme::accent(), 0.52)
+                    } else {
+                        theme::rule()
+                    })
+                    .bg(if pp_open || pp_explicit {
+                        theme::alpha(theme::accent(), 0.12)
+                    } else {
+                        theme::wash()
+                    })
+                    .hover(|s| s.bg(theme::hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_popover(super::Popover::StandbyPostprocess, cx);
+                    }))
+                    .child(div().text_color(theme::ink_3()).child(tr!(
+                        "下载后处理：",
+                        "下載後處理：",
+                        "Post-process:"
+                    )))
+                    .child(
+                        div()
+                            .text_color(if pp_explicit {
+                                theme::accent()
+                            } else {
+                                theme::ink()
+                            })
+                            .child(pp_label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme::ink_3())
+                            .child(if pp_open { "▴" } else { "▾" }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("standby-live-reservation-btn")
+                    .h(px(30.))
+                    .px(px(11.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(if live_open || active_live_count > 0 {
+                        theme::alpha(theme::live(), 0.5)
+                    } else {
+                        theme::rule()
+                    })
+                    .bg(if live_open {
+                        theme::alpha(theme::live(), 0.14)
+                    } else {
+                        theme::wash()
+                    })
+                    .hover(|s| s.bg(theme::hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(if active_live_count > 0 {
+                        theme::ink()
+                    } else {
+                        theme::ink_2()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_live_reservation_popover(window, cx);
+                    }))
+                    .when(active_live_count > 0, |btn| {
+                        btn.child(crate::widgets::dot(theme::live(), 6.))
+                    })
+                    .child(if active_live_count > 0 {
+                        tr_format!(
+                            "直播预约 ({active_live_count})",
+                            "直播預約 ({active_live_count})",
+                            "Live schedule ({active_live_count})"
+                        )
+                    } else {
+                        tr!("直播预约", "直播預約", "Live schedule").to_owned()
+                    }),
+            );
+
         let below = div()
             .absolute()
             .left(px(bar_left))
@@ -155,6 +272,7 @@ impl Shell {
             .flex_col()
             .gap(px(12.))
             .child(self.paste.clone())
+            .child(postprocess_row)
             .children(self.clipboard.as_ref().map(|clip| clipboard_hint(clip, cx)))
             .when(!browse_shortcuts.is_empty(), |col| {
                 col.child(

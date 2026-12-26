@@ -531,6 +531,7 @@ pub(crate) struct NewLiveReservationRow<'a> {
     pub segment_minutes: Option<u32>,
     pub poll_interval_secs: u32,
     pub max_wait_minutes: u32,
+    pub postprocess_preset_id: Option<&'a str>,
 }
 
 /// 更新直播预约状态的补丁参数。
@@ -559,8 +560,8 @@ pub(crate) fn insert_live_reservation(
     tx.execute(
         "INSERT INTO live_reservation (
             title, url, headers_json, folder, start_at, end_at, segment_minutes,
-            poll_interval_secs, max_wait_minutes, status, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            poll_interval_secs, max_wait_minutes, status, created_at, postprocess_preset_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             row.title,
             row.url,
@@ -573,6 +574,7 @@ pub(crate) fn insert_live_reservation(
             i64::from(row.max_wait_minutes),
             initial_status.code(),
             now,
+            row.postprocess_preset_id,
         ],
     )?;
     let id = LiveReservationId(tx.last_insert_rowid());
@@ -588,7 +590,7 @@ pub(crate) fn get_live_reservation(
         "SELECT id, title, url, folder, start_at, end_at, segment_minutes,
                 poll_interval_secs, max_wait_minutes, status, active_task_id,
                 segment_started_at, recorded_task_ids_json, last_probe_at, last_error,
-                created_at, finished_at
+                created_at, finished_at, postprocess_preset_id
          FROM live_reservation WHERE id = ?1",
         params![id.0],
         map_live_reservation,
@@ -619,7 +621,7 @@ pub(crate) fn list_live_reservations(tx: &Transaction<'_>) -> Result<Vec<LiveRes
         "SELECT id, title, url, folder, start_at, end_at, segment_minutes,
                 poll_interval_secs, max_wait_minutes, status, active_task_id,
                 segment_started_at, recorded_task_ids_json, last_probe_at, last_error,
-                created_at, finished_at
+                created_at, finished_at, postprocess_preset_id
          FROM live_reservation
          ORDER BY id DESC
          LIMIT 200",
@@ -639,7 +641,7 @@ pub(crate) fn list_active_live_reservations(
         "SELECT id, title, url, folder, start_at, end_at, segment_minutes,
                 poll_interval_secs, max_wait_minutes, status, active_task_id,
                 segment_started_at, recorded_task_ids_json, last_probe_at, last_error,
-                created_at, finished_at
+                created_at, finished_at, postprocess_preset_id
          FROM live_reservation
          WHERE status IN ('waiting', 'polling', 'recording')
          ORDER BY start_at ASC, id ASC",
@@ -811,6 +813,7 @@ fn map_live_reservation(row: &rusqlite::Row<'_>) -> rusqlite::Result<LiveReserva
     let last_error: Option<String> = row.get(14)?;
     let created_at: i64 = row.get(15)?;
     let finished_at: Option<i64> = row.get(16)?;
+    let postprocess_preset_id: Option<String> = row.get(17)?;
 
     Ok(LiveReservation {
         id,
@@ -830,6 +833,7 @@ fn map_live_reservation(row: &rusqlite::Row<'_>) -> rusqlite::Result<LiveReserva
         last_error,
         created_at,
         finished_at,
+        postprocess_preset_id,
     })
 }
 

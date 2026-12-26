@@ -515,15 +515,23 @@ impl Shell {
             .into_any_element()
     }
 
-    /// 离线无损工具箱入口按钮：位于插件按钮左侧，有后台无损作业运行时点亮主色圆点与数量。
+    /// 媒体处理工作台入口按钮：位于插件按钮左侧，有后台流水线作业运行时点亮后处理进度圆点与数量。
     fn toolbox_button(&self, tasks: &Tasks, cx: &Context<Self>) -> impl IntoElement {
         let on = self.toolbox_open();
-        let running = tasks
+        let pipeline_running = tasks.active_postprocess_count();
+        let legacy_running = tasks
             .service()
             .toolbox_jobs()
             .into_iter()
             .filter(|j| j.status == solen_app::ToolboxJobStatus::Running)
             .count();
+        let running = pipeline_running + legacy_running;
+        let progress = tasks.active_postprocess_progress();
+        let dot_color = if pipeline_running > 0 {
+            theme::proc()
+        } else {
+            theme::accent()
+        };
         div()
             .id("toolbox")
             .occlude()
@@ -561,16 +569,29 @@ impl Shell {
                     this.toggle_toolbox(window, cx);
                 }
             }))
-            .when(running > 0, |btn| {
-                btn.child(crate::widgets::dot(theme::accent(), 6.))
+            .when_some(progress, |btn, share| {
+                let share = share.clamp(0.08, 1.0);
+                btn.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            ring::arc(bounds, 2.0, 0., 1., theme::outline(), window);
+                            ring::arc(bounds, 2.0, 0., share, dot_color, window);
+                        },
+                    )
+                    .size(px(13.)),
+                )
             })
-            .child(tr!("工具箱", "工具箱", "Toolbox"))
+            .when(running > 0 && progress.is_none(), |btn| {
+                btn.child(crate::widgets::dot(dot_color, 6.))
+            })
+            .child(tr!("媒体处理", "媒體處理", "Media"))
             .when(running > 0, |btn| {
                 btn.child(
                     div()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::accent())
+                        .text_color(dot_color)
                         .child(running.to_string()),
                 )
             })

@@ -30,7 +30,9 @@ solen --control-port 0    # 0 为由系统分配端口
 |---|---|---|
 | `tasks.list` | | `{ tasks }` |
 | `tasks.get` | `id` | `{ task }` |
-| `tasks.paste` | `text`，`folder?`，`proxy?` | `{ lines }`：各行为 `{ id }` 或 `{ text, error }` |
+| `tasks.paste` | `text`，`folder?`，`proxy?`，`postprocess_preset?`（`"auto"` \| `"none"` \| 预设编号），`postprocess?`（显式步骤数组） | `{ lines }`：各行为 `{ id }` 或 `{ text, error }` |
+| `tasks.add` | `url`，`headers?`，`folder?`，`proxy?`，`filename?`，`postprocess_preset?`，`postprocess?` | `{ task }`：新建的单任务快照 |
+| `tasks.setPostprocess` | `id`，`postprocess_preset?`，`postprocess?` | 为任务更新下载完成后处理绑定策略 |
 | `tasks.choose` | `id`，`answer` | |
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
@@ -114,6 +116,16 @@ solen --control-port 0    # 0 为由系统分配端口
 | `toolbox.cancel` | `id` | `{ cancelled }`：取消进行中的无损工具箱作业并自动删除临时文件 |
 | `toolbox.get` | `id` | `{ job }`：查询指定离线无损工具箱作业快照（不存在时为 `null`） |
 | `toolbox.list` | | `{ jobs }`：列出当前会话内的离线无损工具箱作业列表 |
+| `postprocess.presets` | | `{ presets, catalog }`：列出已保存的全部流水线预设及动态聚合的内置无损、硬件编码与已装 `provides.postprocess` 插件步骤目录 |
+| `postprocess.savePreset` | `preset`（`{ id?, name, autoTrigger, steps }`） | `{ preset }`：新建或更新统一流水线预设并同步自动触发规则 |
+| `postprocess.deletePreset` | `id` | `{ deleted }`：删除指定流水线预设 |
+| `postprocess.enqueue` | `taskId?` \| `sourcePath?`，`presetId?` \| `steps?`，`presetName?`，`outputDir?`，`conflict?` | `{ job }`：对已完成下载任务或受控本地媒体文件提交多步流水线至独立后台处理队列（不占下载名额、原文件只读保留） |
+| `postprocess.cancel` | `id` | `{ cancelled }`：取消排队或运行中的流水线作业（不影响原文件） |
+| `postprocess.retry` | `id` | `{ job }`：对已失败/已取消的流水线作业从本地原文件零流量重试 |
+| `postprocess.remove` | `id` | `{ removed }`：删除已结束的流水线作业记录 |
+| `postprocess.get` | `id` | `{ job }`：查询指定多步流水线作业快照 |
+| `postprocess.list` | | `{ jobs }`：列出所有多步流水线作业 |
+| `postprocess.clearFinished` | | `{ cleared }`：清除全部已结束的多步流水线作业记录 |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 | `app.diskAccessGuide` | `action?`（`status` \| `open` \| `close` \| `recheck` \| `switch-to-login` \| `relaunch`），`taskId?`，`openSystemSettings?` | `{ supported, open, taskId, needsRelaunch, deniedReason, draggableAppPath, openedSystemSettings, windowNumber }` |
@@ -183,6 +195,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `transcode.changed` | `{ job }`：独立后台有损转码队列作业进度、编码器选择或终态更新 |
 | `transcode.configChanged` | `{ config }`：后台有损转码引擎策略、自定义 FFmpeg 或并发/磁盘预留配置更新 |
 | `liveReservation.changed` | `{ reservation }`：直播预约状态（等待开播/探活中/录制中/完成/失败/取消）或分段任务列表更新 |
+| `postprocess.changed` | `{ job }`：独立后台多步媒体后处理流水线作业步骤进度或终态更新 |
+| `postprocess.presetsChanged` | `{}`：统一流水线预设列表或自动触发规则变更，用 `postprocess.presets` 取最新列表 |
 | `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |
 | `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
 | `schedule.changed` | `{}`：分时段规则生效边界切换或直播占满总限速提示状态变化，用 `schedule.status` 取最新状态 |

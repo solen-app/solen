@@ -566,6 +566,9 @@ impl Shell {
         if source_recovery {
             content.push(self.source_recovery_section(row, cx).into_any_element());
         }
+        if let Some(section) = self.postprocess_stage_section(row, cx) {
+            content.push(section.into_any_element());
+        }
         if !stats.is_empty() {
             let has_done_media = row.task.status == Status::Done
                 && row.task.result.as_ref().is_some_and(|r| r.media.is_some());
@@ -2766,6 +2769,467 @@ impl Shell {
                 )
             })
             .into_any_element()
+    }
+
+    /// 渲染已完成音视频任务底栏的 `[媒体处理 | ▾]` 拆分按钮：
+    /// 左侧主部载入全宽「媒体处理」工作台时间线，右侧 `▾` 弹出全部已保存流水线预设一键入队。
+    pub(super) fn render_media_process_split_button(
+        &self,
+        row: &Row,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = row.task.id;
+        let menu_open = self.media_process_menu == Some(id);
+        let target_path = row
+            .present
+            .as_ref()
+            .and_then(|p| p.playable_path.clone().or_else(|| p.shown.clone()))
+            .or_else(|| {
+                crate::tasks::main_output(&row.task.spec).map(std::path::Path::to_path_buf)
+            });
+        let path_for_main = target_path.clone();
+        let path_for_custom = target_path.clone();
+        let height = 36.;
+
+        let left_part = div()
+            .id(("media-proc-split-main", id.0 as u64))
+            .h_full()
+            .pl(px(14.))
+            .pr(px(11.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::ink())
+            .whitespace_nowrap()
+            .hover(|s| s.bg(theme::hover()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.more = None;
+                this.play_menu = None;
+                this.media_process_menu = None;
+                this.open_toolbox_for_task(Some(id), path_for_main.clone(), window, cx);
+            }))
+            .child(tr!("媒体处理", "媒體處理", "Media"));
+
+        let right_part = div()
+            .id(("media-proc-split-caret", id.0 as u64))
+            .h_full()
+            .w(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(11.))
+            .text_color(theme::ink_2())
+            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.more = None;
+                this.play_menu = None;
+                this.media_process_menu = if this.media_process_menu == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+                cx.notify();
+            }))
+            .child(if menu_open { "▴" } else { "▾" });
+
+        let split = div()
+            .h(px(height))
+            .rounded(px(CONTROL_RADIUS))
+            .overflow_hidden()
+            .flex()
+            .flex_none()
+            .items_center()
+            .bg(theme::wash())
+            .border_1()
+            .border_color(if menu_open {
+                theme::alpha(theme::accent(), 0.55)
+            } else {
+                theme::outline()
+            })
+            .child(left_part)
+            .child(div().w(px(1.)).h(px(height * 0.52)).bg(theme::outline()))
+            .child(right_part);
+
+        let presets = self.tasks.read(cx).pipeline_presets().to_vec();
+
+        div()
+            .relative()
+            .child(split)
+            .when(menu_open, |wrap| {
+                let mut items: Vec<AnyElement> = presets
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, preset)| {
+                        let preset_id = preset.id.clone();
+                        let preset_name = crate::toolbox::display_preset_name(preset);
+                        let path_for_enqueue = target_path.clone();
+                        let steps_n = preset.steps.iter().filter(|s| s.enabled).count();
+                        Button::new(
+                            ("media-proc-preset", idx as u64),
+                            preset_name.clone(),
+                            Kind::Text,
+                        )
+                        .detail(tr_format!(
+                            "{steps_n} 步",
+                            "{steps_n} 步",
+                            "{steps_n} steps"
+                        ))
+                        .w_full()
+                        .justify_start()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.media_process_menu = None;
+                            let req = solen_app::NewPipelineJobRequest {
+                                source_task_id: Some(id),
+                                source_path: path_for_enqueue.clone(),
+                                preset_id: Some(preset_id.clone()),
+                                preset_name: Some(preset_name.clone()),
+                                steps: None,
+                                output_dir: None,
+                                conflict: solen_app::toolbox::ConflictPolicy::AutoNumber,
+                            };
+                            let _ = this
+                                .tasks
+                                .update(cx, |tasks, cx| tasks.enqueue_postprocess(req, cx));
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                    })
+                    .collect();
+
+                items.push(
+                    div()
+                        .my(px(3.))
+                        .h(px(1.))
+                        .w_full()
+                        .bg(theme::rule())
+                        .into_any_element(),
+                );
+                items.push(
+                    Button::new(
+                        "media-proc-open-workbench",
+                        tr!(
+                            "在媒体处理工作台自定义…",
+                            "在媒體處理工作台自訂…",
+                            "Customize in Media Processing…"
+                        ),
+                        Kind::Text,
+                    )
+                    .w_full()
+                    .justify_start()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.media_process_menu = None;
+                        this.open_toolbox_for_task(Some(id), path_for_custom.clone(), window, cx);
+                    }))
+                    .into_any_element(),
+                );
+
+                wrap.child(
+                    div()
+                        .id("media-proc-split-menu")
+                        .occlude()
+                        .absolute()
+                        .right_0()
+                        .bottom(px(height + 8.))
+                        .min_w(px(260.))
+                        .max_w(px(340.))
+                        .p(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .rounded(px(widgets::CONTAINER_RADIUS))
+                        .bg(theme::moon())
+                        .border_1()
+                        .border_color(theme::outline())
+                        .children(items),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 舞台内容区的后处理联动模块：
+    /// - 下载中 / 排队中 / 暂停中任务：展示当前绑定的「下载后处理」策略，可随时切换；
+    /// - 已完成任务：若有后台关联的 `PipelineJob`，展示独立进度、停止、成品定位或零网络流量重试。
+    fn postprocess_stage_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
+        let id = row.task.id;
+        let tasks = self.tasks.read(cx);
+        if matches!(
+            row.task.status,
+            Status::Running | Status::Queued | Status::Paused
+        ) {
+            let binding = tasks.task_postprocess_binding(id);
+            let label = super::popovers::binding_short_label(&binding, tasks.pipeline_presets());
+            let explicit = matches!(
+                binding,
+                solen_app::TaskPostprocessBinding::Preset { .. }
+                    | solen_app::TaskPostprocessBinding::Steps { .. }
+            );
+            return Some(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(if explicit {
+                        theme::alpha(theme::accent(), 0.42)
+                    } else {
+                        theme::rule()
+                    })
+                    .bg(theme::wash())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .child(div().text_color(theme::ink_3()).child(tr!(
+                                "下载后处理",
+                                "下載後處理",
+                                "Post-processing"
+                            )))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if explicit {
+                                        theme::accent()
+                                    } else {
+                                        theme::ink_2()
+                                    })
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        Button::new(
+                            ("stage-pp-change", id.0 as u64),
+                            tr!("更改 ▾", "變更 ▾", "Change ▾"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_popover(super::Popover::TaskPostprocess(id), cx);
+                        })),
+                    ),
+            );
+        }
+
+        if row.task.status != Status::Done {
+            return None;
+        }
+        let job = tasks.latest_postprocess_job_for_task(id)?.clone();
+        let job_id = job.id;
+        let pct = f32::from(job.progress_permille.min(1000)) / 10.0;
+        let (badge, tone) = match job.status {
+            solen_app::PipelineJobStatus::Queued => (
+                tr!("后处理排队中", "後處理排隊中", "Post-process queued"),
+                theme::ink_2(),
+            ),
+            solen_app::PipelineJobStatus::Running => (
+                tr!(
+                    "后台媒体处理中",
+                    "背景媒體處理中",
+                    "Processing in background"
+                ),
+                theme::proc(),
+            ),
+            solen_app::PipelineJobStatus::Done => (
+                tr!(
+                    "后处理成品已生成",
+                    "後處理成品已產生",
+                    "Processed output ready"
+                ),
+                theme::accent(),
+            ),
+            solen_app::PipelineJobStatus::Failed => (
+                tr!(
+                    "后处理失败（原文件完好）",
+                    "後處理失敗（原檔案完好）",
+                    "Post-process failed (source intact)"
+                ),
+                theme::danger(),
+            ),
+            solen_app::PipelineJobStatus::Cancelled => (
+                tr!(
+                    "后处理已停止（原文件完好）",
+                    "後處理已停止（原檔案完好）",
+                    "Post-process stopped (source intact)"
+                ),
+                theme::warn(),
+            ),
+        };
+        let shown_preset =
+            crate::toolbox::display_preset_name_by_id(job.preset_id.as_deref(), &job.preset_name);
+        let detail_line = match job.status {
+            solen_app::PipelineJobStatus::Queued | solen_app::PipelineJobStatus::Running => {
+                let idx = (job.current_step_index + 1).min(job.total_steps.max(1));
+                let step_label = if job.current_step_label.is_empty() {
+                    shown_preset.clone()
+                } else {
+                    job.current_step_label.clone()
+                };
+                tr_format!(
+                    "{} · 第 {idx}/{} 步（{step_label}）· {pct:.0}% · 原视频可直接播放",
+                    "{} · 第 {idx}/{} 步（{step_label}）· {pct:.0}% · 原影片可直接播放",
+                    "{} · Step {idx}/{} ({step_label}) · {pct:.0}% · Original ready to play",
+                    shown_preset,
+                    job.total_steps.max(1)
+                )
+            }
+            solen_app::PipelineJobStatus::Done => job
+                .output_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|name| format!("{shown_preset} → {name}"))
+                .unwrap_or(shown_preset),
+            solen_app::PipelineJobStatus::Failed => job.error.clone().unwrap_or_else(|| {
+                tr!("本地处理步骤失败", "本機處理步驟失敗", "Local step failed").to_owned()
+            }),
+            solen_app::PipelineJobStatus::Cancelled => shown_preset,
+        };
+        let output_path = job.output_path.clone();
+
+        Some(
+            div()
+                .p(px(12.))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(theme::alpha(tone, 0.42))
+                .bg(theme::alpha(tone, 0.08))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tone)
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::ink_2())
+                                        .child(detail_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(job.status.is_active(), |row| {
+                                    row.child(
+                                        Button::new(
+                                            ("stage-pp-stop", job_id.0 as u64),
+                                            tr!("停止", "停止", "Stop"),
+                                            Kind::Secondary,
+                                        )
+                                        .size(Size::Small)
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.tasks.update(cx, |t, cx| {
+                                                    t.cancel_postprocess(job_id, cx)
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(
+                                    matches!(
+                                        job.status,
+                                        solen_app::PipelineJobStatus::Failed
+                                            | solen_app::PipelineJobStatus::Cancelled
+                                    ),
+                                    |row| {
+                                        row.child(
+                                            Button::new(
+                                                ("stage-pp-retry", job_id.0 as u64),
+                                                tr!("本地重试", "本機重試", "Retry locally"),
+                                                Kind::Warn,
+                                            )
+                                            .size(Size::Small)
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.tasks.update(cx, |t, cx| {
+                                                        t.retry_postprocess(job_id, cx)
+                                                    });
+                                                }),
+                                            ),
+                                        )
+                                    },
+                                )
+                                .when_some(
+                                    (job.status == solen_app::PipelineJobStatus::Done)
+                                        .then_some(output_path)
+                                        .flatten(),
+                                    |row, path| {
+                                        row.child(
+                                            Button::new(
+                                                ("stage-pp-reveal", job_id.0 as u64),
+                                                if cfg!(target_os = "macos") {
+                                                    tr!(
+                                                        "在访达中显示成品",
+                                                        "在 Finder 中顯示成品",
+                                                        "Reveal output"
+                                                    )
+                                                } else {
+                                                    tr!("显示成品", "顯示成品", "Reveal output")
+                                                },
+                                                Kind::Secondary,
+                                            )
+                                            .size(Size::Small)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    cx.reveal_path(&path);
+                                                },
+                                            ),
+                                        )
+                                    },
+                                ),
+                        ),
+                )
+                .when(job.status.is_active(), |card| {
+                    let ratio =
+                        (f32::from(job.progress_permille.min(1000)) / 1000.0).clamp(0.02, 1.0);
+                    card.child(
+                        div()
+                            .h(px(3.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(theme::alpha(theme::ink(), 0.1))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(ratio))
+                                    .rounded_full()
+                                    .bg(tone),
+                            ),
+                    )
+                }),
+        )
     }
 
     pub(super) fn play_task_default(&mut self, id: TaskId, is_done: bool, cx: &mut Context<Self>) {

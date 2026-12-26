@@ -11,7 +11,10 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     linear_color_stop, linear_gradient, px, relative,
 };
-use solen_app::{Action, AfterQueueAction, DownloadSchedule, Settings, Status, TaskId};
+use solen_app::{
+    Action, AfterQueueAction, DownloadSchedule, LiveReservationId, LiveReservationStatus,
+    NewLiveReservation, PipelinePreset, Settings, Status, TaskId, TaskPostprocessBinding,
+};
 
 use super::list::KindFilter;
 use super::skeleton::Layout;
@@ -20,6 +23,53 @@ use crate::settings::{COMMON_LIMITS_MB, SpeedUnit};
 use crate::ui::TITLE_HEIGHT;
 use crate::widgets::{self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, Kind, Size, Toward};
 use crate::{format, theme};
+
+/// 直播预约弹出层的表单输入状态（支持为录完后的成品绑定自动后处理预设）。
+pub(super) struct LiveReservationForm {
+    pub url_input: Entity<InputState>,
+    pub title_input: Entity<InputState>,
+    pub delay_mins_input: Entity<InputState>,
+    pub duration_mins_input: Entity<InputState>,
+    pub segment_mins_input: Entity<InputState>,
+    /// 录完自动执行的后处理流水线预设 ID（`None` 表示按全局自动规则或不额外处理）
+    pub postprocess_preset_id: Option<String>,
+    pub feedback: Option<(String, bool)>,
+}
+
+/// 将任务后处理绑定格式化为紧凑展示文案（用于新建下载页与进行中舞台）。
+pub(super) fn binding_short_label(
+    binding: &TaskPostprocessBinding,
+    presets: &[PipelinePreset],
+) -> String {
+    match binding {
+        TaskPostprocessBinding::Auto => {
+            let auto_count = presets.iter().filter(|p| p.auto_trigger.is_auto()).count();
+            if auto_count > 0 {
+                tr_format!(
+                    "按自动规则 ({auto_count})",
+                    "按自動規則 ({auto_count})",
+                    "Auto rules ({auto_count})"
+                )
+            } else {
+                tr!("按自动规则", "按自動規則", "Auto rules").to_owned()
+            }
+        }
+        TaskPostprocessBinding::None => {
+            tr!("不做后处理", "不做後處理", "No post-processing").to_owned()
+        }
+        TaskPostprocessBinding::Preset { preset_id } => presets
+            .iter()
+            .find(|p| p.id == *preset_id)
+            .map(crate::toolbox::display_preset_name)
+            .unwrap_or_else(|| preset_id.clone()),
+        TaskPostprocessBinding::Steps { steps } => tr_format!(
+            "自定义流水线 ({} 步)",
+            "自訂流水線 ({} 步)",
+            "Custom pipeline ({} steps)",
+            steps.len()
+        ),
+    }
+}
 
 /// 限速弹出层的编辑状态（全局 / 单任务 / 多选共用）。
 pub(super) struct SpeedPopoverState {
@@ -350,6 +400,34 @@ impl Shell {
                 .top(px(TITLE_HEIGHT + 4.))
                 .right(px(120.))
                 .w(px(320.))
+                .into_any_element(),
+            Popover::StandbyPostprocess => self
+                .render_postprocess_picker_card(None, cx)
+                .absolute()
+                .bottom(px(108.))
+                .left(px(
+                    (layout.left + (layout.right - layout.left - 360.) / 2.).max(16.)
+                ))
+                .w(px(360.))
+                .max_h(px((layout.height - TITLE_HEIGHT - 140.).max(220.)))
+                .into_any_element(),
+            Popover::TaskPostprocess(id) => self
+                .render_postprocess_picker_card(Some(id), cx)
+                .absolute()
+                .bottom(px(136.))
+                .left(px(layout.left.max(16.)))
+                .w(px(360.))
+                .max_h(px((layout.height - TITLE_HEIGHT - 160.).max(220.)))
+                .into_any_element(),
+            Popover::LiveReservation => self
+                .render_live_reservation_card(cx)
+                .absolute()
+                .top(px(TITLE_HEIGHT + 28.))
+                .left(px(
+                    (layout.left + (layout.right - layout.left - 440.) / 2.).max(16.)
+                ))
+                .w(px(440.))
+                .max_h(px((layout.height - TITLE_HEIGHT - 64.).max(300.)))
                 .into_any_element(),
         };
         Some(
@@ -1690,5 +1768,739 @@ impl Shell {
                         })),
                 )
             })
+    }
+
+    /// 渲染新建下载页或进行中任务的「下载后处理 ▾」真实浮动下拉菜单。
+    fn render_postprocess_picker_card(
+        &self,
+        task_id: Option<TaskId>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
+        let tasks = self.tasks.read(cx);
+        let presets = tasks.pipeline_presets().to_vec();
+        let current = match task_id {
+            Some(id) => tasks.task_postprocess_binding(id),
+            None => self.new_download_postprocess.clone(),
+        };
+        let auto_count = presets.iter().filter(|p| p.auto_trigger.is_auto()).count();
+
+        let apply_binding =
+            move |this: &mut Self, binding: TaskPostprocessBinding, cx: &mut Context<Self>| {
+                match task_id {
+                    Some(id) => {
+                        this.tasks.update(cx, |tasks, cx| {
+                            tasks.set_task_postprocess_binding(id, binding, cx)
+                        });
+                    }
+                    None => {
+                        this.new_download_postprocess = binding;
+                    }
+                }
+                this.close_popover(cx);
+            };
+
+        let make_row = |id: String,
+                        title: String,
+                        subtitle: String,
+                        selected: bool,
+                        badge: Option<String>,
+                        binding: TaskPostprocessBinding| {
+            div()
+                .id(gpui_kit::SharedString::from(id))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(if selected {
+                    theme::alpha(theme::accent(), 0.14)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| s.bg(theme::hover()))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    apply_binding(this, binding.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if selected {
+                                    theme::accent()
+                                } else {
+                                    theme::ink()
+                                })
+                                .child(title),
+                        )
+                        .when_some(badge, |r, b| {
+                            r.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(theme::alpha(theme::accent(), 0.12))
+                                    .text_size(px(10.))
+                                    .text_color(theme::accent())
+                                    .child(b),
+                            )
+                        })
+                        .when(selected, |r| {
+                            r.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::accent())
+                                    .child("✓"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(theme::ink_3())
+                        .child(subtitle),
+                )
+                .into_any_element()
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        rows.push(make_row(
+            "pp-pick-auto".to_owned(),
+            tr!("按自动规则匹配", "按自動規則符合", "Match auto rules").to_owned(),
+            if auto_count > 0 {
+                tr_format!(
+                    "已启用 {auto_count} 条自动触发流水线预设",
+                    "已啟用 {auto_count} 條自動觸發流水線預設",
+                    "{auto_count} auto-trigger preset(s) active"
+                )
+            } else {
+                tr!(
+                    "当前未启用自动规则，仅保留原下载文件",
+                    "目前未啟用自動規則，僅保留原下載檔案",
+                    "No auto rules active; keeps original download"
+                )
+                .to_owned()
+            },
+            matches!(current, TaskPostprocessBinding::Auto),
+            None,
+            TaskPostprocessBinding::Auto,
+        ));
+        rows.push(make_row(
+            "pp-pick-none".to_owned(),
+            tr!("不做后处理", "不做後處理", "No post-processing").to_owned(),
+            tr!(
+                "仅下载原文件，不进入后台媒体处理队列",
+                "僅下載原檔案，不進入背景媒體處理佇列",
+                "Download original file only"
+            )
+            .to_owned(),
+            matches!(current, TaskPostprocessBinding::None),
+            None,
+            TaskPostprocessBinding::None,
+        ));
+
+        let preset_rows: Vec<AnyElement> = presets
+            .iter()
+            .map(|preset| {
+                let selected = matches!(
+                    &current,
+                    TaskPostprocessBinding::Preset { preset_id } if preset_id == &preset.id
+                );
+                let step_count = preset.steps.iter().filter(|s| s.enabled).count();
+                let subtitle = tr_format!(
+                    "{step_count} 个处理步骤 · 完成后自动进入独立队列",
+                    "{step_count} 個處理步驟 · 完成後自動進入獨立佇列",
+                    "{step_count} step(s) · Runs in separate queue when done"
+                );
+                make_row(
+                    format!("pp-pick-preset-{}", preset.id),
+                    crate::toolbox::display_preset_name(preset),
+                    subtitle,
+                    selected,
+                    crate::toolbox::auto_trigger_short_badge(&preset.auto_trigger),
+                    TaskPostprocessBinding::Preset {
+                        preset_id: preset.id.clone(),
+                    },
+                )
+            })
+            .collect();
+
+        div()
+            .occlude()
+            .p(px(10.))
+            .rounded(px(CONTAINER_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::moon())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .px(px(6.))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink_3())
+                    .child(tr!(
+                        "下载完成后自动处理",
+                        "下載完成後自動處理",
+                        "Post-process on completion"
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .id("pp-picker-scroll")
+                    .child(div().flex().flex_col().gap(px(3.)).children(rows).when(
+                        !preset_rows.is_empty(),
+                        |col| {
+                            col.child(div().my(px(4.)).h(px(1.)).w_full().bg(theme::rule()))
+                                .children(preset_rows)
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(theme::rule())
+                    .child(
+                        Button::new(
+                            "pp-picker-open-workbench",
+                            tr!(
+                                "打开媒体处理组装预设…",
+                                "開啟媒體處理組裝預設…",
+                                "Open Media Processing to edit presets…"
+                            ),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .w_full()
+                        .justify_start()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_popover(cx);
+                            this.open_toolbox(None, window, cx);
+                        })),
+                    ),
+            )
+    }
+
+    /// 切换打开或关闭直播预约录制浮层（支持选择录完自动执行的后处理预设）。
+    pub(super) fn toggle_live_reservation_popover(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.popover == Some(Popover::LiveReservation) {
+            self.close_popover(cx);
+            return;
+        }
+        if self.live_res_form.is_none() {
+            let url_input = cx.new(|cx| {
+                crate::i18n::input(window, cx, || {
+                    tr!(
+                        "直播流地址（https://…/live.m3u8）",
+                        "直播串流網址（https://…/live.m3u8）",
+                        "Live stream URL (https://…/live.m3u8)"
+                    )
+                })
+            });
+            let title_input = cx.new(|cx| {
+                crate::i18n::input(window, cx, || {
+                    tr!(
+                        "标题（留空自动识别）",
+                        "標題（留空自動識別）",
+                        "Title (optional)"
+                    )
+                })
+            });
+            let delay_mins_input = cx.new(|cx| {
+                let mut state = crate::i18n::input(window, cx, || "0");
+                state.set_value("0", window, cx);
+                state
+            });
+            let duration_mins_input = cx.new(|cx| {
+                crate::i18n::input(window, cx, || tr!("留空不限", "留空不限", "Optional"))
+            });
+            let segment_mins_input = cx.new(|cx| {
+                crate::i18n::input(window, cx, || tr!("留空不分段", "留空不分段", "Optional"))
+            });
+            self.live_res_form = Some(LiveReservationForm {
+                url_input,
+                title_input,
+                delay_mins_input,
+                duration_mins_input,
+                segment_mins_input,
+                postprocess_preset_id: None,
+                feedback: None,
+            });
+        }
+        self.popover = Some(Popover::LiveReservation);
+        self.speed_popover = None;
+        cx.notify();
+    }
+
+    fn submit_live_reservation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.live_res_form.as_ref() else {
+            return;
+        };
+        let url = form.url_input.read(cx).value().trim().to_owned();
+        if url.is_empty() {
+            if let Some(f) = self.live_res_form.as_mut() {
+                f.feedback = Some((
+                    tr!(
+                        "请填写直播流地址",
+                        "請填寫直播串流網址",
+                        "Enter a live stream URL"
+                    )
+                    .to_owned(),
+                    true,
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        let title_raw = form.title_input.read(cx).value().trim().to_owned();
+        let delay_raw = form.delay_mins_input.read(cx).value().trim().to_owned();
+        let duration_raw = form.duration_mins_input.read(cx).value().trim().to_owned();
+        let segment_raw = form.segment_mins_input.read(cx).value().trim().to_owned();
+        let delay_mins: i64 = if delay_raw.is_empty() {
+            0
+        } else {
+            match delay_raw.parse::<i64>() {
+                Ok(v) if v >= 0 => v,
+                _ => {
+                    if let Some(f) = self.live_res_form.as_mut() {
+                        f.feedback = Some((
+                            tr!(
+                                "延迟分钟数须为非负整数",
+                                "延遲分鐘數須為非負整數",
+                                "Delay must be >= 0"
+                            )
+                            .to_owned(),
+                            true,
+                        ));
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let end_at = if duration_raw.is_empty() {
+            None
+        } else {
+            match duration_raw.parse::<i64>() {
+                Ok(v) if v > 0 => Some(crate::clock::unix_now() + delay_mins * 60 + v * 60),
+                _ => {
+                    if let Some(f) = self.live_res_form.as_mut() {
+                        f.feedback = Some((
+                            tr!(
+                                "录制时长须为正整数分钟",
+                                "錄製時長須為正整數分鐘",
+                                "Duration must be > 0"
+                            )
+                            .to_owned(),
+                            true,
+                        ));
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let segment_minutes = if segment_raw.is_empty() {
+            None
+        } else {
+            match segment_raw.parse::<u32>() {
+                Ok(v) if v > 0 => Some(v),
+                _ => {
+                    if let Some(f) = self.live_res_form.as_mut() {
+                        f.feedback = Some((
+                            tr!(
+                                "分段时长须为正整数分钟",
+                                "分段時長須為正整數分鐘",
+                                "Segment must be > 0"
+                            )
+                            .to_owned(),
+                            true,
+                        ));
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let preset_id = form.postprocess_preset_id.clone();
+        let now = crate::clock::unix_now();
+        let tasks = self.tasks.read(cx);
+        let folder = tasks.folder().clone();
+        let service = tasks.service().clone();
+        let req = NewLiveReservation {
+            title: title_raw,
+            url,
+            headers: Vec::new(),
+            folder: Some(folder),
+            start_at: now + delay_mins * 60,
+            end_at,
+            segment_minutes,
+            poll_interval_secs: 30,
+            max_wait_minutes: 180,
+            postprocess_preset_id: preset_id,
+        };
+        match service.live_reservation_create(req) {
+            Ok(_) => {
+                if let Some(f) = self.live_res_form.as_mut() {
+                    f.url_input.update(cx, |s, cx| s.set_value("", window, cx));
+                    f.title_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    f.feedback = Some((
+                        tr!(
+                            "已创建直播预约",
+                            "已建立直播預約",
+                            "Live reservation created"
+                        )
+                        .to_owned(),
+                        false,
+                    ));
+                }
+            }
+            Err(err) => {
+                if let Some(f) = self.live_res_form.as_mut() {
+                    f.feedback = Some((crate::i18n::error(&err), true));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_live_reservation_card(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let Some(form) = self.live_res_form.as_ref() else {
+            return div();
+        };
+        let tasks = self.tasks.read(cx);
+        let presets = tasks.pipeline_presets().to_vec();
+        let list = tasks.service().live_reservation_list().unwrap_or_default();
+
+        let mut preset_chips: Vec<AnyElement> = Vec::new();
+        preset_chips.push(
+            widgets::chip(
+                "live-res-pp-none",
+                tr!("按自动规则", "按自動規則", "Auto"),
+                form.postprocess_preset_id.is_none(),
+                Toward::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(f) = this.live_res_form.as_mut() {
+                        f.postprocess_preset_id = None;
+                    }
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+        );
+        for preset in &presets {
+            let pid = preset.id.clone();
+            let selected = form.postprocess_preset_id.as_deref() == Some(pid.as_str());
+            preset_chips.push(
+                widgets::chip(
+                    gpui_kit::SharedString::from(format!("live-res-pp-{pid}")),
+                    crate::toolbox::display_preset_name(preset),
+                    selected,
+                    Toward::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = this.live_res_form.as_mut() {
+                            f.postprocess_preset_id = Some(pid.clone());
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let item_rows: Vec<AnyElement> = list
+            .into_iter()
+            .take(8)
+            .map(|res| {
+                let rid: LiveReservationId = res.id;
+                let active = res.status.is_active();
+                let preset_tag = res.postprocess_preset_id.as_deref().and_then(|pid| {
+                    presets
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(crate::toolbox::display_preset_name)
+                });
+                let status_label = match res.status {
+                    LiveReservationStatus::Waiting => tr!("等待定时", "等待定時", "Scheduled"),
+                    LiveReservationStatus::Polling => tr!("等待开播", "等待開播", "Waiting"),
+                    LiveReservationStatus::Recording => tr!("录制中", "錄製中", "Recording"),
+                    LiveReservationStatus::Done => tr!("已完成", "已完成", "Done"),
+                    LiveReservationStatus::Failed => tr!("失败", "失敗", "Failed"),
+                    LiveReservationStatus::Cancelled => tr!("已取消", "已取消", "Cancelled"),
+                };
+                div()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme::rule())
+                    .bg(theme::wash())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::ink())
+                                    .child(res.title),
+                            )
+                            .child(div().text_size(px(11.)).text_color(theme::ink_3()).child(
+                                match preset_tag {
+                                    Some(name) => format!("{status_label} · {name}"),
+                                    None => status_label.to_owned(),
+                                },
+                            )),
+                    )
+                    .child(if active {
+                        Button::new(
+                            gpui_kit::SharedString::from(format!("live-res-cancel-{}", rid.0)),
+                            tr!("取消", "取消", "Cancel"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.tasks.read(cx).service().live_reservation_cancel(rid);
+                            cx.notify();
+                        }))
+                    } else {
+                        Button::new(
+                            gpui_kit::SharedString::from(format!("live-res-rm-{}", rid.0)),
+                            tr!("移除", "移除", "Remove"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.tasks.read(cx).service().live_reservation_remove(rid);
+                            cx.notify();
+                        }))
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .occlude()
+            .p(px(14.))
+            .rounded(px(CONTAINER_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::moon())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child(tr!("直播预约录制", "直播預約錄製", "Live Reservation")),
+                    )
+                    .child(
+                        Button::new("live-res-close", tr!("关闭", "關閉", "Close"), Kind::Text)
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_popover(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .id("live-res-scroll")
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                widgets::input_frame()
+                                    .h(px(34.))
+                                    .px(px(10.))
+                                    .child(Input::new(&form.url_input).appearance(false)),
+                            )
+                            .child(
+                                widgets::input_frame()
+                                    .h(px(34.))
+                                    .px(px(10.))
+                                    .child(Input::new(&form.title_input).appearance(false)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::ink_3())
+                                                    .child(tr!(
+                                                        "延迟(分)",
+                                                        "延遲(分)",
+                                                        "Delay (min)"
+                                                    )),
+                                            )
+                                            .child(
+                                                widgets::input_frame().h(px(30.)).px(px(8.)).child(
+                                                    Input::new(&form.delay_mins_input)
+                                                        .appearance(false),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::ink_3())
+                                                    .child(tr!(
+                                                        "定时停(分)",
+                                                        "定時停(分)",
+                                                        "Stop (min)"
+                                                    )),
+                                            )
+                                            .child(
+                                                widgets::input_frame().h(px(30.)).px(px(8.)).child(
+                                                    Input::new(&form.duration_mins_input)
+                                                        .appearance(false),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::ink_3())
+                                                    .child(tr!(
+                                                        "分段(分)",
+                                                        "分段(分)",
+                                                        "Split (min)"
+                                                    )),
+                                            )
+                                            .child(
+                                                widgets::input_frame().h(px(30.)).px(px(8.)).child(
+                                                    Input::new(&form.segment_mins_input)
+                                                        .appearance(false),
+                                                ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::ink_2())
+                                            .child(tr!(
+                                                "录完自动执行后处理预设",
+                                                "錄完自動執行後處理預設",
+                                                "Post-processing preset after recording"
+                                            )),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap(px(5.)).children(preset_chips),
+                                    ),
+                            )
+                            .when_some(form.feedback.as_ref(), |col, (msg, is_err)| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(if *is_err {
+                                            theme::danger()
+                                        } else {
+                                            theme::accent()
+                                        })
+                                        .child(msg.clone()),
+                                )
+                            })
+                            .child(
+                                Button::new(
+                                    "live-res-submit",
+                                    tr!("添加直播预约", "新增直播預約", "Add live reservation"),
+                                    Kind::Primary,
+                                )
+                                .size(Size::Small)
+                                .fill(theme::live())
+                                .w_full()
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.submit_live_reservation(window, cx);
+                                    },
+                                )),
+                            )
+                            .when(!item_rows.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .pt(px(6.))
+                                        .border_t_1()
+                                        .border_color(theme::rule())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.))
+                                        .children(item_rows),
+                                )
+                            }),
+                    ),
+            )
     }
 }

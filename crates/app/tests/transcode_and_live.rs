@@ -525,6 +525,7 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
             segment_minutes: Some(30),
             poll_interval_secs: 30,
             max_wait_minutes: 60,
+            postprocess_preset_id: None,
         })
         .unwrap();
     assert_eq!(future.status, LiveReservationStatus::Waiting);
@@ -546,6 +547,7 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
                 segment_minutes: None,
                 poll_interval_secs: 10,
                 max_wait_minutes: 10,
+                postprocess_preset_id: None,
             })
             .is_err()
     );
@@ -561,6 +563,7 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
                 segment_minutes: None,
                 poll_interval_secs: 10,
                 max_wait_minutes: 10,
+                postprocess_preset_id: None,
             })
             .is_err()
     );
@@ -576,6 +579,7 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
                 segment_minutes: None,
                 poll_interval_secs: 10,
                 max_wait_minutes: 10,
+                postprocess_preset_id: None,
             })
             .is_err()
     );
@@ -618,6 +622,7 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
             segment_minutes: None,
             poll_interval_secs: 1,
             max_wait_minutes: 5,
+            postprocess_preset_id: None,
         })
         .unwrap();
     rt.block_on(async {
@@ -649,6 +654,7 @@ fn live_reservation_polls_until_online_records_and_stops_on_schedule() {
             segment_minutes: None,
             poll_interval_secs: 1,
             max_wait_minutes: 5,
+            postprocess_preset_id: None,
         })
         .unwrap();
     assert_eq!(active.status, LiveReservationStatus::Polling);
@@ -740,6 +746,7 @@ fn live_reservation_handles_manual_pause_without_restarting() {
             segment_minutes: None,
             poll_interval_secs: 1,
             max_wait_minutes: 5,
+            postprocess_preset_id: None,
         })
         .unwrap();
 
@@ -952,6 +959,7 @@ fn transcode_validation_management_and_live_reservation_expiry() {
             segment_minutes: None,
             poll_interval_secs: 1,
             max_wait_minutes: 1,
+            postprocess_preset_id: None,
         })
         .unwrap();
     assert_eq!(handle.live_reservation_list().unwrap().len(), 1);
@@ -1083,6 +1091,7 @@ fn review_regressions_source_sha_lock_on_retry_and_live_recording_crash_recovery
                 segment_minutes: None,
                 poll_interval_secs: 60,
                 max_wait_minutes: 60,
+                postprocess_preset_id: None,
             })
             .unwrap();
         let past_res = handle
@@ -1096,6 +1105,7 @@ fn review_regressions_source_sha_lock_on_retry_and_live_recording_crash_recovery
                 segment_minutes: None,
                 poll_interval_secs: 60,
                 max_wait_minutes: 60,
+                postprocess_preset_id: None,
             })
             .unwrap();
 
@@ -1193,6 +1203,7 @@ fn live_reservation_rotates_segments_on_schedule() {
             segment_minutes: Some(1),
             poll_interval_secs: 1,
             max_wait_minutes: 5,
+            postprocess_preset_id: None,
         })
         .unwrap();
 

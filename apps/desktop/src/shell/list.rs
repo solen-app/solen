@@ -828,6 +828,43 @@ impl TaskList {
                 {
                     look.detail = format!("{} · {}", batch.title, look.detail);
                 }
+                if row.task.status == Status::Done
+                    && let Some(job) = tasks.latest_postprocess_job_for_task(id)
+                {
+                    let shown_preset = crate::toolbox::display_preset_name_by_id(
+                        job.preset_id.as_deref(),
+                        &job.preset_name,
+                    );
+                    match job.status {
+                        solen_app::PipelineJobStatus::Running => {
+                            let pct = f32::from(job.progress_permille.min(1000)) / 10.0;
+                            look.detail = tr_format!(
+                                "后处理中 · {pct:.0}% · {}",
+                                "後處理中 · {pct:.0}% · {}",
+                                "Processing · {pct:.0}% · {}",
+                                shown_preset
+                            );
+                        }
+                        solen_app::PipelineJobStatus::Queued => {
+                            look.detail = tr_format!(
+                                "排队后处理 · {}",
+                                "排隊後處理 · {}",
+                                "Post-process queued · {}",
+                                shown_preset
+                            );
+                        }
+                        solen_app::PipelineJobStatus::Failed => {
+                            look.detail = tr_format!(
+                                "后处理失败 · {}",
+                                "後處理失敗 · {}",
+                                "Post-process failed · {}",
+                                look.detail
+                            );
+                        }
+                        solen_app::PipelineJobStatus::Done
+                        | solen_app::PipelineJobStatus::Cancelled => {}
+                    }
+                }
                 let selected = if self.is_multi() {
                     self.multi.contains(&id)
                 } else {

@@ -99,6 +99,9 @@ pub struct NewLiveReservation {
     /// 等待开播最长持续时间（分钟，默认 180 分钟，1..=1440）
     #[serde(default = "default_max_wait_minutes")]
     pub max_wait_minutes: u32,
+    /// 可选：录制分段完成后自动执行的后处理预设 ID（`"none"` 表示不做后处理，None 表示按自动规则匹配）
+    #[serde(default)]
+    pub postprocess_preset_id: Option<String>,
 }
 
 fn default_poll_interval_secs() -> u32 {
@@ -180,4 +183,6 @@ pub struct LiveReservation {
     pub last_error: Option<String>,
     pub created_at: i64,
     pub finished_at: Option<i64>,
+    #[serde(default)]
+    pub postprocess_preset_id: Option<String>,
 }

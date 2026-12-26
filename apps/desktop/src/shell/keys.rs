@@ -272,6 +272,7 @@ impl Shell {
         } else if self.popover.take().is_some()
             || self.more.take().is_some()
             || self.play_menu.take().is_some()
+            || self.media_process_menu.take().is_some()
         {
             self.speed_popover = None;
         } else if self.overlay.is_some() {

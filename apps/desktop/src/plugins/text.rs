@@ -113,6 +113,9 @@ pub fn capabilities_summary(provides: Option<&ProvidesSpec>, ops: &[Op]) -> Stri
         if p.claims.is_some() {
             push(tr!("网址解析", "網址解析", "URL parsing"));
         }
+        if p.postprocess.is_some() {
+            push(tr!("媒体后处理", "媒體後處理", "Media post-processing"));
+        }
         if ops.contains(&Op::Login) {
             push(tr!("账号登录", "帳號登入", "Account sign-in"));
         }
@@ -133,6 +136,9 @@ pub fn capabilities_summary(provides: Option<&ProvidesSpec>, ops: &[Op]) -> Stri
                     "Browse · Storage"
                 )),
                 Op::Search | Op::GenericSearch => push(tr!("搜索", "搜尋", "Search")),
+                Op::PostprocessRun => {
+                    push(tr!("媒体后处理", "媒體後處理", "Media post-processing"))
+                }
                 Op::Claim | Op::Options | Op::Logout | Op::Cleanup => {}
             }
         }

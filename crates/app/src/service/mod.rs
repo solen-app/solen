@@ -35,6 +35,7 @@ mod places;
 mod plugin_accounts;
 mod plugins;
 mod post_download;
+mod postprocess;
 mod prepare;
 mod replace;
 mod resolve;
@@ -109,13 +110,14 @@ const TORRENT_STALL_YIELD_AFTER: Duration = Duration::from_secs(20);
 /// 后台让槽中的 BT 任务连续多少次进度采样恢复有效传输后，尝试重新纳管并发槽位。
 const TORRENT_RECOVER_TICKS: u32 = 2;
 
-/// 新建任务时的原子附加选项（供外部 RPC 兼容层在首次探测前一次性生效）。
+/// 新建任务时的原子附加选项（供外部 RPC 兼容层与新建入口在首次探测前一次性生效）。
 #[derive(Debug, Default, Clone)]
 pub struct AddOptions {
     pub suggested_filename: Option<String>,
     pub proxy: crate::TaskProxy,
     pub speed_limit: Option<std::num::NonZeroU64>,
     pub start_paused: bool,
+    pub postprocess: Option<crate::TaskPostprocessBinding>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,6 +514,10 @@ pub enum Event {
     TranscodeConfigChanged(Box<crate::TranscodeConfig>),
     /// 直播预约状态发生变化
     LiveReservationChanged(Box<crate::LiveReservation>),
+    /// 后台多步媒体后处理流水线作业状态或进度发生变化
+    PostprocessChanged(Box<crate::PipelineJob>),
+    /// 流水线预设列表或自动触发规则发生变化
+    PostprocessPresetsChanged,
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -662,6 +668,17 @@ impl Outbox {
                 crate::LiveReservationStatus::Waiting
                 | crate::LiveReservationStatus::Polling
                 | crate::LiveReservationStatus::Recording => {}
+            },
+            Event::PostprocessChanged(job) => match job.status {
+                crate::PipelineJobStatus::Done | crate::PipelineJobStatus::Cancelled => {
+                    wake = true;
+                }
+                crate::PipelineJobStatus::Failed => {
+                    self.saw_failed_or_waiting.store(true, Ordering::Release);
+                    self.checksum_failures.fetch_add(1, Ordering::AcqRel);
+                    wake = true;
+                }
+                crate::PipelineJobStatus::Queued | crate::PipelineJobStatus::Running => {}
             },
             _ => {}
         }
@@ -1136,6 +1153,10 @@ struct Shared {
     transcode: Arc<transcode::TranscodeRuntime>,
     /// 独立后台有损转码队列调度协程；关闭时取消
     transcode_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// 独立后台多步媒体后处理流水线队列运行时（不占下载与直播并发名额）
+    postprocess: Arc<postprocess::PostprocessRuntime>,
+    /// 独立后台多步媒体后处理流水线调度协程；关闭时取消
+    postprocess_task: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 取公共 tracker 列表的任务（BT 会话建起时开始，取到为止）；关闭时取消
     public_fetch: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 定期持久化 BT DHT 状态（及首次随机端口）的后台任务；关闭时取消
@@ -1462,6 +1483,8 @@ impl Service {
             data_dir: transcode_data_dir,
             transcode: Arc::new(transcode::TranscodeRuntime::new()),
             transcode_task: Mutex::new(None),
+            postprocess: Arc::new(postprocess::PostprocessRuntime::new()),
+            postprocess_task: Mutex::new(None),
             public_fetch: Mutex::new(None),
             dht_save: Mutex::new(None),
             plugin_startup: Mutex::new(None),
@@ -1533,11 +1556,18 @@ impl Service {
                 service.runtime().spawn(run_scheduler(weak_schedule)),
             ));
             service.shared.recover_transcode_on_start();
+            service.shared.recover_postprocess_on_start();
             let weak_transcode = Arc::downgrade(&service.shared);
             *lock(&service.shared.transcode_task) = Some(AbortOnDropHandle::new(
                 service
                     .runtime()
                     .spawn(transcode::run_transcode_queue(weak_transcode)),
+            ));
+            let weak_postprocess = Arc::downgrade(&service.shared);
+            *lock(&service.shared.postprocess_task) = Some(AbortOnDropHandle::new(
+                service
+                    .runtime()
+                    .spawn(postprocess::run_pipeline_queue(weak_postprocess)),
             ));
             service.shared.speed.notify();
             let shared = service.shared.clone();
@@ -1628,8 +1658,10 @@ impl Service {
         drop(lock(&self.shared.speed_task).take());
         drop(lock(&self.shared.schedule_task).take());
         drop(lock(&self.shared.transcode_task).take());
-        // 先停调度循环再取消在途转码与探活，杜绝退出瞬间派发出孤儿 FFmpeg 子进程
+        drop(lock(&self.shared.postprocess_task).take());
+        // 先停调度循环再取消在途转码、多步流水线与探活，杜绝退出瞬间派发出孤儿外部子进程
         self.shared.transcode.cancel_all();
+        self.shared.postprocess.cancel_all();
         drop(lock(&self.shared.proxy_probe).take());
         let runtime = self.runtime.as_ref().expect("运行时只在释放时取走");
         runtime.block_on(self.shared.cancel_all_plugin_flows());
@@ -1752,6 +1784,19 @@ impl Handle {
         auto_categorize: bool,
         proxy: crate::TaskProxy,
     ) -> JoinHandle<Vec<Result<Task, Rejected>>> {
+        self.paste_with_postprocess(text, folder, at, auto_categorize, proxy, None)
+    }
+
+    /// 在首次识别链接之前为本次粘贴的任务同时指定连接方式与下载后处理策略。
+    pub fn paste_with_postprocess(
+        &self,
+        text: &str,
+        folder: &Path,
+        at: i64,
+        auto_categorize: bool,
+        proxy: crate::TaskProxy,
+        postprocess: Option<crate::TaskPostprocessBinding>,
+    ) -> JoinHandle<Vec<Result<Task, Rejected>>> {
         let (shared, text, folder) = (self.shared.clone(), text.to_owned(), folder.to_path_buf());
         self.runtime().spawn(async move {
             let lines = match intake::split(&text, &folder) {
@@ -1769,7 +1814,13 @@ impl Handle {
                     Ok(intake) => {
                         let text = intake.url.to_string();
                         shared
-                            .add_with_categorize(intake, at, auto_categorize, proxy.clone())
+                            .add_with_categorize_and_postprocess(
+                                intake,
+                                at,
+                                auto_categorize,
+                                proxy.clone(),
+                                postprocess.clone(),
+                            )
                             .await
                             .map_err(|reason| Rejected {
                                 text,
@@ -6811,8 +6862,10 @@ impl Shared {
         };
         self.speed.notify();
         self.drain_queue();
-        if let Some(task) = finished_task {
-            self.maybe_start_checksum(&task);
+        if let Some(task) = finished_task
+            && !self.maybe_start_checksum(&task)
+        {
+            self.maybe_enqueue_task_postprocess(&task);
         }
         self.schedule_wake.notify_one();
     }
@@ -6820,15 +6873,16 @@ impl Shared {
     /// 若设置了完成后校验且任务输出为单个文件（含单文件 BT 种子，多文件目录自动跳过），在后台异步计算哈希、汇报进度并持久化。
     /// 在 `store` 锁内二次核对关闭状态与任务存在性并登记取消令牌，避免与 `forget` / `Service::close` 竞态；
     /// 读文件或写库失败均明确发出 [`Event::ChecksumFailed`]，写库失败时将结果记入待补写并在读取时叠加返回。
-    fn maybe_start_checksum(self: &Arc<Self>, task: &Task) {
+    /// 返回 `true` 表示已启动后台校验任务（校验通过后自动衔接后处理流水线）；返回 `false` 表示无需校验。
+    fn maybe_start_checksum(self: &Arc<Self>, task: &Task) -> bool {
         let Some(path) = single_checksum_path(task) else {
-            return;
+            return false;
         };
         let id = task.id;
         let (mode, generation, cancel) = {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
-                return;
+                return false;
             }
             let tx = match store.transaction() {
                 Ok(tx) => tx,
@@ -6837,7 +6891,7 @@ impl Shared {
                         id,
                         reason: error.to_string(),
                     });
-                    return;
+                    return false;
                 }
             };
             let settings = match store::settings(&tx) {
@@ -6847,22 +6901,22 @@ impl Shared {
                         id,
                         reason: error.to_string(),
                     });
-                    return;
+                    return false;
                 }
             };
             let current = match store::get(&tx, id) {
                 Ok(Some(current)) => current,
-                Ok(None) => return,
+                Ok(None) => return false,
                 Err(error) => {
                     self.events.send(Event::ChecksumFailed {
                         id,
                         reason: error.to_string(),
                     });
-                    return;
+                    return false;
                 }
             };
             if current.status != Status::Done {
-                return;
+                return false;
             }
             let expected_algo = current
                 .expected_checksum
@@ -6870,7 +6924,7 @@ impl Shared {
                 .and_then(crate::checksum::parse_expected)
                 .map(|(algo, _)| algo);
             let mode = match (settings.checksum, expected_algo) {
-                (crate::ChecksumMode::Off, None) => return,
+                (crate::ChecksumMode::Off, None) => return false,
                 (crate::ChecksumMode::Off, Some(crate::ChecksumAlgorithm::Sha256)) => {
                     crate::ChecksumMode::Sha256
                 }
@@ -6965,39 +7019,59 @@ impl Shared {
                 store::set_checksums(tx, id, &checksums)?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             });
-            match saved {
-                Ok(task) => shared.events.send(Event::Changed {
-                    task: Box::new(task),
-                }),
-                Err(Error::NotFound(_)) => shared.events.send(Event::ChecksumProgress {
-                    id,
-                    done: 0,
-                    total: 0,
-                }),
+            let postprocess_task = match saved {
+                Ok(task) => {
+                    let checksum_ok = !matches!(
+                        task.expected_checksum
+                            .as_deref()
+                            .map(|exp| crate::checksum::compare(&task.checksums, exp)),
+                        Some(crate::ChecksumMatch::Mismatched { .. })
+                    );
+                    shared.events.send(Event::Changed {
+                        task: Box::new(task.clone()),
+                    });
+                    checksum_ok.then_some(task)
+                }
+                Err(Error::NotFound(_)) => {
+                    shared.events.send(Event::ChecksumProgress {
+                        id,
+                        done: 0,
+                        total: 0,
+                    });
+                    None
+                }
                 Err(error) => {
                     assert!(
                         !error.violates_constraint(),
                         "{id}的校验值与存储表结构不一致：{error}"
                     );
                     lock(&shared.unsaved_checksums).insert(id, checksums);
-                    if let Ok(task) = shared.task_in(&mut store, id) {
+                    let overlaid = if let Ok(task) = shared.task_in(&mut store, id) {
                         shared.events.send(Event::Changed {
-                            task: Box::new(task),
+                            task: Box::new(task.clone()),
                         });
+                        Some(task)
                     } else {
                         shared.events.send(Event::ChecksumProgress {
                             id,
                             done: 0,
                             total: 0,
                         });
-                    }
+                        None
+                    };
                     shared.events.send(Event::ChecksumFailed {
                         id,
                         reason: format!("校验结果保存失败（{error}），稍后会自动重试"),
                     });
+                    overlaid
                 }
+            };
+            drop(store);
+            if let Some(task) = postprocess_task {
+                shared.maybe_enqueue_task_postprocess(&task);
             }
         });
+        true
     }
 
     /// 把任务 `id` 的结束状态 `ending` 写进存储，返回写了之后的任务；写不进时记为待补写（并上之前没写进的），报出
@@ -9014,9 +9088,14 @@ async fn run_scheduler(shared: Weak<Shared>) {
                     let tasks = store::list(&tx)?;
                     let active_transcodes =
                         crate::transcode_store::count_active_transcode_jobs(&tx)?;
+                    let active_pipelines = crate::postprocess_store::count_active_jobs(&tx)?;
                     let active_reservations =
                         crate::transcode_store::count_active_live_reservations(&tx)?;
-                    Ok((tasks, active_transcodes, active_reservations))
+                    Ok((
+                        tasks,
+                        active_transcodes + active_pipelines,
+                        active_reservations,
+                    ))
                 })
             };
             let mut emit_state: Option<crate::AfterQueueState> = None;
@@ -9038,8 +9117,10 @@ async fn run_scheduler(shared: Weak<Shared>) {
                     }
                 }
                 Ok((tasks, active_transcodes, active_reservations)) => {
-                    let active_post_processing =
-                        lock(&strong.checksums).len() + active_transcodes + active_reservations;
+                    let active_post_processing = lock(&strong.checksums).len()
+                        + active_transcodes
+                        + strong.postprocess.pending_enqueue_count()
+                        + active_reservations;
                     let now = Instant::now();
                     let mut aq = lock(&strong.after_queue);
                     if aq.action != crate::AfterQueueAction::None {

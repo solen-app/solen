@@ -154,6 +154,14 @@ fn build_ruleset(policy: &Policy) -> Result<RulesetCreated, Error> {
     for dir in &policy.read_only_dirs {
         add_required_path(&mut created, dir, fs_read_only, "打开只读沙盒目录")?;
     }
+    for file in &policy.read_only_files {
+        add_required_path(
+            &mut created,
+            file,
+            AccessFs::ReadFile.into(),
+            "打开只读沙盒文件",
+        )?;
+    }
     for dir in &policy.read_map_dirs {
         if dir.exists() {
             add_required_path(&mut created, dir, fs_read_exec, "打开依赖库目录")?;

@@ -30,6 +30,8 @@ pub mod page;
 mod places;
 mod places_store;
 mod plugins;
+pub mod postprocess;
+mod postprocess_store;
 mod preference;
 mod proxy_probe;
 mod public_trackers;
@@ -127,6 +129,14 @@ pub use plugins::{
     PluginAccountInfo, PluginAccountState, PluginFlowPhase, PluginFlowSnapshot, PluginInfo,
     PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
     SettingValue, SiteChoice, official_plugin_mirror_url, parse_github_repository,
+};
+pub use postprocess::{
+    AutoTriggerRule, MAX_PIPELINE_PRESETS, MAX_PIPELINE_STEPS, NewPipelineJobRequest,
+    PROCESSOR_LOSSLESS, PROCESSOR_PLUGIN_PREFIX, PROCESSOR_TRANSCODE, PipelineJob, PipelineJobId,
+    PipelineJobStatus, PipelinePreset, PipelineStep, PipelineStepCatalogItem, PipelineStepGroup,
+    PostprocessCatalogReport, SavePipelinePreset, TaskPostprocessBinding, builtin_step_catalog,
+    default_builtin_presets, is_pipeline_all_lossless, normalize_step_uids,
+    validate_pipeline_steps, validate_preset_id,
 };
 pub use preference::{
     StoredPreference, track_preference, track_preference_multi, track_preference_with_subtitle,

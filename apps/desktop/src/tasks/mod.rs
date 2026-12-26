@@ -75,6 +75,10 @@ pub enum TasksEvent {
     TranscodeChanged,
     /// 后台有损转码配置或组件状态发生了变化
     TranscodeConfigChanged,
+    /// 后台多步媒体后处理流水线作业发生了变化
+    PostprocessChanged,
+    /// 媒体后处理流水线预设列表发生了增删改
+    PostprocessPresetsChanged,
     /// 直播预约状态发生了变化
     LiveReservationChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
@@ -263,6 +267,10 @@ pub struct Tasks {
     browser_statuses: Vec<solen_app::BrowserStatus>,
     /// 会话级「全部必选任务完成后睡眠/关机」实时状态与倒计时缓存
     after_queue: solen_app::AfterQueueState,
+    /// 后台多步媒体后处理流水线作业实时快照（按编号降序）
+    pipeline_jobs: Vec<solen_app::PipelineJob>,
+    /// 持久化的媒体后处理流水线预设缓存（供新建下载、已完成舞台与工作台实时同步）
+    pipeline_presets: Vec<solen_app::PipelinePreset>,
     /// 已在本次会话触发过离线媒体摘要回填探测的已完成直链任务集合
     probed_file_summaries: std::collections::HashSet<TaskId>,
     pikpak: PikPak,
@@ -387,6 +395,8 @@ impl Tasks {
             });
         let plugin_updates = count_plugin_updates(&service);
         let browser_statuses = service.browser_statuses();
+        let pipeline_jobs = service.postprocess_list().unwrap_or_default();
+        let pipeline_presets = service.postprocess_presets().unwrap_or_default();
         let first_auto_start_hint_armed =
             rows.is_empty() && batches.is_empty() && settings.folder.is_none();
         let mut tasks = Tasks {
@@ -409,6 +419,8 @@ impl Tasks {
             plugin_updates,
             browser_statuses,
             after_queue: solen_app::AfterQueueState::default(),
+            pipeline_jobs,
+            pipeline_presets,
             probed_file_summaries: std::collections::HashSet::new(),
             pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
@@ -724,6 +736,20 @@ impl Tasks {
             }
             Event::TranscodeConfigChanged(_) => {
                 cx.emit(TasksEvent::TranscodeConfigChanged);
+            }
+            Event::PostprocessChanged(job) => {
+                if let Some(slot) = self.pipeline_jobs.iter_mut().find(|j| j.id == job.id) {
+                    *slot = *job;
+                } else {
+                    self.pipeline_jobs.insert(0, *job);
+                }
+                cx.emit(TasksEvent::PostprocessChanged);
+            }
+            Event::PostprocessPresetsChanged => {
+                if let Ok(presets) = self.service.postprocess_presets() {
+                    self.pipeline_presets = presets;
+                }
+                cx.emit(TasksEvent::PostprocessPresetsChanged);
             }
             Event::LiveReservationChanged(_) => {
                 cx.emit(TasksEvent::LiveReservationChanged);
@@ -1268,6 +1294,52 @@ impl Tasks {
 
     pub fn batches(&self) -> &[solen_app::Batch] {
         &self.batches
+    }
+
+    pub fn pipeline_presets(&self) -> &[solen_app::PipelinePreset] {
+        &self.pipeline_presets
+    }
+
+    /// 正在排队或运行中的后台多步流水线作业数量。
+    pub fn active_postprocess_count(&self) -> usize {
+        self.pipeline_jobs
+            .iter()
+            .filter(|j| j.status.is_active())
+            .count()
+    }
+
+    /// 当前活跃后台后处理作业的平均进度（0.0..=1.0），供顶栏环形进度感知。
+    pub fn active_postprocess_progress(&self) -> Option<f32> {
+        let mut count = 0usize;
+        let mut sum = 0f32;
+        for job in self.pipeline_jobs.iter().filter(|j| j.status.is_active()) {
+            count += 1;
+            sum += f32::from(job.progress_permille.min(1000)) / 1000.0;
+        }
+        (count > 0).then(|| sum / count as f32)
+    }
+
+    /// 查询与指定下载任务关联的最新一条后处理流水线作业（按编号降序取首条）。
+    pub fn latest_postprocess_job_for_task(&self, id: TaskId) -> Option<&solen_app::PipelineJob> {
+        self.pipeline_jobs
+            .iter()
+            .find(|j| j.source_task_id == Some(id))
+    }
+
+    /// 读取指定下载任务绑定的后处理策略（读取失败时回退为 `Auto`）。
+    pub fn task_postprocess_binding(&self, id: TaskId) -> solen_app::TaskPostprocessBinding {
+        self.service
+            .task_postprocess_binding(id)
+            .unwrap_or_default()
+    }
+
+    /// 刷新后台流水线作业缓存（例如清空已结束记录后立即同步视图）。
+    pub fn refresh_postprocess_jobs(&mut self, cx: &mut Context<Self>) {
+        if let Ok(jobs) = self.service.postprocess_list() {
+            self.pipeline_jobs = jobs;
+            cx.emit(TasksEvent::PostprocessChanged);
+            cx.notify();
+        }
     }
 
     pub fn batch(&self, id: solen_app::BatchId) -> Option<&solen_app::Batch> {

@@ -30,6 +30,8 @@ struct Palette {
     warn: u32,
     danger: u32,
     live: u32,
+    /// 本地媒体后处理与插件步骤区分色（日蚀冷紫、血月暖琥珀，不发光）
+    proc: u32,
 }
 
 const ECLIPSE: Palette = Palette {
@@ -43,6 +45,7 @@ const ECLIPSE: Palette = Palette {
     warn: 0xFFAC60,
     danger: 0xFF6B6E,
     live: 0xFF626A,
+    proc: 0x9B8CFF,
 };
 
 const BLOOD_MOON: Palette = Palette {
@@ -56,6 +59,7 @@ const BLOOD_MOON: Palette = Palette {
     warn: 0xFFD870,
     danger: 0xFF4D6A,
     live: 0xFF609C,
+    proc: 0xFFB067,
 };
 
 /// 换主题；之后取的颜色都按它。
@@ -175,6 +179,11 @@ pub fn danger() -> Hsla {
 /// 直播录制；血月下偏玫红，与火红的主色分开
 pub fn live() -> Hsla {
     color(palette().live)
+}
+
+/// 媒体后处理与插件处理器节点区分色；日蚀下为冷紫、血月下为暖琥珀
+pub fn proc() -> Hsla {
+    color(palette().proc)
 }
 
 /// `color` 换成透明度 `alpha`（0 到 1）。

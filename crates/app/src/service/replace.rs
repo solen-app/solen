@@ -582,6 +582,7 @@ impl Shared {
                 plugin_account: inherited_account,
                 expected_checksum: None,
                 redownload_preset: Some(preset),
+                postprocess: None,
             },
         )
         .await
@@ -783,6 +784,7 @@ impl Shared {
                 plugin_account: inherited_account,
                 expected_checksum: None,
                 redownload_preset: Some(preset),
+                postprocess: None,
             },
         )
         .await

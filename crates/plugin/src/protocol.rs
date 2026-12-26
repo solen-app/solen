@@ -18,6 +18,7 @@ const UNSAFE_EXTENSIONS: &[&str] = &[
     "bat",
     "cmd",
     "com",
+    "command",
     "cpl",
     "description",
     "dll",
@@ -56,6 +57,11 @@ const UNSAFE_EXTENSIONS: &[&str] = &[
     "wsh",
     "ytdl",
 ];
+
+/// 判断小写无点号扩展名是否属于禁止作为媒体或后处理输出的不安全扩展名。
+pub fn is_unsafe_extension(lower_ext: &str) -> bool {
+    UNSAFE_EXTENSIONS.contains(&lower_ext)
+}
 
 /// 发往网站或由插件带回的一条 Cookie。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
