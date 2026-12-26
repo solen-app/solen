@@ -551,7 +551,6 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcode::probe::discover_system_ffmpeg;
 
     const TEST_PUB: &str = include_str!("../../tests/fixtures/update/test.pub");
     const TEST_SIG: &str =
@@ -636,8 +635,11 @@ mod tests {
             Err(TranscodeError::ComponentVerify(_))
         ));
 
-        // 若本机有 ffmpeg，构造两版组件目录验证压缩包提取、状态读写、版本回退与完整卸载
-        if let Some(sys_ffmpeg) = discover_system_ffmpeg() {
+        // 无需宿主系统 ffmpeg：用打包进 zip 的 mock 可执行脚本完整验证提取、状态读写、版本回退与卸载
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mock_script = b"#!/bin/sh\ncase \"$*\" in\n  *-version*) echo 'ffmpeg version 8.0-mock Copyright (c) 2000-2025 the FFmpeg developers'; exit 0 ;;\n  *) echo ' V..... libx264 H.264'; echo ' A..... aac AAC'; exit 0 ;;\nesac\n";
             let root = component_root(&data_dir);
             let v1_dir = root.join(VERSIONS_DIR).join("8.0.0");
             let v2_dir = root.join(VERSIONS_DIR).join("8.0.1");
@@ -645,8 +647,10 @@ mod tests {
             std::fs::create_dir_all(&v2_dir).unwrap();
             let v1_bin = v1_dir.join(binary_name());
             let v2_bin = v2_dir.join(binary_name());
-            std::fs::copy(&sys_ffmpeg, &v1_bin).unwrap();
-            std::fs::copy(&sys_ffmpeg, &v2_bin).unwrap();
+            for bin in [&v1_bin, &v2_bin] {
+                std::fs::write(bin, mock_script).unwrap();
+                std::fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+            }
 
             // 打包并验证合法 zip 提取 + 权限设置
             let good_zip = tmp.path().join("good.zip");
@@ -657,8 +661,7 @@ mod tests {
                     .compression_method(zip::CompressionMethod::Stored);
                 zw.start_file(format!("bin/{}", binary_name()), opts)
                     .unwrap();
-                let bytes = std::fs::read(&sys_ffmpeg).unwrap();
-                zw.write_all(&bytes).unwrap();
+                zw.write_all(mock_script).unwrap();
                 zw.finish().unwrap();
             }
             let extract_dir = tmp.path().join("extracted");

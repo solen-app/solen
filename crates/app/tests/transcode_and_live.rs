@@ -1315,3 +1315,222 @@ fn transcode_cancels_queued_and_running_jobs_with_mock_ffmpeg() {
 
     service.close().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn transcode_pipeline_with_mock_ffmpeg_covers_hw_fallback_presets_disk_guard_and_tamper() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = test_dir("transcode_pipeline_mock");
+    let src = dir.join("sample.ts");
+    std::fs::copy(fixture_ts(), &src).unwrap();
+    let src_bytes = std::fs::read(&src).unwrap();
+    let src_sha = solen_toolbox::safety::sha256_file(&src).unwrap();
+
+    // 自包含 mock ffmpeg：
+    // - 报告同时存在硬件编码器（h264_videotoolbox / hevc_videotoolbox）与软件编码器
+    // - 使用硬件编码器时故意报错退出，验证自动回退 CPU 软编链路
+    // - 根据输出目录名控制是否输出超大文件，验证限大小超限自动缩码重试与超限硬拒绝
+    let mock_ffmpeg = dir.join("mock-ffmpeg-full.sh");
+    let oversize_flag = dir.join("oversize.flag");
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           *-version*) echo 'ffmpeg version 8.0-mock Copyright (c) 2000-2025 the FFmpeg developers'; exit 0 ;;\n\
+           *-encoders*)\n\
+             echo ' V..... h264_videotoolbox VideoToolbox H.264'\n\
+             echo ' V..... libx264 H.264'\n\
+             echo ' V..... hevc_videotoolbox VideoToolbox HEVC'\n\
+             echo ' V..... libx265 HEVC'\n\
+             echo ' A..... aac AAC'\n\
+             echo ' A..... libmp3lame MP3'\n\
+             exit 0 ;;\n\
+         esac\n\
+         case \"$*\" in\n\
+           *h264_videotoolbox*|*hevc_videotoolbox*)\n\
+             echo 'hw encoder unavailable in test runner' >&2\n\
+             exit 1 ;;\n\
+         esac\n\
+         out=''\n\
+         for arg in \"$@\"; do out=\"$arg\"; done\n\
+         echo 'out_time_us=1000000'\n\
+         echo 'progress=end'\n\
+         if [ -f '{}' ]; then\n\
+           cp '{}' \"$out\"\n\
+           dd if=/dev/zero bs=1024 count=700 2>/dev/null >> \"$out\"\n\
+         else\n\
+           cp '{}' \"$out\"\n\
+         fi\n\
+         exit 0\n",
+        oversize_flag.display(),
+        src.display(),
+        src.display()
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = open_service(&dir.join("solen.db"));
+    let handle = (*service).clone();
+    handle
+        .set_transcode_config(TranscodeConfig {
+            engine_mode: TranscodeEngineMode::CustomPath,
+            custom_ffmpeg_path: Some(mock_ffmpeg.clone()),
+            component_manifest_url: None,
+            max_concurrent: 2,
+            min_free_bytes: 0,
+            prefer_hw_accel: true,
+        })
+        .unwrap();
+
+    // 1. CompatibleMp4（开启 prefer_hw_accel）：硬件编码器报错后自动回退 libx264 成功，原件哈希不变
+    let j_compat = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src.clone(),
+            preset: TranscodePreset::CompatibleMp4,
+            output_dir: Some(dir.clone()),
+            output_name: Some("compat.mp4".to_owned()),
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(true),
+        })
+        .unwrap();
+    let d_compat = rt.block_on(wait_transcode_terminal(&mut events, &handle, j_compat.id));
+    assert_eq!(d_compat.status, TranscodeJobStatus::Done, "{d_compat:?}");
+    assert_eq!(d_compat.encoder_used.as_deref(), Some("libx264"));
+    assert_eq!(d_compat.hw_accel, Some(solen_app::HwAccelKind::Software));
+    assert!(d_compat.final_path.as_deref().unwrap().is_file());
+
+    // 2. CompactHevc + ExportMp3 全路径通过
+    let j_hevc = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src.clone(),
+            preset: TranscodePreset::CompactHevc,
+            output_dir: Some(dir.clone()),
+            output_name: Some("compact.mp4".to_owned()),
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(true),
+        })
+        .unwrap();
+    let d_hevc = rt.block_on(wait_transcode_terminal(&mut events, &handle, j_hevc.id));
+    assert_eq!(d_hevc.status, TranscodeJobStatus::Done, "{d_hevc:?}");
+    assert_eq!(d_hevc.encoder_used.as_deref(), Some("libx265"));
+
+    let j_mp3 = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src.clone(),
+            preset: TranscodePreset::ExportMp3 {
+                bitrate_kbps: 192,
+                audio_stream_index: None,
+            },
+            output_dir: Some(dir.clone()),
+            output_name: Some("track.mp3".to_owned()),
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(false),
+        })
+        .unwrap();
+    let d_mp3 = rt.block_on(wait_transcode_terminal(&mut events, &handle, j_mp3.id));
+    assert_eq!(d_mp3.status, TranscodeJobStatus::Done, "{d_mp3:?}");
+    assert_eq!(d_mp3.encoder_used.as_deref(), Some("libmp3lame"));
+
+    // 3. TargetSize 正常合规通过 + 强制超限触发缩码重试仍超限严禁标为成功
+    let generous_cap = (src_bytes.len() as u64)
+        .saturating_mul(2)
+        .max(2 * 1024 * 1024);
+    let j_ts_ok = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src.clone(),
+            preset: TranscodePreset::TargetSize {
+                max_bytes: generous_cap,
+                codec: TargetVideoCodec::H264,
+            },
+            output_dir: Some(dir.clone()),
+            output_name: Some("sized_ok.mp4".to_owned()),
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(false),
+        })
+        .unwrap();
+    let d_ts_ok = rt.block_on(wait_transcode_terminal(&mut events, &handle, j_ts_ok.id));
+    assert_eq!(d_ts_ok.status, TranscodeJobStatus::Done, "{d_ts_ok:?}");
+
+    std::fs::write(&oversize_flag, b"1").unwrap();
+    let strict_cap = (src_bytes.len() as u64).saturating_mul(2).max(512 * 1024);
+    let j_ts_over = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src.clone(),
+            preset: TranscodePreset::TargetSize {
+                max_bytes: strict_cap,
+                codec: TargetVideoCodec::Hevc,
+            },
+            output_dir: Some(dir.clone()),
+            output_name: Some("sized_over.mp4".to_owned()),
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(false),
+        })
+        .unwrap();
+    let d_ts_over = rt.block_on(wait_transcode_terminal(&mut events, &handle, j_ts_over.id));
+    assert_eq!(d_ts_over.status, TranscodeJobStatus::Failed);
+    assert_eq!(
+        d_ts_over.error_kind.as_deref(),
+        Some("target-size-exceeded")
+    );
+    assert!(!dir.join("sized_over.mp4").exists());
+    std::fs::remove_file(&oversize_flag).unwrap();
+
+    // 4. 磁盘可用空间不足保护 + 原件篡改重试拒绝（均不依赖宿主 ffmpeg）
+    handle
+        .set_transcode_config(TranscodeConfig {
+            engine_mode: TranscodeEngineMode::CustomPath,
+            custom_ffmpeg_path: Some(mock_ffmpeg.clone()),
+            component_manifest_url: None,
+            max_concurrent: 1,
+            min_free_bytes: u64::MAX / 4,
+            prefer_hw_accel: false,
+        })
+        .unwrap();
+    let j_disk = handle
+        .transcode_enqueue(NewTranscodeRequest {
+            source_task_id: None,
+            source_path: src.clone(),
+            preset: TranscodePreset::CompatibleMp4,
+            output_dir: Some(dir.clone()),
+            output_name: None,
+            conflict: ConflictPolicy::AutoNumber,
+            prefer_hw_accel: Some(false),
+        })
+        .unwrap();
+    let d_disk = rt.block_on(wait_transcode_terminal(&mut events, &handle, j_disk.id));
+    assert_eq!(d_disk.status, TranscodeJobStatus::Failed);
+    assert_eq!(
+        d_disk.error_kind.as_deref(),
+        Some("insufficient-disk-space")
+    );
+    assert_eq!(d_disk.source_sha256.as_deref(), Some(src_sha.as_str()));
+
+    // 放开磁盘上限但篡改原文件 1 字节，重试必须命中 source-modified
+    handle
+        .set_transcode_config(TranscodeConfig {
+            engine_mode: TranscodeEngineMode::CustomPath,
+            custom_ffmpeg_path: Some(mock_ffmpeg),
+            component_manifest_url: None,
+            max_concurrent: 1,
+            min_free_bytes: 0,
+            prefer_hw_accel: false,
+        })
+        .unwrap();
+    let mut tampered_bytes = src_bytes;
+    tampered_bytes[0] ^= 0xAA;
+    std::fs::write(&src, &tampered_bytes).unwrap();
+    let retried = handle.transcode_retry(j_disk.id).unwrap();
+    assert_eq!(retried.status, TranscodeJobStatus::Queued);
+    let d_tamper = rt.block_on(wait_transcode_terminal(&mut events, &handle, j_disk.id));
+    assert_eq!(d_tamper.status, TranscodeJobStatus::Failed);
+    assert_eq!(d_tamper.error_kind.as_deref(), Some("source-modified"));
+
+    assert_eq!(handle.transcode_clear_finished().unwrap(), 6);
+    service.close().unwrap();
+}
