@@ -406,7 +406,7 @@ async fn postprocess_runner_enforces_readonly_source_sandbox_and_temp_cleanup() 
         "应拦截路径穿越：{err:?}"
     );
 
-    // 5. 符号链接逃逸拦截
+    // 5. 符号链接逃逸拦截（Windows 受限令牌沙盒会直接在创建 symlink 时以 WinError 1314 拒绝）
     let mut sym_params = BTreeMap::new();
     sym_params.insert("behavior".to_owned(), json!("symlink_escape"));
     let err = runner
@@ -421,10 +421,13 @@ async fn postprocess_runner_enforces_readonly_source_sandbox_and_temp_cleanup() 
         )
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, PluginError::Crashed(_)),
-        "应拦截符号链接逃逸：{err:?}"
-    );
+    let symlink_blocked = if cfg!(windows) {
+        matches!(err, PluginError::Crashed(_))
+            || matches!(&err, PluginError::Other(msg) if msg.contains("1314") || msg.to_ascii_lowercase().contains("privilege"))
+    } else {
+        matches!(err, PluginError::Crashed(_))
+    };
+    assert!(symlink_blocked, "应拦截符号链接逃逸：{err:?}");
 
     // 6. 空文件拒收
     let mut empty_params = BTreeMap::new();
