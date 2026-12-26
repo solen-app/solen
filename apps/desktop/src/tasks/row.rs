@@ -272,7 +272,7 @@ impl Row {
     /// 圆盘大字已给出大小时，说明行只需标明输出类型、分辨率和大小的统计范围。
     pub fn finished_caption(&self, result: &Finished) -> String {
         summary(
-            output_label(&self.task.spec),
+            &output_label_with_result(&self.task.spec, Some(result)),
             result,
             result.duration.is_some(),
         )
@@ -689,7 +689,19 @@ fn hls_label(output: &OutputSpec) -> &'static str {
 
 /// 完成时的说明：存成了什么、视频的宽高与大小（`MP4 · 1920×1080 · 1.4 GB`）。
 pub fn finished_text(spec: &TaskSpec, result: &Finished) -> String {
-    summary(output_label(spec), result, true)
+    summary(&output_label_with_result(spec, Some(result)), result, true)
+}
+
+fn output_label_with_result(spec: &TaskSpec, result: Option<&Finished>) -> String {
+    if matches!(spec.kind, Kind::File(_))
+        && let Some(container) = result
+            .and_then(|r| r.media.as_deref())
+            .and_then(|m| m.container.as_deref())
+            .filter(|c| !c.trim().is_empty())
+    {
+        return container.to_owned();
+    }
+    output_label(spec).to_owned()
 }
 
 fn output_label(spec: &TaskSpec) -> &'static str {

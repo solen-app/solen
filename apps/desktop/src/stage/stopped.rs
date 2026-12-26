@@ -11,6 +11,64 @@ use crate::tasks::{Amount, Disk, FileAmount, Row};
 use crate::widgets::{Stat, Step};
 use crate::{format, theme};
 
+/// 识别点播时间段裁切与播放列表计划变更相关的结构化失败，生成友好的三语说明与调整重试引导。
+/// 返回 `(圆盘短标题, 失败原因, 处理建议, 是否属于裁切区间调整)`。
+pub(crate) fn clip_failure_guidance(
+    failure: &Failure,
+) -> Option<(&'static str, &'static str, String, bool)> {
+    use solen_app::FailureDetail;
+    match failure.detail.as_deref()? {
+        FailureDetail::ClipBeyondEnd { duration_ms } => {
+            let dur = format::clock_ms(*duration_ms);
+            Some((
+                tr!("起点越界", "起點越界", "Out of range"),
+                tr!(
+                    "截取起始时间超出视频总时长",
+                    "截取起始時間超出影片總時長",
+                    "Clip start time exceeds video duration"
+                ),
+                tr_format!(
+                    "该视频实际总时长为 {dur}。点击下方「调整裁切并重试」可回到选轨界面修改起止时间。",
+                    "該影片實際總時長為 {dur}。點擊下方「調整裁切並重試」可回到選軌介面修改起止時間。",
+                    "Actual video duration is {dur}. Click Adjust clip & retry below to reopen track selection and update the time range."
+                ),
+                true,
+            ))
+        }
+        FailureDetail::ClipLive => Some((
+            tr!("直播流", "直播串流", "Live stream"),
+            tr!(
+                "直播流不支持按固定时间段裁切",
+                "直播串流不支援按固定時間段裁切",
+                "Live streams cannot be clipped by timestamp"
+            ),
+            tr!(
+                "该地址当前为实时直播流。点击下方「重新配置并下载」可回到选轨界面关闭时间段裁切并录制直播。",
+                "該位址目前為即時直播串流。點擊下方「重新配置並下載」可回到選軌介面關閉時間段裁切並錄製直播。",
+                "This URL is currently a live stream. Click Reconfigure & retry below to reopen track selection without clipping."
+            )
+            .to_owned(),
+            false,
+        )),
+        FailureDetail::WorkDirPlanChanged => Some((
+            tr!("区间变更", "區間變更", "Plan changed"),
+            tr!(
+                "播放列表分片或裁切区间已变化，无法沿用旧缓存续传",
+                "播放清單分片或裁切區間已變化，無法沿用舊快取續傳",
+                "Playlist segments or clip range changed; existing cache cannot resume"
+            ),
+            tr!(
+                "为确保关键帧与音画时间轴严格对齐，请点击下方「重新配置并下载」建立干净的新下载任务。",
+                "為確保關鍵影格與音畫時間軸嚴格對齊，請點擊下方「重新配置並下載」建立乾淨的新下載任務。",
+                "To keep keyframes, audio, and video strictly aligned, click Reconfigure & retry below to start a clean task."
+            )
+            .to_owned(),
+            false,
+        )),
+        _ => None,
+    }
+}
+
 /// 判断该失败是否源于 Windows 缺少 Microsoft Edge WebView2 运行时。
 pub(super) fn is_webview2_missing(failure: &Failure) -> bool {
     failure
@@ -138,6 +196,28 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 Some(Trouble {
                     reason,
                     advice: advice.to_owned(),
+                    warning: None,
+                    plugin: None,
+                }),
+            )
+        }
+        Status::Failed(failure) if clip_failure_guidance(failure).is_some() => {
+            let (short, reason, advice, _) =
+                clip_failure_guidance(failure).expect("已由分支守卫确认");
+            (
+                Readout {
+                    state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
+                    tone: theme::warn(),
+                    big: Big::Phrase(short.to_owned()),
+                    line,
+                },
+                Mode::Failed {
+                    progress: kept.share.filter(|share| *share > 0.),
+                },
+                Step::Stopped,
+                Some(Trouble {
+                    reason,
+                    advice,
                     warning: None,
                     plugin: None,
                 }),
@@ -357,13 +437,14 @@ fn trouble(
         }
     };
     let warning = if macos_cookies_denied {
+        let localized_fail = failure.text(crate::i18n::current());
         around
             .disk_access
             .recheck_denied
             .as_deref()
             .map(|reason| {
                 let reason = if reason.is_empty() {
-                    failure.message.as_str()
+                    localized_fail.as_str()
                 } else {
                     reason
                 }
@@ -395,12 +476,13 @@ fn trouble(
             )
             .to_owned()
         } else {
+            let localized = failure.text(crate::i18n::current());
             match failure.kind {
-                FailureKind::WebCookies(Some(reason)) => cookie_help(reason, &failure.message),
+                FailureKind::WebCookies(Some(reason)) => cookie_help(reason, &localized),
                 FailureKind::WebCookiesDenied => {
-                    cookie_help(solen_app::plugin::CookieReason::Denied, &failure.message)
+                    cookie_help(solen_app::plugin::CookieReason::Denied, &localized)
                 }
-                _ => advice.map_or_else(|| failure.text(crate::i18n::current()), str::to_owned),
+                _ => advice.map_or(localized, str::to_owned),
             }
         },
         warning,
@@ -453,7 +535,7 @@ fn cookie_help(reason: solen_app::plugin::CookieReason, raw: &str) -> String {
         ),
         R::Other => return raw.to_owned(),
     };
-    if raw.is_empty() {
+    if raw.is_empty() || raw == help {
         help.to_owned()
     } else {
         format!("{help} · {raw}")
@@ -804,5 +886,36 @@ mod tests {
         assert_eq!(trouble.reason, "缺少 Microsoft Edge WebView2 运行时");
         assert!(trouble.advice.contains("Evergreen Bootstrapper"));
         assert_eq!(seen.acts.last(), Some(&crate::stage::Act::DownloadWebView2));
+    }
+
+    #[test]
+    fn clip_failures_render_duration_guidance_and_promote_reconfigure_action() {
+        let beyond = Failure::with_detail(
+            FailureKind::Unrecoverable,
+            solen_app::FailureDetail::ClipBeyondEnd {
+                duration_ms: 12_000,
+            },
+        );
+        let failed = row(Status::Failed(beyond), false, None);
+        let seen = crate::stage::scene(&failed, &around(), None);
+        assert!(matches!(&seen.readout.big, Big::Phrase(s) if s == "起点越界"));
+        let trouble = seen.trouble.unwrap();
+        assert_eq!(trouble.reason, "截取起始时间超出视频总时长");
+        assert!(trouble.advice.contains("00:12"), "{}", trouble.advice);
+        assert_eq!(
+            seen.acts.last(),
+            Some(&crate::stage::Act::ReconfigureClip { adjust_clip: true })
+        );
+
+        let live_clip = Failure::with_detail(
+            FailureKind::Unrecoverable,
+            solen_app::FailureDetail::ClipLive,
+        );
+        let failed_live = row(Status::Failed(live_clip), false, None);
+        let seen_live = crate::stage::scene(&failed_live, &around(), None);
+        assert_eq!(
+            seen_live.acts.last(),
+            Some(&crate::stage::Act::ReconfigureClip { adjust_clip: false })
+        );
     }
 }

@@ -27,6 +27,7 @@ mod title_bar;
 mod web_page;
 
 pub use self::keys::key_bindings;
+pub(crate) use self::output::destination_space;
 pub use self::quit::Leave;
 
 use std::collections::{BTreeSet, HashMap};
@@ -168,6 +169,15 @@ struct OpenOverlay {
     _subscription: Subscription,
 }
 
+/// 舞台上当前任务关联的时间段关键帧裁切起止输入框。
+pub(super) struct StageClipInputs {
+    pub id: TaskId,
+    pub since: u64,
+    pub start: Entity<InputState>,
+    pub end: Entity<InputState>,
+    pub _subs: Vec<Subscription>,
+}
+
 /// 主窗口打开着的轻量弹出层（互斥，Esc 或点外面关闭）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Popover {
@@ -212,6 +222,8 @@ pub struct Shell {
     checksum_input: Option<(TaskId, Entity<InputState>)>,
     checksum_input_sub: Option<Subscription>,
     checksum_logged: HashMap<TaskId, String>,
+    /// 点播任务关键帧时间段裁切的起止时刻输入框
+    clip_inputs: Option<StageClipInputs>,
     /// 重名询问的改名输入框（任务编号、进入时刻、输入框）
     duplicate_input: Option<(TaskId, u64, Entity<InputState>)>,
     duplicate_input_sub: Option<Subscription>,
@@ -259,6 +271,10 @@ pub struct Shell {
     diagnosis: Option<skeleton::Diagnosis>,
     /// BT 任务动态管理文件面板状态
     torrent_files: Option<skeleton::TorrentFilesPanel>,
+    /// 已完成点播视频零视频流量补字幕面板状态
+    subtitle_append: Option<skeleton::SubtitleAppendPanel>,
+    /// 「调整裁切并重试」新建任务进入选轨舞台时待预填的起止时间
+    pending_clip_prefill: HashMap<TaskId, (String, String)>,
     /// BT 选项（顺序下载 / 首尾块优先）切换报错
     torrent_options_error: Option<(TaskId, String)>,
     /// 本地 HTTP Range 边下边播最近生成的流地址或报错
@@ -384,6 +400,14 @@ impl Shell {
                         cx,
                     );
                 }
+                PlacesEvent::RevealTask(task_id) => {
+                    if this.section == WorkspaceSection::Download
+                        && !this.busy_editing(window, cx)
+                        && !this.list.read(cx).is_multi()
+                    {
+                        this.reveal_task(*task_id, By::Paste, window, cx);
+                    }
+                }
                 PlacesEvent::Tell(msg) => {
                     this.tell(msg.clone(), cx);
                 }
@@ -504,6 +528,7 @@ impl Shell {
             checksum_input: None,
             checksum_input_sub: None,
             checksum_logged: HashMap::new(),
+            clip_inputs: None,
             duplicate_input: None,
             duplicate_input_sub: None,
             replace_input: None,
@@ -532,6 +557,8 @@ impl Shell {
             task_proxy: None,
             diagnosis: None,
             torrent_files: None,
+            subtitle_append: None,
+            pending_clip_prefill: HashMap::new(),
             torrent_options_error: None,
             stream_feedback: None,
             reported_player_failure: 0,
@@ -1311,6 +1338,7 @@ impl Shell {
         let Some(id) = selected else {
             self.checksum_input = None;
             self.checksum_input_sub = None;
+            self.clip_inputs = None;
             self.duplicate_input = None;
             self.duplicate_input_sub = None;
             self.replace_input = None;
@@ -1320,12 +1348,62 @@ impl Shell {
             self.replace_strict_full = false;
             return;
         };
-        let (done_with_checksum, expected_prefill, dup_offer, replace_idle) = {
+        if let Some((prefill_start, prefill_end)) = self.pending_clip_prefill.get(&id).cloned() {
+            let applied = {
+                let tasks_ref = self.tasks.read(cx);
+                if let Some(row) = tasks_ref.row(id)
+                    && let Some(
+                        offer @ (Offer::Quality(probe)
+                        | Offer::Confirm(solen_app::Recognized::Hls(probe))),
+                    ) = stage::offer(row)
+                    && !probe.live
+                {
+                    let mut picks = stage::default_picks(row, offer, Some(tasks_ref.settings()));
+                    picks.clip_enabled = true;
+                    picks.apply(
+                        stage::Pick::ClipTimes {
+                            start: prefill_start,
+                            end: prefill_end,
+                        },
+                        offer,
+                    );
+                    self.picks.insert(id, picks);
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                self.pending_clip_prefill.remove(&id);
+            }
+        }
+        let (done_with_checksum, expected_prefill, dup_offer, replace_idle, clip_state) = {
             let tasks = self.tasks.read(cx);
             match tasks.row(id) {
                 Some(row) => {
                     let dup = match stage::offer(row) {
                         Some(Offer::Duplicate(offer)) => Some((row.since, offer.suggested.clone())),
+                        _ => None,
+                    };
+                    let clip = match stage::offer(row) {
+                        Some(
+                            offer @ (Offer::Quality(probe)
+                            | Offer::Confirm(solen_app::Recognized::Hls(probe))),
+                        ) if !probe.live => {
+                            let picks = self
+                                .picks
+                                .get(&id)
+                                .filter(|p| p.since == row.since)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    stage::default_picks(row, offer, Some(tasks.settings()))
+                                });
+                            Some((
+                                row.since,
+                                picks.clip_start_text.clone(),
+                                picks.clip_end_text.clone(),
+                            ))
+                        }
                         _ => None,
                     };
                     let replace = stage::can_replace_source(row) && !row.logging_in();
@@ -1334,11 +1412,93 @@ impl Shell {
                         row.task.expected_checksum.clone(),
                         dup,
                         replace,
+                        clip,
                     )
                 }
-                None => (false, None, None, false),
+                None => (false, None, None, false, None),
             }
         };
+        if let Some((since, start_text, end_text)) = clip_state {
+            let needs_create = self
+                .clip_inputs
+                .as_ref()
+                .is_none_or(|st| st.id != id || st.since != since);
+            if needs_create {
+                let start_init = start_text.clone();
+                let end_init = end_text.clone();
+                let start_input = cx.new(|cx| {
+                    let mut st = crate::i18n::input(window, cx, || "00:00:00");
+                    if !start_init.is_empty() {
+                        st.set_value(start_init, window, cx);
+                    }
+                    st
+                });
+                let end_input = cx.new(|cx| {
+                    let mut st = crate::i18n::input(window, cx, || {
+                        tr!("留空至结尾", "留空至結尾", "To end")
+                    });
+                    if !end_init.is_empty() {
+                        st.set_value(end_init, window, cx);
+                    }
+                    st
+                });
+                let end_for_start = end_input.clone();
+                let sub_start = cx.subscribe_in(
+                    &start_input,
+                    window,
+                    move |this: &mut Self, s_in, event: &InputEvent, window, cx| match event {
+                        InputEvent::Change => {
+                            let start = s_in.read(cx).value().to_string();
+                            let end = end_for_start.read(cx).value().to_string();
+                            this.pick(id, stage::Pick::ClipTimes { start, end }, cx);
+                            this.sync_output(window, cx);
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            this.request_start(id, window, cx);
+                        }
+                        InputEvent::Focus | InputEvent::Blur => {}
+                    },
+                );
+                let start_for_end = start_input.clone();
+                let sub_end = cx.subscribe_in(
+                    &end_input,
+                    window,
+                    move |this: &mut Self, e_in, event: &InputEvent, window, cx| match event {
+                        InputEvent::Change => {
+                            let start = start_for_end.read(cx).value().to_string();
+                            let end = e_in.read(cx).value().to_string();
+                            this.pick(id, stage::Pick::ClipTimes { start, end }, cx);
+                            this.sync_output(window, cx);
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            this.request_start(id, window, cx);
+                        }
+                        InputEvent::Focus | InputEvent::Blur => {}
+                    },
+                );
+                self.clip_inputs = Some(StageClipInputs {
+                    id,
+                    since,
+                    start: start_input,
+                    end: end_input,
+                    _subs: vec![sub_start, sub_end],
+                });
+            } else if let Some(st) = &self.clip_inputs {
+                if st.start.read(cx).value().as_ref() != start_text
+                    && !st.start.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    st.start
+                        .update(cx, |s, cx| s.set_value(start_text, window, cx));
+                }
+                if st.end.read(cx).value().as_ref() != end_text
+                    && !st.end.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    st.end.update(cx, |e, cx| e.set_value(end_text, window, cx));
+                }
+            }
+        } else {
+            self.clip_inputs = None;
+        }
         if done_with_checksum {
             if self
                 .checksum_input
@@ -1766,6 +1926,10 @@ impl Shell {
                 .checksum_input
                 .as_ref()
                 .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            || self.clip_inputs.as_ref().is_some_and(|st| {
+                st.start.read(cx).focus_handle(cx).is_focused(window)
+                    || st.end.read(cx).focus_handle(cx).is_focused(window)
+            })
             || self
                 .duplicate_input
                 .as_ref()
@@ -2226,21 +2390,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// 当前是否具备唤起 `⌘K` 统一浮层的能力（`0` 个契约/已启用插件时保持纯下载器形态不弹出空壳浮层）。
-    fn cmdk_available(&self, cx: &gpui_kit::App) -> bool {
-        let caps = self.places.read(cx).capabilities();
-        caps.show_section_switcher
-            || caps.has_search
-            || self
-                .tasks
-                .read(cx)
-                .service()
-                .plugins()
-                .iter()
-                .any(|p| p.enabled && p.provides.is_some())
-    }
-
-    /// 打开 `⌘K` 粘贴与搜索统一浮层（可带预填查询/链接）。
+    /// 打开 `⌘K` 粘贴与搜索统一浮层（可带预填查询/链接；`0` 插件环境下同样支持粘贴单条媒体链接进入统一选轨预览）。
     pub(super) fn open_cmdk_palette(
         &mut self,
         initial_text: Option<String>,
@@ -2251,7 +2401,6 @@ impl Shell {
             || self.editing_headers.is_some()
             || self.task_proxy.is_some()
             || self.places.read(cx).has_bulk_modal()
-            || !self.cmdk_available(cx)
         {
             return;
         }
@@ -2366,6 +2515,60 @@ impl Shell {
             }
         } else if let Some(q) = action.cmdk_query {
             self.open_cmdk_palette(Some(q), window, cx);
+        }
+        if let Some(tid) = action.task_id {
+            self.reveal_task(tid, By::Click, window, cx);
+            self.sync_stage_inputs(window, cx);
+            self.sync_output(window, cx);
+        }
+        if action.clip_open.is_some() || action.clip_start.is_some() || action.clip_end.is_some() {
+            if self.places.read(cx).is_cmdk_open() {
+                let c_open = action.clip_open;
+                let c_start = action.clip_start.clone();
+                let c_end = action.clip_end.clone();
+                self.places.update(cx, |places, cx| {
+                    places.set_cmdk_vod_clip(c_open, c_start, c_end, window, cx);
+                });
+            } else if let Some(id) = self.selected(cx) {
+                let cur_enabled = self.picks.get(&id).is_some_and(|p| p.clip_enabled);
+                if let Some(flag) = action.clip_open
+                    && cur_enabled != flag
+                {
+                    self.pick(id, stage::Pick::ToggleClip, cx);
+                }
+                if action.clip_start.is_some() || action.clip_end.is_some() {
+                    if !self.picks.get(&id).is_some_and(|p| p.clip_enabled) {
+                        self.pick(id, stage::Pick::ToggleClip, cx);
+                    }
+                    let prev_start = self
+                        .picks
+                        .get(&id)
+                        .map(|p| p.clip_start_text.clone())
+                        .unwrap_or_default();
+                    let prev_end = self
+                        .picks
+                        .get(&id)
+                        .map(|p| p.clip_end_text.clone())
+                        .unwrap_or_default();
+                    let next_start = action.clip_start.unwrap_or(prev_start);
+                    let next_end = action.clip_end.unwrap_or(prev_end);
+                    self.pick(
+                        id,
+                        stage::Pick::ClipTimes {
+                            start: next_start,
+                            end: next_end,
+                        },
+                        cx,
+                    );
+                }
+                self.sync_stage_inputs(window, cx);
+                self.sync_output(window, cx);
+            }
+        }
+        if let Some(sub_open) = action.append_subtitles_open
+            && let Some(id) = self.selected(cx)
+        {
+            self.set_subtitle_append_panel_open(id, sub_open, cx);
         }
         cx.notify();
 
@@ -2486,6 +2689,26 @@ impl Render for Shell {
             Layout::beside(COLUMN_LEFT + column, width, height)
         };
         self.sync_preview(in_download_section && scene.is_some(), window, cx);
+        let stage_thumb_url = if staged && !multi && selected_batch_id.is_none() {
+            let tasks_ref = self.tasks.read(cx);
+            self.selected_row(tasks_ref, cx)
+                .and_then(stage::offer)
+                .and_then(|offer| match offer {
+                    Offer::WebQuality(resolved) => resolved.media.thumbnail.clone(),
+                    _ => None,
+                })
+                .filter(|u| {
+                    u.trim()
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                })
+        } else {
+            None
+        };
+        let stage_thumb = stage_thumb_url.and_then(|url| {
+            self.places
+                .update(cx, |places, _| places.get_or_queue_image(&url))
+        });
         let stage = if multi && !single {
             Some(self.render_multi_stage(layout, rate_at, cx))
         } else if staged {
@@ -2500,7 +2723,9 @@ impl Render for Shell {
                         (Some((_, heading)), _) => {
                             Some(self.render_web_page(row, heading, placed, layout, cx))
                         }
-                        (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
+                        (None, Some(scene)) => {
+                            Some(self.render_stage(row, scene, stage_thumb, layout, cx))
+                        }
                         (None, None) => None,
                     }
                 }

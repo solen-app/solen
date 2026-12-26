@@ -56,14 +56,12 @@ pub(super) async fn run_post_download(
         proxy,
     } = request;
     if body.len() > MAX_POST_BODY_BYTES {
-        return Err(Failure {
-            kind: FailureKind::Unrecoverable,
-            message: format!(
-                "POST 请求体超过上限（{} MiB）",
-                MAX_POST_BODY_BYTES / (1024 * 1024)
-            ),
-            detail: None,
-        });
+        return Err(Failure::with_detail(
+            FailureKind::Unrecoverable,
+            crate::FailureDetail::PostBodyTooLarge {
+                max_mib: MAX_POST_BODY_BYTES / (1024 * 1024),
+            },
+        ));
     }
 
     let client = build_client(&proxy)?;
@@ -75,38 +73,50 @@ pub(super) async fn run_post_download(
     let mut response = tokio::select! {
         biased;
         () = cancel.cancelled() => {
-            return Err(Failure {
-                kind: FailureKind::Other,
-                message: "已取消".to_owned(),
-             detail: None, });
+            return Err(Failure::with_detail(FailureKind::Other, crate::FailureDetail::Cancelled));
         }
-        res = req.send() => res.map_err(|error| Failure {
-            kind: if error.is_timeout() || error.is_connect() {
+        res = req.send() => res.map_err(|error| {
+            let kind = if error.is_timeout() || error.is_connect() {
                 FailureKind::Network
             } else {
                 FailureKind::Other
-            },
-            message: format!("POST 请求失败：{error}"),
-         detail: None, })?,
+            };
+            let http = if error.is_timeout() {
+                crate::HttpFailureDetail::Timeout
+            } else {
+                crate::HttpFailureDetail::Connect {
+                    detail: crate::redact::redact_text(&error.to_string()),
+                }
+            };
+            Failure::with_detail(
+                kind,
+                crate::FailureDetail::Http {
+                    url: hs_m3u8_core::bare_url(&url),
+                    http,
+                },
+            )
+        })?,
     };
 
     let status = response.status();
     if status.is_redirection() {
-        return Err(Failure {
-            kind: FailureKind::SourceChanged,
-            message: format!(
-                "服务器返回重定向 HTTP {}（显式 POST 下载不自动跟随重定向）",
-                status.as_u16()
-            ),
-            detail: None,
-        });
+        return Err(Failure::with_detail(
+            FailureKind::SourceChanged,
+            crate::FailureDetail::PostRedirect {
+                status: status.as_u16(),
+            },
+        ));
     }
     if !status.is_success() {
-        return Err(Failure {
-            kind: FailureKind::Status(status.as_u16()),
-            message: format!("服务器返回 HTTP {}", status.as_u16()),
-            detail: None,
-        });
+        return Err(Failure::with_detail(
+            FailureKind::Status(status.as_u16()),
+            crate::FailureDetail::Http {
+                url: hs_m3u8_core::bare_url(&url),
+                http: crate::HttpFailureDetail::Status {
+                    code: status.as_u16(),
+                },
+            },
+        ));
     }
 
     let content_type = response
@@ -118,11 +128,10 @@ pub(super) async fn run_post_download(
         .as_deref()
         .is_some_and(|ct| ct.starts_with("text/html") || ct.starts_with("application/xhtml+xml"))
     {
-        return Err(Failure {
-            kind: FailureKind::SourceChanged,
-            message: "服务器返回了网页（HTML）而非可下载文件，已拒绝写入".to_owned(),
-            detail: None,
-        });
+        return Err(Failure::with_detail(
+            FailureKind::SourceChanged,
+            crate::FailureDetail::PostGotHtml,
+        ));
     }
 
     let total = response.content_length();
@@ -133,12 +142,15 @@ pub(super) async fn run_post_download(
         .and_then(parse_content_disposition_filename);
     let raw_name = cd_name.unwrap_or(fallback_name);
     let safe_name = sanitize_filename(&raw_name);
-    let (target_path, renamed_from) =
-        pick_unique_path(&folder, &safe_name).map_err(|error| Failure {
-            kind: FailureKind::Disk,
-            message: format!("无法准备保存路径：{error}"),
-            detail: None,
-        })?;
+    let (target_path, renamed_from) = pick_unique_path(&folder, &safe_name).map_err(|error| {
+        Failure::with_detail(
+            FailureKind::Disk,
+            crate::FailureDetail::Io {
+                path: folder.display().to_string(),
+                detail: error.to_string(),
+            },
+        )
+    })?;
 
     let part_path = folder.join(format!(".solen-post-{}-{safe_name}.part", task_id.0));
     let mut file = tokio::fs::OpenOptions::new()
@@ -146,10 +158,14 @@ pub(super) async fn run_post_download(
         .create_new(true)
         .open(&part_path)
         .await
-        .map_err(|error| Failure {
-            kind: FailureKind::Disk,
-            message: format!("无法创建临时文件：{error}"),
-            detail: None,
+        .map_err(|error| {
+            Failure::with_detail(
+                FailureKind::Disk,
+                crate::FailureDetail::Io {
+                    path: part_path.display().to_string(),
+                    detail: error.to_string(),
+                },
+            )
         })?;
 
     let task_limit = SpeedLimit::new(*task_limit_rx.borrow_and_update());
@@ -162,10 +178,7 @@ pub(super) async fn run_post_download(
             let next_chunk = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    return Err(Failure {
-                        kind: FailureKind::Other,
-                        message: "已取消".to_owned(),
-                     detail: None, });
+                    return Err(Failure::with_detail(FailureKind::Other, crate::FailureDetail::Cancelled));
                 }
                 changed = task_limit_rx.changed(), if limit_open => {
                     if changed.is_ok() {
@@ -177,10 +190,16 @@ pub(super) async fn run_post_download(
                 }
                 chunk = response.chunk() => chunk,
             };
-            let Some(bytes) = next_chunk.map_err(|error| Failure {
-                kind: FailureKind::Network,
-                message: format!("读取 POST 响应流失败：{error}"),
-                detail: None,
+            let Some(bytes) = next_chunk.map_err(|error| {
+                Failure::with_detail(
+                    FailureKind::Network,
+                    crate::FailureDetail::Http {
+                        url: hs_m3u8_core::bare_url(&url),
+                        http: crate::HttpFailureDetail::Transport {
+                            detail: crate::redact::redact_text(&error.to_string()),
+                        },
+                    },
+                )
             })?
             else {
                 break;
@@ -190,10 +209,14 @@ pub(super) async fn run_post_download(
                 continue;
             }
             global_limit.throttle(&task_limit, n as usize).await;
-            file.write_all(&bytes).await.map_err(|error| Failure {
-                kind: FailureKind::Disk,
-                message: format!("写入文件失败：{error}"),
-                detail: None,
+            file.write_all(&bytes).await.map_err(|error| {
+                Failure::with_detail(
+                    FailureKind::Disk,
+                    crate::FailureDetail::Io {
+                        path: part_path.display().to_string(),
+                        detail: error.to_string(),
+                    },
+                )
             })?;
             downloaded = downloaded.saturating_add(n);
             if last_emit.elapsed() >= Duration::from_millis(100) {
@@ -212,10 +235,14 @@ pub(super) async fn run_post_download(
                 );
             }
         }
-        file.flush().await.map_err(|error| Failure {
-            kind: FailureKind::Disk,
-            message: format!("刷新文件缓冲失败：{error}"),
-            detail: None,
+        file.flush().await.map_err(|error| {
+            Failure::with_detail(
+                FailureKind::Disk,
+                crate::FailureDetail::Io {
+                    path: part_path.display().to_string(),
+                    detail: error.to_string(),
+                },
+            )
         })?;
         Ok(())
     }
@@ -230,11 +257,13 @@ pub(super) async fn run_post_download(
     drop(file);
     if let Err(error) = tokio::fs::rename(&part_path, &target_path).await {
         let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(Failure {
-            kind: FailureKind::Disk,
-            message: format!("保存成品文件失败：{error}"),
-            detail: None,
-        });
+        return Err(Failure::with_detail(
+            FailureKind::Disk,
+            crate::FailureDetail::Io {
+                path: target_path.display().to_string(),
+                detail: error.to_string(),
+            },
+        ));
     }
 
     on_progress(
@@ -273,18 +302,24 @@ fn build_client(proxy: &Proxy) -> Result<reqwest::Client, Failure> {
         }
         Proxy::System => {}
         Proxy::Url(url) => {
-            let p = reqwest::Proxy::all(url.as_str()).map_err(|error| Failure {
-                kind: FailureKind::Network,
-                message: format!("代理配置无效：{error}"),
-                detail: None,
+            let p = reqwest::Proxy::all(url.as_str()).map_err(|error| {
+                Failure::with_detail(
+                    FailureKind::Network,
+                    crate::FailureDetail::SystemProxy {
+                        detail: crate::redact::redact_text(&error.to_string()),
+                    },
+                )
             })?;
             builder = builder.proxy(p);
         }
     }
-    builder.build().map_err(|error| Failure {
-        kind: FailureKind::Network,
-        message: format!("无法初始化 HTTP 客户端：{error}"),
-        detail: None,
+    builder.build().map_err(|error| {
+        Failure::with_detail(
+            FailureKind::Network,
+            crate::FailureDetail::HttpClientInit {
+                detail: crate::redact::redact_text(&error.to_string()),
+            },
+        )
     })
 }
 

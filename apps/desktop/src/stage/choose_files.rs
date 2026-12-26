@@ -96,10 +96,7 @@ pub(super) fn scene(
             Ask::Files,
             &[tr!("下载", "下載", "Download"), tr!("做种", "做種", "Seed")],
         ),
-        Some(Choosing {
-            options: Options::Files(items),
-            groups,
-        }),
+        Some(Choosing::new(Options::Files(items), groups)),
         vec![DISCARD, start],
     );
     if cloud {

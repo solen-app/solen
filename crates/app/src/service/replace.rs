@@ -266,6 +266,8 @@ pub(super) struct RedownloadPreset {
     pub hls_mode: Option<(OutputKind, bool, Option<crate::ClipRange>)>,
     pub web_mode: Option<(bool, Container)>,
     pub duplicate: RedownloadDuplicate,
+    /// 强制在首次探测完成后停在选轨/确认舞台（用于裁切越界或计划变更后的「调整裁切并重试」）。
+    pub force_confirm: bool,
 }
 
 impl RedownloadPreset {
@@ -288,6 +290,7 @@ impl RedownloadPreset {
                 hls_mode: None,
                 web_mode: None,
                 duplicate,
+                force_confirm: false,
             },
             Kind::Hls(hls) => RedownloadPreset {
                 chunk_size: None,
@@ -295,6 +298,7 @@ impl RedownloadPreset {
                 hls_mode: Some((output_kind_of(&hls.output), hls.audio_only, hls.clip)),
                 web_mode: None,
                 duplicate,
+                force_confirm: false,
             },
             Kind::Web(web) => RedownloadPreset {
                 chunk_size: None,
@@ -302,6 +306,7 @@ impl RedownloadPreset {
                 hls_mode: None,
                 web_mode: Some((web.video.is_none(), web.container)),
                 duplicate,
+                force_confirm: false,
             },
             Kind::Pending(_) | Kind::FlvLive(_) | Kind::Torrent(_) | Kind::Cloud(_) => {
                 RedownloadPreset {
@@ -310,6 +315,7 @@ impl RedownloadPreset {
                     hls_mode: None,
                     web_mode: None,
                     duplicate,
+                    force_confirm: false,
                 }
             }
         };
@@ -409,7 +415,15 @@ impl Handle {
     pub fn redownload(&self, id: TaskId, at: i64) -> JoinHandle<Result<Task, Error>> {
         let shared = self.shared.clone();
         self.runtime()
-            .spawn(async move { shared.redownload(id, at).await })
+            .spawn(async move { shared.redownload_with_mode(id, at, false).await })
+    }
+
+    /// 重新配置并重新下载（用于时间段裁切越界、直播误设裁切或播放列表计划变更）：
+    /// 安全清理失败旧任务并重新探测，强制停在统一选轨舞台供用户修改时间段或轨道参数。
+    pub fn reconfigure_redownload(&self, id: TaskId, at: i64) -> JoinHandle<Result<Task, Error>> {
+        let shared = self.shared.clone();
+        self.runtime()
+            .spawn(async move { shared.redownload_with_mode(id, at, true).await })
     }
 
     /// 清除任务的未确认换源记录（对应「换一个地址」），原任务与已下数据不变。
@@ -572,7 +586,12 @@ impl Shared {
         .await
     }
 
-    pub(super) async fn redownload(self: &Arc<Self>, id: TaskId, at: i64) -> Result<Task, Error> {
+    pub(super) async fn redownload_with_mode(
+        self: &Arc<Self>,
+        id: TaskId,
+        at: i64,
+        force_confirm: bool,
+    ) -> Result<Task, Error> {
         let (
             _redownload_guard,
             task,
@@ -729,12 +748,18 @@ impl Shared {
             _ => unreachable!("can_redownload 已拦截非重下状态"),
         };
 
-        let (preset, suggested_filename) = RedownloadPreset::from_task(
+        let (mut preset, suggested_filename) = RedownloadPreset::from_task(
             &task,
             outputs.first().map(PathBuf::as_path),
             None,
             duplicate,
         );
+        if force_confirm {
+            preset.force_confirm = true;
+            if let Some((_, _, clip_slot)) = &mut preset.hls_mode {
+                *clip_slot = None;
+            }
+        }
         let intake = Intake {
             url: resolved_url,
             headers,

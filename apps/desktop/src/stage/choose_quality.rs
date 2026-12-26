@@ -3,16 +3,176 @@
 
 use hs_m3u8_core::Probe;
 use solen_app::web::{AudioCodec, Choice, Container, VideoCodec};
-use solen_app::{Ask, OutputKind, Resolved, SubtitleDelivery, SubtitleSupport};
+use solen_app::{Ask, Offer, OutputKind, Resolved, SubtitleDelivery, SubtitleSupport};
 
 use super::choose::{self, Chip, Choosing, Group, GroupBody, Item, Options};
-use super::{Act, Around, Big, DISCARD, DiscAt, Pick, Picks, Readout, Scene, steps, tone};
+use super::{Act, Around, Big, DISCARD, DiscAt, Note, Pick, Picks, Readout, Scene, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
 /// HLS 各档的环的半径对舞台圆盘半径之比：最高一档最外，最低一档最内，其余等距。
 const OUTER_RING: f32 = 1.;
 const INNER_RING: f32 = 0.85;
+
+/// 构造单档画质行的精确技术指标读数：分辨率、千分之一 fps 帧率、显式 HDR/SDR `video_range`、视频编码、码率与预估体积。
+pub(crate) fn hls_variant_detail(
+    variant: &hs_m3u8_core::VariantInfo,
+    live: bool,
+    duration: std::time::Duration,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(res) = variant.resolution {
+        parts.push(format!("{}×{}", res.width, res.height));
+    }
+    if let Some(rate) = variant.frame_rate {
+        parts.push(format::frame_rate_milli(rate));
+    }
+    parts.push(format::video_range_label(variant.video_range.as_deref()));
+    if let Some(codec) = format::variant_codec(variant) {
+        parts.push(codec.to_owned());
+    }
+    if let Some(bandwidth) = variant.bandwidth {
+        parts.push(format::bitrate(bandwidth));
+        if !live && !duration.is_zero() {
+            parts.push(format::size_bound(bandwidth, duration));
+        }
+    }
+    parts.join(" · ")
+}
+
+/// 格式化必选音轨/字幕语言缺失的醒目警告文案。
+pub(crate) fn format_missing_required_warning(check: &solen_app::RequiredTracksCheck) -> String {
+    let join_sep = tr!("、", "、", ", ");
+    let mut clauses = Vec::new();
+    if !check.missing_audio_languages.is_empty() {
+        let langs = check.missing_audio_languages.join(join_sep);
+        clauses.push(tr_format!(
+            "必选音轨语言（{langs}）",
+            "必選音軌語言（{langs}）",
+            "required audio ({langs})"
+        ));
+    }
+    if !check.missing_subtitle_languages.is_empty() {
+        let langs = check.missing_subtitle_languages.join(join_sep);
+        clauses.push(tr_format!(
+            "必选字幕语言（{langs}）",
+            "必選字幕語言（{langs}）",
+            "required subtitles ({langs})"
+        ));
+    }
+    let missing_what = clauses.join(tr!(" 与 ", " 與 ", " and "));
+    tr_format!(
+        "来源缺少预设的{missing_what}，未自动替换为其他语言，请手动确认轨道",
+        "來源缺少預設的{missing_what}，未自動替換為其他語言，請手動確認軌道",
+        "Source is missing {missing_what}. No fallback language was substituted; confirm tracks manually."
+    )
+}
+
+/// HLS / DASH 主播放列表的多音轨选择组（支持多选、声明式内嵌音轨及默认自动折叠 `alternate` 低码率备选轨）。
+pub(crate) fn hls_audio_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
+    let Some(master) = &probe.master else {
+        return Vec::new();
+    };
+    let selected = master
+        .variants
+        .get(picks.tier)
+        .unwrap_or(&master.selected.variant);
+    let Some(group_id) = selected.audio_group.as_ref() else {
+        if picks.audio_only {
+            return Vec::new();
+        }
+        // 无独立 AUDIO 组的复用流（如双音轨 TS）：允许切换保留默认首轨或全部内嵌音轨
+        return vec![Group {
+            caption: tr!("内嵌音轨", "內嵌音軌", "Muxed audio"),
+            body: GroupBody::Chips(vec![
+                Chip::new(
+                    tr!("默认主音轨", "預設主音軌", "Primary track").to_owned(),
+                    !picks.muxed_all_audio,
+                    Pick::MuxedAudioAll(false),
+                ),
+                Chip::new(
+                    tr!(
+                        "保留全部内嵌音轨",
+                        "保留全部內嵌音軌",
+                        "Keep all muxed tracks"
+                    )
+                    .to_owned(),
+                    picks.muxed_all_audio,
+                    Pick::MuxedAudioAll(true),
+                ),
+            ]),
+        }];
+    };
+
+    let all_in_group: Vec<&hs_m3u8_core::AudioInfo> = master
+        .audio
+        .iter()
+        .filter(|a| &a.group == group_id)
+        .collect();
+    if all_in_group.is_empty() {
+        return Vec::new();
+    }
+    let alternate_count = all_in_group.iter().filter(|a| a.alternate).count();
+    let mut chips: Vec<Chip> = all_in_group
+        .iter()
+        .filter(|audio| !audio.alternate || picks.show_alternate_audio)
+        .map(|audio| {
+            let mut name = audio
+                .name
+                .clone()
+                .or_else(|| audio.language.clone())
+                .unwrap_or_else(|| tr_format!("音轨 {}", "音軌 {}", "Track {}", audio.index + 1));
+            if let Some(lang) = &audio.language
+                && audio
+                    .name
+                    .as_ref()
+                    .is_some_and(|n| !n.eq_ignore_ascii_case(lang))
+            {
+                name = format!("{name} ({lang})");
+            }
+            if let Some(ch) = &audio.channels
+                && !ch.trim().is_empty()
+            {
+                name = format!("{name} · {ch}ch");
+            }
+            if let Some(bw) = audio.bandwidth {
+                name = format!("{name} · {}", format::bitrate(bw));
+            }
+            if !audio.separate {
+                name = tr_format!("{name} · 内嵌", "{name} · 內嵌", "{name} · Muxed");
+            }
+            if audio.alternate {
+                name = tr_format!("{name} · 备选", "{name} · 備選", "{name} · Backup");
+            } else if audio.default {
+                name = tr_format!("{name} · 默认", "{name} · 預設", "{name} · Default");
+            }
+            let is_selected = if picks.audios.is_empty() {
+                audio.default && !audio.alternate
+            } else {
+                picks.audios.contains(&audio.index)
+            };
+            Chip::new(name, is_selected, Pick::Audio(audio.index))
+        })
+        .collect();
+
+    if alternate_count > 0 {
+        let toggle_label = if picks.show_alternate_audio {
+            tr!("收起备选音轨", "收合備選音軌", "Hide backup audio").to_owned()
+        } else {
+            tr_format!(
+                "展开 {alternate_count} 条备选音轨",
+                "展開 {alternate_count} 條備選音軌",
+                "Show {alternate_count} backup audio"
+            )
+        };
+        chips.push(Chip::new(toggle_label, false, Pick::ToggleAlternateAudio));
+    }
+
+    vec![Group {
+        caption: tr!("音轨（可多选）", "音軌（可多選）", "Audio tracks"),
+        body: GroupBody::Chips(chips),
+    }]
+}
 
 /// HLS / DASH 的主播放列表有多个画质或独立音轨。
 pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) -> Scene {
@@ -37,79 +197,29 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
         .iter()
         .find(|(index, _)| *index == picks.tier)
         .map_or(1., |(_, ratio)| *ratio);
-    let size = |index: usize| {
-        let variant = &master.variants[index];
-        let mut parts: Vec<String> = format::variant_codec(variant)
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
-        if let Some(bandwidth) = variant.bandwidth {
-            parts.push(format::bitrate(bandwidth));
-            if !probe.live {
-                parts.push(format::size_bound(bandwidth, duration));
-            }
-        }
-        parts.join(" · ")
-    };
     let items = order
         .iter()
         .map(|&index| Item {
             at: index,
             title: format::variant(&master.variants[index]),
-            detail: size(index),
+            detail: hls_variant_detail(&master.variants[index], probe.live, duration),
             tag: None,
+            tooltip: None,
             selected: index == picks.tier,
             usable: true,
         })
         .collect();
     let selected = &master.variants[picks.tier];
-    // 选中的变体引用的音频组里另有媒体播放列表的音轨（收起同轨低码率 alternate）
-    let audio: Vec<Chip> = master
-        .audio
-        .iter()
-        .filter(|audio| {
-            audio.separate
-                && !audio.alternate
-                && Some(&audio.group) == selected.audio_group.as_ref()
-        })
-        .map(|audio| {
-            let mut name = audio
-                .name
-                .clone()
-                .or_else(|| audio.language.clone())
-                .unwrap_or_else(|| tr_format!("音轨 {}", "音軌 {}", "Track {}", audio.index + 1));
-            if let Some(bw) = audio.bandwidth {
-                name = format!("{name} · {}", format::bitrate(bw));
-            }
-            Chip::new(
-                if audio.default {
-                    tr_format!("{name} · 默认", "{name} · 預設", "{name} · Default")
-                } else {
-                    name
-                },
-                picks
-                    .audio
-                    .map_or(audio.default, |picked| picked == audio.index),
-                Pick::Audio(audio.index),
-            )
-        })
-        .collect();
-    let mut groups = Vec::new();
-    if !audio.is_empty() {
-        groups.push(Group {
-            caption: tr!("音轨", "音軌", "Audio track"),
-            body: GroupBody::Chips(audio),
-        });
-    }
+    let mut groups = hls_audio_groups(probe, picks);
     groups.extend(super::live_options::hls_groups(probe, picks));
     groups.extend(subtitle_groups(probe, picks));
     groups.push(outputs(picks.output, picks.audio_only, picks.more_formats));
     groups.push(choose::folder(picks, around));
     let tier = format::variant(selected);
     let verb = if probe.live {
-        tr!("开始录制", "開始錄製", "Start recording")
+        tr!("开始录制", "開始錄製", "Record")
     } else {
-        tr!("开始下载", "開始下載", "Start download")
+        tr!("开始下载", "開始下載", "Download")
     };
     let last = match (picks.output, picks.audio_only) {
         (OutputKind::Hls, _) => tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS"),
@@ -130,14 +240,36 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
             tr!("M4A · 原音轨", "M4A · 原音軌", "M4A · Original audio").to_owned()
         }
     } else {
-        let mut brief: Vec<String> = format::variant_codec(selected)
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
+        let mut brief: Vec<String> = Vec::new();
+        if let Some(rate) = selected.frame_rate {
+            brief.push(format::frame_rate_milli(rate));
+        }
+        brief.push(format::video_range_label(selected.video_range.as_deref()));
+        if let Some(codec) = format::variant_codec(selected) {
+            brief.push(codec.to_owned());
+        }
         if let Some(bandwidth) = selected.bandwidth {
             brief.push(format::bitrate(bandwidth));
         }
         brief.join(" · ")
+    };
+    let offer_ref = Offer::Quality(Box::new(probe.clone()));
+    let missing_required = picks.missing_required_languages(&offer_ref, around.settings);
+    let clip_check = picks.clip_validation(&offer_ref);
+    let clip_ready = clip_check.is_ok();
+    let start_detail = match &clip_check {
+        Ok(Some(range)) => {
+            let s = format::clock_ms_compact(range.start_ms());
+            let e = range.end_ms().map_or_else(
+                || tr!("结尾", "結尾", "end").to_owned(),
+                format::clock_ms_compact,
+            );
+            Some(tr_format!("截取 {s}–{e}", "截取 {s}–{e}", "Clip {s}–{e}"))
+        }
+        _ => selected
+            .bandwidth
+            .filter(|_| !probe.live && !picks.audio_only && !duration.is_zero())
+            .map(|bandwidth| format::size_bound(bandwidth, duration)),
     };
     let mut scene = choose::waiting(
         Readout {
@@ -150,21 +282,62 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
         Some(Choosing {
             options: Options::Tiers { items, rings },
             groups,
+            can_clip: !probe.live,
+            missing_required: missing_required.clone(),
         }),
         vec![
             DISCARD,
             Act::Start {
                 label: format!("{verb} · {chosen_label}"),
-                detail: selected
-                    .bandwidth
-                    .filter(|_| !probe.live && !picks.audio_only)
-                    .map(|bandwidth| format::size_bound(bandwidth, duration)),
-                ready: true,
+                detail: start_detail,
+                ready: clip_ready,
             },
         ],
     );
+    if let Some(ref missing) = missing_required {
+        scene
+            .notes
+            .push(Note::warn(format_missing_required_warning(missing)));
+    }
+    if picks.subtitles.len() >= 2
+        && picks.output == OutputKind::Mp4
+        && matches!(
+            picks.subtitle_delivery,
+            SubtitleDelivery::Embed | SubtitleDelivery::Both
+        )
+    {
+        scene.notes.push(Note::plain(tr!(
+            "已选多条内封软字幕；如需完整保留多轨字幕名称与默认标记，可切换为 MKV",
+            "已選多條內封軟字幕；如需完整保留多軌字幕名稱與預設標記，可切換為 MKV",
+            "Multiple embedded soft subtitles selected. Switch to MKV for full multi-track metadata support."
+        )));
+    }
     scene.disc = DiscAt::Stage { scale };
     scene
+}
+
+/// 网页视频单档画质行的精确技术指标读数。
+pub(crate) fn web_choice_detail(option: &Choice) -> String {
+    let mut parts = Vec::new();
+    if let (Some(w), Some(h)) = (option.width, option.height) {
+        parts.push(format!("{w}×{h}"));
+    }
+    if let Some(fps) = option.fps.and_then(format::frame_rate_f64) {
+        parts.push(fps);
+    }
+    if option.video.is_some() && !option.is_generic_asset() {
+        parts.push(format::video_range_label(option.dynamic_range.as_deref()));
+    }
+    parts.push(codecs(option));
+    if let Some(sz) = option.size {
+        let approx = if sz.exact {
+            ""
+        } else {
+            tr!("约 ", "約 ", "≈ ")
+        };
+        parts.push(format!("{approx}{}", format::bytes(sz.bytes)));
+    }
+    parts.join(" · ")
 }
 
 /// 网页视频的选画质：可选项已按设置里的画质取向排好。
@@ -186,12 +359,9 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
         .map(|(index, option)| Item {
             at: index,
             title: web_tier(option),
-            detail: [Some(codecs(option)), size(option)]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · "),
+            detail: web_choice_detail(option),
             tag: None,
+            tooltip: None,
             selected: index == picks.tier,
             usable: true,
         })
@@ -206,10 +376,10 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
                 line: option.ext.to_uppercase(),
             },
             steps::waiting(row, Ask::Quality, &[tr!("下载", "下載", "Download")]),
-            Some(Choosing {
-                options: Options::None,
-                groups: vec![choose::folder(picks, around)],
-            }),
+            Some(Choosing::new(
+                Options::None,
+                vec![choose::folder(picks, around)],
+            )),
             vec![
                 DISCARD,
                 Act::Start {
@@ -226,16 +396,14 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
         groups.push(container_group);
     }
     groups.push(choose::folder(picks, around));
-    choose::waiting(
+    let offer_ref = Offer::WebQuality(Box::new(resolved.clone()));
+    let missing_required = picks.missing_required_languages(&offer_ref, around.settings);
+    let mut scene = choose::waiting(
         Readout {
             state: tr!("选择画质", "選擇畫質", "Choose quality").into(),
             tone: tone(),
             big: Big::Phrase(tier.clone()),
-            line: [Some(codecs(option)), size(option)]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · "),
+            line: web_choice_detail(option),
         },
         steps::waiting(row, Ask::Quality, &[tr!("下载", "下載", "Download")]),
         Some(Choosing {
@@ -244,6 +412,8 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
                 rings: Vec::new(),
             },
             groups,
+            can_clip: false,
+            missing_required: missing_required.clone(),
         }),
         vec![
             DISCARD,
@@ -257,11 +427,25 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
                 ready: true,
             },
         ],
-    )
+    );
+    if let Some(ref missing) = missing_required {
+        scene
+            .notes
+            .push(Note::warn(format_missing_required_warning(missing)));
+    }
+    if let Some(reason) = option.mp4_incompatible_reason() {
+        let _ = reason;
+        scene.notes.push(Note::plain(tr!(
+            "当前画质编码不支持封装为 MP4，已自动联动为兼容容器",
+            "目前畫質編碼不支援封裝為 MP4，已自動聯動為相容容器",
+            "Selected codecs are incompatible with MP4; switched to a compatible container."
+        )));
+    }
+    scene
 }
 
 /// 「成品格式」一组：默认先展示常用的 MP4 与 MKV，其余（原格式 / 两者 / 仅音频）按需展开以减轻确认页视觉负担。
-pub(super) fn outputs(selected: OutputKind, audio_only: bool, expanded: bool) -> Group {
+pub(crate) fn outputs(selected: OutputKind, audio_only: bool, expanded: bool) -> Group {
     let show_all = expanded || audio_only || matches!(selected, OutputKind::Hls | OutputKind::Both);
     let mut chips: Vec<Chip> = if show_all {
         let mut all: Vec<Chip> = [
@@ -322,8 +506,8 @@ pub(super) fn outputs(selected: OutputKind, audio_only: bool, expanded: bool) ->
     }
 }
 
-/// HLS / DASH 字幕轨与字幕输出方式（单条 `.srt` 基础字幕，不可用字幕以禁用项标明原因）。
-pub(super) fn subtitle_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
+/// HLS / DASH 多选字幕轨（含 WebVTT、fMP4 `wvtt`/`stpp`、DASH TTML）与字幕交付方式。
+pub(crate) fn subtitle_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
     let Some(master) = &probe.master else {
         return Vec::new();
     };
@@ -342,17 +526,33 @@ pub(super) fn subtitle_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
     if tracks.is_empty() {
         return Vec::new();
     }
+    let supported_count = tracks
+        .iter()
+        .filter(|s| matches!(s.support, SubtitleSupport::Supported))
+        .count();
     let mut chips = vec![Chip::new(
         tr!("不下载字幕", "不下載字幕", "No subtitles").to_owned(),
-        picks.subtitle.is_none(),
-        Pick::Subtitle(None),
+        picks.subtitles.is_empty(),
+        Pick::ClearSubtitles,
     )];
-    for sub in tracks {
+    for sub in &tracks {
         let mut label = sub
             .name
             .clone()
             .or_else(|| sub.language.clone())
             .unwrap_or_else(|| tr_format!("字幕 {}", "字幕 {}", "Subtitle {}", sub.index + 1));
+        if let Some(lang) = &sub.language
+            && sub
+                .name
+                .as_ref()
+                .is_some_and(|n| !n.eq_ignore_ascii_case(lang))
+        {
+            label = format!("{label} ({lang})");
+        }
+        let fmt_badge = solen_app::subtitle_format_label(sub);
+        if fmt_badge != "WebVTT" {
+            label = format!("{label} · {fmt_badge}");
+        }
         if sub.forced {
             label = tr_format!("{label} · 强制", "{label} · 強制", "{label} · Forced");
         }
@@ -360,8 +560,8 @@ pub(super) fn subtitle_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
             SubtitleSupport::Supported => {
                 chips.push(Chip::new(
                     label,
-                    picks.subtitle == Some(sub.index),
-                    Pick::Subtitle(Some(sub.index)),
+                    picks.subtitles.contains(&sub.index),
+                    Pick::ToggleSubtitle(sub.index),
                 ));
             }
             SubtitleSupport::Unsupported(_) => {
@@ -387,16 +587,24 @@ pub(super) fn subtitle_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
             }
         }
     }
+    if supported_count >= 2 {
+        let all_checked = picks.subtitles.len() == supported_count;
+        chips.push(Chip::new(
+            tr!("全选字幕", "全選字幕", "Select all").to_owned(),
+            all_checked,
+            Pick::SelectAllSubtitles,
+        ));
+    }
     let mut groups = vec![Group {
-        caption: tr!("字幕", "字幕", "Subtitles"),
+        caption: tr!("字幕（可多选）", "字幕（可多選）", "Subtitles"),
         body: GroupBody::Chips(chips),
     }];
-    if picks.subtitle.is_some() && picks.output != OutputKind::Hls {
+    if !picks.subtitles.is_empty() && picks.output != OutputKind::Hls {
         groups.push(Group {
             caption: tr!("字幕方式", "字幕方式", "Subtitle delivery"),
             body: GroupBody::Chips(vec![
                 Chip::new(
-                    tr!("内封", "內封", "Embedded").to_owned(),
+                    tr!("内封软字幕", "內封軟字幕", "Embedded").to_owned(),
                     picks.subtitle_delivery == SubtitleDelivery::Embed,
                     Pick::SubtitleDelivery(SubtitleDelivery::Embed),
                 ),
@@ -417,7 +625,7 @@ pub(super) fn subtitle_groups(probe: &Probe, picks: &Picks) -> Vec<Group> {
 }
 
 /// 网页视频的「成品格式」选项：按编码能力提供原格式 / MP4 / MKV，不兼容 MP4 时弱化标明原因。
-pub(super) fn web_containers(option: &Choice, picked: Option<Container>) -> Option<Group> {
+pub(crate) fn web_containers(option: &Choice, picked: Option<Container>) -> Option<Group> {
     let allowed = option.allowed_containers();
     if allowed.len() <= 1 && option.mp4_incompatible_reason().is_none() {
         return None;

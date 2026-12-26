@@ -21,8 +21,17 @@ use tempfile::TempDir;
 
 use super::{Event, Shared, lock};
 use crate::{
-    Error, HlsSpec, OutputSpec, Status, SubtitleDelivery, SubtitleOutcome, Task, TaskId, store,
+    Error, HlsSpec, Language, OutputSpec, Status, SubtitleDelivery, SubtitleOutcome, Task, TaskId,
+    store,
 };
+
+fn tr_sub(lang: Language, hans: &'static str, hant: &'static str, en: &'static str) -> String {
+    match lang {
+        Language::Hans => hans.to_owned(),
+        Language::Hant => hant.to_owned(),
+        Language::English => en.to_owned(),
+    }
+}
 
 /// 入口清单拉取字节上限（8 MiB，远高于普通主播放列表，防止异常大响应耗尽内存）。
 const MANIFEST_FETCH_LIMIT: u64 = 8 * 1024 * 1024;
@@ -56,6 +65,93 @@ pub struct AppendSubtitlesOutcome {
     pub discarded_cues: u64,
     /// 元数据已更新的任务快照。
     pub task: Box<Task>,
+}
+
+/// 已完成视频在来源主清单中可追加/补齐的单条字幕轨探测条目（全程零音视频分片请求）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppendableSubtitleTrack {
+    /// 来源主清单 `MasterInfo::subtitles` 中的下标（直接作为 [`AppendSubtitles::subtitles`] 的入参）。
+    pub index: usize,
+    pub name: Option<String>,
+    pub language: Option<String>,
+    pub forced: bool,
+    pub default: bool,
+    pub codecs: Vec<String>,
+    /// 字幕格式简标（如 `"WebVTT"`、`"fMP4 WebVTT"`、`"fMP4 TTML"`、`"TTML"`）。
+    pub format_label: String,
+    pub supported: bool,
+    /// 该字幕轨是否已在当前任务记录中下载过。
+    pub already_downloaded: bool,
+}
+
+/// 判断编码字符串是否为 IMSC 图形字幕（如 `stpp.ttml.im1i` / `im2i`，内容为图片而非文本）。
+fn is_image_subtitle_codec(codec: &str) -> bool {
+    codec
+        .to_ascii_lowercase()
+        .split(['.', '|'])
+        .any(|part| matches!(part, "im1i" | "im2i"))
+}
+
+/// 在仅读取主清单（`SubtitleSupport::NotRead`）或已完成子清单探测时判定字幕轨是否可提取为文本外挂字幕。
+fn is_appendable_subtitle_supported(
+    sub: &hs_m3u8_core::SubtitleInfo,
+    variant_codecs: &[String],
+) -> bool {
+    match sub.support {
+        hs_m3u8_core::SubtitleSupport::Supported => true,
+        hs_m3u8_core::SubtitleSupport::Unsupported(_)
+        | hs_m3u8_core::SubtitleSupport::Unreadable(_) => false,
+        hs_m3u8_core::SubtitleSupport::NotRead => {
+            if !sub.codecs.is_empty() {
+                !sub.codecs.iter().any(|c| is_image_subtitle_codec(c))
+            } else {
+                let variant_sub_codecs: Vec<&str> = variant_codecs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|c| {
+                        let family = c.split('.').next().unwrap_or_default();
+                        family.eq_ignore_ascii_case("wvtt") || family.eq_ignore_ascii_case("stpp")
+                    })
+                    .collect();
+                variant_sub_codecs.is_empty()
+                    || !variant_sub_codecs
+                        .iter()
+                        .all(|c| is_image_subtitle_codec(c))
+            }
+        }
+    }
+}
+
+/// 识别 `SubtitleInfo` 的字幕承载格式标签。
+pub fn subtitle_format_label(sub: &hs_m3u8_core::SubtitleInfo) -> &'static str {
+    for codec in &sub.codecs {
+        let lower = codec.trim().to_ascii_lowercase();
+        if lower == "wvtt" {
+            return "fMP4 WebVTT";
+        }
+        if lower.starts_with("stpp") {
+            return "fMP4 TTML";
+        }
+        if lower.contains("ttml") || lower.contains("imsc") || lower.contains("dfxp") {
+            return "TTML";
+        }
+        if lower == "vtt" || lower.contains("webvtt") {
+            return "WebVTT";
+        }
+    }
+    "WebVTT"
+}
+
+/// 判断一个任务在形态上是否具备「已完成点播合并视频零视频流量补字幕」资格（排除 DASH `.mpd` 清单）。
+pub fn can_append_subtitles(task: &Task) -> bool {
+    task.status == Status::Done
+        && matches!(task.spec.url.scheme(), "http" | "https")
+        && !task.spec.url.path().to_ascii_lowercase().ends_with(".mpd")
+        && task
+            .spec
+            .hls()
+            .is_some_and(|hls| !hls.live && primary_merged_output(hls).is_some())
 }
 
 /// 仅对任务原始清单同源主机提供只读内存 Cookie（严格匹配 scheme，不向重定向第三方或明文降级连接发送）。
@@ -92,25 +188,185 @@ impl Drop for AppendSubtitlesGuard {
 }
 
 impl Shared {
+    /// 零音视频流量探测已完成点播视频在来源清单中可追加的字幕轨列表，并标记已下载轨。
+    pub(super) async fn probe_appendable_subtitles(
+        self: &Arc<Self>,
+        id: TaskId,
+    ) -> Result<Vec<AppendableSubtitleTrack>, Error> {
+        let (task, proxy, headers, lang) = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if lock(&self.running).contains_key(&id) {
+                return Err(Error::Running(id));
+            }
+            if lock(&self.discarding).contains(&id) {
+                return Err(Error::Discarding(id));
+            }
+            let task = self.task_in(&mut store, id)?;
+            let settings = store::settings(&store.transaction()?)?;
+            let lang = settings.language.unwrap_or_else(Language::system);
+            let proxy = task.proxy.effective(settings.proxy);
+            let headers = self.effective_headers(id, &task.spec.url, &task.spec.headers);
+            (task, proxy, headers, lang)
+        };
+
+        if task.status != Status::Done {
+            return Err(Error::NotFinished(id));
+        }
+        let Some(hls) = task.spec.hls() else {
+            return Err(Error::NotHls(id));
+        };
+        if hls.live {
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "直播任务不支持零流量补字幕",
+                "直播任務不支援零流量補字幕",
+                "Live tasks do not support zero-video-traffic subtitle backfill",
+            )));
+        }
+        let primary_video = primary_merged_output(hls).ok_or_else(|| {
+            Error::InvalidInput(tr_sub(
+                lang,
+                "仅支持对已完成的合并视频文件（MP4 / MKV）追加外挂字幕",
+                "僅支援對已完成的合併影片檔案（MP4 / MKV）追加外掛字幕",
+                "Sidecar subtitle backfill is only supported for merged video files (MP4 / MKV)",
+            ))
+        })?;
+        let finished = task.result.as_ref().ok_or(Error::NotFinished(id))?;
+        verify_existing_video_identity(
+            &primary_video,
+            finished.bytes,
+            finished.segment_bytes,
+            lang,
+        )?;
+
+        // 仅拉取入口清单本身（0 字节视频/音频/字幕分片请求）
+        let mut fetch_source = Source::new(task.spec.url.clone());
+        fetch_source.http.headers.clone_from(&headers);
+        fetch_source.http.proxy = proxy;
+        let fetched = self
+            .engine
+            .fetch(&fetch_source, MANIFEST_FETCH_LIMIT)
+            .await?;
+        let manifest_text = std::str::from_utf8(&fetched.body).map_err(|_| {
+            Error::InvalidInput(tr_sub(
+                lang,
+                "来源清单不是有效的 UTF-8 文本",
+                "來源清單不是有效的 UTF-8 文字",
+                "Source manifest is not valid UTF-8 text",
+            ))
+        })?;
+        let is_hls = manifest_text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with("#EXTM3U");
+        if !is_hls {
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "当前零流量补字幕暂仅支持 HLS 主播放列表字幕轨",
+                "目前零流量補字幕暫僅支援 HLS 主播放清單字幕軌",
+                "Zero-video-traffic subtitle backfill currently supports HLS master playlists only",
+            )));
+        }
+
+        let scratch = TempDir::new().map_err(|cause| Error::Io {
+            action: crate::IoAction::Create,
+            path: std::env::temp_dir(),
+            cause,
+        })?;
+        let origin_path = scratch.path().join("origin.m3u8");
+        std::fs::write(&origin_path, &fetched.body).map_err(|cause| Error::Io {
+            action: crate::IoAction::Create,
+            path: origin_path.clone(),
+            cause,
+        })?;
+        let origin_file_url = Url::from_file_path(&origin_path).map_err(|()| {
+            Error::InvalidInput(tr_sub(
+                lang,
+                "无法构造本地临时清单地址",
+                "無法建立本機暫存清單位址",
+                "Failed to build local temporary manifest URL",
+            ))
+        })?;
+        let mut verify_source = Source::new(origin_file_url);
+        verify_source.preference = Preference {
+            variant: Preference::from(&hls.preference).variant,
+            audio: Renditions::Default,
+            subtitles: Renditions::None,
+        };
+        let Some(master) = self
+            .engine
+            .list_tracks_local(&verify_source, Some(fetched.url))
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(subtitle_group) = master.selected.variant.subtitle_group.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let group_subs: Vec<&hs_m3u8_core::SubtitleInfo> = master
+            .subtitles
+            .iter()
+            .filter(|sub| sub.group == subtitle_group)
+            .collect();
+        let downloaded_flags = compute_already_downloaded_flags(&group_subs, finished);
+        Ok(group_subs
+            .into_iter()
+            .zip(downloaded_flags)
+            .map(|(sub, already_downloaded)| AppendableSubtitleTrack {
+                index: sub.index,
+                name: sub.name.clone(),
+                language: sub.language.clone(),
+                forced: sub.forced,
+                default: sub.default,
+                codecs: sub.codecs.clone(),
+                format_label: subtitle_format_label(sub).to_owned(),
+                supported: is_appendable_subtitle_supported(sub, &master.selected.variant.codecs),
+                already_downloaded,
+            })
+            .collect())
+    }
+
     /// 对身份可核实的已完成点播视频追加/补齐字幕轨（视频数据网络请求严格为 0 字节）。
     pub(super) async fn append_subtitles(
         self: &Arc<Self>,
         id: TaskId,
         req: AppendSubtitles,
     ) -> Result<AppendSubtitlesOutcome, Error> {
+        let lang = {
+            let mut store = lock(&self.store);
+            store::settings(&store.transaction()?)?
+                .language
+                .unwrap_or_else(Language::system)
+        };
         if req.subtitles.is_empty() {
-            return Err(Error::InvalidInput("请至少选择一条字幕轨".to_owned()));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "请至少选择一条字幕轨",
+                "請至少選擇一條字幕軌",
+                "Select at least one subtitle track",
+            )));
         }
         let mut unique = HashSet::with_capacity(req.subtitles.len());
         for &idx in &req.subtitles {
             if !unique.insert(idx) {
-                return Err(Error::InvalidInput("不能重复选择同一条字幕轨".to_owned()));
+                return Err(Error::InvalidInput(tr_sub(
+                    lang,
+                    "不能重复选择同一条字幕轨",
+                    "不能重複選擇同一條字幕軌",
+                    "Cannot select the same subtitle track twice",
+                )));
             }
         }
         if req.delivery != SubtitleDelivery::SidecarSrt {
-            return Err(Error::InvalidInput(
-                "当前零流量补字幕仅支持外挂 .srt 字幕，请勿修改已封装视频文件".to_owned(),
-            ));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "当前零流量补字幕仅支持外挂 .srt 字幕，请勿修改已封装视频文件",
+                "目前零流量補字幕僅支援外掛 .srt 字幕，請勿修改已封裝影片檔案",
+                "Zero-video-traffic subtitle backfill only writes sidecar .srt files without modifying the existing video",
+            )));
         }
 
         let (_guard, task, proxy, headers) = {
@@ -145,13 +401,28 @@ impl Shared {
             return Err(Error::NotHls(id));
         };
         if hls.live {
-            return Err(Error::InvalidInput("直播任务不支持零流量补字幕".to_owned()));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "直播任务不支持零流量补字幕",
+                "直播任務不支援零流量補字幕",
+                "Live tasks do not support zero-video-traffic subtitle backfill",
+            )));
         }
         let primary_video = primary_merged_output(hls).ok_or_else(|| {
-            Error::InvalidInput("仅支持对已完成的合并视频文件（MP4 / MKV）追加外挂字幕".to_owned())
+            Error::InvalidInput(tr_sub(
+                lang,
+                "仅支持对已完成的合并视频文件（MP4 / MKV）追加外挂字幕",
+                "僅支援對已完成的合併影片檔案（MP4 / MKV）追加外掛字幕",
+                "Sidecar subtitle backfill is only supported for merged video files (MP4 / MKV)",
+            ))
         })?;
         let finished = task.result.as_ref().ok_or(Error::NotFinished(id))?;
-        verify_existing_video_identity(&primary_video, finished.bytes, finished.segment_bytes)?;
+        verify_existing_video_identity(
+            &primary_video,
+            finished.bytes,
+            finished.segment_bytes,
+            lang,
+        )?;
 
         // 1. 仅拉取入口清单本身（0 字节视频/音频分片请求）
         let mut fetch_source = Source::new(task.spec.url.clone());
@@ -161,8 +432,14 @@ impl Shared {
             .engine
             .fetch(&fetch_source, MANIFEST_FETCH_LIMIT)
             .await?;
-        let manifest_text = std::str::from_utf8(&fetched.body)
-            .map_err(|_| Error::InvalidInput("来源清单不是有效的 UTF-8 文本".to_owned()))?;
+        let manifest_text = std::str::from_utf8(&fetched.body).map_err(|_| {
+            Error::InvalidInput(tr_sub(
+                lang,
+                "来源清单不是有效的 UTF-8 文本",
+                "來源清單不是有效的 UTF-8 文字",
+                "Source manifest is not valid UTF-8 text",
+            ))
+        })?;
 
         // 2. 用本地入口清单 + 原 URL 基准核验变体身份（不发起任何子清单或视频分片请求）
         let scratch = TempDir::new().map_err(|cause| Error::Io {
@@ -181,8 +458,14 @@ impl Shared {
             path: origin_path.clone(),
             cause,
         })?;
-        let origin_file_url = Url::from_file_path(&origin_path)
-            .map_err(|()| Error::InvalidInput("无法构造本地临时清单地址".to_owned()))?;
+        let origin_file_url = Url::from_file_path(&origin_path).map_err(|()| {
+            Error::InvalidInput(tr_sub(
+                lang,
+                "无法构造本地临时清单地址",
+                "無法建立本機暫存清單位址",
+                "Failed to build local temporary manifest URL",
+            ))
+        })?;
         let mut verify_source = Source::new(origin_file_url);
         verify_source.preference = Preference {
             variant: Preference::from(&hls.preference).variant,
@@ -194,29 +477,44 @@ impl Shared {
             .list_tracks_local(&verify_source, Some(fetched.url.clone()))
             .await?
         else {
-            return Err(Error::InvalidInput(
-                "来源不是包含可选字幕的主清单".to_owned(),
-            ));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "来源不是包含可选字幕的主清单",
+                "來源不是包含可選字幕的主清單",
+                "Source manifest does not contain selectable subtitle renditions",
+            )));
         };
 
         let subtitle_group = master.selected.variant.subtitle_group.as_deref();
         let mut selected_subs = Vec::with_capacity(req.subtitles.len());
         for &sub_idx in &req.subtitles {
-            let info = master
-                .subtitles
-                .get(sub_idx)
-                .ok_or_else(|| Error::InvalidInput("字幕轨序号超出范围".to_owned()))?;
+            let info = master.subtitles.get(sub_idx).ok_or_else(|| {
+                Error::InvalidInput(tr_sub(
+                    lang,
+                    "字幕轨序号超出范围",
+                    "字幕軌序號超出範圍",
+                    "Subtitle track index is out of range",
+                ))
+            })?;
             if subtitle_group != Some(info.group.as_str()) {
-                return Err(Error::InvalidInput("所选视频画质不包含该字幕轨".to_owned()));
+                return Err(Error::InvalidInput(tr_sub(
+                    lang,
+                    "所选视频画质不包含该字幕轨",
+                    "所選影片畫質不包含該字幕軌",
+                    "The selected video quality does not include this subtitle track",
+                )));
             }
             selected_subs.push(info.clone());
         }
 
         // 3. 构造零视频流量本地占位清单（本地静音 AAC 分片 + 远程绝对化字幕 URL）
         if !is_hls {
-            return Err(Error::InvalidInput(
-                "当前零流量补字幕暂仅支持 HLS 主播放列表字幕轨".to_owned(),
-            ));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "当前零流量补字幕暂仅支持 HLS 主播放列表字幕轨",
+                "目前零流量補字幕暫僅支援 HLS 主播放清單字幕軌",
+                "Zero-video-traffic subtitle backfill currently supports HLS master playlists only",
+            )));
         }
         let target_secs = placeholder_duration_secs(finished.duration, hls.clip);
         let local_master = build_zero_video_hls_workspace(
@@ -289,16 +587,31 @@ impl Shared {
         // 4. 经由 hs-m3u8-core 执行完整字幕拉取、解密、TTML/fMP4 转换、时间戳与 clip 对齐
         let output = self.engine.start_local(job_req, None)?.wait().await?;
         if output.subtitle_files.is_empty() {
-            return Err(Error::InvalidInput(
-                "未能从所选字幕轨生成有效字幕内容".to_owned(),
-            ));
+            return Err(Error::InvalidInput(tr_sub(
+                lang,
+                "未能从所选字幕轨生成有效字幕内容",
+                "未能從所選字幕軌產生有效字幕內容",
+                "No valid subtitle cues were produced from the selected tracks",
+            )));
         }
         if output.subtitle_files.len() != selected_subs.len() {
-            return Err(Error::InvalidInput(format!(
-                "所选 {} 条字幕仅成功生成 {} 条，请检查是否存在不支持或为空的字幕轨",
-                selected_subs.len(),
-                output.subtitle_files.len()
-            )));
+            return Err(Error::InvalidInput(match lang {
+                Language::Hans => format!(
+                    "所选 {} 条字幕仅成功生成 {} 条，请检查是否存在不支持或为空的字幕轨",
+                    selected_subs.len(),
+                    output.subtitle_files.len()
+                ),
+                Language::Hant => format!(
+                    "所選 {} 條字幕僅成功產生 {} 條，請檢查是否存在不支援或為空的字幕軌",
+                    selected_subs.len(),
+                    output.subtitle_files.len()
+                ),
+                Language::English => format!(
+                    "Only {} of {} selected subtitle tracks produced files; check for unsupported or empty tracks",
+                    output.subtitle_files.len(),
+                    selected_subs.len()
+                ),
+            }));
         }
 
         // 5. 原子排他落盘外挂 .srt 至成品同目录，绝不覆盖原视频或任何已有文件
@@ -386,6 +699,7 @@ fn verify_existing_video_identity(
     path: &Path,
     expected_bytes: u64,
     segment_bytes: bool,
+    lang: Language,
 ) -> Result<(), Error> {
     let meta = std::fs::symlink_metadata(path).map_err(|cause| Error::Io {
         action: crate::IoAction::Check,
@@ -393,16 +707,30 @@ fn verify_existing_video_identity(
         cause,
     })?;
     if !meta.file_type().is_file() {
-        return Err(Error::InvalidInput(format!(
-            "已完成视频不存在或不是普通文件：{}",
-            path.display()
-        )));
+        return Err(Error::InvalidInput(match lang {
+            Language::Hans => format!("已完成视频不存在或不是普通文件：{}", path.display()),
+            Language::Hant => format!("已完成影片不存在或不是一般檔案：{}", path.display()),
+            Language::English => format!(
+                "Completed video does not exist or is not a regular file: {}",
+                path.display()
+            ),
+        }));
     }
     if !segment_bytes && meta.len() != expected_bytes {
-        return Err(Error::InvalidInput(format!(
-            "磁盘视频文件大小（{} 字节）与任务记录（{expected_bytes} 字节）不符，无法核实身份",
-            meta.len()
-        )));
+        return Err(Error::InvalidInput(match lang {
+            Language::Hans => format!(
+                "磁盘视频文件大小（{} 字节）与任务记录（{expected_bytes} 字节）不符，无法核实身份",
+                meta.len()
+            ),
+            Language::Hant => format!(
+                "磁碟影片檔案大小（{} 位元組）與任務記錄（{expected_bytes} 位元組）不符，無法核實身分",
+                meta.len()
+            ),
+            Language::English => format!(
+                "Video file size on disk ({} B) does not match task record ({expected_bytes} B)",
+                meta.len()
+            ),
+        }));
     }
     Ok(())
 }
@@ -740,4 +1068,92 @@ fn pick_free_subtitle_path(
     Err(Error::InvalidInput(
         "无法为外挂字幕分配空闲文件名".to_owned(),
     ))
+}
+
+fn subtitle_lang_bucket(lang: Option<&str>) -> String {
+    lang.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            crate::settings::normalize_track_language_tag(s)
+                .unwrap_or_else(|_| s.to_ascii_lowercase())
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_else(|| "und".to_owned())
+}
+
+fn compute_already_downloaded_flags(
+    group_subs: &[&hs_m3u8_core::SubtitleInfo],
+    finished: &crate::Finished,
+) -> Vec<bool> {
+    let Some(media) = finished.media.as_deref() else {
+        return vec![false; group_subs.len()];
+    };
+    let outcomes: Vec<&SubtitleOutcome> = if !media.subtitle_tracks.is_empty() {
+        media.subtitle_tracks.iter().collect()
+    } else if matches!(media.subtitle, SubtitleOutcome::Produced { .. }) {
+        vec![&media.subtitle]
+    } else {
+        Vec::new()
+    };
+    if outcomes.is_empty() && media.sidecar_files.is_empty() {
+        return vec![false; group_subs.len()];
+    }
+
+    let sidecar_names: Vec<String> = media
+        .sidecar_files
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    let mut remaining_by_bucket: HashMap<String, usize> = HashMap::new();
+    for out in outcomes {
+        if let SubtitleOutcome::Produced { language, .. } = out {
+            let bucket = subtitle_lang_bucket(language.as_deref());
+            *remaining_by_bucket.entry(bucket).or_insert(0) += 1;
+        }
+    }
+
+    let mut flags = vec![false; group_subs.len()];
+    // 第一轮：优先匹配外挂字幕文件名中显式带/不带 `.forced.` 的同语言条目
+    if !sidecar_names.is_empty() {
+        for (idx, sub) in group_subs.iter().enumerate() {
+            let raw_tag = sub
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("und")
+                .to_ascii_lowercase();
+            let exact_sidecar = sidecar_names.iter().any(|name| {
+                let has_forced = name.contains(".forced.");
+                if has_forced != sub.forced {
+                    return false;
+                }
+                name.contains(&format!(".{raw_tag}."))
+            });
+            if exact_sidecar {
+                flags[idx] = true;
+                let bucket = subtitle_lang_bucket(sub.language.as_deref());
+                if let Some(rem) = remaining_by_bucket.get_mut(&bucket) {
+                    *rem = rem.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    // 第二轮：对内封字幕（无外挂文件名线索）或归一化同语言名额按顺序分配
+    for (idx, sub) in group_subs.iter().enumerate() {
+        if flags[idx] {
+            continue;
+        }
+        let bucket = subtitle_lang_bucket(sub.language.as_deref());
+        if let Some(rem) = remaining_by_bucket.get_mut(&bucket)
+            && *rem > 0
+        {
+            *rem -= 1;
+            flags[idx] = true;
+        }
+    }
+    flags
 }

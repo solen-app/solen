@@ -462,7 +462,7 @@ pub fn error(err: &solen_app::Error) -> String {
             ),
             leftovers
                 .iter()
-                .map(ToString::to_string)
+                .map(|item| solen_app::format_leftover(item, current()))
                 .collect::<Vec<_>>()
                 .join(" · "),
         ),
@@ -470,7 +470,11 @@ pub fn error(err: &solen_app::Error) -> String {
             leftovers, cause, ..
         } => {
             let mut details = vec![error(cause)];
-            details.extend(leftovers.iter().map(ToString::to_string));
+            details.extend(
+                leftovers
+                    .iter()
+                    .map(|item| solen_app::format_leftover(item, current())),
+            );
             (
                 tr!(
                     "目录已删除，记录未删除，请再次放弃",
@@ -668,7 +672,7 @@ pub fn error(err: &solen_app::Error) -> String {
         ),
         E::Install(cause) => (
             tr!("插件安装失败", "外掛安裝失敗", "Plugin installation failed"),
-            cause.to_string(),
+            install_error_text(cause),
         ),
         E::SitePlugin(cause) => (
             tr!(
@@ -678,13 +682,105 @@ pub fn error(err: &solen_app::Error) -> String {
             ),
             cause.to_string(),
         ),
-        E::PikPak(cause) => ("PikPak", cause.to_string()),
+        E::PikPak(cause) => ("PikPak", pikpak_error_text(cause)),
         E::Core(cause) => (
             crate::format::failure(solen_app::FailureKind::of(cause)).reason,
-            cause.to_string(),
+            solen_app::Failure::of(cause).text(current()),
         ),
     };
     format!("{title} · {detail}")
+}
+
+/// 将插件安装失败原因格式化为三语提示。
+fn install_error_text(cause: &solen_app::plugin::InstallError) -> String {
+    use solen_app::plugin::InstallError as I;
+    match cause {
+        I::Download { what, message, .. } => tr_format!(
+            "下载 {what} 失败：{message}",
+            "下載 {what} 失敗：{message}",
+            "Failed to download {what}: {message}"
+        ),
+        I::Mismatch {
+            what,
+            expected,
+            actual,
+        } => tr_format!(
+            "{what} 校验不符（期望 {expected}，实际 {actual}）",
+            "{what} 校驗不符（期望 {expected}，實際 {actual}）",
+            "{what} checksum mismatch (expected {expected}, got {actual})"
+        ),
+        I::Package(detail) => tr_format!(
+            "插件包无效：{detail}",
+            "外掛套件無效：{detail}",
+            "Invalid plugin package: {detail}"
+        ),
+        I::Incompatible(reason) => incompat_reason(reason),
+        I::Unsupported(detail) => tr_format!(
+            "当前平台不支持安装：{detail}",
+            "目前平台不支援安裝：{detail}",
+            "Unsupported on this platform: {detail}"
+        ),
+        I::Disk(detail) => detail.clone(),
+        I::Pip(detail) => tr_format!(
+            "依赖库安装失败：{detail}",
+            "相依套件安裝失敗：{detail}",
+            "Failed to install dependencies: {detail}"
+        ),
+        I::Broken(detail) => tr_format!(
+            "插件自检未通过：{detail}",
+            "外掛自我檢查未通過：{detail}",
+            "Plugin self-check failed: {detail}"
+        ),
+        I::Cancelled => tr!("安装已取消", "安裝已取消", "Installation cancelled").to_owned(),
+    }
+}
+
+/// 将 PikPak 云端错误格式化为三语提示（避免底层 `hs_m3u8_core::Error` 中文直出）。
+fn pikpak_error_text(cause: &solen_app::pikpak::Error) -> String {
+    use solen_app::pikpak::Error as P;
+    match cause {
+        P::Transport(core_err) => solen_app::Failure::of(core_err).text(current()),
+        P::Rejected(rej) => rej.to_string(),
+        P::Unrecognized(detail) => tr_format!(
+            "响应格式无法识别：{detail}",
+            "回應格式無法識別：{detail}",
+            "Unrecognized response format: {detail}"
+        ),
+        P::Verification(_) => tr!(
+            "需要在浏览器中完成人机验证",
+            "需要在瀏覽器中完成人機驗證",
+            "Verification required in browser"
+        )
+        .to_owned(),
+        P::Save(detail) => tr_format!(
+            "无法保存刷新后的登录凭证：{detail}",
+            "無法儲存重新整理後的登入憑證：{detail}",
+            "Could not save refreshed session token: {detail}"
+        ),
+        P::LoginExpired => tr!(
+            "登录授权已过期，请重新登录",
+            "登入授權已過期，請重新登入",
+            "Sign-in expired. Please sign in again."
+        )
+        .to_owned(),
+        P::LoginDenied => tr!(
+            "浏览器中已拒绝登录授权",
+            "瀏覽器中已拒絕登入授權",
+            "Sign-in was declined in the browser."
+        )
+        .to_owned(),
+        P::LoggedOut => tr!(
+            "已退出登录或切换了账号",
+            "已登出或切換了帳號",
+            "Signed out or account switched."
+        )
+        .to_owned(),
+        P::NoRandom(detail) => tr_format!(
+            "系统随机数不可用：{detail}",
+            "系統隨機數不可用：{detail}",
+            "System RNG unavailable: {detail}"
+        ),
+    }
 }
 
 /// 将插件与当前宿主不兼容的原因转为三语书面提示。

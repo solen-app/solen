@@ -33,7 +33,7 @@ impl Shell {
         match offer {
             Offer::Streams(_) => {
                 saved.stream = Some(picks.tier);
-                saved.sound = Some(picks.audio);
+                saved.sound = Some(picks.paired_sound);
             }
             Offer::WebQuality(_) | Offer::Confirm(_) | Offer::Quality(_) => {
                 saved.stream.get_or_insert(0);
@@ -173,7 +173,7 @@ impl Shell {
                     self.recent_folders.truncate(3);
                 }
             }
-            Some(Err(reason)) => self.tell(reason.to_owned(), cx),
+            Some(Err(reason)) => self.tell(reason, cx),
         }
     }
 

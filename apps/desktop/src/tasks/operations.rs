@@ -708,6 +708,20 @@ impl Tasks {
         }
     }
 
+    /// 记录已完成点播视频零视频流量补字幕完成信号，并重新核对磁盘外挂字幕文件存在状态。
+    pub fn record_subtitles_appended(
+        &mut self,
+        id: TaskId,
+        files: usize,
+        cues: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.row_mut(id) {
+            row.signal(Level::Info, Message::SubtitlesAppended { files, cues });
+        }
+        self.check_output(id, None, cx);
+    }
+
     /// 不改任务记录和做种路径。手工定位只用于本次会话中的打开和显示。
     pub fn check_output(&mut self, id: TaskId, located: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(row) = self
@@ -784,6 +798,13 @@ impl Tasks {
                         || spec.web().is_some())
             })
             .map(|res| res.bytes);
+        let needs_file_media_backfill = matches!(&spec.kind, Kind::File(file) if solen_app::is_playable_media(&file.path))
+            && row
+                .task
+                .result
+                .as_ref()
+                .is_some_and(|res| res.media.is_none())
+            && !self.probed_file_summaries.contains(&id);
         let row = self.row_mut(id).expect("上方已确认任务存在");
         row.reading += 1;
         let reading = row.reading;
@@ -809,6 +830,13 @@ impl Tasks {
         cx.spawn(async move |this, cx| {
             let (result, has_sidecars) = checking.await;
             let _closed = this.update(cx, |this, cx| {
+                let should_backfill = needs_file_media_backfill
+                    && result
+                        .as_ref()
+                        .is_ok_and(|p| p.shown.is_some() && p.playable);
+                if should_backfill && this.probed_file_summaries.insert(id) {
+                    drop(this.service.backfill_file_media_summary(id));
+                }
                 let Some(row) = this
                     .row_mut(id)
                     .filter(|r| r.task.status == Status::Done && r.reading == reading)
@@ -1524,7 +1552,16 @@ impl Tasks {
         id: TaskId,
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
-        self.redownload_inner(id, false, cx)
+        self.redownload_inner(id, false, false, cx)
+    }
+
+    /// 重新配置并重新下载（强制停在选轨舞台供用户调整裁切或轨道），返回新建任务的编号。
+    pub fn reconfigure_redownload(
+        &mut self,
+        id: TaskId,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
+        self.redownload_inner(id, false, true, cx)
     }
 
     /// 批量重下前预先锁定全部合格目标，防止处理前项期间重复点击或其他批量操作介入。
@@ -1571,13 +1608,14 @@ impl Tasks {
         id: TaskId,
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
-        self.redownload_inner(id, true, cx)
+        self.redownload_inner(id, true, false, cx)
     }
 
     fn redownload_inner(
         &mut self,
         id: TaskId,
         already_reserved: bool,
+        force_confirm: bool,
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
         if self.quitting() {
@@ -1636,7 +1674,11 @@ impl Tasks {
         }
         row.redownloading = true;
         let title = self.title(id);
-        let handle = self.service.redownload(id, at);
+        let handle = if force_confirm {
+            self.service.reconfigure_redownload(id, at)
+        } else {
+            self.service.redownload(id, at)
+        };
         let (reply, rx) = oneshot::channel();
         cx.spawn(async move |this, cx| {
             let result = match handle.await {

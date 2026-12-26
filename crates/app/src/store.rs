@@ -31,7 +31,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 40] = [
+const MIGRATIONS: [Migration; 41] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -72,7 +72,19 @@ const MIGRATIONS: [Migration; 40] = [
     crate::places_store::migrate_v38,
     add_hls_clip,
     add_live_dvr_and_flv_live,
+    add_required_track_languages,
 ];
+
+/// 第 41 版：设置新增必选音轨语言与必选字幕语言 JSON 数组列（`required_audio_languages`、`required_subtitle_languages`）。
+fn add_required_track_languages(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN required_audio_languages TEXT NOT NULL DEFAULT '[]'
+             CHECK (json_valid(required_audio_languages) AND json_type(required_audio_languages) = 'array');
+         ALTER TABLE settings ADD COLUMN required_subtitle_languages TEXT NOT NULL DEFAULT '[]'
+             CHECK (json_valid(required_subtitle_languages) AND json_type(required_subtitle_languages) = 'array');",
+    )?;
+    Ok(())
+}
 
 /// 第 40 版：支持 HLS / DASH 直播滑窗回看与定时收尾选项（`live_options`），以及 HTTP-FLV 原生直播流与分段记录（`flv_live`、`flv_segments`）。
 fn add_live_dvr_and_flv_live(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -4987,6 +4999,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         aria2_port: Option<u16>,
         stream_player: String,
         update_mode: String,
+        required_audio_languages: String,
+        required_subtitle_languages: String,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
@@ -4994,7 +5008,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
                 clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port, stream_player,
-                update_mode
+                update_mode, required_audio_languages, required_subtitle_languages
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -5031,6 +5045,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 aria2_port: row.get(29)?,
                 stream_player: row.get(30)?,
                 update_mode: row.get(31)?,
+                required_audio_languages: row.get(32)?,
+                required_subtitle_languages: row.get(33)?,
             })
         },
     )?;
@@ -5067,7 +5083,18 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         aria2_port,
         stream_player,
         update_mode,
+        required_audio_languages,
+        required_subtitle_languages,
     } = row;
+    let parse_lang_list = |raw: &str, what: &str| -> Result<Vec<String>, Error> {
+        let parsed: Vec<String> =
+            serde_json::from_str(raw).map_err(|_| Error::Corrupt(format!("设置里的{what}")))?;
+        crate::settings::normalize_track_languages(&parsed)
+            .map_err(|_| Error::Corrupt(format!("设置里的{what}")))
+    };
+    let required_audio_languages = parse_lang_list(&required_audio_languages, "必选音轨语言")?;
+    let required_subtitle_languages =
+        parse_lang_list(&required_subtitle_languages, "必选字幕语言")?;
     let update_mode = UpdateMode::parse(&update_mode)
         .ok_or_else(|| Error::Corrupt("设置里的更新策略".to_owned()))?;
     let check_updates = update_mode.checks_automatically();
@@ -5192,6 +5219,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         },
         stream_player: StreamPlayerMode::parse(&stream_player)
             .ok_or_else(|| Error::Corrupt("设置里的边下边播播放器".to_owned()))?,
+        required_audio_languages,
+        required_subtitle_languages,
     })
 }
 
@@ -5289,6 +5318,31 @@ pub fn set_stream_player(tx: &Transaction<'_>, mode: StreamPlayerMode) -> Result
     tx.execute(
         "UPDATE settings SET stream_player = ?1 WHERE id = 1",
         [mode.code()],
+    )?;
+    Ok(())
+}
+
+/// 记下点播必选音轨语言列表（已规范化）。
+pub fn set_required_audio_languages(tx: &Transaction<'_>, langs: &[String]) -> Result<(), Error> {
+    let encoded = serde_json::to_string(langs)
+        .map_err(|e| Error::InvalidInput(format!("序列化必选音轨语言失败：{e}")))?;
+    tx.execute(
+        "UPDATE settings SET required_audio_languages = ?1 WHERE id = 1",
+        params![encoded],
+    )?;
+    Ok(())
+}
+
+/// 记下点播必选字幕语言列表（已规范化）。
+pub fn set_required_subtitle_languages(
+    tx: &Transaction<'_>,
+    langs: &[String],
+) -> Result<(), Error> {
+    let encoded = serde_json::to_string(langs)
+        .map_err(|e| Error::InvalidInput(format!("序列化必选字幕语言失败：{e}")))?;
+    tx.execute(
+        "UPDATE settings SET required_subtitle_languages = ?1 WHERE id = 1",
+        params![encoded],
     )?;
     Ok(())
 }

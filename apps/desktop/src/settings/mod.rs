@@ -223,6 +223,7 @@ impl SettingsView {
         let files = files::FileSettings::new(&settings);
         let queue = queue::QueueSettings::new(&settings, window, cx);
         let browser = browser::BrowserExtensionSettings::new(&settings, window, cx);
+        let flow = flow::Flow::new(&settings, window, cx);
         let proxy = settings.proxy;
         let saved = match &proxy {
             Proxy::Url(url) => Some(url),
@@ -405,13 +406,7 @@ impl SettingsView {
             files,
             queue,
             browser,
-            flow: flow::Flow {
-                confirm: settings.confirm_before_start,
-                preference: settings.web_preference,
-                max_height: settings.max_height,
-                stream_player: settings.stream_player,
-                error: None,
-            },
+            flow,
             control,
             _configured: configured,
         }
@@ -458,10 +453,7 @@ impl SettingsView {
         self.files.follow(settings);
         self.queue.follow(settings, window, cx);
         self.browser.follow(settings, window, cx);
-        self.flow.confirm = settings.confirm_before_start;
-        self.flow.preference = settings.web_preference;
-        self.flow.max_height = settings.max_height;
-        self.flow.stream_player = settings.stream_player;
+        self.flow.follow(settings, window, cx);
         self.control.enabled = settings.control_enabled;
         cx.notify();
     }
@@ -492,6 +484,8 @@ impl Render for SettingsView {
                 self.render_confirm(cx),
                 self.render_preference(cx),
                 self.render_max_height(cx),
+                self.render_required_audio_languages(cx),
+                self.render_required_subtitle_languages(cx),
                 self.render_stream_player(cx),
             ],
             Section::Queue => vec![

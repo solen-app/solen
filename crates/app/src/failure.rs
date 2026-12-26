@@ -47,8 +47,13 @@ impl Failure {
         if lang == crate::Language::Hans {
             return self.message.clone();
         }
-        // 历史库（v38 及之前）无结构化详情时，对非简体语言尽量避免输出空或明显错语种的兜底句
-        if self.message.trim().is_empty() {
+        // 历史库（v38 及之前）或第三方插件未附结构化详情时，对英文界面避免输出空串或底层纯中文串
+        if self.message.trim().is_empty()
+            || (lang == crate::Language::English
+                && self.message.chars().any(|c| {
+                    ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+                }))
+        {
             return self.kind.fallback_text(lang).to_owned();
         }
         self.message.clone()
@@ -78,6 +83,7 @@ impl Failure {
 
     /// Cookie 错误的细类随任务保存，浏览器名称等插件原文单独保留。
     pub(crate) fn of_plugin(error: &PluginError) -> Failure {
+        let redact = crate::redact::redact_text;
         match error {
             PluginError::Connection {
                 fault,
@@ -85,11 +91,11 @@ impl Failure {
                 detail,
             } => {
                 let conn = Connection::from(*fault);
-                let redacted_detail = crate::redact::redact_text(detail);
+                let redacted_detail = redact(detail);
                 let message = conn.explain(*direct, &redacted_detail);
                 Failure {
                     kind: FailureKind::of_plugin(error),
-                    message: crate::redact::redact_text(&message),
+                    message: redact(&message),
                     detail: Some(Box::new(FailureDetail::Connection {
                         kind: conn.into_detail_kind(),
                         direct: *direct,
@@ -97,9 +103,43 @@ impl Failure {
                     })),
                 }
             }
+            PluginError::Replacing => Failure::with_detail(
+                FailureKind::of_plugin(error),
+                FailureDetail::PluginReplacing,
+            ),
+            PluginError::TimedOut(secs) => Failure::with_detail(
+                FailureKind::of_plugin(error),
+                FailureDetail::PluginTimedOut { secs: *secs },
+            ),
+            PluginError::Crashed(detail) | PluginError::CollateralReset(detail) => {
+                Failure::with_detail(
+                    FailureKind::of_plugin(error),
+                    FailureDetail::PluginCrashed {
+                        detail: redact(detail),
+                    },
+                )
+            }
+            PluginError::Broken(detail) => Failure::with_detail(
+                FailureKind::of_plugin(error),
+                FailureDetail::PluginBroken {
+                    detail: redact(detail),
+                },
+            ),
+            PluginError::System(detail) => Failure::with_detail(
+                FailureKind::of_plugin(error),
+                FailureDetail::PluginSystem {
+                    detail: redact(detail),
+                },
+            ),
+            PluginError::Cancelled => {
+                Failure::with_detail(FailureKind::of_plugin(error), FailureDetail::Cancelled)
+            }
+            PluginError::Drm(msg) if msg.trim().is_empty() => {
+                Failure::with_detail(FailureKind::of_plugin(error), FailureDetail::DrmProtected)
+            }
             _ => Failure {
                 kind: FailureKind::of_plugin(error),
-                message: crate::redact::redact_text(&error.to_string()),
+                message: redact(&error.to_string()),
                 detail: None,
             },
         }
@@ -248,7 +288,12 @@ pub fn is_expired_download(task: &crate::Task) -> bool {
             FailureKind::Status(401 | 403 | 410)
             | FailureKind::NotExpected
             | FailureKind::WebDenied => true,
-            FailureKind::Malformed => malformed_looks_like_expired_page(&failure.message),
+            FailureKind::Malformed => {
+                matches!(
+                    failure.detail.as_deref(),
+                    Some(FailureDetail::ExpectedMediaGotPage)
+                ) || malformed_looks_like_expired_page(&failure.message)
+            }
             _ => false,
         },
         _ => false,
@@ -558,20 +603,108 @@ impl FailureKind {
         }
     }
 
-    /// 当历史失败记录缺少结构化详情且原文为空时的三语兜底说明。
+    /// 当历史失败记录缺少结构化详情时的三语兜底说明。
     pub(crate) fn fallback_text(self, lang: crate::Language) -> &'static str {
+        use crate::Language::{English, Hans, Hant};
         match (self, lang) {
-            (FailureKind::Network, crate::Language::Hans) => "网络连接失败或传输中断",
-            (FailureKind::Network, crate::Language::Hant) => "網路連線失敗或傳輸中斷",
-            (FailureKind::Network, crate::Language::English) => {
-                "Network connection failed or interrupted"
+            (FailureKind::Status(401 | 403), Hans) => "服务器拒绝了访问请求",
+            (FailureKind::Status(401 | 403), Hant) => "伺服器拒絕了存取請求",
+            (FailureKind::Status(401 | 403), English) => "The server rejected the request",
+            (FailureKind::Status(404 | 410), Hans) => "远端资源不存在或链接已失效",
+            (FailureKind::Status(404 | 410), Hant) => "遠端資源不存在或連結已失效",
+            (FailureKind::Status(404 | 410), English) => {
+                "The remote resource is no longer available"
             }
-            (FailureKind::Disk, crate::Language::Hans) => "本地磁盘读写出错",
-            (FailureKind::Disk, crate::Language::Hant) => "本機磁碟讀寫出錯",
-            (FailureKind::Disk, crate::Language::English) => "Local disk I/O error",
-            (_, crate::Language::Hans) => "下载失败",
-            (_, crate::Language::Hant) => "下載失敗",
-            (_, crate::Language::English) => "Download failed",
+            (FailureKind::Status(_), Hans) => "服务器返回异常状态码",
+            (FailureKind::Status(_), Hant) => "伺服器回傳異常狀態碼",
+            (FailureKind::Status(_), English) => "Unexpected HTTP response status",
+            (FailureKind::Network, Hans) => "网络连接失败或传输中断",
+            (FailureKind::Network, Hant) => "網路連線失敗或傳輸中斷",
+            (FailureKind::Network, English) => "Network connection failed or interrupted",
+            (FailureKind::Certificate, Hans) => "服务器 TLS 证书校验失败",
+            (FailureKind::Certificate, Hant) => "伺服器 TLS 憑證驗證失敗",
+            (FailureKind::Certificate, English) => "Server TLS certificate verification failed",
+            (FailureKind::Disk, Hans) => "本地磁盘读写出错",
+            (FailureKind::Disk, Hant) => "本機磁碟讀寫出錯",
+            (FailureKind::Disk, English) => "Local disk I/O error",
+            (FailureKind::OutputTaken, Hans) => "保存位置已有同名文件或文件夹",
+            (FailureKind::OutputTaken, Hant) => "儲存位置已有同名檔案或資料夾",
+            (FailureKind::OutputTaken, English) => "Output path is already occupied",
+            (FailureKind::SourceChanged, Hans) => "远端内容与已下载数据不一致",
+            (FailureKind::SourceChanged, Hant) => "遠端內容與已下載資料不一致",
+            (FailureKind::SourceChanged, English) => "Source no longer matches downloaded data",
+            (FailureKind::NotExpected, Hans) => "远端地址返回的文件已变更",
+            (FailureKind::NotExpected, Hant) => "遠端位址回傳的檔案已變更",
+            (FailureKind::NotExpected, English) => "Remote file changed from expected content",
+            (FailureKind::Malformed, Hans) => "返回的内容不是有效的媒体数据",
+            (FailureKind::Malformed, Hant) => "回傳的內容不是有效的媒體資料",
+            (FailureKind::Malformed, English) => "Response did not contain valid media data",
+            (FailureKind::Stalled, Hans) => "直播长时间没有新分片",
+            (FailureKind::Stalled, Hant) => "直播長時間沒有新分片",
+            (FailureKind::Stalled, English) => "Live stream stalled without new segments",
+            (FailureKind::NothingToWrite, Hans) => "尚未录到可写出的分片",
+            (FailureKind::NothingToWrite, Hant) => "尚未錄到可輸出的分片",
+            (FailureKind::NothingToWrite, English) => "No recorded segments available to save",
+            (FailureKind::Mp4Unsupported, Hans) => "当前编码无法写入 MP4 容器",
+            (FailureKind::Mp4Unsupported, Hant) => "目前編碼無法寫入 MP4 容器",
+            (FailureKind::Mp4Unsupported, English) => "Stream codecs are incompatible with MP4",
+            (FailureKind::Unsupported, Hans) => "不支持该来源或媒体特性",
+            (FailureKind::Unsupported, Hant) => "不支援該來源或媒體特性",
+            (FailureKind::Unsupported, English) => "Unsupported source or media feature",
+            (FailureKind::Unrecoverable, Hans) => "任务参数或状态不满足继续条件",
+            (FailureKind::Unrecoverable, Hant) => "任務參數或狀態不滿足繼續條件",
+            (FailureKind::Unrecoverable, English) => "Task cannot continue with current state",
+            (FailureKind::CloudLogin, Hans) => "云端网盘登录已过期",
+            (FailureKind::CloudLogin, Hant) => "雲端硬碟登入已過期",
+            (FailureKind::CloudLogin, English) => "Cloud storage session expired",
+            (FailureKind::CloudQuota, Hans) => "云端网盘额度已用尽",
+            (FailureKind::CloudQuota, Hant) => "雲端硬碟額度已用盡",
+            (FailureKind::CloudQuota, English) => "Cloud storage quota exhausted",
+            (FailureKind::CloudFailed, Hans) => "云端离线下载未完成",
+            (FailureKind::CloudFailed, Hant) => "雲端離線下載未完成",
+            (FailureKind::CloudFailed, English) => "Cloud offline download failed",
+            (FailureKind::CloudApi, Hans) => "无法识别云端服务响应",
+            (FailureKind::CloudApi, Hant) => "無法識別雲端服務回應",
+            (FailureKind::CloudApi, English) => "Unrecognized cloud service response",
+            (FailureKind::Integrity, Hans) => "文件完整性校验未通过",
+            (FailureKind::Integrity, Hant) => "檔案完整性驗證未通過",
+            (FailureKind::Integrity, English) => "File integrity verification failed",
+            (FailureKind::WebLogin, Hans) => "网站要求登录后访问",
+            (FailureKind::WebLogin, Hant) => "網站要求登入後存取",
+            (FailureKind::WebLogin, English) => "Sign-in is required to access this content",
+            (FailureKind::WebGeo, Hans) => "网站限制了当前访问地区",
+            (FailureKind::WebGeo, Hant) => "網站限制了目前存取地區",
+            (FailureKind::WebGeo, English) => "Content is restricted in your current region",
+            (FailureKind::WebExtract, Hans) => "无法从网页提取媒体信息",
+            (FailureKind::WebExtract, Hant) => "無法從網頁擷取媒體資訊",
+            (FailureKind::WebExtract, English) => "Could not extract media from the web page",
+            (FailureKind::WebGone, Hans) => "目标视频已不可用",
+            (FailureKind::WebGone, Hant) => "目標影片已不可用",
+            (FailureKind::WebGone, English) => "The video is no longer available",
+            (FailureKind::WebChanged, Hans) => "来源不再提供所选画质",
+            (FailureKind::WebChanged, Hant) => "來源不再提供所選畫質",
+            (FailureKind::WebChanged, English) => "Selected quality is no longer offered",
+            (FailureKind::WebDenied, Hans) => "网站拒绝了媒体下载地址",
+            (FailureKind::WebDenied, Hant) => "網站拒絕了媒體下載位址",
+            (FailureKind::WebDenied, English) => "The site rejected the media download URL",
+            (FailureKind::WebBlocked, Hans) => "网站风控拦截了当前请求",
+            (FailureKind::WebBlocked, Hant) => "網站風控攔截了目前請求",
+            (FailureKind::WebBlocked, English) => "The site blocked the request",
+            (FailureKind::WebCookies(_) | FailureKind::WebCookiesDenied, Hans) => {
+                "无法读取浏览器登录信息"
+            }
+            (FailureKind::WebCookies(_) | FailureKind::WebCookiesDenied, Hant) => {
+                "無法讀取瀏覽器登入資訊"
+            }
+            (FailureKind::WebCookies(_) | FailureKind::WebCookiesDenied, English) => {
+                "Could not read browser sign-in cookies"
+            }
+            (FailureKind::Plugin, Hans) => "所需插件未就绪或运行异常",
+            (FailureKind::Plugin, Hant) => "所需外掛未就緒或執行異常",
+            (FailureKind::Plugin, English) => "Required plugin is unavailable or failed",
+            (FailureKind::Other, Hans) => "下载失败",
+            (FailureKind::Other, Hant) => "下載失敗",
+            (FailureKind::Other, English) => "Download failed",
         }
     }
 
@@ -1025,5 +1158,41 @@ mod tests {
         let en_conn = direct_conn.text(crate::Language::English);
         assert!(en_conn.contains("proxy") && en_conn.contains("refused"));
         assert!(en_conn.is_ascii(), "英文连接说明不得混入中文：{en_conn}");
+
+        for kind in every() {
+            let legacy = Failure::new(kind, "历史遗留无结构化详情的中文错误");
+            assert!(!legacy.text(crate::Language::Hans).is_empty());
+            assert!(!legacy.text(crate::Language::Hant).is_empty());
+            let en_fallback = legacy.text(crate::Language::English);
+            assert!(!en_fallback.is_empty());
+            assert!(
+                en_fallback.is_ascii(),
+                "历史兜底英文不得含中文 ({kind:?}): {en_fallback}"
+            );
+        }
+
+        for plugin_err in [
+            PluginError::Replacing,
+            PluginError::TimedOut(15),
+            PluginError::Crashed("进程异常退出".to_owned()),
+            PluginError::Broken("缺少入口脚本".to_owned()),
+            PluginError::System("无法创建管道".to_owned()),
+            PluginError::Cancelled,
+            PluginError::Drm(String::new()),
+            PluginError::Connection {
+                fault: ConnectionFault::Proxy,
+                direct: false,
+                detail: "407 auth".to_owned(),
+            },
+        ] {
+            let f = Failure::of_plugin(&plugin_err);
+            assert!(!f.text(crate::Language::Hans).is_empty());
+            assert!(!f.text(crate::Language::Hant).is_empty());
+            let en_plugin = f.text(crate::Language::English);
+            assert!(
+                en_plugin.is_ascii(),
+                "插件错误英文不得混入中文: {en_plugin}"
+            );
+        }
     }
 }

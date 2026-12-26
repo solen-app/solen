@@ -101,6 +101,7 @@ pub enum Call {
     ToolboxCancel(ToolboxJobIdParam),
     ToolboxGet(ToolboxJobIdParam),
     ToolboxList,
+    ListAppendableSubtitles(Id),
     Info,
     Quit(Quit),
     DiskAccessGuide(DiskAccessGuide),
@@ -115,6 +116,7 @@ impl Call {
             "tasks.get" => Call::Get(read(params)?),
             "tasks.paste" => Call::Paste(read(params)?),
             "tasks.choose" => Call::Choose(read(params)?),
+            "tasks.listAppendableSubtitles" => Call::ListAppendableSubtitles(read(params)?),
             "tasks.appendSubtitles" => Call::AppendSubtitles(read(params)?),
             "tasks.act" => Call::Act(read(params)?),
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
@@ -623,6 +625,8 @@ pub struct Patch {
     pub aria2_enabled: Option<bool>,
     pub aria2_port: Option<std::num::NonZeroU16>,
     pub stream_player: Option<StreamPlayerMode>,
+    pub required_audio_languages: Option<Vec<String>>,
+    pub required_subtitle_languages: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1089,6 +1093,11 @@ pub struct WindowNavigate {
     pub places_category: bool,
     pub toolbox_open: Option<bool>,
     pub toolbox_path: Option<PathBuf>,
+    pub task_id: Option<i64>,
+    pub clip_open: Option<bool>,
+    pub clip_start: Option<String>,
+    pub clip_end: Option<String>,
+    pub append_subtitles_open: Option<bool>,
     pub width: Option<f32>,
     pub height: Option<f32>,
 }

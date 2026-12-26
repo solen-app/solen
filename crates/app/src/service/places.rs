@@ -733,6 +733,43 @@ impl Handle {
 }
 
 impl Shared {
+    /// 仅核对本地已启用插件的 DRM 拒绝规则与认领命中（返回值 `(hit_drm, hit_claim)`，不发起远程仓库索引网络请求）。
+    pub(super) async fn check_installed_drm_or_claim(
+        self: &Arc<Self>,
+        url: &hs_m3u8_core::Url,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> (bool, bool) {
+        if !matches!(url.scheme(), "http" | "https") {
+            return (false, false);
+        }
+        let claims = self.plugins.claims();
+        let scan = claims.inspect_candidates_sync(url);
+        if scan.host_drm_plugin.is_some() {
+            return (true, false);
+        }
+        let (host_matched, host_drm) = self
+            .evaluate_paste_candidates(url, &scan.host_matches, scan.host_drm_plugin, cancel)
+            .await;
+        if host_drm.is_some() {
+            return (true, false);
+        }
+        if !host_matched.is_empty() {
+            return (false, true);
+        }
+        let (any_matched, any_drm) = self
+            .evaluate_paste_candidates(
+                url,
+                &scan.any_host_matches,
+                scan.any_host_drm_plugin,
+                cancel,
+            )
+            .await;
+        if any_drm.is_some() {
+            return (true, false);
+        }
+        (false, !any_matched.is_empty())
+    }
+
     /// 核对指定 `url` 是否命中任何已启用插件或仓库索引的 DRM 拒绝规则（主机级 DRM 绝对优先，不被其他同域或 `any_host` 插件掩盖）。
     pub(super) async fn is_url_drm_refused(
         self: &Arc<Self>,
@@ -742,35 +779,15 @@ impl Shared {
         if !matches!(url.scheme(), "http" | "https") {
             return false;
         }
-        let claims = self.plugins.claims();
-        let scan = claims.inspect_candidates_sync(url);
-        if scan.host_drm_plugin.is_some() {
+        let (drm, claimed) = self.check_installed_drm_or_claim(url, cancel).await;
+        if drm {
             return true;
         }
-        let (host_matched, host_drm) = self
-            .evaluate_paste_candidates(url, &scan.host_matches, scan.host_drm_plugin, cancel)
-            .await;
-        if host_drm.is_some() {
-            return true;
-        }
-        if host_matched.is_empty() {
-            let (any_matched, any_drm) = self
-                .evaluate_paste_candidates(
-                    url,
-                    &scan.any_host_matches,
-                    scan.any_host_drm_plugin,
-                    cancel,
-                )
-                .await;
-            if any_drm.is_some() {
-                return true;
-            }
-            if any_matched.is_empty() && self.plugins.available() {
-                return matches!(
-                    self.suggest(url, cancel).await,
-                    super::plugins::Suggest::Drm
-                );
-            }
+        if !claimed && self.plugins.available() {
+            return matches!(
+                self.suggest(url, cancel).await,
+                super::plugins::Suggest::Drm
+            );
         }
         false
     }
@@ -1011,7 +1028,10 @@ impl Shared {
     }
 
     /// 解析某插件当前默认有效账号（仅取该插件自己的 `active` 默认账号，绝不跨插件读取）。
-    fn active_default_account_for(&self, plugin_id: &str) -> Result<Option<String>, Error> {
+    pub(super) fn active_default_account_for(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<String>, Error> {
         self.write(|tx| {
             let accounts = store::plugin_accounts(tx, plugin_id)?;
             Ok(accounts

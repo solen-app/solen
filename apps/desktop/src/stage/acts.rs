@@ -32,6 +32,10 @@ pub enum Act {
     LocateOutput,
     /// 已完成但文件不在原处时在底栏直接提供的「重新下载」主操作
     Redownload,
+    /// 点播裁切越界、直播误设裁切或分片计划变更时：重新探测并停在统一选轨舞台调整参数
+    ReconfigureClip {
+        adjust_clip: bool,
+    },
     /// 403 且生效代理非直连时：切换此任务为直连并立即重试
     RetryDirectProxy,
     /// 放不下的其余操作，点开后在按钮上方列出
@@ -239,10 +243,16 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         &row.task.status,
         Status::Failed(failure) if super::stopped::is_webview2_missing(failure)
     );
+    let clip_reconfigure = match &row.task.status {
+        Status::Failed(failure) if row.task.can_redownload() => {
+            super::stopped::clip_failure_guidance(failure).map(|(_, _, _, adjust)| adjust)
+        }
+        _ => None,
+    };
     if actions.is_empty() {
         let mut acts = vec![Act::Do(
             last,
-            if webview2_missing {
+            if webview2_missing || clip_reconfigure.is_some() {
                 Rank::Minor
             } else {
                 Rank::Primary
@@ -254,7 +264,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         if can_proxy {
             push_more(&mut acts, MoreItem::EditTaskProxy);
         }
-        if webview2_missing {
+        if let Some(adjust_clip) = clip_reconfigure {
+            acts.push(Act::ReconfigureClip { adjust_clip });
+        } else if webview2_missing {
             acts.push(Act::DownloadWebView2);
         }
         return acts;
@@ -313,7 +325,7 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     }
     acts.extend(second.map(|action| Act::Do(action, Rank::Secondary)));
     acts.extend(first.map(|action| {
-        let rank = if webview2_missing {
+        let rank = if webview2_missing || clip_reconfigure.is_some() {
             Rank::Secondary
         } else {
             match action {
@@ -324,7 +336,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         };
         Act::Do(action, rank)
     }));
-    if webview2_missing {
+    if let Some(adjust_clip) = clip_reconfigure {
+        acts.push(Act::ReconfigureClip { adjust_clip });
+    } else if webview2_missing {
         acts.push(Act::DownloadWebView2);
     }
     acts

@@ -190,6 +190,10 @@ impl RenderOnce for Button {
                     });
             }
         }
+        let detail_opacity = match self.kind {
+            Kind::Primary => 0.92,
+            _ => 0.78,
+        };
         button.style().refine(&self.style);
         button
             .child(div().min_w_0().truncate().child(self.label))
@@ -197,7 +201,7 @@ impl RenderOnce for Button {
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight::NORMAL)
-                    .opacity(0.78)
+                    .opacity(detail_opacity)
                     .child(detail)
             }))
     }

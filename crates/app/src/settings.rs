@@ -169,6 +169,10 @@ pub struct Settings {
     pub schedule: DownloadSchedule,
     /// 边下边播播放器偏好（内置播放器或外部播放器）
     pub stream_player: StreamPlayerMode,
+    /// 点播视频必选音轨语言标签（规范化 BCP 47，如 `zh`、`zh-Hans`、`zh-Hant`、`en`、`ja`）；源流缺失任一项时停在选轨页提示，不静默替换
+    pub required_audio_languages: Vec<String>,
+    /// 点播视频必选字幕语言标签（规范化 BCP 47）；源流缺失任一项时停在选轨页提示，不静默替换
+    pub required_subtitle_languages: Vec<String>,
 }
 
 impl Settings {
@@ -231,6 +235,8 @@ impl Default for Settings {
             browser: BrowserSettings::default(),
             schedule: DownloadSchedule::default(),
             stream_player: StreamPlayerMode::BuiltIn,
+            required_audio_languages: Vec::new(),
+            required_subtitle_languages: Vec::new(),
         }
     }
 }
@@ -368,6 +374,203 @@ pub fn parse_dht_bootstrap_node(entry: &str) -> Result<(String, u16), DhtBootstr
     Ok((host.to_ascii_lowercase(), port))
 }
 
+/// 常见语言主标签映射：(规范短码, ISO 639-2/T, ISO 639-2/B)
+const TRACK_LANG_ALIASES: &[(&str, &str, &str)] = &[
+    ("zh", "zho", "chi"),
+    ("en", "eng", "eng"),
+    ("ja", "jpn", "jpn"),
+    ("ko", "kor", "kor"),
+    ("fr", "fra", "fre"),
+    ("de", "deu", "ger"),
+    ("es", "spa", "spa"),
+    ("pt", "por", "por"),
+    ("ru", "rus", "rus"),
+    ("it", "ita", "ita"),
+    ("ar", "ara", "ara"),
+    ("hi", "hin", "hin"),
+    ("th", "tha", "tha"),
+    ("vi", "vie", "vie"),
+    ("id", "ind", "ind"),
+    ("ms", "msa", "may"),
+    ("nl", "nld", "dut"),
+    ("pl", "pol", "pol"),
+    ("tr", "tur", "tur"),
+    ("uk", "ukr", "ukr"),
+    ("sv", "swe", "swe"),
+    ("no", "nor", "nor"),
+    ("da", "dan", "dan"),
+    ("fi", "fin", "fin"),
+    ("cs", "ces", "cze"),
+    ("el", "ell", "gre"),
+    ("he", "heb", "heb"),
+    ("hu", "hun", "hun"),
+    ("ro", "ron", "rum"),
+    ("sk", "slk", "slo"),
+    ("bg", "bul", "bul"),
+    ("fa", "fas", "per"),
+    ("yue", "yue", "yue"),
+    ("cmn", "cmn", "cmn"),
+];
+
+fn canonical_primary_lang(subtag: &str) -> String {
+    let lower = subtag.to_ascii_lowercase();
+    for &(short, iso2t, iso2b) in TRACK_LANG_ALIASES {
+        if lower == short || lower == iso2t || lower == iso2b {
+            return short.to_owned();
+        }
+    }
+    lower
+}
+
+/// 规范化单个轨道必选语言标签（BCP 47 / ISO 639），如 `zho` → `zh`、`zh_CN` → `zh-Hans`、`zh-TW` → `zh-Hant`。
+pub fn normalize_track_language_tag(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("语言标签不能为空".to_owned());
+    }
+    if trimmed.len() > 32 {
+        return Err(format!("语言标签过长：{trimmed}"));
+    }
+    let lower_whole = trimmed.to_ascii_lowercase();
+    if lower_whole == "chs" {
+        return Ok("zh-Hans".to_owned());
+    }
+    if lower_whole == "cht" {
+        return Ok("zh-Hant".to_owned());
+    }
+    let parts: Vec<&str> = trimmed.split(['-', '_']).collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || p.len() > 8 || !p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(format!("无效的语言标签：{trimmed}"));
+    }
+    let first = parts[0].to_ascii_lowercase();
+    if first == "und"
+        || !(2..=3).contains(&first.len())
+        || !first.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return Err(format!("无效的主语言代码：{trimmed}"));
+    }
+    let primary = canonical_primary_lang(&first);
+    if parts.len() == 1 {
+        return Ok(primary);
+    }
+    let rest_lower: Vec<String> = parts[1..].iter().map(|s| s.to_ascii_lowercase()).collect();
+    if primary == "zh" {
+        if rest_lower
+            .iter()
+            .any(|s| matches!(s.as_str(), "hans" | "cn" | "sg" | "chs"))
+        {
+            return Ok("zh-Hans".to_owned());
+        }
+        if rest_lower
+            .iter()
+            .any(|s| matches!(s.as_str(), "hant" | "tw" | "hk" | "mo" | "cht"))
+        {
+            return Ok("zh-Hant".to_owned());
+        }
+    }
+    let mut formatted = primary;
+    for sub in &rest_lower {
+        formatted.push('-');
+        if sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let mut chars = sub.chars();
+            if let Some(c) = chars.next() {
+                formatted.push(c.to_ascii_uppercase());
+                formatted.push_str(chars.as_str());
+            }
+        } else if sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            formatted.push_str(&sub.to_ascii_uppercase());
+        } else {
+            formatted.push_str(sub);
+        }
+    }
+    Ok(formatted)
+}
+
+/// 校验、规范化并保序去重必选轨道语言标签列表（最多 16 项）。
+pub fn normalize_track_languages<S: AsRef<str>>(tags: &[S]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in tags {
+        let s = raw.as_ref().trim();
+        if s.is_empty() {
+            continue;
+        }
+        let normalized = normalize_track_language_tag(s)?;
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&normalized))
+        {
+            out.push(normalized);
+        }
+    }
+    if out.len() > 16 {
+        return Err("必选语言最多设置 16 项".to_owned());
+    }
+    Ok(out)
+}
+
+/// 从逗号、分号、空格或换行分隔的输入文本解析必选轨道语言标签列表。
+pub fn parse_track_languages_text(text: &str) -> Result<Vec<String>, String> {
+    let parts: Vec<&str> = text
+        .split(['\n', '\r', ',', '，', ';', '；', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    normalize_track_languages(&parts)
+}
+
+/// 判断候选轨道语言 `candidate` 是否满足必选语言 `required`：
+/// - `required` 仅含主语言（如 `zh`、`en`、`ja`）时匹配同主语言的任意变体（含 ISO 639-2 `zho`/`chi`/`eng`/`jpn` 及 `zh-Hans`/`zh-Hant`）；
+/// - `required` 含简繁或地区子标签（如 `zh-Hans` vs `zh-Hant`）时严格核对对应子标签家族，绝不拿简体充当繁体或静默跨语言替换。
+pub fn track_language_matches(required: &str, candidate: Option<&str>) -> bool {
+    let Some(cand_raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(req_norm) = normalize_track_language_tag(required) else {
+        return false;
+    };
+    let cand_parts: Vec<String> = cand_raw
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(cand_first) = cand_parts.first() else {
+        return false;
+    };
+    if cand_first == "und" {
+        return false;
+    }
+    let req_parts: Vec<String> = req_norm.split('-').map(str::to_ascii_lowercase).collect();
+    let req_primary = &req_parts[0];
+    let cand_primary = canonical_primary_lang(cand_first);
+    let primary_ok = cand_primary == *req_primary
+        || (req_primary == "zh" && req_parts.len() == 1 && cand_primary == "cmn");
+    if !primary_ok {
+        return false;
+    }
+    if req_parts.len() == 1 {
+        return true;
+    }
+    let cand_subs = &cand_parts[1..];
+    if req_norm.eq_ignore_ascii_case("zh-Hans") {
+        return cand_subs
+            .iter()
+            .any(|s| matches!(s.as_str(), "hans" | "cn" | "sg" | "chs"))
+            || cand_raw.eq_ignore_ascii_case("chs");
+    }
+    if req_norm.eq_ignore_ascii_case("zh-Hant") {
+        return cand_subs
+            .iter()
+            .any(|s| matches!(s.as_str(), "hant" | "tw" | "hk" | "mo" | "cht"))
+            || cand_raw.eq_ignore_ascii_case("cht");
+    }
+    req_parts[1..]
+        .iter()
+        .all(|wanted| cand_subs.iter().any(|found| found == wanted))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +636,28 @@ mod tests {
             Some(StreamPlayerMode::External)
         );
         assert_eq!(StreamPlayerMode::parse("unknown"), None);
+    }
+
+    #[test]
+    fn track_language_normalization_and_matching_distinguish_scripts_and_iso_codes() {
+        let parsed = parse_track_languages_text("zho, zh_TW, ENG, jpn, zh-cn, zh-Hant").unwrap();
+        assert_eq!(parsed, vec!["zh", "zh-Hant", "en", "ja", "zh-Hans"]);
+
+        assert!(track_language_matches("zh", Some("zho")));
+        assert!(track_language_matches("zh", Some("chi")));
+        assert!(track_language_matches("zh", Some("zh-Hans")));
+        assert!(track_language_matches("zh", Some("zh-TW")));
+        assert!(track_language_matches("en", Some("eng")));
+        assert!(track_language_matches("ja", Some("jpn")));
+
+        // 明确指定繁中时绝不匹配简中或未标简繁的泛 zh
+        assert!(track_language_matches("zh-Hant", Some("zh-TW")));
+        assert!(track_language_matches("zh-Hant", Some("zh-Hant-HK")));
+        assert!(!track_language_matches("zh-Hant", Some("zh-Hans")));
+        assert!(!track_language_matches("zh-Hant", Some("zh-CN")));
+        assert!(!track_language_matches("zh-Hant", Some("zh")));
+        assert!(!track_language_matches("ja", Some("en")));
+        assert!(!track_language_matches("en", Some("und")));
+        assert!(!track_language_matches("en", None));
     }
 }

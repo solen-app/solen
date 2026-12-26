@@ -4,11 +4,12 @@
 use std::path::PathBuf;
 
 use hs_m3u8_core::Probe;
-use hs_m3u8_core::hls::Preference;
+use hs_m3u8_core::hls::{Preference, Renditions};
 use solen_app::web::Container;
 use solen_app::{
-    Answer, FlvLiveContainer, LiveRecordOptions, LiveStartMode, Offer, OutputKind, Recognized,
-    StreamOption, SubtitleDelivery,
+    Answer, ClipRange, FlvLiveContainer, LiveRecordOptions, LiveStartMode, Offer, OutputKind,
+    Recognized, RequiredTracksCheck, Settings, StreamOption, SubtitleDelivery, SubtitleSupport,
+    resolve_required_hls_tracks, resolve_required_web_tracks,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,11 +28,17 @@ pub struct Picks {
     pub since: u64,
     /// HLS：选中的变体在 `MasterInfo::variants` 里的下标；网页视频：选中的画质在可选项里的下标；网页里找到的流：第几条
     pub tier: usize,
-    /// 选片时为独立音轨的下标，None 表示不合并。HLS：选中的音频在 `MasterInfo::audio` 里的下标；None 为来源的默认
-    pub audio: Option<usize>,
-    /// HLS：选中的字幕在 `MasterInfo::subtitles` 里的下标；None 为不下载字幕
-    pub subtitle: Option<usize>,
-    /// HLS：字幕输出方式（内封 / 外挂 `.srt` / 内封 + 外挂 `.srt`）
+    /// 选流（[`Offer::Streams`]）时配对合并的独立音轨下标；`None` 表示不合并独立音轨
+    pub paired_sound: Option<usize>,
+    /// HLS / DASH：选中的一条或多条音轨在 `MasterInfo::audio` 里的下标；为空时按默认音轨（或 `muxed_all_audio`）
+    pub audios: Vec<usize>,
+    /// HLS / DASH：当所选变体不含 `audio_group`（内嵌复用流）时，是否保留全部内嵌音轨（`Renditions::All`）
+    pub muxed_all_audio: bool,
+    /// HLS / DASH：是否展开同语言低码率备选音轨（`AudioInfo::alternate`）
+    pub show_alternate_audio: bool,
+    /// HLS / DASH：选中的一条或多条字幕在 `MasterInfo::subtitles` 里的下标；为空表示不下载字幕
+    pub subtitles: Vec<usize>,
+    /// HLS / DASH：字幕输出方式（内封 / 外挂 `.srt` / 内封 + 外挂 `.srt`）
     pub subtitle_delivery: SubtitleDelivery,
     pub output: OutputKind,
     /// HLS / DASH：仅提取原音轨（`.m4a` 或 `.mka`）；为真时 `output` 为 [`OutputKind::Mp4`] 或 [`OutputKind::Matroska`]
@@ -44,6 +51,12 @@ pub struct Picks {
     pub live_options: LiveRecordOptions,
     /// HTTP-FLV 直播输出容器（MP4 / MKV）
     pub flv_container: FlvLiveContainer,
+    /// 点播 HLS / DASH：是否展开/启用时间段裁切
+    pub clip_enabled: bool,
+    /// 点播裁切起始时刻输入（如 `00:00:03` 或 `00:00:03.200`，空串视为 `0`）
+    pub clip_start_text: String,
+    /// 点播裁切结束时刻输入（空串视为截取至结尾）
+    pub clip_end_text: String,
     /// 种子：与 `TorrentInfo::files` 一一对应，要下
     pub wanted: Vec<bool>,
     /// 种子：交给 PikPak 云离线（整个种子），而不是本机 BT
@@ -53,12 +66,22 @@ pub struct Picks {
     pub folder_source: FolderSource,
 }
 
-/// 用户在舞台上点的一下。
+/// 用户在舞台或统一选轨组件上点的一下。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pick {
     Tier(usize),
+    /// 勾选或取消勾选一条音轨（`MasterInfo::audio` 下标）
     Audio(usize),
-    Subtitle(Option<usize>),
+    /// 无 `audio_group` 的复用流切换默认首轨（`false`）与保留全部内嵌音轨（`true`）
+    MuxedAudioAll(bool),
+    /// 展开或收起同语言低码率备选音轨（`AudioInfo::alternate`）
+    ToggleAlternateAudio,
+    /// 清空全部字幕选择（「不下载字幕」）
+    ClearSubtitles,
+    /// 勾选或取消勾选一条字幕轨（`MasterInfo::subtitles` 下标）
+    ToggleSubtitle(usize),
+    /// 一键全选当前画质下全部受支持的字幕轨
+    SelectAllSubtitles,
     SubtitleDelivery(SubtitleDelivery),
     Sound(Option<usize>),
     Output(OutputKind),
@@ -69,6 +92,13 @@ pub enum Pick {
     LiveMaxDuration(Option<u64>),
     LiveCurrentWindow(u64),
     FlvContainer(FlvLiveContainer),
+    /// 展开或关闭点播片段截取
+    ToggleClip,
+    /// 更新点播片段截取的起止时间输入
+    ClipTimes {
+        start: String,
+        end: String,
+    },
     /// 勾上或去掉种子里第几个文件（在 `TorrentInfo::files` 里的位置）
     File(usize),
     /// 全选（true）或全不选
@@ -83,9 +113,19 @@ pub enum Pick {
 }
 
 impl Picks {
-    /// 可选项 `offer` 的默认选择，存到 `folder`：HLS 为探测时按来源的偏好选中的那一档（最高画质）与来源默认的音频，
-    /// 网页视频为排在第一的画质，流为第一条探测成功的，种子为全部文件。
+    /// 可选项 `offer` 的默认选择，存到 `folder`。
+    #[cfg(test)]
     pub fn new(offer: &Offer, since: u64, folder: PathBuf) -> Picks {
+        Self::new_with_settings(offer, since, folder, None)
+    }
+
+    /// 结合全局设置（如预设必选音轨/字幕语言）初始化默认选择；若预设必选语言缺失，绝不静默拿不匹配语言顶替。
+    pub fn new_with_settings(
+        offer: &Offer,
+        since: u64,
+        folder: PathBuf,
+        settings: Option<&Settings>,
+    ) -> Picks {
         let tier = match offer {
             Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) => probe
                 .master
@@ -111,14 +151,50 @@ impl Picks {
             }
             _ => Vec::new(),
         };
+
+        let mut audios = Vec::new();
+        let mut subtitles = Vec::new();
+        let mut show_alternate_audio = false;
+
+        if let Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) = offer {
+            let (req_aud, req_sub) = settings
+                .filter(|_| !probe.live)
+                .map(|s| {
+                    (
+                        s.required_audio_languages.as_slice(),
+                        s.required_subtitle_languages.as_slice(),
+                    )
+                })
+                .unwrap_or((&[], &[]));
+
+            if !req_aud.is_empty() || !req_sub.is_empty() {
+                let checked = resolve_required_hls_tracks(probe, Some(tier), req_aud, req_sub);
+                audios = checked.matched_audio_indices;
+                subtitles = checked.matched_subtitle_indices;
+                if let Some(master) = &probe.master
+                    && audios
+                        .iter()
+                        .any(|&idx| master.audio.get(idx).is_some_and(|a| a.alternate))
+                {
+                    show_alternate_audio = true;
+                }
+            }
+            if audios.is_empty() && req_aud.is_empty() {
+                audios = default_variant_audios(probe, tier);
+            }
+        }
+
         Picks {
             since,
             tier,
-            audio: match offer {
+            paired_sound: match offer {
                 Offer::Streams(s) => s.get(tier).and_then(|v| v.paired_audio),
                 _ => None,
             },
-            subtitle: None,
+            audios,
+            muxed_all_audio: false,
+            show_alternate_audio,
+            subtitles,
             subtitle_delivery: SubtitleDelivery::default(),
             output: OutputKind::Mp4,
             audio_only: false,
@@ -129,11 +205,126 @@ impl Picks {
             },
             live_options: LiveRecordOptions::default(),
             flv_container: FlvLiveContainer::Mp4,
+            clip_enabled: false,
+            clip_start_text: String::new(),
+            clip_end_text: String::new(),
             wanted,
             cloud: false,
             folder,
             folder_source: FolderSource::Default,
         }
+    }
+
+    /// 检查当前选择下是否存在预设必选音轨或字幕语言在源流中缺失。
+    pub fn missing_required_languages(
+        &self,
+        offer: &Offer,
+        settings: Option<&Settings>,
+    ) -> Option<RequiredTracksCheck> {
+        let settings = settings?;
+        if settings.required_audio_languages.is_empty()
+            && settings.required_subtitle_languages.is_empty()
+        {
+            return None;
+        }
+        let check = match offer {
+            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) if !probe.live => {
+                resolve_required_hls_tracks(
+                    probe,
+                    Some(self.tier),
+                    &settings.required_audio_languages,
+                    &settings.required_subtitle_languages,
+                )
+            }
+            Offer::WebQuality(resolved) => resolve_required_web_tracks(
+                resolved,
+                self.tier,
+                &settings.required_audio_languages,
+                &settings.required_subtitle_languages,
+            ),
+            _ => return None,
+        };
+        check.has_missing().then_some(check)
+    }
+
+    /// 校验点播时间段裁切输入，返回解析后的 `Option<ClipRange>` 或面向用户的三语即时错误提示。
+    pub fn clip_validation(&self, offer: &Offer) -> Result<Option<ClipRange>, String> {
+        if !self.clip_enabled {
+            return Ok(None);
+        }
+        let probe = match offer {
+            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) => probe.as_ref(),
+            _ => return Ok(None),
+        };
+        if probe.live {
+            return Err(tr!(
+                "直播流不支持按时间段裁切",
+                "直播串流不支援按時間段裁切",
+                "Live streams do not support time-range clipping"
+            )
+            .to_owned());
+        }
+        let start_trimmed = self.clip_start_text.trim();
+        let end_trimmed = self.clip_end_text.trim();
+        if start_trimmed.is_empty() && end_trimmed.is_empty() {
+            return Ok(None);
+        }
+        let start_ms = if start_trimmed.is_empty() {
+            0
+        } else {
+            let us = solen_app::toolbox::parse_user_timestamp_us(start_trimmed).map_err(|_| {
+                tr!(
+                    "起始时间格式无效（示例：00:00:03 或 00:01:20.500）",
+                    "起始時間格式無效（範例：00:00:03 或 00:01:20.500）",
+                    "Invalid start timestamp (e.g. 00:00:03 or 00:01:20.500)"
+                )
+                .to_owned()
+            })?;
+            u64::try_from(us / 1000).unwrap_or(0)
+        };
+        let end_ms = if end_trimmed.is_empty() {
+            None
+        } else {
+            let us = solen_app::toolbox::parse_user_timestamp_us(end_trimmed).map_err(|_| {
+                tr!(
+                    "结束时间格式无效（示例：00:00:07 或 00:02:00.000）",
+                    "結束時間格式無效（範例：00:00:07 或 00:02:00.000）",
+                    "Invalid end timestamp (e.g. 00:00:07 or 00:02:00.000)"
+                )
+                .to_owned()
+            })?;
+            Some(u64::try_from(us / 1000).unwrap_or(0))
+        };
+        if let Some(end) = end_ms
+            && end <= start_ms
+        {
+            return Err(tr!(
+                "结束时间必须晚于起始时间",
+                "結束時間必須晚於起始時間",
+                "End time must be later than start time"
+            )
+            .to_owned());
+        }
+        let duration = crate::format::probe_duration(probe);
+        let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(0);
+        if duration_ms > 0 && start_ms >= duration_ms {
+            let total_text = crate::format::clock_ms(duration_ms);
+            return Err(tr_format!(
+                "起始时间超出视频总时长（{total_text}）",
+                "起始時間超出影片總時長（{total_text}）",
+                "Start time exceeds total duration ({total_text})"
+            ));
+        }
+        ClipRange::from_millis(start_ms, end_ms)
+            .map(Some)
+            .map_err(|_| {
+                tr!(
+                    "结束时间必须晚于起始时间",
+                    "結束時間必須晚於起始時間",
+                    "End time must be later than start time"
+                )
+                .to_owned()
+            })
     }
 
     /// 照 `pick` 改；对 `offer` 不适用的（下标越界、可选项里没有音轨）不改。
@@ -143,25 +334,30 @@ impl Picks {
                 if let Offer::Streams(streams) = offer
                     && self.tier != tier
                 {
-                    self.audio = streams[tier].paired_audio;
+                    self.paired_sound = streams[tier].paired_audio;
                 }
                 self.tier = tier;
-                // 换了变体、音频组或字幕组跟着换了时回到默认
+                // 换了变体、音频组或字幕组跟着换了时同步归属
                 if let Offer::Quality(probe) = offer
                     && let Some(master) = &probe.master
                 {
-                    if let Some(audio) = self.audio
-                        && Some(&master.audio[audio].group)
-                            != master.variants[tier].audio_group.as_ref()
-                    {
-                        self.audio = None;
+                    let target_audio_group = master.variants[tier].audio_group.as_ref();
+                    self.audios.retain(|&idx| {
+                        master
+                            .audio
+                            .get(idx)
+                            .is_some_and(|a| Some(&a.group) == target_audio_group)
+                    });
+                    if self.audios.is_empty() && target_audio_group.is_some() {
+                        self.audios = default_variant_audios(probe, tier);
                     }
-                    if let Some(sub) = self.subtitle
-                        && Some(&master.subtitles[sub].group)
-                            != master.variants[tier].subtitle_group.as_ref()
-                    {
-                        self.subtitle = None;
-                    }
+                    let target_sub_group = master.variants[tier].subtitle_group.as_ref();
+                    self.subtitles.retain(|&idx| {
+                        master
+                            .subtitles
+                            .get(idx)
+                            .is_some_and(|s| Some(&s.group) == target_sub_group)
+                    });
                 }
                 if matches!(offer, Offer::WebQuality(_)) {
                     self.web_container = None;
@@ -178,30 +374,78 @@ impl Picks {
                             .is_some_and(|t| t.audio_only())
                     })
                 {
-                    self.audio = audio;
+                    self.paired_sound = audio;
                 }
             }
             Pick::Audio(audio) => {
-                if let Offer::Quality(probe) = offer
+                if let Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) = offer
                     && let Some(master) = &probe.master
-                    && audio < master.audio.len()
+                    && let Some(info) = master.audio.get(audio)
                 {
-                    self.audio = Some(audio);
+                    let selected_variant = master
+                        .variants
+                        .get(self.tier)
+                        .unwrap_or(&master.selected.variant);
+                    if selected_variant.audio_group.as_ref() == Some(&info.group) {
+                        if let Some(pos) = self.audios.iter().position(|&x| x == audio) {
+                            // 至少保留 1 条选中音轨，防止误点把视频静默变无声
+                            if self.audios.len() > 1 {
+                                self.audios.remove(pos);
+                            }
+                        } else {
+                            self.audios.push(audio);
+                            self.audios.sort_unstable();
+                        }
+                    }
                 }
             }
-            Pick::Subtitle(sub) => {
-                if let Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) = offer {
-                    match sub {
-                        None => self.subtitle = None,
-                        Some(index) => {
-                            if let Some(master) = &probe.master
-                                && master.subtitles.get(index).is_some_and(|s| {
-                                    matches!(s.support, solen_app::SubtitleSupport::Supported)
-                                })
-                            {
-                                self.subtitle = Some(index);
-                            }
+            Pick::MuxedAudioAll(all) => {
+                self.muxed_all_audio = all;
+            }
+            Pick::ToggleAlternateAudio => {
+                self.show_alternate_audio = !self.show_alternate_audio;
+            }
+            Pick::ClearSubtitles => {
+                self.subtitles.clear();
+            }
+            Pick::ToggleSubtitle(index) => {
+                if let Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) = offer
+                    && let Some(master) = &probe.master
+                    && let Some(sub_info) = master.subtitles.get(index)
+                {
+                    let selected_variant = master
+                        .variants
+                        .get(self.tier)
+                        .unwrap_or(&master.selected.variant);
+                    if selected_variant.subtitle_group.as_ref() == Some(&sub_info.group)
+                        && matches!(sub_info.support, SubtitleSupport::Supported)
+                    {
+                        if let Some(pos) = self.subtitles.iter().position(|&x| x == index) {
+                            self.subtitles.remove(pos);
+                        } else {
+                            self.subtitles.push(index);
+                            self.subtitles.sort_unstable();
                         }
+                    }
+                }
+            }
+            Pick::SelectAllSubtitles => {
+                if let Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) = offer
+                    && let Some(master) = &probe.master
+                {
+                    let selected_variant = master
+                        .variants
+                        .get(self.tier)
+                        .unwrap_or(&master.selected.variant);
+                    if let Some(group) = selected_variant.subtitle_group.as_ref() {
+                        self.subtitles = master
+                            .subtitles
+                            .iter()
+                            .filter(|s| {
+                                &s.group == group && matches!(s.support, SubtitleSupport::Supported)
+                            })
+                            .map(|s| s.index)
+                            .collect();
                     }
                 }
             }
@@ -229,6 +473,13 @@ impl Picks {
             }
             Pick::WebContainer(container) => {
                 self.web_container = Some(container);
+            }
+            Pick::ToggleClip => {
+                self.clip_enabled = !self.clip_enabled;
+            }
+            Pick::ClipTimes { start, end } => {
+                self.clip_start_text = start;
+                self.clip_end_text = end;
             }
             Pick::File(at) => {
                 if let Some(wanted) = self.wanted.get_mut(at) {
@@ -282,28 +533,30 @@ impl Picks {
             .is_some_and(|stream| stream.probed.is_ok())
     }
 
-    /// 交给服务的回答；还不能开始时为原因（一个文件也没选、选的流没探测成）。交给 PikPak 云离线不经回答（见
-    /// [`Picks::cloud`]），等用户在网页上的没有回答：调用方不对这两种调用。
-    pub fn answer(&self, offer: &Offer) -> Result<Answer, &'static str> {
+    /// 交给服务的回答（含动态三语校验消息，如截取时间段越界）。
+    pub fn answer_checked(&self, offer: &Offer) -> Result<Answer, String> {
         let folder = self.folder.clone();
         Ok(match offer {
-            Offer::Quality(probe) => Answer::Hls {
-                preference: self.preference(probe)?,
-                output: self.output,
-                subtitles: if self.output == OutputKind::Hls {
-                    SubtitleDelivery::Embed
-                } else {
-                    self.subtitle_delivery
-                },
-                audio_only: self.audio_only,
-                clip: None,
-                live_options: if probe.live {
-                    self.live_options
-                } else {
-                    LiveRecordOptions::default()
-                },
-                folder,
-            },
+            Offer::Quality(probe) => {
+                let clip = self.clip_validation(offer)?;
+                Answer::Hls {
+                    preference: self.preference(probe).map_err(str::to_owned)?,
+                    output: self.output,
+                    subtitles: if self.output == OutputKind::Hls {
+                        SubtitleDelivery::Embed
+                    } else {
+                        self.subtitle_delivery
+                    },
+                    audio_only: self.audio_only,
+                    clip,
+                    live_options: if probe.live {
+                        self.live_options
+                    } else {
+                        LiveRecordOptions::default()
+                    },
+                    folder,
+                }
+            }
             Offer::WebQuality(_) => Answer::Web {
                 choice: self.tier,
                 container: self.web_container,
@@ -322,7 +575,8 @@ impl Picks {
                         "至少选择一个文件",
                         "至少選擇一個檔案",
                         "Select at least one file"
-                    ));
+                    )
+                    .to_owned());
                 }
                 Answer::Files { wanted, folder }
             }
@@ -331,23 +585,26 @@ impl Picks {
                 container: self.web_container.unwrap_or(Container::Mp4),
                 folder,
             },
-            Offer::Confirm(Recognized::Hls(probe)) => Answer::Hls {
-                preference: self.preference(probe)?,
-                output: self.output,
-                subtitles: if self.output == OutputKind::Hls {
-                    SubtitleDelivery::Embed
-                } else {
-                    self.subtitle_delivery
-                },
-                audio_only: self.audio_only,
-                clip: None,
-                live_options: if probe.live {
-                    self.live_options
-                } else {
-                    LiveRecordOptions::default()
-                },
-                folder,
-            },
+            Offer::Confirm(Recognized::Hls(probe)) => {
+                let clip = self.clip_validation(offer)?;
+                Answer::Hls {
+                    preference: self.preference(probe).map_err(str::to_owned)?,
+                    output: self.output,
+                    subtitles: if self.output == OutputKind::Hls {
+                        SubtitleDelivery::Embed
+                    } else {
+                        self.subtitle_delivery
+                    },
+                    audio_only: self.audio_only,
+                    clip,
+                    live_options: if probe.live {
+                        self.live_options
+                    } else {
+                        LiveRecordOptions::default()
+                    },
+                    folder,
+                }
+            }
             Offer::Confirm(Recognized::FlvLive(_)) => Answer::FlvLive {
                 container: self.flv_container,
                 max_duration_secs: self.live_options.max_duration_secs,
@@ -355,7 +612,7 @@ impl Picks {
             },
             Offer::Streams(streams) if self.stream_usable_in(streams) => Answer::Tracks {
                 index: self.tier,
-                audio: self.audio,
+                audio: self.paired_sound,
                 folder: None,
                 name: None,
             },
@@ -364,7 +621,8 @@ impl Picks {
                     "这条视频流无法使用",
                     "這條影音串流無法使用",
                     "This stream is unavailable"
-                ));
+                )
+                .to_owned());
             }
             Offer::Components(_) => Answer::Install,
             Offer::Duplicate(_)
@@ -378,14 +636,70 @@ impl Picks {
         })
     }
 
-    /// HLS 的选轨：有主播放列表时按身份选中的变体、音频与可选字幕，否则来源本身。
+    /// 兼容静态借用的回答入口（内部转发至 [`Self::answer_checked`]）。
+    pub fn answer(&self, offer: &Offer) -> Result<Answer, String> {
+        self.answer_checked(offer)
+    }
+
+    /// HLS / DASH 的多音轨、多字幕选轨偏好。
     fn preference(&self, probe: &Probe) -> Result<Preference, &'static str> {
-        solen_app::track_preference_with_subtitle(
-            probe,
-            probe.master.as_ref().map(|_| self.tier),
-            self.audio,
-            self.subtitle,
-        )
+        let variant = probe.master.as_ref().map(|_| self.tier);
+        let audios = (!self.audios.is_empty()).then_some(self.audios.as_slice());
+        let subs = (!self.subtitles.is_empty()).then_some(self.subtitles.as_slice());
+        let mut pref = solen_app::track_preference_multi(probe, variant, audios, subs)?;
+        if self.audios.is_empty() && self.muxed_all_audio {
+            let no_audio_group = probe.master.as_ref().is_none_or(|m| {
+                m.variants
+                    .get(self.tier)
+                    .unwrap_or(&m.selected.variant)
+                    .audio_group
+                    .is_none()
+            });
+            if no_audio_group {
+                pref.audio = Renditions::All;
+            }
+        }
+        Ok(pref)
+    }
+}
+
+fn default_variant_audios(probe: &Probe, tier: usize) -> Vec<usize> {
+    let Some(master) = &probe.master else {
+        return Vec::new();
+    };
+    let Some(variant) = master.variants.get(tier) else {
+        return Vec::new();
+    };
+    let Some(group) = variant.audio_group.as_ref() else {
+        return Vec::new();
+    };
+    if variant.index == master.selected.variant.index {
+        let from_selected: Vec<usize> = master
+            .selected
+            .audio
+            .iter()
+            .filter(|a| &a.group == group)
+            .map(|a| a.index)
+            .collect();
+        if !from_selected.is_empty() {
+            return from_selected;
+        }
+    }
+    if let Some(def) = master
+        .audio
+        .iter()
+        .find(|a| &a.group == group && !a.alternate && a.default)
+        .or_else(|| {
+            master
+                .audio
+                .iter()
+                .find(|a| &a.group == group && !a.alternate)
+        })
+        .or_else(|| master.audio.iter().find(|a| &a.group == group))
+    {
+        vec![def.index]
+    } else {
+        Vec::new()
     }
 }
 
