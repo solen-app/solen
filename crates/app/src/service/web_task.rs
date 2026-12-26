@@ -110,6 +110,7 @@ pub(super) enum Outcome {
 }
 
 /// 一次运行停下的原因。
+#[derive(Debug)]
 enum Stop {
     Paused,
     Failed(Failure),
@@ -3348,5 +3349,138 @@ mod tests {
         )));
         // 取消不应回退插件
         assert!(!dash_should_fallback_to_plugin(&CoreError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn subtitle_helpers_cover_matching_scoped_cookies_caching_and_sidecar_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        // 1. match_web_subtitle 优先精确匹配 (language, auto, name)，再回退
+        let tracks = vec![
+            SubtitleTrack {
+                language: "en".to_owned(),
+                name: Some("English".to_owned()),
+                auto: false,
+                ext: "srt".to_owned(),
+                url: "https://subs.example/en.srt".to_owned(),
+                headers: Vec::new(),
+                cookie: None,
+            },
+            SubtitleTrack {
+                language: "en".to_owned(),
+                name: Some("English - CC".to_owned()),
+                auto: false,
+                ext: "vtt".to_owned(),
+                url: "https://subs.example/en-cc.vtt".to_owned(),
+                headers: Vec::new(),
+                cookie: None,
+            },
+        ];
+        let cc = WebSubtitleSpec {
+            language: "EN".to_owned(),
+            name: Some("English - CC".to_owned()),
+            auto: false,
+        };
+        assert_eq!(
+            match_web_subtitle(&tracks, &cc).unwrap().url,
+            "https://subs.example/en-cc.vtt"
+        );
+        let fallback_auto = WebSubtitleSpec {
+            language: "en".to_owned(),
+            name: None,
+            auto: true,
+        };
+        assert_eq!(
+            match_web_subtitle(&tracks, &fallback_auto).unwrap().url,
+            "https://subs.example/en.srt"
+        );
+
+        // 2. ScopedSubtitleCookies 严守同源与防降级
+        let scoped = ScopedSubtitleCookies {
+            host: "subs.example".to_owned(),
+            secure: true,
+            header: "tok=1".to_owned(),
+        };
+        assert!(
+            scoped
+                .cookies(&Url::parse("https://SUBS.EXAMPLE/a.srt").unwrap())
+                .is_some()
+        );
+        assert!(
+            scoped
+                .cookies(&Url::parse("http://subs.example/a.srt").unwrap())
+                .is_none()
+        );
+        assert!(
+            scoped
+                .cookies(&Url::parse("https://evil.example/a.srt").unwrap())
+                .is_none()
+        );
+
+        // 3. safe_subtitle_lang_suffix 防路径穿越
+        assert_eq!(safe_subtitle_lang_suffix("../../etc/passwd"), "etcpasswd");
+        assert_eq!(safe_subtitle_lang_suffix("!!!"), "sub");
+        assert_eq!(safe_subtitle_lang_suffix("zh-Hant"), "zh-Hant");
+
+        // 4. find_cached_web_subtitle 复用有效缓存并清理损坏文件
+        let bad_sub = work.join("sub-0.srt");
+        std::fs::write(&bad_sub, b"not a valid subtitle").unwrap();
+        assert!(
+            find_cached_web_subtitle(&work, 0, &cc)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!bad_sub.exists());
+
+        let valid_vtt = work.join("sub-0.vtt");
+        std::fs::write(
+            &valid_vtt,
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello\n\n",
+        )
+        .unwrap();
+        let cached = find_cached_web_subtitle(&work, 0, &cc)
+            .await
+            .unwrap()
+            .expect("应命中有效缓存");
+        assert_eq!(cached.cues, 1);
+
+        // 5. write_web_sidecar_srts：首次写出、非恢复遇重名编号、断点恢复内容一致复用
+        let video_out = dir.path().join("demo.mp4");
+        std::fs::write(&video_out, b"mp4").unwrap();
+        let first = write_web_sidecar_srts(
+            TaskId(1),
+            std::slice::from_ref(&cached),
+            &video_out,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, vec![dir.path().join("demo.EN.srt")]);
+
+        let recovered = write_web_sidecar_srts(
+            TaskId(1),
+            std::slice::from_ref(&cached),
+            &video_out,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered, first, "断点恢复应复用已有同内容外挂字幕");
+
+        let numbered = write_web_sidecar_srts(
+            TaskId(2),
+            std::slice::from_ref(&cached),
+            &video_out,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(numbered, vec![dir.path().join("demo.EN.2.srt")]);
     }
 }

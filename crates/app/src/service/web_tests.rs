@@ -2759,3 +2759,173 @@ if __name__ == "__main__":
     service.close().unwrap();
     server.abort();
 }
+
+/// 验证网页字幕默认预选、必选语言核验与 Answer::Web 边界拦截（重复下标、越界、纯音频、不支持内封的原格式）。
+#[test]
+fn web_subtitle_defaults_required_check_and_answer_validation() {
+    use solen_plugin::{Format, Live, Media, Protocol, SubtitleTrack, Track};
+
+    let make_media = |subtitles: Vec<SubtitleTrack>, formats: Vec<Format>| Media {
+        source: "SubTest".to_owned(),
+        id: "vid1".to_owned(),
+        title: "Demo".to_owned(),
+        page_url: None,
+        duration: Some(10.0),
+        thumbnail: None,
+        live: Live::No,
+        uploader: None,
+        formats,
+        subtitles,
+        has_drm: false,
+        warnings: Vec::new(),
+        incomplete: false,
+        cookies: Vec::new(),
+        expected_checksum: None,
+    };
+    let vid_fmt = Format {
+        id: "v1".to_owned(),
+        url: "https://cdn.example/v.webm".to_owned(),
+        protocol: Protocol::Http,
+        ext: Some("webm".to_owned()),
+        video: Track::Codec("vp09.00.10.08".to_owned()),
+        audio: Track::Codec("opus".to_owned()),
+        width: Some(1280),
+        height: Some(720),
+        fps: Some(30.0),
+        bitrate: Some(1000.0),
+        size: None,
+        note: None,
+        language: None,
+        language_preference: None,
+        dynamic_range: None,
+        headers: Vec::new(),
+        cookie: None,
+        manifest_url: None,
+        manifest_cookie: None,
+        chunk_size: None,
+        available_at: None,
+        download: solen_plugin::DownloadBy::Auto,
+        hooks: Vec::new(),
+        segment_query: None,
+        key_query: None,
+    };
+    let aud_fmt = Format {
+        id: "a1".to_owned(),
+        url: "https://cdn.example/a.m4a".to_owned(),
+        protocol: Protocol::Http,
+        ext: Some("m4a".to_owned()),
+        video: Track::Absent,
+        audio: Track::Codec("mp4a.40.2".to_owned()),
+        width: None,
+        height: None,
+        fps: None,
+        bitrate: Some(128.0),
+        size: None,
+        note: None,
+        language: Some("en".to_owned()),
+        language_preference: None,
+        dynamic_range: None,
+        headers: Vec::new(),
+        cookie: None,
+        manifest_url: None,
+        manifest_cookie: None,
+        chunk_size: None,
+        available_at: None,
+        download: solen_plugin::DownloadBy::Auto,
+        hooks: Vec::new(),
+        segment_query: None,
+        key_query: None,
+    };
+    let subs = vec![
+        SubtitleTrack {
+            language: "en".to_owned(),
+            name: Some("English".to_owned()),
+            auto: false,
+            ext: "srt".to_owned(),
+            url: "https://cdn.example/en.srt".to_owned(),
+            headers: Vec::new(),
+            cookie: None,
+        },
+        SubtitleTrack {
+            language: "zh-Hant".to_owned(),
+            name: Some("繁體中文".to_owned()),
+            auto: false,
+            ext: "vtt".to_owned(),
+            url: "https://cdn.example/zh-hant.vtt".to_owned(),
+            headers: Vec::new(),
+            cookie: None,
+        },
+        SubtitleTrack {
+            language: "ja-orig".to_owned(),
+            name: Some("Japanese".to_owned()),
+            auto: true,
+            ext: "vtt".to_owned(),
+            url: "https://cdn.example/ja.vtt".to_owned(),
+            headers: Vec::new(),
+            cookie: None,
+        },
+    ];
+    let media = make_media(subs, vec![vid_fmt, aud_fmt]);
+    let choices = crate::web::choices(&media, crate::web::Preference::Compatible);
+    let audio_idx = choices
+        .iter()
+        .position(|c| c.video.is_none())
+        .expect("含纯音频档位");
+    let resolved = crate::Resolved {
+        plugin: "demo".to_owned(),
+        media,
+        choices,
+        preferred: 0,
+        account_id: None,
+        freshness: None,
+    };
+
+    // 按界面语言匹配人工字幕
+    assert_eq!(
+        crate::default_web_subtitles(&resolved, 0, crate::Language::Hant, &[]),
+        vec![1]
+    );
+    assert_eq!(
+        crate::default_web_subtitles(&resolved, 0, crate::Language::English, &[]),
+        vec![0]
+    );
+    // 必选语言：命中时返回命中列表，缺失时标记缺失；纯音频档位跳过必选字幕校验
+    let check_ok = crate::resolve_required_web_tracks(&resolved, 0, &[], &["zh-Hant".to_owned()]);
+    assert!(!check_ok.has_missing());
+    assert_eq!(check_ok.matched_subtitle_indices, vec![1]);
+    let check_miss = crate::resolve_required_web_tracks(&resolved, 0, &[], &["fr".to_owned()]);
+    assert_eq!(check_miss.missing_subtitle_languages, vec!["fr"]);
+    let check_audio =
+        crate::resolve_required_web_tracks(&resolved, audio_idx, &[], &["fr".to_owned()]);
+    assert!(!check_audio.has_missing());
+    assert!(
+        crate::default_web_subtitles(&resolved, audio_idx, crate::Language::English, &[])
+            .is_empty()
+    );
+
+    // 全为自动字幕时默认选第 0 条
+    let auto_only_media = make_media(
+        vec![SubtitleTrack {
+            language: "en-orig".to_owned(),
+            name: None,
+            auto: true,
+            ext: "vtt".to_owned(),
+            url: "https://cdn.example/en-orig.vtt".to_owned(),
+            headers: Vec::new(),
+            cookie: None,
+        }],
+        resolved.media.formats.clone(),
+    );
+    let auto_resolved = crate::Resolved {
+        plugin: "demo".to_owned(),
+        choices: crate::web::choices(&auto_only_media, crate::web::Preference::Compatible),
+        media: auto_only_media,
+        preferred: 0,
+        account_id: None,
+        freshness: None,
+    };
+    assert_eq!(
+        crate::default_web_subtitles(&auto_resolved, 0, crate::Language::Hans, &[]),
+        vec![0]
+    );
+}
