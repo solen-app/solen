@@ -7520,7 +7520,7 @@ dependencies = [
 
 [[package]]
 name = "solen"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "dirs 7.0.0",
  "embed-resource",
@@ -7550,7 +7550,7 @@ dependencies = [
 
 [[package]]
 name = "solen-app"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7593,7 +7593,7 @@ dependencies = [
 
 [[package]]
 name = "solen-cloud"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "axum",
  "getrandom 0.4.3",
@@ -7609,7 +7609,7 @@ dependencies = [
 
 [[package]]
 name = "solen-control"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7629,7 +7629,7 @@ dependencies = [
 
 [[package]]
 name = "solen-fuzz"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "hs-m3u8-core",
  "libfuzzer-sys",
@@ -7640,7 +7640,7 @@ dependencies = [
 
 [[package]]
 name = "solen-instance"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "dirs 7.0.0",
  "getrandom 0.4.3",
@@ -7655,7 +7655,7 @@ dependencies = [
 
 [[package]]
 name = "solen-macos"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -7667,7 +7667,7 @@ dependencies = [
 
 [[package]]
 name = "solen-plugin"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7689,7 +7689,7 @@ dependencies = [
 
 [[package]]
 name = "solen-relay"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "percent-encoding",
@@ -7703,7 +7703,7 @@ dependencies = [
 
 [[package]]
 name = "solen-sandbox"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "landlock",
  "libc",
@@ -7714,7 +7714,7 @@ dependencies = [
 
 [[package]]
 name = "solen-scene"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "image",
  "pollster 1.0.1",
@@ -7724,7 +7724,7 @@ dependencies = [
 
 [[package]]
 name = "solen-toolbox"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "getrandom 0.4.3",
  "hs-m3u8-ffmpeg-sys",
@@ -7737,7 +7737,7 @@ dependencies = [
 
 [[package]]
 name = "solen-torrent"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -7745,7 +7745,7 @@ dependencies = [
 
 [[package]]
 name = "solen-webview"
-version = "0.7.12"
+version = "0.8.0"
 dependencies = [
  "block2 0.6.2",
  "gpui-kit",
