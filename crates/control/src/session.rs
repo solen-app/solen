@@ -334,7 +334,44 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             text,
             folder,
             proxy,
-        }) => paste(context, &text, folder, proxy.as_deref())?,
+            postprocess_preset,
+            postprocess,
+        }) => {
+            let binding = parse_postprocess_binding(postprocess_preset, postprocess)?;
+            paste(context, &text, folder, proxy.as_deref(), binding)?
+        }
+        Call::Add(call::AddTaskParam {
+            url,
+            headers,
+            folder,
+            proxy,
+            filename,
+            postprocess_preset,
+            postprocess,
+        }) => {
+            let binding = parse_postprocess_binding(postprocess_preset, postprocess)?;
+            add_single_task(
+                context,
+                &url,
+                headers,
+                folder,
+                proxy.as_deref(),
+                filename,
+                binding,
+            )?
+        }
+        Call::SetTaskPostprocess(call::SetTaskPostprocessParam {
+            id,
+            postprocess_preset,
+            postprocess,
+        }) => {
+            let binding = parse_postprocess_binding(postprocess_preset, postprocess)?
+                .unwrap_or(solen_app::TaskPostprocessBinding::Auto);
+            handle
+                .set_task_postprocess_binding(TaskId(id), binding)
+                .map_err(Fault::from)?;
+            Done::Now(json!({}))
+        }
         Call::SetProxy(call::SetProxy { id, proxy }) => {
             handle.set_task_proxy(TaskId(id), task_proxy(&proxy)?)?;
             Done::Now(json!({}))
@@ -1221,6 +1258,69 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             let reservations = handle.live_reservation_list().map_err(Fault::from)?;
             Done::Now(json!({ "reservations": reservations }))
         }
+        Call::PostprocessPresets => {
+            let report = handle.postprocess_catalog().map_err(Fault::from)?;
+            Done::Now(json!({
+                "presets": report.presets,
+                "catalog": report.catalog,
+            }))
+        }
+        Call::PostprocessSavePreset(call::PostprocessSavePresetParam { preset }) => {
+            let saved = handle
+                .postprocess_save_preset(preset)
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "preset": saved }))
+        }
+        Call::PostprocessDeletePreset(call::PostprocessPresetIdParam { id }) => {
+            let deleted = handle.postprocess_delete_preset(&id).map_err(Fault::from)?;
+            Done::Now(json!({ "deleted": deleted }))
+        }
+        Call::PostprocessEnqueue(req) => {
+            let job = handle
+                .postprocess_enqueue(solen_app::NewPipelineJobRequest {
+                    source_task_id: req.task_id.map(TaskId),
+                    source_path: req.source_path,
+                    preset_id: req.preset_id,
+                    preset_name: req.preset_name,
+                    steps: req.steps,
+                    output_dir: req.output_dir,
+                    conflict: req.conflict,
+                })
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::PostprocessCancel(call::Id { id }) => {
+            let cancelled = handle
+                .postprocess_cancel(solen_app::PipelineJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "cancelled": cancelled }))
+        }
+        Call::PostprocessRetry(call::Id { id }) => {
+            let job = handle
+                .postprocess_retry(solen_app::PipelineJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::PostprocessRemove(call::Id { id }) => {
+            let removed = handle
+                .postprocess_remove(solen_app::PipelineJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "removed": removed }))
+        }
+        Call::PostprocessGet(call::Id { id }) => {
+            let job = handle
+                .postprocess_get(solen_app::PipelineJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::PostprocessList => {
+            let jobs = handle.postprocess_list().map_err(Fault::from)?;
+            Done::Now(json!({ "jobs": jobs }))
+        }
+        Call::PostprocessClearFinished => {
+            let cleared = handle.postprocess_clear_finished().map_err(Fault::from)?;
+            Done::Now(json!({ "cleared": cleared }))
+        }
         Call::Navigate(req) => {
             let resize = match (req.width, req.height) {
                 (Some(w), Some(h)) => {
@@ -1333,25 +1433,100 @@ fn task_proxy(value: &str) -> Result<Option<Proxy>, Fault> {
     }
 }
 
+fn parse_postprocess_binding(
+    preset: Option<String>,
+    steps: Option<Vec<solen_app::PipelineStep>>,
+) -> Result<Option<solen_app::TaskPostprocessBinding>, Fault> {
+    if preset.is_some() && steps.is_some() {
+        return Err(Fault::invalid_params(
+            "postprocess_preset 与 postprocess 步骤数组不能同时指定",
+        ));
+    }
+    if let Some(steps) = steps {
+        let binding = solen_app::TaskPostprocessBinding::Steps { steps };
+        binding.validate().map_err(Fault::from)?;
+        return Ok(Some(binding));
+    }
+    let Some(raw) = preset else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "auto" {
+        return Ok(Some(solen_app::TaskPostprocessBinding::Auto));
+    }
+    if trimmed == "none" {
+        return Ok(Some(solen_app::TaskPostprocessBinding::None));
+    }
+    let binding = solen_app::TaskPostprocessBinding::Preset {
+        preset_id: trimmed.to_owned(),
+    };
+    binding.validate().map_err(Fault::from)?;
+    Ok(Some(binding))
+}
+
 fn paste(
     context: &Context,
     text: &str,
     folder: Option<PathBuf>,
     proxy: Option<&str>,
+    postprocess: Option<solen_app::TaskPostprocessBinding>,
 ) -> Result<Done, Fault> {
     let auto_categorize = folder.is_none();
     let folder = default_or_folder(context, folder)?;
     let at = unix_seconds()?;
-    let pasting = context.handle.paste_with_proxy(
+    let pasting = context.handle.paste_with_postprocess(
         text,
         &folder,
         at,
         auto_categorize,
         solen_app::TaskProxy(task_proxy(proxy.unwrap_or("inherit"))?),
+        postprocess,
     );
     Ok(later(
         async move { pasting.await.map(Ok::<_, Error>) },
         |lines| json!({ "lines": format_pasted_lines(lines) }),
+    ))
+}
+
+fn add_single_task(
+    context: &Context,
+    raw_url: &str,
+    headers: Vec<(String, String)>,
+    folder: Option<PathBuf>,
+    proxy: Option<&str>,
+    filename: Option<String>,
+    postprocess: Option<solen_app::TaskPostprocessBinding>,
+) -> Result<Done, Fault> {
+    let url = solen_app::intake::split(raw_url.trim(), &PathBuf::from("/tmp"))
+        .map_err(|e| Fault::invalid_params(e.to_string()))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Fault::invalid_params("url 不能为空"))?
+        .map_err(|r| Fault::invalid_params(r.reason.to_string()))?
+        .url;
+    let folder = default_or_folder(context, folder)?;
+    let at = unix_seconds()?;
+    let lang = effective_language(&context.handle);
+    let options = solen_app::AddOptions {
+        suggested_filename: filename,
+        proxy: solen_app::TaskProxy(task_proxy(proxy.unwrap_or("inherit"))?),
+        speed_limit: None,
+        start_paused: false,
+        postprocess,
+    };
+    let adding = context.handle.add_with_options(
+        solen_app::Intake {
+            url,
+            headers,
+            post_body: None,
+            folder,
+        },
+        options,
+        at,
+    );
+    Ok(later(
+        adding,
+        move |task| json!({ "task": wire::task(&task, lang) }),
     ))
 }
 

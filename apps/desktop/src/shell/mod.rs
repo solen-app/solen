@@ -188,6 +188,12 @@ pub(super) enum Popover {
     KindFilter,
     MultiMore,
     UpdateReady,
+    /// 新建下载页「下载后处理 ▾」真实浮动下拉菜单
+    StandbyPostprocess,
+    /// 进行中/暂停中任务舞台的「下载后处理 ▾」真实浮动下拉菜单
+    TaskPostprocess(TaskId),
+    /// 直播预约录制与录完后处理预设配置浮层
+    LiveReservation,
 }
 
 /// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
@@ -213,6 +219,12 @@ pub struct Shell {
     popover: Option<Popover>,
     /// 限速弹出层的编辑状态（与 `popover` 联动）
     speed_popover: Option<SpeedPopoverState>,
+    /// 新建下载页当前选择的下载后处理绑定（默认按自动规则匹配）
+    new_download_postprocess: solen_app::TaskPostprocessBinding,
+    /// 已完成任务底栏 `[媒体处理 | ▾]` 展开的快速套用预设浮层
+    media_process_menu: Option<TaskId>,
+    /// 直播预约浮层表单输入状态（含录完自动执行的后处理预设）
+    live_res_form: Option<popovers::LiveReservationForm>,
     /// 批量暂停或移除前确认
     confirm_bulk: Option<multi::PendingBulk>,
     outputs: HashMap<TaskId, output::Draft>,
@@ -478,6 +490,8 @@ impl Shell {
                 TasksEvent::ToolboxChanged
                 | TasksEvent::TranscodeChanged
                 | TasksEvent::TranscodeConfigChanged
+                | TasksEvent::PostprocessChanged
+                | TasksEvent::PostprocessPresetsChanged
                 | TasksEvent::LiveReservationChanged => {
                     cx.notify();
                 }
@@ -524,6 +538,9 @@ impl Shell {
             section: WorkspaceSection::Download,
             popover: None,
             speed_popover: None,
+            new_download_postprocess: solen_app::TaskPostprocessBinding::Auto,
+            media_process_menu: None,
+            live_res_form: None,
             confirm_bulk: None,
             outputs: HashMap::new(),
             focus_output: None,
@@ -868,10 +885,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let background = source != Submission::Manual;
-        let submitted = match self
-            .tasks
-            .update(cx, |tasks, cx| tasks.submit_text(&text, cx))
-        {
+        let binding = (!background).then(|| self.new_download_postprocess.clone());
+        let submitted = match self.tasks.update(cx, |tasks, cx| {
+            tasks.submit_text_with_postprocess(&text, binding, cx)
+        }) {
             Ok(submitted) => submitted,
             Err(reason) => {
                 if background {
@@ -1679,6 +1696,7 @@ impl Shell {
         self.confirm_discard = None;
         self.more = None;
         self.play_menu = None;
+        self.media_process_menu = None;
         self.editing_headers = None;
         self.diagnosis = None;
         self.folded = None;
@@ -2008,9 +2026,20 @@ impl Shell {
         }
     }
 
-    /// 打开离线无损工具箱（已开着且传入 `initial_path` 时立即切换载入该文件）。
+    /// 打开统一媒体处理工作台（已开着且传入 `initial_path` 时立即切换载入该文件）。
     pub(super) fn open_toolbox(
         &mut self,
+        initial_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_toolbox_for_task(None, initial_path, window, cx);
+    }
+
+    /// 打开统一媒体处理工作台并关联源下载任务编号（用于从已完成任务舞台带入时间线微调）。
+    pub(super) fn open_toolbox_for_task(
+        &mut self,
+        source_task_id: Option<TaskId>,
         initial_path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2022,13 +2051,16 @@ impl Shell {
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
+        self.media_process_menu = None;
         if let Some(OpenOverlay {
             kind: Overlay::Toolbox(view),
             ..
         }) = &self.overlay
         {
             if let Some(path) = initial_path {
-                view.update(cx, |v, cx| v.load_source(path, cx));
+                view.update(cx, |v, cx| {
+                    v.open_with_file(path, source_task_id, None, window, cx);
+                });
             }
             cx.notify();
             return;
@@ -2042,12 +2074,19 @@ impl Shell {
         };
         let home = self.home.clone();
         let tasks = self.tasks.clone();
-        let view = cx.new(|cx| ToolboxView::new(tasks, home, initial_path, window, cx));
+        let view = cx.new(|cx| {
+            let mut v = ToolboxView::new(tasks, home, None, window, cx);
+            if let Some(path) = initial_path {
+                v.open_with_file(path, source_task_id, None, window, cx);
+            }
+            v
+        });
         let subscription = cx.subscribe_in(
             &view,
             window,
             |this: &mut Self, _, event: &ToolboxEvent, window, cx| match event {
                 ToolboxEvent::Dismissed => this.close_overlay(window, cx),
+                ToolboxEvent::OpenPlugins => this.open_plugins(None, window, cx),
             },
         );
         self.overlay = Some(OpenOverlay {
@@ -2138,6 +2177,15 @@ impl Shell {
             ..
         }) = &self.overlay
             && view.update(cx, |view, cx| view.dismiss_modal(window, cx))
+        {
+            cx.notify();
+            return;
+        }
+        if let Some(OpenOverlay {
+            kind: Overlay::Toolbox(view),
+            ..
+        }) = &self.overlay
+            && view.update(cx, |view, cx| view.dismiss_open_menu(cx))
         {
             cx.notify();
             return;

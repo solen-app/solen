@@ -604,7 +604,25 @@ async fn start_reservation_segment(
         post_body: None,
         folder: res.folder.clone(),
     };
-    let task = shared.add(intake, now).await?;
+    let postprocess = res.postprocess_preset_id.as_deref().map(|raw| {
+        if raw == "none" {
+            crate::TaskPostprocessBinding::None
+        } else {
+            crate::TaskPostprocessBinding::Preset {
+                preset_id: raw.to_owned(),
+            }
+        }
+    });
+    let task = shared
+        .add_with_options(
+            intake,
+            super::AddOptions {
+                postprocess,
+                ..Default::default()
+            },
+            now,
+        )
+        .await?;
     let mut recorded = res.recorded_task_ids.clone();
     recorded.push(task.id);
     let patch = LiveReservationPatch {
@@ -1128,6 +1146,11 @@ impl Handle {
                     segment_minutes: request.segment_minutes,
                     poll_interval_secs: request.poll_interval_secs,
                     max_wait_minutes: request.max_wait_minutes,
+                    postprocess_preset_id: request
+                        .postprocess_preset_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
                 },
             )
         })?;

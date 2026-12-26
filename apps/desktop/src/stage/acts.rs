@@ -21,7 +21,6 @@ pub enum MoreItem {
     OpenDiskAccessSettings,
     SwitchToBuiltinLogin,
     ScheduleStart,
-    OpenToolbox,
 }
 
 /// 舞台上的一个操作。
@@ -108,6 +107,8 @@ pub enum Act {
     },
     /// Windows 缺少 Edge WebView2 运行时：打开微软官方常青版安装器下载页
     DownloadWebView2,
+    /// 已完成音视频任务底栏拆分按钮 `[媒体处理 | ▾]`（左侧进工作台时间线，右侧一键套用预设）
+    MediaProcess,
 }
 
 /// 一个操作画得多重。
@@ -295,13 +296,12 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         }
         more.push(MoreItem::RecheckOutput);
     }
-    if row.task.status == Status::Done
-        && let Some(at) = &row.present
-        && let Some(path) = at.playable_path.as_deref().or(at.shown.as_deref())
-        && crate::toolbox::is_toolbox_media_file(path)
-    {
-        more.push(MoreItem::OpenToolbox);
-    }
+    let has_media_process = row.task.status == Status::Done
+        && row
+            .present
+            .as_ref()
+            .and_then(|at| at.playable_path.as_deref().or(at.shown.as_deref()))
+            .is_some_and(crate::toolbox::is_toolbox_media_file);
     if matches!(row.task.status, Status::Paused | Status::Queued) && row.idle() {
         more.push(MoreItem::ScheduleStart);
     }
@@ -322,6 +322,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     }
     if offer_direct_retry {
         acts.push(Act::RetryDirectProxy);
+    }
+    if has_media_process {
+        acts.push(Act::MediaProcess);
     }
     acts.extend(second.map(|action| Act::Do(action, Rank::Secondary)));
     acts.extend(first.map(|action| {
@@ -805,10 +808,8 @@ mod tests {
             planned(&mp4, &a),
             [
                 Act::Do(Action::DeleteFiles, Rank::Minor),
-                Act::More(vec![
-                    MoreItem::Action(Action::Forget),
-                    MoreItem::OpenToolbox,
-                ]),
+                Act::Do(Action::Forget, Rank::Minor),
+                Act::MediaProcess,
                 Act::Do(Action::Reveal, Rank::Secondary),
                 Act::Do(Action::Play, Rank::Primary),
             ]
@@ -917,8 +918,8 @@ mod tests {
                 Act::More(vec![
                     MoreItem::Action(Action::Seed),
                     MoreItem::Action(Action::Forget),
-                    MoreItem::OpenToolbox,
                 ]),
+                Act::MediaProcess,
                 Act::Do(Action::Reveal, Rank::Secondary),
                 Act::Do(Action::Play, Rank::Primary),
             ]

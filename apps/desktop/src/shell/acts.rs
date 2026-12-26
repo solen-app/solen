@@ -129,6 +129,7 @@ impl Shell {
                 return self.action(row, *action, *rank, cx).into_any_element();
             }
             Act::More(items) => return self.more(row, items.clone(), cx),
+            Act::MediaProcess => return self.render_media_process_split_button(row, cx),
             Act::RetryDirectProxy => Button::new(
                 "retry-direct-proxy",
                 tr!("改用直连重试", "改用直接連線重試", "Retry directly"),
@@ -369,11 +370,21 @@ impl Shell {
             Act::Do(action, _) => self.perform(id, action, window, cx),
             Act::More(_) => {
                 self.play_menu = None;
+                self.media_process_menu = None;
                 self.more = if self.more == Some(id) {
                     None
                 } else {
                     Some(id)
                 }
+            }
+            Act::MediaProcess => {
+                let target_path = self.tasks.read(cx).row(id).and_then(|row| {
+                    row.present
+                        .as_ref()
+                        .and_then(|p| p.playable_path.clone().or_else(|| p.shown.clone()))
+                        .or_else(|| main_output(&row.task.spec).map(std::path::Path::to_path_buf))
+                });
+                self.open_toolbox_for_task(Some(id), target_path, window, cx);
             }
             Act::RetryDirectProxy => {
                 self.more = None;
@@ -648,23 +659,6 @@ impl Shell {
                     {
                         this.tell(err, cx);
                     }
-                }))
-                .into_any_element()
-            }
-            MoreItem::OpenToolbox => {
-                let target_path = row
-                    .present
-                    .as_ref()
-                    .and_then(|p| p.playable_path.clone().or_else(|| p.shown.clone()))
-                    .or_else(|| main_output(&row.task.spec).map(std::path::Path::to_path_buf));
-                Button::new(
-                    "more-open-toolbox",
-                    tr!("无损工具箱…", "無損工具箱…", "Lossless Toolbox…"),
-                    Kind::Text,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.more = None;
-                    this.open_toolbox(target_path.clone(), window, cx);
                 }))
                 .into_any_element()
             }

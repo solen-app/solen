@@ -36,8 +36,14 @@ pub const MAX_GENERIC_CHIPS_TITLE_CHARS: usize = 6;
 pub const MAX_CURSOR_BYTES: usize = 256;
 /// `generic` 清单中 `lists` 最大声明数。
 pub const MAX_GENERIC_LISTS: usize = 16;
+/// `postprocess` 清单中 `actions` 最大声明数。
+pub const MAX_POSTPROCESS_ACTIONS: usize = 16;
+/// `postprocess` 单个动作允许声明的最大参数项个数。
+pub const MAX_POSTPROCESS_PARAMS: usize = 16;
+/// `postprocess` 单个枚举参数最多允许的选项个数。
+pub const MAX_POSTPROCESS_PARAM_OPTIONS: usize = 32;
 
-/// 五份插件契约种类。
+/// 协议第 3 版插件契约种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContractKind {
@@ -46,6 +52,7 @@ pub enum ContractKind {
     Torrent,
     Storage,
     Generic,
+    Postprocess,
 }
 
 impl ContractKind {
@@ -56,6 +63,7 @@ impl ContractKind {
             ContractKind::Torrent => "torrent",
             ContractKind::Storage => "storage",
             ContractKind::Generic => "generic",
+            ContractKind::Postprocess => "postprocess",
         }
     }
 
@@ -66,6 +74,7 @@ impl ContractKind {
             "torrent" => Some(ContractKind::Torrent),
             "storage" => Some(ContractKind::Storage),
             "generic" => Some(ContractKind::Generic),
+            "postprocess" => Some(ContractKind::Postprocess),
             _ => None,
         }
     }
@@ -74,7 +83,10 @@ impl ContractKind {
     pub fn is_runtime_open(self) -> bool {
         matches!(
             self,
-            ContractKind::Claims | ContractKind::Storage | ContractKind::Generic
+            ContractKind::Claims
+                | ContractKind::Storage
+                | ContractKind::Generic
+                | ContractKind::Postprocess
         )
     }
 }
@@ -93,15 +105,17 @@ pub fn default_supported_contracts() -> BTreeMap<ContractKind, Vec<u32>> {
         (ContractKind::Torrent, vec![CONTRACT_VERSION_1]),
         (ContractKind::Storage, vec![CONTRACT_VERSION_1]),
         (ContractKind::Generic, vec![CONTRACT_VERSION_1]),
+        (ContractKind::Postprocess, vec![CONTRACT_VERSION_1]),
     ])
 }
 
-/// 宿主在 `hello` 握手中通告的已开放运行期契约版本表（`claims` / `storage` / `generic`）。
+/// 宿主在 `hello` 握手中通告的已开放运行期契约版本表（`claims` / `storage` / `generic` / `postprocess`）。
 pub fn runtime_hello_contracts() -> BTreeMap<&'static str, Vec<u32>> {
     BTreeMap::from([
         (ContractKind::Claims.as_str(), vec![CONTRACT_VERSION_1]),
         (ContractKind::Storage.as_str(), vec![CONTRACT_VERSION_1]),
         (ContractKind::Generic.as_str(), vec![CONTRACT_VERSION_1]),
+        (ContractKind::Postprocess.as_str(), vec![CONTRACT_VERSION_1]),
     ])
 }
 
@@ -131,6 +145,8 @@ pub struct ProvidesSpec {
     pub storage: Option<StorageContractSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generic: Option<GenericContractSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postprocess: Option<PostprocessContractSpec>,
 }
 
 impl ProvidesSpec {
@@ -141,6 +157,7 @@ impl ProvidesSpec {
             && self.torrent.is_none()
             && self.storage.is_none()
             && self.generic.is_none()
+            && self.postprocess.is_none()
     }
 
     /// 列出全部已声明契约及其版本号。
@@ -160,6 +177,9 @@ impl ProvidesSpec {
         }
         if let Some(g) = &self.generic {
             out.insert(ContractKind::Generic, g.version);
+        }
+        if let Some(p) = &self.postprocess {
+            out.insert(ContractKind::Postprocess, p.version);
         }
         out
     }
@@ -186,6 +206,13 @@ impl ProvidesSpec {
         self.video.is_some()
     }
 
+    /// 该插件是否声明了后处理流水线能力（`postprocess`）。
+    pub fn contributes_postprocess(&self) -> bool {
+        self.postprocess
+            .as_ref()
+            .is_some_and(|p| !p.actions.is_empty())
+    }
+
     /// 该插件是否声明了任何译文字段（供 `min_solen_version` 检查使用）。
     pub fn uses_i18n(&self) -> bool {
         let video_i18n = self
@@ -202,14 +229,18 @@ impl ProvidesSpec {
                     })
                 })
         });
-        video_i18n || generic_i18n
+        let postprocess_i18n = self
+            .postprocess
+            .as_ref()
+            .is_some_and(PostprocessContractSpec::uses_i18n);
+        video_i18n || generic_i18n || postprocess_i18n
     }
 
     /// 静态校验 `provides` 内部全部契约字段约束。
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.is_empty() {
             return Err(ManifestError(
-                "provides 声明时至少须包含一份契约（claims / video / torrent / storage / generic）"
+                "provides 声明时至少须包含一份契约（claims / video / torrent / storage / generic / postprocess）"
                     .to_owned(),
             ));
         }
@@ -227,6 +258,9 @@ impl ProvidesSpec {
         }
         if let Some(generic) = &self.generic {
             generic.validate()?;
+        }
+        if let Some(postprocess) = &self.postprocess {
+            postprocess.validate()?;
         }
         Ok(())
     }
@@ -655,6 +689,672 @@ impl GenericContractSpec {
         }
         Ok(())
     }
+}
+
+/// 有限浮点数包装器（拒绝 `NaN` / `Infinity`，实现 `Eq` 以保持清单结构可精确比较）。
+#[derive(Debug, Clone, Copy)]
+pub struct FiniteF64(f64);
+
+impl FiniteF64 {
+    pub fn new(value: f64) -> Result<Self, String> {
+        if value.is_finite() {
+            Ok(Self(if value == 0.0 { 0.0 } else { value }))
+        } else {
+            Err("浮点参数必须为有限数值".to_owned())
+        }
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for FiniteF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for FiniteF64 {}
+
+impl Serialize for FiniteF64 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FiniteF64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        FiniteF64::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// 后处理步骤适用的输入媒体分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostprocessMediaKind {
+    Video,
+    Audio,
+    Subtitle,
+    Any,
+}
+
+fn default_postprocess_input_kinds() -> Vec<PostprocessMediaKind> {
+    vec![PostprocessMediaKind::Video]
+}
+
+/// 后处理步骤中 `select` 参数的单个候选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostprocessParamOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub label_i18n: Translations,
+}
+
+/// 后处理步骤声明的通用参数字段（宿主界面据此动态渲染步骤参数检查器）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PostprocessParamSpec {
+    Select {
+        key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Translations::is_empty")]
+        label_i18n: Translations,
+        options: Vec<PostprocessParamOption>,
+        default: String,
+    },
+    Bool {
+        key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Translations::is_empty")]
+        label_i18n: Translations,
+        #[serde(default)]
+        default: bool,
+    },
+    Int {
+        key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Translations::is_empty")]
+        label_i18n: Translations,
+        default: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<i64>,
+    },
+    Float {
+        key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Translations::is_empty")]
+        label_i18n: Translations,
+        default: FiniteF64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<FiniteF64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<FiniteF64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<FiniteF64>,
+    },
+    String {
+        key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Translations::is_empty")]
+        label_i18n: Translations,
+        #[serde(default)]
+        default: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Translations::is_empty")]
+        placeholder_i18n: Translations,
+    },
+}
+
+impl PostprocessParamSpec {
+    pub fn key(&self) -> &str {
+        match self {
+            PostprocessParamSpec::Select { key, .. }
+            | PostprocessParamSpec::Bool { key, .. }
+            | PostprocessParamSpec::Int { key, .. }
+            | PostprocessParamSpec::Float { key, .. }
+            | PostprocessParamSpec::String { key, .. } => key,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            PostprocessParamSpec::Select { label, .. }
+            | PostprocessParamSpec::Bool { label, .. }
+            | PostprocessParamSpec::Int { label, .. }
+            | PostprocessParamSpec::Float { label, .. }
+            | PostprocessParamSpec::String { label, .. } => label,
+        }
+    }
+
+    pub fn label_i18n(&self) -> &Translations {
+        match self {
+            PostprocessParamSpec::Select { label_i18n, .. }
+            | PostprocessParamSpec::Bool { label_i18n, .. }
+            | PostprocessParamSpec::Int { label_i18n, .. }
+            | PostprocessParamSpec::Float { label_i18n, .. }
+            | PostprocessParamSpec::String { label_i18n, .. } => label_i18n,
+        }
+    }
+
+    pub fn default_json(&self) -> serde_json::Value {
+        match self {
+            PostprocessParamSpec::Select { default, .. } => {
+                serde_json::Value::String(default.clone())
+            }
+            PostprocessParamSpec::Bool { default, .. } => serde_json::Value::Bool(*default),
+            PostprocessParamSpec::Int { default, .. } => serde_json::Value::from(*default),
+            PostprocessParamSpec::Float { default, .. } => serde_json::json!(default.get()),
+            PostprocessParamSpec::String { default, .. } => {
+                serde_json::Value::String(default.clone())
+            }
+        }
+    }
+
+    fn uses_i18n(&self) -> bool {
+        match self {
+            PostprocessParamSpec::Select {
+                label_i18n,
+                options,
+                ..
+            } => !label_i18n.is_empty() || options.iter().any(|o| !o.label_i18n.is_empty()),
+            PostprocessParamSpec::Bool { label_i18n, .. }
+            | PostprocessParamSpec::Int { label_i18n, .. }
+            | PostprocessParamSpec::Float { label_i18n, .. } => !label_i18n.is_empty(),
+            PostprocessParamSpec::String {
+                label_i18n,
+                placeholder_i18n,
+                ..
+            } => !label_i18n.is_empty() || !placeholder_i18n.is_empty(),
+        }
+    }
+
+    fn validate(&self, context: &str) -> Result<(), ManifestError> {
+        validate_identifier(self.key(), &format!("{context}.key"))?;
+        validate_single_line(self.label(), &format!("{context}.label"), 64)
+            .map_err(ManifestError)?;
+        match self {
+            PostprocessParamSpec::Select {
+                options, default, ..
+            } => {
+                if options.is_empty() || options.len() > MAX_POSTPROCESS_PARAM_OPTIONS {
+                    return Err(ManifestError(format!(
+                        "{context}.options 须包含 1–{MAX_POSTPROCESS_PARAM_OPTIONS} 项"
+                    )));
+                }
+                let mut seen = BTreeSet::new();
+                for opt in options {
+                    validate_single_line(&opt.value, &format!("{context}.options[].value"), 128)
+                        .map_err(ManifestError)?;
+                    validate_single_line(&opt.label, &format!("{context}.options[].label"), 64)
+                        .map_err(ManifestError)?;
+                    if !seen.insert(opt.value.as_str()) {
+                        return Err(ManifestError(format!(
+                            "{context}.options 中 value 重复：{}",
+                            opt.value
+                        )));
+                    }
+                }
+                if !seen.contains(default.as_str()) {
+                    return Err(ManifestError(format!(
+                        "{context}.default ({default:?}) 不在 options 中"
+                    )));
+                }
+            }
+            PostprocessParamSpec::Bool { .. } => {}
+            PostprocessParamSpec::Int {
+                default,
+                min,
+                max,
+                step,
+                ..
+            } => {
+                if let (Some(lo), Some(hi)) = (min, max)
+                    && lo > hi
+                {
+                    return Err(ManifestError(format!("{context} 的 min 不能大于 max")));
+                }
+                if let Some(lo) = min
+                    && default < lo
+                {
+                    return Err(ManifestError(format!("{context} 的 default 小于 min")));
+                }
+                if let Some(hi) = max
+                    && default > hi
+                {
+                    return Err(ManifestError(format!("{context} 的 default 大于 max")));
+                }
+                if let Some(st) = step
+                    && *st <= 0
+                {
+                    return Err(ManifestError(format!("{context} 的 step 须为正整数")));
+                }
+            }
+            PostprocessParamSpec::Float {
+                default,
+                min,
+                max,
+                step,
+                ..
+            } => {
+                if let (Some(lo), Some(hi)) = (min, max)
+                    && lo.get() > hi.get()
+                {
+                    return Err(ManifestError(format!("{context} 的 min 不能大于 max")));
+                }
+                if let Some(lo) = min
+                    && default.get() < lo.get()
+                {
+                    return Err(ManifestError(format!("{context} 的 default 小于 min")));
+                }
+                if let Some(hi) = max
+                    && default.get() > hi.get()
+                {
+                    return Err(ManifestError(format!("{context} 的 default 大于 max")));
+                }
+                if let Some(st) = step
+                    && st.get() <= 0.0
+                {
+                    return Err(ManifestError(format!("{context} 的 step 须大于 0")));
+                }
+            }
+            PostprocessParamSpec::String {
+                default,
+                placeholder,
+                ..
+            } => {
+                if default.len() > 512 || default.chars().any(char::is_control) {
+                    return Err(ManifestError(format!(
+                        "{context}.default 不能含控制字符且不超过 512 字节"
+                    )));
+                }
+                if let Some(ph) = placeholder {
+                    validate_single_line(ph, &format!("{context}.placeholder"), 128)
+                        .map_err(ManifestError)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_value(&self, value: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let key = self.key();
+        match self {
+            PostprocessParamSpec::Select { options, .. } => {
+                let Some(s) = value.as_str() else {
+                    return Err(format!("参数 {key} 须为字符串"));
+                };
+                if !options.iter().any(|opt| opt.value == s) {
+                    return Err(format!("参数 {key} 的值 {s:?} 不在声明选项中"));
+                }
+                Ok(serde_json::Value::String(s.to_owned()))
+            }
+            PostprocessParamSpec::Bool { .. } => {
+                let Some(b) = value.as_bool() else {
+                    return Err(format!("参数 {key} 须为布尔值"));
+                };
+                Ok(serde_json::Value::Bool(b))
+            }
+            PostprocessParamSpec::Int { min, max, .. } => {
+                let Some(n) = value.as_i64() else {
+                    return Err(format!("参数 {key} 须为整数"));
+                };
+                if let Some(lo) = min
+                    && n < *lo
+                {
+                    return Err(format!("参数 {key} 的值 {n} 小于下限 {lo}"));
+                }
+                if let Some(hi) = max
+                    && n > *hi
+                {
+                    return Err(format!("参数 {key} 的值 {n} 大于上限 {hi}"));
+                }
+                Ok(serde_json::Value::from(n))
+            }
+            PostprocessParamSpec::Float { min, max, .. } => {
+                let Some(n) = value.as_f64() else {
+                    return Err(format!("参数 {key} 须为有限数字"));
+                };
+                let finite = FiniteF64::new(n)?;
+                if let Some(lo) = min
+                    && finite.get() < lo.get()
+                {
+                    return Err(format!(
+                        "参数 {key} 的值 {} 小于下限 {}",
+                        finite.get(),
+                        lo.get()
+                    ));
+                }
+                if let Some(hi) = max
+                    && finite.get() > hi.get()
+                {
+                    return Err(format!(
+                        "参数 {key} 的值 {} 大于上限 {}",
+                        finite.get(),
+                        hi.get()
+                    ));
+                }
+                Ok(serde_json::json!(finite.get()))
+            }
+            PostprocessParamSpec::String { .. } => {
+                let Some(s) = value.as_str() else {
+                    return Err(format!("参数 {key} 须为字符串"));
+                };
+                if s.len() > 2048 || s.chars().any(char::is_control) {
+                    return Err(format!("参数 {key} 包含控制字符或超过 2048 字节上限"));
+                }
+                Ok(serde_json::Value::String(s.to_owned()))
+            }
+        }
+    }
+}
+
+/// 单个后处理步骤动作声明（`provides.postprocess.actions[]`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostprocessActionSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub title_i18n: Translations,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub description_i18n: Translations,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub badge_i18n: Translations,
+    #[serde(default = "default_postprocess_input_kinds")]
+    pub input_kinds: Vec<PostprocessMediaKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mime_types: Vec<String>,
+    #[serde(default)]
+    pub lossless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_ext: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<PostprocessParamSpec>,
+}
+
+impl PostprocessActionSpec {
+    fn uses_i18n(&self) -> bool {
+        !self.title_i18n.is_empty()
+            || !self.description_i18n.is_empty()
+            || !self.badge_i18n.is_empty()
+            || self.params.iter().any(PostprocessParamSpec::uses_i18n)
+    }
+
+    pub fn default_params(&self) -> BTreeMap<String, serde_json::Value> {
+        self.params
+            .iter()
+            .map(|p| (p.key().to_owned(), p.default_json()))
+            .collect()
+    }
+
+    /// 校验并补齐调用参数：未填参数按声明默认值补齐，拒绝未声明键与越界/错类型值。
+    pub fn validate_and_normalize_params(
+        &self,
+        raw: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<BTreeMap<String, serde_json::Value>, String> {
+        let mut allowed = BTreeMap::new();
+        for spec in &self.params {
+            allowed.insert(spec.key(), spec);
+        }
+        for key in raw.keys() {
+            if !allowed.contains_key(key.as_str()) {
+                return Err(format!("后处理动作 {} 未声明参数 {key:?}", self.id));
+            }
+        }
+        let mut out = BTreeMap::new();
+        for spec in &self.params {
+            let val = match raw.get(spec.key()) {
+                Some(v) => spec.validate_value(v)?,
+                None => spec.default_json(),
+            };
+            out.insert(spec.key().to_owned(), val);
+        }
+        Ok(out)
+    }
+
+    fn validate(&self, context: &str) -> Result<(), ManifestError> {
+        validate_identifier(&self.id, &format!("{context}.id"))?;
+        validate_single_line(&self.title, &format!("{context}.title"), 64)
+            .map_err(ManifestError)?;
+        if let Some(desc) = &self.description {
+            validate_single_line(desc, &format!("{context}.description"), 200)
+                .map_err(ManifestError)?;
+        }
+        if let Some(badge) = &self.badge {
+            validate_single_line(badge, &format!("{context}.badge"), 24).map_err(ManifestError)?;
+        }
+        if self.input_kinds.is_empty() {
+            return Err(ManifestError(format!(
+                "{context}.input_kinds 至少须包含一项"
+            )));
+        }
+        let mut seen_kinds = BTreeSet::new();
+        for kind in &self.input_kinds {
+            if !seen_kinds.insert(*kind) {
+                return Err(ManifestError(format!("{context}.input_kinds 包含重复项")));
+            }
+        }
+        for ext in &self.extensions {
+            validate_safe_media_ext(ext, &format!("{context}.extensions[]"))
+                .map_err(ManifestError)?;
+        }
+        for mime in &self.mime_types {
+            validate_single_line(mime, &format!("{context}.mime_types[]"), 96)
+                .map_err(ManifestError)?;
+            if !mime.contains('/') || mime.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err(ManifestError(format!(
+                    "{context}.mime_types[] {mime:?} 须为合法 MIME 类型或前缀（如 video/mp4、video/）"
+                )));
+            }
+        }
+        if let Some(out_ext) = &self.output_ext {
+            validate_safe_media_ext(out_ext, &format!("{context}.output_ext"))
+                .map_err(ManifestError)?;
+        }
+        if self.params.len() > MAX_POSTPROCESS_PARAMS {
+            return Err(ManifestError(format!(
+                "{context}.params 最多允许 {MAX_POSTPROCESS_PARAMS} 项"
+            )));
+        }
+        let mut seen_keys = BTreeSet::new();
+        for param in &self.params {
+            if !seen_keys.insert(param.key()) {
+                return Err(ManifestError(format!(
+                    "{context}.params 中 key 重复：{}",
+                    param.key()
+                )));
+            }
+            param.validate(&format!("{context}.params[{}]", param.key()))?;
+        }
+        Ok(())
+    }
+}
+
+/// `provides.postprocess`：开放后处理插件契约声明（协议第 3 版）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostprocessContractSpec {
+    pub version: u32,
+    pub actions: Vec<PostprocessActionSpec>,
+}
+
+impl PostprocessContractSpec {
+    pub fn uses_i18n(&self) -> bool {
+        self.actions.iter().any(PostprocessActionSpec::uses_i18n)
+    }
+
+    pub fn action(&self, action_id: &str) -> Option<&PostprocessActionSpec> {
+        self.actions.iter().find(|a| a.id == action_id)
+    }
+
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.version == 0 {
+            return Err(ManifestError(
+                "provides.postprocess.version 须为正整数".to_owned(),
+            ));
+        }
+        if self.actions.is_empty() || self.actions.len() > MAX_POSTPROCESS_ACTIONS {
+            return Err(ManifestError(format!(
+                "provides.postprocess.actions 须包含 1–{MAX_POSTPROCESS_ACTIONS} 项"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for action in &self.actions {
+            if !seen.insert(action.id.as_str()) {
+                return Err(ManifestError(format!(
+                    "provides.postprocess.actions 中 id 重复：{}",
+                    action.id
+                )));
+            }
+            action.validate(&format!("provides.postprocess.actions[{}]", action.id))?;
+        }
+        Ok(())
+    }
+}
+
+/// 一次 `postprocess.run` 调用的请求参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostprocessRunRequest {
+    pub action: String,
+    pub input: std::path::PathBuf,
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
+/// `postprocess.run` 流式进度快照。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PostprocessProgress {
+    /// 千分比进度 `0..=1000`（插件可上报 `progress: { bytes, total }` 或 `percent`）
+    pub permille: Option<u16>,
+    pub stage: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// `postprocess.run` 成功并经宿主沙盒核验后的输出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostprocessRunOutput {
+    /// 经规范化且确认严格位于专属 `.solen-pp-tmp-*` 目录内的常规非空输出文件路径。
+    pub output: std::path::PathBuf,
+    pub warnings: Vec<String>,
+    pub summary: Option<String>,
+}
+
+fn validate_safe_media_ext(raw: &str, field: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 12
+        || trimmed.starts_with('.')
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "{field} {raw:?} 须为不含点号的 1–12 位 ASCII 字母数字扩展名"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if crate::protocol::is_unsafe_extension(&lower) {
+        return Err(format!("{field} 不允许使用不安全扩展名 {raw:?}"));
+    }
+    Ok(())
+}
+
+/// 校验插件 `postprocess.run` 成功响应，并严格核验输出文件位于受控临时目录 `temp_dir` 内（拦截路径穿越与符号链接逃逸）。
+pub fn parse_postprocess_run_ok(
+    value: serde_json::Value,
+    temp_dir: &std::path::Path,
+) -> Result<PostprocessRunOutput, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawPostprocessOk {
+        output: String,
+        #[serde(default)]
+        warnings: Vec<String>,
+        #[serde(default)]
+        summary: Option<String>,
+    }
+
+    let raw: RawPostprocessOk =
+        serde_json::from_value(value).map_err(|e| format!("postprocess.run 响应解析失败：{e}"))?;
+    let out_str = raw.output.trim();
+    if out_str.is_empty() || out_str.chars().any(char::is_control) {
+        return Err("postprocess.run 返回的 output 为空或包含控制字符".to_owned());
+    }
+    let rel_or_abs = std::path::Path::new(out_str);
+    for comp in rel_or_abs.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("postprocess.run 返回的 output 禁止包含 .. 路径穿越".to_owned());
+        }
+    }
+
+    let canon_tmp = std::fs::canonicalize(temp_dir)
+        .map_err(|e| format!("无法规整后处理临时目录 {}：{e}", temp_dir.display()))?;
+    let candidate = if rel_or_abs.is_absolute() {
+        rel_or_abs.to_path_buf()
+    } else {
+        temp_dir.join(rel_or_abs)
+    };
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| "postprocess.run 返回的输出路径缺少父目录".to_owned())?;
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("postprocess.run 输出父目录不存在或不可访问：{e}"))?;
+    if !canon_parent.starts_with(&canon_tmp) {
+        return Err(format!(
+            "postprocess.run 输出路径越界，必须位于专属临时沙盒目录内：{}",
+            candidate.display()
+        ));
+    }
+    solen_sandbox::verify_no_reparse_under(&canon_tmp, &canon_parent)
+        .map_err(|e| format!("postprocess.run 输出路径包含非法符号链接或重解析点：{e}"))?;
+
+    let meta = std::fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("postprocess.run 声明的输出文件不存在：{e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("postprocess.run 禁止返回符号链接作为输出成品".to_owned());
+    }
+    if !meta.is_file() {
+        return Err("postprocess.run 输出目标必须为常规文件".to_owned());
+    }
+    if meta.len() == 0 {
+        return Err("postprocess.run 输出文件为空（0 字节）".to_owned());
+    }
+    let canon_out = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("规整 postprocess.run 输出路径失败：{e}"))?;
+    if !canon_out.starts_with(&canon_tmp) {
+        return Err("postprocess.run 输出文件真实路径逃逸出临时沙盒目录".to_owned());
+    }
+
+    let mut warnings = Vec::with_capacity(raw.warnings.len().min(16));
+    for w in raw.warnings.into_iter().take(16) {
+        let trimmed = w.trim();
+        if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+            warnings.push(trimmed.chars().take(240).collect());
+        }
+    }
+    let summary = raw
+        .summary
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(|s| s.chars().take(240).collect());
+
+    Ok(PostprocessRunOutput {
+        output: canon_out,
+        warnings,
+        summary,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2014,5 +2714,179 @@ mod tests {
             );
         }
         assert!(validate_contract_image_ref("cache://thumbs/42.jpg", "thumb").is_ok());
+    }
+
+    #[test]
+    fn postprocess_contract_and_param_validation_covers_all_types_and_bounds() {
+        assert!(FiniteF64::new(f64::NAN).is_err());
+        assert!(FiniteF64::new(f64::INFINITY).is_err());
+        let zero = FiniteF64::new(-0.0).unwrap();
+        assert_eq!(zero, FiniteF64::new(0.0).unwrap());
+
+        let action = PostprocessActionSpec {
+            id: "enhance".to_owned(),
+            title: "画质增强".to_owned(),
+            title_i18n: Translations::default(),
+            description: Some("通用后处理测试动作".to_owned()),
+            description_i18n: Translations::default(),
+            badge: Some("测试".to_owned()),
+            badge_i18n: Translations::default(),
+            input_kinds: vec![PostprocessMediaKind::Video, PostprocessMediaKind::Audio],
+            extensions: vec!["mp4".to_owned(), "mkv".to_owned()],
+            mime_types: vec!["video/mp4".to_owned()],
+            lossless: false,
+            output_ext: Some("mp4".to_owned()),
+            params: vec![
+                PostprocessParamSpec::Select {
+                    key: "mode".to_owned(),
+                    label: "模式".to_owned(),
+                    label_i18n: Translations::default(),
+                    options: vec![
+                        PostprocessParamOption {
+                            value: "fast".to_owned(),
+                            label: "快".to_owned(),
+                            label_i18n: Translations::default(),
+                        },
+                        PostprocessParamOption {
+                            value: "quality".to_owned(),
+                            label: "高".to_owned(),
+                            label_i18n: Translations::default(),
+                        },
+                    ],
+                    default: "fast".to_owned(),
+                },
+                PostprocessParamSpec::Bool {
+                    key: "denoise".to_owned(),
+                    label: "降噪".to_owned(),
+                    label_i18n: Translations::default(),
+                    default: true,
+                },
+                PostprocessParamSpec::Int {
+                    key: "threads".to_owned(),
+                    label: "线程".to_owned(),
+                    label_i18n: Translations::default(),
+                    default: 4,
+                    min: Some(1),
+                    max: Some(16),
+                    step: Some(1),
+                },
+                PostprocessParamSpec::Float {
+                    key: "strength".to_owned(),
+                    label: "强度".to_owned(),
+                    label_i18n: Translations::default(),
+                    default: FiniteF64::new(0.5).unwrap(),
+                    min: Some(FiniteF64::new(0.0).unwrap()),
+                    max: Some(FiniteF64::new(1.0).unwrap()),
+                    step: Some(FiniteF64::new(0.1).unwrap()),
+                },
+                PostprocessParamSpec::String {
+                    key: "tag".to_owned(),
+                    label: "标签".to_owned(),
+                    label_i18n: Translations::default(),
+                    default: "ok".to_owned(),
+                    placeholder: None,
+                    placeholder_i18n: Translations::default(),
+                },
+            ],
+        };
+
+        let spec = PostprocessContractSpec {
+            version: 1,
+            actions: vec![action.clone()],
+        };
+        assert!(spec.validate().is_ok());
+        assert_eq!(
+            action.params[0].default_json(),
+            serde_json::Value::String("fast".to_owned())
+        );
+        assert_eq!(
+            action.params[1].default_json(),
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(action.params[2].default_json(), serde_json::Value::from(4));
+        assert!(action.params[3].default_json().as_f64().is_some());
+        assert_eq!(
+            action.params[4].default_json(),
+            serde_json::Value::String("ok".to_owned())
+        );
+
+        // 合法全量参数归一化与缺省补齐
+        let normalized = action
+            .validate_and_normalize_params(&BTreeMap::from([
+                ("mode".to_owned(), json!("quality")),
+                ("denoise".to_owned(), json!(false)),
+                ("threads".to_owned(), json!(8)),
+                ("strength".to_owned(), json!(0.75)),
+            ]))
+            .unwrap();
+        assert_eq!(normalized.get("mode").unwrap(), &json!("quality"));
+        assert_eq!(normalized.get("tag").unwrap(), &json!("ok"));
+
+        // 各类非法值均应被拒绝
+        for bad in [
+            BTreeMap::from([("unknown_key".to_owned(), json!(1))]),
+            BTreeMap::from([("mode".to_owned(), json!("invalid"))]),
+            BTreeMap::from([("mode".to_owned(), json!(123))]),
+            BTreeMap::from([("denoise".to_owned(), json!("yes"))]),
+            BTreeMap::from([("threads".to_owned(), json!(0))]),
+            BTreeMap::from([("threads".to_owned(), json!(32))]),
+            BTreeMap::from([("threads".to_owned(), json!("4"))]),
+            BTreeMap::from([("strength".to_owned(), json!(-0.5))]),
+            BTreeMap::from([("strength".to_owned(), json!(1.5))]),
+            BTreeMap::from([("strength".to_owned(), json!("high"))]),
+            BTreeMap::from([("tag".to_owned(), json!(99))]),
+            BTreeMap::from([("tag".to_owned(), json!("bad\0char"))]),
+        ] {
+            assert!(
+                action.validate_and_normalize_params(&bad).is_err(),
+                "非法参数应被拒绝：{bad:?}"
+            );
+        }
+
+        // 清单层非法定义均应被拒绝：空动作列表、重复动作 ID、危险输出扩展名、上下界倒挂
+        assert!(
+            PostprocessContractSpec {
+                version: 1,
+                actions: vec![]
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PostprocessContractSpec {
+                version: 1,
+                actions: vec![action.clone(), action.clone()]
+            }
+            .validate()
+            .is_err()
+        );
+        let mut bad_ext = action.clone();
+        bad_ext.output_ext = Some("exe".to_owned());
+        assert!(
+            PostprocessContractSpec {
+                version: 1,
+                actions: vec![bad_ext]
+            }
+            .validate()
+            .is_err()
+        );
+        let mut bad_range = action;
+        bad_range.params = vec![PostprocessParamSpec::Int {
+            key: "n".to_owned(),
+            label: "N".to_owned(),
+            label_i18n: Translations::default(),
+            default: 5,
+            min: Some(10),
+            max: Some(1),
+            step: Some(1),
+        }];
+        assert!(
+            PostprocessContractSpec {
+                version: 1,
+                actions: vec![bad_range]
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

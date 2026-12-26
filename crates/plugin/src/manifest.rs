@@ -128,6 +128,8 @@ pub enum Op {
     GenericSearch,
     #[serde(rename = "generic.list")]
     GenericList,
+    #[serde(rename = "postprocess.run")]
+    PostprocessRun,
 }
 
 impl Op {
@@ -151,6 +153,7 @@ impl Op {
             Op::StorageResolve => "storage.resolve",
             Op::GenericSearch => "generic.search",
             Op::GenericList => "generic.list",
+            Op::PostprocessRun => "postprocess.run",
         }
     }
 
@@ -174,6 +177,7 @@ impl Op {
             "storage.resolve" => Some(Op::StorageResolve),
             "generic.search" => Some(Op::GenericSearch),
             "generic.list" => Some(Op::GenericList),
+            "postprocess.run" => Some(Op::PostprocessRun),
             _ => None,
         }
     }
@@ -193,6 +197,7 @@ impl Op {
                 | Op::StorageResolve
                 | Op::GenericSearch
                 | Op::GenericList
+                | Op::PostprocessRun
         )
     }
 }
@@ -1134,6 +1139,11 @@ impl Manifest {
                         "provides.generic.lists 声明 requires_account 时，ops 必须包含 login",
                     ));
                 }
+            }
+            if provides.postprocess.is_some() && !self.ops.contains(&Op::PostprocessRun) {
+                return Err(ManifestError::new(
+                    "provides.postprocess 要求 ops 包含 postprocess.run",
+                ));
             }
         }
 

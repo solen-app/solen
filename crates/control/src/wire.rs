@@ -926,6 +926,8 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             "liveReservation.changed",
             json!({ "reservation": reservation }),
         ),
+        Event::PostprocessChanged(job) => plain(None, "postprocess.changed", json!({ "job": job })),
+        Event::PostprocessPresetsChanged => plain(None, "postprocess.presetsChanged", json!({})),
         Event::BrowserHandoffFailed { browser, reason } => note(
             None,
             format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),

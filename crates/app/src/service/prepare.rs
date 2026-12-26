@@ -1558,6 +1558,7 @@ pub(super) struct AddMeta {
     pub speed_limit: Option<std::num::NonZeroU64>,
     pub start_paused: bool,
     pub redownload_preset: Option<super::replace::RedownloadPreset>,
+    pub postprocess: Option<crate::TaskPostprocessBinding>,
 }
 
 fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
@@ -1775,6 +1776,7 @@ impl Shared {
                 plugin_account: None,
                 expected_checksum: None,
                 redownload_preset: None,
+                postprocess: options.postprocess,
             },
         )
         .await
@@ -1786,6 +1788,18 @@ impl Shared {
         created_at: i64,
         auto_categorize: bool,
         proxy: crate::TaskProxy,
+    ) -> Result<Task, Error> {
+        self.add_with_categorize_and_postprocess(intake, created_at, auto_categorize, proxy, None)
+            .await
+    }
+
+    pub(super) async fn add_with_categorize_and_postprocess(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        auto_categorize: bool,
+        proxy: crate::TaskProxy,
+        postprocess: Option<crate::TaskPostprocessBinding>,
     ) -> Result<Task, Error> {
         self.add_internal(
             intake,
@@ -1803,6 +1817,7 @@ impl Shared {
                 plugin_account: None,
                 expected_checksum: None,
                 redownload_preset: None,
+                postprocess,
             },
         )
         .await
@@ -1835,6 +1850,7 @@ impl Shared {
                 plugin_account: None,
                 expected_checksum: None,
                 redownload_preset: None,
+                postprocess: None,
             },
             entry,
         )
@@ -1876,6 +1892,7 @@ impl Shared {
                 plugin_account: None,
                 expected_checksum: None,
                 redownload_preset: None,
+                postprocess: None,
             },
         )
         .await
@@ -2091,6 +2108,7 @@ impl Shared {
             proxy,
             speed_limit,
             start_paused,
+            postprocess,
         } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
@@ -2220,6 +2238,20 @@ impl Shared {
         }
         if let Some(ref expected) = expected_checksum {
             store::set_expected_checksum(&tx, id, Some(expected))?;
+        }
+        if let Some(mut binding) = postprocess {
+            if let crate::TaskPostprocessBinding::Steps { steps } = &mut binding {
+                crate::normalize_step_uids(steps);
+            }
+            binding.validate()?;
+            if let crate::TaskPostprocessBinding::Preset { preset_id } = &binding
+                && crate::postprocess_store::get_preset(&tx, preset_id)?.is_none()
+            {
+                return Err(Error::InvalidInput(format!(
+                    "未找到流水线预设：{preset_id}"
+                )));
+            }
+            crate::postprocess_store::set_task_binding(&tx, id, &binding)?;
         }
         if start_paused {
             store::set_status(&tx, id, &Status::Paused)?;
@@ -5735,6 +5767,7 @@ impl Shared {
                 plugin_account,
                 expected_checksum,
                 redownload_preset: None,
+                postprocess: None,
             },
             Entry::Settle(Box::new(draft)),
         )

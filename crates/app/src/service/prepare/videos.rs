@@ -116,6 +116,7 @@ impl super::super::Handle {
                         plugin_account: None,
                         expected_checksum: None,
                         redownload_preset: None,
+                        postprocess: None,
                     },
                     Entry::Browser(videos),
                 )

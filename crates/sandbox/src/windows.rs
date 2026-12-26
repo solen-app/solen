@@ -1587,6 +1587,31 @@ fn prepare_policy_and_token(policy: &Policy) -> Result<WinHandle, Error> {
         }
     }
 
+    for file in &policy.read_only_files {
+        let canon = canonicalize_required(file, "打开只读沙盒文件")?;
+        if volume_supports_persistent_acls(&canon).map_err(|source| Error::Io {
+            action: "检查只读文件磁盘权限能力",
+            path: canon.clone(),
+            source,
+        })? {
+            let sid = host.derive_sid(b"rf", &canon)?;
+            ensure_readonly_acl(
+                &canon,
+                host.user_sid(),
+                host.logon_sid(),
+                sid.as_psid(),
+                ReadonlyAclSpec {
+                    grant_generic: GENERIC_READ,
+                    required_specific: RO_SPECIFIC_MASK,
+                    inherit_flags: INHERIT_NONE,
+                    protected_mode: ProtectedSubtreeMode::RespectOwnerProtected,
+                    cache_key: None,
+                },
+            )?;
+            sandbox_sids.push(sid);
+        }
+    }
+
     for file in &policy.read_exec_files {
         let canon = canonicalize_required(file, "打开可执行文件")?;
         if covered_exec_dirs.iter().any(|d| canon.starts_with(d)) {

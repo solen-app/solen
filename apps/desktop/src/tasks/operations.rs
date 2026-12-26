@@ -120,10 +120,11 @@ impl Tasks {
             .map_err(refusal)
     }
 
-    /// 提交粘贴的文本，整条多行 cURL 按一项处理。
-    pub fn submit_text(
+    /// 提交粘贴的文本并附带单任务下载后处理绑定策略。
+    pub fn submit_text_with_postprocess(
         &mut self,
         text: &str,
+        postprocess: Option<solen_app::TaskPostprocessBinding>,
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Submitted>, String> {
         if self.quitting() {
@@ -138,9 +139,14 @@ impl Tasks {
         let stamp = crate::clock::now("%m-%d %H:%M");
         let default_title = tr_format!("粘贴 · {stamp}", "貼上 · {stamp}", "Pasted · {stamp}");
         let (reply, submitted) = oneshot::channel();
-        let handle = self
-            .service
-            .preview_text(text, Some(default_title), &self.folder, true, at);
+        let handle = self.service.preview_text_with_postprocess(
+            text,
+            Some(default_title),
+            &self.folder,
+            true,
+            at,
+            postprocess,
+        );
         let whole = text.trim().to_owned();
         cx.background_executor()
             .spawn(async move {
@@ -174,6 +180,80 @@ impl Tasks {
             })
             .detach();
         Ok(submitted)
+    }
+
+    /// 为指定任务绑定或更换下载后处理策略。
+    pub fn set_task_postprocess_binding(
+        &mut self,
+        id: TaskId,
+        binding: solen_app::TaskPostprocessBinding,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.service.set_task_postprocess_binding(id, binding) {
+            self.add_notice(tr_format!(
+                "设置下载后处理失败：{}",
+                "設定下載後處理失敗：{}",
+                "Could not update post-processing rule. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    /// 对已完成任务或本地媒体文件一键提交后台多步流水线后处理作业。
+    pub fn enqueue_postprocess(
+        &mut self,
+        request: solen_app::NewPipelineJobRequest,
+        cx: &mut Context<Self>,
+    ) -> Result<solen_app::PipelineJob, String> {
+        match self.service.postprocess_enqueue(request) {
+            Ok(job) => {
+                if let Some(slot) = self.pipeline_jobs.iter_mut().find(|j| j.id == job.id) {
+                    *slot = job.clone();
+                } else {
+                    self.pipeline_jobs.insert(0, job.clone());
+                }
+                cx.emit(super::TasksEvent::PostprocessChanged);
+                cx.notify();
+                Ok(job)
+            }
+            Err(error) => {
+                let msg = crate::i18n::error(&error);
+                self.add_notice(tr_format!(
+                    "加入媒体处理队列失败：{msg}",
+                    "加入媒體處理佇列失敗：{msg}",
+                    "Could not enqueue media processing job. {msg}"
+                ));
+                cx.notify();
+                Err(msg)
+            }
+        }
+    }
+
+    /// 停止指定排队或运行中的后处理流水线作业（不影响原下载成品）。
+    pub fn cancel_postprocess(&mut self, id: solen_app::PipelineJobId, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.postprocess_cancel(id) {
+            self.add_notice(tr_format!(
+                "停止媒体处理作业失败：{}",
+                "停止媒體處理作業失敗：{}",
+                "Could not stop media processing job. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    /// 重试已失败或已取消的后处理流水线作业（仅从本地原文件重跑，0 网络流量）。
+    pub fn retry_postprocess(&mut self, id: solen_app::PipelineJobId, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.postprocess_retry(id) {
+            self.add_notice(tr_format!(
+                "重试媒体处理作业失败：{}",
+                "重試媒體處理作業失敗：{}",
+                "Could not retry media processing job. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
     }
 
     /// 提交选定或拖入的文件路径，文本文件按非空行计数。

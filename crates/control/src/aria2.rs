@@ -659,6 +659,7 @@ async fn handle_add_uri(ctx: &Aria2Context, args: &[Value]) -> Result<Value, (i6
         proxy: opts.proxy,
         speed_limit: opts.max_download_limit,
         start_paused: opts.pause,
+        postprocess: None,
     };
     let now = current_unix_secs();
     let task = ctx
@@ -735,6 +736,7 @@ async fn handle_add_torrent(ctx: &Aria2Context, args: &[Value]) -> Result<Value,
         proxy: TaskProxy::default(),
         speed_limit: opts.max_download_limit,
         start_paused: opts.pause,
+        postprocess: None,
     };
     let now = current_unix_secs();
     let task = ctx

@@ -96,6 +96,17 @@ enum BatchInput {
     Paths(Vec<PathBuf>),
 }
 
+/// 内部提交输入参数包，避免跨层传递超过 7 个位置参数。
+struct IntakeSubmit {
+    input: BatchInput,
+    title: Option<String>,
+    folder: PathBuf,
+    auto_categorize: bool,
+    created_at: i64,
+    count_by: CountBy,
+    postprocess: Option<crate::TaskPostprocessBinding>,
+}
+
 impl Handle {
     /// 按新建先后列出全部批次（含预览中与已开始的）。
     pub fn batches(&self) -> Result<Vec<Batch>, Error> {
@@ -144,14 +155,15 @@ impl Handle {
         auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
-        self.submit_input(
-            BatchInput::Text(text.to_owned(), source),
-            batch_title,
-            folder.to_owned(),
+        self.submit_input(IntakeSubmit {
+            input: BatchInput::Text(text.to_owned(), source),
+            title: batch_title,
+            folder: folder.to_owned(),
             auto_categorize,
             created_at,
-            CountBy::ValidEntries,
-        )
+            count_by: CountBy::ValidEntries,
+            postprocess: None,
+        })
     }
 
     /// 智能提交选定或拖入的文件路径（支持 `.torrent` 与 `.txt`）：合计 2 条及以上有效项时进入批量预览，否则走单任务流程。
@@ -163,14 +175,15 @@ impl Handle {
         auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
-        self.submit_input(
-            BatchInput::Paths(paths),
-            batch_title,
+        self.submit_input(IntakeSubmit {
+            input: BatchInput::Paths(paths),
+            title: batch_title,
             folder,
             auto_categorize,
             created_at,
-            CountBy::ValidEntries,
-        )
+            count_by: CountBy::ValidEntries,
+            postprocess: None,
+        })
     }
 
     /// 提交文本。有多项输入时先预览，即使只有一项可用也保留其余项的错误。
@@ -182,14 +195,28 @@ impl Handle {
         auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
-        self.submit_input(
-            BatchInput::Text(text.to_owned(), BatchSource::Paste),
+        self.preview_text_with_postprocess(text, title, folder, auto_categorize, created_at, None)
+    }
+
+    /// 提交文本并附带单任务下载后处理绑定策略（多行拆分为预览批次时保留预览流）。
+    pub fn preview_text_with_postprocess(
+        &self,
+        text: &str,
+        title: Option<String>,
+        folder: &Path,
+        auto_categorize: bool,
+        created_at: i64,
+        postprocess: Option<crate::TaskPostprocessBinding>,
+    ) -> JoinHandle<Result<SubmitOutcome, Error>> {
+        self.submit_input(IntakeSubmit {
+            input: BatchInput::Text(text.to_owned(), BatchSource::Paste),
             title,
-            folder.to_owned(),
+            folder: folder.to_owned(),
             auto_categorize,
             created_at,
-            CountBy::Entries,
-        )
+            count_by: CountBy::Entries,
+            postprocess,
+        })
     }
 
     /// 导入文件。文本文件的每个非空行、种子及不支持的文件各算一项。
@@ -201,31 +228,22 @@ impl Handle {
         auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
-        self.submit_input(
-            BatchInput::Paths(paths),
+        self.submit_input(IntakeSubmit {
+            input: BatchInput::Paths(paths),
             title,
             folder,
             auto_categorize,
             created_at,
-            CountBy::Entries,
-        )
+            count_by: CountBy::Entries,
+            postprocess: None,
+        })
     }
 
-    fn submit_input(
-        &self,
-        input: BatchInput,
-        title: Option<String>,
-        folder: PathBuf,
-        auto_categorize: bool,
-        created_at: i64,
-        count_by: CountBy,
-    ) -> JoinHandle<Result<SubmitOutcome, Error>> {
+    fn submit_input(&self, req: IntakeSubmit) -> JoinHandle<Result<SubmitOutcome, Error>> {
         let shared = self.shared.clone();
-        self.shared.runtime.spawn(async move {
-            shared
-                .dispatch_intake(input, title, folder, auto_categorize, created_at, count_by)
-                .await
-        })
+        self.shared
+            .runtime
+            .spawn(async move { shared.dispatch_intake(req).await })
     }
 
     /// 修改批次标题。
@@ -711,15 +729,16 @@ impl Shared {
         scopes
     }
 
-    async fn dispatch_intake(
-        self: &Arc<Self>,
-        input: BatchInput,
-        batch_title: Option<String>,
-        folder: PathBuf,
-        auto_categorize: bool,
-        created_at: i64,
-        count_by: CountBy,
-    ) -> Result<SubmitOutcome, Error> {
+    async fn dispatch_intake(self: &Arc<Self>, req: IntakeSubmit) -> Result<SubmitOutcome, Error> {
+        let IntakeSubmit {
+            input,
+            title: batch_title,
+            folder,
+            auto_categorize,
+            created_at,
+            count_by,
+            postprocess,
+        } = req;
         if !folder.is_absolute() {
             return Err(Error::RelativeFolder(folder));
         }
@@ -752,11 +771,12 @@ impl Shared {
                     Ok(one) => {
                         let raw = one.url.to_string();
                         out.push(
-                            self.add_with_categorize(
+                            self.add_with_categorize_and_postprocess(
                                 one,
                                 created_at,
                                 auto_categorize,
                                 Default::default(),
+                                postprocess.clone(),
                             )
                             .await
                             .map_err(|reason| Rejected {

@@ -217,6 +217,7 @@ pub enum Error {
 #[derive(Debug, Clone, Default)]
 pub struct Policy {
     pub(crate) read_only_dirs: Vec<PathBuf>,
+    pub(crate) read_only_files: Vec<PathBuf>,
     pub(crate) read_map_dirs: Vec<PathBuf>,
     pub(crate) read_exec_dirs: Vec<PathBuf>,
     pub(crate) read_exec_files: Vec<PathBuf>,
@@ -234,6 +235,12 @@ impl Policy {
     /// 放行纯只读目录子树（不允许写入、映射动态库或执行程序，如插件源码目录与 SDK 目录）。
     pub fn allow_read_only_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         self.read_only_dirs.push(dir.into());
+        self
+    }
+
+    /// 放行单个纯只读文件（不放行其父目录，也不允许写入、映射动态库或执行程序，如后处理源输入媒体文件）。
+    pub fn allow_read_only_file(&mut self, file: impl Into<PathBuf>) -> &mut Self {
+        self.read_only_files.push(file.into());
         self
     }
 

@@ -16,9 +16,10 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::contracts::{
-    GenericPage, ResolveUrlOutput, StorageListOutput, StorageResolveOutput, StorageRoot,
-    parse_generic_page_ok, parse_resolve_url_ok, parse_storage_list_ok, parse_storage_resolve_ok,
-    parse_storage_roots_ok, validate_cursor, validate_path_string,
+    GenericPage, PostprocessProgress, PostprocessRunOutput, PostprocessRunRequest,
+    ResolveUrlOutput, StorageListOutput, StorageResolveOutput, StorageRoot, parse_generic_page_ok,
+    parse_postprocess_run_ok, parse_resolve_url_ok, parse_storage_list_ok,
+    parse_storage_resolve_ok, parse_storage_roots_ok, validate_cursor, validate_path_string,
 };
 use crate::manifest::{
     Isolation, LoadedPlugin, Op, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, Permission,
@@ -58,6 +59,8 @@ pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
 const COOKIE_WAIT: Duration = Duration::from_secs(3 * 60);
 /// 交由插件执行 `download` 时允许无进度输出的最长时间。
 const STALL: Duration = Duration::from_secs(5 * 60);
+/// 交由插件执行 `postprocess.run` 时允许无进度输出的最长时间（适应重型本地推理/处理）。
+const POSTPROCESS_STALL: Duration = Duration::from_secs(15 * 60);
 /// 进程退出后等待读取完标准错误管道的时限。
 pub(crate) const STDERR_WAIT: Duration = Duration::from_secs(1);
 /// 发送强制终止信号后等待进程退出的时限。
@@ -87,6 +90,16 @@ pub struct RunnerConfig {
     pub initial_proxy: String,
     /// 协议 2 子进程启动握手 `hello.speed_limit` 初始限速（字节/秒）。
     pub initial_speed_limit: Option<u64>,
+}
+
+/// 拉起单请求插件子进程的沙盒与角色选项。
+struct SpawnRoleOptions<'a> {
+    extra_rw_dirs: &'a [PathBuf],
+    extra_ro_files: &'a [PathBuf],
+    role: SessionRole,
+    suppress_stderr: bool,
+    route: Option<&'a str>,
+    dying: &'a Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 /// 一个已通过 `hello` 握手的单请求插件子进程（无状态模式或 `hello_check` 使用）。
@@ -2211,6 +2224,201 @@ impl Runner {
         result
     }
 
+    /// 执行协议第 3 版 `postprocess.run` 后处理动作：
+    /// - 源文件仅以只读方式暴露给隔离沙盒进程，绝不授予源下载目录写权限，执行前后双检原文件指纹防篡改；
+    /// - 宿主在受控缓存目录下创建专属临时目录 `.solen-pp-tmp-<uuid>` 供插件写出，校验输出严格位于该目录内且非空、非符号链接；
+    /// - 返回的 [`PostprocessRunLease`] 持有该临时目录生命周期，释放（Drop）或失败/取消时自动彻底清理 `.solen-pp-tmp-*`。
+    pub async fn postprocess_run(
+        &self,
+        request: &PostprocessRunRequest,
+        progress: &(dyn Fn(PostprocessProgress) + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<PostprocessRunLease, PluginError> {
+        if self.closing.is_cancelled() || self.slots.is_closed() {
+            return Err(PluginError::Replacing);
+        }
+        if self.config.plugin.manifest.protocol < PROTOCOL_V3 {
+            return Err(PluginError::Unsupported(format!(
+                "插件 {} 为协议第 {} 版，不支持 postprocess.run",
+                self.id(),
+                self.config.plugin.manifest.protocol
+            )));
+        }
+        self.ensure_op(Op::PostprocessRun)?;
+        let action_spec = self
+            .config
+            .plugin
+            .manifest
+            .provides
+            .as_ref()
+            .and_then(|p| p.postprocess.as_ref())
+            .and_then(|pp| pp.action(&request.action))
+            .ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "插件 {} 未声明后处理动作 {:?}",
+                    self.id(),
+                    request.action
+                ))
+            })?;
+        let normalized_params = action_spec
+            .validate_and_normalize_params(&request.params)
+            .map_err(PluginError::Other)?;
+
+        let (canon_input, before_len, before_sha) = fingerprint_regular_file(&request.input)?;
+
+        let pp_root = self.config.cache_dir.join("postprocess");
+        let roots = [
+            self.config.cache_dir.as_path(),
+            self.config.data_dir.as_path(),
+        ];
+        solen_sandbox::ensure_verified_dir(&roots, &pp_root).map_err(|err| {
+            PluginError::Disk(format!(
+                "创建后处理暂存根目录 {} 失败：{err}",
+                pp_root.display()
+            ))
+        })?;
+        let tmp_name = format!(".solen-pp-tmp-{}", new_postprocess_uuid());
+        let tmp_dir = pp_root.join(&tmp_name);
+        solen_sandbox::ensure_verified_dir(&roots, &tmp_dir).map_err(|err| {
+            PluginError::Disk(format!(
+                "创建后处理专属临时目录 {} 失败：{err}",
+                tmp_dir.display()
+            ))
+        })?;
+        let canon_tmp = std::fs::canonicalize(&tmp_dir).map_err(|err| {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            PluginError::Disk(format!(
+                "规整后处理临时目录 {} 失败：{err}",
+                tmp_dir.display()
+            ))
+        })?;
+        if canon_input.starts_with(&canon_tmp) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(PluginError::Other(
+                "源输入文件不能位于插件后处理临时目录内".to_owned(),
+            ));
+        }
+
+        let lease_guard = TempDirCleanupGuard::new(tmp_dir.clone());
+
+        let (mut worker, _) = self
+            .spawn_and_greet_with_options(
+                SpawnRoleOptions {
+                    extra_rw_dirs: std::slice::from_ref(&tmp_dir),
+                    extra_ro_files: std::slice::from_ref(&canon_input),
+                    role: SessionRole::Worker,
+                    suppress_stderr: false,
+                    route: None,
+                    dying: &self.dying,
+                },
+                cancel,
+            )
+            .await?;
+
+        let id = worker.next_id;
+        worker.next_id += 1;
+        let payload = serde_json::json!({
+            "id": id,
+            "op": Op::PostprocessRun.as_str(),
+            "action": request.action,
+            "input": canon_input.to_string_lossy(),
+            "output_dir": canon_tmp.to_string_lossy(),
+            "params": normalized_params,
+        });
+
+        if let Err(reason) = send_line(&mut worker, &payload).await {
+            await_worker_stderr(&mut worker).await;
+            let err = PluginError::Crashed(with_stderr(&reason, &worker));
+            worker.stop().await;
+            return Err(err);
+        }
+
+        let result = loop {
+            let waited = wait_line(&mut worker, POSTPROCESS_STALL, cancel).await;
+            let line = match waited {
+                Waited::Line(Ok(line)) => line,
+                Waited::Line(Err(reason)) => {
+                    await_worker_stderr(&mut worker).await;
+                    break Err(PluginError::Crashed(with_stderr(&reason, &worker)));
+                }
+                Waited::TimedOut => break Err(PluginError::TimedOut(POSTPROCESS_STALL.as_secs())),
+                Waited::Cancelled => break Err(PluginError::Cancelled),
+            };
+            let env = match worker.reply(&line) {
+                Ok(env) => env,
+                Err(error) => {
+                    break Err(PluginError::Crashed(with_stderr(
+                        &format!("postprocess.run 响应解析失败：{error}"),
+                        &worker,
+                    )));
+                }
+            };
+            if env.id != id {
+                break Err(PluginError::Crashed(format!(
+                    "响应编号 {} 与请求编号 {id} 不一致",
+                    env.id
+                )));
+            }
+            if env.ok.is_none()
+                && env.error.is_none()
+                && (env.progress.is_some() || env.stage.is_some())
+            {
+                let permille = env.progress.as_ref().and_then(|p| {
+                    if let Some(pct) = p.percent
+                        && pct.is_finite()
+                    {
+                        return Some(((pct.clamp(0.0, 100.0)) * 10.0).round() as u16);
+                    }
+                    if let (Some(done), Some(total)) = (p.bytes, p.total)
+                        && done.is_finite()
+                        && total.is_finite()
+                        && total > 0.0
+                    {
+                        let ratio = (done / total).clamp(0.0, 1.0);
+                        return Some((ratio * 1000.0).round() as u16);
+                    }
+                    None
+                });
+                let detail = env.progress.as_ref().and_then(|p| p.detail.clone());
+                progress(PostprocessProgress {
+                    permille,
+                    stage: env.stage,
+                    detail,
+                });
+                continue;
+            }
+            match (env.ok, env.error) {
+                (Some(ok_val), None) => break Ok(ok_val),
+                (None, Some(err)) => break Err(self.sanitize_wire_error(err, true)),
+                _ => {
+                    break Err(PluginError::Crashed(with_stderr(
+                        "postprocess.run 最终响应须恰好包含 ok 或 error 之一",
+                        &worker,
+                    )));
+                }
+            }
+        };
+
+        worker.stop().await;
+        let ok_val = result?;
+
+        // 严格核验执行前后源输入文件未被任何方式修改或覆盖
+        let (_, after_len, after_sha) = fingerprint_regular_file(&canon_input).map_err(|err| {
+            PluginError::Crashed(format!(
+                "后处理执行后源输入文件不可用，已拒绝采纳输出：{err}"
+            ))
+        })?;
+        if after_len != before_len || after_sha != before_sha {
+            return Err(PluginError::Crashed(
+                "检测到源输入文件在插件后处理期间被篡改，已中止并清理临时输出".to_owned(),
+            ));
+        }
+
+        let output = parse_postprocess_run_ok(ok_val, &canon_tmp).map_err(PluginError::Crashed)?;
+        let temp_dir = lease_guard.disarm();
+        Ok(PostprocessRunLease { output, temp_dir })
+    }
+
     /// 创建一次 HLS 下载专属的回调会话，用于复用子进程处理 `key` / `segment` 回调。
     pub fn hook_session(self: &Arc<Self>, work_dir: Option<&Path>) -> HookSession {
         self.hook_session_for_account(work_dir, None)
@@ -2703,6 +2911,33 @@ impl Runner {
         dying: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
         cancel: &CancellationToken,
     ) -> Result<(Worker, HelloAck), PluginError> {
+        self.spawn_and_greet_with_options(
+            SpawnRoleOptions {
+                extra_rw_dirs,
+                extra_ro_files: &[],
+                role,
+                suppress_stderr,
+                route,
+                dying,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    async fn spawn_and_greet_with_options(
+        &self,
+        opts: SpawnRoleOptions<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(Worker, HelloAck), PluginError> {
+        let SpawnRoleOptions {
+            extra_rw_dirs,
+            extra_ro_files,
+            role,
+            suppress_stderr,
+            route,
+            dying,
+        } = opts;
         self.check_runtimes_present()?;
         let protocol = self.config.plugin.manifest.protocol;
         let (mode, raw_scope) = self.config.plugin.manifest.effective_session();
@@ -2812,6 +3047,7 @@ impl Runner {
                     &proc_data_dir,
                     &proc_cache_dir,
                     extra_rw_dirs,
+                    extra_ro_files,
                 )?;
                 effective_python = policy.effective_program(python);
                 sandbox_policy = Some(policy);
@@ -2968,6 +3204,7 @@ impl Runner {
         data_dir: &Path,
         cache_dir: &Path,
         extra_rw_dirs: &[PathBuf],
+        extra_ro_files: &[PathBuf],
     ) -> Result<solen_sandbox::Policy, PluginError> {
         let mut policy = solen_sandbox::Policy::new();
         policy
@@ -2999,6 +3236,9 @@ impl Runner {
             .allow_read_write_dir(cache_dir);
         for dir in extra_rw_dirs {
             policy.allow_read_write_dir(dir);
+        }
+        for file in extra_ro_files {
+            policy.allow_read_only_file(file);
         }
         Ok(policy)
     }
@@ -4031,6 +4271,116 @@ struct WireProgress {
     bytes: Option<f64>,
     #[serde(default)]
     total: Option<f64>,
+    #[serde(default)]
+    percent: Option<f64>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+/// `postprocess.run` 成功返回的受控临时沙盒租约：持有结果文件路径及临时目录，Drop 时自动清理 `.solen-pp-tmp-*`。
+#[derive(Debug)]
+pub struct PostprocessRunLease {
+    pub output: PostprocessRunOutput,
+    temp_dir: PathBuf,
+}
+
+impl PostprocessRunLease {
+    pub fn temp_dir(&self) -> &Path {
+        &self.temp_dir
+    }
+}
+
+impl Drop for PostprocessRunLease {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+struct TempDirCleanupGuard {
+    dir: Option<PathBuf>,
+}
+
+impl TempDirCleanupGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(mut self) -> PathBuf {
+        self.dir.take().expect("TempDirCleanupGuard 尚未释放")
+    }
+}
+
+impl Drop for TempDirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+static PP_UUID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn new_postprocess_uuid() -> String {
+    let seq = PP_UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn fingerprint_regular_file(path: &Path) -> Result<(PathBuf, u64, [u8; 32]), PluginError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        PluginError::Disk(format!("无法访问后处理输入文件 {}：{err}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PluginError::Other(format!(
+            "后处理输入文件不能为符号链接：{}",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(PluginError::Other(format!(
+            "后处理输入路径必须为常规文件：{}",
+            path.display()
+        )));
+    }
+    let canon = std::fs::canonicalize(path).map_err(|err| {
+        PluginError::Disk(format!("规整后处理输入路径 {} 失败：{err}", path.display()))
+    })?;
+    let mut file = std::fs::File::open(&canon).map_err(|err| {
+        PluginError::Disk(format!(
+            "打开后处理输入文件 {} 失败：{err}",
+            canon.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).map_err(|err| {
+            PluginError::Disk(format!(
+                "读取后处理输入文件 {} 失败：{err}",
+                canon.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((canon, total, digest))
 }
 
 enum Waited {
