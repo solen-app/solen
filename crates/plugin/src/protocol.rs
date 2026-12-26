@@ -18,6 +18,7 @@ const UNSAFE_EXTENSIONS: &[&str] = &[
     "bat",
     "cmd",
     "com",
+    "command",
     "cpl",
     "description",
     "dll",

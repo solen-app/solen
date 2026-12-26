@@ -754,6 +754,9 @@ impl ToolboxView {
                 let uid = self.alloc_step_uid();
                 self.steps.insert(0, item.instantiate(uid));
                 self.selected_step = Some(0);
+                // 切换选中步骤后立刻清空旧步骤文本输入框映射，防止跨步骤回写污染
+                self.param_text_inputs.clear();
+                self.param_inputs_step_uid = None;
                 self.dirty = true;
                 0
             }
@@ -914,6 +917,7 @@ impl ToolboxView {
     pub(super) fn sync_steps_from_inputs(&mut self, cx: &Context<Self>) {
         if let Some(idx) = self.selected_step
             && let Some(step) = self.steps.get_mut(idx)
+            && self.param_inputs_step_uid.as_deref() == Some(step.uid.as_str())
         {
             for (key, input) in &self.param_text_inputs {
                 let value = input.read(cx).value().trim().to_owned();
@@ -1062,10 +1066,10 @@ impl ToolboxView {
     }
 }
 
-/// 将内置默认预设名称按当前界面语言本地化（若用户已自定义改名则保留用户输入）。
-pub fn display_preset_name(preset: &PipelinePreset) -> String {
-    if preset.builtin {
-        match (preset.id.as_str(), preset.name.as_str()) {
+/// 按可选内置预设编号将默认预设名称本地化为当前界面语言（用户自定义名原样保留）。
+pub fn display_preset_name_by_id(preset_id: Option<&str>, stored_name: &str) -> String {
+    if let Some(id) = preset_id {
+        match (id, stored_name) {
             ("preset-remux-mkv", "无损转封装 MKV") => {
                 return tr!("无损转封装 MKV", "無損轉封裝 MKV", "Lossless Remux MKV").to_owned();
             }
@@ -1087,7 +1091,16 @@ pub fn display_preset_name(preset: &PipelinePreset) -> String {
             _ => {}
         }
     }
-    preset.name.clone()
+    stored_name.to_owned()
+}
+
+/// 将内置默认预设名称按当前界面语言本地化（若用户已自定义改名则保留用户输入）。
+pub fn display_preset_name(preset: &PipelinePreset) -> String {
+    if preset.builtin {
+        display_preset_name_by_id(Some(preset.id.as_str()), &preset.name)
+    } else {
+        preset.name.clone()
+    }
 }
 
 /// 将自动触发规则格式化为三语简短标签。

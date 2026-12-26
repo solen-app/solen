@@ -174,10 +174,13 @@ impl Shared {
             &self.data_dir.join("tmp").join("pipeline"),
             ".solen-pp-work-",
         );
-        let plugins_cache_root = self.data_dir.join("cache").join("plugins");
-        if let Ok(plugin_dirs) = fs::read_dir(&plugins_cache_root) {
+        let plugins_installed_root = self.plugins.home().root().join("installed");
+        if let Ok(plugin_dirs) = fs::read_dir(&plugins_installed_root) {
             for entry in plugin_dirs.flatten() {
-                sweep_orphan_prefixed_dirs(&entry.path().join("postprocess"), ".solen-pp-tmp-");
+                sweep_orphan_prefixed_dirs(
+                    &entry.path().join("cache").join("postprocess"),
+                    ".solen-pp-tmp-",
+                );
             }
         }
     }

@@ -338,11 +338,13 @@ impl ToolboxView {
             PipelineJobStatus::Cancelled => (tr!("已停止", "已停止", "Stopped"), theme::warn()),
         };
         let pct = f32::from(job.progress_permille.min(1000)) / 10.0;
+        let shown_preset =
+            super::display_preset_name_by_id(job.preset_id.as_deref(), &job.preset_name);
         let step_line = match job.status {
             PipelineJobStatus::Running | PipelineJobStatus::Queued => {
                 let idx = (job.current_step_index + 1).min(job.total_steps.max(1));
                 let step_name = if job.current_step_label.is_empty() {
-                    job.preset_name.clone()
+                    shown_preset.clone()
                 } else {
                     job.current_step_label.clone()
                 };
@@ -359,7 +361,7 @@ impl ToolboxView {
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
                 .map(|n| n.to_owned())
-                .unwrap_or_else(|| job.preset_name.clone()),
+                .unwrap_or(shown_preset),
             PipelineJobStatus::Failed => job
                 .error
                 .clone()

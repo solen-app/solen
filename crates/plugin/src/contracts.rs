@@ -1336,11 +1336,15 @@ pub fn parse_postprocess_run_ok(
     if !canon_out.starts_with(&canon_tmp) {
         return Err("postprocess.run 输出文件真实路径逃逸出临时沙盒目录".to_owned());
     }
-    if let Some(ext) = canon_out.extension().and_then(|e| e.to_str()) {
-        if ext.is_empty()
-            || ext.len() > 16
-            || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-            || crate::protocol::is_unsafe_extension(ext)
+    if let Some(raw_ext) = canon_out.extension() {
+        let ext = raw_ext
+            .to_str()
+            .ok_or_else(|| "postprocess.run 输出文件扩展名包含非 UTF-8 字符".to_owned())?;
+        let lower = ext.to_ascii_lowercase();
+        if lower.is_empty()
+            || lower.len() > 16
+            || !lower.bytes().all(|b| b.is_ascii_alphanumeric())
+            || crate::protocol::is_unsafe_extension(&lower)
         {
             return Err(format!(
                 "postprocess.run 输出文件包含不安全或非法扩展名：{ext:?}"
@@ -2900,16 +2904,18 @@ mod tests {
             .is_err()
         );
 
-        // 运行期返回不安全扩展名（如 .exe / .command）必须拦截
+        // 运行期返回不安全扩展名（含大小写变体 .exe / .EXE / .Command）必须拦截
         let tmp = std::env::temp_dir().join(format!("solen-pp-ext-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let bad_exe = tmp.join("payload.exe");
-        std::fs::write(&bad_exe, b"MZ-fake").unwrap();
-        assert!(
-            parse_postprocess_run_ok(json!({ "output": "payload.exe" }), &tmp).is_err(),
-            "运行期返回 .exe 输出应被拦截"
-        );
+        for bad_name in ["payload.exe", "payload.EXE", "script.Command"] {
+            let bad_path = tmp.join(bad_name);
+            std::fs::write(&bad_path, b"MZ-fake").unwrap();
+            assert!(
+                parse_postprocess_run_ok(json!({ "output": bad_name }), &tmp).is_err(),
+                "运行期返回 {bad_name} 输出应被拦截"
+            );
+        }
         let ok_mp4 = tmp.join("result.mp4");
         std::fs::write(&ok_mp4, b"ok-video").unwrap();
         assert!(parse_postprocess_run_ok(json!({ "output": "result.mp4" }), &tmp).is_ok());

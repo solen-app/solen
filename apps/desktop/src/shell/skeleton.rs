@@ -3063,11 +3063,13 @@ impl Shell {
                 theme::warn(),
             ),
         };
+        let shown_preset =
+            crate::toolbox::display_preset_name_by_id(job.preset_id.as_deref(), &job.preset_name);
         let detail_line = match job.status {
             solen_app::PipelineJobStatus::Queued | solen_app::PipelineJobStatus::Running => {
                 let idx = (job.current_step_index + 1).min(job.total_steps.max(1));
                 let step_label = if job.current_step_label.is_empty() {
-                    job.preset_name.clone()
+                    shown_preset.clone()
                 } else {
                     job.current_step_label.clone()
                 };
@@ -3075,7 +3077,7 @@ impl Shell {
                     "{} · 第 {idx}/{} 步（{step_label}）· {pct:.0}% · 原视频可直接播放",
                     "{} · 第 {idx}/{} 步（{step_label}）· {pct:.0}% · 原影片可直接播放",
                     "{} · Step {idx}/{} ({step_label}) · {pct:.0}% · Original ready to play",
-                    job.preset_name,
+                    shown_preset,
                     job.total_steps.max(1)
                 )
             }
@@ -3084,12 +3086,12 @@ impl Shell {
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
-                .map(|name| format!("{} → {name}", job.preset_name))
-                .unwrap_or_else(|| job.preset_name.clone()),
+                .map(|name| format!("{shown_preset} → {name}"))
+                .unwrap_or(shown_preset),
             solen_app::PipelineJobStatus::Failed => job.error.clone().unwrap_or_else(|| {
                 tr!("本地处理步骤失败", "本機處理步驟失敗", "Local step failed").to_owned()
             }),
-            solen_app::PipelineJobStatus::Cancelled => job.preset_name.clone(),
+            solen_app::PipelineJobStatus::Cancelled => shown_preset,
         };
         let output_path = job.output_path.clone();
 
