@@ -109,13 +109,15 @@ impl TranscodeRuntime {
 }
 
 impl Shared {
-    /// 启动时恢复因上次异常退出或断电中断的转码作业（标为 `failed` 供零源流量重试）。
+    /// 启动时恢复因上次异常退出或断电中断的转码作业（标为 `failed` 供零源流量重试）
+    /// 与停留在 `recording` 的直播预约（按是否已到 `end_at` 恢复为 `done` 或 `polling`）。
     pub(super) fn recover_transcode_on_start(&self) {
         let mut store = lock(&self.store);
-        let _ = self.write_in(
-            &mut store,
-            transcode_store::recover_interrupted_transcode_jobs,
-        );
+        let _ = self.write_in(&mut store, |tx| {
+            let _ = transcode_store::recover_interrupted_transcode_jobs(tx)?;
+            let _ = transcode_store::recover_interrupted_live_reservations(tx)?;
+            Ok(())
+        });
     }
 
     /// 优雅停录正在录制的直播任务；若任务仍处于准备中或排队中，则直接取消/暂停，防止漏停导致无限录制。
@@ -232,16 +234,37 @@ fn spawn_transcode_worker(
             let job_for_blocking = job.clone();
             let config_for_blocking = config.clone();
             let join = tokio::task::spawn_blocking(move || {
+                if cancel_for_blocking.is_cancelled() {
+                    return Err(TranscodeError::Cancelled);
+                }
+                // 首次运行立即在后台线程计算并落库锁定原件 SHA-256，确保后续任何失败/取消/断电重试均严格校验原件未被篡改
+                let mut freshly_locked_sha: Option<String> = None;
+                if job_for_blocking.source_sha256.is_none() {
+                    let _ = validate_regular_input(&job_for_blocking.source_path)?;
+                    let sha = component::sha256_file(&job_for_blocking.source_path)?;
+                    {
+                        let mut store = lock(&shared_for_blocking.store);
+                        let _ = shared_for_blocking.write_in(&mut store, |tx| {
+                            transcode_store::lock_transcode_source_sha256(tx, job_id, &sha)
+                        });
+                    }
+                    freshly_locked_sha = Some(sha);
+                }
                 let ffmpeg =
                     resolve_active_ffmpeg(&shared_for_blocking.data_dir, &config_for_blocking)?;
                 let prefer_hw = job_for_blocking
                     .prefer_hw_accel
                     .unwrap_or(config_for_blocking.prefer_hw_accel);
+                let expected_sha = job_for_blocking
+                    .source_sha256
+                    .as_deref()
+                    .or(freshly_locked_sha.as_deref());
                 let params = RunTranscodeParams {
                     ffmpeg: &ffmpeg,
                     config: &config_for_blocking,
                     source_path: &job_for_blocking.source_path,
-                    expected_source_sha256: job_for_blocking.source_sha256.as_deref(),
+                    expected_source_sha256: expected_sha,
+                    precomputed_source_sha256: freshly_locked_sha.as_deref(),
                     preset: &job_for_blocking.preset,
                     output_dir: job_for_blocking.output_dir.as_deref(),
                     output_name: job_for_blocking.output_name.as_deref(),
@@ -882,8 +905,9 @@ impl Handle {
             if shared.closed.load(Ordering::Relaxed) {
                 return Err(TranscodeError::Cancelled);
             }
-            let _guard = lock(&shared.transcode.component_lock);
+            let guard = lock(&shared.transcode.component_lock);
             let state = component::install_verified_archive(&shared.data_dir, &spec)?;
+            drop(guard);
             shared.transcode.notify();
             emit_config_changed(&shared);
             Ok(state)
@@ -899,8 +923,9 @@ impl Handle {
             if shared.closed.load(Ordering::Relaxed) {
                 return Err(TranscodeError::Cancelled);
             }
-            let _guard = lock(&shared.transcode.component_lock);
+            let guard = lock(&shared.transcode.component_lock);
             let state = component::rollback_component(&shared.data_dir)?;
+            drop(guard);
             shared.transcode.notify();
             emit_config_changed(&shared);
             Ok(state)
@@ -914,8 +939,9 @@ impl Handle {
             if shared.closed.load(Ordering::Relaxed) {
                 return Err(TranscodeError::Cancelled);
             }
-            let _guard = lock(&shared.transcode.component_lock);
+            let guard = lock(&shared.transcode.component_lock);
             component::uninstall_component(&shared.data_dir)?;
+            drop(guard);
             emit_config_changed(&shared);
             Ok(())
         })
@@ -1122,7 +1148,7 @@ impl Handle {
         }
         self.shared.transcode.cancel_reservation_token(id);
         let now = unix_now();
-        let (updated, active_tid) = {
+        let (updated, active_tid, changed) = {
             let mut store = lock(&self.shared.store);
             let existing = store
                 .transaction()
@@ -1131,8 +1157,8 @@ impl Handle {
                 return Ok(None);
             };
             let tid = res.active_task_id;
-            let updated = if res.status.is_active() {
-                self.shared.write_in(&mut store, |tx| {
+            if res.status.is_active() {
+                let saved = self.shared.write_in(&mut store, |tx| {
                     transcode_store::update_live_reservation_state_guarded(
                         tx,
                         id,
@@ -1151,16 +1177,18 @@ impl Handle {
                             finished_at: Some(now),
                         },
                     )
-                })?
+                })?;
+                let changed = saved.is_some();
+                (saved, tid, changed)
             } else {
-                Some(res)
-            };
-            (updated, tid)
+                // 已处于终态的记录不再重发事件，避免误触发 AfterQueueAction 的失败门禁
+                (Some(res), tid, false)
+            }
         };
         if let Some(tid) = active_tid {
             self.shared.stop_or_pause_task(tid);
         }
-        if let Some(snap) = &updated {
+        if changed && let Some(snap) = &updated {
             self.shared
                 .events
                 .send(Event::LiveReservationChanged(Box::new(snap.clone())));

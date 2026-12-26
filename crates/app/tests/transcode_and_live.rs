@@ -981,5 +981,154 @@ fn transcode_validation_management_and_live_reservation_expiry() {
         }
     });
 
+    // 5. 复核回归（高危 2）：清理已 Failed 的历史直播预约不得重发 Failed 事件，也不得阻断 AfterQueueAction
+    handle.set_after_queue_action(AfterQueueAction::Sleep);
+    assert!(handle.live_reservation_remove(expired_res.id).unwrap());
+    std::thread::sleep(Duration::from_millis(1200));
+    while let Ok(ev) = events.try_recv() {
+        if let Event::LiveReservationChanged(res) = ev {
+            assert_ne!(
+                res.id, expired_res.id,
+                "删除历史 Failed 预约不得重发 LiveReservationChanged 事件"
+            );
+        }
+    }
+    let aq = handle.after_queue_state();
+    assert_eq!(aq.action, AfterQueueAction::Sleep);
+    assert!(
+        aq.blocked_reasons.is_empty(),
+        "删除历史 Failed 预约不得误阻断 AfterQueueAction: {aq:?}"
+    );
+    handle.cancel_after_queue_countdown();
+
     service.close().unwrap();
+}
+
+#[test]
+fn review_regressions_source_sha_lock_on_retry_and_live_recording_crash_recovery() {
+    let dir = test_dir("review_regressions");
+    let db_path = dir.join("solen.db");
+    let src = dir.join("source.ts");
+    std::fs::copy(fixture_ts(), &src).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    // 1. 复核回归（高危 1）：首次运行即使因缺少引擎失败，也已将原件 SHA-256 落库锁定；
+    // 篡改原件后配置引擎重试，必须精确失败为 source-modified。
+    {
+        let (service, mut events) = open_service(&db_path);
+        let handle = (*service).clone();
+        handle
+            .set_transcode_config(TranscodeConfig {
+                engine_mode: TranscodeEngineMode::Component,
+                custom_ffmpeg_path: None,
+                component_manifest_url: None,
+                max_concurrent: 1,
+                min_free_bytes: 0,
+                prefer_hw_accel: false,
+            })
+            .unwrap();
+        let job = handle
+            .transcode_enqueue(NewTranscodeRequest {
+                source_task_id: None,
+                source_path: src.clone(),
+                preset: TranscodePreset::CompatibleMp4,
+                output_dir: Some(dir.clone()),
+                output_name: None,
+                conflict: ConflictPolicy::AutoNumber,
+                prefer_hw_accel: Some(false),
+            })
+            .unwrap();
+        let failed = rt.block_on(wait_transcode_terminal(&mut events, &handle, job.id));
+        assert_eq!(failed.status, TranscodeJobStatus::Failed);
+        assert_eq!(failed.error_kind.as_deref(), Some("component-missing"));
+        assert!(
+            failed.source_sha256.is_some(),
+            "首次失败前必须已落库锁定 source_sha256"
+        );
+
+        // 篡改原文件 1 字节
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[0] ^= 0xFF;
+        std::fs::write(&src, &bytes).unwrap();
+
+        // 若本机有 ffmpeg，切换过去重试必须立刻命中 source-modified
+        if let Some(ffmpeg) = discover_system_ffmpeg() {
+            handle
+                .set_transcode_config(TranscodeConfig {
+                    engine_mode: TranscodeEngineMode::CustomPath,
+                    custom_ffmpeg_path: Some(ffmpeg),
+                    component_manifest_url: None,
+                    max_concurrent: 1,
+                    min_free_bytes: 0,
+                    prefer_hw_accel: false,
+                })
+                .unwrap();
+            let retried = handle.transcode_retry(job.id).unwrap();
+            assert_eq!(retried.status, TranscodeJobStatus::Queued);
+            let tampered = rt.block_on(wait_transcode_terminal(&mut events, &handle, job.id));
+            assert_eq!(tampered.status, TranscodeJobStatus::Failed);
+            assert_eq!(tampered.error_kind.as_deref(), Some("source-modified"));
+        }
+
+        // 2. 复核回归（中危 3）：写入两条模拟崩溃时停留在 recording 的直播预约（一条未到 end_at，一条已过 end_at）
+        let now = jiff::Timestamp::now().as_second();
+        let future_res = handle
+            .live_reservation_create(NewLiveReservation {
+                title: "崩溃恢复续录".to_owned(),
+                url: "http://127.0.0.1:9/future.m3u8".to_owned(),
+                headers: Vec::new(),
+                folder: Some(dir.clone()),
+                start_at: now + 3600,
+                end_at: Some(now + 7200),
+                segment_minutes: None,
+                poll_interval_secs: 60,
+                max_wait_minutes: 60,
+            })
+            .unwrap();
+        let past_res = handle
+            .live_reservation_create(NewLiveReservation {
+                title: "崩溃恢复已结束".to_owned(),
+                url: "http://127.0.0.1:9/past.m3u8".to_owned(),
+                headers: Vec::new(),
+                folder: Some(dir.clone()),
+                start_at: now + 3600,
+                end_at: Some(now + 7200),
+                segment_minutes: None,
+                poll_interval_secs: 60,
+                max_wait_minutes: 60,
+            })
+            .unwrap();
+
+        service.close().unwrap();
+        drop(events);
+        drop(handle);
+        drop(service);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE live_reservation SET status = 'recording', active_task_id = 42, segment_started_at = ?2 WHERE id = ?1",
+            rusqlite::params![future_res.id.0, now - 60],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE live_reservation SET status = 'recording', active_task_id = 43, start_at = ?2, end_at = ?3, segment_started_at = ?2 WHERE id = ?1",
+            rusqlite::params![past_res.id.0, now - 120, now - 10],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (reopened, _events2) = open_service(&db_path);
+        let handle2 = (*reopened).clone();
+        let got_future = handle2
+            .live_reservation_get(future_res.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_future.status, LiveReservationStatus::Polling);
+        assert!(got_future.active_task_id.is_none());
+        let got_past = handle2.live_reservation_get(past_res.id).unwrap().unwrap();
+        assert_eq!(got_past.status, LiveReservationStatus::Done);
+        assert!(got_past.active_task_id.is_none());
+        assert!(got_past.finished_at.is_some());
+        reopened.close().unwrap();
+    }
 }

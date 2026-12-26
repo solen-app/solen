@@ -144,6 +144,8 @@ pub struct RunTranscodeParams<'a> {
     pub config: &'a TranscodeConfig,
     pub source_path: &'a Path,
     pub expected_source_sha256: Option<&'a str>,
+    /// 若调用方刚刚在本轮启动时算过原件 SHA-256（首次锁定路径），可直接传入避免重复全量哈希。
+    pub precomputed_source_sha256: Option<&'a str>,
     pub preset: &'a TranscodePreset,
     pub output_dir: Option<&'a Path>,
     pub output_name: Option<&'a str>,
@@ -176,7 +178,10 @@ pub fn run_transcode(
 
     // 1. 核验原件存在、为常规文件，并计算/核对 SHA-256（保障原件绝对不可变与重试一致性）
     let source_bytes = validate_regular_input(params.source_path)?;
-    let source_sha = sha256_file(params.source_path)?;
+    let source_sha = match params.precomputed_source_sha256 {
+        Some(pre) if !pre.is_empty() => pre.to_owned(),
+        _ => sha256_file(params.source_path)?,
+    };
     if let Some(expected) = params.expected_source_sha256
         && !expected.is_empty()
         && expected != source_sha

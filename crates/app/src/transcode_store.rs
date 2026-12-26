@@ -186,6 +186,47 @@ pub(crate) fn recover_interrupted_transcode_jobs(
     list_transcode_jobs(tx)
 }
 
+/// 进程重启/断电恢复：把上次异常中止时停留在 `recording` 的直播预约按是否已到 `end_at` 恢复为 `done` 或 `polling`，
+/// 避免主任务库将旧运行任务恢复为 `Paused` 后被误判为用户手动暂停而永久取消。
+pub(crate) fn recover_interrupted_live_reservations(tx: &Transaction<'_>) -> Result<usize, Error> {
+    let now = unix_now();
+    let done_n = tx.execute(
+        "UPDATE live_reservation
+         SET status = 'done',
+             active_task_id = NULL,
+             segment_started_at = NULL,
+             last_error = NULL,
+             finished_at = ?1
+         WHERE status = 'recording' AND end_at IS NOT NULL AND end_at <= ?1",
+        params![now],
+    )?;
+    let poll_n = tx.execute(
+        "UPDATE live_reservation
+         SET status = 'polling',
+             active_task_id = NULL,
+             segment_started_at = NULL,
+             last_error = NULL
+         WHERE status = 'recording' AND (end_at IS NULL OR end_at > ?1)",
+        params![now],
+    )?;
+    Ok(done_n + poll_n)
+}
+
+/// 首次锁定转码作业的原文件 SHA-256（仅当原值为 NULL 时写入，后续重试严禁覆写）。
+pub(crate) fn lock_transcode_source_sha256(
+    tx: &Transaction<'_>,
+    id: TranscodeJobId,
+    source_sha256: &str,
+) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE transcode_job
+         SET source_sha256 = COALESCE(source_sha256, ?2)
+         WHERE id = ?1 AND status = 'running'",
+        params![id.0, source_sha256],
+    )?;
+    Ok(())
+}
+
 /// 插入新转码作业的数据库行参数。
 pub(crate) struct NewTranscodeRow<'a> {
     pub source_task_id: Option<TaskId>,
