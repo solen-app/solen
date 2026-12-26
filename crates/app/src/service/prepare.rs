@@ -183,8 +183,293 @@ pub enum Recognized {
     File(Box<FileInfo>),
     /// 只有一档的 HLS（含直播）
     Hls(Box<Probe>),
+    /// HTTP-FLV 实时直播流
+    FlvLive(Box<crate::flv_live::FlvProbeInfo>),
     /// 只有一个文件的种子
     Torrent(Box<TorrentInfo>),
+}
+
+/// 针对必选音轨/字幕语言偏好对来源流轨道的匹配与缺失核对结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequiredTracksCheck {
+    /// 命中必选音轨语言的 `MasterInfo::audio` 下标列表（保序去重）
+    pub matched_audio_indices: Vec<usize>,
+    /// 命中必选字幕语言的受支持 `MasterInfo::subtitles` 下标列表（保序去重）
+    pub matched_subtitle_indices: Vec<usize>,
+    /// 来源中缺失的必选音轨语言标签
+    pub missing_audio_languages: Vec<String>,
+    /// 来源中缺失的必选字幕语言标签
+    pub missing_subtitle_languages: Vec<String>,
+}
+
+impl RequiredTracksCheck {
+    pub fn has_missing(&self) -> bool {
+        !self.missing_audio_languages.is_empty() || !self.missing_subtitle_languages.is_empty()
+    }
+}
+
+/// 核对 HLS / DASH 探测结果在所选画质（`None` 取 `master.selected.variant`）下是否满足设置的必选音轨与字幕语言。
+pub fn resolve_required_hls_tracks(
+    probe: &Probe,
+    variant_idx: Option<usize>,
+    required_audio: &[String],
+    required_subs: &[String],
+) -> RequiredTracksCheck {
+    let mut out = RequiredTracksCheck::default();
+    if required_audio.is_empty() && required_subs.is_empty() {
+        return out;
+    }
+    let Some(master) = &probe.master else {
+        out.missing_audio_languages
+            .extend_from_slice(required_audio);
+        out.missing_subtitle_languages
+            .extend_from_slice(required_subs);
+        return out;
+    };
+    let selected = variant_idx
+        .and_then(|i| master.variants.get(i))
+        .unwrap_or(&master.selected.variant);
+
+    for req_lang in required_audio {
+        let mut found_idx = None;
+        if let Some(group) = selected.audio_group.as_ref() {
+            // 优先匹配同语言主音轨（非 alternate），其次备选音轨
+            found_idx = master
+                .audio
+                .iter()
+                .find(|a| {
+                    &a.group == group
+                        && !a.alternate
+                        && crate::settings::track_language_matches(req_lang, a.language.as_deref())
+                })
+                .or_else(|| {
+                    master.audio.iter().find(|a| {
+                        &a.group == group
+                            && crate::settings::track_language_matches(
+                                req_lang,
+                                a.language.as_deref(),
+                            )
+                    })
+                })
+                .map(|a| a.index);
+        }
+        if let Some(idx) = found_idx {
+            if !out.matched_audio_indices.contains(&idx) {
+                out.matched_audio_indices.push(idx);
+            }
+        } else {
+            let embedded_hit = selected.audio_group.is_none()
+                && master.embedded_audio.iter().any(|&idx| {
+                    master.audio.get(idx).is_some_and(|a| {
+                        crate::settings::track_language_matches(req_lang, a.language.as_deref())
+                    })
+                });
+            if !embedded_hit {
+                out.missing_audio_languages.push(req_lang.clone());
+            }
+        }
+    }
+
+    for req_sub in required_subs {
+        let found_idx = selected.subtitle_group.as_ref().and_then(|group| {
+            // 优先完整非 forced 字幕，其次 forced 字幕
+            master
+                .subtitles
+                .iter()
+                .find(|s| {
+                    &s.group == group
+                        && matches!(s.support, hs_m3u8_core::SubtitleSupport::Supported)
+                        && !s.forced
+                        && crate::settings::track_language_matches(req_sub, s.language.as_deref())
+                })
+                .or_else(|| {
+                    master.subtitles.iter().find(|s| {
+                        &s.group == group
+                            && matches!(s.support, hs_m3u8_core::SubtitleSupport::Supported)
+                            && crate::settings::track_language_matches(
+                                req_sub,
+                                s.language.as_deref(),
+                            )
+                    })
+                })
+                .map(|s| s.index)
+        });
+        if let Some(idx) = found_idx {
+            if !out.matched_subtitle_indices.contains(&idx) {
+                out.matched_subtitle_indices.push(idx);
+            }
+        } else {
+            out.missing_subtitle_languages.push(req_sub.clone());
+        }
+    }
+
+    out
+}
+
+/// 核对网页视频解析结果在所选画质档位下是否满足必选音轨与字幕语言。
+pub fn resolve_required_web_tracks(
+    resolved: &Resolved,
+    choice_idx: usize,
+    required_audio: &[String],
+    required_subs: &[String],
+) -> RequiredTracksCheck {
+    let mut out = RequiredTracksCheck::default();
+    if required_audio.is_empty() && required_subs.is_empty() {
+        return out;
+    }
+    let choice_audio_lang = resolved.choices.get(choice_idx).and_then(|c| {
+        c.audio
+            .as_ref()
+            .and_then(|k| k.language.as_deref())
+            .or_else(|| c.video.as_ref().and_then(|k| k.language.as_deref()))
+    });
+    for req_lang in required_audio {
+        if !crate::settings::track_language_matches(req_lang, choice_audio_lang) {
+            out.missing_audio_languages.push(req_lang.clone());
+        }
+    }
+    let can_have_subtitles = resolved
+        .choices
+        .get(choice_idx)
+        .is_some_and(|c| c.video.is_some() && !c.is_generic_asset());
+    if can_have_subtitles {
+        for req_sub in required_subs {
+            let found_idx = resolved
+                .media
+                .subtitles
+                .iter()
+                .enumerate()
+                .find(|(_, s)| {
+                    !s.auto && crate::settings::track_language_matches(req_sub, Some(&s.language))
+                })
+                .or_else(|| {
+                    resolved.media.subtitles.iter().enumerate().find(|(_, s)| {
+                        crate::settings::track_language_matches(req_sub, Some(&s.language))
+                    })
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = found_idx {
+                if !out.matched_subtitle_indices.contains(&idx) {
+                    out.matched_subtitle_indices.push(idx);
+                }
+            } else {
+                out.missing_subtitle_languages.push(req_sub.clone());
+            }
+        }
+    }
+    out
+}
+
+/// 为网页视频画质计算默认选中的字幕轨下标列表（供自动直下与选轨预览界面共用）。
+///
+/// - 纯音频或无音视频轨通用资产不默认附加字幕；
+/// - 若设置了必选字幕语言，仅返回命中的必选字幕下标；
+/// - 否则优先按界面语言匹配人工字幕，其次选首条人工字幕，再其次选首条原始自动字幕。
+pub fn default_web_subtitles(
+    resolved: &Resolved,
+    choice_idx: usize,
+    ui_lang: crate::Language,
+    required_subs: &[String],
+) -> Vec<usize> {
+    let Some(option) = resolved.choices.get(choice_idx) else {
+        return Vec::new();
+    };
+    if option.video.is_none() || option.is_generic_asset() || resolved.media.subtitles.is_empty() {
+        return Vec::new();
+    }
+    if !required_subs.is_empty() {
+        return resolve_required_web_tracks(resolved, choice_idx, &[], required_subs)
+            .matched_subtitle_indices;
+    }
+    let preferred_tag = ui_lang.tag();
+    let picked = resolved
+        .media
+        .subtitles
+        .iter()
+        .enumerate()
+        .find(|(_, s)| {
+            !s.auto && crate::settings::track_language_matches(preferred_tag, Some(&s.language))
+        })
+        .or_else(|| {
+            resolved
+                .media
+                .subtitles
+                .iter()
+                .enumerate()
+                .find(|(_, s)| !s.auto)
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    vec![picked]
+}
+
+fn web_subtitle_specs(
+    resolved: &Resolved,
+    indices: &[usize],
+) -> Result<Vec<crate::WebSubtitleSpec>, Error> {
+    let mut specs = Vec::with_capacity(indices.len());
+    let mut seen = std::collections::HashSet::with_capacity(indices.len());
+    for &idx in indices {
+        if !seen.insert(idx) {
+            return Err(Error::InvalidInput("不能重复选择同一条字幕轨".to_owned()));
+        }
+        let track = resolved.media.subtitles.get(idx).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "没有第 {idx} 条字幕：只有 {} 条",
+                resolved.media.subtitles.len()
+            ))
+        })?;
+        specs.push(crate::WebSubtitleSpec {
+            language: track.language.clone(),
+            name: track.name.clone(),
+            auto: track.auto,
+        });
+    }
+    Ok(specs)
+}
+
+fn web_embed_supported(container: crate::web::Container, ext: &str) -> bool {
+    match container {
+        crate::web::Container::Mp4 | crate::web::Container::Matroska => true,
+        crate::web::Container::Original => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mp4" | "m4v" | "mov" | "mkv"
+        ),
+    }
+}
+
+/// `⌘K` 粘贴单条链接经纯内存探测（零写库）得到的视频/媒体选轨预览上下文。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PasteVideoPreview {
+    /// 原始粘贴的 HTTP(S) 网址。
+    pub url: Url,
+    /// 实际拉取媒体的地址（若经过插件 `Redirect` 可能与 `url` 不同）。
+    pub media_url: Url,
+    /// 探测时合并得到的请求头（仅驻留内存，入队前绝不落盘）。
+    pub headers: Vec<(String, String)>,
+    /// 媒体展示标题。
+    pub title: String,
+    /// 可选的 `https://` 封面缩略图地址（经宿主受控代理加载）。
+    pub thumbnail: Option<String>,
+    /// 上传者或来源名称。
+    pub uploader: Option<String>,
+    /// 认领并解析的插件编号（普通链接直连探测时为 `None`）。
+    pub plugin_id: Option<String>,
+    /// 插件解析验证通过的账号编号。
+    pub account_id: Option<String>,
+    /// 插件提供的期望校验值。
+    pub expected_checksum: Option<String>,
+    /// 与下载舞台完全同源的可选项（`Quality`、`WebQuality` 或 `Confirm(Hls | File)`）。
+    pub offer: Offer,
+}
+
+/// `⌘K` 纯内存视频探测结论。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PasteVideoProbe {
+    /// 可直接在 `⌘K` 浮层中内嵌渲染统一视频选轨预览组件。
+    Ready(Box<PasteVideoPreview>),
+    /// 需转入下载舞台继续复杂流程（多条目合集、内置网页找流/登录、种子文件、未装推荐插件或直播）。
+    NeedsStage,
 }
 
 impl Offer {
@@ -208,18 +493,28 @@ impl Offer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// HLS / DASH（[`Offer::Quality`] 与认出播放列表的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
-    /// 下标）、输出种类、字幕输出方式、是否只要音频与保存目录
+    /// 下标）、输出种类、字幕输出方式、是否只要音频、可选点播裁切区间、直播录制选项与保存目录
     Hls {
         preference: Preference,
         output: OutputKind,
         subtitles: crate::SubtitleDelivery,
         audio_only: bool,
+        clip: Option<crate::ClipRange>,
+        live_options: crate::LiveRecordOptions,
         folder: PathBuf,
     },
-    /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标、可选封装容器覆盖与保存目录
+    /// HTTP-FLV 直播流确认（认出 FLV 直播的 [`Offer::Confirm`]）：输出容器、可选最大录制时长与保存目录
+    FlvLive {
+        container: crate::FlvLiveContainer,
+        max_duration_secs: Option<u64>,
+        folder: PathBuf,
+    },
+    /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标、可选封装容器覆盖、选中的字幕下标、字幕交付方式与保存目录
     Web {
         choice: usize,
         container: Option<crate::web::Container>,
+        subtitles: Vec<usize>,
+        subtitle_delivery: crate::SubtitleDelivery,
         folder: PathBuf,
     },
     /// 浏览器配对音视频流（认出配对流的 [`Offer::Confirm`]）：输出容器（MP4 或 MKV）与保存目录
@@ -498,6 +793,7 @@ impl Stop {
         Stop::Failed(Failure {
             kind,
             message: message.into(),
+            detail: None,
         })
     }
 
@@ -538,10 +834,10 @@ pub(super) struct Flow {
 
 /// 地址回的是网页而没有解析器认得它时的失败。
 fn not_media() -> Failure {
-    Failure {
-        kind: FailureKind::Malformed,
-        message: "地址返回的是网页，不是视频流或文件".to_owned(),
-    }
+    Failure::with_detail(
+        FailureKind::Malformed,
+        crate::FailureDetail::ExpectedMediaGotPage,
+    )
 }
 
 /// 经设置里的代理 `proxy` 取 `url` 时是不是直连：跟随系统的照此刻的系统代理设置。只用来写连接失败的说明；系统
@@ -665,6 +961,21 @@ pub(super) fn live_candidates(formats: &[Format], max_height: Option<NonZeroU32>
     ranked
 }
 
+/// 按画质偏好与可用性排序并按 URL 去重后的 HTTP-FLV 直播候选列表。
+pub(super) fn flv_live_candidates(
+    formats: &[Format],
+    max_height: Option<NonZeroU32>,
+) -> Vec<&Format> {
+    let mut ranked: Vec<&Format> = formats
+        .iter()
+        .filter(|format| crate::flv_live::is_plugin_flv_live_format(format))
+        .collect();
+    ranked.sort_by(|a, b| compare_live_format(b, a, max_height));
+    let mut seen = BTreeSet::new();
+    ranked.retain(|format| seen.insert(format.url.as_str()));
+    ranked
+}
+
 /// 种子文件取文件主名，其余由地址得出。磁力链接在校验时取显示名或信息哈希。
 pub(super) fn pending_title(url: &Url) -> String {
     match url.scheme() {
@@ -704,7 +1015,7 @@ pub(super) fn default_preference(probe: &Probe) -> Preference {
     }
 }
 
-/// 只接受本次探测提供的画质、所属音轨与单条支持的字幕轨。未指定画质时按探测的默认画质核对音频组与字幕组。
+/// 只接受本次探测提供的画质、所属多音轨（含 `alternate` 与 TS 内声明式多音轨）与多条受支持字幕轨。未指定画质时按探测的默认画质核对音频组与字幕组。
 pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
     let variant = if preference.variant == VariantChoice::Best {
         probe.master.as_ref().map(|master| &master.selected.variant)
@@ -720,64 +1031,90 @@ pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
         Some(variant)
     };
     let audio_ok = match &preference.audio {
-        Renditions::Default | Renditions::None => true,
+        Renditions::Default | Renditions::None | Renditions::All | Renditions::Muxed(_) => true,
+        Renditions::Languages(langs) | Renditions::FirstLanguage(langs) => {
+            !langs.is_empty() && !langs.iter().any(|l| l.contains(['\n', '\r']))
+        }
         Renditions::These(choices) => {
-            let [choice] = choices.as_slice() else {
+            if choices.is_empty() {
                 return false;
-            };
+            }
             let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
                 // 混合音轨没有可核对的语言或轨道标识。
                 return false;
             };
-            probe
-                .master
-                .iter()
-                .flat_map(|master| &master.audio)
-                .any(|audio| {
-                    &audio.group == group
-                        && match choice {
-                            RenditionChoice::Language(language) => {
-                                !audio.alternate
-                                    && audio
-                                        .language
-                                        .as_ref()
-                                        .is_some_and(|found| found.eq_ignore_ascii_case(language))
+            let mut matched_indices = Vec::with_capacity(choices.len());
+            choices.iter().all(|choice| {
+                let found = probe
+                    .master
+                    .iter()
+                    .flat_map(|master| &master.audio)
+                    .find(|audio| {
+                        &audio.group == group
+                            && match choice {
+                                RenditionChoice::Language(language) => {
+                                    !audio.alternate
+                                        && audio.language.as_ref().is_some_and(|found| {
+                                            found.eq_ignore_ascii_case(language)
+                                        })
+                                }
+                                _ => audio.choice() == *choice,
                             }
-                            _ => audio.choice() == *choice,
-                        }
-                })
+                    });
+                let Some(found) = found else {
+                    return false;
+                };
+                if matched_indices.contains(&found.index) {
+                    return false;
+                }
+                matched_indices.push(found.index);
+                true
+            })
         }
-        _ => false,
     };
     if !audio_ok {
         return false;
     }
     match &preference.subtitles {
-        Renditions::None | Renditions::Default => true,
+        Renditions::None | Renditions::Default | Renditions::All => true,
+        Renditions::Muxed(_) => false,
+        Renditions::Languages(langs) | Renditions::FirstLanguage(langs) => {
+            !langs.is_empty() && !langs.iter().any(|l| l.contains(['\n', '\r']))
+        }
         Renditions::These(choices) => {
-            let [choice] = choices.as_slice() else {
+            if choices.is_empty() {
                 return false;
-            };
+            }
             let Some(group) = variant.and_then(|v| v.subtitle_group.as_ref()) else {
                 return false;
             };
-            probe
-                .master
-                .iter()
-                .flat_map(|master| &master.subtitles)
-                .any(|sub| {
-                    &sub.group == group
-                        && matches!(sub.support, hs_m3u8_core::SubtitleSupport::Supported)
-                        && match choice {
-                            RenditionChoice::Language(language) => sub
-                                .language
-                                .as_ref()
-                                .is_some_and(|found| found.eq_ignore_ascii_case(language)),
-                            _ => sub.choice() == *choice,
-                        }
-                })
+            let mut matched_indices = Vec::with_capacity(choices.len());
+            choices.iter().all(|choice| {
+                let found = probe
+                    .master
+                    .iter()
+                    .flat_map(|master| &master.subtitles)
+                    .find(|sub| {
+                        &sub.group == group
+                            && matches!(sub.support, hs_m3u8_core::SubtitleSupport::Supported)
+                            && match choice {
+                                RenditionChoice::Language(language) => sub
+                                    .language
+                                    .as_ref()
+                                    .is_some_and(|found| found.eq_ignore_ascii_case(language)),
+                                _ => sub.choice() == *choice,
+                            }
+                    });
+                let Some(found) = found else {
+                    return false;
+                };
+                if matched_indices.contains(&found.index) {
+                    return false;
+                }
+                matched_indices.push(found.index);
+                true
+            })
         }
-        _ => false,
     }
 }
 
@@ -818,6 +1155,8 @@ struct HlsDraftMode {
     output: OutputKind,
     subtitles: crate::SubtitleDelivery,
     audio_only: bool,
+    clip: Option<crate::ClipRange>,
+    live_options: crate::LiveRecordOptions,
 }
 
 /// 把还没定下的任务 `task` 定下为 HLS 任务的草稿：地址、请求头照 `origin`（网页里找到的流；任务照网页的标题取名），
@@ -851,6 +1190,46 @@ fn hls_draft(
             subtitles: mode.subtitles,
             live: probe.live,
             audio_only: mode.audio_only,
+            clip: mode.clip,
+            live_options: if probe.live {
+                mode.live_options
+            } else {
+                crate::LiveRecordOptions::default()
+            },
+        },
+    }
+}
+
+/// 把还没定下的任务 `task` 定下为 HTTP-FLV 直播录制草稿。
+fn flv_live_draft(
+    task: &Task,
+    probe: &crate::flv_live::FlvProbeInfo,
+    container: crate::FlvLiveContainer,
+    max_duration_secs: Option<u64>,
+    folder: PathBuf,
+    origin: Option<&Origin>,
+) -> Draft {
+    let title = origin
+        .and_then(|o| o.title.clone())
+        .or_else(|| probe.title.clone());
+    Draft {
+        url: origin.map_or_else(|| task.spec.url.clone(), |origin| origin.url.clone()),
+        headers: origin.map_or_else(
+            || task.spec.headers.clone(),
+            |origin| origin.headers.clone(),
+        ),
+        folder,
+        source_page: source_page_of(task, origin),
+        source_browser: task.spec.source_browser,
+        overwrite: false,
+        auto_number: false,
+        ask_duplicate: false,
+        custom_name: None,
+        plugin_account: None,
+        kind: DraftKind::FlvLive {
+            title,
+            container,
+            max_duration_secs,
         },
     }
 }
@@ -905,10 +1284,33 @@ fn hls_next_with_rule(
                 output: OutputKind::Mp4,
                 subtitles: crate::SubtitleDelivery::default(),
                 audio_only: rule.audio_only,
+                clip: None,
+                live_options: crate::LiveRecordOptions::default(),
             },
             folder,
             origin.as_ref(),
         )));
+    }
+    let req_check = if probe.live {
+        RequiredTracksCheck::default()
+    } else {
+        resolve_required_hls_tracks(
+            &probe,
+            None,
+            &settings.required_audio_languages,
+            &settings.required_subtitle_languages,
+        )
+    };
+    if req_check.has_missing() {
+        let offer = if probe.master.is_some() {
+            Offer::Quality(probe)
+        } else {
+            Offer::Confirm(Recognized::Hls(probe))
+        };
+        return Next::ask(Asked {
+            origin,
+            ..Asked::plain(offer)
+        });
     }
     let choose_quality = probe.master.as_ref().is_some_and(|master| {
         let auto_select = !settings.confirm_before_start
@@ -916,12 +1318,28 @@ fn hls_next_with_rule(
             && master.variants.iter().any(|v| v.resolution.is_some());
         master.variants.len() >= 2 && !auto_select
     });
-    let offer = if choose_quality || multiple_audio(&probe) || has_subtitles(&probe) {
+    let need_manual_audio =
+        multiple_audio(&probe) && (probe.live || settings.required_audio_languages.is_empty());
+    let need_manual_subs =
+        has_subtitles(&probe) && (probe.live || settings.required_subtitle_languages.is_empty());
+    let offer = if choose_quality || need_manual_audio || need_manual_subs {
         Offer::Quality(probe)
     } else if settings.confirm_before_start {
         Offer::Confirm(Recognized::Hls(probe))
     } else {
-        let preference = default_preference(&probe);
+        let preference = if !probe.live
+            && (!req_check.matched_audio_indices.is_empty()
+                || !req_check.matched_subtitle_indices.is_empty())
+        {
+            let audios = (!req_check.matched_audio_indices.is_empty())
+                .then_some(req_check.matched_audio_indices.as_slice());
+            let subs = (!req_check.matched_subtitle_indices.is_empty())
+                .then_some(req_check.matched_subtitle_indices.as_slice());
+            crate::preference::track_preference_multi(&probe, None, audios, subs)
+                .unwrap_or_else(|_| default_preference(&probe))
+        } else {
+            default_preference(&probe)
+        };
         let folder = categorized(task, folder, settings, crate::Category::Video);
         return Next::Settle(Box::new(hls_draft(
             task,
@@ -931,6 +1349,8 @@ fn hls_next_with_rule(
                 output: OutputKind::Mp4,
                 subtitles: crate::SubtitleDelivery::default(),
                 audio_only: false,
+                clip: None,
+                live_options: crate::LiveRecordOptions::default(),
             },
             folder,
             origin.as_ref(),
@@ -1036,8 +1456,40 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
             audio: option.audio.clone(),
             container: option.container,
             ext: option.ext.clone(),
+            subtitles: Vec::new(),
+            subtitle_delivery: crate::SubtitleDelivery::Embed,
         })),
     }
+}
+
+fn apply_web_subtitles(
+    draft: &mut Draft,
+    subtitles: Vec<crate::WebSubtitleSpec>,
+    delivery: crate::SubtitleDelivery,
+    fallback_sidecar_if_unsupported: bool,
+) -> Result<(), Error> {
+    if subtitles.is_empty() {
+        return Ok(());
+    }
+    if let DraftKind::Web(web) = &mut draft.kind {
+        let wants_embed = matches!(
+            delivery,
+            crate::SubtitleDelivery::Embed | crate::SubtitleDelivery::Both
+        );
+        let mut effective_delivery = delivery;
+        if wants_embed && !web_embed_supported(web.container, &web.ext) {
+            if fallback_sidecar_if_unsupported {
+                effective_delivery = crate::SubtitleDelivery::SidecarSrt;
+            } else {
+                return Err(Error::InvalidInput(
+                    "当前原格式容器不支持内封软字幕，请改选 MP4 / MKV 或外挂 .srt".to_owned(),
+                ));
+            }
+        }
+        web.subtitles = subtitles;
+        web.subtitle_delivery = effective_delivery;
+    }
+    Ok(())
 }
 
 /// 把还没定下的任务 `task` 定下为 BT 任务的草稿：下种子（续传数据 `resume`）里的 `wanted`。
@@ -1068,6 +1520,29 @@ pub(super) struct ExplicitPostStart {
     suggested_filename: Option<String>,
 }
 
+/// `⌘K` 纯内存视频探测异步句柄：丢弃时触发协作取消令牌，使常驻多路复用插件子进程收到 `cancel` 控制帧并释放并发槽位。
+pub struct PasteProbeHandle {
+    cancel: CancellationToken,
+    join: tokio::task::JoinHandle<Result<PasteVideoProbe, Error>>,
+}
+
+impl Drop for PasteProbeHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl std::future::Future for PasteProbeHandle {
+    type Output = Result<Result<PasteVideoProbe, Error>, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.join).poll(cx)
+    }
+}
+
 /// 准备任务时带的附加信息。
 pub(super) struct AddMeta {
     pub expires_at: Option<std::time::SystemTime>,
@@ -1078,6 +1553,7 @@ pub(super) struct AddMeta {
     pub incognito: bool,
     /// 预绑定的 `(owner_plugin_id, account_id)`，编译期确保所有预绑定调用方显式指明真实源插件
     pub plugin_account: Option<(String, String)>,
+    pub expected_checksum: Option<String>,
     pub proxy: crate::TaskProxy,
     pub speed_limit: Option<std::num::NonZeroU64>,
     pub start_paused: bool,
@@ -1111,9 +1587,13 @@ fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
         draft.custom_name = Some(preset.custom_name);
     }
     if let (
-        Some((preset_out, preset_ao)),
+        Some((preset_out, preset_ao, preset_clip)),
         DraftKind::Hls {
-            output, audio_only, ..
+            output,
+            audio_only,
+            live,
+            clip,
+            ..
         },
     ) = (preset.hls_mode, &mut draft.kind)
     {
@@ -1126,6 +1606,9 @@ fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
             };
         } else if !*audio_only {
             *output = preset_out;
+        }
+        if !*live && clip.is_none() {
+            *clip = preset_clip;
         }
     }
     if let (Some((_, want_container)), DraftKind::Web(web)) = (preset.web_mode, &mut draft.kind)
@@ -1197,6 +1680,62 @@ impl super::Handle {
         };
         output::preview(&draft, &base, torrent, &taken)
     }
+
+    /// 在 `⌘K` 粘贴浮层中对单条网址执行零写库纯内存探测（取消或关闭浮层释放句柄即触发协作取消，数据库零残留）。
+    pub fn probe_paste_video(
+        &self,
+        raw_url: &str,
+        preferred_plugin: Option<String>,
+    ) -> PasteProbeHandle {
+        let shared = self.shared.clone();
+        let raw_url = raw_url.trim().to_owned();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let join = self.runtime().spawn(async move {
+            shared
+                .probe_paste_video(&raw_url, preferred_plugin, task_cancel)
+                .await
+        });
+        PasteProbeHandle { cancel, join }
+    }
+
+    /// 预览 `⌘K` 纯内存选轨结果的输出路径与重名状态（复用与主下载舞台一致的草稿规则，零写库）。
+    pub fn preview_probed_output(
+        &self,
+        preview: &PasteVideoPreview,
+        answer: &Answer,
+        name: Option<&str>,
+    ) -> Result<OutputPreview, Error> {
+        let (draft, base, taken) = {
+            let mut store = lock(&self.shared.store);
+            if self.shared.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            let tx = store.transaction()?;
+            let draft = self
+                .shared
+                .probed_video_draft(&tx, preview, answer.clone(), name)?;
+            let base = output::draft_base(&draft, None, None)?;
+            (draft, base, store::taken_paths(&tx)?)
+        };
+        output::preview(&draft, &base, None, &taken)
+    }
+
+    /// 将 `⌘K` 纯内存选轨结果按用户选定的 `Answer` 原子建任务并直接定稿入队（免二次网络探测）。
+    pub fn enqueue_probed_video(
+        &self,
+        preview: PasteVideoPreview,
+        answer: Answer,
+        name: Option<String>,
+        created_at: i64,
+    ) -> tokio::task::JoinHandle<Result<Task, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            shared
+                .enqueue_probed_video(preview, answer, name, created_at)
+                .await
+        })
+    }
 }
 
 impl Shared {
@@ -1234,6 +1773,7 @@ impl Shared {
                 speed_limit: options.speed_limit,
                 start_paused: options.start_paused,
                 plugin_account: None,
+                expected_checksum: None,
                 redownload_preset: None,
             },
         )
@@ -1261,6 +1801,7 @@ impl Shared {
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: None,
+                expected_checksum: None,
                 redownload_preset: None,
             },
         )
@@ -1292,6 +1833,7 @@ impl Shared {
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: None,
+                expected_checksum: None,
                 redownload_preset: None,
             },
             entry,
@@ -1332,6 +1874,7 @@ impl Shared {
                 speed_limit: None,
                 start_paused: false,
                 plugin_account: None,
+                expected_checksum: None,
                 redownload_preset: None,
             },
         )
@@ -1457,17 +2000,27 @@ impl Shared {
             .await;
 
             let (status, finished, output_update) = match result {
-                Ok(outcome) => (
-                    Status::Done,
-                    Some(outcome.finished),
-                    Some((outcome.path, outcome.renamed_from)),
-                ),
+                Ok(mut outcome) => {
+                    if crate::is_playable_media(&outcome.path) {
+                        let path_for_probe = outcome.path.clone();
+                        let bytes = outcome.finished.bytes;
+                        outcome.finished = tokio::task::spawn_blocking(move || {
+                            super::probe_playable_file_finished(&path_for_probe, bytes)
+                        })
+                        .await
+                        .unwrap_or(outcome.finished);
+                    }
+                    (
+                        Status::Done,
+                        Some(outcome.finished),
+                        Some((outcome.path, outcome.renamed_from)),
+                    )
+                }
                 Err(_) if cancel.is_cancelled() => (
-                    Status::Failed(crate::Failure {
-                        kind: crate::FailureKind::Unrecoverable,
-                        message: "显式 POST 下载已取消（不自动重放，如需重试请重新提交）"
-                            .to_owned(),
-                    }),
+                    Status::Failed(crate::Failure::with_detail(
+                        crate::FailureKind::Unrecoverable,
+                        crate::FailureDetail::PostCancelled,
+                    )),
                     None,
                     None,
                 ),
@@ -1533,6 +2086,7 @@ impl Shared {
             suggested_filename,
             incognito,
             plugin_account,
+            expected_checksum,
             redownload_preset,
             proxy,
             speed_limit,
@@ -1663,6 +2217,9 @@ impl Shared {
         }
         if incognito {
             store::mark_private(&tx, id)?;
+        }
+        if let Some(ref expected) = expected_checksum {
+            store::set_expected_checksum(&tx, id, Some(expected))?;
         }
         if start_paused {
             store::set_status(&tx, id, &Status::Paused)?;
@@ -1868,6 +2425,7 @@ impl Shared {
             && !matches!(
                 answer,
                 Answer::Hls { .. }
+                    | Answer::FlvLive { .. }
                     | Answer::Web { .. }
                     | Answer::Paired { .. }
                     | Answer::Files { .. }
@@ -2414,11 +2972,20 @@ impl Shared {
         } else {
             None
         };
+        let preset = self.redownload_preset(task.id);
+        let force_confirm = preset.as_ref().is_some_and(|p| p.force_confirm);
+        if force_confirm {
+            let mut effective = settings.clone();
+            effective.confirm_before_start = true;
+            return hls_next_with_rule(task, probe, origin, folder, &effective, None);
+        }
         if rule.is_none()
             && !settings.confirm_before_start
             && !multiple_audio(&probe)
-            && let Some((preset_output, preset_audio_only)) =
-                self.redownload_preset(task.id).and_then(|p| p.hls_mode)
+            && settings.required_audio_languages.is_empty()
+            && settings.required_subtitle_languages.is_empty()
+            && let Some((preset_output, preset_audio_only, preset_clip)) =
+                preset.and_then(|p| p.hls_mode)
         {
             let several = probe
                 .master
@@ -2454,6 +3021,8 @@ impl Shared {
                         output: out_kind,
                         subtitles: crate::SubtitleDelivery::default(),
                         audio_only: preset_audio_only,
+                        clip: if probe.live { None } else { preset_clip },
+                        live_options: crate::LiveRecordOptions::default(),
                     },
                     folder,
                     origin.as_ref(),
@@ -2505,10 +3074,10 @@ impl Shared {
             Entry::PreferredPlugin(plugin) => {
                 let (task, folder, settings) = self.unsettled(flow)?;
                 if self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
-                    return Err(Stop::failed(
+                    return Err(Stop::Failed(Failure::with_detail(
                         FailureKind::Unsupported,
-                        "该网站的内容受 DRM 保护，无法下载",
-                    ));
+                        crate::FailureDetail::DrmProtected,
+                    )));
                 }
                 if self
                     .plugin_claims_url_for_paste(&plugin, &task.spec.url, &flow.cancel)
@@ -2528,10 +3097,10 @@ impl Shared {
             } => {
                 let (mut task, folder, settings) = self.unsettled(flow)?;
                 if self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
-                    return Err(Stop::failed(
+                    return Err(Stop::Failed(Failure::with_detail(
                         FailureKind::Unsupported,
-                        "该网站的内容受 DRM 保护，无法下载",
-                    ));
+                        crate::FailureDetail::DrmProtected,
+                    )));
                 }
                 if allow_same_plugin_resolve
                     && let Some(src_pid) = source_plugin
@@ -2676,20 +3245,20 @@ impl Shared {
         }
         let mut unasked: Option<String> = None;
         if !claiming && self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
-            return Err(Stop::failed(
+            return Err(Stop::Failed(Failure::with_detail(
                 FailureKind::Unsupported,
-                "该网站的内容受 DRM 保护，无法下载",
-            ));
+                crate::FailureDetail::DrmProtected,
+            )));
         }
         if claiming {
             loop {
                 self.step(flow, Step::Identifying);
                 match self.claim(&task.spec.url, &flow.cancel).await {
                     Claim::Drm => {
-                        return Err(Stop::failed(
+                        return Err(Stop::Failed(Failure::with_detail(
                             FailureKind::Unsupported,
-                            "该网站的内容受 DRM 保护，无法下载",
-                        ));
+                            crate::FailureDetail::DrmProtected,
+                        )));
                     }
                     Claim::Invariant(reason) => {
                         return Err(Stop::failed(FailureKind::Unrecoverable, reason));
@@ -2709,10 +3278,10 @@ impl Shared {
                     Claim::Nobody if self.plugins.available() => {
                         match self.suggest(&task.spec.url, &flow.cancel).await {
                             Suggest::Drm => {
-                                return Err(Stop::failed(
+                                return Err(Stop::Failed(Failure::with_detail(
                                     FailureKind::Unsupported,
-                                    "该网站的内容受 DRM 保护，无法下载",
-                                ));
+                                    crate::FailureDetail::DrmProtected,
+                                )));
                             }
                             Suggest::Plugin(offer) => {
                                 if self.plugins.state(&offer.id).is_some_and(|s| s.busy()) {
@@ -2821,8 +3390,10 @@ impl Shared {
         }
     }
 
-    /// 认出文件 `info`（照 `source` 取的）之后：可能是种子文件的（见 [`maybe_torrent`]）取回来，是种子就记下、转去
-    /// 取种子信息的那一路（种子已在别的任务里时失败）；不是种子、超过 [`TORRENT_LIMIT`] 的与别的文件照文件任务走。
+    /// 认出文件 `info`（照 `source` 取的）之后：
+    /// - 若为无固定长度的 HTTP-FLV 实时直播流，轻探测 `FLV\x01` 魔数后转入原生 HTTP-FLV 直播录制；
+    /// - 可能是种子文件的（见 [`maybe_torrent`]）取回来，是种子就记下、转去取种子信息的那一路；
+    /// - 其余按常规文件任务走。
     async fn file_or_torrent(
         self: &Arc<Self>,
         flow: &Flow,
@@ -2832,6 +3403,37 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
+        if crate::flv_live::is_http_flv_live_file(&info) {
+            let target_url = origin
+                .as_ref()
+                .map_or_else(|| task.spec.url.clone(), |o| o.url.clone());
+            let target_headers = match origin.as_ref() {
+                Some(o) => self.effective_headers(task.id, &target_url, &o.headers),
+                None => self.effective_headers(task.id, &target_url, &task.spec.headers),
+            };
+            let title = origin
+                .as_ref()
+                .and_then(|o| o.title.clone())
+                .or_else(|| info.file_name.clone());
+            self.step(flow, Step::Probing);
+            match crate::flv_live::probe_http_flv(
+                &target_url,
+                &target_headers,
+                &settings.proxy,
+                title,
+                &flow.cancel,
+            )
+            .await
+            {
+                Ok(probed) => {
+                    return self.flv_live_next(flow, task, probed, origin, folder, settings);
+                }
+                Err(_) if flow.cancel.is_cancelled() => return Err(Stop::Cancelled),
+                Err(_) => {
+                    // 不是有效 FLV 流（如无 Content-Length 的普通文件），回退常规文件链路
+                }
+            }
+        }
         if !maybe_torrent(&info) {
             return self.file_next(flow, task, info, origin, folder, settings);
         }
@@ -2980,12 +3582,14 @@ impl Shared {
     ) -> Result<Next, Stop> {
         // 地址经过重定向时，最后的地址里才有真正的文件名；来自网页找流时保留网页标题；另存重下强制沿用原主名
         let suggested = self.ephemeral_filename(task.id);
-        let forced_name = self.redownload_preset(task.id).map(|p| p.custom_name);
+        let preset = self.redownload_preset(task.id);
+        let force_confirm = preset.as_ref().is_some_and(|p| p.force_confirm);
+        let forced_name = preset.map(|p| p.custom_name);
         let name = forced_name
             .unwrap_or_else(|| resolved_file_name(&info, origin.as_ref(), suggested.as_deref()));
         let cat = settings.categories.classify_file(&name);
         self.rename(flow, task, name)?;
-        Ok(if settings.confirm_before_start {
+        Ok(if settings.confirm_before_start || force_confirm {
             Next::ask(Asked {
                 origin,
                 ..Asked::plain(Offer::Confirm(Recognized::File(Box::new(info))))
@@ -2998,6 +3602,43 @@ impl Shared {
                 folder,
                 origin.as_ref(),
                 suggested.as_deref(),
+            )))
+        })
+    }
+
+    /// 认出 HTTP-FLV 实时直播流之后：开了开始前确认时停下让用户选容器/定时收尾，否则直接定稿开始录制。
+    fn flv_live_next(
+        &self,
+        flow: &Flow,
+        task: &Task,
+        probed: crate::flv_live::FlvProbeInfo,
+        origin: Option<Origin>,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Next, Stop> {
+        let title = origin
+            .as_ref()
+            .and_then(|o| o.title.as_deref())
+            .or(probed.title.as_deref())
+            .map(naming::clean_title)
+            .filter(|s| !s.is_empty());
+        if let Some(title) = title {
+            self.rename(flow, task, title)?;
+        }
+        Ok(if settings.confirm_before_start {
+            Next::ask(Asked {
+                origin,
+                ..Asked::plain(Offer::Confirm(Recognized::FlvLive(Box::new(probed))))
+            })
+        } else {
+            let folder = categorized(task, folder, settings, crate::Category::Video);
+            Next::Settle(Box::new(flv_live_draft(
+                task,
+                &probed,
+                crate::FlvLiveContainer::Mp4,
+                None,
+                folder,
+                origin.as_ref(),
             )))
         })
     }
@@ -3479,6 +4120,7 @@ impl Shared {
                     "没有可下载的格式：{}",
                     no_choice_reason(&resolved.media, resolved.freshness.as_ref())
                 ),
+                detail: None,
             };
             return self
                 .in_page(flow, &task, folder, settings, failure, false)
@@ -3554,9 +4196,21 @@ impl Shared {
             let option = &resolved.choices[chosen];
             let cat = settings.categories.classify_web(option);
             let folder = categorized(task, folder, settings, cat);
-            return Ok(Next::Settle(Box::new(web_draft(
-                task, &resolved, chosen, folder,
-            ))));
+            let mut draft = web_draft(task, &resolved, chosen, folder);
+            let ui_lang = settings.language.unwrap_or_else(crate::Language::system);
+            let sub_indices = default_web_subtitles(
+                &resolved,
+                chosen,
+                ui_lang,
+                &settings.required_subtitle_languages,
+            );
+            if !sub_indices.is_empty()
+                && let Ok(specs) = web_subtitle_specs(&resolved, &sub_indices)
+            {
+                let _ =
+                    apply_web_subtitles(&mut draft, specs, crate::SubtitleDelivery::Embed, true);
+            }
+            return Ok(Next::Settle(Box::new(draft)));
         }
         if let Some((want_audio_only, _)) = self.redownload_preset(task.id).and_then(|p| p.web_mode)
             && !settings.confirm_before_start
@@ -3584,18 +4238,34 @@ impl Shared {
             .choices
             .iter()
             .any(|c| c.video.is_some() && c.short_side().is_some());
+        let req_check = resolve_required_web_tracks(
+            &resolved,
+            resolved.preferred,
+            &settings.required_audio_languages,
+            &settings.required_subtitle_languages,
+        );
         let auto_pick = !settings.confirm_before_start
+            && !req_check.has_missing()
             && (single_video_only || (settings.max_height.is_some() && has_sized_video));
         Ok(if auto_pick {
             let option = &resolved.choices[resolved.preferred];
             let cat = settings.categories.classify_web(option);
             let folder = categorized(task, folder, settings, cat);
-            Next::Settle(Box::new(web_draft(
-                task,
+            let mut draft = web_draft(task, &resolved, resolved.preferred, folder);
+            let ui_lang = settings.language.unwrap_or_else(crate::Language::system);
+            let sub_indices = default_web_subtitles(
                 &resolved,
                 resolved.preferred,
-                folder,
-            )))
+                ui_lang,
+                &settings.required_subtitle_languages,
+            );
+            if !sub_indices.is_empty()
+                && let Ok(specs) = web_subtitle_specs(&resolved, &sub_indices)
+            {
+                let _ =
+                    apply_web_subtitles(&mut draft, specs, crate::SubtitleDelivery::Embed, true);
+            }
+            Next::Settle(Box::new(draft))
         } else {
             Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
         })
@@ -3814,8 +4484,73 @@ impl Shared {
         }
     }
 
-    /// 插件解析出的是直播（正在播，或回放还在处理）：按画质偏好依次探测可由宿主引擎录制的 HLS / DASH 直播清单，
-    /// 首个可用流按探测结果定稿；若无可用清单候选（或探测结果疑似网页拦截）则转交内置网页找流。
+    /// 按序探测插件返回的 HTTP-FLV 直播流候选，返回首个探测成功并验证为合法 FLV 头的流。
+    pub(super) async fn probe_flv_live_candidates(
+        &self,
+        task_id: TaskId,
+        formats: &[Format],
+        proxy: &Proxy,
+        settings: &Settings,
+        title: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(Url, Vec<(String, String)>, crate::flv_live::FlvProbeInfo), Failure> {
+        let candidates = flv_live_candidates(formats, settings.max_height);
+        let mut first_error: Option<Failure> = None;
+        for format in candidates {
+            let Ok(url) = Url::parse(&format.url) else {
+                continue;
+            };
+            let mut headers = format.headers.clone();
+            headers.extend(
+                format
+                    .cookie
+                    .as_ref()
+                    .map(|cookie| ("Cookie".to_owned(), cookie.clone())),
+            );
+            if headers
+                .iter()
+                .any(|(name, value)| check_option_header(name, value).is_err())
+            {
+                continue;
+            }
+            let probe_headers = if headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            {
+                headers.clone()
+            } else {
+                self.with_extension_cookies_for_url(task_id, &url, &headers)
+            };
+            match crate::flv_live::probe_http_flv(
+                &url,
+                &probe_headers,
+                proxy,
+                title.map(str::to_owned),
+                cancel,
+            )
+            .await
+            {
+                Ok(probed) => return Ok((url, headers, probed)),
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return Err(err);
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| Failure {
+            kind: FailureKind::Unsupported,
+            message: "直播没有可直接录制的 HLS、DASH 或 HTTP-FLV 流".to_owned(),
+            detail: None,
+        }))
+    }
+
+    /// 插件解析出的是直播（正在播，或回放还在处理）：
+    /// 优先按画质偏好探测 HLS / DASH 直播清单；若无可用清单但存在 HTTP-FLV 直播候选，则无缝接管为原生 HTTP-FLV 直播录制；
+    /// 仍无可用流时转交内置网页找流。
     async fn live_stream(
         self: &Arc<Self>,
         flow: &Flow,
@@ -3824,10 +4559,14 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
-        if live_candidates(&resolved.media.formats, settings.max_height).is_empty() {
+        let has_hls_or_dash =
+            !live_candidates(&resolved.media.formats, settings.max_height).is_empty();
+        let has_flv = !flv_live_candidates(&resolved.media.formats, settings.max_height).is_empty();
+        if !has_hls_or_dash && !has_flv {
             let failure = Failure {
                 kind: FailureKind::Unsupported,
-                message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+                message: "直播没有可直接录制的 HLS、DASH 或 HTTP-FLV 流".to_owned(),
+                detail: None,
             };
             return self
                 .in_page(flow, task, folder, settings, failure, false)
@@ -3836,64 +4575,108 @@ impl Shared {
         self.step(flow, Step::Probing);
         let proxy = task.proxy.effective(settings.proxy.clone());
         let require_live = resolved.media.live == Live::Now;
-        let ProbedLiveStream {
-            url,
-            headers,
-            probe,
-        } = match self
-            .probe_live_candidates(
+        let title = naming::clean_title(&resolved.media.title);
+
+        if has_hls_or_dash {
+            match self
+                .probe_live_candidates(
+                    task.id,
+                    &resolved.media.formats,
+                    &proxy,
+                    settings,
+                    require_live,
+                    &flow.cancel,
+                )
+                .await
+            {
+                Ok(ProbedLiveStream {
+                    url,
+                    headers,
+                    probe,
+                }) => {
+                    let origin = Origin {
+                        url,
+                        headers,
+                        title: (!title.is_empty()).then_some(title.clone()),
+                        quality: Some((settings.web_preference, settings.max_height)),
+                    };
+                    if let Some(previous) = self.saved_videos(flow.id) {
+                        return previous.with_video(
+                            StreamSource::Plugin(resolved.plugin.clone()),
+                            origin,
+                            Ok(StreamMedia::Hls(Box::new(probe))),
+                        );
+                    }
+                    self.rename(flow, task, title)?;
+                    return Ok(self.hls_next(
+                        task,
+                        Box::new(probe),
+                        Some(origin),
+                        folder,
+                        settings,
+                    ));
+                }
+                Err(LiveProbeError::Cancelled) => return Err(Stop::Cancelled),
+                Err(_) if has_flv => {
+                    // HLS/DASH 候选不可用时继续尝试 HTTP-FLV 直播候选
+                }
+                Err(LiveProbeError::Core(error)) if maybe_a_page(&error) => {
+                    return self
+                        .in_page(flow, task, folder, settings, Failure::of(&error), false)
+                        .await;
+                }
+                Err(LiveProbeError::Core(error)) => {
+                    return Err(Stop::Failed(Failure::of(&error)));
+                }
+                Err(LiveProbeError::InvalidHeaders(reason)) => {
+                    return Err(Stop::failed(FailureKind::Plugin, reason));
+                }
+                Err(LiveProbeError::NotLive) => {
+                    return Err(Stop::failed(
+                        FailureKind::WebGone,
+                        "主播当前未开播或直播已结束",
+                    ));
+                }
+                Err(LiveProbeError::Empty) => {
+                    let failure = Failure {
+                        kind: FailureKind::Unsupported,
+                        message: "直播没有可直接录制的 HLS、DASH 或 HTTP-FLV 流".to_owned(),
+                        detail: None,
+                    };
+                    return self
+                        .in_page(flow, task, folder, settings, failure, false)
+                        .await;
+                }
+            }
+        }
+
+        // HTTP-FLV 直播流候选探测
+        match self
+            .probe_flv_live_candidates(
                 task.id,
                 &resolved.media.formats,
                 &proxy,
                 settings,
-                require_live,
+                (!title.is_empty()).then_some(title.as_str()),
                 &flow.cancel,
             )
             .await
         {
-            Ok(probed) => probed,
-            Err(LiveProbeError::Cancelled) => return Err(Stop::Cancelled),
-            Err(LiveProbeError::Core(error)) if maybe_a_page(&error) => {
-                return self
-                    .in_page(flow, task, folder, settings, Failure::of(&error), false)
-                    .await;
-            }
-            Err(LiveProbeError::Core(error)) => return Err(Stop::Failed(Failure::of(&error))),
-            Err(LiveProbeError::InvalidHeaders(reason)) => {
-                return Err(Stop::failed(FailureKind::Plugin, reason));
-            }
-            Err(LiveProbeError::NotLive) => {
-                return Err(Stop::failed(
-                    FailureKind::WebGone,
-                    "主播当前未开播或直播已结束",
-                ));
-            }
-            Err(LiveProbeError::Empty) => {
-                let failure = Failure {
-                    kind: FailureKind::Unsupported,
-                    message: "直播没有可直接录制的 HLS 或 DASH 清单".to_owned(),
+            Ok((url, headers, probed)) => {
+                let origin = Origin {
+                    url,
+                    headers,
+                    title: (!title.is_empty()).then_some(title),
+                    quality: Some((settings.web_preference, settings.max_height)),
                 };
-                return self
-                    .in_page(flow, task, folder, settings, failure, false)
-                    .await;
+                self.flv_live_next(flow, task, probed, Some(origin), folder, settings)
             }
-        };
-        let title = naming::clean_title(&resolved.media.title);
-        let origin = Origin {
-            url,
-            headers,
-            title: (!title.is_empty()).then_some(title),
-            quality: Some((settings.web_preference, settings.max_height)),
-        };
-        if let Some(previous) = self.saved_videos(flow.id) {
-            return previous.with_video(
-                StreamSource::Plugin(resolved.plugin.clone()),
-                origin,
-                Ok(StreamMedia::Hls(Box::new(probe))),
-            );
+            Err(_) if flow.cancel.is_cancelled() => Err(Stop::Cancelled),
+            Err(failure) => {
+                self.in_page(flow, task, folder, settings, failure, false)
+                    .await
+            }
         }
-        self.rename(flow, task, naming::clean_title(&resolved.media.title))?;
-        Ok(self.hls_next(task, Box::new(probe), Some(origin), folder, settings))
     }
 
     /// 种子：续传数据已存着（种子文件转成的、从任务的地址取回的，或上次取到的）时用它，没有时磁力链接去取、取到即存下；有两个以上文件时
@@ -4038,8 +4821,10 @@ impl Shared {
             let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
             sanitized.headers = safe;
             let changed = lock(&self.video_choices).contains_key(&id)
-                || (matches!(spec.kind, crate::Kind::Hls(_) | crate::Kind::File(_))
-                    && store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
+                || (matches!(
+                    spec.kind,
+                    crate::Kind::Hls(_) | crate::Kind::FlvLive(_) | crate::Kind::File(_)
+                ) && store::get(&tx, id)?.ok_or(Error::NotFound(id))?.spec.url != spec.url);
             (changed || !secret.is_empty()).then_some(secret)
         } else {
             if self.has_extension_cookies(id) {
@@ -4165,10 +4950,25 @@ impl Shared {
                     output,
                     subtitles,
                     audio_only,
+                    clip,
+                    live_options,
                     folder,
                 },
             ) => {
                 absolute(&folder)?;
+                if let Some(range) = clip {
+                    if probe.live {
+                        return Err(Error::InvalidInput("直播流不支持时间段裁切".to_owned()));
+                    }
+                    if range.is_empty() {
+                        return Err(Error::InvalidInput("裁切终点必须晚于起点".to_owned()));
+                    }
+                }
+                if probe.live {
+                    live_options.validate()?;
+                } else if !live_options.is_default() {
+                    return Err(Error::InvalidInput("点播任务不支持直播录制选项".to_owned()));
+                }
                 if !offered(probe, &preference) {
                     return Err(Error::InvalidInput(
                         "选的变体、音轨或字幕不在可选项里".to_owned(),
@@ -4198,16 +4998,34 @@ impl Shared {
                         output,
                         subtitles,
                         audio_only,
+                        clip,
+                        live_options,
                     },
                     folder,
                     origin,
                 )
             }
             (
+                Offer::Confirm(Recognized::FlvLive(probed)),
+                Answer::FlvLive {
+                    container,
+                    max_duration_secs,
+                    folder,
+                },
+            ) => {
+                absolute(&folder)?;
+                if max_duration_secs == Some(0) {
+                    return Err(Error::InvalidInput("最大录制时长必须大于 0 秒".to_owned()));
+                }
+                flv_live_draft(task, probed, container, max_duration_secs, folder, origin)
+            }
+            (
                 Offer::WebQuality(resolved),
                 Answer::Web {
                     choice,
                     container,
+                    subtitles,
+                    subtitle_delivery,
                     folder,
                 },
             ) => {
@@ -4218,9 +5036,14 @@ impl Shared {
                         resolved.choices.len()
                     )));
                 }
+                let option = &resolved.choices[choice];
+                if !subtitles.is_empty() && (option.video.is_none() || option.is_generic_asset()) {
+                    return Err(Error::InvalidInput(
+                        "纯音频或通用文件不支持附加字幕".to_owned(),
+                    ));
+                }
                 let mut draft = web_draft(task, resolved, choice, folder);
                 if let Some(want) = container {
-                    let option = &resolved.choices[choice];
                     if !option.allowed_containers().contains(&want) {
                         let reason = option
                             .mp4_incompatible_reason()
@@ -4233,6 +5056,8 @@ impl Shared {
                         web.ext = option.output_extension_for(want);
                     }
                 }
+                let sub_specs = web_subtitle_specs(resolved, &subtitles)?;
+                apply_web_subtitles(&mut draft, sub_specs, subtitle_delivery, false)?;
                 if let Some(origin) = origin {
                     draft.headers.clone_from(&origin.headers);
                 }
@@ -4515,6 +5340,408 @@ pub(super) fn merge_redirect_headers(
     merged
 }
 
+impl Shared {
+    fn probed_video_draft(
+        &self,
+        tx: &Transaction<'_>,
+        preview: &PasteVideoPreview,
+        answer: Answer,
+        name: Option<&str>,
+    ) -> Result<Draft, Error> {
+        let folder = match &answer {
+            Answer::Hls { folder, .. }
+            | Answer::FlvLive { folder, .. }
+            | Answer::Web { folder, .. }
+            | Answer::Paired { folder, .. }
+            | Answer::Files { folder, .. }
+            | Answer::File { folder } => folder.clone(),
+            _ => {
+                return Err(Error::InvalidInput(
+                    "粘贴视频选轨仅接受直接定稿的下载回答".to_owned(),
+                ));
+            }
+        };
+        let source_page = (preview.media_url != preview.url).then(|| preview.url.clone());
+        let temp_task = Task {
+            id: TaskId(0),
+            spec: crate::TaskSpec {
+                title: preview.title.clone(),
+                url: preview.url.clone(),
+                headers: preview.headers.clone(),
+                source_page,
+                source_browser: None,
+                kind: crate::Kind::Pending(crate::PendingSpec {
+                    folder,
+                    auto_categorize: false,
+                    torrent_info_hash: None,
+                }),
+            },
+            status: Status::Waiting(preview.offer.ask()),
+            work_dir: None,
+            created_at: 0,
+            total: None,
+            result: None,
+            write_only: false,
+            seeding: false,
+            finished_at: None,
+            active: std::time::Duration::ZERO,
+            queue_pos: 0,
+            proxy: Default::default(),
+            speed_limit: None,
+            overwrite: false,
+            renamed_from: None,
+            checksums: Default::default(),
+            expected_checksum: preview.expected_checksum.clone(),
+            batch_id: None,
+            plugin_account: preview.account_id.clone(),
+            account_wait: None,
+            web_saved_bytes: 0,
+            recording: Default::default(),
+            scheduled_at: None,
+            flv_segments: Vec::new(),
+        };
+        let origin = if preview.media_url != preview.url
+            || !preview.headers.is_empty()
+            || (!preview.title.is_empty()
+                && matches!(
+                    preview.offer,
+                    Offer::Quality(_) | Offer::Confirm(Recognized::Hls(_) | Recognized::FlvLive(_))
+                )) {
+            Some(Origin {
+                url: preview.media_url.clone(),
+                headers: preview.headers.clone(),
+                title: (!preview.title.is_empty()).then(|| preview.title.clone()),
+                quality: None,
+            })
+        } else {
+            None
+        };
+        let asked = Asked {
+            origin,
+            ..Asked::plain(preview.offer.clone())
+        };
+        let mut draft = self.output_draft(tx, &temp_task, &asked, answer, name)?;
+        if let Some(ref acc) = preview.account_id {
+            draft.plugin_account = Some(acc.clone());
+        }
+        Ok(draft)
+    }
+
+    async fn probe_paste_video(
+        self: &Arc<Self>,
+        raw_url: &str,
+        preferred_plugin: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<PasteVideoProbe, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Core(CoreError::Cancelled));
+        }
+        let settings = self.settings()?;
+        let lang = settings.language.unwrap_or_else(crate::Language::system);
+
+        let url = Url::parse(raw_url).map_err(|e| {
+            Error::InvalidInput(match lang {
+                crate::Language::Hans => format!("无效的网址：{e}"),
+                crate::Language::Hant => format!("無效的網址：{e}"),
+                crate::Language::English => format!("Invalid URL: {e}"),
+            })
+        })?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(Error::InvalidInput(
+                match lang {
+                    crate::Language::Hans => "仅支持 http 或 https 网址",
+                    crate::Language::Hant => "僅支援 http 或 https 網址",
+                    crate::Language::English => "Only http or https URLs are supported",
+                }
+                .to_owned(),
+            ));
+        }
+        if intake::torrent_source(&url) {
+            return Ok(PasteVideoProbe::NeedsStage);
+        }
+
+        let (installed_drm, _) = self.check_installed_drm_or_claim(&url, &cancel).await;
+        if cancel.is_cancelled() {
+            return Err(Error::Core(CoreError::Cancelled));
+        }
+        if installed_drm {
+            return Err(Error::InvalidInput(
+                match lang {
+                    crate::Language::Hans => "该网站的内容受 DRM 保护，无法下载",
+                    crate::Language::Hant => "該網站的內容受 DRM 保護，無法下載",
+                    crate::Language::English => {
+                        "Content on this site is DRM-protected and cannot be downloaded"
+                    }
+                }
+                .to_owned(),
+            ));
+        }
+
+        let mut target_url = url.clone();
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut plugin_used: Option<String> = None;
+        let mut resolved_account_id: Option<String> = None;
+        let mut resolved_checksum: Option<String> = None;
+
+        if let Some(pid) = preferred_plugin {
+            if !self.plugin_claims_url_for_paste(&pid, &url, &cancel).await {
+                return Err(Error::InvalidInput(
+                    match lang {
+                        crate::Language::Hans => "所选插件未认领此网址或已被停用",
+                        crate::Language::Hant => "所選外掛未認領此網址或已被停用",
+                        crate::Language::English => {
+                            "The selected plugin does not support this URL or is disabled"
+                        }
+                    }
+                    .to_owned(),
+                ));
+            }
+            if self
+                .plugins
+                .state(&pid)
+                .is_some_and(|s| s.busy() || matches!(s, PluginState::Broken(_)))
+            {
+                return Ok(PasteVideoProbe::NeedsStage);
+            }
+            let Some(runner) = self.plugins.runner(&pid) else {
+                return Ok(PasteVideoProbe::NeedsStage);
+            };
+            let account_id = self.active_default_account_for(&pid)?;
+            let resolving = self.resolving_with(
+                runner,
+                url.clone(),
+                &[],
+                cancel.clone(),
+                super::resolve::ResolveOptions {
+                    task_id: None,
+                    account_id: account_id.clone(),
+                    preference: settings.web_preference,
+                    max_height: settings.max_height,
+                    route: Default::default(),
+                },
+            )?;
+            match resolving.await {
+                Ok(PluginResolved::Media(resolved)) => {
+                    if matches!(
+                        resolved.media.live,
+                        Live::Now | Live::Processing | Live::Upcoming
+                    ) || resolved.choices.is_empty()
+                    {
+                        return Ok(PasteVideoProbe::NeedsStage);
+                    }
+                    let title = {
+                        let cleaned = naming::clean_title(&resolved.media.title);
+                        if cleaned.is_empty() {
+                            pending_title(&url)
+                        } else {
+                            cleaned
+                        }
+                    };
+                    let thumbnail = resolved
+                        .media
+                        .thumbnail
+                        .clone()
+                        .filter(|t| t.trim().starts_with("https://"));
+                    let uploader = resolved
+                        .media
+                        .uploader
+                        .clone()
+                        .filter(|u| !u.trim().is_empty());
+                    let expected_checksum = resolved
+                        .media
+                        .expected_checksum
+                        .as_deref()
+                        .and_then(solen_plugin::protocol::normalize_expected_checksum);
+                    return Ok(PasteVideoProbe::Ready(Box::new(PasteVideoPreview {
+                        url: url.clone(),
+                        media_url: url,
+                        headers: Vec::new(),
+                        title,
+                        thumbnail,
+                        uploader,
+                        plugin_id: Some(pid),
+                        account_id,
+                        expected_checksum,
+                        offer: Offer::WebQuality(resolved),
+                    })));
+                }
+                Ok(PluginResolved::Redirect(redirect)) => {
+                    let Ok(redir_url) = Url::parse(&redirect.url) else {
+                        return Ok(PasteVideoProbe::NeedsStage);
+                    };
+                    if !matches!(redir_url.scheme(), "http" | "https") {
+                        return Ok(PasteVideoProbe::NeedsStage);
+                    }
+                    for (name, value) in &redirect.headers {
+                        check_option_header(name, value).map_err(Error::InvalidInput)?;
+                    }
+                    headers = merge_redirect_headers(&url, &redir_url, &[], &redirect.headers);
+                    target_url = redir_url;
+                    plugin_used = Some(pid);
+                    resolved_account_id = account_id;
+                    resolved_checksum = redirect
+                        .expected_checksum
+                        .as_deref()
+                        .and_then(solen_plugin::protocol::normalize_expected_checksum);
+                }
+                Ok(PluginResolved::Entries(_))
+                | Err(PluginError::Login(_) | PluginError::AccountRequired { .. }) => {
+                    return Ok(PasteVideoProbe::NeedsStage);
+                }
+                Err(PluginError::Cancelled) => {
+                    return Err(Error::Core(CoreError::Cancelled));
+                }
+                Err(err) => {
+                    return Err(Error::InvalidInput(Failure::of_plugin(&err).text(lang)));
+                }
+            }
+        }
+
+        let mut source = Source::new(target_url.clone());
+        source.preference = crate::preference::probe_preference(&settings);
+        source.http.headers.clone_from(&headers);
+        source.http.proxy = settings.proxy.clone();
+        let _permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Core(CoreError::Cancelled)),
+            acquired = self.prepare_permits.acquire() => acquired.map_err(|_| Error::Closed)?,
+        };
+        let identified = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Core(CoreError::Cancelled)),
+            res = self.engine.identify(&source) => res,
+        };
+        match identified {
+            Ok(Resource::Playlist(probe)) => {
+                let title = pending_title(&url);
+                let offer = if probe.master.is_some() {
+                    Offer::Quality(probe)
+                } else {
+                    Offer::Confirm(Recognized::Hls(probe))
+                };
+                Ok(PasteVideoProbe::Ready(Box::new(PasteVideoPreview {
+                    url,
+                    media_url: target_url,
+                    headers,
+                    title,
+                    thumbnail: None,
+                    uploader: None,
+                    plugin_id: plugin_used,
+                    account_id: resolved_account_id,
+                    expected_checksum: resolved_checksum,
+                    offer,
+                })))
+            }
+            Ok(Resource::File(info)) => {
+                if crate::flv_live::is_http_flv_live_file(&info) {
+                    match crate::flv_live::probe_http_flv(
+                        &target_url,
+                        &headers,
+                        &settings.proxy,
+                        info.file_name.clone(),
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(probed) => {
+                            let title = probed
+                                .title
+                                .as_deref()
+                                .map(naming::clean_title)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| pending_title(&url));
+                            return Ok(PasteVideoProbe::Ready(Box::new(PasteVideoPreview {
+                                url,
+                                media_url: target_url,
+                                headers,
+                                title,
+                                thumbnail: None,
+                                uploader: None,
+                                plugin_id: plugin_used,
+                                account_id: resolved_account_id,
+                                expected_checksum: resolved_checksum,
+                                offer: Offer::Confirm(Recognized::FlvLive(Box::new(probed))),
+                            })));
+                        }
+                        Err(_) if cancel.is_cancelled() => {
+                            return Err(Error::Core(CoreError::Cancelled));
+                        }
+                        Err(_) => {
+                            // 非有效 HTTP-FLV 实时流，回退常规文件链路
+                        }
+                    }
+                }
+                if maybe_torrent(&info) {
+                    return Ok(PasteVideoProbe::NeedsStage);
+                }
+                let title = resolved_file_name(&info, None, None);
+                Ok(PasteVideoProbe::Ready(Box::new(PasteVideoPreview {
+                    url,
+                    media_url: target_url,
+                    headers,
+                    title,
+                    thumbnail: None,
+                    uploader: None,
+                    plugin_id: plugin_used,
+                    account_id: resolved_account_id,
+                    expected_checksum: resolved_checksum,
+                    offer: Offer::Confirm(Recognized::File(Box::new(info))),
+                })))
+            }
+            Ok(Resource::Page { .. }) => Ok(PasteVideoProbe::NeedsStage),
+            Err(error) if maybe_a_page(&error) => Ok(PasteVideoProbe::NeedsStage),
+            Err(error) => Err(Error::Core(error)),
+        }
+    }
+
+    async fn enqueue_probed_video(
+        self: &Arc<Self>,
+        preview: PasteVideoPreview,
+        answer: Answer,
+        name: Option<String>,
+        created_at: i64,
+    ) -> Result<Task, Error> {
+        let draft = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            let tx = store.transaction()?;
+            self.probed_video_draft(&tx, &preview, answer, name.as_deref())?
+        };
+        let folder = draft.folder.clone();
+        let plugin_account = preview.plugin_id.clone().zip(preview.account_id.clone());
+        let expected_checksum = preview.expected_checksum;
+        let source_page = (preview.media_url != preview.url).then(|| preview.url.clone());
+        let intake = Intake {
+            url: preview.url,
+            headers: Vec::new(),
+            post_body: None,
+            folder,
+        };
+        self.add_starting(
+            intake,
+            created_at,
+            AddMeta {
+                expires_at: None,
+                auto_categorize: false,
+                source_page,
+                source_browser: None,
+                suggested_filename: Some(preview.title),
+                incognito: false,
+                proxy: Default::default(),
+                speed_limit: None,
+                start_paused: false,
+                plugin_account,
+                expected_checksum,
+                redownload_preset: None,
+            },
+            Entry::Settle(Box::new(draft)),
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod live_tests {
     use std::num::NonZeroU32;
@@ -4549,6 +5776,8 @@ mod live_tests {
             dynamic_range: None,
             headers: Vec::new(),
             cookie: None,
+            manifest_url: None,
+            manifest_cookie: None,
             chunk_size: None,
             available_at: None,
             download: DownloadBy::Auto,
@@ -4629,6 +5858,8 @@ mod live_tests {
     #[test]
     fn default_preference_uses_best_for_single_variant_master() {
         let variant = |index: usize, bandwidth: u64| VariantInfo {
+            name: None,
+            roles: Vec::new(),
             index,
             bandwidth: Some(bandwidth),
             resolution: None,
@@ -4650,6 +5881,7 @@ mod live_tests {
             live: true,
             tracks: Vec::new(),
             master: Some(MasterInfo {
+                periods: Vec::new(),
                 variants: vec![single_v.clone()],
                 audio: Vec::new(),
                 subtitles: Vec::new(),
@@ -4660,6 +5892,7 @@ mod live_tests {
                     subtitles: Vec::new(),
                     skipped_subtitles: Vec::new(),
                 },
+                embedded_audio: Vec::new(),
             }),
         };
         assert_eq!(
@@ -4673,6 +5906,7 @@ mod live_tests {
             live: true,
             tracks: Vec::new(),
             master: Some(MasterInfo {
+                periods: Vec::new(),
                 variants: vec![v0, v1.clone()],
                 audio: Vec::new(),
                 subtitles: Vec::new(),
@@ -4683,6 +5917,7 @@ mod live_tests {
                     subtitles: Vec::new(),
                     skipped_subtitles: Vec::new(),
                 },
+                embedded_audio: Vec::new(),
             }),
         };
         assert_eq!(

@@ -388,6 +388,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(4.))
+                            .child(self.toolbox_button(tasks, cx))
                             .child(self.plugins_button(tasks, cx))
                             .child(self.settings_button(cx)),
                     ),
@@ -512,6 +513,67 @@ impl Shell {
             }))
             .child(Icon::new(gpui_kit::assets::IconName::Search).size(px(15.)))
             .into_any_element()
+    }
+
+    /// 离线无损工具箱入口按钮：位于插件按钮左侧，有后台无损作业运行时点亮主色圆点与数量。
+    fn toolbox_button(&self, tasks: &Tasks, cx: &Context<Self>) -> impl IntoElement {
+        let on = self.toolbox_open();
+        let running = tasks
+            .service()
+            .toolbox_jobs()
+            .into_iter()
+            .filter(|j| j.status == solen_app::ToolboxJobStatus::Running)
+            .count();
+        div()
+            .id("toolbox")
+            .occlude()
+            .h(px(30.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(9.))
+            .border_1()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .map(|button| {
+                if on {
+                    button
+                        .border_color(theme::outline())
+                        .bg(theme::hover())
+                        .text_color(theme::accent())
+                } else {
+                    button
+                        .border_color(gpui_kit::transparent_black())
+                        .text_color(theme::ink_2())
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                }
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_toolbox(window, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_toolbox(window, cx);
+                }
+            }))
+            .when(running > 0, |btn| {
+                btn.child(crate::widgets::dot(theme::accent(), 6.))
+            })
+            .child(tr!("工具箱", "工具箱", "Toolbox"))
+            .when(running > 0, |btn| {
+                btn.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent())
+                        .child(running.to_string()),
+                )
+            })
     }
 
     /// 插件页按钮：位于设置按钮左侧，已装插件有新版本时带个数。

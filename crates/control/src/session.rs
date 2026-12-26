@@ -343,6 +343,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             let id = TaskId(id);
             let name = match &mut answer {
                 call::Answer::Hls { name, .. }
+                | call::Answer::FlvLive { name, .. }
                 | call::Answer::Web { name, .. }
                 | call::Answer::Paired { name, .. }
                 | call::Answer::Files { name, .. }
@@ -356,6 +357,40 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 handle.choose(id, answer)?;
             }
             Done::Now(json!({}))
+        }
+        Call::ListAppendableSubtitles(call::Id { id }) => {
+            let task = handle.probe_appendable_subtitles(TaskId(id));
+            Done::Later(Box::pin(async move {
+                let tracks = task
+                    .await
+                    .map_err(|_| Fault::internal("探测可补字幕任务意外终止"))??;
+                Ok(json!({ "tracks": tracks }))
+            }))
+        }
+        Call::AppendSubtitles(call::AppendSubtitlesParam {
+            id,
+            subtitles,
+            delivery,
+        }) => {
+            let task = handle.append_subtitles(
+                TaskId(id),
+                solen_app::AppendSubtitles {
+                    subtitles,
+                    delivery: delivery.into(),
+                },
+            );
+            let lang = effective_language(handle);
+            Done::Later(Box::pin(async move {
+                let outcome = task
+                    .await
+                    .map_err(|_| Fault::internal("补字幕任务意外终止"))??;
+                Ok(json!({
+                    "subtitleFiles": outcome.subtitle_files,
+                    "cues": outcome.cues,
+                    "discardedCues": outcome.discarded_cues,
+                    "task": wire::task(&outcome.task, lang),
+                }))
+            }))
         }
         Call::Act(call::Act { id, action }) => act(handle, TaskId(id), action)?,
         Call::SetHeaders(call::SetHeaders { id, headers }) => {
@@ -415,8 +450,9 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             Done::Now(json!({}))
         }
         Call::SetTaskSchedule(call::SetTaskSchedule { id, start_at }) => {
+            let lang = effective_language(handle);
             let task = handle.set_task_schedule(TaskId(id), start_at)?;
-            Done::Now(json!({ "task": wire::task(&task) }))
+            Done::Now(json!({ "task": wire::task(&task, lang) }))
         }
         Call::ScheduleStatus => {
             let effective = handle.effective_limits()?;
@@ -447,17 +483,21 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 wire::torrent_files(&files)
             })
         }
-        Call::SetTorrentFiles(call::SetTorrentFiles { id, wanted }) => later(
-            handle.set_torrent_files(TaskId(id), wanted),
-            move |task| json!({ "task": wire::task(&task) }),
-        ),
+        Call::SetTorrentFiles(call::SetTorrentFiles { id, wanted }) => {
+            let lang = effective_language(handle);
+            later(
+                handle.set_torrent_files(TaskId(id), wanted),
+                move |task| json!({ "task": wire::task(&task, lang) }),
+            )
+        }
         Call::SetTorrentOptions(call::SetTorrentOptions {
             id,
             sequential,
             prioritize_first_last,
         }) => {
+            let lang = effective_language(handle);
             let task = handle.set_torrent_options(TaskId(id), sequential, prioritize_first_last)?;
-            Done::Now(json!({ "task": wire::task(&task) }))
+            Done::Now(json!({ "task": wire::task(&task, lang) }))
         }
         Call::StreamUrl(call::StreamUrl { id, file_index }) => {
             let target = handle.stream_url(TaskId(id), file_index)?;
@@ -990,6 +1030,197 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .boxed(),
             )
         }
+        Call::ToolboxProbe(call::ToolboxProbeParam { path }) => {
+            let join = handle.toolbox_probe(path);
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(probe)) => Ok(json!({ "probe": probe })),
+                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Err(_) => Err(Fault::internal("媒体探测任务异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::ToolboxKeyframe(call::ToolboxKeyframeParam { path, start_ms }) => {
+            let Some(start_us) = start_ms.checked_mul(1000) else {
+                return Err(Fault::invalid_params("startMs 溢出"));
+            };
+            let join = handle.toolbox_probe_keyframe(
+                path,
+                start_us,
+                solen_app::toolbox::CancelToken::new(),
+            );
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(align)) => Ok(json!({ "align": align })),
+                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Err(_) => Err(Fault::internal("关键帧探测任务异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::ToolboxCheck(call::ToolboxCheckParam { request }) => {
+            let join = handle.toolbox_check_compatibility(request);
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(report)) => Ok(json!({ "report": report })),
+                        Ok(Err(err)) => Err(Fault::invalid_params(err.to_string())),
+                        Err(_) => Err(Fault::internal("兼容性预检任务异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::ToolboxStart(call::ToolboxStartParam { request }) => {
+            let job = handle.toolbox_start(request).map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::ToolboxCancel(call::ToolboxJobIdParam { id }) => {
+            let cancelled = handle
+                .toolbox_cancel(solen_app::ToolboxJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "cancelled": cancelled }))
+        }
+        Call::ToolboxGet(call::ToolboxJobIdParam { id }) => {
+            let job = handle.toolbox_job(solen_app::ToolboxJobId(id));
+            Done::Now(json!({ "job": job }))
+        }
+        Call::ToolboxList => {
+            let jobs = handle.toolbox_jobs();
+            Done::Now(json!({ "jobs": jobs }))
+        }
+        Call::TranscodeStatus => {
+            let join = handle.transcode_probe_env();
+            let jobs = handle.transcode_list().map_err(Fault::from)?;
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(env)) => Ok(json!({ "env": env, "jobs": jobs })),
+                        Ok(Err(err)) => Err(Fault::from(err)),
+                        Err(_) => Err(Fault::internal("转码环境探测异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::TranscodeConfigure(call::TranscodeConfigureParam { config }) => {
+            let saved = handle.set_transcode_config(config).map_err(Fault::from)?;
+            Done::Now(json!({ "config": saved }))
+        }
+        Call::TranscodeProbeEnv => {
+            let join = handle.transcode_probe_env();
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(env)) => Ok(json!({ "env": env })),
+                        Ok(Err(err)) => Err(Fault::from(err)),
+                        Err(_) => Err(Fault::internal("转码环境探测异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::TranscodeRollbackComponent => {
+            let join = handle.transcode_rollback_component();
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(component)) => Ok(json!({ "component": component })),
+                        Ok(Err(solen_app::TranscodeError::InvalidInput(msg))) => {
+                            Err(Fault::invalid_params(msg))
+                        }
+                        Ok(Err(err)) => Err(Fault::internal(err.to_string())),
+                        Err(_) => Err(Fault::internal("转码组件回退异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::TranscodeUninstallComponent => {
+            let join = handle.transcode_uninstall_component();
+            Done::Later(
+                async move {
+                    match join.await {
+                        Ok(Ok(())) => Ok(json!({ "uninstalled": true })),
+                        Ok(Err(solen_app::TranscodeError::InvalidInput(msg))) => {
+                            Err(Fault::invalid_params(msg))
+                        }
+                        Ok(Err(err)) => Err(Fault::internal(err.to_string())),
+                        Err(_) => Err(Fault::internal("转码组件卸载异常中止")),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::TranscodeEnqueue(call::TranscodeEnqueueParam { request }) => {
+            let job = handle.transcode_enqueue(request).map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::TranscodeRetry(call::Id { id }) => {
+            let job = handle
+                .transcode_retry(solen_app::TranscodeJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::TranscodeCancel(call::Id { id }) => {
+            let cancelled = handle
+                .transcode_cancel(solen_app::TranscodeJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "cancelled": cancelled }))
+        }
+        Call::TranscodeRemove(call::Id { id }) => {
+            let removed = handle
+                .transcode_remove(solen_app::TranscodeJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "removed": removed }))
+        }
+        Call::TranscodeGet(call::Id { id }) => {
+            let job = handle
+                .transcode_get(solen_app::TranscodeJobId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "job": job }))
+        }
+        Call::TranscodeList => {
+            let jobs = handle.transcode_list().map_err(Fault::from)?;
+            Done::Now(json!({ "jobs": jobs }))
+        }
+        Call::TranscodeClearFinished => {
+            let cleared = handle.transcode_clear_finished().map_err(Fault::from)?;
+            Done::Now(json!({ "cleared": cleared }))
+        }
+        Call::LiveReservationCreate(call::LiveReservationCreateParam { request }) => {
+            let reservation = handle
+                .live_reservation_create(request)
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "reservation": reservation }))
+        }
+        Call::LiveReservationCancel(call::Id { id }) => {
+            let reservation = handle
+                .live_reservation_cancel(solen_app::LiveReservationId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "reservation": reservation }))
+        }
+        Call::LiveReservationRemove(call::Id { id }) => {
+            let removed = handle
+                .live_reservation_remove(solen_app::LiveReservationId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "removed": removed }))
+        }
+        Call::LiveReservationGet(call::Id { id }) => {
+            let reservation = handle
+                .live_reservation_get(solen_app::LiveReservationId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "reservation": reservation }))
+        }
+        Call::LiveReservationList => {
+            let reservations = handle.live_reservation_list().map_err(Fault::from)?;
+            Done::Now(json!({ "reservations": reservations }))
+        }
         Call::Navigate(req) => {
             let resize = match (req.width, req.height) {
                 (Some(w), Some(h)) => {
@@ -1011,6 +1242,13 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 cmdk_query: req.cmdk_query,
                 plugins_open: req.plugins_open,
                 places_category: req.places_category,
+                toolbox_open: req.toolbox_open,
+                toolbox_path: req.toolbox_path,
+                task_id: req.task_id.map(solen_app::TaskId),
+                clip_open: req.clip_open,
+                clip_start: req.clip_start,
+                clip_end: req.clip_end,
+                append_subtitles_open: req.append_subtitles_open,
                 resize,
             });
             Done::Later(
@@ -1346,29 +1584,107 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         call::Answer::Hls {
             variant,
             audio,
+            audios,
             subtitle,
+            subtitles,
             subtitle_delivery,
             output,
             audio_only,
+            clip_start_ms,
+            clip_end_ms,
+            live_start,
+            live_from_end_secs,
+            live_max_duration_secs,
             folder,
             ..
-        } => Answer::Hls {
-            preference: tracks(handle, id, variant, audio, subtitle)?,
-            output: output.into(),
-            subtitles: subtitle_delivery.into(),
-            audio_only,
-            folder: place(
-                folder,
-                Some(if audio_only {
-                    solen_app::Category::Audio
-                } else {
-                    solen_app::Category::Video
-                }),
-            )?,
-        },
+        } => {
+            if audio.is_some() && audios.is_some() {
+                return Err(Fault::invalid_params("audio 与 audios 不能同时指定"));
+            }
+            if subtitle.is_some() && subtitles.is_some() {
+                return Err(Fault::invalid_params("subtitle 与 subtitles 不能同时指定"));
+            }
+            let clip = match (clip_start_ms, clip_end_ms) {
+                (None, None) => None,
+                (Some(start), end) => {
+                    Some(solen_app::ClipRange::from_millis(start, end).map_err(Fault::from)?)
+                }
+                (None, Some(end)) => {
+                    Some(solen_app::ClipRange::from_millis(0, Some(end)).map_err(Fault::from)?)
+                }
+            };
+            let start = match (live_start, live_from_end_secs) {
+                (None, None) | (Some(call::LiveStartParam::LiveEdge), None) => {
+                    solen_app::LiveStartMode::LiveEdge
+                }
+                (Some(call::LiveStartParam::WindowStart), None) => {
+                    solen_app::LiveStartMode::WindowStart
+                }
+                (Some(call::LiveStartParam::FromEnd), Some(secs)) if secs > 0 => {
+                    solen_app::LiveStartMode::FromEnd { secs }
+                }
+                (None, Some(secs)) if secs > 0 => solen_app::LiveStartMode::FromEnd { secs },
+                (Some(call::LiveStartParam::FromEnd), _) => {
+                    return Err(Fault::invalid_params(
+                        "liveStart 为 from-end 时必须指定大于 0 的 liveFromEndSecs",
+                    ));
+                }
+                (_, Some(_)) => {
+                    return Err(Fault::invalid_params(
+                        "liveFromEndSecs 仅可与 liveStart = from-end 同用且须大于 0",
+                    ));
+                }
+            };
+            let live_options = solen_app::LiveRecordOptions {
+                start,
+                max_duration_secs: live_max_duration_secs,
+            };
+            live_options.validate().map_err(Fault::from)?;
+            let audio_list = audios.or_else(|| audio.map(|idx| vec![idx]));
+            let sub_list = subtitles.or_else(|| subtitle.map(|idx| vec![idx]));
+            Answer::Hls {
+                preference: tracks_multi(
+                    handle,
+                    id,
+                    variant,
+                    audio_list.as_deref(),
+                    sub_list.as_deref(),
+                )?,
+                output: output.into(),
+                subtitles: subtitle_delivery.into(),
+                audio_only,
+                clip,
+                live_options,
+                folder: place(
+                    folder,
+                    Some(if audio_only {
+                        solen_app::Category::Audio
+                    } else {
+                        solen_app::Category::Video
+                    }),
+                )?,
+            }
+        }
+        call::Answer::FlvLive {
+            container,
+            max_duration_secs,
+            folder,
+            ..
+        } => {
+            if max_duration_secs == Some(0) {
+                return Err(Fault::invalid_params("maxDurationSecs 必须大于 0"));
+            }
+            Answer::FlvLive {
+                container: container.into(),
+                max_duration_secs,
+                folder: place(folder, Some(solen_app::Category::Video))?,
+            }
+        }
         call::Answer::Web {
             choice,
             container,
+            subtitles,
+            subtitle_delivery,
             folder,
             ..
         } => {
@@ -1385,6 +1701,8 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
             Answer::Web {
                 choice,
                 container: container.map(Into::into),
+                subtitles,
+                subtitle_delivery: subtitle_delivery.map(Into::into).unwrap_or_default(),
                 folder: place(folder, cat)?,
             }
         }
@@ -1433,23 +1751,23 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
     })
 }
 
-fn tracks(
+fn tracks_multi(
     handle: &Handle,
     id: TaskId,
     variant: Option<usize>,
-    audio: Option<usize>,
-    subtitle: Option<usize>,
+    audios: Option<&[usize]>,
+    subtitles: Option<&[usize]>,
 ) -> Result<Tracks, Fault> {
     let probe: Box<Probe> = match handle.stage(id)? {
         Some(Stage::Asking(Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)))) => {
             probe
         }
-        _ if variant.is_none() && audio.is_none() && subtitle.is_none() => {
+        _ if variant.is_none() && audios.is_none() && subtitles.is_none() => {
             return Ok(Tracks::default());
         }
         _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
     };
-    solen_app::track_preference_with_subtitle(&probe, variant, audio, subtitle)
+    solen_app::track_preference_multi(&probe, variant, audios, subtitles)
         .map_err(Fault::invalid_params)
 }
 
@@ -1496,6 +1814,8 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         aria2_enabled,
         aria2_port,
         stream_player,
+        required_audio_languages,
+        required_subtitle_languages,
     } = patch;
     let proxy = proxy.as_deref().map(parse_proxy).transpose()?;
     let torrent_proxy = match torrent_proxy {
@@ -1625,6 +1945,8 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         aria2_enabled.map(Setting::Aria2Enabled),
         aria2_port.map(Setting::Aria2Port),
         stream_player.map(Setting::StreamPlayer),
+        required_audio_languages.map(Setting::RequiredAudioLanguages),
+        required_subtitle_languages.map(Setting::RequiredSubtitleLanguages),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }

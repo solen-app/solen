@@ -1,6 +1,5 @@
 //! 任务的「信号」：比较前后两次进度，得出这期间新发生的、值得告诉人的事。
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hs_m3u8_core::{
@@ -28,11 +27,11 @@ impl Label {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cause {
     Http(u16),
     Label(Label),
-    Rejected(String),
+    Rejected(hs_m3u8_core::IntegrityFailure),
 }
 
 impl Cause {
@@ -40,11 +39,14 @@ impl Cause {
         match self {
             Self::Http(code) => format!("HTTP {code}"),
             Self::Label(label) => label.text().to_owned(),
-            Self::Rejected(reason) => tr_format!(
-                "校验失败（{reason}）",
-                "驗證失敗（{reason}）",
-                "Verification failed ({reason})"
-            ),
+            Self::Rejected(kind) => {
+                let reason = solen_app::format_integrity_failure(kind, crate::i18n::current());
+                tr_format!(
+                    "校验失败（{reason}）",
+                    "驗證失敗（{reason}）",
+                    "Verification failed ({reason})"
+                )
+            }
         }
     }
 }
@@ -61,8 +63,10 @@ pub enum Kept {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Started(Option<Box<hs_m3u8_core::VariantInfo>>, Option<usize>),
-    CannotMerge(String),
+    CannotMerge(hs_m3u8_core::MergeUnsupported),
     SubtitleInterrupted(usize),
+    FlvReconnecting(u32),
+    FlvSegmentSealed(usize),
     Gap(usize),
     Missed(usize),
     Expired(usize),
@@ -92,6 +96,8 @@ pub enum Message {
     Proxy(String),
     Retry(Label, Cause, Duration, u32),
     Retries(Label, Cause, Duration, usize),
+    Failed(solen_app::Failure),
+    MediaWarning(solen_app::MediaWarning),
     Raw(String),
     Added(String),
     Download(String),
@@ -113,6 +119,10 @@ pub enum Message {
     Done,
     Downloaded(u64),
     Written(solen_app::OutputSpec, solen_app::Finished),
+    SubtitlesAppended {
+        files: usize,
+        cues: usize,
+    },
     Paused,
     Waiting,
     Install,
@@ -145,16 +155,31 @@ impl Message {
                     ),
                 }
             }
-            Self::CannotMerge(reason) => tr_format!(
-                "录制继续，当前格式无法合并（{reason}）",
-                "錄製繼續，目前格式無法合併（{reason}）",
-                "Still recording. Cannot merge in this format ({reason})."
-            ),
+            Self::CannotMerge(reason) => {
+                let detail = solen_app::format_merge_unsupported(reason, crate::i18n::current());
+                tr_format!(
+                    "录制继续，当前格式无法合并（{detail}）",
+                    "錄製繼續，目前格式無法合併（{detail}）",
+                    "Still recording. Cannot merge in this format ({detail})."
+                )
+            }
             Self::SubtitleInterrupted(n) => tr_format!(
                 "轨道 {} 的字幕已中断",
                 "軌道 {} 的字幕已中斷",
                 "Subtitles interrupted on track {}",
                 n
+            ),
+            Self::FlvReconnecting(attempt) => tr_format!(
+                "HTTP-FLV 直播断流，正在第 {} 次重连",
+                "HTTP-FLV 直播斷流，正在第 {} 次重連",
+                "HTTP-FLV stream dropped, reconnect attempt {}",
+                attempt
+            ),
+            Self::FlvSegmentSealed(count) => tr_format!(
+                "已安全封尾保存第 {} 段直播文件",
+                "已安全封尾儲存第 {} 段直播檔案",
+                "Safely sealed live segment #{}",
+                count
             ),
             Self::Gap(n) => tr_format!(
                 "{} 片被来源标记为缺失，不下载",
@@ -319,6 +344,8 @@ impl Message {
                 joined(what.text(), &why.text()),
                 seconds(*delay)
             ),
+            Self::Failed(failure) => failure.text(crate::i18n::current()),
+            Self::MediaWarning(warning) => warning.text(crate::i18n::current()),
             Self::Raw(detail) => detail.clone(),
             Self::Added(file_name) => tr_format!(
                 "新建 · 保存为 {file_name}",
@@ -455,6 +482,11 @@ impl Message {
                 "Saved {}",
                 crate::tasks::hls_summary(output, result)
             ),
+            Self::SubtitlesAppended { files, cues } => tr_format!(
+                "零视频流量补齐 {files} 条外挂字幕（{cues} 条字幕）",
+                "零視訊流量補齊 {files} 條外掛字幕（{cues} 條字幕）",
+                "Appended {files} sidecar subtitle(s) with zero video traffic ({cues} cues)"
+            ),
             Self::Paused => tr!(
                 "已暂停，已下载的内容保留",
                 "已暫停，已下載的內容保留",
@@ -564,7 +596,7 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, Message
     if let Some(reason) = &now.merge_unsupported
         && before.is_none_or(|b| b.merge_unsupported.as_ref() != Some(reason))
     {
-        found.push((Level::Warn, Message::CannotMerge(reason.to_string())));
+        found.push((Level::Warn, Message::CannotMerge(reason.clone())));
     }
     for (index, track) in now.tracks.iter().enumerate() {
         if track.unrecorded_tail
@@ -597,6 +629,30 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, Message
     }
     if now.stage == Stage::Writing && before.is_none_or(|b| b.stage != Stage::Writing) {
         found.push((Level::Info, Message::Saving(now.segments.done)));
+    }
+    found
+}
+
+/// HTTP-FLV 直播从 `before` 到 `now` 之间新发生的事：断流重连与分段安全封尾。
+pub fn between_flv_live(
+    before: Option<&solen_app::FlvLiveProgress>,
+    now: &solen_app::FlvLiveProgress,
+) -> Vec<(Level, Message)> {
+    let mut found = Vec::new();
+    let prev_sealed = before.map_or(0, |b| b.completed_segments);
+    if now.completed_segments > prev_sealed {
+        found.push((
+            Level::Info,
+            Message::FlvSegmentSealed(now.completed_segments),
+        ));
+    }
+    let prev_attempts = before.map_or(0, |b| b.reconnect_attempts);
+    if now.stage == solen_app::FlvLiveStage::Reconnecting && now.reconnect_attempts > prev_attempts
+    {
+        found.push((
+            Level::Warn,
+            Message::FlvReconnecting(now.reconnect_attempts),
+        ));
     }
     found
 }
@@ -766,12 +822,14 @@ fn retries(before: &[Retrying], now: &[Retrying]) -> Vec<(Level, Message)> {
             None => fresh.push(retry),
         }
     }
-    let mut groups: BTreeMap<(Label, Cause), Vec<&Retrying>> = BTreeMap::new();
+    let mut groups: Vec<((Label, Cause), Vec<&Retrying>)> = Vec::new();
     for retry in fresh {
-        groups
-            .entry((purpose(retry.purpose), failure(&retry.failure)))
-            .or_default()
-            .push(retry);
+        let key = (purpose(retry.purpose), failure(&retry.failure));
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            list.push(retry);
+        } else {
+            groups.push((key, vec![retry]));
+        }
     }
     groups
         .into_iter()
@@ -853,7 +911,7 @@ fn failure(failure: &FetchFailure) -> Cause {
         FetchErrorKind::Incomplete => {
             Cause::Label(Label("内容不完整", "內容不完整", "Incomplete content"))
         }
-        FetchErrorKind::Rejected(reason) => Cause::Rejected(reason.to_string()),
+        FetchErrorKind::Rejected(reason) => Cause::Rejected(reason.clone()),
     }
 }
 #[cfg(test)]

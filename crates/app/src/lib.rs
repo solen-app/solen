@@ -15,11 +15,14 @@ mod diagnosis;
 mod diagnostics;
 mod error;
 mod failure;
+mod failure_detail;
 mod file;
+pub mod flv_live;
 pub mod image_proxy;
 pub mod intake;
 mod language;
 mod legacy;
+pub mod live_reservation;
 pub mod local_cookies;
 mod naming;
 mod netcheck;
@@ -41,7 +44,10 @@ mod store;
 mod stream;
 mod stream_hls;
 mod task;
+pub mod toolbox;
 mod torrent;
+pub mod transcode;
+mod transcode_store;
 mod update;
 mod update_live;
 pub mod web;
@@ -86,11 +92,21 @@ pub use diagnostics::{
 };
 pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
 pub use failure::{
-    Failure, FailureKind, LiveOfflineState, is_expired_download, live_offline_state, maybe_a_page,
+    ConnectionKind, Failure, FailureDetail, FailureKind, HttpFailureDetail, LiveOfflineState,
+    is_expired_download, live_offline_state, maybe_a_page,
 };
+pub use failure_detail::{
+    format_integrity_failure, format_leftover, format_merge_unsupported,
+    translate_stream_probe_reason,
+};
+pub use flv_live::{FlvLiveProgress, FlvLiveStage};
 pub use hs_m3u8_core::SubtitleSupport;
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
+pub use live_reservation::{
+    DEFAULT_LIVE_MAX_WAIT_MINUTES, DEFAULT_LIVE_POLL_INTERVAL_SECS, LiveReservation,
+    LiveReservationId, LiveReservationStatus, MAX_ACTIVE_LIVE_RESERVATIONS, NewLiveReservation,
+};
 pub use local_cookies::{LocalBrowserKind, LocalBrowserProfile, discover_local_browsers};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport, default_dht_bootstrap_nodes, fuzz_bencode};
@@ -112,7 +128,9 @@ pub use plugins::{
     PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
     SettingValue, SiteChoice, official_plugin_mirror_url, parse_github_repository,
 };
-pub use preference::{StoredPreference, track_preference, track_preference_with_subtitle};
+pub use preference::{
+    StoredPreference, track_preference, track_preference_multi, track_preference_with_subtitle,
+};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use recording::{RecordingLog, RecordingMark, RecordingRun};
 pub use schedule::{
@@ -121,15 +139,20 @@ pub use schedule::{
     ScheduleLimit, ScheduleRule, evaluate_after_queue_gate,
 };
 pub use service::{
-    AddOptions, Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice,
-    DuplicateOffer, Event, Events, GitHub, Handle, MismatchItem, Offer, OutputEntries,
-    OutputPreview, PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved,
-    Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
-    UnconfirmedSource, UpdateDownload, WebProgress,
+    AddOptions, Answer, AppendSubtitles, AppendSubtitlesOutcome, AppendableSubtitleTrack,
+    BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event,
+    Events, GitHub, Handle, MediaStreamKind, MediaStreamOrigin, MediaWarning, MismatchItem, Offer,
+    OutputEntries, OutputPreview, PasteProbeHandle, PasteVideoPreview, PasteVideoProbe,
+    PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, RequiredTracksCheck,
+    Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
+    UnconfirmedSource, UpdateDownload, WebProgress, can_append_subtitles, default_web_subtitles,
+    resolve_required_hls_tracks, resolve_required_web_tracks, subtitle_format_label,
 };
 pub use settings::{
-    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme, UpdateMode,
-    normalize_dht_bootstrap_nodes, parse_dht_bootstrap_text,
+    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme,
+    TrackLanguageError, UpdateMode, normalize_dht_bootstrap_nodes, normalize_track_language_tag,
+    normalize_track_languages, parse_dht_bootstrap_text, parse_track_languages_text,
+    track_language_matches,
 };
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;
@@ -137,14 +160,24 @@ pub use solen_plugin as plugin;
 pub use store::Store;
 pub use stream::{StreamTarget, is_playable_media, is_streamable_media};
 pub use task::{
-    AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
-    Expected, FileSpec, Finished, HlsSpec, Kind, MediaSummary, OutputKind, OutputSpec, PageAsk,
-    PendingSpec, Status, SubtitleDelivery, SubtitleOutcome, Task, TaskId, TaskProxy, TaskSpec,
-    TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
+    AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, ClipRange, ClipSummary, CloudFile,
+    CloudProvider, CloudSpec, Expected, FileSpec, Finished, FlvLiveContainer, FlvLiveSegment,
+    FlvLiveSpec, HlsSpec, Kind, LiveRecordOptions, LiveStartMode, LiveTailGap, MediaSummary,
+    OutputKind, OutputSpec, PageAsk, PendingSpec, Status, SubtitleDelivery, SubtitleOutcome, Task,
+    TaskId, TaskProxy, TaskSpec, TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
+    WebSubtitleSpec,
 };
+pub use toolbox::{ToolboxJob, ToolboxJobId, ToolboxJobKind, ToolboxJobStatus};
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,
     TorrentPhase, TorrentProgress,
+};
+pub use transcode::{
+    ComponentState, DEFAULT_COMPONENT_MANIFEST_URL, DEFAULT_MIN_FREE_BYTES,
+    DEFAULT_TRANSCODE_CONCURRENT, EncoderChoice, FfmpegCapabilities, FfmpegSource, HwAccelKind,
+    MAX_TRANSCODE_CONCURRENT, NewTranscodeRequest, TargetVideoCodec, TranscodeConfig,
+    TranscodeEngineMode, TranscodeEnvReport, TranscodeError, TranscodeJob, TranscodeJobId,
+    TranscodeJobStatus, TranscodePreset,
 };
 pub use update::{
     INSTALLED_BEFORE_RESTART, MANAGED_BY_FILE, ManagedBy, OFFICIAL_GITHUB_LATEST, OFFICIAL_LIVE_WS,

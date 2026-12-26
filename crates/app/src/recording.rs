@@ -61,6 +61,30 @@ impl RecordingRun {
         self.log.session.map(|_| self.log)
     }
 
+    /// HTTP-FLV 直播专用：在指定已录总时长位置记录一次断流重连或切段事件。
+    pub fn record_flv_event(&mut self, at: Duration, reconnected: bool) {
+        if self.log.session.is_none() {
+            self.log.session = Some(0);
+        }
+        if !reconnected {
+            return;
+        }
+        let marks = &mut self.log.marks;
+        let index = marks
+            .binary_search_by_key(&at, |m| m.at)
+            .unwrap_or_else(|index| {
+                marks.insert(
+                    index,
+                    RecordingMark {
+                        at,
+                        ..RecordingMark::default()
+                    },
+                );
+                index
+            });
+        marks[index].reconnected = true;
+    }
+
     /// 返回新会话编号。停止刷新、结束录制、切换会话都会清除刷新错误；重连以同轨收到新分片为准。
     pub fn observe(&mut self, now: &Progress) -> Option<u32> {
         let session = now.session?;

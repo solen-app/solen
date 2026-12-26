@@ -27,6 +27,7 @@ mod title_bar;
 mod web_page;
 
 pub use self::keys::key_bindings;
+pub(crate) use self::output::destination_space;
 pub use self::quit::Leave;
 
 use std::collections::{BTreeSet, HashMap};
@@ -62,6 +63,7 @@ use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
 use crate::tasks::{Pasted, Row, Submitted, Tasks, TasksEvent};
 use crate::theme;
+use crate::toolbox::{ToolboxEvent, ToolboxView};
 use crate::updates::Updates;
 use crate::widgets;
 
@@ -152,10 +154,11 @@ struct Clip {
     url: Url,
 }
 
-/// 占满顶栏以下的覆层：设置页与插件页互斥，之间直接切换时保留最初的焦点。
+/// 占满顶栏以下的覆层：设置页、插件页与无损工具箱互斥，之间直接切换时保留最初的焦点。
 enum Overlay {
     Settings(Entity<SettingsView>),
     Plugins(Entity<PluginsView>),
+    Toolbox(Entity<ToolboxView>),
 }
 
 /// 开着的覆层（设置页或插件页）。
@@ -164,6 +167,15 @@ struct OpenOverlay {
     /// 打开之前的焦点：完全关上时回到那里
     before: Option<FocusHandle>,
     _subscription: Subscription,
+}
+
+/// 舞台上当前任务关联的时间段关键帧裁切起止输入框。
+pub(super) struct StageClipInputs {
+    pub id: TaskId,
+    pub since: u64,
+    pub start: Entity<InputState>,
+    pub end: Entity<InputState>,
+    pub _subs: Vec<Subscription>,
 }
 
 /// 主窗口打开着的轻量弹出层（互斥，Esc 或点外面关闭）。
@@ -210,6 +222,8 @@ pub struct Shell {
     checksum_input: Option<(TaskId, Entity<InputState>)>,
     checksum_input_sub: Option<Subscription>,
     checksum_logged: HashMap<TaskId, String>,
+    /// 点播任务关键帧时间段裁切的起止时刻输入框
+    clip_inputs: Option<StageClipInputs>,
     /// 重名询问的改名输入框（任务编号、进入时刻、输入框）
     duplicate_input: Option<(TaskId, u64, Entity<InputState>)>,
     duplicate_input_sub: Option<Subscription>,
@@ -257,6 +271,10 @@ pub struct Shell {
     diagnosis: Option<skeleton::Diagnosis>,
     /// BT 任务动态管理文件面板状态
     torrent_files: Option<skeleton::TorrentFilesPanel>,
+    /// 已完成点播视频零视频流量补字幕面板状态
+    subtitle_append: Option<skeleton::SubtitleAppendPanel>,
+    /// 「调整裁切并重试」新建任务进入选轨舞台时待预填的起止时间
+    pending_clip_prefill: HashMap<TaskId, (String, String)>,
     /// BT 选项（顺序下载 / 首尾块优先）切换报错
     torrent_options_error: Option<(TaskId, String)>,
     /// 本地 HTTP Range 边下边播最近生成的流地址或报错
@@ -382,6 +400,14 @@ impl Shell {
                         cx,
                     );
                 }
+                PlacesEvent::RevealTask(task_id) => {
+                    if this.section == WorkspaceSection::Download
+                        && !this.busy_editing(window, cx)
+                        && !this.list.read(cx).is_multi()
+                    {
+                        this.reveal_task(*task_id, By::Paste, window, cx);
+                    }
+                }
                 PlacesEvent::Tell(msg) => {
                     this.tell(msg.clone(), cx);
                 }
@@ -449,6 +475,12 @@ impl Shell {
                         BatchCreatedFocus::Keep => {}
                     }
                 }
+                TasksEvent::ToolboxChanged
+                | TasksEvent::TranscodeChanged
+                | TasksEvent::TranscodeConfigChanged
+                | TasksEvent::LiveReservationChanged => {
+                    cx.notify();
+                }
                 TasksEvent::HandedOver(_)
                 | TasksEvent::PluginsChanged
                 | TasksEvent::PluginBrowserCookiesApplied { .. }
@@ -499,6 +531,7 @@ impl Shell {
             checksum_input: None,
             checksum_input_sub: None,
             checksum_logged: HashMap::new(),
+            clip_inputs: None,
             duplicate_input: None,
             duplicate_input_sub: None,
             replace_input: None,
@@ -527,6 +560,8 @@ impl Shell {
             task_proxy: None,
             diagnosis: None,
             torrent_files: None,
+            subtitle_append: None,
+            pending_clip_prefill: HashMap::new(),
             torrent_options_error: None,
             stream_feedback: None,
             reported_player_failure: 0,
@@ -1306,6 +1341,7 @@ impl Shell {
         let Some(id) = selected else {
             self.checksum_input = None;
             self.checksum_input_sub = None;
+            self.clip_inputs = None;
             self.duplicate_input = None;
             self.duplicate_input_sub = None;
             self.replace_input = None;
@@ -1315,12 +1351,62 @@ impl Shell {
             self.replace_strict_full = false;
             return;
         };
-        let (done_with_checksum, expected_prefill, dup_offer, replace_idle) = {
+        if let Some((prefill_start, prefill_end)) = self.pending_clip_prefill.get(&id).cloned() {
+            let applied = {
+                let tasks_ref = self.tasks.read(cx);
+                if let Some(row) = tasks_ref.row(id)
+                    && let Some(
+                        offer @ (Offer::Quality(probe)
+                        | Offer::Confirm(solen_app::Recognized::Hls(probe))),
+                    ) = stage::offer(row)
+                    && !probe.live
+                {
+                    let mut picks = stage::default_picks(row, offer, Some(tasks_ref.settings()));
+                    picks.clip_enabled = true;
+                    picks.apply(
+                        stage::Pick::ClipTimes {
+                            start: prefill_start,
+                            end: prefill_end,
+                        },
+                        offer,
+                    );
+                    self.picks.insert(id, picks);
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                self.pending_clip_prefill.remove(&id);
+            }
+        }
+        let (done_with_checksum, expected_prefill, dup_offer, replace_idle, clip_state) = {
             let tasks = self.tasks.read(cx);
             match tasks.row(id) {
                 Some(row) => {
                     let dup = match stage::offer(row) {
                         Some(Offer::Duplicate(offer)) => Some((row.since, offer.suggested.clone())),
+                        _ => None,
+                    };
+                    let clip = match stage::offer(row) {
+                        Some(
+                            offer @ (Offer::Quality(probe)
+                            | Offer::Confirm(solen_app::Recognized::Hls(probe))),
+                        ) if !probe.live => {
+                            let picks = self
+                                .picks
+                                .get(&id)
+                                .filter(|p| p.since == row.since)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    stage::default_picks(row, offer, Some(tasks.settings()))
+                                });
+                            Some((
+                                row.since,
+                                picks.clip_start_text.clone(),
+                                picks.clip_end_text.clone(),
+                            ))
+                        }
                         _ => None,
                     };
                     let replace = stage::can_replace_source(row) && !row.logging_in();
@@ -1329,11 +1415,93 @@ impl Shell {
                         row.task.expected_checksum.clone(),
                         dup,
                         replace,
+                        clip,
                     )
                 }
-                None => (false, None, None, false),
+                None => (false, None, None, false, None),
             }
         };
+        if let Some((since, start_text, end_text)) = clip_state {
+            let needs_create = self
+                .clip_inputs
+                .as_ref()
+                .is_none_or(|st| st.id != id || st.since != since);
+            if needs_create {
+                let start_init = start_text.clone();
+                let end_init = end_text.clone();
+                let start_input = cx.new(|cx| {
+                    let mut st = crate::i18n::input(window, cx, || "00:00:00");
+                    if !start_init.is_empty() {
+                        st.set_value(start_init, window, cx);
+                    }
+                    st
+                });
+                let end_input = cx.new(|cx| {
+                    let mut st = crate::i18n::input(window, cx, || {
+                        tr!("留空至结尾", "留空至結尾", "To end")
+                    });
+                    if !end_init.is_empty() {
+                        st.set_value(end_init, window, cx);
+                    }
+                    st
+                });
+                let end_for_start = end_input.clone();
+                let sub_start = cx.subscribe_in(
+                    &start_input,
+                    window,
+                    move |this: &mut Self, s_in, event: &InputEvent, window, cx| match event {
+                        InputEvent::Change => {
+                            let start = s_in.read(cx).value().to_string();
+                            let end = end_for_start.read(cx).value().to_string();
+                            this.pick(id, stage::Pick::ClipTimes { start, end }, cx);
+                            this.sync_output(window, cx);
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            this.request_start(id, window, cx);
+                        }
+                        InputEvent::Focus | InputEvent::Blur => {}
+                    },
+                );
+                let start_for_end = start_input.clone();
+                let sub_end = cx.subscribe_in(
+                    &end_input,
+                    window,
+                    move |this: &mut Self, e_in, event: &InputEvent, window, cx| match event {
+                        InputEvent::Change => {
+                            let start = start_for_end.read(cx).value().to_string();
+                            let end = e_in.read(cx).value().to_string();
+                            this.pick(id, stage::Pick::ClipTimes { start, end }, cx);
+                            this.sync_output(window, cx);
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            this.request_start(id, window, cx);
+                        }
+                        InputEvent::Focus | InputEvent::Blur => {}
+                    },
+                );
+                self.clip_inputs = Some(StageClipInputs {
+                    id,
+                    since,
+                    start: start_input,
+                    end: end_input,
+                    _subs: vec![sub_start, sub_end],
+                });
+            } else if let Some(st) = &self.clip_inputs {
+                if st.start.read(cx).value().as_ref() != start_text
+                    && !st.start.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    st.start
+                        .update(cx, |s, cx| s.set_value(start_text, window, cx));
+                }
+                if st.end.read(cx).value().as_ref() != end_text
+                    && !st.end.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    st.end.update(cx, |e, cx| e.set_value(end_text, window, cx));
+                }
+            }
+        } else {
+            self.clip_inputs = None;
+        }
         if done_with_checksum {
             if self
                 .checksum_input
@@ -1726,7 +1894,7 @@ impl Shell {
                         .focused(cx)
                         .is_some_and(|fh| fh != self.focus && fh != self.stage_focus)
             }
-            Some(Overlay::Settings(_)) => window
+            Some(Overlay::Settings(_)) | Some(Overlay::Toolbox(_)) => window
                 .focused(cx)
                 .is_some_and(|fh| fh != self.focus && fh != self.stage_focus),
             None => false,
@@ -1761,6 +1929,10 @@ impl Shell {
                 .checksum_input
                 .as_ref()
                 .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            || self.clip_inputs.as_ref().is_some_and(|st| {
+                st.start.read(cx).focus_handle(cx).is_focused(window)
+                    || st.end.read(cx).focus_handle(cx).is_focused(window)
+            })
             || self
                 .duplicate_input
                 .as_ref()
@@ -1814,6 +1986,81 @@ impl Shell {
             self.overlay.as_ref().map(|open| &open.kind),
             Some(Overlay::Plugins(_))
         )
+    }
+
+    /// 离线无损工具箱正开着。
+    pub(super) fn toolbox_open(&self) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|open| &open.kind),
+            Some(Overlay::Toolbox(_))
+        )
+    }
+
+    /// 打开或关闭离线无损工具箱覆层。
+    pub(super) fn toggle_toolbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if self.toolbox_open() {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_toolbox(None, window, cx);
+        }
+    }
+
+    /// 打开离线无损工具箱（已开着且传入 `initial_path` 时立即切换载入该文件）。
+    pub(super) fn open_toolbox(
+        &mut self,
+        initial_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
+        self.play_menu = None;
+        if let Some(OpenOverlay {
+            kind: Overlay::Toolbox(view),
+            ..
+        }) = &self.overlay
+        {
+            if let Some(path) = initial_path {
+                view.update(cx, |v, cx| v.load_source(path, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let before = match self.overlay.take() {
+            Some(prev) => {
+                self.cleanup_closing_overlay(&prev, window, cx);
+                prev.before
+            }
+            None => window.focused(cx),
+        };
+        let home = self.home.clone();
+        let tasks = self.tasks.clone();
+        let view = cx.new(|cx| ToolboxView::new(tasks, home, initial_path, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this: &mut Self, _, event: &ToolboxEvent, window, cx| match event {
+                ToolboxEvent::Dismissed => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(OpenOverlay {
+            kind: Overlay::Toolbox(view),
+            before,
+            _subscription: subscription,
+        });
+        let keep_plugin = self.stage_waiting_account_plugin(cx);
+        self.places.update(cx, |places, cx| {
+            places.set_browse_visible(false, keep_plugin.as_deref(), window, cx);
+        });
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     /// 打开设置；已开着时关上（在问要不要退出时不关）；插件页开着时直接切到设置。
@@ -2146,21 +2393,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// 当前是否具备唤起 `⌘K` 统一浮层的能力（`0` 个契约/已启用插件时保持纯下载器形态不弹出空壳浮层）。
-    fn cmdk_available(&self, cx: &gpui_kit::App) -> bool {
-        let caps = self.places.read(cx).capabilities();
-        caps.show_section_switcher
-            || caps.has_search
-            || self
-                .tasks
-                .read(cx)
-                .service()
-                .plugins()
-                .iter()
-                .any(|p| p.enabled && p.provides.is_some())
-    }
-
-    /// 打开 `⌘K` 粘贴与搜索统一浮层（可带预填查询/链接）。
+    /// 打开 `⌘K` 粘贴与搜索统一浮层（可带预填查询/链接；`0` 插件环境下同样支持粘贴单条媒体链接进入统一选轨预览）。
     pub(super) fn open_cmdk_palette(
         &mut self,
         initial_text: Option<String>,
@@ -2171,7 +2404,6 @@ impl Shell {
             || self.editing_headers.is_some()
             || self.task_proxy.is_some()
             || self.places.read(cx).has_bulk_modal()
-            || !self.cmdk_available(cx)
         {
             return;
         }
@@ -2264,6 +2496,19 @@ impl Shell {
                 self.close_overlay(window, cx);
             }
         }
+        if let Some(toolbox_open) = action.toolbox_open {
+            if toolbox_open {
+                self.places
+                    .update(cx, |places, cx| places.close_cmdk(window, cx));
+                self.open_toolbox(action.toolbox_path.clone(), window, cx);
+            } else if self.toolbox_open() {
+                self.close_overlay(window, cx);
+            }
+        } else if let Some(path) = action.toolbox_path {
+            self.places
+                .update(cx, |places, cx| places.close_cmdk(window, cx));
+            self.open_toolbox(Some(path), window, cx);
+        }
         if let Some(cmdk_open) = action.cmdk_open {
             if cmdk_open {
                 self.open_cmdk_palette(action.cmdk_query, window, cx);
@@ -2273,6 +2518,82 @@ impl Shell {
             }
         } else if let Some(q) = action.cmdk_query {
             self.open_cmdk_palette(Some(q), window, cx);
+        }
+        if let Some(tid) = action.task_id {
+            if action.section.is_none() {
+                if self.overlay.is_some() {
+                    self.close_overlay(window, cx);
+                }
+                if self.section != WorkspaceSection::Download {
+                    self.switch_workspace_section(WorkspaceSection::Download, window, cx);
+                }
+            }
+            self.reveal_task(tid, By::Click, window, cx);
+            if single_column(window) {
+                self.viewing = true;
+            }
+            self.sync_stage_inputs(window, cx);
+            self.sync_output(window, cx);
+        }
+        if action.clip_open.is_some() || action.clip_start.is_some() || action.clip_end.is_some() {
+            if self.places.read(cx).is_cmdk_open() {
+                let c_open = action.clip_open;
+                let c_start = action.clip_start.clone();
+                let c_end = action.clip_end.clone();
+                self.places.update(cx, |places, cx| {
+                    places.set_cmdk_vod_clip(c_open, c_start, c_end, window, cx);
+                });
+            } else if let Some(id) = self.selected(cx) {
+                let row_since = self.tasks.read(cx).row(id).map(|r| r.since);
+                let cur_enabled = self
+                    .picks
+                    .get(&id)
+                    .filter(|p| Some(p.since) == row_since)
+                    .is_some_and(|p| p.clip_enabled);
+                if let Some(flag) = action.clip_open
+                    && cur_enabled != flag
+                {
+                    self.pick(id, stage::Pick::ToggleClip, cx);
+                }
+                if action.clip_start.is_some() || action.clip_end.is_some() {
+                    let valid_pick = self.picks.get(&id).filter(|p| Some(p.since) == row_since);
+                    let prev_start = valid_pick
+                        .map(|p| p.clip_start_text.clone())
+                        .unwrap_or_default();
+                    let prev_end = valid_pick
+                        .map(|p| p.clip_end_text.clone())
+                        .unwrap_or_default();
+                    let next_start = action.clip_start.unwrap_or(prev_start);
+                    let next_end = action.clip_end.unwrap_or(prev_end);
+                    let has_non_empty =
+                        !next_start.trim().is_empty() || !next_end.trim().is_empty();
+                    if action.clip_open != Some(false)
+                        && has_non_empty
+                        && !self
+                            .picks
+                            .get(&id)
+                            .filter(|p| Some(p.since) == row_since)
+                            .is_some_and(|p| p.clip_enabled)
+                    {
+                        self.pick(id, stage::Pick::ToggleClip, cx);
+                    }
+                    self.pick(
+                        id,
+                        stage::Pick::ClipTimes {
+                            start: next_start,
+                            end: next_end,
+                        },
+                        cx,
+                    );
+                }
+                self.sync_stage_inputs(window, cx);
+                self.sync_output(window, cx);
+            }
+        }
+        if let Some(sub_open) = action.append_subtitles_open
+            && let Some(id) = self.selected(cx)
+        {
+            self.set_subtitle_append_panel_open(id, sub_open, cx);
         }
         cx.notify();
 
@@ -2285,6 +2606,7 @@ impl Shell {
         let overlay_name = match self.overlay.as_ref().map(|o| &o.kind) {
             Some(Overlay::Plugins(_)) => "plugins",
             Some(Overlay::Settings(_)) => "settings",
+            Some(Overlay::Toolbox(_)) => "toolbox",
             None => "none",
         }
         .to_owned();
@@ -2392,6 +2714,26 @@ impl Render for Shell {
             Layout::beside(COLUMN_LEFT + column, width, height)
         };
         self.sync_preview(in_download_section && scene.is_some(), window, cx);
+        let stage_thumb_url = if staged && !multi && selected_batch_id.is_none() {
+            let tasks_ref = self.tasks.read(cx);
+            self.selected_row(tasks_ref, cx)
+                .and_then(stage::offer)
+                .and_then(|offer| match offer {
+                    Offer::WebQuality(resolved) => resolved.media.thumbnail.clone(),
+                    _ => None,
+                })
+                .filter(|u| {
+                    u.trim()
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                })
+        } else {
+            None
+        };
+        let stage_thumb = stage_thumb_url.and_then(|url| {
+            self.places
+                .update(cx, |places, _| places.get_or_queue_image(&url))
+        });
         let stage = if multi && !single {
             Some(self.render_multi_stage(layout, rate_at, cx))
         } else if staged {
@@ -2406,7 +2748,9 @@ impl Render for Shell {
                         (Some((_, heading)), _) => {
                             Some(self.render_web_page(row, heading, placed, layout, cx))
                         }
-                        (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
+                        (None, Some(scene)) => {
+                            Some(self.render_stage(row, scene, stage_thumb, layout, cx))
+                        }
                         (None, None) => None,
                     }
                 }
@@ -2420,6 +2764,7 @@ impl Render for Shell {
             let content = match &open.kind {
                 Overlay::Settings(view) => view.clone().into_any_element(),
                 Overlay::Plugins(view) => view.clone().into_any_element(),
+                Overlay::Toolbox(view) => view.clone().into_any_element(),
             };
             div()
                 .flex_1()

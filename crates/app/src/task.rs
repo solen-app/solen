@@ -11,6 +11,218 @@ use crate::browser::BrowserKind;
 use crate::checksum::Checksums;
 use crate::preference::StoredPreference;
 
+/// 点播时间段裁切（从播放列表开头算起，`end` 不含终点；`None` 表示裁切至结尾）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipRange {
+    pub start: std::time::Duration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<std::time::Duration>,
+}
+
+impl ClipRange {
+    /// 按毫秒构造并校验时间段（终点须严格晚于起点）。
+    pub fn from_millis(start_ms: u64, end_ms: Option<u64>) -> Result<Self, crate::Error> {
+        let clip = Self {
+            start: std::time::Duration::from_millis(start_ms),
+            end: end_ms.map(std::time::Duration::from_millis),
+        };
+        if clip.is_empty() {
+            return Err(crate::Error::InvalidInput(
+                "裁切终点必须晚于起点".to_owned(),
+            ));
+        }
+        Ok(clip)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.end.is_some_and(|end| end <= self.start)
+    }
+
+    pub fn start_ms(self) -> u64 {
+        u64::try_from(self.start.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub fn end_ms(self) -> Option<u64> {
+        self.end
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+impl From<ClipRange> for hs_m3u8_core::Clip {
+    fn from(range: ClipRange) -> Self {
+        Self {
+            start: range.start,
+            end: range.end,
+        }
+    }
+}
+
+impl From<hs_m3u8_core::Clip> for ClipRange {
+    fn from(clip: hs_m3u8_core::Clip) -> Self {
+        Self {
+            start: clip.start,
+            end: clip.end,
+        }
+    }
+}
+
+/// HLS / DASH 直播录制的起点模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum LiveStartMode {
+    /// 从当前实时最新时刻开始（对应 `LiveStart::FromEnd(Duration::ZERO)`）
+    #[default]
+    LiveEdge,
+    /// 从服务端当前可用滑窗最早起点开始（对应 `LiveStart::WindowStart`）
+    WindowStart,
+    /// 从当前末尾回看指定秒数开始（对应 `LiveStart::FromEnd(Duration::from_secs(secs))`）
+    FromEnd { secs: u64 },
+}
+
+/// HLS / DASH 直播滑窗回看与定时收尾选项。
+///
+/// 「只下当前滑窗」采用 `LiveStartMode::WindowStart` + `max_duration_secs: Some(window_secs)` 建模并持久化，
+/// 应用意外退出或重启后恢复时，`hs-m3u8-core` 会计入已录分片声明时长并继续录完剩余时长而非误停。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct LiveRecordOptions {
+    #[serde(default)]
+    pub start: LiveStartMode,
+    /// 可选最大录制时长（秒，须 > 0）；None 表示不限时直至直播结束或手动停止。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u64>,
+}
+
+impl LiveRecordOptions {
+    /// 构造「只下当前滑窗」策略：`WindowStart + max_duration`。
+    pub fn current_window(window_duration: std::time::Duration) -> Self {
+        let secs = window_duration.as_secs().max(1);
+        Self {
+            start: LiveStartMode::WindowStart,
+            max_duration_secs: Some(secs),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), crate::Error> {
+        if let LiveStartMode::FromEnd { secs } = self.start
+            && secs == 0
+        {
+            return Err(crate::Error::InvalidInput(
+                "回看时长必须大于 0 秒".to_owned(),
+            ));
+        }
+        if self.max_duration_secs == Some(0) {
+            return Err(crate::Error::InvalidInput(
+                "最大录制时长必须大于 0 秒".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn max_duration(&self) -> Option<std::time::Duration> {
+        self.max_duration_secs.map(std::time::Duration::from_secs)
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.start == LiveStartMode::LiveEdge && self.max_duration_secs.is_none()
+    }
+
+    /// 转换为 `hs-m3u8-core` 的 [`hs_m3u8_core::LiveOptions`]。
+    pub fn to_core_options(&self) -> hs_m3u8_core::LiveOptions {
+        let start = match self.start {
+            LiveStartMode::LiveEdge => hs_m3u8_core::LiveStart::FromEnd(std::time::Duration::ZERO),
+            LiveStartMode::WindowStart => hs_m3u8_core::LiveStart::WindowStart,
+            LiveStartMode::FromEnd { secs } => {
+                hs_m3u8_core::LiveStart::FromEnd(std::time::Duration::from_secs(secs))
+            }
+        };
+        hs_m3u8_core::LiveOptions {
+            start,
+            max_duration: self.max_duration(),
+            ..Default::default()
+        }
+    }
+}
+
+/// HTTP-FLV 直播输出容器格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlvLiveContainer {
+    #[default]
+    Mp4,
+    Matroska,
+}
+
+impl FlvLiveContainer {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Matroska => "mkv",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Matroska => "matroska",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<Self> {
+        match code {
+            "mp4" => Some(Self::Mp4),
+            "matroska" | "mkv" => Some(Self::Matroska),
+            _ => None,
+        }
+    }
+
+    pub fn toolbox_container(self) -> solen_toolbox::TargetContainer {
+        match self {
+            Self::Mp4 => solen_toolbox::TargetContainer::Mp4,
+            Self::Matroska => solen_toolbox::TargetContainer::Mkv,
+        }
+    }
+}
+
+/// HTTP-FLV 直播流录制规格。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlvLiveSpec {
+    /// 主输出基础路径（绝对路径，如 `/dir/stream.mp4` 或 `/dir/stream.mkv`）；
+    /// 单段完成时直接落于此路径，多段时落于 `stream-part-001.mp4`、`stream-part-002.mp4`…
+    pub path: PathBuf,
+    pub container: FlvLiveContainer,
+    /// 可选最大录制总时长（秒，跨断流与重启累计所有分段时长）。
+    pub max_duration_secs: Option<u64>,
+}
+
+/// HTTP-FLV 直播已安全封尾落盘的单个分段文件摘要。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FlvLiveSegment {
+    /// 1 起始递增分段序号
+    pub index: u32,
+    /// 已安全封尾固化的分段文件绝对路径
+    pub path: PathBuf,
+    /// 该分段时长（毫秒）
+    pub duration_ms: u64,
+    /// 该分段文件大小（字节）
+    pub bytes: u64,
+    /// 结束该分段的原因编码（如 `"eof"`、`"network"`、`"codec-changed"`、`"timestamp-jump"`、`"stopped"`、`"paused"`、`"duration-reached"`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_reason: Option<String>,
+}
+
+/// 直播单条字幕轨尾部未录到明细（源自 `LiveReport::unrecorded_tails`）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveTailGap {
+    pub session: u32,
+    pub track: usize,
+    /// 大致中断时刻（相对输出开头的毫秒数）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    /// 原因分类（`"ended"` / `"failed"` / `"broken"`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+}
+
 /// 输出要哪几种。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
@@ -106,6 +318,16 @@ pub(crate) enum DraftKind {
         audio_only: bool,
         /// 选了字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
         subtitles: SubtitleDelivery,
+        /// 点播时间段裁切（从开头算起，直播禁用）
+        clip: Option<ClipRange>,
+        /// 直播滑窗回看与定时收尾选项（点播为默认值）
+        live_options: LiveRecordOptions,
+    },
+    /// HTTP-FLV 实时直播流
+    FlvLive {
+        title: Option<String>,
+        container: FlvLiveContainer,
+        max_duration_secs: Option<u64>,
     },
     /// 单个文件
     File {
@@ -129,6 +351,19 @@ pub(crate) enum DraftKind {
     Web(Box<WebDraft>),
 }
 
+/// 网页视频任务选中的单条字幕轨标识（持久化于任务库，续传/重解析时按 `(language, auto)` 匹配最新字幕直链）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WebSubtitleSpec {
+    /// 字幕语言标签（如 `zh-Hans`、`zh-Hant`、`en`、`ja`）。
+    pub language: String,
+    /// 可选的人类可读语言名（如 `English`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 是否为站点自动生成字幕。
+    #[serde(default)]
+    pub auto: bool,
+}
+
 /// 网页视频任务的定稿内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WebDraft {
@@ -144,6 +379,10 @@ pub(crate) struct WebDraft {
     pub audio: Option<solen_plugin::FormatKey>,
     pub container: crate::web::Container,
     pub ext: String,
+    /// 选中的文本字幕轨（空表示不下载字幕）
+    pub subtitles: Vec<WebSubtitleSpec>,
+    /// 选中字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
+    pub subtitle_delivery: SubtitleDelivery,
 }
 
 /// 新建任务时给定的内容，续传与续录照它重建请求；之后只有请求头可在任务停着时改（[`crate::Handle::set_headers`]）。
@@ -168,6 +407,7 @@ pub enum Kind {
     /// 还没定下是哪种任务：只有来源与保存目录，磁盘上没有它的东西
     Pending(PendingSpec),
     Hls(HlsSpec),
+    FlvLive(FlvLiveSpec),
     File(FileSpec),
     Torrent(TorrentSpec),
     Cloud(CloudSpec),
@@ -196,6 +436,10 @@ pub struct HlsSpec {
     pub audio_only: bool,
     /// 选了字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
     pub subtitles: SubtitleDelivery,
+    /// 点播时间段裁切（从开头算起，续传须给核心相同的值；直播总为 None）
+    pub clip: Option<ClipRange>,
+    /// 直播滑窗回看起点与定时收尾选项（点播总为默认值）
+    pub live_options: LiveRecordOptions,
 }
 
 /// 文件任务特有的内容。
@@ -257,6 +501,10 @@ pub struct WebSpec {
     pub path: PathBuf,
     /// 解析它的插件的编号，重新解析时找同一个
     pub plugin: String,
+    /// 选中的文本字幕轨（空表示不下载字幕）
+    pub subtitles: Vec<WebSubtitleSpec>,
+    /// 选中字幕时的交付方式（内封 / 外挂 `.srt` / 两者）
+    pub subtitle_delivery: SubtitleDelivery,
 }
 
 impl WebSpec {
@@ -320,6 +568,7 @@ impl TaskSpec {
                 }
                 OutputSpec::Both { mp4, hls } => vec![mp4, hls],
             },
+            Kind::FlvLive(flv) => vec![&flv.path],
             Kind::File(file) => vec![&file.path],
             Kind::Torrent(torrent) => vec![&torrent.root],
             Kind::Cloud(cloud) => cloud.root.iter().map(PathBuf::as_path).collect(),
@@ -331,9 +580,25 @@ impl TaskSpec {
     pub fn hls(&self) -> Option<&HlsSpec> {
         match &self.kind {
             Kind::Hls(hls) => Some(hls),
-            Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => {
-                None
-            }
+            Kind::Pending(_)
+            | Kind::FlvLive(_)
+            | Kind::File(_)
+            | Kind::Torrent(_)
+            | Kind::Cloud(_)
+            | Kind::Web(_) => None,
+        }
+    }
+
+    /// HTTP-FLV 直播任务特有的内容；别的任务为 None。
+    pub fn flv_live(&self) -> Option<&FlvLiveSpec> {
+        match &self.kind {
+            Kind::FlvLive(flv) => Some(flv),
+            Kind::Pending(_)
+            | Kind::Hls(_)
+            | Kind::File(_)
+            | Kind::Torrent(_)
+            | Kind::Cloud(_)
+            | Kind::Web(_) => None,
         }
     }
 
@@ -341,9 +606,12 @@ impl TaskSpec {
     pub fn file(&self) -> Option<&FileSpec> {
         match &self.kind {
             Kind::File(file) => Some(file),
-            Kind::Pending(_) | Kind::Hls(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => {
-                None
-            }
+            Kind::Pending(_)
+            | Kind::Hls(_)
+            | Kind::FlvLive(_)
+            | Kind::Torrent(_)
+            | Kind::Cloud(_)
+            | Kind::Web(_) => None,
         }
     }
 
@@ -351,7 +619,12 @@ impl TaskSpec {
     pub fn torrent(&self) -> Option<&TorrentSpec> {
         match &self.kind {
             Kind::Torrent(torrent) => Some(torrent),
-            Kind::Pending(_) | Kind::Hls(_) | Kind::File(_) | Kind::Cloud(_) | Kind::Web(_) => None,
+            Kind::Pending(_)
+            | Kind::Hls(_)
+            | Kind::FlvLive(_)
+            | Kind::File(_)
+            | Kind::Cloud(_)
+            | Kind::Web(_) => None,
         }
     }
 
@@ -359,9 +632,12 @@ impl TaskSpec {
     pub fn cloud(&self) -> Option<&CloudSpec> {
         match &self.kind {
             Kind::Cloud(cloud) => Some(cloud),
-            Kind::Pending(_) | Kind::Hls(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Web(_) => {
-                None
-            }
+            Kind::Pending(_)
+            | Kind::Hls(_)
+            | Kind::FlvLive(_)
+            | Kind::File(_)
+            | Kind::Torrent(_)
+            | Kind::Web(_) => None,
         }
     }
 
@@ -369,7 +645,12 @@ impl TaskSpec {
     pub fn pending(&self) -> Option<&PendingSpec> {
         match &self.kind {
             Kind::Pending(pending) => Some(pending),
-            Kind::Hls(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => None,
+            Kind::Hls(_)
+            | Kind::FlvLive(_)
+            | Kind::File(_)
+            | Kind::Torrent(_)
+            | Kind::Cloud(_)
+            | Kind::Web(_) => None,
         }
     }
 
@@ -377,9 +658,12 @@ impl TaskSpec {
     pub fn web(&self) -> Option<&WebSpec> {
         match &self.kind {
             Kind::Web(web) => Some(web),
-            Kind::Pending(_) | Kind::Hls(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => {
-                None
-            }
+            Kind::Pending(_)
+            | Kind::Hls(_)
+            | Kind::FlvLive(_)
+            | Kind::File(_)
+            | Kind::Torrent(_)
+            | Kind::Cloud(_) => None,
         }
     }
 
@@ -416,9 +700,9 @@ impl TaskSpec {
         Some(page)
     }
 
-    /// 此任务是否是直播录制（不含点播）。
+    /// 此任务是否是直播录制（不含点播；覆盖 HLS / DASH 直播与 HTTP-FLV 直播）。
     pub fn is_live(&self) -> bool {
-        self.hls().is_some_and(|hls| hls.live)
+        self.hls().is_some_and(|hls| hls.live) || self.flv_live().is_some()
     }
 }
 
@@ -710,6 +994,29 @@ impl Task {
             && (self.spec.pending().is_some() || self.work_dir.is_some())
     }
 
+    /// 返回主输出路径、HTTP-FLV 已固化分段路径与已完成结果中登记的全部外挂字幕路径（用于文件存在性核验与统一管理）。
+    pub fn managed_output_paths(&self) -> Vec<&std::path::Path> {
+        let mut paths = if self.spec.flv_live().is_some() {
+            // HTTP-FLV 的受管文件始终仅来自实际产出的分段路径（单段归并后该路径即为主路径），绝不触碰未写入的 spec.path
+            self.flv_segments
+                .iter()
+                .map(|seg| seg.path.as_path())
+                .collect()
+        } else {
+            self.spec.outputs()
+        };
+        if let Some(media) = self.result.as_ref().and_then(|r| r.media.as_deref()) {
+            for seg in &media.live_segments {
+                let p = seg.path.as_path();
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+            paths.extend(media.sidecar_files.iter().map(PathBuf::as_path));
+        }
+        paths
+    }
+
     /// 已定稿的已完成、失败或已暂停任务支持「重新下载」；待准备与活跃任务不可直接重下。
     pub fn can_redownload(&self) -> bool {
         matches!(
@@ -769,6 +1076,8 @@ pub struct Task {
     pub web_saved_bytes: u64,
     /// 直播在暂停、失败或完成时保存的录制记录。
     pub recording: crate::RecordingLog,
+    /// HTTP-FLV 直播已安全封尾落盘的分段文件清单（跨暂停与重启持久化，续录递增编号绝不覆盖旧段）。
+    pub flv_segments: Vec<FlvLiveSegment>,
     /// 定时开始的预约时刻（Unix 秒）；仅暂停或排队任务可设，到点启动或手动开始/放弃后自动清空。
     pub scheduled_at: Option<i64>,
 }
@@ -843,7 +1152,15 @@ pub enum UnpreservedItem {
     },
 }
 
-/// 完成任务实际产出的媒体轨道明细、未保留项及关联外挂字幕路径。
+/// 裁切输出的实际起止时间（毫秒，源自 `MediaReport::clip`：起点对齐至不晚于目标的最近关键帧）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipSummary {
+    pub start_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+}
+
+/// 完成任务实际产出的媒体轨道明细、未保留项、裁切偏移及关联外挂字幕路径。
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct MediaSummary {
     /// 实际产出的封装格式（如 `MP4`、`MKV`、`M4A`、`MKA`、`HLS` 或原格式扩展名）；无法核实时为 `None`
@@ -853,10 +1170,25 @@ pub struct MediaSummary {
     pub video: TrackOutcome,
     #[serde(default)]
     pub audio: TrackOutcome,
+    /// 全部实际产出的音频轨道明细（多音轨时列出全部，兼容旧字段 `audio` 保留首轨）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<TrackOutcome>,
     #[serde(default)]
     pub subtitle: SubtitleOutcome,
+    /// 全部实际产出的字幕轨道明细（多字幕时列出全部，兼容旧字段 `subtitle` 保留首轨）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_tracks: Vec<SubtitleOutcome>,
+    /// 点播时间段裁切的实际起止（毫秒，源自 `MediaReport::clip`）；未裁切时为 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<ClipSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpreserved: Vec<UnpreservedItem>,
+    /// 直播分轨尾部未录到明细（源自 `LiveReport::unrecorded_tails`，含会话、轨号、大致中断时刻与原因）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_tails: Vec<LiveTailGap>,
+    /// 直播多段录制产出的分段文件清单（HTTP-FLV 断流重连或编码参数切换切段时填充）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_segments: Vec<FlvLiveSegment>,
     /// 实际写出的关联外挂字幕文件绝对路径（供完成页展示及「连同文件一起删除」精确清理）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidecar_files: Vec<PathBuf>,
@@ -1037,6 +1369,8 @@ mod tests {
                 container: crate::web::Container::Mp4,
                 path: PathBuf::from("/tmp/demo.mp4"),
                 plugin: "demo-plugin".to_owned(),
+                subtitles: Vec::new(),
+                subtitle_delivery: SubtitleDelivery::Embed,
             }),
         );
         assert_eq!(web.copyable_source_page_url(), None);

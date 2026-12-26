@@ -19,6 +19,7 @@ pub enum Call {
     Get(Id),
     Paste(Paste),
     Choose(Choose),
+    AppendSubtitles(AppendSubtitlesParam),
     Act(Act),
     SetHeaders(SetHeaders),
     SetProxy(SetProxy),
@@ -93,6 +94,31 @@ pub enum Call {
     BulkPrepare(BulkPrepareParam),
     BulkConfirm(BulkConfirmParam),
     BulkCancel(BulkCancelParam),
+    ToolboxProbe(ToolboxProbeParam),
+    ToolboxKeyframe(ToolboxKeyframeParam),
+    ToolboxCheck(ToolboxCheckParam),
+    ToolboxStart(ToolboxStartParam),
+    ToolboxCancel(ToolboxJobIdParam),
+    ToolboxGet(ToolboxJobIdParam),
+    ToolboxList,
+    ListAppendableSubtitles(Id),
+    TranscodeStatus,
+    TranscodeConfigure(TranscodeConfigureParam),
+    TranscodeProbeEnv,
+    TranscodeRollbackComponent,
+    TranscodeUninstallComponent,
+    TranscodeEnqueue(TranscodeEnqueueParam),
+    TranscodeRetry(Id),
+    TranscodeCancel(Id),
+    TranscodeRemove(Id),
+    TranscodeGet(Id),
+    TranscodeList,
+    TranscodeClearFinished,
+    LiveReservationCreate(LiveReservationCreateParam),
+    LiveReservationCancel(Id),
+    LiveReservationRemove(Id),
+    LiveReservationGet(Id),
+    LiveReservationList,
     Info,
     Quit(Quit),
     DiskAccessGuide(DiskAccessGuide),
@@ -107,6 +133,8 @@ impl Call {
             "tasks.get" => Call::Get(read(params)?),
             "tasks.paste" => Call::Paste(read(params)?),
             "tasks.choose" => Call::Choose(read(params)?),
+            "tasks.listAppendableSubtitles" => Call::ListAppendableSubtitles(read(params)?),
+            "tasks.appendSubtitles" => Call::AppendSubtitles(read(params)?),
             "tasks.act" => Call::Act(read(params)?),
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
             "tasks.setProxy" => Call::SetProxy(read(params)?),
@@ -185,6 +213,36 @@ impl Call {
             "places.bulkPrepare" => Call::BulkPrepare(read(params)?),
             "places.bulkConfirm" => Call::BulkConfirm(read(params)?),
             "places.bulkCancel" => Call::BulkCancel(read(params)?),
+            "toolbox.probe" => Call::ToolboxProbe(read(params)?),
+            "toolbox.keyframe" => Call::ToolboxKeyframe(read(params)?),
+            "toolbox.check" => Call::ToolboxCheck(read(params)?),
+            "toolbox.start" => Call::ToolboxStart(read(params)?),
+            "toolbox.cancel" => Call::ToolboxCancel(read(params)?),
+            "toolbox.get" => Call::ToolboxGet(read(params)?),
+            "toolbox.list" => read::<Nothing>(params).map(|_| Call::ToolboxList)?,
+            "transcode.status" => read::<Nothing>(params).map(|_| Call::TranscodeStatus)?,
+            "transcode.configure" => Call::TranscodeConfigure(read(params)?),
+            "transcode.probeEnv" => read::<Nothing>(params).map(|_| Call::TranscodeProbeEnv)?,
+            "transcode.rollbackComponent" => {
+                read::<Nothing>(params).map(|_| Call::TranscodeRollbackComponent)?
+            }
+            "transcode.uninstallComponent" => {
+                read::<Nothing>(params).map(|_| Call::TranscodeUninstallComponent)?
+            }
+            "transcode.enqueue" => Call::TranscodeEnqueue(read(params)?),
+            "transcode.retry" => Call::TranscodeRetry(read(params)?),
+            "transcode.cancel" => Call::TranscodeCancel(read(params)?),
+            "transcode.remove" => Call::TranscodeRemove(read(params)?),
+            "transcode.get" => Call::TranscodeGet(read(params)?),
+            "transcode.list" => read::<Nothing>(params).map(|_| Call::TranscodeList)?,
+            "transcode.clearFinished" => {
+                read::<Nothing>(params).map(|_| Call::TranscodeClearFinished)?
+            }
+            "liveReservation.create" => Call::LiveReservationCreate(read(params)?),
+            "liveReservation.cancel" => Call::LiveReservationCancel(read(params)?),
+            "liveReservation.remove" => Call::LiveReservationRemove(read(params)?),
+            "liveReservation.get" => Call::LiveReservationGet(read(params)?),
+            "liveReservation.list" => read::<Nothing>(params).map(|_| Call::LiveReservationList)?,
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             "app.diskAccessGuide" => Call::DiskAccessGuide(read(params)?),
@@ -248,6 +306,19 @@ pub struct Paste {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppendSubtitlesParam {
+    pub id: i64,
+    pub subtitles: Vec<usize>,
+    #[serde(default = "default_sidecar_srt")]
+    pub delivery: SubtitleDeliveryParam,
+}
+
+fn default_sidecar_srt() -> SubtitleDeliveryParam {
+    SubtitleDeliveryParam::Srt
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choose {
     pub id: i64,
@@ -261,10 +332,14 @@ pub enum Answer {
     Hls {
         /// 可选项里变体的 `index`；不写时为按偏好选中的那一档
         variant: Option<usize>,
-        /// 可选项里音轨的 `index`；不写时为默认的
+        /// 可选项里单条音轨的 `index`；不写时为默认的（与 `audios` 互斥）
         audio: Option<usize>,
-        /// 可选项里字幕轨的 `index`；不写时不下载字幕
+        /// 可选项里多条音轨的 `index` 列表（空列表表示不要音轨；与 `audio` 互斥）
+        audios: Option<Vec<usize>>,
+        /// 可选项里单条字幕轨的 `index`；不写时不下载字幕（与 `subtitles` 互斥）
         subtitle: Option<usize>,
+        /// 可选项里多条字幕轨的 `index` 列表（与 `subtitle` 互斥）
+        subtitles: Option<Vec<usize>>,
         /// 字幕输出方式：`embed`（内封，默认）、`srt`（外挂 `.srt`）或 `both`（内封 + 外挂 `.srt`）
         #[serde(default, rename = "subtitleDelivery")]
         subtitle_delivery: SubtitleDeliveryParam,
@@ -273,6 +348,29 @@ pub enum Answer {
         /// 只要音频（原音轨无损提取为 `.m4a` 或 `.mka`）；不能与 `hls` / `both` 同用
         #[serde(default, rename = "audioOnly")]
         audio_only: bool,
+        /// 点播时间段裁切起点（毫秒，从播放列表开头算起）
+        #[serde(default, rename = "clipStartMs")]
+        clip_start_ms: Option<u64>,
+        /// 点播时间段裁切终点（毫秒，不含终点；不写时裁至结尾）
+        #[serde(default, rename = "clipEndMs")]
+        clip_end_ms: Option<u64>,
+        /// 直播录制起点模式：`live-edge`（当前实时，默认）、`window-start`（可用滑窗最早起点）或 `from-end`（回看指定秒数）
+        #[serde(default, rename = "liveStart")]
+        live_start: Option<LiveStartParam>,
+        /// 当 `liveStart` 为 `from-end` 时指定回看秒数（须 > 0）
+        #[serde(default, rename = "liveFromEndSecs")]
+        live_from_end_secs: Option<u64>,
+        /// 直播最大录制时长（秒，须 > 0；配合 `window-start` 实现「只下当前滑窗」且跨重启续录）
+        #[serde(default, rename = "liveMaxDurationSecs")]
+        live_max_duration_secs: Option<u64>,
+        folder: Option<PathBuf>,
+        name: Option<String>,
+    },
+    FlvLive {
+        #[serde(default)]
+        container: FlvContainerParam,
+        #[serde(default, rename = "maxDurationSecs")]
+        max_duration_secs: Option<u64>,
         folder: Option<PathBuf>,
         name: Option<String>,
     },
@@ -280,6 +378,12 @@ pub enum Answer {
         choice: usize,
         /// 可选封装格式覆盖：`original`、`mp4` 或 `mkv`
         container: Option<WebContainer>,
+        /// 选中的字幕轨下标列表（省略时为空）
+        #[serde(default)]
+        subtitles: Vec<usize>,
+        /// 字幕交付方式（`embed` / `srt` / `both`，省略时默认 `embed`）
+        #[serde(default, rename = "subtitleDelivery")]
+        subtitle_delivery: Option<SubtitleDeliveryParam>,
         folder: Option<PathBuf>,
         name: Option<String>,
     },
@@ -364,6 +468,31 @@ impl From<SubtitleDeliveryParam> for solen_app::SubtitleDelivery {
             SubtitleDeliveryParam::Embed => Self::Embed,
             SubtitleDeliveryParam::Srt => Self::SidecarSrt,
             SubtitleDeliveryParam::Both => Self::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LiveStartParam {
+    LiveEdge,
+    WindowStart,
+    FromEnd,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FlvContainerParam {
+    #[default]
+    Mp4,
+    Mkv,
+}
+
+impl From<FlvContainerParam> for solen_app::FlvLiveContainer {
+    fn from(value: FlvContainerParam) -> Self {
+        match value {
+            FlvContainerParam::Mp4 => Self::Mp4,
+            FlvContainerParam::Mkv => Self::Matroska,
         }
     }
 }
@@ -542,6 +671,8 @@ pub struct Patch {
     pub aria2_enabled: Option<bool>,
     pub aria2_port: Option<std::num::NonZeroU16>,
     pub stream_player: Option<StreamPlayerMode>,
+    pub required_audio_languages: Option<Vec<String>>,
+    pub required_subtitle_languages: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1006,8 +1137,64 @@ pub struct WindowNavigate {
     pub plugins_open: Option<bool>,
     #[serde(default)]
     pub places_category: bool,
+    pub toolbox_open: Option<bool>,
+    pub toolbox_path: Option<PathBuf>,
+    pub task_id: Option<i64>,
+    pub clip_open: Option<bool>,
+    pub clip_start: Option<String>,
+    pub clip_end: Option<String>,
+    pub append_subtitles_open: Option<bool>,
     pub width: Option<f32>,
     pub height: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxProbeParam {
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxKeyframeParam {
+    pub path: PathBuf,
+    pub start_ms: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxCheckParam {
+    pub request: solen_app::toolbox::RemuxRequest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxStartParam {
+    pub request: solen_app::toolbox::ToolboxRequest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolboxJobIdParam {
+    pub id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TranscodeConfigureParam {
+    pub config: solen_app::TranscodeConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TranscodeEnqueueParam {
+    pub request: solen_app::NewTranscodeRequest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LiveReservationCreateParam {
+    pub request: solen_app::NewLiveReservation,
 }
 
 #[derive(Debug, Deserialize)]

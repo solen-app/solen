@@ -1134,7 +1134,9 @@ impl ExistingTaskIndex {
 
             // 5. 请求 URL（含 `source_page`）与请求头身份
             let task_track = match &task.spec.kind {
-                Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => EffectiveTrack::Whole,
+                Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::FlvLive(_) => {
+                    EffectiveTrack::Whole
+                }
                 Kind::Hls(_) | Kind::Web(_) | Kind::Pending(_) if is_audio_only => {
                     EffectiveTrack::AudioOnly
                 }
@@ -1631,6 +1633,8 @@ mod tests {
                     container: crate::web::Container::Mp4,
                     path: PathBuf::from("/dl/Keynote-2026-1080p.mp4"),
                     plugin: "example".to_owned(),
+                    subtitles: Vec::new(),
+                    subtitle_delivery: crate::SubtitleDelivery::Embed,
                 }),
             },
             status: Status::Done,
@@ -1660,6 +1664,7 @@ mod tests {
             proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
+            flv_segments: Vec::new(),
             scheduled_at: None,
         };
         let existing_file = Task {
@@ -1704,6 +1709,7 @@ mod tests {
             proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
+            flv_segments: Vec::new(),
             scheduled_at: None,
         };
         let existing_bt = Task {
@@ -1742,6 +1748,7 @@ mod tests {
             proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
+            flv_segments: Vec::new(),
             scheduled_at: None,
         };
 
@@ -1967,6 +1974,8 @@ mod tests {
                     subtitles: crate::SubtitleDelivery::default(),
                     live: false,
                     audio_only: false,
+                    clip: None,
+                    live_options: crate::LiveRecordOptions::default(),
                 }),
             },
             status: Status::Done,
@@ -1990,6 +1999,7 @@ mod tests {
             proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
+            flv_segments: Vec::new(),
             scheduled_at: None,
         };
 
@@ -2071,6 +2081,7 @@ mod tests {
             proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
+            flv_segments: Vec::new(),
             scheduled_at: None,
         };
 

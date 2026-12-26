@@ -114,6 +114,7 @@ impl super::super::Handle {
                         speed_limit: None,
                         start_paused: false,
                         plugin_account: None,
+                        expected_checksum: None,
                         redownload_preset: None,
                     },
                     Entry::Browser(videos),
@@ -582,6 +583,8 @@ pub(super) fn pair_draft(
             audio: Some(audio),
             container: crate::web::Container::Mp4,
             ext: "mp4".into(),
+            subtitles: Vec::new(),
+            subtitle_delivery: crate::SubtitleDelivery::Embed,
         })),
     })
 }

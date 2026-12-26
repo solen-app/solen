@@ -24,7 +24,7 @@ fn millis(duration: Duration) -> u64 {
 
 /// `tasks.list` 与 `tasks.get` 给的任务：[`task`] 的内容加上准备的进展或可选项、换源状态与此刻能做的。
 pub fn snapshot(snapshot: &Snapshot, lang: solen_app::Language) -> Value {
-    let mut value = task(&snapshot.task);
+    let mut value = task(&snapshot.task, lang);
     value["stage"] = snapshot.stage.as_ref().map_or(Value::Null, stage);
     value["actions"] = snapshot
         .plan
@@ -107,14 +107,23 @@ fn action_code(action: Action) -> Option<&'static str> {
     }
 }
 
-pub fn task(task: &Task) -> Value {
+pub fn task(task: &Task, lang: solen_app::Language) -> Value {
     let kind = match &task.spec.kind {
         Kind::Pending(_) => "pending",
         Kind::Hls(_) => "hls",
+        Kind::FlvLive(_) => "flv-live",
         Kind::File(_) => "file",
         Kind::Torrent(_) => "torrent",
         Kind::Cloud(_) => "cloud",
         Kind::Web(_) => "web",
+    };
+    let live_options = match &task.spec.kind {
+        Kind::Hls(hls) if hls.live => Some(live_record_options(hls.live_options)),
+        Kind::FlvLive(flv) => Some(live_record_options(solen_app::LiveRecordOptions {
+            start: solen_app::LiveStartMode::LiveEdge,
+            max_duration_secs: flv.max_duration_secs,
+        })),
+        _ => None,
     };
     json!({
         "id": task.id.0,
@@ -125,7 +134,7 @@ pub fn task(task: &Task) -> Value {
         "sourcePage": task.spec.openable_source_page().map(|url| url.as_str()),
         "sourceBrowser": task.spec.source_browser.map(solen_app::BrowserKind::code),
         "expired": solen_app::is_expired_download(task),
-        "status": status(&task.status),
+        "status": status(&task.status, lang),
         "outputs": task.spec.outputs(),
         "createdAt": task.created_at,
         "finishedAt": task.finished_at,
@@ -133,6 +142,13 @@ pub fn task(task: &Task) -> Value {
         "segments": task.total,
         "writeOnly": task.write_only,
         "audioOnly": task.spec.hls().is_some_and(|hls| hls.audio_only),
+        "clip": task.spec.hls().and_then(|hls| hls.clip).map(|clip| json!({
+            "startMs": clip.start_ms(),
+            "endMs": clip.end_ms(),
+        })),
+        "live": task.spec.is_live(),
+        "liveOptions": live_options,
+        "flvSegments": task.flv_segments,
         "seeding": task.seeding,
         "torrentSequential": task.spec.torrent().map(|t| t.sequential),
         "torrentPrioritizeFirstLast": task.spec.torrent().map(|t| t.prioritize_first_last),
@@ -164,7 +180,7 @@ pub fn task(task: &Task) -> Value {
     })
 }
 
-fn status(status: &Status) -> Value {
+fn status(status: &Status, lang: solen_app::Language) -> Value {
     match status {
         Status::Preparing => json!({ "kind": "preparing" }),
         Status::Waiting(ask) => json!({ "kind": "waiting", "for": ask.code() }),
@@ -181,7 +197,7 @@ fn status(status: &Status) -> Value {
                 _ => json!({}),
             },
             "retryHelps": failure.kind.retry_helps(),
-            "text": failure.message,
+            "text": failure.text(lang),
         }),
         Status::Done => json!({ "kind": "done" }),
         Status::DiscardUnfinished => json!({ "kind": "discard-unfinished" }),
@@ -267,6 +283,21 @@ fn offer(offer: &Offer) -> Value {
                 .map(millis),
             "choices": resolved.choices.iter().map(choice).collect::<Vec<_>>(),
             "preferred": resolved.preferred,
+            "subtitles": resolved
+                .media
+                .subtitles
+                .iter()
+                .enumerate()
+                .map(|(index, sub)| {
+                    json!({
+                        "index": index,
+                        "language": sub.language,
+                        "name": sub.name,
+                        "auto": sub.auto,
+                        "ext": sub.ext,
+                    })
+                })
+                .collect::<Vec<_>>(),
         }),
         Offer::Files { info, pikpak } => json!({
             "kind": "files",
@@ -287,6 +318,15 @@ fn offer(offer: &Offer) -> Value {
                     });
                 }
                 Recognized::Hls(probe) => value["hls"] = self::probe(probe),
+                Recognized::FlvLive(probed) => {
+                    value["flvLive"] = json!({
+                        "url": probed.final_url.as_str(),
+                        "contentType": probed.content_type,
+                        "hasVideo": probed.has_video,
+                        "hasAudio": probed.has_audio,
+                        "title": probed.title,
+                    });
+                }
                 Recognized::Torrent(info) => value["torrent"] = torrent(info),
             }
             value
@@ -424,6 +464,8 @@ fn probe(probe: &Probe) -> Value {
                     .map(|variant| {
                         json!({
                             "index": variant.index,
+                            "name": variant.name,
+                            "roles": variant.roles,
                             "bandwidth": variant.bandwidth,
                             "resolution": variant.resolution.map(|size| (size.width, size.height)),
                             "codecs": variant.codecs,
@@ -444,6 +486,9 @@ fn probe(probe: &Probe) -> Value {
                             "name": audio.name,
                             "language": audio.language,
                             "default": audio.default,
+                            "channels": audio.channels,
+                            "codecs": audio.codecs,
+                            "roles": audio.roles,
                             "bandwidth": audio.bandwidth,
                             "alternate": audio.alternate,
                             "separate": audio.separate,
@@ -470,7 +515,11 @@ fn probe(probe: &Probe) -> Value {
                             "name": sub.name,
                             "language": sub.language,
                             "default": sub.default,
+                            "autoselect": sub.autoselect,
                             "forced": sub.forced,
+                            "codecs": sub.codecs,
+                            "roles": sub.roles,
+                            "bandwidth": sub.bandwidth,
                             "supported": supported,
                             "unsupportedReason": reason,
                         })
@@ -482,10 +531,23 @@ fn probe(probe: &Probe) -> Value {
         .master
         .as_ref()
         .map(|master| master.selected.variant.index);
+    let selected_audio: Vec<usize> = probe
+        .master
+        .as_ref()
+        .map(|master| master.selected.audio.iter().map(|a| a.index).collect())
+        .unwrap_or_default();
+    let selected_subtitles: Vec<usize> = probe
+        .master
+        .as_ref()
+        .map(|master| master.selected.subtitles.iter().map(|s| s.index).collect())
+        .unwrap_or_default();
     json!({
         "live": probe.live,
         "duration": probe.tracks.first().map(|track| millis(track.duration)),
+        "windowDurationMs": probe.live.then(|| probe.tracks.first().map(|track| millis(track.duration))).flatten(),
         "selectedVariant": selected_variant,
+        "selectedAudio": selected_audio,
+        "selectedSubtitles": selected_subtitles,
         "variants": variants,
         "audio": audio,
         "subtitles": subtitles,
@@ -612,6 +674,8 @@ pub fn settings(settings: &Settings) -> Value {
         "aria2Enabled": settings.aria2_enabled,
         "aria2Port": settings.aria2_port,
         "streamPlayer": settings.stream_player.code(),
+        "requiredAudioLanguages": settings.required_audio_languages,
+        "requiredSubtitleLanguages": settings.required_subtitle_languages,
     })
 }
 
@@ -761,12 +825,12 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         Event::Added { task } => plain(
             Some(task.id),
             "task.added",
-            json!({ "task": self::task(task) }),
+            json!({ "task": self::task(task, lang) }),
         ),
         Event::Changed { task } => plain(
             Some(task.id),
             "task.changed",
-            json!({ "task": self::task(task) }),
+            json!({ "task": self::task(task, lang) }),
         ),
         Event::Stage { id, stage } => plain(
             Some(*id),
@@ -775,6 +839,7 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         ),
         Event::Removed { id } => plain(Some(*id), "task.removed", json!({ "id": id.0 })),
         Event::Progress { id, progress: now } => progress(id, hls_progress(now)),
+        Event::FlvLiveProgress { id, progress: now } => progress(id, flv_live_progress(now)),
         Event::FileProgress { id, progress: now } => progress(id, file_progress(now)),
         Event::TorrentProgress { id, progress: now } => progress(id, torrent_progress(now)),
         Event::CloudProgress { id, progress: now } => progress(id, cloud_progress(now)),
@@ -825,12 +890,12 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             "task.ended",
             json!({
                 "id": id.0,
-                "status": self::status(status),
+                "status": self::status(status, lang),
                 "leftovers": leftovers.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "unsaved": unsaved,
             }),
         ),
-        Event::MediaWarning { id, text } => note(Some(*id), text.clone()),
+        Event::MediaWarning { id, warning } => note(Some(*id), warning.text(lang)),
         Event::TotalUnsaved { id, error } => {
             note(Some(*id), format!("任务的分片数未能保存：{error}"))
         }
@@ -851,6 +916,16 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         Event::Plugin { id } => plain(None, "plugin.changed", json!({ "id": id })),
         Event::PluginReposChanged => plain(None, "plugin.reposChanged", json!({})),
         Event::BrowserChanged => plain(None, "browser.changed", json!({})),
+        Event::ToolboxChanged(job) => plain(None, "toolbox.changed", json!({ "job": job })),
+        Event::TranscodeChanged(job) => plain(None, "transcode.changed", json!({ "job": job })),
+        Event::TranscodeConfigChanged(config) => {
+            plain(None, "transcode.configChanged", json!({ "config": config }))
+        }
+        Event::LiveReservationChanged(reservation) => plain(
+            None,
+            "liveReservation.changed",
+            json!({ "reservation": reservation }),
+        ),
         Event::BrowserHandoffFailed { browser, reason } => note(
             None,
             format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),
@@ -1309,6 +1384,40 @@ fn segments(count: SegmentCounts) -> Value {
         "failed": count.failed,
         "expired": count.expired,
         "gap": count.gap,
+    })
+}
+
+fn live_record_options(opts: solen_app::LiveRecordOptions) -> Value {
+    let (start, from_end_secs) = match opts.start {
+        solen_app::LiveStartMode::LiveEdge => ("live-edge", None),
+        solen_app::LiveStartMode::WindowStart => ("window-start", None),
+        solen_app::LiveStartMode::FromEnd { secs } => ("from-end", Some(secs)),
+    };
+    json!({
+        "start": start,
+        "fromEndSecs": from_end_secs,
+        "maxDurationSecs": opts.max_duration_secs,
+    })
+}
+
+fn flv_live_progress(progress: &solen_app::FlvLiveProgress) -> Value {
+    let stage = match progress.stage {
+        solen_app::FlvLiveStage::Connecting => "connecting",
+        solen_app::FlvLiveStage::Recording => "recording",
+        solen_app::FlvLiveStage::Reconnecting => "reconnecting",
+        solen_app::FlvLiveStage::Finalizing => "finalizing",
+    };
+    json!({
+        "kind": "flv-live",
+        "stage": stage,
+        "duration": millis(progress.duration),
+        "bytes": progress.bytes,
+        "currentSegment": progress.current_segment,
+        "completedSegments": progress.completed_segments,
+        "reconnectAttempts": progress.reconnect_attempts,
+        "interruptions": progress.interruptions,
+        "lastError": progress.last_error,
+        "maxDuration": progress.max_duration.map(millis),
     })
 }
 

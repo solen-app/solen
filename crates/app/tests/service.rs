@@ -1088,6 +1088,8 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
                 subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: false,
                 folder: PathBuf::from("out"),
+                clip: None,
+                live_options: Default::default(),
             },
         ] {
             assert!(
@@ -1113,6 +1115,8 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
         subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: folder.clone(),
+        clip: None,
+        live_options: Default::default(),
     };
     assert!(matches!(
         service.choose(id, stale),
@@ -1144,6 +1148,8 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
         subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: folder.clone(),
+        clip: None,
+        live_options: Default::default(),
     };
     assert!(matches!(
         service.choose(id, select("zh")),
@@ -1263,6 +1269,8 @@ fn single_resolution_still_offers_independent_audio_tracks() {
             subtitles: solen_app::SubtitleDelivery::default(),
             audio_only: false,
             folder: dir.join("out"),
+            clip: None,
+            live_options: Default::default(),
         };
         let preview = service.preview_output(id, &answer, None).unwrap();
         assert_eq!(preview.path, dir.join("out/bilingual.mp4"));
@@ -1375,6 +1383,8 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
         subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: elsewhere.clone(),
+        clip: None,
+        live_options: Default::default(),
     };
     let preview = service
         .preview_output(hls, &answer, Some("课程.mp4"))
@@ -1390,6 +1400,8 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
         subtitles: solen_app::SubtitleDelivery::default(),
         audio_only: false,
         folder: elsewhere.clone(),
+        clip: None,
+        live_options: Default::default(),
     };
     assert_eq!(
         service.preview_output(hls, &local, None).unwrap().entries,
@@ -1466,6 +1478,8 @@ fn hls_duplicate_prompt_matches_preview_for_related_outputs() {
             subtitles: solen_app::SubtitleDelivery::default(),
             audio_only,
             folder: folder.clone(),
+            clip: None,
+            live_options: Default::default(),
         };
         let (name, stem, expected) = if audio_only {
             ("讲义.mp4", "讲义.mp4", "讲义.mp4.m4a")
@@ -1741,6 +1755,8 @@ fn dash_vod_and_live_download_and_finish() {
                 subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: false,
                 folder: folder.clone(),
+                clip: None,
+                live_options: Default::default(),
             },
         )
         .unwrap();
@@ -1879,6 +1895,8 @@ fn quality_limit_auto_picks_within_limit_and_falls_back_to_lowest_when_exceeded(
                     subtitles: solen_app::SubtitleDelivery::default(),
                     audio_only: true,
                     folder: folder.clone(),
+                    clip: None,
+                    live_options: Default::default(),
                 },
             ),
             Err(Error::InvalidInput(_))
@@ -1895,6 +1913,8 @@ fn quality_limit_auto_picks_within_limit_and_falls_back_to_lowest_when_exceeded(
                 subtitles: solen_app::SubtitleDelivery::default(),
                 audio_only: true,
                 folder: folder.clone(),
+                clip: None,
+                live_options: Default::default(),
             },
         )
         .unwrap();
@@ -1945,6 +1965,8 @@ fn audio_only_task_resumes_across_restart_and_rejects_switch_to_hls() {
                     subtitles: solen_app::SubtitleDelivery::default(),
                     audio_only: true,
                     folder: folder.clone(),
+                    clip: None,
+                    live_options: Default::default(),
                 },
             )
             .unwrap();

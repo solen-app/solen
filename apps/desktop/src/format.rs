@@ -138,6 +138,72 @@ pub fn clock(duration: Duration) -> String {
     }
 }
 
+/// 毫秒时刻（用于关键帧精确裁切区间）：`HH:MM:SS.mmm`（不足一小时写 `MM:SS.mmm`）。
+pub fn clock_ms(ms: u64) -> String {
+    let frac = ms % 1000;
+    let total_secs = ms / 1000;
+    let (h, m, s) = (total_secs / 3600, total_secs / 60 % 60, total_secs % 60);
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}.{frac:03}")
+    } else {
+        format!("{m:02}:{s:02}.{frac:03}")
+    }
+}
+
+/// 紧凑毫秒时刻（用于主按钮副文等空间紧凑处）：整秒省略 `.000`，非整秒保留毫秒。
+pub fn clock_ms_compact(ms: u64) -> String {
+    if ms.is_multiple_of(1000) {
+        clock(Duration::from_millis(ms))
+    } else {
+        clock_ms(ms)
+    }
+}
+
+/// 千分之一帧每秒精度格式化（保留至多三位小数并去除尾随零，如 `23976` → `23.976 fps`、`25000` → `25 fps`、`29970` → `29.97 fps`）。
+pub fn frame_rate_milli(milli: u32) -> String {
+    let whole = milli / 1000;
+    let rem = milli % 1000;
+    if rem == 0 {
+        format!("{whole} fps")
+    } else if rem.is_multiple_of(100) {
+        format!("{whole}.{} fps", rem / 100)
+    } else if rem.is_multiple_of(10) {
+        format!("{whole}.{:02} fps", rem / 10)
+    } else {
+        format!("{whole}.{rem:03} fps")
+    }
+}
+
+/// 浮点帧率按千分之一 fps 精度格式化。
+pub fn frame_rate_f64(fps: f64) -> Option<String> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    let milli = (fps * 1000.0).round();
+    if !(1.0..=1_000_000.0).contains(&milli) {
+        return None;
+    }
+    Some(frame_rate_milli(milli as u32))
+}
+
+/// 视频色彩动态范围显式标签（`None` 或 `"SDR"` 显式标为 `"SDR"`，HDR 标明具体制式如 `"HDR10 (PQ)"`、`"HLG"`、`"Dolby Vision"`）。
+pub fn video_range_label(range: Option<&str>) -> String {
+    let Some(raw) = range.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "SDR".to_owned();
+    };
+    if raw.eq_ignore_ascii_case("sdr") {
+        "SDR".to_owned()
+    } else if raw.eq_ignore_ascii_case("pq") {
+        "HDR10 (PQ)".to_owned()
+    } else if raw.eq_ignore_ascii_case("hlg") {
+        "HLG".to_owned()
+    } else if raw.eq_ignore_ascii_case("dovi") || raw.eq_ignore_ascii_case("dolby vision") {
+        "Dolby Vision".to_owned()
+    } else {
+        raw.to_uppercase()
+    }
+}
+
 /// 时长（剩余时间等）：向上取整到秒，只写最大的两级（`42 秒`、`3 分 10 秒`、`1 小时 2 分`）。
 pub fn duration(duration: Duration) -> String {
     let total = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
@@ -252,6 +318,19 @@ pub fn path_keep_filename(file_path: &Path, home: Option<&Path>, max_dir_chars: 
         .iter()
         .collect();
     format!("{prefix}…{suffix}{sep}{file_name}")
+}
+
+/// 对过长的文件名或动态名称做中间省略，保留开头辨识字与尾部编号/扩展名。
+pub fn middle_ellipsis(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return text.to_owned();
+    }
+    let tail = (max_chars / 2).min(12);
+    let head = max_chars.saturating_sub(tail + 1);
+    let prefix: String = chars[..head].iter().collect();
+    let suffix: String = chars[chars.len().saturating_sub(tail)..].iter().collect();
+    format!("{prefix}…{suffix}")
 }
 
 /// 插件安装的这一步在做什么，下载的带字节进度，如「下载依赖库 · 12 MB / 30 MB（40%）」；还没收到字节时为
@@ -840,6 +919,8 @@ mod tests {
     #[test]
     fn variant_shows_short_side_high_frame_rate_hdr_and_codec() {
         let make = |width, height, fps, range: Option<&str>, codecs: &[&str]| VariantInfo {
+            name: None,
+            roles: Vec::new(),
             index: 0,
             bandwidth: Some(4_000_000),
             resolution: Some(hs_m3u8_core::hls::Resolution { width, height }),
@@ -886,6 +967,17 @@ mod tests {
             variant_codec(&make(1920, 1080, None, None, &["vp09.00.41.08"])),
             Some("VP9")
         );
+        assert_eq!(frame_rate_milli(23_976), "23.976 fps");
+        assert_eq!(frame_rate_milli(25_000), "25 fps");
+        assert_eq!(frame_rate_milli(29_970), "29.97 fps");
+        assert_eq!(frame_rate_milli(59_940), "59.94 fps");
+        assert_eq!(frame_rate_f64(23.976).as_deref(), Some("23.976 fps"));
+        assert_eq!(video_range_label(None), "SDR");
+        assert_eq!(video_range_label(Some("sdr")), "SDR");
+        assert_eq!(video_range_label(Some("PQ")), "HDR10 (PQ)");
+        assert_eq!(video_range_label(Some("HLG")), "HLG");
+        assert_eq!(clock_ms(3_040), "00:03.040");
+        assert_eq!(clock_ms(3_661_500), "01:01:01.500");
     }
 
     #[test]
@@ -915,5 +1007,21 @@ mod tests {
             stream_kind(&parse("https://a.example/live/12345")),
             StreamKind::Generic
         );
+    }
+
+    #[test]
+    fn middle_ellipsis_preserves_head_and_suffix_for_long_names() {
+        assert_eq!(middle_ellipsis("short 2.mp4", 24), "short 2.mp4");
+        let long = "Syntax - Morphosyntax_ Crash Course Linguistics #3 2.mp4";
+        let shortened = middle_ellipsis(long, 24);
+        assert_eq!(shortened.chars().count(), 24);
+        assert!(shortened.starts_with("Syntax - Mo"));
+        assert!(shortened.ends_with("cs #3 2.mp4"));
+        assert!(shortened.contains('…'));
+
+        let cjk = "十分钟速成课语言学句法形态学第三集高清完整版 2.mp4";
+        let cjk_short = middle_ellipsis(cjk, 18);
+        assert_eq!(cjk_short.chars().count(), 18);
+        assert!(cjk_short.ends_with("2.mp4"));
     }
 }

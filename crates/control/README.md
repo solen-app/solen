@@ -50,6 +50,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.setTorrentFiles` | `id`，`wanted`（非空文件序号数组） | `{ task }`：动态增删 BT 任务所选文件（维护 `.parts` 边界块、已校验分片零重复拉取） |
 | `tasks.setTorrentOptions` | `id`，`sequential?`，`prioritizeFirstLast?` | `{ task }`：切换 BT 任务顺序下载与首尾块优先（运行中即时生效） |
 | `tasks.streamUrl` | `id`，`fileIndex?` | `{ url, mime, totalBytes, filename }`：签发仅绑定 `127.0.0.1` 带随机令牌的本地 HTTP Range 边下边播流地址 |
+| `tasks.listAppendableSubtitles` | `id` | `{ tracks }`：仅探测已完成点播视频的来源主清单可用字幕轨（0 字节音视频分片请求，标注 `alreadyDownloaded`、`supported` 与 `formatLabel`） |
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
@@ -106,13 +107,20 @@ solen --control-port 0    # 0 为由系统分配端口
 | `places.bulkPrepare` | `source`（`kind`: `"storage-folder"` \| `"generic-target"` \| `"generic-search"` 及对应定位参数） | `{ plan }`：阶段一游标统计结果（`planId`、`sourceTitle`、`fileCount`、`totalBytes`、`hasUnknownSizes`、`truncatedByLimit`），确认前不写任务库 |
 | `places.bulkConfirm` | `planId`，`folder?` | `{ planId, taskIds, enqueuedCount, cancelled }`：阶段二确认后按批保留子目录层级入队 |
 | `places.bulkCancel` | `planId` | `{ cancelled }`：取消统计中或待确认的整文件夹/筛选结果下载计划 |
+| `toolbox.probe` | `path`（本地常规媒体文件绝对路径） | `{ probe }`：离线探测容器、时长、章节、封面、全局元数据与全部音视频/软字幕轨道明细 |
+| `toolbox.keyframe` | `path`，`startMs`（毫秒） | `{ align }`：离线扫描并对齐不晚于 `startMs` 的最近关键帧时刻（`alignedUs`） |
+| `toolbox.check` | `request`（`RemuxRequest`） | `{ report }`：容器与编码兼容性预检报告（含不兼容原因、字幕转换提示与推荐容器） |
+| `toolbox.start` | `request`（`kind: "remux" \| "extract-audio" \| "concat"` 及参数） | `{ job }`：在后台离线启动无损处理作业（零网络流量、不占下载并发名额、永不覆盖原文件） |
+| `toolbox.cancel` | `id` | `{ cancelled }`：取消进行中的无损工具箱作业并自动删除临时文件 |
+| `toolbox.get` | `id` | `{ job }`：查询指定离线无损工具箱作业快照（不存在时为 `null`） |
+| `toolbox.list` | | `{ jobs }`：列出当前会话内的离线无损工具箱作业列表 |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 | `app.diskAccessGuide` | `action?`（`status` \| `open` \| `close` \| `recheck` \| `switch-to-login` \| `relaunch`），`taskId?`，`openSystemSettings?` | `{ supported, open, taskId, needsRelaunch, deniedReason, draggableAppPath, openedSystemSettings, windowNumber }` |
-| `app.navigate` | `section?`（`"download"` \| `"browse"` \| `"places"`），`pluginId?`，`accountId?`，`cmdkOpen?`，`cmdkQuery?`，`pluginsOpen?`，`placesCategory?`，`width?`，`height?` | `{ supported, section, cmdkOpen, overlay }`：查询或切换主窗口当前功能区（`"browse"` 与 `"places"` 等价，不传 `pluginId` 时停在「浏览」平铺总览页，传 `pluginId` 时直达单插件专属页）、`⌘K` 统一浮层、插件管理覆层与视口尺寸 |
+| `app.navigate` | `section?`（`"download"` \| `"browse"` \| `"places"`），`pluginId?`，`accountId?`，`cmdkOpen?`，`cmdkQuery?`，`pluginsOpen?`，`placesCategory?`，`toolboxOpen?`，`toolboxPath?`，`taskId?`，`clipOpen?`，`clipStart?`，`clipEnd?`，`appendSubtitlesOpen?`，`width?`，`height?` | `{ supported, section, cmdkOpen, overlay }`：查询或切换主窗口当前功能区（`"browse"` 与 `"places"` 等价，不传 `pluginId` 时停在「浏览」平铺总览页，传 `pluginId` 时直达单插件专属页）、`⌘K` 统一浮层、插件管理覆层、离线无损工具箱覆层、指定任务舞台（含裁切与补字幕面板状态）及视口尺寸 |
 
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
-- `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、后台通知、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`systemNotifications`（是否开启后台系统原生通知，默认 `true`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）、`aria2Enabled`（是否开启本机 aria2 JSON-RPC 2.0 兼容层，默认 `false`）、`aria2Port`（兼容层监听端口，1024–65535，默认 `6800`；密钥仅存本机设置且不经 `settings.get` 透出）与 `streamPlayer`（边下边播播放器偏好：`"builtin"` 内置播放器［默认］或 `"external"` 本机外部播放器）。
+- `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、后台通知、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`systemNotifications`（是否开启后台系统原生通知，默认 `true`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）、`aria2Enabled`（是否开启本机 aria2 JSON-RPC 2.0 兼容层，默认 `false`）、`aria2Port`（兼容层监听端口，1024–65535，默认 `6800`；密钥仅存本机设置且不经 `settings.get` 透出）、`streamPlayer`（边下边播播放器偏好：`"builtin"` 内置播放器［默认］或 `"external"` 本机外部播放器）、`requiredAudioLanguages`（必选音轨语言 BCP 47 标签数组，缺失时停在选轨界面提示而不静默替换）与 `requiredSubtitleLanguages`（必选字幕语言 BCP 47 标签数组）。
 - 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `expired`（是否因下载地址过期或上游返回网页而停在待换源恢复态）、`sourceBrowser`（来源浏览器 `chrome` / `edge` / `firefox` 或 `null`）、`queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）与 `renamedFrom`（自动编号避开重名时的原文件名或 `null`）、`pluginAccount`（绑定的插件账号编号或 `null`）、`webSavedBytes`（网页任务低频持久化已下字节数）及 `batchId`（所属批次编号或 `null`）。`tasks.list` 与 `tasks.get` 返回的任务快照另含 `unconfirmedSource`（换源核对未通过时的 `{ reasons: [{ code, text }], downloadedBytes, suggestedSaveAs }` 或 `null`）与 `replaceablePlugin`（可重新解析该任务的插件 `{ id, name, name_i18n }` 或 `null`）。
 - 任务的 `proxy` 可指定 `inherit`（跟随应用，默认）、`direct`、`system` 或完整代理 URL。粘贴时指定，从首次识别起生效。`tasks.setProxy` 只修改该任务，下次开始时生效。选片时若全部探测失败，修改代理会重新探测。任务失败后用 `tasks.act` 的 `resume` 重试。任务快照和事件将代理 URL 表示为 `custom`，不返回地址与口令。共享进程的常驻插件仅支持跟随应用。
 - `tasks.paste` 与 `batches.paste` 的 `text` 每行一条链接（可混合单行 cURL 命令），一次最多 2000 行。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。`tasks.paste` 逐行新建单任务。
@@ -131,7 +139,8 @@ solen --control-port 0    # 0 为由系统分配端口
 
 | `offer.kind` | `answer` |
 |---|---|
-| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, subtitle?, subtitleDelivery?: "embed" \| "srt" \| "both", output?: "mp4" \| "mkv" \| "hls" \| "both", audioOnly?, folder?, name? }` |
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, audios?, subtitle?, subtitles?, subtitleDelivery?: "embed" \| "srt" \| "both", output?: "mp4" \| "mkv" \| "hls" \| "both", audioOnly?, clipStartMs?, clipEndMs?, liveStart?: "live-edge" \| "window-start" \| "from-end", liveFromEndSecs?, liveMaxDurationSecs?, folder?, name? }` |
+| `confirm`（有 `flvLive`） | `{ kind: "flv-live", container?: "mp4" \| "mkv", maxDurationSecs?, folder?, name? }` |
 | `web-quality` | `{ kind: "web", choice, container?: "original" \| "mp4" \| "mkv", folder?, name? }`：`choices` 的下标 |
 | `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder?, name? }` |
 | `confirm`（有 `file`） | `{ kind: "file", folder?, name? }`；配对合并流另支持 `{ kind: "paired", container?: "mp4" \| "mkv", folder?, name? }` |
@@ -170,6 +179,10 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
 | `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
 | `browser.changed` | 浏览器扩展注册状态、最近连接状态或会话内存站点 Cookie 变了，用 `browser.status` 取新的 |
+| `toolbox.changed` | `{ job }`：离线无损工具箱作业进度或终态（完成/失败/取消）更新 |
+| `transcode.changed` | `{ job }`：独立后台有损转码队列作业进度、编码器选择或终态更新 |
+| `transcode.configChanged` | `{ config }`：后台有损转码引擎策略、自定义 FFmpeg 或并发/磁盘预留配置更新 |
+| `liveReservation.changed` | `{ reservation }`：直播预约状态（等待开播/探活中/录制中/完成/失败/取消）或分段任务列表更新 |
 | `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |
 | `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
 | `schedule.changed` | `{}`：分时段规则生效边界切换或直播占满总限速提示状态变化，用 `schedule.status` 取最新状态 |
@@ -178,7 +191,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batch.removed` | `id`：批次被放弃或其全部子任务均已移除 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
 
-HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按轨号列出各轨的种类、分片数、字节数和直播字幕是否中断（`unrecordedTail`）。`refreshErrors` 按轨号列出直播清单最近一次刷新的错误，刷新成功后清空。录制内容无法按当前格式合并时，`mergeUnsupported` 给出原因，录制仍会继续。
+HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按轨号列出各轨的种类、分片数、字节数和直播字幕是否中断（`unrecordedTail`）。`refreshErrors` 按轨号列出直播清单最近一次刷新的错误，刷新成功后清空。录制内容无法按当前格式合并时，`mergeUnsupported` 给出原因，录制仍会继续。HTTP-FLV 直播任务通过 `kind: "flv-live"` 报告实时阶段（`connecting` / `recording` / `reconnecting` / `finalizing`）、累计时长、字节、当前分段号、已封尾分段数、重连次数与断流原因；任务快照同时暴露 `live`、`liveOptions`（`start`、`fromEndSecs`、`maxDurationSecs`）、`flvSegments`（已安全封尾的分段列表）以及 `result.media.live_tails`（分轨字幕中断明细：`session`、`track`、`at_ms`、`cause`）与 `result.media.live_segments`（最终全部分段输出列表）。
 
 同一任务或同一批次的通知按发生的先后到。`tasks.list`、`tasks.get`、`batches.list` 与 `batches.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
 

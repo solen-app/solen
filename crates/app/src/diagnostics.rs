@@ -1206,6 +1206,7 @@ fn task_kind_code(kind: &Kind) -> &'static str {
     match kind {
         Kind::Pending(_) => "pending",
         Kind::Hls(_) => "hls",
+        Kind::FlvLive(_) => "flv-live",
         Kind::File(_) => "file",
         Kind::Torrent(_) => "torrent",
         Kind::Cloud(_) => "cloud",
@@ -1228,6 +1229,7 @@ fn infer_failure_stage(task: &Task, kind: FailureKind) -> &'static str {
     match &task.spec.kind {
         Kind::Pending(_) => "prepare",
         Kind::Hls(_) => "download-hls",
+        Kind::FlvLive(_) => "record-flv-live",
         Kind::File(_) => "download-file",
         Kind::Torrent(_) => "download-torrent",
         Kind::Cloud(_) => "cloud-offload",

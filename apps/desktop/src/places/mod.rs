@@ -65,6 +65,8 @@ pub enum PlacesEvent {
         url: String,
         preferred_plugin: Option<String>,
     },
+    /// 在下载功能区定位并选中刚由 `⌘K` 创建入队的任务。
+    RevealTask(TaskId),
     /// 向主窗口通知条发送反馈消息。
     Tell(String),
 }
@@ -257,6 +259,8 @@ pub struct PlacesState {
     pub(super) single_viewing_stage: bool,
     pub(super) stage_dataset: Option<DatasetState>,
     pub(super) cmdk_dataset: Option<DatasetState>,
+    pub(super) cmdk_vod: Option<cmdk::CmdKVodState>,
+    pub(super) cmdk_recent_folders: Vec<PathBuf>,
     pub(super) stage_filter_input: Entity<InputState>,
     pub(super) images: ContractImageCache,
     image_pump_scheduled: bool,
@@ -659,6 +663,8 @@ impl PlacesState {
             single_viewing_stage: false,
             stage_dataset: None,
             cmdk_dataset: None,
+            cmdk_vod: None,
+            cmdk_recent_folders: Vec::new(),
             stage_filter_input,
             images: ContractImageCache::default(),
             image_pump_scheduled: false,
@@ -702,6 +708,14 @@ impl PlacesState {
 
     pub fn capabilities(&self) -> WorkspaceCapabilities {
         self.capabilities
+    }
+
+    /// 供主窗口下载舞台共享查询或入队受控 HTTPS 缩略图。
+    pub fn get_or_queue_image(
+        &mut self,
+        url: &str,
+    ) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+        self.images.get_or_queue(url)
     }
 
     pub fn is_cmdk_open(&self) -> bool {
@@ -1094,6 +1108,7 @@ impl PlacesState {
         self.cmdk.open = false;
         self.cmdk.paste = None;
         self.cmdk_dataset = None;
+        self.cmdk_vod = None;
         self.cmdk.inspect_seq = self.cmdk.inspect_seq.wrapping_add(1);
         self.cmdk.search_seq = self.cmdk.search_seq.wrapping_add(1);
         if let Some(prev) = self.cmdk_prev_focus.take() {
@@ -1138,6 +1153,7 @@ impl PlacesState {
         } else {
             self.cmdk.paste = None;
             self.cmdk_dataset = None;
+            self.cmdk_vod = None;
             self.cmdk.inspect_seq = self.cmdk.inspect_seq.wrapping_add(1);
             self.trigger_cmdk_search(next_query, cx);
         }
@@ -1155,6 +1171,7 @@ impl PlacesState {
         let seq = self.cmdk.inspect_seq;
         self.cmdk.paste = Some(CmdKPasteState::Inspecting { url: url.clone() });
         self.cmdk_dataset = None;
+        self.cmdk_vod = None;
         let handle = self
             .tasks
             .read(cx)
@@ -1198,6 +1215,7 @@ impl PlacesState {
     ) {
         self.reset_filter_input_for(DatasetHost::CmdKPreview, window, cx);
         self.cmdk_dataset = None;
+        self.cmdk_vod = None;
         match &resolution {
             PasteResolution::OpenContainer {
                 url,
@@ -1305,12 +1323,422 @@ impl PlacesState {
                 ds.from_pasted_url = Some(url.clone());
                 self.cmdk_dataset = Some(ds);
             }
+            PasteResolution::LegacyPlugin { url, plugin_id } => {
+                self.start_cmdk_vod_probe(url.clone(), Some(plugin_id.clone()), window, cx);
+            }
+            PasteResolution::PlainUrl { url } => {
+                self.start_cmdk_vod_probe(url.clone(), None, window, cx);
+            }
             _ => {}
         }
         self.cmdk.paste = Some(CmdKPasteState::Resolved {
             resolution: Box::new(resolution),
             focused_candidate: 0,
         });
+    }
+
+    /// 在 `⌘K` 粘贴单条普通链接或旧版视频插件链接时发起零写库纯内存探测，成功即原地挂载统一视频选轨组件。
+    pub(super) fn start_cmdk_vod_probe(
+        &mut self,
+        url: String,
+        preferred_plugin: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = self.alloc_seq();
+        let service = self.tasks.read(cx).service().clone();
+        let probe_url = url.clone();
+        let probe_plugin = preferred_plugin.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let handle = service.probe_paste_video(&probe_url, probe_plugin);
+            let res = handle.await;
+            let _gone = this.update_in(cx, move |this, window, cx| {
+                let still_current = matches!(
+                    &this.cmdk_vod,
+                    Some(cmdk::CmdKVodState::Probing { seq: cur, .. }) if *cur == seq
+                );
+                if !this.cmdk.open || !still_current {
+                    return;
+                }
+                match res {
+                    Ok(Ok(solen_app::PasteVideoProbe::Ready(preview))) => {
+                        this.init_cmdk_vod_picker(seq, *preview, window, cx);
+                    }
+                    _ => {
+                        this.cmdk_vod = Some(cmdk::CmdKVodState::FallbackToStage);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.cmdk_vod = Some(cmdk::CmdKVodState::Probing { seq, _task: task });
+    }
+
+    fn init_cmdk_vod_picker(
+        &mut self,
+        seq: u64,
+        preview: solen_app::PasteVideoPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (base_folder, settings) = {
+            let tasks = self.tasks.read(cx);
+            (tasks.folder().clone(), tasks.settings().clone())
+        };
+        let mut picks = crate::stage::Picks::new_with_settings(
+            &preview.offer,
+            seq,
+            base_folder.clone(),
+            Some(&settings),
+        );
+        crate::stage::refresh_folder_with_base(
+            &base_folder,
+            true,
+            &preview.title,
+            &preview.offer,
+            Some(&settings),
+            &mut picks,
+        );
+
+        let name_input =
+            cx.new(|cx| i18n::input(window, cx, || tr!("文件名", "檔案名稱", "File name")));
+        let clip_start_input = cx.new(|cx| i18n::input(window, cx, || "00:00:00"));
+        let clip_end_input =
+            cx.new(|cx| i18n::input(window, cx, || tr!("留空至结尾", "留空至結尾", "To end")));
+
+        let sub_name = cx.subscribe_in(
+            &name_input,
+            window,
+            move |this: &mut Self, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let Some(cmdk::CmdKVodState::Ready(picker)) = &mut this.cmdk_vod else {
+                        return;
+                    };
+                    if picker.seq != seq {
+                        return;
+                    }
+                    let val = input.read(cx).value().to_string();
+                    let next = (picker.initial_stem.as_ref() != Some(&val)).then_some(val);
+                    if picker.custom_name != next {
+                        picker.custom_name = next;
+                        this.check_cmdk_vod_output(false, window, cx);
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_cmdk_vod_picker(window, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+
+        let end_for_start = clip_end_input.clone();
+        let sub_start = cx.subscribe_in(
+            &clip_start_input,
+            window,
+            move |this: &mut Self, s_in, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let start = s_in.read(cx).value().to_string();
+                    let end = end_for_start.read(cx).value().to_string();
+                    this.apply_cmdk_vod_pick(
+                        crate::stage::Pick::ClipTimes { start, end },
+                        window,
+                        cx,
+                    );
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_cmdk_vod_picker(window, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+
+        let start_for_end = clip_start_input.clone();
+        let sub_end = cx.subscribe_in(
+            &clip_end_input,
+            window,
+            move |this: &mut Self, e_in, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let start = start_for_end.read(cx).value().to_string();
+                    let end = e_in.read(cx).value().to_string();
+                    this.apply_cmdk_vod_pick(
+                        crate::stage::Pick::ClipTimes { start, end },
+                        window,
+                        cx,
+                    );
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_cmdk_vod_picker(window, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+
+        self.cmdk_vod = Some(cmdk::CmdKVodState::Ready(Box::new(cmdk::CmdKVodPicker {
+            seq,
+            preview,
+            picks,
+            name_input,
+            clip_start_input,
+            clip_end_input,
+            custom_name: None,
+            initial_stem: None,
+            suffix: String::new(),
+            user_expanded: false,
+            output_result: None,
+            free_space: None,
+            check_task: None,
+            submitting: false,
+            _subs: vec![sub_name, sub_start, sub_end],
+        })));
+        self.check_cmdk_vod_output(false, window, cx);
+    }
+
+    pub(super) fn apply_cmdk_vod_pick(
+        &mut self,
+        pick: crate::stage::Pick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (base_folder, settings) = {
+            let tasks = self.tasks.read(cx);
+            (tasks.folder().clone(), tasks.settings().clone())
+        };
+        let Some(cmdk::CmdKVodState::Ready(picker)) = &mut self.cmdk_vod else {
+            return;
+        };
+        picker.picks.apply(pick, &picker.preview.offer);
+        crate::stage::refresh_folder_with_base(
+            &base_folder,
+            true,
+            &picker.preview.title,
+            &picker.preview.offer,
+            Some(&settings),
+            &mut picker.picks,
+        );
+        self.check_cmdk_vod_output(false, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn pick_cmdk_vod_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("选择", "選擇", "Choose").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = picked.await;
+            let _gone = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => {
+                    let chosen = paths.swap_remove(0);
+                    this.apply_cmdk_vod_pick(crate::stage::Pick::Folder(chosen), window, cx);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => cx.emit(PlacesEvent::Tell(tr_format!(
+                    "无法打开目录选择：{error}",
+                    "無法開啟目錄選擇：{error}",
+                    "Could not open the folder picker. {error}"
+                ))),
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn check_cmdk_vod_output(
+        &mut self,
+        start_after_check: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let service = solen_app::Handle::clone(self.tasks.read(cx).service());
+        let Some(cmdk::CmdKVodState::Ready(picker)) = &mut self.cmdk_vod else {
+            return;
+        };
+        picker.check_task = None;
+        picker.output_result = None;
+        picker.free_space = None;
+        let answer_res = if start_after_check {
+            picker.picks.answer_checked(&picker.preview.offer)
+        } else {
+            picker.picks.preview_answer(&picker.preview.offer)
+        };
+        let answer = match answer_res {
+            Ok(a) => a,
+            Err(reason) => {
+                picker.output_result = Some(Err(reason));
+                cx.notify();
+                return;
+            }
+        };
+        let required = match &picker.preview.offer {
+            solen_app::Offer::Confirm(solen_app::Recognized::File(file)) => file.length,
+            solen_app::Offer::WebQuality(web) => web
+                .choices
+                .get(picker.picks.tier)
+                .and_then(|c| c.size)
+                .filter(|s| s.exact)
+                .map(|s| s.bytes),
+            _ => None,
+        };
+        let seq = picker.seq;
+        let preview_copy = picker.preview.clone();
+        let folder = picker.picks.folder.clone();
+        let category_subdir =
+            picker.picks.folder_source == crate::stage::FolderSource::CategorySubdir;
+        let name = picker.custom_name.clone();
+        let is_first = picker.initial_stem.is_none();
+
+        picker.check_task = Some(cx.spawn_in(window, async move |this, cx| {
+            if !is_first && !start_after_check {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+            }
+            let bg = cx.background_executor().spawn(async move {
+                let res = service.preview_probed_output(&preview_copy, &answer, name.as_deref());
+                let space = res.as_ref().ok().map(|out| {
+                    crate::shell::destination_space(&folder, category_subdir, out.entries, required)
+                });
+                (res.map_err(|e| i18n::error(&e)), space)
+            });
+            let (result, space) = bg.await;
+            let _gone = this.update_in(cx, move |this, window, cx| {
+                let Some(cmdk::CmdKVodState::Ready(picker)) = &mut this.cmdk_vod else {
+                    return;
+                };
+                if picker.seq != seq {
+                    return;
+                }
+                if let Ok(p) = &result {
+                    picker.suffix = p.suffix.clone();
+                    if picker.custom_name.is_none() && picker.initial_stem.as_ref() != Some(&p.stem)
+                    {
+                        picker.initial_stem = Some(p.stem.clone());
+                        picker.name_input.update(cx, |input, cx| {
+                            input.set_value(p.stem.clone(), window, cx);
+                        });
+                    }
+                }
+                picker.free_space = space;
+                picker.output_result = Some(result);
+                if start_after_check && picker.ready() {
+                    this.enqueue_cmdk_vod_now(window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// 由控制协议驱动 `⌘K` 选轨浮层的裁切展开与起止时间状态。
+    pub fn set_cmdk_vod_clip(
+        &mut self,
+        open: Option<bool>,
+        start: Option<String>,
+        end: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmdk::CmdKVodState::Ready(picker)) = &mut self.cmdk_vod else {
+            return;
+        };
+        if let Some(flag) = open
+            && picker.picks.clip_enabled != flag
+        {
+            picker
+                .picks
+                .apply(crate::stage::Pick::ToggleClip, &picker.preview.offer);
+        }
+        if start.is_some() || end.is_some() {
+            let next_start = start.unwrap_or_else(|| picker.picks.clip_start_text.clone());
+            let next_end = end.unwrap_or_else(|| picker.picks.clip_end_text.clone());
+            let has_non_empty = !next_start.trim().is_empty() || !next_end.trim().is_empty();
+            if open != Some(false) && has_non_empty && !picker.picks.clip_enabled {
+                picker
+                    .picks
+                    .apply(crate::stage::Pick::ToggleClip, &picker.preview.offer);
+            }
+            picker
+                .clip_start_input
+                .update(cx, |st, cx| st.set_value(next_start.clone(), window, cx));
+            picker
+                .clip_end_input
+                .update(cx, |st, cx| st.set_value(next_end.clone(), window, cx));
+            picker.picks.apply(
+                crate::stage::Pick::ClipTimes {
+                    start: next_start,
+                    end: next_end,
+                },
+                &picker.preview.offer,
+            );
+        }
+        self.check_cmdk_vod_output(false, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn submit_cmdk_vod_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmdk::CmdKVodState::Ready(picker)) = &self.cmdk_vod else {
+            return;
+        };
+        if picker.submitting {
+            return;
+        }
+        if let Err(reason) = picker.picks.clip_validation(&picker.preview.offer) {
+            cx.emit(PlacesEvent::Tell(reason));
+            return;
+        }
+        if picker.ready() {
+            self.check_cmdk_vod_output(true, window, cx);
+        }
+    }
+
+    fn enqueue_cmdk_vod_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmdk::CmdKVodState::Ready(picker)) = &mut self.cmdk_vod else {
+            return;
+        };
+        if picker.submitting || !picker.ready() {
+            return;
+        }
+        let answer = match picker.picks.answer_checked(&picker.preview.offer) {
+            Ok(a) => a,
+            Err(reason) => {
+                cx.emit(PlacesEvent::Tell(reason));
+                return;
+            }
+        };
+        if picker.picks.folder_source == crate::stage::FolderSource::Manual {
+            let manual_folder = picker.picks.folder.clone();
+            self.cmdk_recent_folders.retain(|p| p != &manual_folder);
+            self.cmdk_recent_folders.insert(0, manual_folder);
+            self.cmdk_recent_folders.truncate(3);
+        }
+        picker.submitting = true;
+        let preview = picker.preview.clone();
+        let custom_name = picker.custom_name.clone();
+        let dest_short = format::path(&picker.picks.folder, self.home.as_deref());
+        let display_title = preview.title.clone();
+        let created_at = crate::clock::unix_now();
+        let service = self.tasks.read(cx).service().clone();
+        self.close_cmdk(window, cx);
+
+        let join = service.enqueue_probed_video(preview, answer, custom_name, created_at);
+        cx.spawn(async move |this, cx| {
+            let res = join.await;
+            let _gone = this.update(cx, move |this, cx| match res {
+                Ok(Ok(task)) => {
+                    this.show_undo_toast(vec![task.id], display_title, dest_short, cx);
+                    cx.emit(PlacesEvent::RevealTask(task.id));
+                }
+                Ok(Err(error)) => {
+                    cx.emit(PlacesEvent::Tell(i18n::error(&error)));
+                }
+                Err(join_err) => {
+                    cx.emit(PlacesEvent::Tell(join_err.to_string()));
+                }
+            });
+        })
+        .detach();
     }
 
     fn trigger_cmdk_search(&mut self, raw_query: String, cx: &mut Context<Self>) {
@@ -1781,10 +2209,18 @@ impl PlacesState {
                         }
                     }
                     PasteResolution::LegacyPlugin { url, plugin_id } => {
-                        self.submit_plain_from_cmdk(url, Some(plugin_id), window, cx);
+                        if matches!(self.cmdk_vod, Some(cmdk::CmdKVodState::Ready(_))) {
+                            self.submit_cmdk_vod_picker(window, cx);
+                        } else {
+                            self.submit_plain_from_cmdk(url, Some(plugin_id), window, cx);
+                        }
                     }
                     PasteResolution::PlainUrl { url } => {
-                        self.submit_plain_from_cmdk(url, None, window, cx);
+                        if matches!(self.cmdk_vod, Some(cmdk::CmdKVodState::Ready(_))) {
+                            self.submit_cmdk_vod_picker(window, cx);
+                        } else {
+                            self.submit_plain_from_cmdk(url, None, window, cx);
+                        }
                     }
                     PasteResolution::Drm { .. } => {}
                 }

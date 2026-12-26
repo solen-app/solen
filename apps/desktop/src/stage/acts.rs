@@ -21,6 +21,7 @@ pub enum MoreItem {
     OpenDiskAccessSettings,
     SwitchToBuiltinLogin,
     ScheduleStart,
+    OpenToolbox,
 }
 
 /// 舞台上的一个操作。
@@ -31,6 +32,10 @@ pub enum Act {
     LocateOutput,
     /// 已完成但文件不在原处时在底栏直接提供的「重新下载」主操作
     Redownload,
+    /// 点播裁切越界、直播误设裁切或分片计划变更时：重新探测并停在统一选轨舞台调整参数
+    ReconfigureClip {
+        adjust_clip: bool,
+    },
     /// 403 且生效代理非直连时：切换此任务为直连并立即重试
     RetryDirectProxy,
     /// 放不下的其余操作，点开后在按钮上方列出
@@ -161,7 +166,11 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     )
     .actions;
     if row.task.status == Status::Done {
-        if row.present.as_ref().is_none_or(|p| p.shown.is_none()) {
+        if row
+            .present
+            .as_ref()
+            .is_none_or(|p| p.shown.is_none() && !p.has_sidecars)
+        {
             actions.retain(|action| *action != Action::DeleteFiles);
         }
         if let Some(present) = &row.present {
@@ -181,8 +190,20 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         acts.extend(
             actions
                 .into_iter()
-                .filter(|a| matches!(a, Action::OpenSourcePage | Action::StopSeeding))
-                .map(|a| Act::Do(a, Rank::Secondary)),
+                .filter(|a| {
+                    matches!(
+                        a,
+                        Action::Forget | Action::OpenSourcePage | Action::StopSeeding
+                    )
+                })
+                .map(|a| {
+                    let rank = if a == Action::Forget {
+                        Rank::Minor
+                    } else {
+                        Rank::Secondary
+                    };
+                    Act::Do(a, rank)
+                }),
         );
         if row.present.is_some() {
             if matches!(
@@ -222,10 +243,16 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         &row.task.status,
         Status::Failed(failure) if super::stopped::is_webview2_missing(failure)
     );
+    let clip_reconfigure = match &row.task.status {
+        Status::Failed(failure) if row.task.can_redownload() => {
+            super::stopped::clip_failure_guidance(failure).map(|(_, _, _, adjust)| adjust)
+        }
+        _ => None,
+    };
     if actions.is_empty() {
         let mut acts = vec![Act::Do(
             last,
-            if webview2_missing {
+            if webview2_missing || clip_reconfigure.is_some() {
                 Rank::Minor
             } else {
                 Rank::Primary
@@ -237,7 +264,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         if can_proxy {
             push_more(&mut acts, MoreItem::EditTaskProxy);
         }
-        if webview2_missing {
+        if let Some(adjust_clip) = clip_reconfigure {
+            acts.push(Act::ReconfigureClip { adjust_clip });
+        } else if webview2_missing {
             acts.push(Act::DownloadWebView2);
         }
         return acts;
@@ -266,6 +295,13 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         }
         more.push(MoreItem::RecheckOutput);
     }
+    if row.task.status == Status::Done
+        && let Some(at) = &row.present
+        && let Some(path) = at.playable_path.as_deref().or(at.shown.as_deref())
+        && crate::toolbox::is_toolbox_media_file(path)
+    {
+        more.push(MoreItem::OpenToolbox);
+    }
     if matches!(row.task.status, Status::Paused | Status::Queued) && row.idle() {
         more.push(MoreItem::ScheduleStart);
     }
@@ -289,7 +325,7 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
     }
     acts.extend(second.map(|action| Act::Do(action, Rank::Secondary)));
     acts.extend(first.map(|action| {
-        let rank = if webview2_missing {
+        let rank = if webview2_missing || clip_reconfigure.is_some() {
             Rank::Secondary
         } else {
             match action {
@@ -300,7 +336,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         };
         Act::Do(action, rank)
     }));
-    if webview2_missing {
+    if let Some(adjust_clip) = clip_reconfigure {
+        acts.push(Act::ReconfigureClip { adjust_clip });
+    } else if webview2_missing {
         acts.push(Act::DownloadWebView2);
     }
     acts
@@ -433,6 +471,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::OutputTaken,
                 message: String::new(),
+                detail: None,
             }),
             false,
             None,
@@ -463,6 +502,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(404),
                 message: "HTTP 状态 404".into(),
+                detail: None,
             }),
             false,
             None,
@@ -500,6 +540,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
                 message: "HTTP 状态 403".into(),
+                detail: None,
             }),
             false,
             None,
@@ -518,6 +559,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Unrecoverable,
                 message: "bad".into(),
+                detail: None,
             }),
             false,
             None,
@@ -543,10 +585,31 @@ mod tests {
             open_risky: false,
             issue: None,
             shown: None,
+            has_sidecars: false,
         });
         assert_eq!(
             planned(&done, &a),
             [
+                Act::Do(Action::Forget, Rank::Minor),
+                Act::LocateOutput,
+                Act::RecheckOutput,
+                Act::Redownload,
+            ]
+        );
+        // 主视频已被移走但关联外挂字幕仍留在磁盘时，仍提供连同文件删除以清理外挂字幕
+        done.present = Some(Present {
+            playable: false,
+            playable_path: None,
+            openable: false,
+            open_risky: false,
+            issue: None,
+            shown: None,
+            has_sidecars: true,
+        });
+        assert_eq!(
+            planned(&done, &a),
+            [
+                Act::Do(Action::DeleteFiles, Rank::Minor),
                 Act::Do(Action::Forget, Rank::Minor),
                 Act::LocateOutput,
                 Act::RecheckOutput,
@@ -561,6 +624,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
                 message: "HTTP 状态 403".into(),
+                detail: None,
             }),
             false,
             Some(10),
@@ -706,6 +770,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Network,
                 message: crate::pages::engine::webview2_missing_message(),
+                detail: None,
             }),
             false,
             None,
@@ -720,7 +785,7 @@ mod tests {
     fn done_stage_orders_play_open_and_reveal_with_executable_safety() {
         let a = around();
 
-        // 1. 直链 .mp4 完成：主按钮 Play，次按钮 Reveal
+        // 1. 直链 .mp4 完成：主按钮 Play，次按钮 Reveal，「更多」含移除与无损工具箱入口
         let mut mp4 = row(Status::Done, false, None);
         mp4.task.spec.kind = solen_app::Kind::File(solen_app::FileSpec {
             path: "/m/clip.mp4".into(),
@@ -733,13 +798,17 @@ mod tests {
             openable: false,
             open_risky: false,
             shown: Some("/m/clip.mp4".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
             planned(&mp4, &a),
             [
                 Act::Do(Action::DeleteFiles, Rank::Minor),
-                Act::Do(Action::Forget, Rank::Minor),
+                Act::More(vec![
+                    MoreItem::Action(Action::Forget),
+                    MoreItem::OpenToolbox,
+                ]),
                 Act::Do(Action::Reveal, Rank::Secondary),
                 Act::Do(Action::Play, Rank::Primary),
             ]
@@ -758,6 +827,7 @@ mod tests {
             openable: true,
             open_risky: false,
             shown: Some("/m/manual.pdf".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
@@ -783,6 +853,7 @@ mod tests {
             openable: true,
             open_risky: true,
             shown: Some("/m/setup.exe".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
@@ -809,6 +880,7 @@ mod tests {
             openable: false,
             open_risky: false,
             shown: Some("/m/Season1".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
@@ -835,6 +907,7 @@ mod tests {
             openable: false,
             open_risky: false,
             shown: Some("/m/MovieDir".into()),
+            has_sidecars: false,
             issue: None,
         });
         assert_eq!(
@@ -844,6 +917,7 @@ mod tests {
                 Act::More(vec![
                     MoreItem::Action(Action::Seed),
                     MoreItem::Action(Action::Forget),
+                    MoreItem::OpenToolbox,
                 ]),
                 Act::Do(Action::Reveal, Rank::Secondary),
                 Act::Do(Action::Play, Rank::Primary),

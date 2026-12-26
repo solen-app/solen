@@ -856,6 +856,8 @@ mod tests {
             container: web::Container::Mp4,
             path: PathBuf::from("/tmp/demo.mp4"),
             plugin: "probe".to_owned(),
+            subtitles: Vec::new(),
+            subtitle_delivery: solen_app::SubtitleDelivery::Embed,
         });
         r.web_progress = progress;
         r
@@ -887,6 +889,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::WebCookiesDenied,
                 message: "denied".to_owned(),
+                detail: None,
             }),
             None,
         );
@@ -953,6 +956,7 @@ mod tests {
         r.task.status = Status::Failed(Failure {
             kind: FailureKind::WebCookiesDenied,
             message: "Chrome denied again".to_owned(),
+            detail: None,
         });
         r.web_progress = None;
         assert_eq!(

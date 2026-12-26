@@ -14,6 +14,7 @@ mod done;
 mod duplicate;
 mod files;
 mod live;
+mod live_options;
 mod page;
 mod picks;
 mod preparing;
@@ -38,9 +39,14 @@ use solen_scene::Mode;
 pub use self::acts::{Act, MoreItem, Rank};
 use self::acts::{DISCARD, disk_access_acts, planned, push_more, source_acts};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
+pub(crate) use self::choose_quality::{
+    format_missing_required_warning, hls_audio_groups, hls_variant_detail, outputs,
+    subtitle_groups, web_choice_detail, web_containers, web_subtitle_groups, web_tier,
+};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::done::recording_review;
 pub use self::files::FileLine;
+pub(crate) use self::live_options::{flv_groups as live_flv_groups, hls_groups as live_hls_groups};
 pub use self::page::{Heading, heading};
 pub use self::picks::{FolderSource, Pick, Picks, has_excludable_junk, has_video_files};
 pub use self::record::record;
@@ -219,6 +225,7 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         Status::Running => match &row.task.spec.kind {
             Kind::File(_) => running_file::scene(row, around),
             Kind::Hls(_) => running_hls::scene(row, around),
+            Kind::FlvLive(_) => live::scene(row, around),
             Kind::Web(_) => running_web::scene(row, around),
             Kind::Torrent(_) => running_torrent::scene(row, around),
             Kind::Cloud(_) => running_cloud::scene(row, around),
@@ -305,10 +312,12 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
     if row.idle()
         && !row.logging_in()
         && row.task.can_redownload()
-        && !scene
-            .acts
-            .iter()
-            .any(|act| matches!(act, Act::Redownload | Act::ReplaceRedownload))
+        && !scene.acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Redownload | Act::ReplaceRedownload | Act::ReconfigureClip { .. }
+            )
+        })
     {
         push_more(&mut scene.acts, MoreItem::Redownload);
     }
@@ -357,7 +366,12 @@ pub fn offer(row: &Row) -> Option<&Offer> {
 /// 等用户的任务 `row` 对可选项 `offer` 的默认选择：开启按类型分目录且未显式指定目录时预填归入后的目录。
 /// 已定稿任务（如 `Kind::Web` 因账号失效进入 `Ask::AccountRequired`）直接沿用任务自身的保存目录。
 pub fn default_picks(row: &Row, offer: &Offer, settings: Option<&solen_app::Settings>) -> Picks {
-    let mut picks = Picks::new(offer, row.since, crate::tasks::folder(&row.task.spec));
+    let mut picks = Picks::new_with_settings(
+        offer,
+        row.since,
+        crate::tasks::folder(&row.task.spec),
+        settings,
+    );
     refresh_folder(row, offer, settings, &mut picks);
     picks
 }
@@ -368,15 +382,33 @@ pub fn refresh_folder(
     settings: Option<&solen_app::Settings>,
     picks: &mut Picks,
 ) {
-    if picks.folder_source == FolderSource::Manual {
-        return;
-    }
     let Some(pending) = row.task.spec.pending() else {
         return;
     };
+    refresh_folder_with_base(
+        &pending.folder,
+        pending.auto_categorize,
+        &row.task.spec.title,
+        offer,
+        settings,
+        picks,
+    );
+}
+
+pub fn refresh_folder_with_base(
+    base_folder: &Path,
+    auto_categorize: bool,
+    title: &str,
+    offer: &Offer,
+    settings: Option<&solen_app::Settings>,
+    picks: &mut Picks,
+) {
+    if picks.folder_source == FolderSource::Manual {
+        return;
+    }
     picks.folder_source = FolderSource::Default;
-    picks.folder = pending.folder.clone();
-    let Some(settings) = settings.filter(|s| s.categorize && pending.auto_categorize) else {
+    picks.folder = base_folder.to_path_buf();
+    let Some(settings) = settings.filter(|s| s.categorize && auto_categorize) else {
         return;
     };
     let category = match offer {
@@ -393,14 +425,14 @@ pub fn refresh_folder(
         Offer::Files { .. } | Offer::Confirm(solen_app::Recognized::Torrent(_)) => {
             solen_app::Category::Torrent
         }
-        Offer::Confirm(solen_app::Recognized::Paired { .. }) => solen_app::Category::Video,
-        Offer::Confirm(solen_app::Recognized::File(_)) => {
-            settings.categories.classify_file(&row.task.spec.title)
-        }
+        Offer::Confirm(
+            solen_app::Recognized::Paired { .. } | solen_app::Recognized::FlvLive(_),
+        ) => solen_app::Category::Video,
+        Offer::Confirm(solen_app::Recognized::File(_)) => settings.categories.classify_file(title),
         _ => return,
     };
-    picks.folder = settings.resolve_folder(&pending.folder, true, category);
-    if settings.categories.get(category).folder.is_none() && picks.folder != pending.folder {
+    picks.folder = settings.resolve_folder(base_folder, true, category);
+    if settings.categories.get(category).folder.is_none() && picks.folder != base_folder {
         picks.folder_source = FolderSource::CategorySubdir;
     }
 }
@@ -494,6 +526,7 @@ mod testing {
             Status::Failed(solen_app::Failure {
                 kind: solen_app::FailureKind::Network,
                 message: String::new(),
+                detail: None,
             }),
         ] {
             let mut r = crate::tasks::sample::row(status, false, None);
@@ -543,6 +576,7 @@ mod testing {
             open_risky: false,
             issue: None,
             shown: Some(std::path::PathBuf::from("/tmp/demo.mp4")),
+            has_sidecars: false,
         });
         let s = scene(&done_present, &a, None);
         assert!(!s.acts.contains(&Act::Redownload));
@@ -557,6 +591,7 @@ mod testing {
             open_risky: false,
             issue: None,
             shown: None,
+            has_sidecars: false,
         });
         let s = scene(&done_missing, &a, None);
         assert!(s.acts.contains(&Act::Redownload));
@@ -568,6 +603,7 @@ mod testing {
             Status::Failed(solen_app::Failure {
                 kind: solen_app::FailureKind::Network,
                 message: String::new(),
+                detail: None,
             }),
         ] {
             let r = crate::tasks::sample::row(status, false, None);

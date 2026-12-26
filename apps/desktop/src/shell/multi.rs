@@ -1294,6 +1294,7 @@ fn multi_table_row(row: &Row, queue_rank: Option<u32>, now: Instant) -> Div {
     let kind_label = match &row.task.spec.kind {
         Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Hls(_) => "HLS",
+        Kind::FlvLive(_) => "HTTP-FLV",
         Kind::Web(_) => tr!("网页视频", "網頁影片", "Web video"),
         Kind::Torrent(_) => "BT",
         Kind::Cloud(_) => tr!("云离线", "雲離線", "Cloud"),

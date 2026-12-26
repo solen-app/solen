@@ -2371,6 +2371,7 @@ fn kind(row: &Row) -> String {
     match &row.task.spec.kind {
         Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
         Kind::Hls(_) => format::stream_kind(&row.task.spec.url).label(),
+        Kind::FlvLive(_) => "HTTP-FLV",
         Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
         Kind::Cloud(_) => tr!("云离线", "雲離線", "Cloud download"),
@@ -2638,6 +2639,7 @@ mod tests {
         Status::Failed(Failure {
             kind: FailureKind::Network,
             message: "断了".into(),
+            detail: None,
         })
     }
 
@@ -2745,6 +2747,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
                 message: "HTTP 403".into(),
+                detail: None,
             }),
             0,
         );
@@ -2757,6 +2760,7 @@ mod tests {
             Status::Failed(Failure {
                 kind: FailureKind::Status(500),
                 message: "HTTP 500".into(),
+                detail: None,
             }),
             0,
         );

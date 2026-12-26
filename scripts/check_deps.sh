@@ -15,6 +15,8 @@ rules=(
   "solen-relay hs-m3u8-core solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-torrent"
   # BT 引擎只包一层 libtorrent，不知道任务、界面与 HLS
   "solen-torrent hs-m3u8-core solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay"
+  # 离线无损工具箱只封装静态 FFmpeg 与本地媒体读写，不知道任务、存储、插件、网络与界面
+  "solen-toolbox hs-m3u8-core solen-app solen-plugin solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent solen-cloud rusqlite reqwest"
   # 云离线只管与网盘的接口（经 core 发请求），不知道任务、存储、插件与界面
   "solen-cloud solen-app solen-plugin gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent rusqlite"
   # 子进程隔离只封装操作系统沙盒原语，不知道任何业务、下载核心与界面

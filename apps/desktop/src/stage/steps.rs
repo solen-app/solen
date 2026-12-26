@@ -125,6 +125,13 @@ pub fn stages(row: &Row) -> Vec<&'static str> {
                 }
             },
         ],
+        Kind::FlvLive(flv) => vec![
+            tr!("录制", "錄製", "Record"),
+            match flv.container {
+                solen_app::FlvLiveContainer::Mp4 => tr!("写出 MP4", "輸出 MP4", "Save MP4"),
+                solen_app::FlvLiveContainer::Matroska => tr!("写出 MKV", "輸出 MKV", "Save MKV"),
+            },
+        ],
         Kind::File(_) => vec![
             tr!("下载", "下載", "Download"),
             tr!("写入文件", "寫入檔案", "Saving file"),
@@ -174,7 +181,7 @@ fn halted_stage(row: &Row) -> usize {
     );
     match &row.task.spec.kind {
         // 写出、合并时才知道放不进 MP4
-        Kind::Hls(_) | Kind::Web(_) => usize::from(mp4 || row.task.write_only),
+        Kind::Hls(_) | Kind::FlvLive(_) | Kind::Web(_) => usize::from(mp4 || row.task.write_only),
         // 网盘下完、列出文件之后才取回
         Kind::Cloud(cloud) => match &row.disk {
             Disk::Cloud(files) if !files.is_empty() => 3,

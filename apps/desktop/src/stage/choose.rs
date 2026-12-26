@@ -16,6 +16,21 @@ pub struct Choosing {
     pub options: Options,
     /// 内容区里的几组选项，横排
     pub groups: Vec<Group>,
+    /// 点播 HLS / DASH 是否支持时间段关键帧裁切控件
+    pub can_clip: bool,
+    /// 源流缺失的预设必选音轨/字幕语言提示
+    pub missing_required: Option<solen_app::RequiredTracksCheck>,
+}
+
+impl Choosing {
+    pub fn new(options: Options, groups: Vec<Group>) -> Self {
+        Self {
+            options,
+            groups,
+            can_clip: false,
+            missing_required: None,
+        }
+    }
 }
 
 /// 主要的那一列选择。
@@ -41,6 +56,8 @@ pub struct Item {
     pub detail: String,
     /// 右边的小字（流的种类）
     pub tag: Option<String>,
+    /// 悬停时展示的技术地址或完整信息（默认不在主列表行露出冗长 URL）
+    pub tooltip: Option<String>,
     pub selected: bool,
     /// 能选；没探测成的流不能
     pub usable: bool,

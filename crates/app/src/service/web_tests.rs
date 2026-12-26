@@ -385,6 +385,8 @@ fn web_draft(
             audio,
             container,
             ext: ext.to_owned(),
+            subtitles: Vec::new(),
+            subtitle_delivery: crate::SubtitleDelivery::Embed,
         })),
     }
 }
@@ -919,6 +921,7 @@ fn a_failed_web_task_logs_in_through_a_page_and_resumes() {
     let login = Status::Failed(Failure {
         kind: FailureKind::WebLogin,
         message: "网站要求登录".to_owned(),
+        detail: None,
     });
     let shared = &service.handle.shared;
     shared
@@ -1065,6 +1068,7 @@ fn web_cookies_denied_task_can_switch_to_builtin_login_and_resume() {
     let denied = Status::Failed(Failure {
         kind: FailureKind::WebCookiesDenied,
         message: "系统拒绝访问 Chrome 数据目录".to_owned(),
+        detail: None,
     });
 
     // 1. 准备阶段（Pending）以 WebCookiesDenied 停下，改用内置网页登录并保留/合并 Cookie 后自动继续下载完成
@@ -1386,6 +1390,8 @@ fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
             audio: Some(audio_key),
             container: Container::Mp4,
             path: out.clone(),
+            subtitles: Vec::new(),
+            subtitle_delivery: crate::SubtitleDelivery::Embed,
         }),
     };
     let id = service
@@ -2168,4 +2174,758 @@ if __name__ == "__main__":
     assert_eq!(state.lock().unwrap().0, 2);
 
     server.abort();
+}
+
+/// 网页非 DRM DASH 接管与异常 MPD 安全回退端到端测试：
+/// 1) 合法非 DRM DASH 清单（`download: "plugin"` + `manifest_url` + `manifest_cookie`）由宿主 Rust `hs-m3u8` 引擎高速并发接管，
+///    同源请求带 `manifest_cookie`，插件 `download` 回调计数严格为 0；
+/// 2) 当 DASH 清单含不支持的 DRM 声明时自动回退至插件 `download` 链路并安全落盘，绝不静默损坏输出。
+#[test]
+fn web_non_drm_dash_takeover_and_fallback_to_plugin() {
+    use axum::body::Body;
+    use axum::extract::Path as AxumPath;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::Response;
+    use axum::routing::get;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = test_dir("web-dash-takeover");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let plugins_root = dir.join("plugins");
+
+    let dash_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/dash_dual");
+    let sample_mp4 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/media/fmp4_a/video/init.mp4");
+    let sample_mp4_bytes = std::fs::read(&sample_mp4).unwrap();
+
+    let seen_manifest_cookies = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let mpd_hits = Arc::new(AtomicUsize::new(0));
+    let plugin_dl_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let seen_srv = seen_manifest_cookies.clone();
+    let mpd_hits_srv = mpd_hits.clone();
+    let dash_dir_srv = dash_dir.clone();
+    let plugin_dl_srv = plugin_dl_hits.clone();
+    let sample_srv = sample_mp4_bytes.clone();
+    let server = runtime.spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/dash/{name}",
+                get(
+                    move |AxumPath(name): AxumPath<String>, headers: HeaderMap| {
+                        let dash_dir = dash_dir_srv.clone();
+                        let seen = seen_srv.clone();
+                        let hits = mpd_hits_srv.clone();
+                        async move {
+                            if name == "drm.mpd" {
+                                let drm_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period id="0">
+    <AdaptationSet contentType="video">
+      <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>
+      <Representation id="0" mimeType="video/mp4" codecs="avc1.64000c" bandwidth="291274" width="320" height="180">
+        <SegmentTemplate timescale="12800" initialization="init-stream0.m4s" media="chunk-stream0-$Number%05d$.m4s" startNumber="1">
+          <SegmentTimeline><S t="0" d="25600" r="1"/></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+                                return Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/dash+xml")
+                                    .body(Body::from(drm_xml))
+                                    .unwrap();
+                            }
+                            if name == "test.mpd" {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let cookie = headers
+                                    .get(header::COOKIE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                seen.lock().unwrap().push(cookie);
+                            }
+                            let bytes = std::fs::read(dash_dir.join(&name)).unwrap();
+                            let ct = if name.ends_with(".mpd") {
+                                "application/dash+xml"
+                            } else {
+                                "video/iso.segment"
+                            };
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, ct)
+                                .body(Body::from(bytes))
+                                .unwrap()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/plugin-fallback/{fmt}",
+                get(move |AxumPath(fmt): AxumPath<String>| {
+                    let hits = plugin_dl_srv.clone();
+                    let sample = sample_srv.clone();
+                    async move {
+                        hits.lock().unwrap().push(fmt);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .body(Body::from(sample))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route("/watch/ok", get(|| async { "ok" }))
+            .route("/watch/drm", get(|| async { "drm" }));
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    lay_out(&plugins_root, &mut store);
+    let pkg = plugins_root
+        .join("installed")
+        .join(TEST_PLUGIN)
+        .join("v1/package");
+    let manifest = serde_json::json!({
+        "protocol": 1,
+        "id": TEST_PLUGIN,
+        "name": "DASH 测试插件",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve", "download"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["127.0.0.1"] }]
+    });
+    std::fs::write(pkg.join("plugin.json"), manifest.to_string()).unwrap();
+
+    let py = format!(
+        r#"import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin
+
+plugin = Plugin("html5", "1.0.0")
+BASE = {base:?}
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    url = req["url"]
+    if url.endswith("/watch/drm"):
+        return {{
+            "media": {{
+                "id": "dash-drm",
+                "title": "Dash DRM Fallback",
+                "source": "DashTest",
+                "formats": [{{
+                    "id": "0",
+                    "url": BASE + "/dash/drm.mpd",
+                    "manifest_url": BASE + "/dash/drm.mpd",
+                    "protocol": "dash",
+                    "download": "plugin",
+                    "ext": "mp4",
+                    "video": "avc1.64000c",
+                    "audio": "none",
+                    "width": 320,
+                    "height": 180,
+                    "bitrate": 291.0,
+                }}],
+            }}
+        }}
+    return {{
+        "media": {{
+            "id": "dash-ok",
+            "title": "Dash Own Takeover",
+            "source": "DashTest",
+            "formats": [
+                {{
+                    "id": "0",
+                    "url": BASE + "/dash/chunk-stream0-00001.m4s",
+                    "manifest_url": BASE + "/dash/test.mpd",
+                    "manifest_cookie": "dash_tok=secret123",
+                    "protocol": "dash",
+                    "download": "plugin",
+                    "ext": "mp4",
+                    "video": "avc1.64000c",
+                    "audio": "none",
+                    "width": 320,
+                    "height": 180,
+                    "bitrate": 291.0,
+                }},
+                {{
+                    "id": "1",
+                    "url": BASE + "/dash/chunk-stream1-00001.m4s",
+                    "manifest_url": BASE + "/dash/test.mpd",
+                    "manifest_cookie": "dash_tok=secret123",
+                    "protocol": "dash",
+                    "download": "plugin",
+                    "ext": "m4a",
+                    "video": "none",
+                    "audio": "mp4a.40.2",
+                    "bitrate": 96.0,
+                }},
+            ],
+        }}
+    }}
+
+@plugin.on("download")
+def download(ctx, req):
+    fmt_id = req["format"]["id"]
+    with urllib.request.urlopen(BASE + "/plugin-fallback/" + fmt_id, timeout=10) as resp:
+        data = resp.read()
+    dest = Path(req["dir"]) / req["name"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    return {{"bytes": len(data)}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+        base = base,
+    );
+    std::fs::write(pkg.join("main.py"), py).unwrap();
+
+    let (service, mut events) = open_with_events(
+        store,
+        plugin_config(
+            plugins_root,
+            Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+        ),
+    );
+    service.set_confirm_before_start(false).unwrap();
+
+    // 1. 非 DRM DASH：由宿主 Rust 引擎直接接管拉取 MPD 与分片，插件 download 零调用，同源带 manifest_cookie
+    let ok_task = runtime
+        .block_on(service.paste(&format!("{base}/watch/ok"), &out_dir, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let ok_status = match runtime.block_on(ended(&mut events, ok_task.id)) {
+        Status::Waiting(Ask::Quality) => {
+            service
+                .choose(
+                    ok_task.id,
+                    Answer::Web {
+                        choice: 0,
+                        container: None,
+                        subtitles: Vec::new(),
+                        subtitle_delivery: crate::SubtitleDelivery::Embed,
+                        folder: out_dir.clone(),
+                    },
+                )
+                .unwrap();
+            runtime.block_on(ended(&mut events, ok_task.id))
+        }
+        other => other,
+    };
+    assert_eq!(ok_status, Status::Done);
+    assert!(
+        mpd_hits.load(Ordering::SeqCst) >= 1,
+        "宿主引擎应直接拉取了 test.mpd"
+    );
+    assert!(
+        seen_manifest_cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_deref() == Some("dash_tok=secret123")),
+        "同源 manifest 请求应携带 manifest_cookie: {:?}",
+        seen_manifest_cookies.lock().unwrap()
+    );
+    assert!(
+        plugin_dl_hits.lock().unwrap().is_empty(),
+        "非 DRM DASH 由宿主成功接管时不应调用插件 download，实际: {:?}",
+        plugin_dl_hits.lock().unwrap()
+    );
+    let ok_mp4 = std::fs::read(out_dir.join("Dash Own Takeover.mp4")).unwrap();
+    assert_eq!(&ok_mp4[4..8], b"ftyp");
+
+    // 2. 含 DRM ContentProtection 的 MPD：宿主自动回退插件 download 并安全落盘
+    let drm_task = runtime
+        .block_on(service.paste(&format!("{base}/watch/drm"), &out_dir, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let drm_status = match runtime.block_on(ended(&mut events, drm_task.id)) {
+        Status::Waiting(Ask::Quality) => {
+            service
+                .choose(
+                    drm_task.id,
+                    Answer::Web {
+                        choice: 0,
+                        container: None,
+                        subtitles: Vec::new(),
+                        subtitle_delivery: crate::SubtitleDelivery::Embed,
+                        folder: out_dir.clone(),
+                    },
+                )
+                .unwrap();
+            runtime.block_on(ended(&mut events, drm_task.id))
+        }
+        other => other,
+    };
+    assert_eq!(drm_status, Status::Done);
+    assert_eq!(
+        plugin_dl_hits.lock().unwrap().as_slice(),
+        ["0"],
+        "DRM DASH 应自动回退插件 download"
+    );
+    let fallback_bytes = std::fs::read(out_dir.join("Dash DRM Fallback.mp4")).unwrap();
+    assert_eq!(fallback_bytes, sample_mp4_bytes);
+
+    service.close().unwrap();
+    server.abort();
+}
+
+/// 端到端验证通用插件字幕链路：
+/// 1. 未开开始前确认时，自动选中人工字幕并默认软内封至 MP4（同源携带 Cookie，产物经 `solen_toolbox::probe` 真实核验含字幕流）；
+/// 2. 显式多选 `.srt` + `.vtt` 字幕并以 `SubtitleDelivery::Both` 交付时，MP4 内封 2 条软字幕轨且同目录写出 2 份标准 `.srt` 并登记入 `sidecar_files`。
+#[test]
+fn web_plugin_subtitles_embed_and_sidecar_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let plugins_root = dir.path().join("plugins");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let mut store = Store::open(&dir.path().join("tasks.sqlite")).unwrap();
+
+    let mp4_bytes = video_only_mp4_sample();
+    let srt_en = "1\n00:00:00,000 --> 00:00:01,500\nHello linguistics\n\n".to_owned();
+    let vtt_es = "WEBVTT\n\n00:00:00.200 --> 00:00:01.800\n<b>Hola lingüística</b>\n\n".to_owned();
+    let seen_sub_cookies = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (base, server) = {
+        let mp4 = mp4_bytes.clone();
+        let en = srt_en.clone();
+        let es = vtt_es.clone();
+        let cookies = Arc::clone(&seen_sub_cookies);
+        runtime.block_on(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/video.mp4",
+                    axum::routing::get({
+                        let mp4 = mp4.clone();
+                        move || {
+                            let mp4 = mp4.clone();
+                            async move { ([(axum::http::header::CONTENT_TYPE, "video/mp4")], mp4) }
+                        }
+                    }),
+                )
+                .route(
+                    "/subs/en.srt",
+                    axum::routing::get({
+                        let en = en.clone();
+                        let cookies = Arc::clone(&cookies);
+                        move |headers: axum::http::HeaderMap| {
+                            let en = en.clone();
+                            let cookies = Arc::clone(&cookies);
+                            async move {
+                                let ck = headers
+                                    .get(axum::http::header::COOKIE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                cookies.lock().unwrap().push(ck);
+                                (
+                                    [(
+                                        axum::http::header::CONTENT_TYPE,
+                                        "text/plain; charset=utf-8",
+                                    )],
+                                    en,
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/subs/es.vtt",
+                    axum::routing::get({
+                        let es = es.clone();
+                        move || {
+                            let es = es.clone();
+                            async move {
+                                (
+                                    [
+                                        (
+                                            axum::http::header::CONTENT_TYPE,
+                                            "text/vtt; charset=utf-8",
+                                        ),
+                                    ],
+                                    es,
+                                )
+                            }
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), task)
+        })
+    };
+
+    lay_out(&plugins_root, &mut store);
+    let pkg = plugins_root
+        .join("installed")
+        .join(TEST_PLUGIN)
+        .join("v1/package");
+    let manifest = serde_json::json!({
+        "protocol": 1,
+        "id": TEST_PLUGIN,
+        "name": "Subtitle Test",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["127.0.0.1"] }]
+    });
+    std::fs::write(pkg.join("plugin.json"), manifest.to_string()).unwrap();
+    let py = format!(
+        r#"from solen_plugin import Plugin
+
+plugin = Plugin("html5", "1.0.0")
+BASE = {base:?}
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    url = req["url"]
+    is_both = url.endswith("/both")
+    vid = "sub-both" if is_both else "sub-auto"
+    title = "Subtitles Both" if is_both else "Subtitles Auto"
+    return {{
+        "media": {{
+            "id": vid,
+            "title": title,
+            "source": "SubTest",
+            "duration": 2.0,
+            "formats": [
+                {{
+                    "id": "18",
+                    "url": BASE + "/video.mp4",
+                    "protocol": "http",
+                    "ext": "mp4",
+                    "video": "avc1.64000c",
+                    "audio": "mp4a.40.2",
+                    "width": 320,
+                    "height": 180,
+                    "size": {{"bytes": {mp4_len}, "exact": True}},
+                }}
+            ],
+            "subtitles": [
+                {{
+                    "language": "en",
+                    "name": "English",
+                    "auto": False,
+                    "ext": "srt",
+                    "url": BASE + "/subs/en.srt",
+                    "headers": {{
+                        "X-Sub": "1",
+                        "Accept-Encoding": "gzip, deflate",
+                        "Range": "bytes=0-10",
+                        "Cookie2": "bad=1",
+                    }},
+                    "cookie": "sub_tok=ok",
+                }},
+                {{
+                    "language": "es",
+                    "name": "Spanish",
+                    "auto": False,
+                    "ext": "vtt",
+                    "url": BASE + "/subs/es.vtt",
+                }},
+            ],
+        }}
+    }}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+        base = base,
+        mp4_len = mp4_bytes.len(),
+    );
+    std::fs::write(pkg.join("main.py"), py).unwrap();
+
+    let (service, mut events) = open_with_events(
+        store,
+        plugin_config(
+            plugins_root,
+            Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+        ),
+    );
+    service.set_confirm_before_start(false).unwrap();
+
+    // 1. 自动直下：默认匹配首条人工字幕（en）并无损软封入 MP4
+    let auto_task = runtime
+        .block_on(service.paste(&format!("{base}/watch/auto"), &out_dir, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runtime.block_on(ended(&mut events, auto_task.id)),
+        Status::Done
+    );
+    let auto_done = service.task(auto_task.id).unwrap();
+    let auto_summary = auto_done
+        .result
+        .as_ref()
+        .and_then(|r| r.media.as_deref())
+        .expect("应生成 MediaSummary");
+    assert_eq!(auto_summary.subtitle_tracks.len(), 1);
+    assert!(auto_summary.sidecar_files.is_empty());
+    let auto_mp4 = out_dir.join("Subtitles Auto.mp4");
+    let probed_auto = solen_toolbox::probe_media(&auto_mp4).unwrap();
+    let auto_sub_tracks: Vec<_> = probed_auto
+        .tracks
+        .iter()
+        .filter(|t| t.kind == solen_toolbox::StreamKind::Subtitle)
+        .collect();
+    assert_eq!(
+        auto_sub_tracks.len(),
+        1,
+        "自动直下产物 MP4 应内封 1 条软字幕轨"
+    );
+    assert_eq!(auto_sub_tracks[0].language.as_deref(), Some("eng"));
+    assert!(
+        seen_sub_cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_deref() == Some("sub_tok=ok")),
+        "同源字幕请求应携带 Cookie"
+    );
+
+    // 2. 确认选轨：同时选 en (.srt) 与 es (.vtt)，以 Both 交付（内封 2 轨 + 外挂 2 份 .srt）
+    service.set_confirm_before_start(true).unwrap();
+    let both_task = runtime
+        .block_on(service.paste(&format!("{base}/watch/both"), &out_dir, 1))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runtime.block_on(ended(&mut events, both_task.id)),
+        Status::Waiting(Ask::Quality)
+    );
+    service
+        .choose(
+            both_task.id,
+            Answer::Web {
+                choice: 0,
+                container: Some(Container::Mp4),
+                subtitles: vec![0, 1],
+                subtitle_delivery: crate::SubtitleDelivery::Both,
+                folder: out_dir.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.block_on(ended(&mut events, both_task.id)),
+        Status::Done
+    );
+    let both_done = service.task(both_task.id).unwrap();
+    let both_summary = both_done
+        .result
+        .as_ref()
+        .and_then(|r| r.media.as_deref())
+        .expect("应生成 MediaSummary");
+    assert_eq!(both_summary.subtitle_tracks.len(), 2);
+    assert_eq!(both_summary.sidecar_files.len(), 2);
+    for sidecar in &both_summary.sidecar_files {
+        assert!(sidecar.is_file(), "外挂字幕应落盘：{}", sidecar.display());
+    }
+    let es_sidecar = std::fs::read_to_string(out_dir.join("Subtitles Both.es.srt")).unwrap();
+    assert!(es_sidecar.contains("Hola lingüística"));
+    assert!(es_sidecar.contains("00:00:00,200 --> 00:00:01,800"));
+    let probed_both = solen_toolbox::probe_media(&out_dir.join("Subtitles Both.mp4")).unwrap();
+    let both_sub_tracks: Vec<_> = probed_both
+        .tracks
+        .iter()
+        .filter(|t| t.kind == solen_toolbox::StreamKind::Subtitle)
+        .collect();
+    assert_eq!(both_sub_tracks.len(), 2, "MP4 应内封 2 条软字幕轨");
+
+    service.close().unwrap();
+    server.abort();
+}
+
+/// 验证网页字幕默认预选、必选语言核验与 Answer::Web 边界拦截（重复下标、越界、纯音频、不支持内封的原格式）。
+#[test]
+fn web_subtitle_defaults_required_check_and_answer_validation() {
+    use solen_plugin::{Format, Live, Media, Protocol, SubtitleTrack, Track};
+
+    let make_media = |subtitles: Vec<SubtitleTrack>, formats: Vec<Format>| Media {
+        source: "SubTest".to_owned(),
+        id: "vid1".to_owned(),
+        title: "Demo".to_owned(),
+        page_url: None,
+        duration: Some(10.0),
+        thumbnail: None,
+        live: Live::No,
+        uploader: None,
+        formats,
+        subtitles,
+        has_drm: false,
+        warnings: Vec::new(),
+        incomplete: false,
+        cookies: Vec::new(),
+        expected_checksum: None,
+    };
+    let vid_fmt = Format {
+        id: "v1".to_owned(),
+        url: "https://cdn.example/v.webm".to_owned(),
+        protocol: Protocol::Http,
+        ext: Some("webm".to_owned()),
+        video: Track::Codec("vp09.00.10.08".to_owned()),
+        audio: Track::Codec("opus".to_owned()),
+        width: Some(1280),
+        height: Some(720),
+        fps: Some(30.0),
+        bitrate: Some(1000.0),
+        size: None,
+        note: None,
+        language: None,
+        language_preference: None,
+        dynamic_range: None,
+        headers: Vec::new(),
+        cookie: None,
+        manifest_url: None,
+        manifest_cookie: None,
+        chunk_size: None,
+        available_at: None,
+        download: solen_plugin::DownloadBy::Auto,
+        hooks: Vec::new(),
+        segment_query: None,
+        key_query: None,
+    };
+    let aud_fmt = Format {
+        id: "a1".to_owned(),
+        url: "https://cdn.example/a.m4a".to_owned(),
+        protocol: Protocol::Http,
+        ext: Some("m4a".to_owned()),
+        video: Track::Absent,
+        audio: Track::Codec("mp4a.40.2".to_owned()),
+        width: None,
+        height: None,
+        fps: None,
+        bitrate: Some(128.0),
+        size: None,
+        note: None,
+        language: Some("en".to_owned()),
+        language_preference: None,
+        dynamic_range: None,
+        headers: Vec::new(),
+        cookie: None,
+        manifest_url: None,
+        manifest_cookie: None,
+        chunk_size: None,
+        available_at: None,
+        download: solen_plugin::DownloadBy::Auto,
+        hooks: Vec::new(),
+        segment_query: None,
+        key_query: None,
+    };
+    let subs = vec![
+        SubtitleTrack {
+            language: "en".to_owned(),
+            name: Some("English".to_owned()),
+            auto: false,
+            ext: "srt".to_owned(),
+            url: "https://cdn.example/en.srt".to_owned(),
+            headers: Vec::new(),
+            cookie: None,
+        },
+        SubtitleTrack {
+            language: "zh-Hant".to_owned(),
+            name: Some("繁體中文".to_owned()),
+            auto: false,
+            ext: "vtt".to_owned(),
+            url: "https://cdn.example/zh-hant.vtt".to_owned(),
+            headers: Vec::new(),
+            cookie: None,
+        },
+        SubtitleTrack {
+            language: "ja-orig".to_owned(),
+            name: Some("Japanese".to_owned()),
+            auto: true,
+            ext: "vtt".to_owned(),
+            url: "https://cdn.example/ja.vtt".to_owned(),
+            headers: Vec::new(),
+            cookie: None,
+        },
+    ];
+    let media = make_media(subs, vec![vid_fmt, aud_fmt]);
+    let choices = crate::web::choices(&media, crate::web::Preference::Compatible);
+    let audio_idx = choices
+        .iter()
+        .position(|c| c.video.is_none())
+        .expect("含纯音频档位");
+    let resolved = crate::Resolved {
+        plugin: "demo".to_owned(),
+        media,
+        choices,
+        preferred: 0,
+        account_id: None,
+        freshness: None,
+    };
+
+    // 按界面语言匹配人工字幕
+    assert_eq!(
+        crate::default_web_subtitles(&resolved, 0, crate::Language::Hant, &[]),
+        vec![1]
+    );
+    assert_eq!(
+        crate::default_web_subtitles(&resolved, 0, crate::Language::English, &[]),
+        vec![0]
+    );
+    // 必选语言：命中时返回命中列表，缺失时标记缺失；纯音频档位跳过必选字幕校验
+    let check_ok = crate::resolve_required_web_tracks(&resolved, 0, &[], &["zh-Hant".to_owned()]);
+    assert!(!check_ok.has_missing());
+    assert_eq!(check_ok.matched_subtitle_indices, vec![1]);
+    let check_miss = crate::resolve_required_web_tracks(&resolved, 0, &[], &["fr".to_owned()]);
+    assert_eq!(check_miss.missing_subtitle_languages, vec!["fr"]);
+    let check_audio =
+        crate::resolve_required_web_tracks(&resolved, audio_idx, &[], &["fr".to_owned()]);
+    assert!(!check_audio.has_missing());
+    assert!(
+        crate::default_web_subtitles(&resolved, audio_idx, crate::Language::English, &[])
+            .is_empty()
+    );
+
+    // 全为自动字幕时默认选第 0 条
+    let auto_only_media = make_media(
+        vec![SubtitleTrack {
+            language: "en-orig".to_owned(),
+            name: None,
+            auto: true,
+            ext: "vtt".to_owned(),
+            url: "https://cdn.example/en-orig.vtt".to_owned(),
+            headers: Vec::new(),
+            cookie: None,
+        }],
+        resolved.media.formats.clone(),
+    );
+    let auto_resolved = crate::Resolved {
+        plugin: "demo".to_owned(),
+        choices: crate::web::choices(&auto_only_media, crate::web::Preference::Compatible),
+        media: auto_only_media,
+        preferred: 0,
+        account_id: None,
+        freshness: None,
+    };
+    assert_eq!(
+        crate::default_web_subtitles(&auto_resolved, 0, crate::Language::Hans, &[]),
+        vec![0]
+    );
 }

@@ -34,7 +34,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         .collect();
     let mut notes = Vec::new();
     if let Some(media) = result.and_then(|r| r.media.as_deref()) {
-        append_media_details(media, &mut cells, &mut notes);
+        append_media_details(row, media, &mut cells, &mut notes);
     }
     // 存储里没有完成时刻的（0.6.0 之前完成的）不写
     if let Some(at) = row.task.finished_at.and_then(clock::day) {
@@ -134,36 +134,8 @@ fn display_codec(raw: &str) -> String {
     }
 }
 
-fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut Vec<Note>) {
-    let unknown = tr!("未知", "未知", "Unknown");
-    let none_label = tr!("无", "無", "None");
-    cells.push(Stat::text(
-        tr!("封装格式", "封裝格式", "Format"),
-        media.container.as_deref().unwrap_or(unknown).to_owned(),
-    ));
-    let video_text = match &media.video {
-        TrackOutcome::Unknown => unknown.to_owned(),
-        TrackOutcome::Absent => none_label.to_owned(),
-        TrackOutcome::Present {
-            codec,
-            width,
-            height,
-            ..
-        } => {
-            let mut parts = Vec::new();
-            if let (Some(w), Some(h)) = (width, height) {
-                parts.push(format!("{w}×{h}"));
-            }
-            parts.push(display_codec(codec));
-            parts.join(" · ")
-        }
-    };
-    cells.push(
-        Stat::text(tr!("画质", "畫質", "Video"), video_text.clone())
-            .wrap()
-            .tooltip(video_text),
-    );
-    let audio_text = match &media.audio {
+fn format_single_audio_outcome(outcome: &TrackOutcome, unknown: &str, none_label: &str) -> String {
+    match outcome {
         TrackOutcome::Unknown => unknown.to_owned(),
         TrackOutcome::Absent => none_label.to_owned(),
         TrackOutcome::Present {
@@ -175,7 +147,12 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
         } => {
             let mut parts = vec![display_codec(codec)];
             if let Some(sr) = sample_rate {
-                parts.push(format!("{} kHz", *sr as f32 / 1000.0));
+                let khz = *sr as f32 / 1000.0;
+                if (khz - khz.round()).abs() < 0.01 {
+                    parts.push(format!("{:.0} kHz", khz));
+                } else {
+                    parts.push(format!("{khz:.1} kHz"));
+                }
             }
             if let Some(ch) = channels {
                 parts.push(tr_format!("{ch} 声道", "{ch} 聲道", "{ch} ch"));
@@ -185,13 +162,15 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
             }
             parts.join(" · ")
         }
-    };
-    cells.push(
-        Stat::text(tr!("音轨", "音軌", "Audio"), audio_text.clone())
-            .wrap()
-            .tooltip(audio_text),
-    );
-    let subtitle_text = match &media.subtitle {
+    }
+}
+
+fn format_single_subtitle_outcome(
+    outcome: &SubtitleOutcome,
+    unknown: &str,
+    none_label: &str,
+) -> String {
+    match outcome {
         SubtitleOutcome::None => none_label.to_owned(),
         SubtitleOutcome::Unknown => unknown.to_owned(),
         SubtitleOutcome::Produced {
@@ -223,12 +202,187 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
                 parts.join(" · ")
             }
         }
+    }
+}
+
+fn localize_stream_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "video" => tr!("视频", "視訊", "video"),
+        "audio" => tr!("音频", "音訊", "audio"),
+        "subtitle" | "subtitles" => tr!("字幕", "字幕", "subtitle"),
+        "data" | "metadata" => tr!("元数据", "詮釋資料", "metadata"),
+        _ => tr!("媒体", "媒體", "media"),
+    }
+}
+
+fn append_media_details(
+    row: &Row,
+    media: &MediaSummary,
+    cells: &mut Vec<Stat>,
+    notes: &mut Vec<Note>,
+) {
+    let unknown = tr!("未知", "未知", "Unknown");
+    let none_label = tr!("无", "無", "None");
+    cells.push(Stat::text(
+        tr!("封装格式", "封裝格式", "Format"),
+        media.container.as_deref().unwrap_or(unknown).to_owned(),
+    ));
+    let video_text = match &media.video {
+        TrackOutcome::Unknown => unknown.to_owned(),
+        TrackOutcome::Absent => none_label.to_owned(),
+        TrackOutcome::Present {
+            codec,
+            width,
+            height,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if let (Some(w), Some(h)) = (width, height) {
+                parts.push(format!("{w}×{h}"));
+            }
+            parts.push(display_codec(codec));
+            parts.join(" · ")
+        }
     };
     cells.push(
-        Stat::text(tr!("字幕", "字幕", "Subtitles"), subtitle_text.clone())
+        Stat::text(tr!("画质", "畫質", "Video"), video_text.clone())
             .wrap()
-            .tooltip(subtitle_text),
+            .tooltip(video_text),
     );
+
+    let (audio_shown, audio_tip) = if media.audio_tracks.len() >= 2 {
+        let count = media.audio_tracks.len();
+        let briefs: Vec<String> = media
+            .audio_tracks
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| match t {
+                TrackOutcome::Present {
+                    codec, language, ..
+                } => match language {
+                    Some(lang) if !lang.is_empty() => format!("{lang} ({})", display_codec(codec)),
+                    _ => display_codec(codec),
+                },
+                _ => format!("#{}", idx + 1),
+            })
+            .collect();
+        let full: Vec<String> = media
+            .audio_tracks
+            .iter()
+            .map(|t| format_single_audio_outcome(t, unknown, none_label))
+            .collect();
+        (
+            tr_format!(
+                "{count} 条 · {}",
+                "{count} 條 · {}",
+                "{count} tracks · {}",
+                briefs.join(", ")
+            ),
+            full.join(" | "),
+        )
+    } else if let Some(first) = media.audio_tracks.first() {
+        let s = format_single_audio_outcome(first, unknown, none_label);
+        (s.clone(), s)
+    } else {
+        let s = format_single_audio_outcome(&media.audio, unknown, none_label);
+        (s.clone(), s)
+    };
+    cells.push(
+        Stat::text(tr!("音轨", "音軌", "Audio"), audio_shown)
+            .wrap()
+            .tooltip(audio_tip),
+    );
+
+    let (sub_shown, sub_tip) = if media.subtitle_tracks.len() >= 2 {
+        let count = media.subtitle_tracks.len();
+        let briefs: Vec<String> = media
+            .subtitle_tracks
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| match s {
+                SubtitleOutcome::Produced {
+                    language: Some(lang),
+                    ..
+                } if !lang.is_empty() => lang.clone(),
+                SubtitleOutcome::Produced {
+                    embedded_codec: Some(codec),
+                    ..
+                } => codec.clone(),
+                SubtitleOutcome::Produced {
+                    sidecar_format: Some(fmt),
+                    ..
+                } => format!(".{fmt}"),
+                _ => format!("#{}", idx + 1),
+            })
+            .collect();
+        let full: Vec<String> = media
+            .subtitle_tracks
+            .iter()
+            .map(|s| format_single_subtitle_outcome(s, unknown, none_label))
+            .collect();
+        (
+            tr_format!(
+                "{count} 条 · {}",
+                "{count} 條 · {}",
+                "{count} tracks · {}",
+                briefs.join(", ")
+            ),
+            full.join(" | "),
+        )
+    } else if let Some(first) = media.subtitle_tracks.first() {
+        let s = format_single_subtitle_outcome(first, unknown, none_label);
+        (s.clone(), s)
+    } else {
+        let s = format_single_subtitle_outcome(&media.subtitle, unknown, none_label);
+        (s.clone(), s)
+    };
+    cells.push(
+        Stat::text(tr!("字幕", "字幕", "Subtitles"), sub_shown)
+            .wrap()
+            .tooltip(sub_tip),
+    );
+
+    if let Some(actual_clip) = media.clip {
+        let actual_start = format::clock_ms(actual_clip.start_ms);
+        let actual_end = actual_clip
+            .end_ms
+            .map_or_else(|| tr!("结尾", "結尾", "end").to_owned(), format::clock_ms);
+        let range_text = format!("{actual_start} – {actual_end}");
+        let requested_clip = row.task.spec.hls().and_then(|h| h.clip);
+        let offset_note = requested_clip.map(|req| {
+            let req_start_ms = req.start_ms();
+            if req_start_ms > actual_clip.start_ms {
+                let delta_ms = req_start_ms - actual_clip.start_ms;
+                let delta_str = if delta_ms < 1000 {
+                    format!("{delta_ms} ms")
+                } else {
+                    format!("{:.3} s", delta_ms as f64 / 1000.0)
+                };
+                let req_str = format::clock_ms(req_start_ms);
+                tr_format!(
+                    "首帧关键帧向前偏移 {delta_str}（请求起点 {req_str}，实际关键帧 {actual_start}）",
+                    "首幀關鍵影格向前偏移 {delta_str}（請求起點 {req_str}，實際關鍵影格 {actual_start}）",
+                    "First keyframe aligned -{delta_str} earlier (requested {req_str}, keyframe {actual_start})"
+                )
+            } else {
+                tr_format!(
+                    "起点命中关键帧（偏移 0 ms · {actual_start}）",
+                    "起點命中關鍵影格（偏移 0 ms · {actual_start}）",
+                    "Start hit exact keyframe (0 ms offset · {actual_start})"
+                )
+            }
+        });
+        let tip = offset_note.clone().unwrap_or_else(|| range_text.clone());
+        cells.push(
+            Stat::text(tr!("裁切区间", "裁切區間", "Clip range"), range_text)
+                .wrap()
+                .tooltip(tip),
+        );
+        if let Some(note_str) = offset_note {
+            notes.push(Note::plain(note_str));
+        }
+    }
+
     if !media.sidecar_files.is_empty() {
         let names: Vec<String> = media
             .sidecar_files
@@ -251,22 +405,26 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
                 codec,
                 language,
             } => {
+                let kind_label = localize_stream_kind(stream_kind);
+                let codec_label = display_codec(codec);
                 let lang = language
                     .as_deref()
                     .map(|l| format!(" ({l})"))
                     .unwrap_or_default();
                 tr_format!(
-                    "未保留额外 {stream_kind} 流：{codec}{lang}",
-                    "未保留額外 {stream_kind} 串流：{codec}{lang}",
-                    "Unpreserved extra {stream_kind} stream: {codec}{lang}"
+                    "未保留额外{kind_label}轨：{codec_label}{lang}",
+                    "未保留額外{kind_label}軌：{codec_label}{lang}",
+                    "Unpreserved extra {kind_label} track: {codec_label}{lang}"
                 )
             }
             UnpreservedItem::SkippedSubtitle { language, reason } => {
                 let lang = language.as_deref().unwrap_or(unknown);
+                let localized_reason =
+                    solen_app::translate_stream_probe_reason(reason, crate::i18n::current());
                 tr_format!(
-                    "未保留字幕（{lang}）：{reason}",
-                    "未保留字幕（{lang}）：{reason}",
-                    "Skipped subtitle ({lang}): {reason}"
+                    "未保留字幕（{lang}）：{localized_reason}",
+                    "未保留字幕（{lang}）：{localized_reason}",
+                    "Skipped subtitle ({lang}): {localized_reason}"
                 )
             }
             UnpreservedItem::DiscardedCues { count } => tr_format!(
@@ -284,6 +442,49 @@ fn append_media_details(media: &MediaSummary, cells: &mut Vec<Stat>, notes: &mut
             ),
         };
         notes.push(Note::warn(text));
+    }
+    for tail in &media.live_tails {
+        let track_num = tail.track + 1;
+        let at_text = tail
+            .at_ms
+            .map(|ms| format::clock(std::time::Duration::from_millis(ms)));
+        let cause_text = match tail.cause.as_deref() {
+            Some("ended") => tr!("源已结束", "來源已結束", "source ended"),
+            Some("failed") => tr!(
+                "拉取失败或停滞",
+                "擷取失敗或停滯",
+                "fetch failed or stalled"
+            ),
+            Some("broken") => tr!("时间线不连续", "時間軸不連續", "timeline discontinuity"),
+            _ => tr!("中断", "中斷", "interrupted"),
+        };
+        let line = match at_text {
+            Some(at) => tr_format!(
+                "字幕轨 #{track_num} 约 {at} 后未录到（{cause_text}）",
+                "字幕軌 #{track_num} 約 {at} 後未錄到（{cause_text}）",
+                "Subtitle track #{track_num} unrecorded after ~{at} ({cause_text})"
+            ),
+            None => tr_format!(
+                "字幕轨 #{track_num} 尾部未录到（{cause_text}）",
+                "字幕軌 #{track_num} 尾部未錄到（{cause_text}）",
+                "Subtitle track #{track_num} tail unrecorded ({cause_text})"
+            ),
+        };
+        notes.push(Note::warn(line));
+    }
+    if media.live_segments.len() > 1 {
+        let count = media.live_segments.len();
+        let names: Vec<String> = media
+            .live_segments
+            .iter()
+            .filter_map(|s| s.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        notes.push(Note::plain(tr_format!(
+            "本次直播安全保存为 {count} 个分段：{}",
+            "本次直播安全儲存為 {count} 個分段：{}",
+            "Safely saved as {count} live segments: {}",
+            names.join(", ")
+        )));
     }
 }
 
@@ -609,5 +810,103 @@ mod tests {
         assert_eq!(until(Seeding::default()), "分享率 1.0 或 24 小时");
         assert_eq!(until(limit(0, 90)), "90 分钟");
         assert_eq!(until(limit(0, 0)), "手动停止");
+    }
+
+    #[test]
+    fn done_stage_renders_multi_tracks_clip_keyframe_offset_localized_unused_and_file_symmetry() {
+        let mut done = row(Status::Done, false, Some(10));
+        if let solen_app::Kind::Hls(ref mut hls) = done.task.spec.kind {
+            hls.clip = Some(solen_app::ClipRange {
+                start: Duration::from_secs(3),
+                end: Some(Duration::from_secs(7)),
+            });
+        }
+        let summary = MediaSummary {
+            container: Some("MP4".into()),
+            video: TrackOutcome::Present {
+                codec: "avc1".into(),
+                width: Some(1920),
+                height: Some(1080),
+                sample_rate: None,
+                channels: None,
+                language: None,
+            },
+            audio: TrackOutcome::Absent,
+            audio_tracks: vec![
+                TrackOutcome::Present {
+                    codec: "aac".into(),
+                    width: None,
+                    height: None,
+                    sample_rate: Some(48_000),
+                    channels: Some(2),
+                    language: Some("zh".into()),
+                },
+                TrackOutcome::Present {
+                    codec: "aac".into(),
+                    width: None,
+                    height: None,
+                    sample_rate: Some(48_000),
+                    channels: Some(6),
+                    language: Some("en".into()),
+                },
+            ],
+            subtitle: SubtitleOutcome::None,
+            subtitle_tracks: vec![
+                SubtitleOutcome::Produced {
+                    embedded_codec: Some("mov_text".into()),
+                    sidecar_format: None,
+                    language: Some("zh-Hans".into()),
+                    cues: Some(12),
+                },
+                SubtitleOutcome::Produced {
+                    embedded_codec: None,
+                    sidecar_format: Some("srt".into()),
+                    language: Some("en".into()),
+                    cues: Some(10),
+                },
+            ],
+            clip: Some(solen_app::ClipSummary {
+                start_ms: 2_000,
+                end_ms: Some(7_000),
+            }),
+            unpreserved: vec![UnpreservedItem::UnusedStream {
+                stream_kind: "audio".into(),
+                codec: "eac3".into(),
+                language: Some("ja".into()),
+            }],
+            sidecar_files: vec!["/m/talk.en.srt".into()],
+            ..Default::default()
+        };
+        done.task.result = Some(Finished {
+            duration: Some(Duration::from_secs(5)),
+            bytes: 4_200_000,
+            segment_bytes: false,
+            resolution: Some((1920, 1080)),
+            media: Some(Box::new(summary.clone())),
+        });
+        let seen = scene(&done, &around());
+        assert!(
+            seen.notes
+                .iter()
+                .any(|n| n.text.contains("向前偏移 1.000 s")),
+            "{:?}",
+            seen.notes.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+        assert!(
+            seen.notes
+                .iter()
+                .any(|n| n.text.contains("未保留额外音频轨：EAC3 (ja)")),
+            "{:?}",
+            seen.notes.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+
+        // 验证直链音视频单文件（Kind::File）具备对称的容器与分辨率标题展示
+        done.task.spec.kind = solen_app::Kind::File(solen_app::FileSpec {
+            path: "/m/direct.mp4".into(),
+            expected: solen_app::Expected::default(),
+            chunk_size: None,
+        });
+        let file_seen = scene(&done, &around());
+        assert_eq!(file_seen.readout.line, "MP4 · 1920×1080 · 4.2 MB");
     }
 }

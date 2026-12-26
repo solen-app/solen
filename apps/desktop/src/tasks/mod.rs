@@ -69,6 +69,14 @@ pub enum TasksEvent {
     PluginReposChanged,
     /// 浏览器扩展的注册状态或最近一次连接状态变了
     BrowserChanged,
+    /// 离线无损工具箱作业进度或终态发生了变化
+    ToolboxChanged,
+    /// 后台有损转码队列作业发生了变化
+    TranscodeChanged,
+    /// 后台有损转码配置或组件状态发生了变化
+    TranscodeConfigChanged,
+    /// 直播预约状态发生了变化
+    LiveReservationChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
     BrowserUi(crate::native_messaging::BrowserUiAction),
     /// 新建了预览态批次；若由单任务解析返回 `Entries` 转化而来，附带被替换的原占位 `TaskId`
@@ -255,6 +263,8 @@ pub struct Tasks {
     browser_statuses: Vec<solen_app::BrowserStatus>,
     /// 会话级「全部必选任务完成后睡眠/关机」实时状态与倒计时缓存
     after_queue: solen_app::AfterQueueState,
+    /// 已在本次会话触发过离线媒体摘要回填探测的已完成直链任务集合
+    probed_file_summaries: std::collections::HashSet<TaskId>,
     pikpak: PikPak,
     /// 收得了后打开的实例转交来的（再次打开应用会回到窗口）；macOS 上总能点程序坞回到窗口，用不到
     #[cfg(not(target_os = "macos"))]
@@ -399,6 +409,7 @@ impl Tasks {
             plugin_updates,
             browser_statuses,
             after_queue: solen_app::AfterQueueState::default(),
+            probed_file_summaries: std::collections::HashSet::new(),
             pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
             receives_handoffs,
@@ -469,6 +480,17 @@ impl Tasks {
                         row.signal(Level::Warn, Message::NewSession(session + 1));
                     }
                     row.progress = Some(*progress);
+                }
+            }
+            Event::FlvLiveProgress { id, progress } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.rate.update(Instant::now(), progress.bytes, 0);
+                    for (level, text) in
+                        crate::signals::between_flv_live(row.flv_live_progress.as_ref(), &progress)
+                    {
+                        row.signal(level, text);
+                    }
+                    row.flv_live_progress = Some(*progress);
                 }
             }
             Event::FileProgress { id, progress } => {
@@ -602,13 +624,15 @@ impl Tasks {
                     row.task.recording = recording;
                 }
                 let title = self.title(id);
+                let lang = crate::i18n::current();
                 let mut problems: Vec<String> = leftovers
                     .iter()
                     .map(|leftover| {
+                        let detail = solen_app::format_leftover(leftover, lang);
                         tr_format!(
-                            "「{title}」完成后未能删除：{leftover}",
-                            "「{title}」完成後未能刪除：{leftover}",
-                            "Could not remove {leftover} after completing “{title}”"
+                            "「{title}」完成后未能删除：{detail}",
+                            "「{title}」完成後未能刪除：{detail}",
+                            "Could not remove {detail} after completing “{title}”"
                         )
                     })
                     .collect();
@@ -621,9 +645,9 @@ impl Tasks {
                 }
                 self.ended(id, status, result, total, problems, cx);
             }
-            Event::MediaWarning { id, text } => {
+            Event::MediaWarning { id, warning } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.signal(Level::Warn, Message::Raw(text));
+                    row.signal(Level::Warn, Message::MediaWarning(warning));
                 }
             }
             Event::TotalUnsaved { id, error } => {
@@ -691,6 +715,18 @@ impl Tasks {
             Event::BrowserChanged => {
                 self.browser_statuses = self.service.browser_statuses();
                 cx.emit(TasksEvent::BrowserChanged);
+            }
+            Event::ToolboxChanged(_) => {
+                cx.emit(TasksEvent::ToolboxChanged);
+            }
+            Event::TranscodeChanged(_) => {
+                cx.emit(TasksEvent::TranscodeChanged);
+            }
+            Event::TranscodeConfigChanged(_) => {
+                cx.emit(TasksEvent::TranscodeConfigChanged);
+            }
+            Event::LiveReservationChanged(_) => {
+                cx.emit(TasksEvent::LiveReservationChanged);
             }
             Event::BrowserHandoffFailed { browser, reason } => {
                 let name = browser.display_name();
@@ -906,6 +942,12 @@ impl Tasks {
         let was_queued = row.task.status == Status::Queued;
         let had_renamed_from = row.task.renamed_from.is_some();
         let had_checksums = !row.task.checksums.is_empty();
+        let prev_sidecars = row
+            .task
+            .result
+            .as_ref()
+            .and_then(|r| r.media.as_deref())
+            .map(|m| m.sidecar_files.clone());
         let name = row.file_name.clone();
         if task.status == Status::Running && !running {
             row.start_run(task.write_only, Instant::now());
@@ -950,6 +992,14 @@ impl Tasks {
         }
         let now_state = state(&row.task.status);
         let now_queued = row.task.status == Status::Queued;
+        let sidecars_changed = row.task.status == Status::Done
+            && row
+                .task
+                .result
+                .as_ref()
+                .and_then(|r| r.media.as_deref())
+                .map(|m| &m.sidecar_files)
+                != prev_sidecars.as_ref();
         let auto_started = !ever_waited
             && !in_batch
             && matches!(row.task.status, Status::Running | Status::Queued);
@@ -969,6 +1019,9 @@ impl Tasks {
             }
         }
         if now_state == was {
+            if sidecars_changed {
+                self.check_output(id, None, cx);
+            }
             return;
         }
         if let Some(row) = self.row_mut(id) {
@@ -992,13 +1045,15 @@ impl Tasks {
         let problems = match result {
             Ok(leftovers) => {
                 self.rows.retain(|row| row.task.id != id);
+                let lang = crate::i18n::current();
                 leftovers
                     .iter()
                     .map(|leftover| {
+                        let detail = solen_app::format_leftover(leftover, lang);
                         tr_format!(
-                            "放弃「{title}」时未能删除：{leftover}",
-                            "放棄「{title}」時未能刪除：{leftover}",
-                            "Could not remove {leftover} when discarding “{title}”"
+                            "放弃「{title}」时未能删除：{detail}",
+                            "放棄「{title}」時未能刪除：{detail}",
+                            "Could not remove {detail} when discarding “{title}”"
                         )
                     })
                     .collect()
@@ -1757,7 +1812,7 @@ fn ended_signal(
             },
         ),
         Status::Paused => (Level::Info, Message::Paused),
-        Status::Failed(failure) => (Level::Error, Message::Raw(failure.message.clone())),
+        Status::Failed(failure) => (Level::Error, Message::Failed(failure.clone())),
         Status::Waiting(_) => (Level::Info, Message::Waiting),
         Status::Preparing | Status::Queued | Status::Running | Status::DiscardUnfinished => {
             unreachable!(

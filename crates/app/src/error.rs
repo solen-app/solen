@@ -95,6 +95,8 @@ pub enum Error {
     #[error(transparent)]
     DhtBootstrap(#[from] crate::settings::DhtBootstrapError),
     #[error(transparent)]
+    TrackLanguage(#[from] crate::settings::TrackLanguageError),
+    #[error(transparent)]
     Repository(#[from] RepositoryError),
     #[error("参数不合要求：{0}")]
     Intake(#[from] crate::intake::InputError),

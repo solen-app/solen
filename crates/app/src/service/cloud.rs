@@ -114,7 +114,11 @@ pub(super) fn failure(error: &pikpak::Error) -> Failure {
         }
         error => error.to_string(),
     };
-    Failure { kind, message }
+    Failure {
+        kind,
+        message,
+        detail: None,
+    }
 }
 
 impl Shared {
@@ -982,7 +986,11 @@ enum Stop {
 
 impl Stop {
     fn failed(kind: FailureKind, message: String) -> Stop {
-        Stop::Failed(Failure { kind, message })
+        Stop::Failed(Failure {
+            kind,
+            message,
+            detail: None,
+        })
     }
 
     fn cloud(error: pikpak::Error) -> Stop {
@@ -1049,6 +1057,7 @@ async fn exists(path: &Path) -> Result<bool, Failure> {
     tokio::fs::try_exists(path).await.map_err(|error| Failure {
         kind: FailureKind::Disk,
         message: format!("查不了 {}：{error}", path.display()),
+        detail: None,
     })
 }
 

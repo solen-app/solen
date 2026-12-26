@@ -150,6 +150,16 @@ impl Shell {
                 Kind::Primary,
             )
             .size(Size::Large),
+            Act::ReconfigureClip { adjust_clip } => Button::new(
+                "reconfigure-clip",
+                if *adjust_clip {
+                    tr!("调整裁切并重试", "調整裁切並重試", "Adjust clip & retry")
+                } else {
+                    tr!("重新配置并下载", "重新配置並下載", "Reconfigure & retry")
+                },
+                Kind::Primary,
+            )
+            .size(Size::Large),
             Act::Offload => Button::new(
                 "offload",
                 tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak"),
@@ -161,6 +171,7 @@ impl Shell {
                 ready,
             } => Button::new("start", label.clone(), Kind::Primary)
                 .size(Size::Large)
+                .max_w(px(360.))
                 .when_some(detail.clone(), |button, detail| button.detail(detail))
                 .disabled(!ready),
             Act::SkipInstall => Button::new(
@@ -223,16 +234,20 @@ impl Shell {
             Act::DuplicateRename => {
                 Button::new("dup-rename", tr!("改名", "改名", "Rename"), Kind::Secondary)
             }
-            Act::DuplicateAutoNumber(suggested) => Button::new(
-                "dup-auto",
-                tr_format!(
-                    "另存为 {suggested}",
-                    "另存為 {suggested}",
-                    "Save as {suggested}"
-                ),
-                Kind::Primary,
-            )
-            .size(Size::Large),
+            Act::DuplicateAutoNumber(suggested) => {
+                let short = format::middle_ellipsis(suggested, 24);
+                let mut btn = Button::new(
+                    "dup-auto",
+                    tr_format!("另存为 {short}", "另存為 {short}", "Save as {short}"),
+                    Kind::Primary,
+                )
+                .size(Size::Large)
+                .max_w(px(300.));
+                if short != *suggested {
+                    btn = btn.tooltip(suggested.clone());
+                }
+                btn
+            }
             Act::ReplaceFromSourcePage { primary } => Button::new(
                 "replace-from-page",
                 tr!(
@@ -260,6 +275,7 @@ impl Shell {
                     Kind::Secondary
                 },
             )
+            .max_w(px(280.))
             .when(*primary, |button| button.size(Size::Large)),
             Act::ReplaceSubmitInput => {
                 let ready = !self.replace_submission(id, cx).trim().is_empty();
@@ -368,6 +384,9 @@ impl Shell {
                 .update(cx, |tasks, cx| tasks.check_output(id, None, cx)),
             Act::LocateOutput => self.locate_output(id, cx),
             Act::Redownload => self.redownload_task(id, window, cx),
+            Act::ReconfigureClip { adjust_clip } => {
+                self.reconfigure_clip_task(id, adjust_clip, window, cx)
+            }
             Act::Offload => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
             Act::Start { .. } => self.request_start(id, window, cx),
             Act::SkipInstall => self.tasks.update(cx, |tasks, cx| {
@@ -629,6 +648,23 @@ impl Shell {
                     {
                         this.tell(err, cx);
                     }
+                }))
+                .into_any_element()
+            }
+            MoreItem::OpenToolbox => {
+                let target_path = row
+                    .present
+                    .as_ref()
+                    .and_then(|p| p.playable_path.clone().or_else(|| p.shown.clone()))
+                    .or_else(|| main_output(&row.task.spec).map(std::path::Path::to_path_buf));
+                Button::new(
+                    "more-open-toolbox",
+                    tr!("无损工具箱…", "無損工具箱…", "Lossless Toolbox…"),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.more = None;
+                    this.open_toolbox(target_path.clone(), window, cx);
                 }))
                 .into_any_element()
             }

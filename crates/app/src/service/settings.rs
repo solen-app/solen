@@ -47,6 +47,8 @@ pub enum Setting {
     Browser(BrowserSettings),
     Schedule(DownloadSchedule),
     StreamPlayer(StreamPlayerMode),
+    RequiredAudioLanguages(Vec<String>),
+    RequiredSubtitleLanguages(Vec<String>),
 }
 
 impl Setting {
@@ -80,6 +82,10 @@ impl Setting {
                 Ok(())
             }
             Setting::Schedule(schedule) => schedule.check(),
+            Setting::RequiredAudioLanguages(langs) | Setting::RequiredSubtitleLanguages(langs) => {
+                crate::settings::normalize_track_languages(langs)?;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -119,6 +125,14 @@ impl Setting {
             Setting::Browser(browser) => store::set_browser_settings(tx, browser),
             Setting::Schedule(schedule) => store::set_schedule(tx, schedule),
             Setting::StreamPlayer(mode) => store::set_stream_player(tx, *mode),
+            Setting::RequiredAudioLanguages(langs) => {
+                let normalized = crate::settings::normalize_track_languages(langs)?;
+                store::set_required_audio_languages(tx, &normalized)
+            }
+            Setting::RequiredSubtitleLanguages(langs) => {
+                let normalized = crate::settings::normalize_track_languages(langs)?;
+                store::set_required_subtitle_languages(tx, &normalized)
+            }
         }
     }
 }
@@ -259,7 +273,9 @@ impl Shared {
                 | Setting::SystemNotifications(_)
                 | Setting::Browser(_)
                 | Setting::Schedule(_)
-                | Setting::StreamPlayer(_) => {}
+                | Setting::StreamPlayer(_)
+                | Setting::RequiredAudioLanguages(_)
+                | Setting::RequiredSubtitleLanguages(_) => {}
             }
         }
         if drain_queue {
@@ -455,5 +471,15 @@ impl Handle {
     /// 记下边下边播使用的播放器模式（内置或本机外部播放器）。
     pub fn set_stream_player(&self, mode: StreamPlayerMode) -> Result<(), Error> {
         self.configure(vec![Setting::StreamPlayer(mode)])
+    }
+
+    /// 记下点播必选音轨语言列表（为空时不预设必选音轨语言）。
+    pub fn set_required_audio_languages(&self, languages: Vec<String>) -> Result<(), Error> {
+        self.configure(vec![Setting::RequiredAudioLanguages(languages)])
+    }
+
+    /// 记下点播必选字幕语言列表（为空时不预设必选字幕语言）。
+    pub fn set_required_subtitle_languages(&self, languages: Vec<String>) -> Result<(), Error> {
+        self.configure(vec![Setting::RequiredSubtitleLanguages(languages)])
     }
 }

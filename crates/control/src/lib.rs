@@ -59,6 +59,19 @@ pub struct WindowNavigateAction {
     /// 是否打开（`Some(true)`）插件管理覆层（`places_category` 为 true 时聚焦「位置与存储」分类）
     pub plugins_open: Option<bool>,
     pub places_category: bool,
+    /// 是否打开（`Some(true)`）或关闭（`Some(false)`）离线无损工具箱覆层
+    pub toolbox_open: Option<bool>,
+    /// 打开无损工具箱时预加载的本地媒体文件路径
+    pub toolbox_path: Option<std::path::PathBuf>,
+    /// 选中并展示指定的下载任务编号
+    pub task_id: Option<solen_app::TaskId>,
+    /// 在当前选轨舞台或 `⌘K` 选轨浮层中展开或收起时间段裁切控件
+    pub clip_open: Option<bool>,
+    /// 填入时间段裁切的起始/结束时刻文本
+    pub clip_start: Option<String>,
+    pub clip_end: Option<String>,
+    /// 在已完成点播任务舞台中展开或收起零视频流量「补充字幕」面板
+    pub append_subtitles_open: Option<bool>,
     /// 可选调整主窗口视口宽高（逻辑像素）
     pub resize: Option<(f32, f32)>,
 }

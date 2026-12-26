@@ -88,7 +88,7 @@ pub(super) fn draft_base(
     }
     let base = if let Some(custom) = &draft.custom_name {
         match &draft.kind {
-            DraftKind::Hls { .. } => {
+            DraftKind::Hls { .. } | DraftKind::FlvLive { .. } => {
                 let cleaned = naming::clean_title(custom);
                 if cleaned.is_empty() {
                     return Err(Error::InvalidInput("文件名不能为空".to_owned()));
@@ -127,7 +127,9 @@ pub(super) fn draft_base(
         }
     } else {
         match (&draft.kind, info) {
-            (DraftKind::Hls { title, .. }, _) => naming::task_title(&draft.url, title.as_deref()),
+            (DraftKind::Hls { title, .. } | DraftKind::FlvLive { title, .. }, _) => {
+                naming::task_title(&draft.url, title.as_deref())
+            }
             (DraftKind::File { name, .. }, _) => naming::file_name(&draft.url, name.as_deref()),
             (DraftKind::Torrent { .. }, Some(info)) => info.name.clone(),
             (DraftKind::Torrent { .. }, None) => unreachable!("BT 的草稿上面已读出种子信息"),
@@ -173,6 +175,11 @@ fn parts<'a>(kind: &DraftKind, base: &'a str, single: bool) -> (&'a str, &'a str
             audio_only: true, ..
         } => (base, ".m4a"),
         DraftKind::Hls { .. } => (base, ".mp4"),
+        DraftKind::FlvLive {
+            container: crate::FlvLiveContainer::Matroska,
+            ..
+        } => (base, ".mkv"),
+        DraftKind::FlvLive { .. } => (base, ".mp4"),
         DraftKind::Torrent { .. } if !single => (base, ""),
         _ => {
             let stem = naming::split_output_name(base).0;
@@ -198,16 +205,21 @@ pub(super) fn set_name(
             "请输入有效的文件名，不能含路径、保留字符或超过 200 字节".to_owned(),
         ));
     }
-    // HLS 草稿与另存重下都只存主名。只有当前输出的固定后缀可省略，其他点号属于名称。
-    draft.custom_name = Some(if matches!(draft.kind, DraftKind::Hls { .. }) {
-        stem.to_owned()
-    } else {
-        let full = format!("{stem}{suffix}");
-        if naming::clean_file_name(&full) != full {
-            return Err(Error::InvalidInput("文件名无效或过长".to_owned()));
-        }
-        full
-    });
+    // HLS / HTTP-FLV 草稿与另存重下都只存主名。只有当前输出的固定后缀可省略，其他点号属于名称。
+    draft.custom_name = Some(
+        if matches!(
+            draft.kind,
+            DraftKind::Hls { .. } | DraftKind::FlvLive { .. }
+        ) {
+            stem.to_owned()
+        } else {
+            let full = format!("{stem}{suffix}");
+            if naming::clean_file_name(&full) != full {
+                return Err(Error::InvalidInput("文件名无效或过长".to_owned()));
+            }
+            full
+        },
+    );
     Ok(())
 }
 
@@ -231,6 +243,19 @@ pub(super) fn preview(
                 }
                 OutputSpec::Hls(path) => (title, path, None, OutputEntries::Directory),
                 OutputSpec::Both { mp4, hls } => (title, mp4, Some(hls), OutputEntries::Both),
+            }
+        }
+        DraftKind::FlvLive { container, .. } => {
+            let out_kind = match container {
+                crate::FlvLiveContainer::Mp4 => OutputKind::Mp4,
+                crate::FlvLiveContainer::Matroska => OutputKind::Matroska,
+            };
+            let (title, spec) = naming::output_for(&folder, base, out_kind, false, taken)?;
+            match spec {
+                OutputSpec::Mp4(path) | OutputSpec::Matroska(path) => {
+                    (title, path, None, OutputEntries::Both)
+                }
+                _ => unreachable!("HTTP-FLV 仅支持 MP4 或 MKV 输出"),
             }
         }
         DraftKind::File { .. } | DraftKind::Web(_) => {
