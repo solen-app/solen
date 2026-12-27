@@ -106,6 +106,9 @@ impl Shell {
         } else if self.places.read(cx).has_bulk_modal()
             || self.overlay.is_some()
             || self.popover.is_some()
+            || self.more.is_some()
+            || self.play_menu.is_some()
+            || self.media_process_menu.is_some()
             || self.editing_headers.is_some()
             || self.task_proxy.is_some()
             || self.has_open_batch_popup()
@@ -218,11 +221,12 @@ impl Shell {
         if self.question.is_some()
             || self.overlay.is_some()
             || self.places.read(cx).has_bulk_modal()
-            || (tasks.rows().is_empty() && tasks.batches().is_empty())
+            || !tasks.has_workspace_items()
         {
             return;
         }
         self.popover = None;
+        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.viewing = false;
         self.search_input
@@ -269,6 +273,7 @@ impl Shell {
             let sec = self.section;
             self.places
                 .update(cx, |places, cx| places.dismiss_top_layer(sec, window, cx));
+        } else if self.live_res_dropdown.take().is_some() {
         } else if self.popover.take().is_some()
             || self.more.take().is_some()
             || self.play_menu.take().is_some()

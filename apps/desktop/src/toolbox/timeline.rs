@@ -71,6 +71,7 @@ impl ToolboxView {
                     .child(
                         div()
                             .id("pp-switch-file-trigger")
+                            .relative()
                             .h(px(28.))
                             .px(px(10.))
                             .rounded(px(CONTROL_RADIUS))
@@ -103,7 +104,11 @@ impl ToolboxView {
                                     .text_size(px(10.))
                                     .text_color(theme::ink_3())
                                     .child("▾"),
-                            ),
+                            )
+                            .child(widgets::anchor_probe(
+                                &self.anchors,
+                                "pp-switch-file-trigger",
+                            )),
                     )
                     .child(
                         Button::new(
@@ -248,6 +253,7 @@ impl ToolboxView {
                         row.child(
                             div()
                                 .id("pp-load-from-done-trigger")
+                                .relative()
                                 .h(px(30.))
                                 .px(px(12.))
                                 .rounded(px(CONTROL_RADIUS))
@@ -285,7 +291,11 @@ impl ToolboxView {
                                         .text_size(px(10.))
                                         .text_color(theme::ink_3())
                                         .child("▾"),
-                                ),
+                                )
+                                .child(widgets::anchor_probe(
+                                    &self.anchors,
+                                    "pp-switch-file-trigger",
+                                )),
                         )
                     }),
             )

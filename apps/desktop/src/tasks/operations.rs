@@ -256,6 +256,108 @@ impl Tasks {
         cx.notify();
     }
 
+    /// 新建一条直播预约并同步写入内存快照，供左栏「等待开播」分组与右侧舞台同一帧立即选中展示。
+    pub fn create_live_reservation(
+        &mut self,
+        request: solen_app::NewLiveReservation,
+        cx: &mut Context<Self>,
+    ) -> Result<solen_app::LiveReservation, String> {
+        match self.service.live_reservation_create(request) {
+            Ok(reservation) => {
+                if let Some(slot) = self
+                    .live_reservations
+                    .iter_mut()
+                    .find(|r| r.id == reservation.id)
+                {
+                    *slot = reservation.clone();
+                } else {
+                    self.live_reservations.insert(0, reservation.clone());
+                }
+                cx.emit(super::TasksEvent::LiveReservationChanged);
+                cx.notify();
+                Ok(reservation)
+            }
+            Err(error) => Err(crate::i18n::error(&error)),
+        }
+    }
+
+    /// 立即对指定直播预约发起一次开播探测（检测到开播立即自动建单录制）。
+    pub fn probe_live_reservation_now(
+        &mut self,
+        id: solen_app::LiveReservationId,
+        cx: &mut Context<Self>,
+    ) {
+        self.probing_live_reservations.insert(id);
+        match self.service.live_reservation_probe_now(id) {
+            Ok(updated) => {
+                if let Some(slot) = self.live_reservations.iter_mut().find(|r| r.id == id) {
+                    *slot = updated;
+                }
+            }
+            Err(error) => {
+                self.probing_live_reservations.remove(&id);
+                self.add_notice(tr_format!(
+                    "立即检测开播失败：{}",
+                    "立即檢測開播失敗：{}",
+                    "Could not check live status. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 取消一条活跃直播预约并同步刷新内存快照。
+    pub fn cancel_live_reservation(
+        &mut self,
+        id: solen_app::LiveReservationId,
+        cx: &mut Context<Self>,
+    ) {
+        self.probing_live_reservations.remove(&id);
+        match self.service.live_reservation_cancel(id) {
+            Ok(Some(updated)) => {
+                if let Some(slot) = self.live_reservations.iter_mut().find(|r| r.id == id) {
+                    *slot = updated;
+                }
+                cx.emit(super::TasksEvent::LiveReservationChanged);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.add_notice(tr_format!(
+                    "取消直播预约失败：{}",
+                    "取消直播預約失敗：{}",
+                    "Could not cancel live reservation. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 移除一条直播预约记录并立即从内存快照中清理。
+    pub fn remove_live_reservation(
+        &mut self,
+        id: solen_app::LiveReservationId,
+        cx: &mut Context<Self>,
+    ) {
+        self.probing_live_reservations.remove(&id);
+        match self.service.live_reservation_remove(id) {
+            Ok(_) => {
+                self.live_reservations.retain(|r| r.id != id);
+                cx.emit(super::TasksEvent::LiveReservationChanged);
+            }
+            Err(error) => {
+                self.add_notice(tr_format!(
+                    "移除直播预约失败：{}",
+                    "移除直播預約失敗：{}",
+                    "Could not remove live reservation. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     /// 提交选定或拖入的文件路径，文本文件按非空行计数。
     pub fn submit_paths(
         &mut self,

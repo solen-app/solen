@@ -64,8 +64,8 @@ impl Shell {
         let bar_width = BAR_WIDTH.min(area_width);
         let bar_left = area_left + (area_width - bar_width) / 2.;
         let tasks = self.tasks.read(cx);
-        let has_tasks = !tasks.rows().is_empty() || !tasks.batches().is_empty();
-        let show_single_back = stage_layout.is_none() && has_tasks;
+        let has_items = tasks.has_workspace_items();
+        let show_single_back = stage_layout.is_none() && has_items;
 
         let network = match self.configured.as_ref().map(|settings| &settings.proxy) {
             Ok(Proxy::System) => tr!("网络跟随系统", "網路跟隨系統", "System proxy").to_owned(),
@@ -157,13 +157,7 @@ impl Shell {
                 | solen_app::TaskPostprocessBinding::Steps { .. }
         );
         let live_open = self.popover == Some(super::Popover::LiveReservation);
-        let active_live_count = tasks
-            .service()
-            .live_reservation_list()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| r.status.is_active())
-            .count();
+        let active_live_count = tasks.active_live_reservation_count();
 
         let postprocess_row = div()
             .flex()
@@ -174,6 +168,7 @@ impl Shell {
             .child(
                 div()
                     .id("standby-postprocess-trigger")
+                    .relative()
                     .h(px(30.))
                     .px(px(11.))
                     .rounded(px(9.))
@@ -216,7 +211,11 @@ impl Shell {
                             .text_size(px(10.))
                             .text_color(theme::ink_3())
                             .child(if pp_open { "▴" } else { "▾" }),
-                    ),
+                    )
+                    .child(crate::widgets::anchor_probe(
+                        &self.anchors,
+                        "standby-postprocess",
+                    )),
             )
             .child(
                 div()

@@ -94,7 +94,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batchRules.save` | `id?`，`name`，`host?`，`mediaKind?`，`extension?`，`maxHeight?`，`webPreference?`，`audioOnly?`，`subfolder?`，`autoCategorize?`，`namingTemplate?` | `{ rule }`：新建或更新批量规则（`host` / `mediaKind` / `extension` 至少填一项） |
 | `batchRules.delete` | `id` | 删除指定批量规则 |
 | `diagnostics.export` | `path?`（输出 `.zip` 的绝对路径；省略时写入默认保存目录下的 `solen-diagnostics-<UTC时间戳>.zip`） | `{ path, bytes, entries, crashLogs, failedTasks }`：脱敏后的诊断包归档摘要（绝不包含插件会话数据、原始数据库、凭据或令牌） |
-| `workspace.capabilities` | | `{ hasVideo, hasPlaces, hasSearch, showSectionSwitcher }`：顶层功能区可见性汇总（0 个插件时全为 `false`） |
+| `workspace.capabilities` | | `{ hasVideo, hasPlaces, hasSearch, showSectionSwitcher }`：顶层功能区能力汇总（主导航分段切换器由主程序常驻呈现，`showSectionSwitcher` 恒为 `true`） |
 | `paste.inspect` | `text`，`pluginId?` | 统一粘贴解析结果（`kind` 为 `"plain"` \| `"drm"` \| `"ambiguous"` \| `"direct-download"` \| `"download-batch"` \| `"open-container"` \| `"legacy-plugin"`；容器结果附带首层预览数据；下载项中的敏感鉴权头会剥离并附 `hasSensitiveHeaders` 标记） |
 | `places.sidebar` | | `{ pinned, accounts, recent }`：位置左栏三组状态（常用、按插件多账号分行展开的账户、7 天自动清理的最近打开） |
 | `places.pin` | `pluginId`，`accountId?`，`targetKind`（`"storage"` \| `"generic"`），`root?`，`pathOrTarget`，`title`，`subtitle?`，`iconKind?` | `{ place }`：新增或更新一条「常用」固定位置 |
@@ -116,6 +116,12 @@ solen --control-port 0    # 0 为由系统分配端口
 | `toolbox.cancel` | `id` | `{ cancelled }`：取消进行中的无损工具箱作业并自动删除临时文件 |
 | `toolbox.get` | `id` | `{ job }`：查询指定离线无损工具箱作业快照（不存在时为 `null`） |
 | `toolbox.list` | | `{ jobs }`：列出当前会话内的离线无损工具箱作业列表 |
+| `liveReservation.create` | `request`（`NewLiveReservation`） | `{ reservation }`：新建直播预约（等待开播监测、自动开录、定时分段与完成后处理预设绑定） |
+| `liveReservation.probeNow` | `id` | `{ reservation }`：立即对等待中、轮询中或已失败的直播预约发起一次开播探测（检测到开播立即自动建单开录） |
+| `liveReservation.cancel` | `id` | `{ reservation }`：取消直播预约并停止关联探活/正在录制的分段任务 |
+| `liveReservation.remove` | `id` | `{ removed }`：移除指定直播预约记录 |
+| `liveReservation.get` | `id` | `{ reservation }`：查询指定直播预约快照 |
+| `liveReservation.list` | | `{ reservations }`：列出直播预约列表 |
 | `postprocess.presets` | | `{ presets, catalog }`：列出已保存的全部流水线预设及动态聚合的内置无损、硬件编码与已装 `provides.postprocess` 插件步骤目录 |
 | `postprocess.savePreset` | `preset`（`{ id?, name, autoTrigger, steps }`） | `{ preset }`：新建或更新统一流水线预设并同步自动触发规则 |
 | `postprocess.deletePreset` | `id` | `{ deleted }`：删除指定流水线预设 |
@@ -129,7 +135,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 | `app.diskAccessGuide` | `action?`（`status` \| `open` \| `close` \| `recheck` \| `switch-to-login` \| `relaunch`），`taskId?`，`openSystemSettings?` | `{ supported, open, taskId, needsRelaunch, deniedReason, draggableAppPath, openedSystemSettings, windowNumber }` |
-| `app.navigate` | `section?`（`"download"` \| `"browse"` \| `"places"`），`pluginId?`，`accountId?`，`cmdkOpen?`，`cmdkQuery?`，`pluginsOpen?`，`placesCategory?`，`toolboxOpen?`，`toolboxPath?`，`taskId?`，`clipOpen?`，`clipStart?`，`clipEnd?`，`appendSubtitlesOpen?`，`width?`，`height?` | `{ supported, section, cmdkOpen, overlay }`：查询或切换主窗口当前功能区（`"browse"` 与 `"places"` 等价，不传 `pluginId` 时停在「浏览」平铺总览页，传 `pluginId` 时直达单插件专属页）、`⌘K` 统一浮层、插件管理覆层、离线无损工具箱覆层、指定任务舞台（含裁切与补字幕面板状态）及视口尺寸 |
+| `app.navigate` | `section?`（`"download"` \| `"browse"` \| `"places"`），`pluginId?`，`accountId?`，`cmdkOpen?`，`cmdkQuery?`，`pluginsOpen?`，`placesCategory?`，`toolboxOpen?`，`toolboxPath?`，`taskId?`，`liveReservationId?`，`home?`，`popover?`，`clipOpen?`，`clipStart?`，`clipEnd?`，`appendSubtitlesOpen?`，`width?`，`height?` | `{ supported, section, cmdkOpen, overlay }`：查询或切换主窗口当前功能区（`"browse"` 与 `"places"` 等价，不传 `pluginId` 时停在「浏览」平铺总览页，传 `pluginId` 时直达单插件专属页）、新建下载首页、`等待开播` 舞台、浮动下拉弹层、`⌘K` 统一浮层、插件管理覆层、媒体处理工作台、指定任务舞台（含裁切与补字幕面板状态）及视口尺寸 |
 
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
 - `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、后台通知、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`systemNotifications`（是否开启后台系统原生通知，默认 `true`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）、`aria2Enabled`（是否开启本机 aria2 JSON-RPC 2.0 兼容层，默认 `false`）、`aria2Port`（兼容层监听端口，1024–65535，默认 `6800`；密钥仅存本机设置且不经 `settings.get` 透出）、`streamPlayer`（边下边播播放器偏好：`"builtin"` 内置播放器［默认］或 `"external"` 本机外部播放器）、`requiredAudioLanguages`（必选音轨语言 BCP 47 标签数组，缺失时停在选轨界面提示而不静默替换）与 `requiredSubtitleLanguages`（必选字幕语言 BCP 47 标签数组）。

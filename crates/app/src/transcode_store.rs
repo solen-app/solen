@@ -733,6 +733,76 @@ pub(crate) fn delete_live_reservation(
     Ok(n > 0)
 }
 
+/// 将处于 `waiting`、`polling` 或 `failed` 的直播预约切换至立即探测状态（`polling`）：
+/// - 原为 `failed` 时校验活跃直播预约上限，并重置 `start_at = now`、`finished_at = NULL`；
+/// - 原为 `waiting` 且 `start_at > now` 时将 `start_at` 提前至 `now`；
+/// - 原为 `polling` 且已临近或超过等待窗口时顺延 `start_at = now`；
+/// - 清空 `last_error`，返回更新后的快照及是否发生了持久化字段变化。
+pub(crate) fn prepare_live_reservation_probe_now(
+    tx: &Transaction<'_>,
+    id: LiveReservationId,
+    max_active: usize,
+) -> Result<(LiveReservation, bool), Error> {
+    let now = unix_now();
+    let Some(existing) = get_live_reservation(tx, id)? else {
+        return Err(Error::InvalidInput(format!("未找到直播预约 #{}", id.0)));
+    };
+    if existing.end_at.is_some_and(|end| now >= end) {
+        return Err(Error::InvalidInput(
+            "该直播预约已超过计划结束时间，请重新创建预约".to_owned(),
+        ));
+    }
+    match existing.status {
+        LiveReservationStatus::Waiting
+        | LiveReservationStatus::Polling
+        | LiveReservationStatus::Failed => {}
+        LiveReservationStatus::Recording
+        | LiveReservationStatus::Done
+        | LiveReservationStatus::Cancelled => {
+            return Err(Error::InvalidInput(format!(
+                "直播预约 #{} 当前状态不支持立即检测",
+                id.0
+            )));
+        }
+    }
+    if existing.status == LiveReservationStatus::Failed {
+        let active_count = count_active_live_reservations(tx)?;
+        if active_count >= max_active {
+            return Err(Error::InvalidInput(format!(
+                "活跃直播预约最多同时保留 {max_active} 条"
+            )));
+        }
+    }
+    let wait_deadline = existing
+        .start_at
+        .saturating_add(i64::from(existing.max_wait_minutes) * 60);
+    let new_start_at = match existing.status {
+        LiveReservationStatus::Failed => now,
+        LiveReservationStatus::Waiting => existing.start_at.min(now),
+        LiveReservationStatus::Polling if now >= wait_deadline => now,
+        _ => existing.start_at,
+    };
+    let updated = tx.execute(
+        "UPDATE live_reservation
+         SET status = 'polling',
+             start_at = ?2,
+             last_error = NULL,
+             finished_at = NULL
+         WHERE id = ?1 AND status IN ('waiting', 'polling', 'failed')",
+        params![id.0, new_start_at],
+    )?;
+    if updated == 0 {
+        return Err(Error::InvalidInput(format!(
+            "直播预约 #{} 状态已变更，无法立即检测",
+            id.0
+        )));
+    }
+    let fresh = get_live_reservation(tx, id)?
+        .ok_or_else(|| Error::InvalidInput(format!("未找到直播预约 #{}", id.0)))?;
+    let changed = fresh != existing;
+    Ok((fresh, changed))
+}
+
 fn map_transcode_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscodeJob> {
     let id = TranscodeJobId(row.get(0)?);
     let source_task_id: Option<i64> = row.get(1)?;

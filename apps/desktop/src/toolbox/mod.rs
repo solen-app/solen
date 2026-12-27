@@ -86,6 +86,8 @@ pub struct ToolboxView {
     pub(super) transcode_env: Option<TranscodeEnvReport>,
     /// 当前打开的浮动下拉菜单
     pub(super) open_menu: OpenMenu,
+    /// 浮动下拉触发器坐标测量存储（用于自动上下翻转防裁切）
+    pub(super) anchors: crate::widgets::AnchorStore,
     /// 最近一次操作的局部反馈（内容, 是否错误）
     pub(super) feedback: Option<(String, bool)>,
     /// 后台异步探测任务句柄
@@ -202,6 +204,7 @@ impl ToolboxView {
             jobs,
             transcode_env: None,
             open_menu: OpenMenu::None,
+            anchors: crate::widgets::AnchorStore::new(),
             feedback: None,
             probe_task: None,
             transcode_probe_task: None,

@@ -104,6 +104,10 @@ pub enum Message {
     Renamed(String),
     DuplicateRenamed(String),
     Queued(u32),
+    ChecksumReady {
+        algo: solen_app::ChecksumAlgorithm,
+        short: String,
+    },
     ChecksumMatched(solen_app::ChecksumAlgorithm),
     ChecksumMismatch(solen_app::ChecksumAlgorithm),
     SourceReplaced,
@@ -368,6 +372,17 @@ impl Message {
                 "排隊 · 第 {pos} 位",
                 "Queued · #{pos}"
             ),
+            Self::ChecksumReady { algo, short } => {
+                let name = match algo {
+                    solen_app::ChecksumAlgorithm::Sha256 => "SHA-256",
+                    solen_app::ChecksumAlgorithm::Md5 => "MD5",
+                };
+                tr_format!(
+                    "{name} 已校验 · {short}",
+                    "{name} 已驗證 · {short}",
+                    "{name} verified · {short}"
+                )
+            }
             Self::ChecksumMatched(algo) => {
                 let name = match algo {
                     solen_app::ChecksumAlgorithm::Sha256 => "SHA-256",

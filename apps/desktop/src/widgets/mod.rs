@@ -5,6 +5,7 @@
 
 mod button;
 mod choice;
+pub mod dropdown;
 mod field;
 mod record;
 pub mod ring;
@@ -18,6 +19,10 @@ use crate::theme;
 
 pub use button::{Button, Kind, Size};
 pub use choice::{Toward, chip, chip_disabled, lit};
+pub use dropdown::{
+    AnchorStore, DropdownAlign, DropdownPlacement, anchor_probe, apply_dropdown_placement,
+    compute_dropdown_placement,
+};
 pub use field::{caption, field, input_frame, input_frame_focused, kbd, pastes_over};
 pub use record::{Line, record};
 pub use stats::{Stat, stats, stats_with_limit};

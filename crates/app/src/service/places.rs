@@ -864,7 +864,7 @@ impl Shared {
             has_video,
             has_places,
             has_search,
-            show_section_switcher: has_video || has_places,
+            show_section_switcher: true,
         }
     }
 

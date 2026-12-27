@@ -83,10 +83,15 @@ impl TranscodeRuntime {
     }
 
     pub(super) fn reservation_token(&self, id: LiveReservationId) -> CancellationToken {
-        lock(&self.reservation_cancels)
-            .entry(id)
-            .or_insert_with(|| self.live_probe_cancel.child_token())
-            .clone()
+        let mut map = lock(&self.reservation_cancels);
+        if let Some(existing) = map.get(&id)
+            && !existing.is_cancelled()
+        {
+            return existing.clone();
+        }
+        let fresh = self.live_probe_cancel.child_token();
+        map.insert(id, fresh.clone());
+        fresh
     }
 
     pub(super) fn cancel_reservation_token(&self, id: LiveReservationId) {
@@ -1240,6 +1245,49 @@ impl Handle {
                 .send(Event::LiveReservationChanged(Box::new(snap.clone())));
         }
         Ok(updated)
+    }
+
+    /// 立即对指定直播预约发起一次开播探测（`waiting` 提前进入 `polling`，`failed` 重置等待窗口并恢复 `polling`；若检测到开播立即自动建单录制）。
+    pub fn live_reservation_probe_now(
+        &self,
+        id: LiveReservationId,
+    ) -> Result<LiveReservation, Error> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let (reservation, changed) = {
+            let mut store = lock(&self.shared.store);
+            if self.shared.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            self.shared.write_in(&mut store, |tx| {
+                transcode_store::prepare_live_reservation_probe_now(
+                    tx,
+                    id,
+                    MAX_ACTIVE_LIVE_RESERVATIONS,
+                )
+            })?
+        };
+        if changed {
+            self.shared
+                .events
+                .send(Event::LiveReservationChanged(Box::new(reservation.clone())));
+        }
+        if lock(&self.shared.transcode.polling_reservations).insert(reservation.id) {
+            let cancel = self.shared.transcode.reservation_token(reservation.id);
+            let strong = Arc::clone(&self.shared);
+            let res_clone = reservation.clone();
+            let tracker = self.shared.tracker.clone();
+            let runtime = self.shared.runtime.clone();
+            tracker.spawn_on(
+                async move {
+                    probe_and_start_live_reservation(strong.clone(), res_clone, cancel).await;
+                    lock(&strong.transcode.polling_reservations).remove(&reservation.id);
+                },
+                &runtime,
+            );
+        }
+        Ok(reservation)
     }
 
     /// 删除一条直播预约记录（若活跃会先取消探活并停录/暂停关联任务）。

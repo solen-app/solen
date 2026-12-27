@@ -256,12 +256,15 @@ if __name__ == "__main__":
             .await
             .unwrap();
 
-        // 0 插件时功能区均隐藏
+        // 0 插件时插件能力为 false，但顶栏主导航切换器常驻为 true
         let cap0 = client
             .call("workspace.capabilities", json!({}))
             .await
             .unwrap();
-        assert_eq!(cap0["showSectionSwitcher"], false);
+        assert_eq!(cap0["hasVideo"], false);
+        assert_eq!(cap0["hasPlaces"], false);
+        assert_eq!(cap0["hasSearch"], false);
+        assert_eq!(cap0["showSectionSwitcher"], true);
 
         // 安装 v3 插件并通过控制协议通知流等待就绪
         service
