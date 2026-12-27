@@ -31,6 +31,7 @@ impl PluginsView {
         let header = div()
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.))
@@ -43,6 +44,7 @@ impl PluginsView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(
@@ -339,6 +341,7 @@ impl PluginsView {
                                     Kind::Warn,
                                 )
                                 .size(Size::Small)
+                                .disabled(self.refreshing_index)
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.load_index(true, false, window, cx);

@@ -129,6 +129,11 @@ impl PluginsView {
                     "正在載入外掛 {selected_id} 的資訊…",
                     "Loading {selected_id}…"
                 ),
+                super::IndexState::Ready(_) if self.refreshing_index => tr_format!(
+                    "正在加载插件 {selected_id} 的信息…",
+                    "正在載入外掛 {selected_id} 的資訊…",
+                    "Loading {selected_id}…"
+                ),
                 super::IndexState::Ready(list) => {
                     let failed_reason = sel.repository.as_deref().and_then(|target| {
                         list.iter()

@@ -262,7 +262,7 @@ impl PluginsView {
                     {
                         this.repo_filter = None;
                     }
-                    this.load_index(false, false, window, cx);
+                    this.load_index(this.refreshing_index, false, window, cx);
                 }
                 _ => {}
             },

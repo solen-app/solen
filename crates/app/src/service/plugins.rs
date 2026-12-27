@@ -2082,6 +2082,16 @@ impl Shared {
                         });
                         if same_package {
                             commit = refreshed_release.commit.clone();
+                            let mut registry = lock(&self.plugins.registry);
+                            if let Some(entry) = registry.entries.get_mut(id)
+                                && entry.job.as_ref().is_some_and(|job| job.id == job_id)
+                                && entry.row.is_none()
+                            {
+                                let (display_name, display_i18n) =
+                                    refreshed_release.display_name(refreshed_listing);
+                                entry.name = display_name.to_owned();
+                                entry.name_i18n = display_i18n.clone();
+                            }
                         } else {
                             let (new_staged, new_channel, new_commit) = self
                                 .stage_repo_release(
