@@ -31,6 +31,7 @@ impl PluginsView {
         let header = div()
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.))
@@ -43,6 +44,7 @@ impl PluginsView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(
@@ -70,13 +72,17 @@ impl PluginsView {
                     .child(
                         Button::new(
                             "plugins-refresh",
-                            tr!("刷新", "重新整理", "Refresh"),
+                            if self.refreshing_index {
+                                tr!("检查中…", "檢查中…", "Checking…")
+                            } else {
+                                tr!("检查更新", "檢查更新", "Check updates")
+                            },
                             Kind::Text,
                         )
                         .size(Size::Small)
-                        .disabled(matches!(self.index, IndexState::Loading))
+                        .disabled(self.refreshing_index)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.load_index(true, window, cx);
+                            this.load_index(true, false, window, cx);
                         })),
                     )
                     .when(single, |right| {
@@ -335,9 +341,10 @@ impl PluginsView {
                                     Kind::Warn,
                                 )
                                 .size(Size::Small)
+                                .disabled(self.refreshing_index)
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        this.load_index(true, window, cx);
+                                        this.load_index(true, false, window, cx);
                                     },
                                 )),
                             ),

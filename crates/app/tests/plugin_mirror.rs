@@ -495,3 +495,233 @@ for line in sys.stdin:
 
     service.close().unwrap();
 }
+
+#[test]
+fn stale_cached_index_package_mismatch_auto_refreshes_and_installs_without_redownload() {
+    let dir = test_dir("stale-cache-retry");
+    let rt = Runtime::new().unwrap();
+
+    let manifest = serde_json::json!({
+        "protocol": 3,
+        "id": "stale-demo",
+        "name": "缓存自动刷新演示",
+        "version": "0.2.0",
+        "min_solen_version": "0.7.12",
+        "runtimes": ["python"],
+        "entry": "main.py",
+        "ops": ["resolve", "claims.resolve_url"],
+        "provides": {
+            "claims": {
+                "version": 1,
+                "hosts": ["staledemo.test"],
+                "patterns": ["^https://staledemo\\.test/"]
+            }
+        }
+    })
+    .to_string();
+    let main_py = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "hello":
+        resp = {"id": req["id"], "ok": {"id": "stale-demo", "version": "0.2.0", "protocol": 3, "ops": ["resolve", "claims.resolve_url"], "contracts": {"claims": 1}}}
+    elif op == "shutdown":
+        resp = {"id": req["id"], "ok": {}}
+    else:
+        resp = {"id": req["id"], "error": {"kind": "unavailable", "message": "demo"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+    let (pkg_bytes, pkg_sha) = make_zip(
+        &dir.join("stale-demo-stable-0.2.0.zip"),
+        &[
+            ("plugin.json", manifest.as_bytes()),
+            ("main.py", main_py.as_bytes()),
+        ],
+    );
+    let pkg_size = pkg_bytes.len() as u64;
+
+    let serve_stale_index = Arc::new(AtomicBool::new(true));
+    let index_hits = Arc::new(AtomicUsize::new(0));
+    let pkg_hits = Arc::new(AtomicUsize::new(0));
+
+    let addr = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pkg_url = format!(
+            "http://{addr}/solen-app/plugins/releases/download/stale-demo-stable-0.2.0/stale-demo-stable-0.2.0.zip"
+        );
+        let stale_index_body = serde_json::json!({
+            "version": 2,
+            "repository": DEFAULT_REPOSITORY,
+            "generated_at": 1798270632u64,
+            "plugins": [{
+                "id": "stale-demo",
+                "name": "缓存自动刷新演示",
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [{
+                        "version": "0.2.0",
+                        "commit": "1111111111111111111111111111111111111111",
+                        "url": pkg_url,
+                        "size": pkg_size,
+                        "sha256": pkg_sha,
+                        "wheels": {},
+                        "updated_at": 1798270632u64,
+                        "protocol": 3,
+                        "min_solen_version": "0.7.12",
+                        "ops": ["resolve", "claims.resolve_url"],
+                        "runtimes": ["python"],
+                        "permissions": [],
+                        "claims": [{"hosts": ["staledemo.test"], "pattern": "^https://staledemo\\.test/"}],
+                        "provides": {
+                            "claims": {
+                                "version": 1,
+                                "hosts": ["staledemo.test"],
+                                "patterns": ["^https://staledemo\\.test/"]
+                            }
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        let fixed_index_body = serde_json::json!({
+            "version": 2,
+            "repository": DEFAULT_REPOSITORY,
+            "generated_at": 1798379578u64,
+            "plugins": [{
+                "id": "stale-demo",
+                "name": "缓存自动刷新演示",
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [{
+                        "version": "0.2.0",
+                        "commit": "1111111111111111111111111111111111111111",
+                        "url": pkg_url,
+                        "size": pkg_size,
+                        "sha256": pkg_sha,
+                        "wheels": {},
+                        "updated_at": 1798270632u64,
+                        "protocol": 3,
+                        "min_solen_version": "0.7.12",
+                        "ops": ["resolve", "claims.resolve_url"],
+                        "runtimes": ["python"],
+                        "permissions": [],
+                        "claims": [],
+                        "provides": {
+                            "claims": {
+                                "version": 1,
+                                "hosts": ["staledemo.test"],
+                                "patterns": ["^https://staledemo\\.test/"]
+                            }
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string();
+
+        let app = axum::Router::new()
+            .route(
+                "/solen-app/plugins/releases/download/index/index-v2.json",
+                get({
+                    let serve_stale_index = serve_stale_index.clone();
+                    let index_hits = index_hits.clone();
+                    move || {
+                        let serve_stale_index = serve_stale_index.clone();
+                        let index_hits = index_hits.clone();
+                        let stale_index_body = stale_index_body.clone();
+                        let fixed_index_body = fixed_index_body.clone();
+                        async move {
+                            index_hits.fetch_add(1, Ordering::Relaxed);
+                            let body = if serve_stale_index.load(Ordering::Relaxed) {
+                                stale_index_body
+                            } else {
+                                fixed_index_body
+                            };
+                            (StatusCode::OK, body).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/solen-app/plugins/releases/download/stale-demo-stable-0.2.0/stale-demo-stable-0.2.0.zip",
+                get({
+                    let pkg_bytes = pkg_bytes.clone();
+                    let pkg_hits = pkg_hits.clone();
+                    move || {
+                        let pkg_bytes = pkg_bytes.clone();
+                        let pkg_hits = pkg_hits.clone();
+                        async move {
+                            pkg_hits.fetch_add(1, Ordering::Relaxed);
+                            (StatusCode::OK, pkg_bytes).into_response()
+                        }
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    });
+
+    let store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    let mut plugins_cfg = PluginConfig::official(dir.join("plugins"), Some(runtime_bundle()));
+    plugins_cfg.index = Url::parse(&format!(
+        "http://{addr}/solen-app/plugins/releases/download/index/index-v2.json"
+    ))
+    .unwrap();
+    plugins_cfg.official_mirror = None;
+    plugins_cfg.update_every = None;
+    let (service, mut events) = Service::new(
+        store,
+        NonZeroUsize::new(1).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        plugins_cfg,
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+
+    // 1. 首次拉取将旧脏索引写入内存缓存，并确认 cached_plugin_indexes 同步可读
+    assert!(service.cached_plugin_indexes().is_empty());
+    rt.block_on(service.plugin_index(false))
+        .unwrap()
+        .expect("首次拉取旧索引应解析通过");
+    assert_eq!(index_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(service.cached_plugin_indexes().len(), 1);
+
+    // 2. 远端索引原地修复后，不手动刷新直接安装：命中旧缓存校验不符时自动重拉索引并零重复下载安装成功
+    serve_stale_index.store(false, Ordering::Relaxed);
+    service
+        .install_plugin(
+            "stale-demo",
+            InstallFrom::Repo {
+                repository: None,
+                id: "stale-demo".to_owned(),
+                channel: None,
+            },
+            Accept::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_plugin_terminal(&rt, &service, &mut events, "stale-demo"),
+        PluginState::Ready
+    );
+    assert_eq!(
+        index_hits.load(Ordering::Relaxed),
+        2,
+        "应在旧缓存校验失败后自动强制刷新一次索引"
+    );
+    assert_eq!(
+        pkg_hits.load(Ordering::Relaxed),
+        1,
+        "包地址与 SHA-256 未变时应直接复用已解包暂存包，零重复下载"
+    );
+
+    service.close().unwrap();
+}

@@ -22,6 +22,11 @@ ignore = [
     # 这一代绑定，升不到修好的 0.20）；依赖链上的 wry、webkit2gtk、gtk、gdk、gio、soup3 与本仓库都不调用这个迭代器
     # （array_iter_str），只有 glib 自己的测试与文档用。wry 换到新的 glib 时去掉
     { id = "RUSTSEC-2024-0429", reason = "只在 glib 自己的测试里调用，见上" },
+    # zbus < 6.9.0 收到未知 D-Bus header field 时会停止读取连接，仅 6.9.0+ 修复，5.x 无修补版。
+    # 它只经 Linux 桌面依赖链（gpui-pre-linux、accesskit_unix、ashpd、ksni、oo7、notify-rust）引入，
+    # Solen 仅作为当前登录用户的会话总线客户端使用（托盘、通知、门户与无障碍），不运行系统级特权 D-Bus 服务。
+    # 待上游全部迁移到 zbus >= 6.9.0 后移除
+    { id = "RUSTSEC-2026-0724", reason = "仅用于 Linux 用户会话总线客户端且上游锁在 zbus 5.x，见上" },
 ]
 
 [licenses]
