@@ -1047,7 +1047,7 @@ impl ToolboxView {
         cx.notify();
     }
 
-    /// 列出所有可供快速载入的已完成音视频任务 `(TaskId, 展示名, 输出路径)`。
+    /// 列出所有可供快速载入的已完成音视频任务 `(TaskId, 展示名, 输出路径)`（走内存 `Present` 缓存，渲染路径零磁盘 I/O）。
     pub(super) fn completed_media_tasks(
         &self,
         cx: &Context<Self>,
@@ -1058,8 +1058,15 @@ impl ToolboxView {
             .iter()
             .filter(|r| r.task.status == solen_app::Status::Done)
             .filter_map(|r| {
-                let path = crate::tasks::main_output(&r.task.spec)?.to_path_buf();
-                if !is_toolbox_media_file(&path) || !path.is_file() {
+                let path = match &r.present {
+                    Some(present) => present
+                        .playable_path
+                        .as_ref()
+                        .or(present.shown.as_ref())
+                        .cloned(),
+                    None => crate::tasks::main_output(&r.task.spec).map(Path::to_path_buf),
+                }?;
+                if !is_toolbox_media_file(&path) {
                     return None;
                 }
                 Some((r.task.id, r.task.spec.title.clone(), path))

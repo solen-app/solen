@@ -305,13 +305,11 @@ impl Shell {
                     .focus_visible(widgets::focus_ring_style)
                     .hover(|s| s.bg(theme::wash()))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.switch_workspace_section(WorkspaceSection::Download, window, cx);
                         this.show_home_stage(false, window, cx);
                     }))
                     .on_key_down(cx.listener(|this, event, window, cx| {
                         if widgets::is_keyboard_activate(event) {
                             cx.stop_propagation();
-                            this.switch_workspace_section(WorkspaceSection::Download, window, cx);
                             this.show_home_stage(false, window, cx);
                         }
                     }))
@@ -428,12 +426,12 @@ impl Shell {
                     .tab_index(0)
                     .focus_visible(widgets::focus_ring_style)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_workspace_section(sec, window, cx);
+                        this.activate_workspace_tab(sec, window, cx);
                     }))
                     .on_key_down(cx.listener(move |this, event, window, cx| {
                         if widgets::is_keyboard_activate(event) {
                             cx.stop_propagation();
-                            this.switch_workspace_section(sec, window, cx);
+                            this.activate_workspace_tab(sec, window, cx);
                         }
                     }))
                     .child(label);

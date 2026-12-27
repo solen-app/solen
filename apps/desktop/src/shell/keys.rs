@@ -217,17 +217,36 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tasks = self.tasks.read(cx);
         if self.question.is_some()
             || self.overlay.is_some()
             || self.places.read(cx).has_bulk_modal()
-            || !tasks.has_workspace_items()
         {
+            return;
+        }
+        if self.places.read(cx).is_cmdk_open() {
+            self.places
+                .update(cx, |places, cx| places.focus_cmdk_input(window, cx));
+            cx.notify();
+            return;
+        }
+        if self.section == WorkspaceSection::Places {
+            let focused = self
+                .places
+                .update(cx, |places, cx| places.focus_active_search(window, cx));
+            if !focused {
+                self.open_cmdk_palette(None, window, cx);
+            }
+            return;
+        }
+        if !self.tasks.read(cx).has_workspace_items() {
             return;
         }
         self.popover = None;
         self.live_res_dropdown = None;
         self.speed_popover = None;
+        self.more = None;
+        self.play_menu = None;
+        self.media_process_menu = None;
         self.viewing = false;
         self.search_input
             .update(cx, |input, cx| input.focus(window, cx));

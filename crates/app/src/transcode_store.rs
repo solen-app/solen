@@ -203,6 +203,7 @@ pub(crate) fn recover_interrupted_live_reservations(tx: &Transaction<'_>) -> Res
     let poll_n = tx.execute(
         "UPDATE live_reservation
          SET status = 'polling',
+             start_at = MAX(start_at, ?1),
              active_task_id = NULL,
              segment_started_at = NULL,
              last_error = NULL
@@ -537,6 +538,7 @@ pub(crate) struct NewLiveReservationRow<'a> {
 /// 更新直播预约状态的补丁参数。
 pub(crate) struct LiveReservationPatch<'a> {
     pub status: LiveReservationStatus,
+    pub start_at: Option<i64>,
     pub active_task_id: Option<TaskId>,
     pub segment_started_at: Option<i64>,
     pub recorded_task_ids: &'a [TaskId],
@@ -676,7 +678,7 @@ pub(crate) fn update_live_reservation_state_guarded(
     let ids_json = serde_json::to_string(&ids_raw)
         .map_err(|e| Error::InvalidInput(format!("序列化录制分段列表失败：{e}")))?;
     let placeholders: Vec<String> = (0..expected_from.len())
-        .map(|i| format!("?{}", i + 9))
+        .map(|i| format!("?{}", i + 10))
         .collect();
     let sql = format!(
         "UPDATE live_reservation
@@ -686,7 +688,8 @@ pub(crate) fn update_live_reservation_state_guarded(
              recorded_task_ids_json = ?5,
              last_probe_at = ?6,
              last_error = ?7,
-             finished_at = ?8
+             finished_at = ?8,
+             start_at = COALESCE(?9, start_at)
          WHERE id = ?1 AND status IN ({})",
         placeholders.join(", ")
     );
@@ -711,6 +714,10 @@ pub(crate) fn update_live_reservation_state_guarded(
             rusqlite::types::Value::Text(s.to_owned())
         }),
         patch.finished_at.map_or(
+            rusqlite::types::Value::Null,
+            rusqlite::types::Value::Integer,
+        ),
+        patch.start_at.map_or(
             rusqlite::types::Value::Null,
             rusqlite::types::Value::Integer,
         ),
@@ -773,14 +780,13 @@ pub(crate) fn prepare_live_reservation_probe_now(
             )));
         }
     }
-    let wait_deadline = existing
-        .start_at
-        .saturating_add(i64::from(existing.max_wait_minutes) * 60);
     let new_start_at = match existing.status {
         LiveReservationStatus::Failed => now,
         LiveReservationStatus::Waiting => existing.start_at.min(now),
-        LiveReservationStatus::Polling if now >= wait_deadline => now,
-        _ => existing.start_at,
+        LiveReservationStatus::Polling => existing.start_at.max(now),
+        LiveReservationStatus::Recording
+        | LiveReservationStatus::Done
+        | LiveReservationStatus::Cancelled => existing.start_at,
     };
     let updated = tx.execute(
         "UPDATE live_reservation

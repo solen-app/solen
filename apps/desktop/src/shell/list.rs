@@ -802,8 +802,8 @@ impl TaskList {
         {
             self.select_with_origin(target, None, by, cx);
         } else if let Some(tid) = promoted_live_task {
-            // 选中的直播预约已探测开播并产出正式录制任务：无缝接力切换选中到录制舞台
-            self.select_with_origin(SelectedItem::Task(tid), None, By::List, cx);
+            // 选中的直播预约已探测开播并产出正式录制任务：用 By::Key 保持单栏 viewing 状态原地无缝接力到录制舞台
+            self.select_with_origin(SelectedItem::Task(tid), None, By::Key, cx);
         } else if let Some(current) = self.selected
             && self.index_of_item(current).is_none()
             && !keep_folded_task
@@ -1017,7 +1017,12 @@ impl TaskList {
         );
         let detail = if failed {
             match res.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(err) => format!("{source} · {err}"),
+                Some(err) => {
+                    format!(
+                        "{source} · {}",
+                        super::live_stage::localize_live_reservation_error(err)
+                    )
+                }
                 None => tr_format!(
                     "{source} · 预约已停止",
                     "{source} · 預約已停止",

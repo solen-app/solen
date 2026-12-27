@@ -411,6 +411,12 @@ impl Tasks {
         let transcode_jobs = service.transcode_list().unwrap_or_default();
         let pipeline_presets = service.postprocess_presets().unwrap_or_default();
         let live_reservations = service.live_reservation_list().unwrap_or_default();
+        let probing_live_reservations: std::collections::HashSet<solen_app::LiveReservationId> =
+            live_reservations
+                .iter()
+                .filter(|r| service.is_live_reservation_probing(r.id))
+                .map(|r| r.id)
+                .collect();
         let first_auto_start_hint_armed =
             rows.is_empty() && batches.is_empty() && settings.folder.is_none();
         let mut tasks = Tasks {
@@ -437,7 +443,7 @@ impl Tasks {
             transcode_jobs,
             pipeline_presets,
             live_reservations,
-            probing_live_reservations: std::collections::HashSet::new(),
+            probing_live_reservations,
             probed_file_summaries: std::collections::HashSet::new(),
             pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
@@ -774,7 +780,9 @@ impl Tasks {
                 cx.emit(TasksEvent::PostprocessPresetsChanged);
             }
             Event::LiveReservationChanged(reservation) => {
-                self.probing_live_reservations.remove(&reservation.id);
+                if !Self::is_sentinel_live_reservation(&reservation) {
+                    self.probing_live_reservations.remove(&reservation.id);
+                }
                 if let Some(slot) = self
                     .live_reservations
                     .iter_mut()
@@ -785,6 +793,24 @@ impl Tasks {
                     self.live_reservations.insert(0, *reservation);
                 }
                 cx.emit(TasksEvent::LiveReservationChanged);
+            }
+            Event::LiveReservationProbing { id, probing } => {
+                let changed = if probing {
+                    self.probing_live_reservations.insert(id)
+                } else {
+                    self.probing_live_reservations.remove(&id)
+                };
+                if changed {
+                    cx.emit(TasksEvent::LiveReservationChanged);
+                }
+            }
+            Event::LiveReservationRemoved { id } => {
+                self.probing_live_reservations.remove(&id);
+                let before = self.live_reservations.len();
+                self.live_reservations.retain(|r| r.id != id);
+                if self.live_reservations.len() != before {
+                    cx.emit(TasksEvent::LiveReservationChanged);
+                }
             }
             Event::BrowserHandoffFailed { browser, reason } => {
                 let name = browser.display_name();

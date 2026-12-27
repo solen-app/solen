@@ -926,6 +926,14 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             "liveReservation.changed",
             json!({ "reservation": reservation }),
         ),
+        Event::LiveReservationProbing { id, probing } => plain(
+            None,
+            "liveReservation.probing",
+            json!({ "id": id, "probing": probing }),
+        ),
+        Event::LiveReservationRemoved { id } => {
+            plain(None, "liveReservation.removed", json!({ "id": id }))
+        }
         Event::PostprocessChanged(job) => plain(None, "postprocess.changed", json!({ "job": job })),
         Event::PostprocessPresetsChanged => plain(None, "postprocess.presetsChanged", json!({})),
         Event::BrowserHandoffFailed { browser, reason } => note(

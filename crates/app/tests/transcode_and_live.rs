@@ -1350,7 +1350,105 @@ fn live_reservation_probe_now_advances_waiting_and_recovers_failed_reservation()
     // Recording 状态下再次调用 live_reservation_probe_now 应明确报错
     assert!(handle.live_reservation_probe_now(expired.id).is_err());
     let _ = handle.live_reservation_cancel(expired.id).unwrap();
+
+    // 3. 验证在途探活事件对（probing: true -> false）、无结束时间带历史分段预约超时退出不变量及删除通知
+    online.store(false, Ordering::SeqCst);
+    let db_path = dir.join("solen.db");
+    let open_ended = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "无结束时间恢复超时验证".to_owned(),
+            url: format!("http://{addr}/live.m3u8"),
+            headers: Vec::new(),
+            folder: Some(dir.clone()),
+            start_at: now + 3600,
+            end_at: None,
+            segment_minutes: None,
+            poll_interval_secs: 60,
+            max_wait_minutes: 1,
+            postprocess_preset_id: None,
+        })
+        .unwrap();
+    let _ = handle.live_reservation_probe_now(open_ended.id).unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_true = false;
+        let mut saw_false = false;
+        while !(saw_true && saw_false) {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待 LiveReservationProbing 事件对超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationProbing { id, probing } = ev
+                && id == open_ended.id
+            {
+                if probing {
+                    saw_true = true;
+                } else {
+                    assert!(saw_true, "probing=false 必须在 probing=true 之后发出");
+                    saw_false = true;
+                }
+            }
+        }
+    });
+
     service.close().unwrap();
+    drop(events);
+    drop(handle);
+    drop(service);
+
+    // 模拟一条 end_at IS NULL 但已有历史录制分段（recorded_task_ids 非空）且已超过等待窗口的轮询预约，
+    // 验证调度器不会因其曾录制过分段而陷入永久轮询。
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE live_reservation
+             SET status = 'polling',
+                 start_at = ?2,
+                 recorded_task_ids_json = '[999]'
+             WHERE id = ?1",
+            rusqlite::params![open_ended.id.0, now - 180],
+        )
+        .unwrap();
+    }
+    let (service2, mut events2) = open_service(&db_path);
+    let handle2 = (*service2).clone();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events2.recv())
+                .await
+                .expect("等待无结束时间带历史分段预约超时收尾")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(snap) = ev
+                && snap.id == open_ended.id
+                && snap.status == LiveReservationStatus::Failed
+            {
+                assert!(
+                    snap.last_error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("超过最长等待时间")
+                );
+                break;
+            }
+        }
+    });
+    assert!(handle2.live_reservation_remove(open_ended.id).unwrap());
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events2.recv())
+                .await
+                .expect("等待 LiveReservationRemoved 事件超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationRemoved { id } = ev
+                && id == open_ended.id
+            {
+                break;
+            }
+        }
+    });
+    service2.close().unwrap();
 }
 
 #[cfg(unix)]

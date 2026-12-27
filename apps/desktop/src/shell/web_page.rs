@@ -69,7 +69,15 @@ impl Shell {
             Quit::Staying | Quit::Leaving => single && !tasks.notices().is_empty(),
         };
         let page = page.filter(|_| {
-            !self.in_tray && !covered && self.popover.is_none() && self.confirm_bulk.is_none()
+            !self.in_tray
+                && !covered
+                && self.popover.is_none()
+                && self.more.is_none()
+                && self.play_menu.is_none()
+                && self.media_process_menu.is_none()
+                && self.confirm_bulk.is_none()
+                && !self.places.read(cx).is_cmdk_open()
+                && !self.places.read(cx).has_bulk_modal()
         });
         self.pages
             .update(cx, |pages, cx| pages.put_on_screen(page, cx));

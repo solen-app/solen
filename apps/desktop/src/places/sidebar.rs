@@ -1024,7 +1024,7 @@ impl PlacesState {
     }
 
     /// 列出所有已启用且正常的可浏览契约插件（`contributes_places()`）。
-    fn active_browse_plugins(&self, cx: &Context<Self>) -> Vec<PluginInfo> {
+    pub(super) fn active_browse_plugins(&self, cx: &Context<Self>) -> Vec<PluginInfo> {
         self.tasks
             .read(cx)
             .service()

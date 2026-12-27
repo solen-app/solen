@@ -60,6 +60,81 @@ pub(super) fn reservation_source_label(url: &str) -> String {
     stripped.split('/').next().unwrap_or(stripped).to_owned()
 }
 
+/// 将持久化的直播预约错误描述按当前界面语言本地化（未知诊断原文原样保留）。
+pub(super) fn localize_live_reservation_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed {
+        "超过最长等待时间，直播间仍未开播" => tr!(
+            "超过最长等待时间，直播间仍未开播",
+            "超過最長等待時間，直播間仍未開播",
+            "Maximum wait time exceeded; stream has not started"
+        )
+        .to_owned(),
+        "超过最长等待时间，直播间未恢复开播" => tr!(
+            "超过最长等待时间，直播间未恢复开播",
+            "超過最長等待時間，直播間未恢復開播",
+            "Maximum wait time exceeded; stream did not resume"
+        )
+        .to_owned(),
+        "直播地址无效" => {
+            tr!("直播地址无效", "直播網址無效", "Invalid live stream URL").to_owned()
+        }
+        "目标地址为点播内容而非直播流，已停止预约监测" => tr!(
+            "目标地址为点播内容而非直播流，已停止预约监测",
+            "目標網址為點播內容而非直播串流，已停止預約監測",
+            "Target URL is on-demand media rather than a live stream; monitoring stopped"
+        )
+        .to_owned(),
+        "探活超时，将在下个周期重试" => tr!(
+            "探活超时，将在下个周期重试",
+            "探活逾時，將在下個週期重試",
+            "Stream check timed out; retrying next cycle"
+        )
+        .to_owned(),
+        "分段切换时拉起新录制失败，等待重连" => tr!(
+            "分段切换时拉起新录制失败，等待重连",
+            "分段切換時拉起新錄製失敗，等待重連",
+            "Failed to start next segment; waiting to reconnect"
+        )
+        .to_owned(),
+        "关联录制任务已由用户手动暂停" => tr!(
+            "关联录制任务已由用户手动暂停",
+            "關聯錄製任務已由使用者手動暫停",
+            "Associated recording task was paused manually"
+        )
+        .to_owned(),
+        "录制中断，等待自动重连" => tr!(
+            "录制中断，等待自动重连",
+            "錄製中斷，等待自動重連",
+            "Recording interrupted; waiting to reconnect"
+        )
+        .to_owned(),
+        "直播录制异常中断" => tr!(
+            "直播录制异常中断",
+            "直播錄製異常中斷",
+            "Live recording ended unexpectedly"
+        )
+        .to_owned(),
+        _ => {
+            if let Some(rest) = trimmed.strip_prefix("开播后自动建单失败：") {
+                return tr_format!(
+                    "开播后自动建单失败：{rest}",
+                    "開播後自動建立任務失敗：{rest}",
+                    "Could not create recording task after stream started: {rest}"
+                );
+            }
+            if let Some(rest) = trimmed.strip_prefix("尚未开播或流不可达：") {
+                return tr_format!(
+                    "尚未开播或流不可达：{rest}",
+                    "尚未開播或串流不可達：{rest}",
+                    "Stream offline or unreachable: {rest}"
+                );
+            }
+            trimmed.to_owned()
+        }
+    }
+}
+
 /// 将直播预约绑定的后处理预设 ID 格式化为展示名称。
 pub(super) fn reservation_postprocess_label(
     preset_id: Option<&str>,
@@ -276,12 +351,13 @@ impl Shell {
             );
         }
         if let Some(err) = res.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
+            let localized_err = localize_live_reservation_error(err);
             notes.push(
                 widgets::note(
                     tr_format!(
-                        "最近检测反馈：{err}",
-                        "最近檢測回饋：{err}",
-                        "Last check note: {err}"
+                        "最近检测反馈：{localized_err}",
+                        "最近檢測回饋：{localized_err}",
+                        "Last check note: {localized_err}"
                     ),
                     failed,
                 )
@@ -302,14 +378,18 @@ impl Shell {
             )
             .to_owned()
         } else if failed {
-            res.last_error.clone().unwrap_or_else(|| {
-                tr!(
-                    "直播预约已停止等待",
-                    "直播預約已停止等待",
-                    "Live reservation stopped"
-                )
-                .to_owned()
-            })
+            res.last_error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(localize_live_reservation_error)
+                .unwrap_or_else(|| {
+                    tr!(
+                        "直播预约已停止等待",
+                        "直播預約已停止等待",
+                        "Live reservation stopped"
+                    )
+                    .to_owned()
+                })
         } else if res.last_probe_at.is_some() {
             tr!(
                 "最近一次检测暂未开播，继续后台守候",
@@ -525,5 +605,29 @@ impl Shell {
             .children(sentinel_halo)
             .child(disc)
             .child(below)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_reservation_errors_localize_across_all_three_languages() {
+        crate::i18n::set_default(solen_app::Language::English);
+        assert_eq!(
+            localize_live_reservation_error("超过最长等待时间，直播间仍未开播"),
+            "Maximum wait time exceeded; stream has not started"
+        );
+        assert_eq!(
+            localize_live_reservation_error("尚未开播或流不可达：HTTP 404"),
+            "Stream offline or unreachable: HTTP 404"
+        );
+        crate::i18n::set_default(solen_app::Language::Hant);
+        assert_eq!(
+            localize_live_reservation_error("探活超时，将在下个周期重试"),
+            "探活逾時，將在下個週期重試"
+        );
+        crate::i18n::set_default(solen_app::Language::Hans);
     }
 }

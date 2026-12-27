@@ -201,6 +201,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `transcode.changed` | `{ job }`：独立后台有损转码队列作业进度、编码器选择或终态更新 |
 | `transcode.configChanged` | `{ config }`：后台有损转码引擎策略、自定义 FFmpeg 或并发/磁盘预留配置更新 |
 | `liveReservation.changed` | `{ reservation }`：直播预约状态（等待开播/探活中/录制中/完成/失败/取消）或分段任务列表更新 |
+| `liveReservation.probing` | `{ id, probing }`：直播预约在途开播探测状态切换（`true` 开始探活，`false` 探活结束） |
+| `liveReservation.removed` | `{ id }`：直播预约记录已被移除 |
 | `postprocess.changed` | `{ job }`：独立后台多步媒体后处理流水线作业步骤进度或终态更新 |
 | `postprocess.presetsChanged` | `{}`：统一流水线预设列表或自动触发规则变更，用 `postprocess.presets` 取最新列表 |
 | `browser.extensionCookies` | `id`、`status`（`requested` \| `awaiting-approval` \| `applied` \| `empty` \| `denied`）、`site` 等：任务通过扩展按站点授权获取普通窗口 Cookie 的进展 |

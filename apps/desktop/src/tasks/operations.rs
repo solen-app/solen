@@ -287,12 +287,17 @@ impl Tasks {
         id: solen_app::LiveReservationId,
         cx: &mut Context<Self>,
     ) {
-        self.probing_live_reservations.insert(id);
         match self.service.live_reservation_probe_now(id) {
             Ok(updated) => {
                 if let Some(slot) = self.live_reservations.iter_mut().find(|r| r.id == id) {
                     *slot = updated;
+                } else {
+                    self.live_reservations.insert(0, updated);
                 }
+                if self.service.is_live_reservation_probing(id) {
+                    self.probing_live_reservations.insert(id);
+                }
+                cx.emit(super::TasksEvent::LiveReservationChanged);
             }
             Err(error) => {
                 self.probing_live_reservations.remove(&id);
