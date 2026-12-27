@@ -23,7 +23,7 @@ pub use dropdown::{
     AnchorStore, DropdownAlign, DropdownPlacement, anchor_probe, apply_dropdown_placement,
     compute_dropdown_placement,
 };
-pub use field::{caption, field, input_frame, input_frame_focused, kbd, pastes_over};
+pub use field::{caption, field, input_frame, kbd, pastes_over};
 pub use record::{Line, record};
 pub use stats::{Stat, stats, stats_with_limit};
 pub use steps::{Step, steps};

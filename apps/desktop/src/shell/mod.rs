@@ -31,8 +31,10 @@ pub use self::keys::key_bindings;
 pub(crate) use self::output::destination_space;
 pub use self::quit::Leave;
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,7 +51,7 @@ use solen_instance::Handoff;
 use self::keys::PasteLink;
 pub use self::list::{By, waiting};
 use self::list::{ListEvent, SelectedItem, TaskList};
-use self::paste::{PasteBar, PasteEvent};
+use self::paste::{HomeMode, InlinePostprocessView, PasteBar, PasteEvent};
 use self::popovers::SpeedPopoverState;
 use self::quit::Question;
 use self::skeleton::Layout;
@@ -193,8 +195,8 @@ pub(super) enum Popover {
     StandbyPostprocess,
     /// 进行中/暂停中任务舞台的「下载后处理 ▾」真实浮动下拉菜单
     TaskPostprocess(TaskId),
-    /// 直播预约录制与录完后处理预设配置浮层
-    LiveReservation,
+    /// 新建首页「直播预约」模式下展开的参数真实浮动下拉菜单
+    LiveResDropdown(popovers::LiveResDropdown),
 }
 
 /// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
@@ -220,16 +222,18 @@ pub struct Shell {
     anchors: widgets::AnchorStore,
     /// 打开着的轻量弹出层
     popover: Option<Popover>,
-    /// 直播预约配置浮层内打开的二级浮动下拉菜单
-    live_res_dropdown: Option<popovers::LiveResDropdown>,
     /// 限速弹出层的编辑状态（与 `popover` 联动）
     speed_popover: Option<SpeedPopoverState>,
+    /// 新建首页当前激活的工作模式（`立即下载` / `直播预约`）
+    home_mode: HomeMode,
+    /// 新建首页「直播预约」模式下的守候参数草稿
+    home_live_draft: popovers::HomeLiveDraft,
+    /// 新建首页「立即下载」输入栏内嵌后处理触发器的渲染快照
+    inline_pp: Rc<RefCell<InlinePostprocessView>>,
     /// 新建下载页当前选择的下载后处理绑定（默认按自动规则匹配）
     new_download_postprocess: solen_app::TaskPostprocessBinding,
     /// 已完成任务底栏 `[媒体处理 | ▾]` 展开的快速套用预设浮层
     media_process_menu: Option<TaskId>,
-    /// 直播预约浮层表单输入状态（含录完自动执行的后处理预设）
-    live_res_form: Option<popovers::LiveReservationForm>,
     /// 批量暂停或移除前确认
     confirm_bulk: Option<multi::PendingBulk>,
     outputs: HashMap<TaskId, output::Draft>,
@@ -347,18 +351,36 @@ impl Shell {
         });
         let pages = cx.new(|cx| Pages::new(pages, &tasks, window, cx));
         let paged = cx.observe(&pages, |_, _, cx| cx.notify());
-        let paste = cx.new(|cx| PasteBar::new(tasks.clone(), window, cx));
+        let anchors = widgets::AnchorStore::new();
+        let inline_pp = Rc::new(RefCell::new(InlinePostprocessView::default()));
+        let paste = cx.new(|cx| {
+            PasteBar::new(
+                tasks.clone(),
+                anchors.clone(),
+                Rc::clone(&inline_pp),
+                window,
+                cx,
+            )
+        });
         paste.update(cx, |paste, cx| paste.focus(window, cx));
         let typed = cx.subscribe_in(
             &paste,
             window,
             |this: &mut Self, _, event: &PasteEvent, window, cx| match event {
-                PasteEvent::Submit(text) => this.submit(text.clone(), window, cx),
+                PasteEvent::Submit(text) => {
+                    if this.home_mode == HomeMode::LiveReservation {
+                        this.submit_home_live_reservation(text.clone(), window, cx);
+                    } else {
+                        this.submit(text.clone(), window, cx);
+                    }
+                }
                 PasteEvent::SubmitPaths(paths) => this.submit_paths(paths.clone(), window, cx),
+                PasteEvent::TogglePostprocess => {
+                    this.toggle_popover(Popover::StandbyPostprocess, cx);
+                }
                 PasteEvent::Cleared => this.sync_clipboard_baseline_if_enabled(cx),
             },
         );
-        let anchors = widgets::AnchorStore::new();
         let list = cx.new(|cx| TaskList::new(tasks.clone(), anchors.clone(), cx));
         let search_input = cx.new(|cx| {
             crate::i18n::input(window, cx, || tr!("搜索任务", "搜尋任務", "Search tasks"))
@@ -499,16 +521,18 @@ impl Shell {
                     }
                 }
                 TasksEvent::PostprocessPresetsChanged => {
+                    let presets = this.tasks.read(cx).pipeline_presets();
                     if let solen_app::TaskPostprocessBinding::Preset { preset_id } =
                         &this.new_download_postprocess
-                        && !this
-                            .tasks
-                            .read(cx)
-                            .pipeline_presets()
-                            .iter()
-                            .any(|p| p.id == *preset_id)
+                        && !presets.iter().any(|p| p.id == *preset_id)
                     {
                         this.new_download_postprocess = solen_app::TaskPostprocessBinding::Auto;
+                    }
+                    if let Some(pid) = this.home_live_draft.postprocess_preset_id.as_deref()
+                        && pid != "none"
+                        && !presets.iter().any(|p| p.id == pid)
+                    {
+                        this.home_live_draft.postprocess_preset_id = None;
                     }
                     cx.notify();
                 }
@@ -562,11 +586,12 @@ impl Shell {
             section: WorkspaceSection::Download,
             anchors,
             popover: None,
-            live_res_dropdown: None,
             speed_popover: None,
+            home_mode: HomeMode::Download,
+            home_live_draft: popovers::HomeLiveDraft::default(),
+            inline_pp,
             new_download_postprocess: solen_app::TaskPostprocessBinding::Auto,
             media_process_menu: None,
-            live_res_form: None,
             confirm_bulk: None,
             outputs: HashMap::new(),
             focus_output: None,
@@ -1135,11 +1160,11 @@ impl Shell {
             });
         }
         self.popover = None;
-        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
         self.media_process_menu = None;
+        self.set_home_mode(HomeMode::Download, false, window, cx);
         self.list.update(cx, |list, cx| list.clear_selection(cx));
         self.viewing = single_column(window);
         if focus_input {
@@ -1277,7 +1302,15 @@ impl Shell {
             }
             return;
         }
+        let keep_live_mode = self.overlay.is_none()
+            && self.section == WorkspaceSection::Download
+            && !self.list.read(cx).is_multi()
+            && self.list.read(cx).selected_item().is_none()
+            && self.home_mode == HomeMode::LiveReservation;
         self.show_home_stage(false, window, cx);
+        if keep_live_mode {
+            self.set_home_mode(HomeMode::LiveReservation, false, window, cx);
+        }
         match text.filter(|text| !text.trim().is_empty()) {
             Some(text) => {
                 self.paste.update(cx, |bar, cx| bar.fill(&text, window, cx));
@@ -1776,14 +1809,16 @@ impl Shell {
                 Popover::TaskSpeed(_)
                     | Popover::TaskPostprocess(_)
                     | Popover::StandbyPostprocess
+                    | Popover::LiveResDropdown(_)
                     | Popover::MultiSpeed
                     | Popover::MultiMore
             )
-        ) || (item.is_some() && self.popover == Some(Popover::LiveReservation))
-        {
+        ) {
             self.popover = None;
-            self.live_res_dropdown = None;
             self.speed_popover = None;
+        }
+        if item.is_some() && self.home_mode != HomeMode::Download {
+            self.set_home_mode(HomeMode::Download, false, window, cx);
         }
         self.editing_headers = None;
         self.diagnosis = None;
@@ -2009,19 +2044,11 @@ impl Shell {
             .speed_popover
             .as_ref()
             .is_some_and(|s| s.input.read(cx).focus_handle(cx).is_focused(window));
-        let live_res_input_focused = self.popover == Some(Popover::LiveReservation)
-            && self.live_res_form.as_ref().is_some_and(|f| {
-                f.url_input.read(cx).focus_handle(cx).is_focused(window)
-                    || f.title_input.read(cx).focus_handle(cx).is_focused(window)
-                    || f.delay_mins_input
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window)
-                    || f.duration_mins_input
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window)
-            });
+        let home_live_active = self.overlay.is_none()
+            && self.section == WorkspaceSection::Download
+            && !self.list.read(cx).is_multi()
+            && self.list.read(cx).selected_item().is_none()
+            && self.home_mode == HomeMode::LiveReservation;
 
         if self
             .outputs
@@ -2039,7 +2066,6 @@ impl Shell {
             || batch_input_active
             || overlay_input_active
             || speed_input_focused
-            || live_res_input_focused
             || self
                 .search_input
                 .read(cx)
@@ -2064,6 +2090,7 @@ impl Shell {
         if self.question.is_some()
             || self.overlay.is_some()
             || self.popover.is_some()
+            || home_live_active
             || self.confirm_bulk.is_some()
             || self.list.read(cx).is_multi()
             || self.web_page(cx).is_some()
@@ -2150,7 +2177,6 @@ impl Shell {
             return;
         }
         self.popover = None;
-        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
@@ -2302,7 +2328,6 @@ impl Shell {
             return;
         }
         self.popover = None;
-        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
@@ -2362,7 +2387,6 @@ impl Shell {
             return;
         }
         self.popover = None;
-        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
@@ -2555,7 +2579,6 @@ impl Shell {
         }
         self.close_overlay(window, cx);
         self.popover = None;
-        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
@@ -2598,7 +2621,6 @@ impl Shell {
         }
         self.close_overlay(window, cx);
         self.popover = None;
-        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
@@ -2741,11 +2763,13 @@ impl Shell {
         if let Some(pop_raw) = action.popover.as_deref() {
             if matches!(
                 pop_raw,
-                "standby-postprocess"
+                "home-download"
+                    | "standby-postprocess"
                     | "live-reservation"
                     | "live-poll-interval"
                     | "live-segment"
                     | "live-postprocess"
+                    | "live-window"
             ) {
                 let on_home_stage = self.overlay.is_none()
                     && self.section == WorkspaceSection::Download
@@ -2762,36 +2786,43 @@ impl Shell {
                     self.play_menu = None;
                     self.media_process_menu = None;
                 }
+                "home-download" => {
+                    self.set_home_mode(HomeMode::Download, false, window, cx);
+                    self.close_popover(cx);
+                }
                 "standby-postprocess" => {
+                    self.set_home_mode(HomeMode::Download, false, window, cx);
                     self.more = None;
                     self.play_menu = None;
                     self.media_process_menu = None;
-                    self.live_res_dropdown = None;
                     self.popover = Some(Popover::StandbyPostprocess);
                 }
                 "live-reservation" => {
-                    if self.popover != Some(Popover::LiveReservation) {
-                        self.toggle_live_reservation_popover(window, cx);
-                    }
-                    self.live_res_dropdown = None;
+                    self.set_home_mode(HomeMode::LiveReservation, false, window, cx);
+                    self.close_popover(cx);
                 }
                 "live-poll-interval" => {
-                    if self.popover != Some(Popover::LiveReservation) {
-                        self.toggle_live_reservation_popover(window, cx);
-                    }
-                    self.live_res_dropdown = Some(popovers::LiveResDropdown::PollInterval);
+                    self.set_home_mode(HomeMode::LiveReservation, false, window, cx);
+                    self.popover = Some(Popover::LiveResDropdown(
+                        popovers::LiveResDropdown::PollInterval,
+                    ));
                 }
                 "live-segment" => {
-                    if self.popover != Some(Popover::LiveReservation) {
-                        self.toggle_live_reservation_popover(window, cx);
-                    }
-                    self.live_res_dropdown = Some(popovers::LiveResDropdown::Segment);
+                    self.set_home_mode(HomeMode::LiveReservation, false, window, cx);
+                    self.popover =
+                        Some(Popover::LiveResDropdown(popovers::LiveResDropdown::Segment));
                 }
                 "live-postprocess" => {
-                    if self.popover != Some(Popover::LiveReservation) {
-                        self.toggle_live_reservation_popover(window, cx);
-                    }
-                    self.live_res_dropdown = Some(popovers::LiveResDropdown::Postprocess);
+                    self.set_home_mode(HomeMode::LiveReservation, false, window, cx);
+                    self.popover = Some(Popover::LiveResDropdown(
+                        popovers::LiveResDropdown::Postprocess,
+                    ));
+                }
+                "live-window" => {
+                    self.set_home_mode(HomeMode::LiveReservation, false, window, cx);
+                    self.popover = Some(Popover::LiveResDropdown(
+                        popovers::LiveResDropdown::WatchWindow,
+                    ));
                 }
                 "done-media-process" => {
                     if let Some(id) = self.selected(cx) {
@@ -2924,10 +2955,17 @@ impl Render for Shell {
                             !matches!(r.task.status, Status::Done | Status::DiscardUnfinished)
                         })
                 }
-                Some(Popover::StandbyPostprocess | Popover::LiveReservation) => {
+                Some(Popover::StandbyPostprocess) => {
                     self.section != WorkspaceSection::Download
                         || self.overlay.is_some()
                         || has_selection
+                        || self.home_mode != HomeMode::Download
+                }
+                Some(Popover::LiveResDropdown(_)) => {
+                    self.section != WorkspaceSection::Download
+                        || self.overlay.is_some()
+                        || has_selection
+                        || self.home_mode != HomeMode::LiveReservation
                 }
                 Some(Popover::MultiSpeed | Popover::MultiMore) => !is_multi,
                 Some(
@@ -2940,7 +2978,6 @@ impl Render for Shell {
             };
             if stale_popover {
                 self.popover = None;
-                self.live_res_dropdown = None;
                 self.speed_popover = None;
             }
             if let Some(tid) = self.media_process_menu

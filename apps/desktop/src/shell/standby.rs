@@ -1,9 +1,11 @@
-//! 首页与新建舞台：无任务时全窗居中；有任务时可在右侧舞台或单栏新建页随时回到这里，
-//! 包含粘贴栏、剪贴板提示、已装插件快捷浏览入口，以及底部四大环境状态。
+//! 首页与新建舞台：无任务时全窗居中；有任务时可在右侧舞台或单栏新建页随时回到这里。
+//! 采用垂直中轴「同框双模切换器」（`立即下载` / `● 直播预约`）+ 一体化单行输入栏：
+//! - 「立即下载」模式下输入栏内嵌后处理预设与种子文件入口，栏下方保持纯净留白；
+//! - 「直播预约」模式下日蚀光冕切换为直播守候态，复用同一输入栏并在下方居中浮现四项紧凑守候参数胶囊。
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 use hs_m3u8_core::Proxy;
@@ -11,22 +13,24 @@ use solen_scene::Mode;
 
 use super::Shell;
 use super::column::clipboard_hint;
+use super::paste::{HomeMode, InlinePostprocessView};
+use super::popovers::LiveResDropdown;
 use super::skeleton::{BACK_TOP, Layout};
 use crate::settings::Section;
 use crate::stage::{self, Big, Readout};
-use crate::widgets::{Button, Kind, Size};
+use crate::widgets::{self, Button, Kind, Size};
 use crate::{format, theme};
 
-/// 以 900 点高的窗口为准：圆盘的半径、圆心离顶、圆盘到粘贴栏的间距。窗口矮时按高度缩，半径不小于 [`MIN_RADIUS`]。
+/// 以 900 点高的窗口为准：圆盘的半径、圆心离顶、圆盘到双模胶囊栈的间距。窗口矮时按高度缩，半径不小于 [`MIN_RADIUS`]。
 const BASE_HEIGHT: f32 = 900.;
 const RADIUS: f32 = 168.;
 const MIN_RADIUS: f32 = 110.;
 const CENTER_TOP: f32 = 348.;
-const BAR_GAP: f32 = 104.;
-/// 粘贴栏的宽；窗口窄时两边各留 [`SIDE`]。
-const BAR_WIDTH: f32 = 640.;
+const DISC_GAP: f32 = 58.;
+/// 一体化单行输入栏的标准最大宽；窗口窄时两边各留 [`SIDE`]。
+const BAR_WIDTH: f32 = 656.;
 const SIDE: f32 = 20.;
-/// 底部那一行离窗口底边多远。
+/// 底部环境状态行离窗口底边多远。
 const FOOT_BOTTOM: f32 = 20.;
 
 impl Shell {
@@ -62,10 +66,33 @@ impl Shell {
         };
         let area_width = (area_right - area_left).max(240.);
         let bar_width = BAR_WIDTH.min(area_width);
-        let bar_left = area_left + (area_width - bar_width) / 2.;
+        let max_left = (area_right - bar_width).max(area_left);
+        let bar_left = (center.0 - bar_width / 2.).clamp(area_left, max_left);
+
+        let is_live = self.home_mode == HomeMode::LiveReservation;
         let tasks = self.tasks.read(cx);
         let has_items = tasks.has_workspace_items();
         let show_single_back = stage_layout.is_none() && has_items;
+
+        // 同步本帧「立即下载」输入栏内嵌后处理芯片的只读展示状态
+        {
+            let pp_open = self.popover == Some(super::Popover::StandbyPostprocess);
+            let pp_label = super::popovers::inline_binding_short_label(
+                &self.new_download_postprocess,
+                tasks.pipeline_presets(),
+            );
+            let pp_explicit = matches!(
+                self.new_download_postprocess,
+                solen_app::TaskPostprocessBinding::Preset { .. }
+                    | solen_app::TaskPostprocessBinding::Steps { .. }
+            );
+            *self.inline_pp.borrow_mut() = InlinePostprocessView {
+                label: pp_label.into(),
+                explicit: pp_explicit,
+                open: pp_open,
+                show_prefix: bar_width >= 560.,
+            };
+        }
 
         let network = match self.configured.as_ref().map(|settings| &settings.proxy) {
             Ok(Proxy::System) => tr!("网络跟随系统", "網路跟隨系統", "System proxy").to_owned(),
@@ -84,12 +111,31 @@ impl Shell {
             Some(Err(reason)) => reason.clone(),
             None => tr!("PikPak 未登录", "PikPak 未登入", "PikPak signed out").to_owned(),
         };
-        let disc = stage::disc(
-            point(px(center.0), px(center.1)),
-            radius,
-            Mode::Standby,
-            stage::readout(
-                &Readout {
+
+        let (disc_mode, disc_readout) = if is_live {
+            (
+                Mode::Recording {
+                    hour: 0.36,
+                    rate: 250_000.0,
+                },
+                Readout {
+                    state: tr!("预约守候", "預約守候", "Live watch").into(),
+                    tone: theme::live(),
+                    big: Big::Phrase(
+                        tr!("粘贴直播间地址", "貼上直播間網址", "Paste stream URL").to_owned(),
+                    ),
+                    line: tr!(
+                        "开播前静默检测，开播后自动录制",
+                        "開播前靜默檢測，開播後自動錄製",
+                        "Checks silently until live, then auto-records"
+                    )
+                    .to_owned(),
+                },
+            )
+        } else {
+            (
+                Mode::Standby,
+                Readout {
                     state: tr!("就绪", "就緒", "Ready").into(),
                     tone: theme::accent(),
                     big: Big::Phrase(
@@ -102,8 +148,13 @@ impl Shell {
                     )
                     .to_owned(),
                 },
-                radius,
-            ),
+            )
+        };
+        let disc = stage::disc(
+            point(px(center.0), px(center.1)),
+            radius,
+            disc_mode,
+            stage::readout(&disc_readout, radius),
             cx,
         );
 
@@ -146,134 +197,256 @@ impl Shell {
             })
             .collect();
 
-        let pp_open = self.popover == Some(super::Popover::StandbyPostprocess);
-        let pp_label = super::popovers::binding_short_label(
-            &self.new_download_postprocess,
-            tasks.pipeline_presets(),
-        );
-        let pp_explicit = matches!(
-            self.new_download_postprocess,
-            solen_app::TaskPostprocessBinding::Preset { .. }
-                | solen_app::TaskPostprocessBinding::Steps { .. }
-        );
-        let live_open = self.popover == Some(super::Popover::LiveReservation);
-        let active_live_count = tasks.active_live_reservation_count();
-
-        let postprocess_row = div()
+        // 垂直中轴双模切换胶囊：[ 立即下载 | ● 直播预约 ]
+        let mode_capsule = div()
+            .id("home-mode-capsule")
+            .p(px(3.))
+            .rounded_full()
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::alpha(theme::moon(), 0.88))
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(8.))
+            .gap(px(2.))
             .child(
                 div()
-                    .id("standby-postprocess-trigger")
-                    .relative()
-                    .h(px(30.))
-                    .px(px(11.))
-                    .rounded(px(9.))
+                    .id("home-mode-download")
+                    .h(px(28.))
+                    .px(px(15.))
+                    .rounded_full()
                     .border_1()
-                    .border_color(if pp_open || pp_explicit {
-                        theme::alpha(theme::accent(), 0.52)
+                    .border_color(if !is_live {
+                        theme::alpha(theme::ink(), 0.16)
                     } else {
-                        theme::rule()
+                        gpui_kit::transparent_black()
                     })
-                    .bg(if pp_open || pp_explicit {
-                        theme::alpha(theme::accent(), 0.12)
+                    .bg(if !is_live {
+                        theme::alpha(theme::ink(), 0.10)
                     } else {
-                        theme::wash()
+                        gpui_kit::transparent_black()
                     })
-                    .hover(|s| s.bg(theme::hover()))
+                    .hover(|s| s.text_color(theme::ink()))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_popover(super::Popover::StandbyPostprocess, cx);
-                    }))
-                    .child(div().text_color(theme::ink_3()).child(tr!(
-                        "下载后处理：",
-                        "下載後處理：",
-                        "Post-process:"
-                    )))
-                    .child(
-                        div()
-                            .text_color(if pp_explicit {
-                                theme::accent()
-                            } else {
-                                theme::ink()
-                            })
-                            .child(pp_label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(theme::ink_3())
-                            .child(if pp_open { "▴" } else { "▾" }),
-                    )
-                    .child(crate::widgets::anchor_probe(
-                        &self.anchors,
-                        "standby-postprocess",
-                    )),
-            )
-            .child(
-                div()
-                    .id("standby-live-reservation-btn")
-                    .h(px(30.))
-                    .px(px(11.))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(if live_open || active_live_count > 0 {
-                        theme::alpha(theme::live(), 0.5)
+                    .text_size(px(12.5))
+                    .font_weight(if !is_live {
+                        FontWeight::SEMIBOLD
                     } else {
-                        theme::rule()
+                        FontWeight::MEDIUM
                     })
-                    .bg(if live_open {
-                        theme::alpha(theme::live(), 0.14)
-                    } else {
-                        theme::wash()
-                    })
-                    .hover(|s| s.bg(theme::hover()))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.))
-                    .text_color(if active_live_count > 0 {
+                    .text_color(if !is_live {
                         theme::ink()
                     } else {
                         theme::ink_2()
                     })
                     .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_live_reservation_popover(window, cx);
+                        this.set_home_mode(HomeMode::Download, true, window, cx);
                     }))
-                    .when(active_live_count > 0, |btn| {
-                        btn.child(crate::widgets::dot(theme::live(), 6.))
-                    })
-                    .child(if active_live_count > 0 {
-                        tr_format!(
-                            "直播预约 ({active_live_count})",
-                            "直播預約 ({active_live_count})",
-                            "Live schedule ({active_live_count})"
-                        )
+                    .on_key_down(cx.listener(|this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.set_home_mode(HomeMode::Download, true, window, cx);
+                        }
+                    }))
+                    .child(tr!("立即下载", "立即下載", "Download now")),
+            )
+            .child(
+                div()
+                    .id("standby-live-reservation-btn")
+                    .h(px(28.))
+                    .px(px(15.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if is_live {
+                        theme::alpha(theme::live(), 0.48)
                     } else {
-                        tr!("直播预约", "直播預約", "Live schedule").to_owned()
-                    }),
+                        gpui_kit::transparent_black()
+                    })
+                    .bg(if is_live {
+                        theme::alpha(theme::live(), 0.18)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.text_color(theme::ink()))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .text_size(px(12.5))
+                    .font_weight(if is_live {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_live {
+                        theme::ink()
+                    } else {
+                        theme::ink_2()
+                    })
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_home_mode(HomeMode::LiveReservation, true, window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.set_home_mode(HomeMode::LiveReservation, true, window, cx);
+                        }
+                    }))
+                    .child(widgets::dot(theme::live(), 6.))
+                    .child(tr!("直播预约", "直播預約", "Live schedule")),
             );
+
+        // 仅在「直播预约」模式下浮现的居中紧凑守候参数条
+        let live_params_row = is_live.then(|| {
+            let draft = &self.home_live_draft;
+            let poll_val = tr_format!(
+                "每 {} 秒",
+                "每 {} 秒",
+                "Every {}s",
+                draft.poll_interval_secs
+            );
+            let seg_val = match draft.segment_minutes {
+                Some(mins) => tr_format!("每 {mins} 分钟", "每 {mins} 分鐘", "Every {mins}m"),
+                None => tr!("不分段", "不分段", "Continuous").to_owned(),
+            };
+            let pp_val = super::live_stage::reservation_postprocess_label(
+                draft.postprocess_preset_id.as_deref(),
+                tasks.pipeline_presets(),
+            );
+            let win_val = draft.watch_window.short_label().to_owned();
+
+            let make_pill = |id: &'static str,
+                             anchor_key: &'static str,
+                             prefix: &'static str,
+                             val: String,
+                             target: LiveResDropdown| {
+                let is_open = self.popover == Some(super::Popover::LiveResDropdown(target));
+                div()
+                    .id(id)
+                    .relative()
+                    .h(px(32.))
+                    .px(px(12.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if is_open {
+                        theme::alpha(theme::live(), 0.65)
+                    } else {
+                        theme::alpha(theme::live(), 0.30)
+                    })
+                    .bg(if is_open {
+                        theme::alpha(theme::live(), 0.16)
+                    } else {
+                        theme::alpha(theme::moon(), 0.86)
+                    })
+                    .hover(|s| {
+                        s.border_color(theme::alpha(theme::live(), 0.55))
+                            .bg(theme::alpha(theme::live(), 0.10))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.5))
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_popover(super::Popover::LiveResDropdown(target), cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event, _, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.toggle_popover(super::Popover::LiveResDropdown(target), cx);
+                        }
+                    }))
+                    .child(div().text_color(theme::ink_2()).child(prefix))
+                    .child(
+                        div()
+                            .max_w(px(140.))
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::ink())
+                            .child(val),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(if is_open {
+                                theme::live()
+                            } else {
+                                theme::ink_3()
+                            })
+                            .child(if is_open { "▴" } else { "▾" }),
+                    )
+                    .child(widgets::anchor_probe(&self.anchors, anchor_key))
+            };
+
+            div()
+                .id("home-live-params-row")
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(make_pill(
+                    "live-res-poll-trigger",
+                    "live-res-poll-trigger",
+                    tr!("检测", "檢測", "Check"),
+                    poll_val,
+                    LiveResDropdown::PollInterval,
+                ))
+                .child(make_pill(
+                    "live-res-seg-trigger",
+                    "live-res-seg-trigger",
+                    tr!("分段", "分段", "Split"),
+                    seg_val,
+                    LiveResDropdown::Segment,
+                ))
+                .child(make_pill(
+                    "live-res-pp-trigger",
+                    "live-res-pp-trigger",
+                    tr!("录完处理", "錄完處理", "Post"),
+                    pp_val,
+                    LiveResDropdown::Postprocess,
+                ))
+                .child(make_pill(
+                    "live-res-win-trigger",
+                    "live-res-win-trigger",
+                    tr!("时段", "時段", "Window"),
+                    win_val,
+                    LiveResDropdown::WatchWindow,
+                ))
+        });
 
         let below = div()
             .absolute()
             .left(px(bar_left))
-            .top(px(center.1 + radius + (BAR_GAP * scale).max(28.)))
+            .top(px(center.1
+                + radius
+                + (DISC_GAP * scale).clamp(24., DISC_GAP)))
             .w(px(bar_width))
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .items_center()
+            .gap(px(13.))
+            .child(mode_capsule)
             .child(self.paste.clone())
-            .child(postprocess_row)
-            .children(self.clipboard.as_ref().map(|clip| clipboard_hint(clip, cx)))
-            .when(!browse_shortcuts.is_empty(), |col| {
+            .children(live_params_row)
+            .children(
+                self.clipboard
+                    .as_ref()
+                    .filter(|_| !is_live)
+                    .map(|clip| div().w_full().child(clipboard_hint(clip, cx))),
+            )
+            .when(!is_live && !browse_shortcuts.is_empty(), |col| {
                 col.child(
                     div()
                         .flex()

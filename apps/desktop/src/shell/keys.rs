@@ -242,7 +242,6 @@ impl Shell {
             return;
         }
         self.popover = None;
-        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
@@ -292,7 +291,6 @@ impl Shell {
             let sec = self.section;
             self.places
                 .update(cx, |places, cx| places.dismiss_top_layer(sec, window, cx));
-        } else if self.live_res_dropdown.take().is_some() {
         } else if self.popover.take().is_some()
             || self.more.take().is_some()
             || self.play_menu.take().is_some()
@@ -324,6 +322,10 @@ impl Shell {
             self.viewing = false;
         } else if !self.list.read(cx).search().is_empty() {
             self.clear_search(window, cx);
+        } else if self.home_mode == super::paste::HomeMode::LiveReservation
+            && self.list.read(cx).selected_item().is_none()
+        {
+            self.set_home_mode(super::paste::HomeMode::Download, false, window, cx);
         } else if !super::single_column(window) && self.list.read(cx).selected_item().is_some() {
             self.show_home_stage(false, window, cx);
         } else {

@@ -1398,14 +1398,6 @@ impl Tasks {
         !self.rows.is_empty() || !self.batches.is_empty() || self.has_visible_live_reservations()
     }
 
-    /// 当前活跃直播预约数量（含等待定时、轮询探活与正在录制）。
-    pub fn active_live_reservation_count(&self) -> usize {
-        self.live_reservations
-            .iter()
-            .filter(|r| r.status.is_active())
-            .count()
-    }
-
     /// 正在排队或运行中的后台多步流水线作业数量。
     pub fn active_postprocess_count(&self) -> usize {
         self.pipeline_jobs
