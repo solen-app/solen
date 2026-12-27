@@ -69,7 +69,7 @@ pub struct WindowNavigateAction {
     pub live_reservation_id: Option<solen_app::LiveReservationId>,
     /// 是否回到新建下载首页（清除左栏当前选中任务/批次/直播预约）
     pub home: Option<bool>,
-    /// 打开或关闭指定的弹层/浮动下拉菜单（如 `"none"`、`"standby-postprocess"`、`"live-reservation"`、`"live-poll-interval"`、`"live-segment"`、`"live-postprocess"`、`"done-media-process"`）
+    /// 打开或关闭指定的首页模式或浮动下拉菜单（如 `"none"`、`"home-download"`、`"standby-postprocess"`、`"live-reservation"`、`"live-poll-interval"`、`"live-segment"`、`"live-postprocess"`、`"live-window"`、`"done-media-process"`）
     pub popover: Option<String>,
     /// 在当前选轨舞台或 `⌘K` 选轨浮层中展开或收起时间段裁切控件
     pub clip_open: Option<bool>,

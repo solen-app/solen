@@ -62,73 +62,75 @@ pub(super) fn reservation_source_label(url: &str) -> String {
 
 /// 将持久化的直播预约错误描述按当前界面语言本地化（未知诊断原文原样保留）。
 pub(super) fn localize_live_reservation_error(raw: &str) -> String {
+    localize_live_reservation_error_for(raw, crate::i18n::current())
+}
+
+fn localize_live_reservation_error_for(raw: &str, lang: solen_app::Language) -> String {
+    use solen_app::Language;
+    let pick = |hans: &'static str, hant: &'static str, en: &'static str| match lang {
+        Language::Hans => hans.to_owned(),
+        Language::Hant => hant.to_owned(),
+        Language::English => en.to_owned(),
+    };
     let trimmed = raw.trim();
     match trimmed {
-        "超过最长等待时间，直播间仍未开播" => tr!(
+        "超过最长等待时间，直播间仍未开播" => pick(
             "超过最长等待时间，直播间仍未开播",
             "超過最長等待時間，直播間仍未開播",
-            "Maximum wait time exceeded; stream has not started"
-        )
-        .to_owned(),
-        "超过最长等待时间，直播间未恢复开播" => tr!(
+            "Maximum wait time exceeded; stream has not started",
+        ),
+        "超过最长等待时间，直播间未恢复开播" => pick(
             "超过最长等待时间，直播间未恢复开播",
             "超過最長等待時間，直播間未恢復開播",
-            "Maximum wait time exceeded; stream did not resume"
-        )
-        .to_owned(),
-        "直播地址无效" => {
-            tr!("直播地址无效", "直播網址無效", "Invalid live stream URL").to_owned()
-        }
-        "目标地址为点播内容而非直播流，已停止预约监测" => tr!(
+            "Maximum wait time exceeded; stream did not resume",
+        ),
+        "直播地址无效" => pick("直播地址无效", "直播網址無效", "Invalid live stream URL"),
+        "目标地址为点播内容而非直播流，已停止预约监测" => pick(
             "目标地址为点播内容而非直播流，已停止预约监测",
             "目標網址為點播內容而非直播串流，已停止預約監測",
-            "Target URL is on-demand media rather than a live stream; monitoring stopped"
-        )
-        .to_owned(),
-        "探活超时，将在下个周期重试" => tr!(
+            "Target URL is on-demand media rather than a live stream; monitoring stopped",
+        ),
+        "探活超时，将在下个周期重试" => pick(
             "探活超时，将在下个周期重试",
             "探活逾時，將在下個週期重試",
-            "Stream check timed out; retrying next cycle"
-        )
-        .to_owned(),
-        "分段切换时拉起新录制失败，等待重连" => tr!(
+            "Stream check timed out; retrying next cycle",
+        ),
+        "分段切换时拉起新录制失败，等待重连" => pick(
             "分段切换时拉起新录制失败，等待重连",
             "分段切換時拉起新錄製失敗，等待重連",
-            "Failed to start next segment; waiting to reconnect"
-        )
-        .to_owned(),
-        "关联录制任务已由用户手动暂停" => tr!(
+            "Failed to start next segment; waiting to reconnect",
+        ),
+        "关联录制任务已由用户手动暂停" => pick(
             "关联录制任务已由用户手动暂停",
             "關聯錄製任務已由使用者手動暫停",
-            "Associated recording task was paused manually"
-        )
-        .to_owned(),
-        "录制中断，等待自动重连" => tr!(
+            "Associated recording task was paused manually",
+        ),
+        "录制中断，等待自动重连" => pick(
             "录制中断，等待自动重连",
             "錄製中斷，等待自動重連",
-            "Recording interrupted; waiting to reconnect"
-        )
-        .to_owned(),
-        "直播录制异常中断" => tr!(
+            "Recording interrupted; waiting to reconnect",
+        ),
+        "直播录制异常中断" => pick(
             "直播录制异常中断",
             "直播錄製異常中斷",
-            "Live recording ended unexpectedly"
-        )
-        .to_owned(),
+            "Live recording ended unexpectedly",
+        ),
         _ => {
             if let Some(rest) = trimmed.strip_prefix("开播后自动建单失败：") {
-                return tr_format!(
-                    "开播后自动建单失败：{rest}",
-                    "開播後自動建立任務失敗：{rest}",
-                    "Could not create recording task after stream started: {rest}"
-                );
+                return match lang {
+                    Language::Hans => format!("开播后自动建单失败：{rest}"),
+                    Language::Hant => format!("開播後自動建立任務失敗：{rest}"),
+                    Language::English => {
+                        format!("Could not create recording task after stream started: {rest}")
+                    }
+                };
             }
             if let Some(rest) = trimmed.strip_prefix("尚未开播或流不可达：") {
-                return tr_format!(
-                    "尚未开播或流不可达：{rest}",
-                    "尚未開播或串流不可達：{rest}",
-                    "Stream offline or unreachable: {rest}"
-                );
+                return match lang {
+                    Language::Hans => format!("尚未开播或流不可达：{rest}"),
+                    Language::Hant => format!("尚未開播或串流不可達：{rest}"),
+                    Language::English => format!("Stream offline or unreachable: {rest}"),
+                };
             }
             trimmed.to_owned()
         }
@@ -614,20 +616,30 @@ mod tests {
 
     #[test]
     fn live_reservation_errors_localize_across_all_three_languages() {
-        crate::i18n::set_default(solen_app::Language::English);
         assert_eq!(
-            localize_live_reservation_error("超过最长等待时间，直播间仍未开播"),
+            localize_live_reservation_error_for(
+                "超过最长等待时间，直播间仍未开播",
+                solen_app::Language::English,
+            ),
             "Maximum wait time exceeded; stream has not started"
         );
         assert_eq!(
-            localize_live_reservation_error("尚未开播或流不可达：HTTP 404"),
+            localize_live_reservation_error_for(
+                "尚未开播或流不可达：HTTP 404",
+                solen_app::Language::English,
+            ),
             "Stream offline or unreachable: HTTP 404"
         );
-        crate::i18n::set_default(solen_app::Language::Hant);
         assert_eq!(
-            localize_live_reservation_error("探活超时，将在下个周期重试"),
+            localize_live_reservation_error_for(
+                "探活超时，将在下个周期重试",
+                solen_app::Language::Hant,
+            ),
             "探活逾時，將在下個週期重試"
         );
-        crate::i18n::set_default(solen_app::Language::Hans);
+        assert_eq!(
+            localize_live_reservation_error_for("直播地址无效", solen_app::Language::Hans,),
+            "直播地址无效"
+        );
     }
 }
