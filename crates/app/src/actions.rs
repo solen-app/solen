@@ -224,11 +224,44 @@ fn unresumable(task: &Task) -> bool {
     }
 }
 
-/// 高风险可执行程序、安装器与脚本扩展名（小写、不含点）：打开操作退居次按钮，主按钮保持在文件管理器中显示。
+/// 高风险可执行程序、安装器、磁盘映像与脚本扩展名（小写、不含点）：打开操作退居次按钮，主按钮保持在文件管理器中显示。
 const EXECUTABLE_EXTS: &[&str] = &[
-    "exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "vbs", "vbe", "js", "jse", "wsf",
-    "wsh", "ps1", "psm1", "reg", "hta", "cpl", "jar", "sh", "command", "run", "appimage", "bin",
-    "apk", "pkg", "deb", "rpm", "flatpak",
+    "exe",
+    "msi",
+    "msp",
+    "bat",
+    "cmd",
+    "com",
+    "scr",
+    "pif",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "ps1",
+    "psm1",
+    "reg",
+    "hta",
+    "cpl",
+    "jar",
+    "sh",
+    "command",
+    "run",
+    "appimage",
+    "bin",
+    "apk",
+    "pkg",
+    "deb",
+    "rpm",
+    "flatpak",
+    "dmg",
+    "iso",
+    "img",
+    "sparseimage",
+    "vhd",
+    "vhdx",
 ];
 
 /// 判断文件路径是否属于高风险可执行文件、安装器或脚本（不区分大小写）。
@@ -1037,20 +1070,14 @@ mod tests {
             [Play, Reveal, Forget, DeleteFiles]
         );
         // 普通非可执行单文件：主按钮为 Open，次按钮为 Reveal
-        for safe in [
-            "/m/manual.pdf",
-            "/m/archive.zip",
-            "/m/installer.dmg",
-            "/m/ubuntu.iso",
-            "/m/photo.PNG",
-        ] {
+        for safe in ["/m/manual.pdf", "/m/archive.zip", "/m/photo.PNG"] {
             assert_eq!(
                 of(&file_task(safe), false, false),
                 [Open, Reveal, Forget, DeleteFiles],
                 "expected Open first for {safe}"
             );
         }
-        // 高风险可执行文件/脚本：主按钮保持 Reveal，Open 退为次按钮防止误触执行
+        // 高风险可执行文件、磁盘映像与脚本：主按钮保持 Reveal，Open 退为次按钮防止误触挂载或执行
         for risky in [
             "/m/setup.EXE",
             "/m/install.msi",
@@ -1061,6 +1088,13 @@ mod tests {
             "/m/pkg.apk",
             "/m/mac.pkg",
             "/m/tool.jar",
+            "/m/installer.dmg",
+            "/m/Solen-0.8.1.DMG",
+            "/m/ubuntu.iso",
+            "/m/system.img",
+            "/m/vault.sparseimage",
+            "/m/disk.vhd",
+            "/m/disk.vhdx",
         ] {
             assert_eq!(
                 of(&file_task(risky), false, false),

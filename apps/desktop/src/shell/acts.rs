@@ -1,5 +1,6 @@
 //! 舞台操作一行里的按钮：写什么、点了做什么。
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
@@ -129,6 +130,7 @@ impl Shell {
                 return self.action(row, *action, *rank, cx).into_any_element();
             }
             Act::More(items) => return self.more(row, items.clone(), cx),
+            Act::MediaProcess => return self.render_media_process_split_button(row, cx),
             Act::RetryDirectProxy => Button::new(
                 "retry-direct-proxy",
                 tr!("改用直连重试", "改用直接連線重試", "Retry directly"),
@@ -367,13 +369,23 @@ impl Shell {
     ) {
         match act {
             Act::Do(action, _) => self.perform(id, action, window, cx),
-            Act::More(_) => {
+            Act::More(items) => {
                 self.play_menu = None;
-                self.more = if self.more == Some(id) {
-                    None
+                self.media_process_menu = None;
+                if self.more.as_ref().is_some_and(|(tid, _)| *tid == id) {
+                    self.more = None;
                 } else {
-                    Some(id)
+                    self.more = Some((id, items));
                 }
+            }
+            Act::MediaProcess => {
+                let target_path = self.tasks.read(cx).row(id).and_then(|row| {
+                    row.present
+                        .as_ref()
+                        .and_then(|p| p.playable_path.clone().or_else(|| p.shown.clone()))
+                        .or_else(|| main_output(&row.task.spec).map(std::path::Path::to_path_buf))
+                });
+                self.open_toolbox_for_task(Some(id), target_path, window, cx);
             }
             Act::RetryDirectProxy => {
                 self.more = None;
@@ -487,20 +499,49 @@ impl Shell {
         cx.notify();
     }
 
-    /// 「更多」，点开时其余操作列在它上方。
+    /// 「更多」触发按钮（菜单本身统一挂载于窗口根浮层自动向上翻转展开，杜绝容器裁切）。
     fn more(&self, row: &Row, items: Vec<MoreItem>, cx: &Context<Self>) -> AnyElement {
         let id = row.task.id;
-        let open = self.more == Some(id);
-        let toggle = Act::More(items.clone());
+        let toggle = Act::More(items);
+        div()
+            .relative()
+            .child(
+                Button::new("more", tr!("更多", "更多", "More"), Kind::Text).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.run(id, toggle.clone(), window, cx)
+                    }),
+                ),
+            )
+            .child(crate::widgets::anchor_probe(
+                &self.anchors,
+                "stage-more-btn",
+            ))
+            .into_any_element()
+    }
+
+    /// 渲染挂载在窗口根浮层的「更多」菜单卡片。
+    pub(super) fn render_more_floating_menu(
+        &self,
+        id: TaskId,
+        items: Vec<MoreItem>,
+        placement: crate::widgets::DropdownPlacement,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let tasks = self.tasks.read(cx);
+        let row = tasks.row(id)?;
         let menu_items = items.into_iter().map(|item| match item {
-            MoreItem::Action(action) => {
-                self.action(row, action, Rank::Minor, cx).into_any_element()
-            }
+            MoreItem::Action(action) => self
+                .action(row, action, Rank::Minor, cx)
+                .w_full()
+                .justify_start()
+                .into_any_element(),
             MoreItem::Redownload => Button::new(
                 "more-redownload",
                 tr!("重新下载", "重新下載", "Redownload"),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.more = None;
                 this.redownload_task(id, window, cx);
@@ -511,6 +552,8 @@ impl Shell {
                 tr!("复制下载链接", "複製下載連結", "Copy download link"),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.more = None;
                 this.copy_task_download_link(id, cx);
@@ -522,6 +565,8 @@ impl Shell {
                 tr!("复制来源页链接", "複製來源頁連結", "Copy source page link"),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.more = None;
                 this.copy_task_source_page_link(id, cx);
@@ -533,6 +578,8 @@ impl Shell {
                 tr!("查找插件", "尋找外掛", "Find plugin"),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.more = None;
                 this.run(id, Act::FindPlugin, window, cx);
@@ -543,6 +590,8 @@ impl Shell {
                 tr!("任务代理…", "任務代理…", "Task proxy…"),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_task_proxy_panel(id, window, cx);
             }))
@@ -552,6 +601,8 @@ impl Shell {
                 tr!("定位文件…", "定位檔案…", "Locate file…"),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.more = None;
                 this.run(id, Act::LocateOutput, window, cx);
@@ -566,6 +617,8 @@ impl Shell {
                 ),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.more = None;
                 this.run(id, Act::RecheckOutput, window, cx);
@@ -583,6 +636,8 @@ impl Shell {
                 },
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.more = None;
                 this.open_plugins_at(plugin_id.clone(), settings, window, cx);
@@ -593,6 +648,8 @@ impl Shell {
                 tr!("打开系统设置", "開啟系統設定", "Open System Settings"),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.run(
                     id,
@@ -611,6 +668,8 @@ impl Shell {
                 ),
                 Kind::Text,
             )
+            .w_full()
+            .justify_start()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.run(
                     id,
@@ -635,6 +694,8 @@ impl Shell {
                     },
                     Kind::Text,
                 )
+                .w_full()
+                .justify_start()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.more = None;
                     let target = if scheduled {
@@ -651,53 +712,34 @@ impl Shell {
                 }))
                 .into_any_element()
             }
-            MoreItem::OpenToolbox => {
-                let target_path = row
-                    .present
-                    .as_ref()
-                    .and_then(|p| p.playable_path.clone().or_else(|| p.shown.clone()))
-                    .or_else(|| main_output(&row.task.spec).map(std::path::Path::to_path_buf));
-                Button::new(
-                    "more-open-toolbox",
-                    tr!("无损工具箱…", "無損工具箱…", "Lossless Toolbox…"),
-                    Kind::Text,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.more = None;
-                    this.open_toolbox(target_path.clone(), window, cx);
-                }))
-                .into_any_element()
-            }
         });
-        div()
-            .relative()
-            .child(
-                Button::new("more", tr!("更多", "更多", "More"), Kind::Text).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.run(id, toggle.clone(), window, cx)
-                    }),
-                ),
+        let inner_max_h = (placement.max_height - 14.0).max(96.0);
+        Some(
+            crate::widgets::apply_dropdown_placement(
+                div()
+                    .id("more-actions")
+                    .occlude()
+                    .p(px(6.))
+                    .rounded(px(CONTAINER_RADIUS))
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::outline())
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_h(px(inner_max_h))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(menu_items)
+                            .overflow_y_scrollbar()
+                            .id("more-actions-scroll"),
+                    ),
+                placement,
             )
-            .when(open, |more| {
-                more.child(
-                    div()
-                        .id("more-actions")
-                        .occlude()
-                        .absolute()
-                        .right_0()
-                        .bottom(px(44.))
-                        .p(px(8.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .rounded(px(CONTAINER_RADIUS))
-                        .bg(theme::bg())
-                        .border_1()
-                        .border_color(theme::outline())
-                        .children(menu_items),
-                )
-            })
-            .into_any_element()
+            .into_any_element(),
+        )
     }
 
     /// 服务排定的一个操作（[`solen_app::plan`]）。

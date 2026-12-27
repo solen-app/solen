@@ -238,6 +238,21 @@ def open_video(work_id: str, *, instance: str | None = None) -> JsonObject:
     return {"open": {"video": ref}}
 
 
+def postprocess_output(
+    output: str | Path,
+    *,
+    warnings: Sequence[str] | None = None,
+    summary: str | None = None,
+) -> JsonObject:
+    """构造 `postprocess.run` 的成功结果对象（`output` 须位于宿主授予的临时目录内）。"""
+    result: JsonObject = {"output": str(output)}
+    if warnings:
+        result["warnings"] = [str(w) for w in warnings]
+    if summary is not None:
+        result["summary"] = summary
+    return result
+
+
 def _parse_manifest_contracts(data: Mapping[str, object]) -> dict[str, int]:
     provides = as_mapping(data.get("provides"))
     if provides is None:
@@ -711,6 +726,13 @@ class Context:
     def progress(self, bytes_done: float | None, total: float | None) -> None:
         """向宿主发送下载进度通知 `{"id": n, "progress": {"bytes": ..., "total": ...}}`。"""
         self._writer({"id": self.req_id, "progress": {"bytes": bytes_done, "total": total}})
+
+    def progress_percent(self, percent: float, detail: str | None = None) -> None:
+        """向宿主发送后处理百分比进度通知。"""
+        payload: JsonObject = {"percent": float(percent)}
+        if detail is not None:
+            payload["detail"] = detail
+        self._writer({"id": self.req_id, "progress": payload})
 
 
 @dataclass

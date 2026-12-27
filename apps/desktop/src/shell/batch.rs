@@ -1159,7 +1159,7 @@ impl Shell {
         let top_y = if single {
             BACK_TOP + 42.
         } else {
-            TITLE_HEIGHT + 20.
+            TITLE_HEIGHT + 46.
         };
 
         let total = batch.items.len();
@@ -1522,6 +1522,9 @@ impl Shell {
             .child(self.stage_ground(layout))
             .when(single, |el| {
                 el.child(self.render_batch_back_to_list(batch_id, layout.left, cx))
+            })
+            .when(!single, |el| {
+                el.child(self.back_to_home_button(layout.left, TITLE_HEIGHT + 12., cx))
             })
             .child(disc)
             .child(
@@ -2950,7 +2953,7 @@ impl Shell {
         let top_y = if single {
             BACK_TOP + 42.
         } else {
-            TITLE_HEIGHT + 20.
+            TITLE_HEIGHT + 46.
         };
 
         let tasks = self.tasks.read(cx);
@@ -3034,6 +3037,7 @@ impl Shell {
             Group::Paused => Mode::Paused {
                 progress: avg_progress,
             },
+            Group::LiveSentinel => unreachable!("批次不会进入等待开播分组"),
         };
         let disc = stage::disc(
             point(px(layout.left + mini_radius), px(top_y + mini_radius)),
@@ -3305,6 +3309,9 @@ impl Shell {
             .child(self.stage_ground(layout))
             .when(single, |el| {
                 el.child(self.render_batch_back_to_list(batch_id, layout.left, cx))
+            })
+            .when(!single, |el| {
+                el.child(self.back_to_home_button(layout.left, TITLE_HEIGHT + 12., cx))
             })
             .child(disc)
             .child(

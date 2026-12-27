@@ -72,6 +72,9 @@ impl PlacesState {
         cx: &mut Context<Self>,
     ) -> Div {
         let all_plugins = self.active_browse_plugins(cx);
+        if all_plugins.is_empty() {
+            return self.render_empty_browse_workspace(cx);
+        }
         let has_open_dropdown =
             self.overview.scope_menu_open || self.plugin_switcher_open || self.account_menu_open;
 
@@ -144,6 +147,114 @@ impl PlacesState {
             .child(orbital_rail)
             .child(main_view)
             .children(launcher_modal)
+    }
+
+    /// 0 个已启用可浏览插件时的「浏览」纯净空状态：
+    /// 不展示空轨道栏与失效搜索栏，不在主程序代码中硬编码推荐任何特定插件名单。
+    fn render_empty_browse_workspace(&self, cx: &Context<Self>) -> Div {
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .px(px(24.))
+            .py(px(32.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .max_w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        gpui_kit::canvas(
+                            |_, _, _| {},
+                            |bounds, (), window, _| {
+                                crate::widgets::ring::arc(
+                                    bounds,
+                                    1.6,
+                                    0.,
+                                    1.,
+                                    theme::outline(),
+                                    window,
+                                );
+                                crate::widgets::ring::arc(
+                                    bounds,
+                                    2.2,
+                                    0.12,
+                                    0.32,
+                                    theme::alpha(theme::accent(), 0.72),
+                                    window,
+                                );
+                                let inset = px(13.);
+                                let inner = gpui_kit::Bounds::new(
+                                    gpui_kit::point(
+                                        bounds.origin.x + inset,
+                                        bounds.origin.y + inset,
+                                    ),
+                                    gpui_kit::size(
+                                        bounds.size.width - inset * 2.,
+                                        bounds.size.height - inset * 2.,
+                                    ),
+                                );
+                                crate::widgets::ring::arc(
+                                    inner,
+                                    1.2,
+                                    0.,
+                                    1.,
+                                    theme::alpha(theme::ink(), 0.14),
+                                    window,
+                                );
+                            },
+                        )
+                        .size(px(58.)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink())
+                                    .child(tr!(
+                                        "暂无可浏览的来源",
+                                        "暫無可瀏覽的來源",
+                                        "No browsable sources yet"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_center()
+                                    .text_size(px(13.))
+                                    .line_height(px(20.))
+                                    .text_color(theme::ink_3())
+                                    .child(tr!(
+                                        "安装或启用支持目录浏览与在线搜索的来源插件后，即可在此统一浏览、筛选并批量加入下载队列。",
+                                        "安裝或啟用支援目錄瀏覽與線上搜尋的來源外掛後，即可在此統一瀏覽、篩選並批次加入下載佇列。",
+                                        "Install or enable source plugins with directory browsing or search support to explore and queue downloads from one place."
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new(
+                            "browse-empty-open-plugins",
+                            tr!("前往插件市场…", "前往外掛市場…", "Browse Plugin Market…"),
+                            Kind::Primary,
+                        )
+                        .size(Size::Regular)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(PlacesEvent::OpenPluginsForPlaces { add_account: false });
+                        })),
+                    ),
+            )
     }
 
     /// 渲染插件紧凑图标或短标（优先插件包内光栅图标 > 清单 `badge` > 自动提取两字母缩写）。
@@ -913,7 +1024,7 @@ impl PlacesState {
     }
 
     /// 列出所有已启用且正常的可浏览契约插件（`contributes_places()`）。
-    fn active_browse_plugins(&self, cx: &Context<Self>) -> Vec<PluginInfo> {
+    pub(super) fn active_browse_plugins(&self, cx: &Context<Self>) -> Vec<PluginInfo> {
         self.tasks
             .read(cx)
             .service()

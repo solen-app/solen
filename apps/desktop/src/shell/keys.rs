@@ -106,6 +106,9 @@ impl Shell {
         } else if self.places.read(cx).has_bulk_modal()
             || self.overlay.is_some()
             || self.popover.is_some()
+            || self.more.is_some()
+            || self.play_menu.is_some()
+            || self.media_process_menu.is_some()
             || self.editing_headers.is_some()
             || self.task_proxy.is_some()
             || self.has_open_batch_popup()
@@ -214,16 +217,35 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tasks = self.tasks.read(cx);
         if self.question.is_some()
             || self.overlay.is_some()
             || self.places.read(cx).has_bulk_modal()
-            || (tasks.rows().is_empty() && tasks.batches().is_empty())
         {
+            return;
+        }
+        if self.places.read(cx).is_cmdk_open() {
+            self.places
+                .update(cx, |places, cx| places.focus_cmdk_input(window, cx));
+            cx.notify();
+            return;
+        }
+        if self.section == WorkspaceSection::Places {
+            let focused = self
+                .places
+                .update(cx, |places, cx| places.focus_active_search(window, cx));
+            if !focused {
+                self.open_cmdk_palette(None, window, cx);
+            }
+            return;
+        }
+        if !self.tasks.read(cx).has_workspace_items() {
             return;
         }
         self.popover = None;
         self.speed_popover = None;
+        self.more = None;
+        self.play_menu = None;
+        self.media_process_menu = None;
         self.viewing = false;
         self.search_input
             .update(cx, |input, cx| input.focus(window, cx));
@@ -272,6 +294,7 @@ impl Shell {
         } else if self.popover.take().is_some()
             || self.more.take().is_some()
             || self.play_menu.take().is_some()
+            || self.media_process_menu.take().is_some()
         {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
@@ -295,7 +318,11 @@ impl Shell {
         {
             self.return_to_batch = None;
             self.select_batch(bid, super::list::By::Key, cx);
-        } else if super::single_column(window) && self.viewing {
+        } else if self.is_home_stage_visible(window, cx)
+            && self.home_mode == super::paste::HomeMode::LiveReservation
+        {
+            self.set_home_mode(super::paste::HomeMode::Download, false, window, cx);
+        } else if super::single_column(window) && self.viewing && !self.standby(cx) {
             self.viewing = false;
         } else if !self.list.read(cx).search().is_empty() {
             self.clear_search(window, cx);

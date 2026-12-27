@@ -11,8 +11,9 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, list, point, px, relative, size,
 };
 use solen_app::{
-    Ask, Batch, BatchId, BatchMediaKind, BatchPhase, BatchProbeState, CloudProgress, Kind, Offer,
-    PageAsk, Stage, Status, Step, TaskId, TorrentPhase,
+    Ask, Batch, BatchId, BatchMediaKind, BatchPhase, BatchProbeState, CloudProgress, Kind,
+    LiveReservation, LiveReservationId, LiveReservationStatus, Offer, PageAsk, Stage, Status, Step,
+    TaskId, TorrentPhase,
 };
 
 use crate::tasks::{Amount, FileAmount, Row, Tasks, finished_text};
@@ -37,6 +38,8 @@ const SEEK_FRAME: Duration = Duration::from_millis(50);
 pub enum Group {
     /// 停下等用户、失败、放弃没做完：进这个状态的先后，新的在上
     Waiting,
+    /// 等待开播的直播预约：新建预约先后，新的在上
+    LiveSentinel,
     /// 准备中、在运行、放弃中：新建先后，旧的在上
     Active,
     /// 等待下载名额：启动顺序（queue_pos ASC, id ASC）
@@ -64,6 +67,7 @@ impl Group {
     fn title(self) -> &'static str {
         match self {
             Group::Waiting => tr!("等你处理", "等你處理", "Needs attention"),
+            Group::LiveSentinel => tr!("等待开播", "等待開播", "Awaiting live"),
             Group::Active => tr!("进行中", "進行中", "Active"),
             Group::Queued => tr!("排队中", "排隊中", "Queued"),
             Group::Paused => tr!("已暂停", "已暫停", "Paused"),
@@ -168,18 +172,20 @@ impl Render for DragGhost {
     }
 }
 
-/// 列表当前选中的对象（单任务或整个批次）。
+/// 列表当前选中的对象（单任务、整个批次或等待开播的直播预约）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum SelectedItem {
     Task(TaskId),
     Batch(BatchId),
+    LiveReservation(LiveReservationId),
 }
 
-/// 列表的一行：组标题（组与里面的任务/批次数）、一个批次、一个任务（`from_batch` 表示由后台运行中的批次浮出到「等你处理」或搜索结果的单条），或排队组末尾的拖放区。
+/// 列表的一行：组标题（组与里面的条目数）、一个批次、一条直播预约、一个任务（`from_batch` 表示由后台运行中的批次浮出到「等你处理」或搜索结果的单条），或排队组末尾的拖放区。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Entry {
     Group(Group, usize),
     Batch(BatchId, Group),
+    LiveReservation(LiveReservationId),
     Task {
         id: TaskId,
         group: Group,
@@ -192,6 +198,7 @@ impl Entry {
     fn selectable(self) -> Option<SelectedItem> {
         match self {
             Entry::Batch(id, _) => Some(SelectedItem::Batch(id)),
+            Entry::LiveReservation(id) => Some(SelectedItem::LiveReservation(id)),
             Entry::Task { id, .. } => Some(SelectedItem::Task(id)),
             Entry::Group(..) | Entry::QueueTail => None,
         }
@@ -231,6 +238,7 @@ pub enum ListEvent {
 
 pub struct TaskList {
     tasks: Entity<Tasks>,
+    anchors: widgets::AnchorStore,
     /// 按显示的顺序
     entries: Vec<Entry>,
     state: ListState,
@@ -260,12 +268,17 @@ pub struct TaskList {
 impl EventEmitter<ListEvent> for TaskList {}
 
 impl TaskList {
-    pub fn new(tasks: Entity<Tasks>, cx: &mut Context<Self>) -> TaskList {
+    pub fn new(
+        tasks: Entity<Tasks>,
+        anchors: widgets::AnchorStore,
+        cx: &mut Context<Self>,
+    ) -> TaskList {
         cx.observe_global::<crate::i18n::LocaleChanged>(|_, cx| cx.notify())
             .detach();
         let observing = cx.observe(&tasks, |this: &mut Self, _, cx| this.sync(cx));
         let mut list = TaskList {
             tasks,
+            anchors,
             entries: Vec::new(),
             state: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT * 4.)),
             selected: None,
@@ -301,6 +314,13 @@ impl TaskList {
         }
     }
 
+    pub fn selected_live_reservation(&self) -> Option<LiveReservationId> {
+        match self.selected {
+            Some(SelectedItem::LiveReservation(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn selected_item(&self) -> Option<SelectedItem> {
         self.selected
     }
@@ -324,9 +344,15 @@ impl TaskList {
             return true;
         }
         let tasks = self.tasks.read(cx);
-        arrange_all(tasks.rows(), tasks.batches(), self.kind_filter, &q)
-            .iter()
-            .any(|entry| matches!(entry, Entry::Batch(bid, _) if *bid == id))
+        arrange_all(
+            tasks.rows(),
+            tasks.batches(),
+            tasks.live_reservations(),
+            self.kind_filter,
+            &q,
+        )
+        .iter()
+        .any(|entry| matches!(entry, Entry::Batch(bid, _) if *bid == id))
     }
 
     /// 当前是否处于多选模式（选中了 2 个及以上任务）。
@@ -362,7 +388,10 @@ impl TaskList {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Task { id, .. } => Some(*id),
-                Entry::Group(..) | Entry::Batch(..) | Entry::QueueTail => None,
+                Entry::Group(..)
+                | Entry::Batch(..)
+                | Entry::LiveReservation(..)
+                | Entry::QueueTail => None,
             })
             .collect();
         if all.len() >= 2 {
@@ -416,6 +445,9 @@ impl TaskList {
         match item {
             SelectedItem::Task(id) => tasks.row(id).is_some(),
             SelectedItem::Batch(id) => tasks.batch(id).is_some(),
+            SelectedItem::LiveReservation(id) => tasks
+                .live_reservation(id)
+                .is_some_and(Tasks::is_sentinel_live_reservation),
         }
     }
 
@@ -468,11 +500,16 @@ impl TaskList {
         &self.search
     }
 
-    /// 当前可见的任务与批次行数（搜索与类型筛选之后）。
+    /// 当前可见的任务、批次与等待开播预约行数（搜索与类型筛选之后）。
     pub fn visible_task_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| matches!(entry, Entry::Task { .. } | Entry::Batch(..)))
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    Entry::Task { .. } | Entry::Batch(..) | Entry::LiveReservation(..)
+                )
+            })
             .count()
     }
 
@@ -484,6 +521,16 @@ impl TaskList {
     /// 选中批次 `id` 并滚到看得见。
     pub fn select_batch(&mut self, id: BatchId, by: By, cx: &mut Context<Self>) {
         self.select_with_origin(SelectedItem::Batch(id), None, by, cx);
+    }
+
+    /// 选中等待开播的直播预约 `id` 并滚到看得见。
+    pub fn select_live_reservation(
+        &mut self,
+        id: LiveReservationId,
+        by: By,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_with_origin(SelectedItem::LiveReservation(id), None, by, cx);
     }
 
     /// 从批次舞台下钻进入子任务 `id` 的舞台（保留 `from_batch` 供左上 `‹ 批次名` 返回；已删除的任务忽略）。
@@ -510,7 +557,7 @@ impl TaskList {
             .or_else(|| entry.and_then(|(_, b)| b))
             .or_else(|| match target {
                 SelectedItem::Task(id) => self.tasks.read(cx).row(id).and_then(|r| r.task.batch_id),
-                SelectedItem::Batch(_) => None,
+                SelectedItem::Batch(_) | SelectedItem::LiveReservation(_) => None,
             });
         self.clear_multi(cx);
         self.wanted = None;
@@ -591,7 +638,10 @@ impl TaskList {
                 .iter()
                 .filter_map(|e| match e {
                     Entry::Task { id: tid, .. } => Some(*tid),
-                    Entry::Group(..) | Entry::Batch(..) | Entry::QueueTail => None,
+                    Entry::Group(..)
+                    | Entry::Batch(..)
+                    | Entry::LiveReservation(..)
+                    | Entry::QueueTail => None,
                 })
                 .collect();
             let anchor = self.anchor.or(self.selected()).unwrap_or(id);
@@ -619,6 +669,7 @@ impl TaskList {
     pub fn step(&mut self, down: bool, cx: &mut Context<Self>) {
         let pick = |entry: &Entry| match *entry {
             Entry::Batch(id, _) => Some((SelectedItem::Batch(id), None)),
+            Entry::LiveReservation(id) => Some((SelectedItem::LiveReservation(id), None)),
             Entry::Task { id, from_batch, .. } => Some((SelectedItem::Task(id), from_batch)),
             Entry::Group(..) | Entry::QueueTail => None,
         };
@@ -641,6 +692,11 @@ impl TaskList {
                 (Entry::Batch(bid, _), SelectedItem::Batch(want)) if bid == want => {
                     Some((idx, None))
                 }
+                (Entry::LiveReservation(rid), SelectedItem::LiveReservation(want))
+                    if rid == want =>
+                {
+                    Some((idx, None))
+                }
                 (
                     Entry::Task {
                         id: tid,
@@ -660,11 +716,17 @@ impl TaskList {
     /// 任务或批次变了：重排各行，只把变了的一段告诉虚拟列表（滚动位置不动）；选中的项不在了时换一个；有准备中或探测中的行时
     /// 让小弧转起来。
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (entries, spinning_needed, keep_folded_task, empty_store) = {
+        let (entries, spinning_needed, keep_folded_task, empty_store, promoted_live_task) = {
             let tasks = self.tasks.read(cx);
-            let empty_store = tasks.rows().is_empty() && tasks.batches().is_empty();
+            let empty_store = !tasks.has_workspace_items();
             let q = self.search.trim().to_lowercase();
-            let entries = arrange_all(tasks.rows(), tasks.batches(), self.kind_filter, &q);
+            let entries = arrange_all(
+                tasks.rows(),
+                tasks.batches(),
+                tasks.live_reservations(),
+                self.kind_filter,
+                &q,
+            );
             let preparing = tasks.rows().iter().any(|row| {
                 row.task.status == Status::Preparing
                     || (row.task.status == Status::Running
@@ -675,14 +737,31 @@ impl TaskList {
                     && b.items
                         .iter()
                         .any(|i| matches!(i.probe_state, BatchProbeState::Probing))
-            });
+            }) || tasks
+                .live_reservations()
+                .iter()
+                .any(|r| tasks.is_live_reservation_probing(r.id));
             let keep_folded = match self.selected {
                 Some(SelectedItem::Task(tid)) => {
                     tasks.row(tid).is_some_and(|r| r.task.batch_id.is_some())
                 }
                 _ => false,
             };
-            (entries, preparing, keep_folded, empty_store)
+            let promoted_live_task = match self.selected {
+                Some(SelectedItem::LiveReservation(rid)) => tasks
+                    .live_reservation(rid)
+                    .filter(|res| !Tasks::is_sentinel_live_reservation(res))
+                    .and_then(|res| res.active_task_id)
+                    .filter(|tid| tasks.row(*tid).is_some()),
+                _ => None,
+            };
+            (
+                entries,
+                preparing,
+                keep_folded,
+                empty_store,
+                promoted_live_task,
+            )
         };
         if empty_store {
             self.unselected = false;
@@ -722,6 +801,9 @@ impl TaskList {
             && self.exists(target, cx)
         {
             self.select_with_origin(target, None, by, cx);
+        } else if let Some(tid) = promoted_live_task {
+            // 选中的直播预约已探测开播并产出正式录制任务：用 By::Key 保持单栏 viewing 状态原地无缝接力到录制舞台
+            self.select_with_origin(SelectedItem::Task(tid), None, By::Key, cx);
         } else if let Some(current) = self.selected
             && self.index_of_item(current).is_none()
             && !keep_folded_task
@@ -804,6 +886,22 @@ impl TaskList {
                 self.render_batch_row(batch, group, look, shown, cx)
                     .into_any_element()
             }
+            Entry::LiveReservation(res_id) => {
+                let tasks = self.tasks.read(cx);
+                let Some(res) = tasks.live_reservation(res_id) else {
+                    return div().into_any_element();
+                };
+                let probing = tasks.is_live_reservation_probing(res_id);
+                let selected = !self.is_multi()
+                    && self.selected == Some(SelectedItem::LiveReservation(res_id));
+                let shown = Shown {
+                    selected,
+                    beside: selected && !super::single_column(window),
+                    spin: self.spin_since.elapsed().as_secs_f32() / SEEK_TURN.as_secs_f32(),
+                };
+                self.render_live_reservation_row(res, probing, shown, cx)
+                    .into_any_element()
+            }
             Entry::Task {
                 id,
                 group,
@@ -828,6 +926,43 @@ impl TaskList {
                 {
                     look.detail = format!("{} · {}", batch.title, look.detail);
                 }
+                if row.task.status == Status::Done
+                    && let Some(job) = tasks.latest_postprocess_job_for_task(id)
+                {
+                    let shown_preset = crate::toolbox::display_preset_name_by_id(
+                        job.preset_id.as_deref(),
+                        &job.preset_name,
+                    );
+                    match job.status {
+                        solen_app::PipelineJobStatus::Running => {
+                            let pct = f32::from(job.progress_permille.min(1000)) / 10.0;
+                            look.detail = tr_format!(
+                                "后处理中 · {pct:.0}% · {}",
+                                "後處理中 · {pct:.0}% · {}",
+                                "Processing · {pct:.0}% · {}",
+                                shown_preset
+                            );
+                        }
+                        solen_app::PipelineJobStatus::Queued => {
+                            look.detail = tr_format!(
+                                "排队后处理 · {}",
+                                "排隊後處理 · {}",
+                                "Post-process queued · {}",
+                                shown_preset
+                            );
+                        }
+                        solen_app::PipelineJobStatus::Failed => {
+                            look.detail = tr_format!(
+                                "后处理失败 · {}",
+                                "後處理失敗 · {}",
+                                "Post-process failed · {}",
+                                look.detail
+                            );
+                        }
+                        solen_app::PipelineJobStatus::Done
+                        | solen_app::PipelineJobStatus::Cancelled => {}
+                    }
+                }
                 let selected = if self.is_multi() {
                     self.multi.contains(&id)
                 } else {
@@ -850,6 +985,7 @@ impl TaskList {
             .id("queue-tail-drop")
             .h(px(14.))
             .w_full()
+            .pr(px(10.))
             .rounded(px(4.))
             .drag_over::<DraggedQueued>(|style, _, _, _| {
                 style.border_t_2().border_color(theme::accent())
@@ -858,6 +994,167 @@ impl TaskList {
                 this.tasks
                     .update(cx, |tasks, cx| tasks.move_in_queue(dragged.0, None, cx));
             }))
+    }
+
+    fn render_live_reservation_row(
+        &self,
+        res: &LiveReservation,
+        probing: bool,
+        shown: Shown,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let Shown { selected, spin, .. } = shown;
+        let id = res.id;
+        let failed = res.status == LiveReservationStatus::Failed;
+        let color = if failed { theme::warn() } else { theme::live() };
+        let title_text = super::live_stage::reservation_display_title(res);
+        let source = super::live_stage::reservation_source_label(&res.url);
+        let interval_text = tr_format!(
+            "每 {} 秒检测",
+            "每 {} 秒檢測",
+            "Every {}s",
+            res.poll_interval_secs
+        );
+        let detail = if failed {
+            match res.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(err) => {
+                    format!(
+                        "{source} · {}",
+                        super::live_stage::localize_live_reservation_error(err)
+                    )
+                }
+                None => tr_format!(
+                    "{source} · 预约已停止",
+                    "{source} · 預約已停止",
+                    "{source} · Reservation stopped"
+                ),
+            }
+        } else if let Some(mins) = res.segment_minutes {
+            tr_format!(
+                "{source} · {interval_text} · 每 {mins} 分钟分段",
+                "{source} · {interval_text} · 每 {mins} 分鐘分段",
+                "{source} · {interval_text} · {mins}m split"
+            )
+        } else {
+            format!("{source} · {interval_text}")
+        };
+
+        let now_unix = clock::unix_now();
+        let (right_main, right_sub, right_color) = if probing {
+            (
+                tr!("检测中…", "檢測中…", "Checking…").to_owned(),
+                None,
+                theme::live(),
+            )
+        } else if failed {
+            (
+                tr!("已停止", "已停止", "Stopped").to_owned(),
+                None,
+                theme::warn(),
+            )
+        } else if res.status == LiveReservationStatus::Waiting && res.start_at > now_unix {
+            (
+                clock::local(res.start_at, "%H:%M").unwrap_or_else(|| "--:--".to_owned()),
+                Some(tr!("定时开启", "定時開啟", "Starts at").to_owned()),
+                theme::ink_2(),
+            )
+        } else {
+            (
+                tr!("守候中", "守候中", "Monitoring").to_owned(),
+                res.last_probe_at
+                    .and_then(|ts| clock::local(ts, "%H:%M"))
+                    .map(|t| tr_format!("{t} 已测", "{t} 已測", "Checked {t}")),
+                theme::live(),
+            )
+        };
+
+        let item = div()
+            .id(("live-res-row", id.0 as u64))
+            .relative()
+            .overflow_hidden()
+            .h(px(if self.compact { 46. } else { ROW_HEIGHT }))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .px(px(14.))
+            .rounded(px(widgets::CONTROL_RADIUS))
+            .cursor_pointer()
+            .when(!selected, |row| row.key_context(widgets::CONTROL_CONTEXT))
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_live_reservation(id, By::Click, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if !selected && widgets::is_keyboard_enter(event) {
+                    cx.stop_propagation();
+                    this.select_live_reservation(id, By::Key, cx);
+                }
+            }));
+        let item = if selected {
+            widgets::lit(item, Toward::Right, color)
+        } else {
+            item.bg(theme::alpha(theme::ink(), 0.018))
+                .border_1()
+                .border_color(theme::alpha(theme::ink(), 0.045))
+                .hover(|s| s.bg(theme::wash()))
+                .when(failed, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(8.))
+                            .right_0()
+                            .bottom(px(8.))
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(theme::alpha(theme::warn(), 0.80)),
+                    )
+                })
+        };
+        let row_mark = Mark::LiveSentinel { failed, probing };
+        div().pb(px(ROW_GAP)).pr(px(10.)).child(
+            item.child(mark(row_mark, spin))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(title_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::ink_2())
+                                .truncate()
+                                .child(detail),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(2.))
+                        .text_size(px(13.))
+                        .text_color(right_color)
+                        .whitespace_nowrap()
+                        .child(right_main)
+                        .children(right_sub.map(|sub| {
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::ink_3())
+                                .child(sub)
+                        })),
+                ),
+        )
     }
 
     fn render_batch_row(
@@ -935,7 +1232,7 @@ impl TaskList {
                 .into_any_element(),
             Right::None => div().into_any_element(),
         };
-        div().pb(px(ROW_GAP)).child(
+        div().pb(px(ROW_GAP)).pr(px(10.)).child(
             item.child(mark(look.mark, spin))
                 .child(
                     div()
@@ -1269,7 +1566,7 @@ impl TaskList {
                 .into_any_element(),
             Right::None => div().into_any_element(),
         };
-        div().pb(px(ROW_GAP)).child(
+        div().pb(px(ROW_GAP)).pr(px(10.)).child(
             item.child(mark(look.mark, spin))
                 .child(
                     div()
@@ -1312,7 +1609,7 @@ impl Render for TaskList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let filtered_empty = {
             let tasks = self.tasks.read(cx);
-            self.entries.is_empty() && (!tasks.rows().is_empty() || !tasks.batches().is_empty())
+            self.entries.is_empty() && tasks.has_workspace_items()
         };
         if filtered_empty {
             return div()
@@ -1370,7 +1667,8 @@ impl TaskList {
             .flex()
             .items_center()
             .justify_between()
-            .px(px(14.))
+            .pl(px(14.))
+            .pr(px(24.))
             .pt(px(if first { 10. } else { 16. }))
             .pb(px(6.))
             .text_size(px(11.))
@@ -1385,6 +1683,8 @@ impl TaskList {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if group == Group::Waiting {
                                 theme::warn()
+                            } else if group == Group::LiveSentinel {
+                                theme::live()
                             } else {
                                 theme::alpha(theme::ink(), 0.8)
                             })
@@ -1395,6 +1695,7 @@ impl TaskList {
             .children((group == Group::Queued).then(|| {
                 div()
                     .id("queue-concurrent-btn")
+                    .relative()
                     .px(px(8.))
                     .py(px(2.))
                     .rounded(px(6.))
@@ -1411,6 +1712,7 @@ impl TaskList {
                         "同時 {max_concurrent} 個 ▾",
                         "Max {max_concurrent} ▾"
                     ))
+                    .child(widgets::anchor_probe(&self.anchors, "queue-concurrent-btn"))
             }))
     }
 }
@@ -1457,13 +1759,19 @@ pub(super) fn batch_group(batch: &Batch, members: &[&Row]) -> Group {
     }
 }
 
-/// 按组、组内按各自的顺序排好的各行（见 [`Group`]），不含批次时使用。
+/// 按组、组内按各自的顺序排好的各行（见 [`Group`]），不含批次与直播预约时使用。
 fn arrange(rows: &[Row]) -> Vec<Entry> {
-    arrange_all(rows, &[], KindFilter::All, "")
+    arrange_all(rows, &[], &[], KindFilter::All, "")
 }
 
-/// 同时对独立任务与批次（含「等你处理」单条浮出联动及搜索匹配展开）分组排序。
-fn arrange_all(all_rows: &[Row], batches: &[Batch], filter: KindFilter, query: &str) -> Vec<Entry> {
+/// 同时对独立任务、批次（含「等你处理」单条浮出联动及搜索匹配展开）与等待开播的直播预约分组排序。
+fn arrange_all(
+    all_rows: &[Row],
+    batches: &[Batch],
+    live_reservations: &[LiveReservation],
+    filter: KindFilter,
+    query: &str,
+) -> Vec<Entry> {
     #[derive(Clone, Copy)]
     enum BucketItem<'a> {
         Task {
@@ -1485,6 +1793,7 @@ fn arrange_all(all_rows: &[Row], batches: &[Batch], filter: KindFilter, query: &
         Group::Queued => 2,
         Group::Paused => 3,
         Group::Done => 4,
+        Group::LiveSentinel => unreachable!("直播预约独立成组"),
     };
 
     // 1. 先处理批次及其子任务
@@ -1586,6 +1895,22 @@ fn arrange_all(all_rows: &[Row], batches: &[Batch], filter: KindFilter, query: &
         }
     });
 
+    let mut live_bucket: Vec<&LiveReservation> =
+        if matches!(filter, KindFilter::All | KindFilter::Live) {
+            live_reservations
+                .iter()
+                .filter(|res| Tasks::is_sentinel_live_reservation(res))
+                .filter(|res| {
+                    query.is_empty()
+                        || res.title.to_lowercase().contains(query)
+                        || res.url.to_lowercase().contains(query)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    live_bucket.sort_by_key(|res| std::cmp::Reverse(res.id.0));
+
     let mut entries = Vec::new();
     for (group, bucket) in [
         Group::Waiting,
@@ -1597,6 +1922,12 @@ fn arrange_all(all_rows: &[Row], batches: &[Batch], filter: KindFilter, query: &
     .into_iter()
     .zip(groups)
     {
+        if group == Group::Active && !live_bucket.is_empty() {
+            entries.push(Entry::Group(Group::LiveSentinel, live_bucket.len()));
+            for res in &live_bucket {
+                entries.push(Entry::LiveReservation(res.id));
+            }
+        }
         if bucket.is_empty() {
             continue;
         }
@@ -1664,6 +1995,9 @@ fn successor(old: &[Entry], new: &[Entry], gone: TaskId) -> Option<TaskId> {
 fn successor_item(old: &[Entry], new: &[Entry], gone: SelectedItem) -> Option<SelectedItem> {
     let entry_group = |entry: &Entry| match *entry {
         Entry::Batch(id, g) => Some((SelectedItem::Batch(id), g)),
+        Entry::LiveReservation(id) => {
+            Some((SelectedItem::LiveReservation(id), Group::LiveSentinel))
+        }
         Entry::Task { id, group, .. } => Some((SelectedItem::Task(id), group)),
         Entry::Group(..) | Entry::QueueTail => None,
     };
@@ -1728,6 +2062,8 @@ enum Mark {
     Progress(f32, Hsla),
     /// 直播录制：直播色圈加实心点
     Live,
+    /// 等待开播守候环：血月双层脉冲小环（失败时切警告虚线环，手动检测时旋转直播弧）
+    LiveSentinel { failed: bool, probing: bool },
     /// 整圈：做种为 `deep`
     Full(Hsla),
     /// 已完成：低饱和主色微勾环
@@ -1971,6 +2307,7 @@ fn batch_look(batch: &Batch, members: &[&Row], now: Instant) -> BatchLook {
                 },
             }
         }
+        Group::LiveSentinel => unreachable!("批次不会进入等待开播分组"),
         Group::Paused => {
             let need = waiting_cnt + failed_cnt;
             let base = tr_format!(
@@ -2546,6 +2883,61 @@ fn mark(mark: Mark, spin: f32) -> impl IntoElement {
             .border_color(theme::live())
             .child(widgets::dot(theme::live(), 8.))
             .into_any_element(),
+        Mark::LiveSentinel {
+            failed: true,
+            probing: false,
+        } => frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border(px(1.5))
+            .border_dashed()
+            .border_color(theme::alpha(theme::warn(), 0.9))
+            .child(widgets::dot(theme::warn(), 6.))
+            .into_any_element(),
+        Mark::LiveSentinel { probing: true, .. } => frame
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        widgets::ring::arc(bounds, MARK_WIDTH, 0., 1., track, window);
+                        widgets::ring::arc(
+                            bounds,
+                            MARK_WIDTH,
+                            spin,
+                            SEEK_SPAN,
+                            theme::live(),
+                            window,
+                        );
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element(),
+        Mark::LiveSentinel {
+            failed: false,
+            probing: false,
+        } => frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(theme::alpha(theme::live(), 0.10))
+            .border(px(1.5))
+            .border_color(theme::alpha(theme::live(), 0.55))
+            .child(
+                div()
+                    .size(px(MARK - 11.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme::alpha(theme::live(), 0.36))
+                    .child(widgets::dot(theme::live(), 6.)),
+            )
+            .into_any_element(),
         Mark::BatchNeed => frame
             .flex()
             .items_center()
@@ -2598,6 +2990,7 @@ fn mark(mark: Mark, spin: f32) -> impl IntoElement {
                 Mark::Full(color) => (0., 1., color),
                 Mark::Needs
                 | Mark::Live
+                | Mark::LiveSentinel { .. }
                 | Mark::Queued
                 | Mark::Done
                 | Mark::BatchNeed
@@ -2798,7 +3191,7 @@ mod tests {
             items: Vec::new(),
         };
         assert_eq!(
-            arrange_all(&[], &[preview], KindFilter::All, ""),
+            arrange_all(&[], &[preview], &[], KindFilter::All, ""),
             vec![
                 Entry::Group(Group::Waiting, 1),
                 Entry::Batch(BatchId(10), Group::Waiting),
@@ -2830,6 +3223,7 @@ mod tests {
             arrange_all(
                 &[r_run, r_wait, r_done],
                 std::slice::from_ref(&active_batch),
+                &[],
                 KindFilter::All,
                 "",
             ),
@@ -2854,6 +3248,7 @@ mod tests {
             arrange_all(
                 &[r_paused, r_fail_while_paused],
                 std::slice::from_ref(&active_batch),
+                &[],
                 KindFilter::All,
                 "",
             ),
@@ -2875,10 +3270,90 @@ mod tests {
         let mut r_fail = row(4, failed(), 8);
         r_fail.task.batch_id = Some(BatchId(20));
         assert_eq!(
-            arrange_all(&[r_done2, r_fail], &[active_batch], KindFilter::All, ""),
+            arrange_all(
+                &[r_done2, r_fail],
+                &[active_batch],
+                &[],
+                KindFilter::All,
+                ""
+            ),
             vec![
                 Entry::Group(Group::Waiting, 1),
                 Entry::Batch(BatchId(20), Group::Waiting),
+            ]
+        );
+    }
+
+    /// 等待开播的直播预约归入「等待开播」组（位于「等你处理」与「进行中」之间），并响应直播类型筛选与关键词过滤；
+    /// 已转入正式录制、已完成或已取消的预约不再重复驻留于「等待开播」组。
+    #[test]
+    fn live_reservations_form_sentinel_group_and_respect_filters() {
+        let make_res = |id: i64, title: &str, status: LiveReservationStatus| LiveReservation {
+            id: LiveReservationId(id),
+            title: title.to_owned(),
+            url: format!("https://live.example/room-{id}/index.m3u8"),
+            folder: std::path::PathBuf::from("/dl"),
+            start_at: 100,
+            end_at: None,
+            segment_minutes: None,
+            poll_interval_secs: 30,
+            max_wait_minutes: 180,
+            status,
+            active_task_id: None,
+            segment_started_at: None,
+            recorded_task_ids: Vec::new(),
+            last_probe_at: None,
+            last_error: None,
+            created_at: 100,
+            finished_at: None,
+            postprocess_preset_id: None,
+        };
+
+        let reservations = vec![
+            make_res(1, "早间发布会", LiveReservationStatus::Waiting),
+            make_res(2, "晚间赛事直播", LiveReservationStatus::Polling),
+            make_res(3, "已开播房间", LiveReservationStatus::Recording),
+            make_res(4, "已取消房间", LiveReservationStatus::Cancelled),
+            make_res(5, "探测超时房间", LiveReservationStatus::Failed),
+        ];
+        let rows = vec![
+            row(10, Status::Waiting(Ask::Quality), 1),
+            row(11, Status::Running, 2),
+        ];
+
+        assert_eq!(
+            arrange_all(&rows, &[], &reservations, KindFilter::All, ""),
+            vec![
+                Entry::Group(Group::Waiting, 1),
+                Entry::Task {
+                    id: TaskId(10),
+                    group: Group::Waiting,
+                    from_batch: None,
+                },
+                Entry::Group(Group::LiveSentinel, 3),
+                Entry::LiveReservation(LiveReservationId(5)),
+                Entry::LiveReservation(LiveReservationId(2)),
+                Entry::LiveReservation(LiveReservationId(1)),
+                Entry::Group(Group::Active, 1),
+                Entry::Task {
+                    id: TaskId(11),
+                    group: Group::Active,
+                    from_batch: None,
+                },
+            ]
+        );
+
+        // 切到「文件」类型筛选时隐藏直播预约；切到「直播」筛选且输入搜索词时精准保留匹配项
+        assert!(
+            !arrange_all(&rows, &[], &reservations, KindFilter::File, "")
+                .iter()
+                .any(|e| matches!(e, Entry::LiveReservation(_)))
+        );
+        assert_eq!(
+            arrange_all(&[], &[], &reservations, KindFilter::Live, "赛事"),
+            vec![
+                Entry::Group(Group::LiveSentinel, 1),
+                Entry::LiveReservation(LiveReservationId(2)),
             ]
         );
     }

@@ -18,6 +18,8 @@ pub enum Call {
     List,
     Get(Id),
     Paste(Paste),
+    Add(AddTaskParam),
+    SetTaskPostprocess(SetTaskPostprocessParam),
     Choose(Choose),
     AppendSubtitles(AppendSubtitlesParam),
     Act(Act),
@@ -115,10 +117,21 @@ pub enum Call {
     TranscodeList,
     TranscodeClearFinished,
     LiveReservationCreate(LiveReservationCreateParam),
+    LiveReservationProbeNow(Id),
     LiveReservationCancel(Id),
     LiveReservationRemove(Id),
     LiveReservationGet(Id),
     LiveReservationList,
+    PostprocessPresets,
+    PostprocessSavePreset(PostprocessSavePresetParam),
+    PostprocessDeletePreset(PostprocessPresetIdParam),
+    PostprocessEnqueue(PostprocessEnqueueParam),
+    PostprocessCancel(Id),
+    PostprocessRetry(Id),
+    PostprocessRemove(Id),
+    PostprocessGet(Id),
+    PostprocessList,
+    PostprocessClearFinished,
     Info,
     Quit(Quit),
     DiskAccessGuide(DiskAccessGuide),
@@ -132,6 +145,8 @@ impl Call {
             "tasks.list" => read::<Nothing>(params).map(|_| Call::List)?,
             "tasks.get" => Call::Get(read(params)?),
             "tasks.paste" => Call::Paste(read(params)?),
+            "tasks.add" => Call::Add(read(params)?),
+            "tasks.setPostprocess" => Call::SetTaskPostprocess(read(params)?),
             "tasks.choose" => Call::Choose(read(params)?),
             "tasks.listAppendableSubtitles" => Call::ListAppendableSubtitles(read(params)?),
             "tasks.appendSubtitles" => Call::AppendSubtitles(read(params)?),
@@ -239,10 +254,23 @@ impl Call {
                 read::<Nothing>(params).map(|_| Call::TranscodeClearFinished)?
             }
             "liveReservation.create" => Call::LiveReservationCreate(read(params)?),
+            "liveReservation.probeNow" => Call::LiveReservationProbeNow(read(params)?),
             "liveReservation.cancel" => Call::LiveReservationCancel(read(params)?),
             "liveReservation.remove" => Call::LiveReservationRemove(read(params)?),
             "liveReservation.get" => Call::LiveReservationGet(read(params)?),
             "liveReservation.list" => read::<Nothing>(params).map(|_| Call::LiveReservationList)?,
+            "postprocess.presets" => read::<Nothing>(params).map(|_| Call::PostprocessPresets)?,
+            "postprocess.savePreset" => Call::PostprocessSavePreset(read(params)?),
+            "postprocess.deletePreset" => Call::PostprocessDeletePreset(read(params)?),
+            "postprocess.enqueue" => Call::PostprocessEnqueue(read(params)?),
+            "postprocess.cancel" => Call::PostprocessCancel(read(params)?),
+            "postprocess.retry" => Call::PostprocessRetry(read(params)?),
+            "postprocess.remove" => Call::PostprocessRemove(read(params)?),
+            "postprocess.get" => Call::PostprocessGet(read(params)?),
+            "postprocess.list" => read::<Nothing>(params).map(|_| Call::PostprocessList)?,
+            "postprocess.clearFinished" => {
+                read::<Nothing>(params).map(|_| Call::PostprocessClearFinished)?
+            }
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             "app.diskAccessGuide" => Call::DiskAccessGuide(read(params)?),
@@ -303,6 +331,68 @@ pub struct Paste {
     pub proxy: Option<String>,
     /// 绝对路径；不写时为设置里的保存目录
     pub folder: Option<PathBuf>,
+    /// 可选：指定下载后处理预设 ID（`"auto"` 跟随自动规则，`"none"` 不做后处理）
+    #[serde(default, alias = "postprocessPreset")]
+    pub postprocess_preset: Option<String>,
+    /// 可选：显式指定下载后处理步骤链（与 `postprocess_preset` 互斥）
+    #[serde(default)]
+    pub postprocess: Option<Vec<solen_app::PipelineStep>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddTaskParam {
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    pub folder: Option<PathBuf>,
+    pub proxy: Option<String>,
+    pub filename: Option<String>,
+    #[serde(default, alias = "postprocessPreset")]
+    pub postprocess_preset: Option<String>,
+    #[serde(default)]
+    pub postprocess: Option<Vec<solen_app::PipelineStep>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetTaskPostprocessParam {
+    pub id: i64,
+    #[serde(default, alias = "postprocessPreset")]
+    pub postprocess_preset: Option<String>,
+    #[serde(default)]
+    pub postprocess: Option<Vec<solen_app::PipelineStep>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PostprocessSavePresetParam {
+    pub preset: solen_app::SavePipelinePreset,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostprocessPresetIdParam {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PostprocessEnqueueParam {
+    #[serde(default, alias = "task_id", alias = "sourceTaskId")]
+    pub task_id: Option<i64>,
+    #[serde(default, alias = "source_path", alias = "path")]
+    pub source_path: Option<PathBuf>,
+    #[serde(default, alias = "preset_id")]
+    pub preset_id: Option<String>,
+    #[serde(default, alias = "preset_name")]
+    pub preset_name: Option<String>,
+    #[serde(default, alias = "postprocess")]
+    pub steps: Option<Vec<solen_app::PipelineStep>>,
+    #[serde(default, alias = "output_dir")]
+    pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub conflict: solen_app::toolbox::ConflictPolicy,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1140,6 +1230,9 @@ pub struct WindowNavigate {
     pub toolbox_open: Option<bool>,
     pub toolbox_path: Option<PathBuf>,
     pub task_id: Option<i64>,
+    pub live_reservation_id: Option<i64>,
+    pub home: Option<bool>,
+    pub popover: Option<String>,
     pub clip_open: Option<bool>,
     pub clip_start: Option<String>,
     pub clip_end: Option<String>,

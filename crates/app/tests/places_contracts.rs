@@ -432,12 +432,12 @@ fn places_contracts_paste_isolation_and_two_phase_bulk_download_e2e() {
     service.set_folder(&downloads).unwrap();
     service.set_confirm_before_start(false).unwrap();
 
-    // 1. 0 插件时，顶层功能区均不可见
+    // 1. 0 插件时，各插件能力标志为 false，但主导航分段切换器由主程序常驻呈现
     let zero_cap = service.workspace_capabilities();
     assert!(!zero_cap.has_video);
     assert!(!zero_cap.has_places);
     assert!(!zero_cap.has_search);
-    assert!(!zero_cap.show_section_switcher);
+    assert!(zero_cap.show_section_switcher);
 
     // 2. 安装两个协议 3 插件
     service

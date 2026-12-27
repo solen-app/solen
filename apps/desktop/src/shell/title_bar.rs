@@ -45,13 +45,12 @@ impl Shell {
         let open = matches!(self.popover, Some(super::Popover::GlobalSpeed));
         let in_download_view = self.overlay.is_none() && self.section == WorkspaceSection::Download;
         let caps = self.places.read(cx).capabilities();
-        let show_switcher = caps.show_section_switcher;
-        let show_cmdk_btn = caps.show_section_switcher || caps.has_search;
         let cmdk_open = self.places.read(cx).is_cmdk_open();
 
         // 顶栏实时流量胶囊：在非「下载」功能区或打开覆层时点击一键直回「下载」；已在「下载」时切换限速与并发面板
         let download_settings = div()
             .id("global-speed-btn")
+            .relative()
             .occlude()
             .flex_none()
             .h(px(30.))
@@ -140,7 +139,8 @@ impl Shell {
                         theme::ink_3()
                     })
                     .child(if open { "▴" } else { "▾" }),
-            );
+            )
+            .child(widgets::anchor_probe(&self.anchors, "global-speed-btn"));
         let (ready_version, pending_version, restart_after_queue) = {
             let updates = self.updates.read(cx);
             (
@@ -174,6 +174,7 @@ impl Shell {
             Some(
                 div()
                     .id("update-ready-pill")
+                    .relative()
                     .occlude()
                     .flex_none()
                     .h(px(30.))
@@ -227,6 +228,7 @@ impl Shell {
                     }))
                     .child(crate::widgets::dot(theme::accent(), 6.))
                     .child(label)
+                    .child(widgets::anchor_probe(&self.anchors, "update-ready-pill"))
                     .into_any_element(),
             )
         } else {
@@ -275,9 +277,8 @@ impl Shell {
         let space = space.filter(|(_, warn)| *warn || !single);
         // TitleBar 把放子元素的整条标成拖动区。Windows 上鼠标下的命中列表里有拖动区时，系统把按下当成拖标题栏，点击
         // 到不了元素；能点的元素都要 occlude，把拖动区挡在命中列表外
-        let modes_pill =
-            show_switcher.then(|| self.render_modes_switcher(caps.has_video, caps.has_places, cx));
-        let cmdk_button = show_cmdk_btn.then(|| self.cmdk_button(cmdk_open, cx));
+        let modes_pill = self.render_modes_switcher(caps.has_video, cx);
+        let cmdk_button = self.cmdk_button(cmdk_open, cx);
 
         TitleBar::new()
             .relative()
@@ -304,13 +305,11 @@ impl Shell {
                     .focus_visible(widgets::focus_ring_style)
                     .hover(|s| s.bg(theme::wash()))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.switch_workspace_section(WorkspaceSection::Download, window, cx);
                         this.show_home_stage(false, window, cx);
                     }))
                     .on_key_down(cx.listener(|this, event, window, cx| {
                         if widgets::is_keyboard_activate(event) {
                             cx.stop_propagation();
-                            this.switch_workspace_section(WorkspaceSection::Download, window, cx);
                             this.show_home_stage(false, window, cx);
                         }
                     }))
@@ -334,15 +333,9 @@ impl Shell {
                             .child("Solen"),
                     ),
             )
-            .when_some(modes_pill.filter(|_| single), |bar, pill| bar.child(pill))
+            .when(single, |bar| bar.child(modes_pill))
             .when_some(
-                (!single)
-                    .then(|| {
-                        show_switcher.then(|| {
-                            self.render_modes_switcher(caps.has_video, caps.has_places, cx)
-                        })
-                    })
-                    .flatten(),
+                (!single).then(|| self.render_modes_switcher(caps.has_video, cx)),
                 |bar, pill| {
                     bar.child(
                         div()
@@ -380,7 +373,7 @@ impl Shell {
                                     .when(warn, |s| s.text_color(theme::warn()))
                                     .child(text)
                             }))
-                            .children(cmdk_button),
+                            .child(cmdk_button),
                     )
                     .child(div().w(px(1.)).h(px(14.)).bg(theme::rule()))
                     .child(
@@ -395,11 +388,10 @@ impl Shell {
             )
     }
 
-    /// 顶栏中部功能区分段（`下载 · 影视? · 浏览`，0 个契约插件时完全不渲染）。
+    /// 顶栏中部主导航分段（`下载 · 影视? · 浏览` 常驻呈现，不依赖已安装契约插件数量）。
     fn render_modes_switcher(
         &self,
         has_video: bool,
-        has_places: bool,
         cx: &Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let mut items: Vec<(WorkspaceSection, &'static str)> =
@@ -407,9 +399,7 @@ impl Shell {
         if has_video {
             items.push((WorkspaceSection::Video, tr!("影视", "影視", "Video")));
         }
-        if has_places {
-            items.push((WorkspaceSection::Places, tr!("浏览", "瀏覽", "Browse")));
-        }
+        items.push((WorkspaceSection::Places, tr!("浏览", "瀏覽", "Browse")));
         let active_sec = (self.overlay.is_none()).then_some(self.section);
 
         let segments: Vec<AnyElement> = items
@@ -436,12 +426,12 @@ impl Shell {
                     .tab_index(0)
                     .focus_visible(widgets::focus_ring_style)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_workspace_section(sec, window, cx);
+                        this.activate_workspace_tab(sec, window, cx);
                     }))
                     .on_key_down(cx.listener(move |this, event, window, cx| {
                         if widgets::is_keyboard_activate(event) {
                             cx.stop_propagation();
-                            this.switch_workspace_section(sec, window, cx);
+                            this.activate_workspace_tab(sec, window, cx);
                         }
                     }))
                     .child(label);
@@ -515,15 +505,17 @@ impl Shell {
             .into_any_element()
     }
 
-    /// 离线无损工具箱入口按钮：位于插件按钮左侧，有后台无损作业运行时点亮主色圆点与数量。
+    /// 媒体处理工作台入口按钮：位于插件按钮左侧，实时汇总多步流水线、无损作业与独立硬件转码的活跃数。
     fn toolbox_button(&self, tasks: &Tasks, cx: &Context<Self>) -> impl IntoElement {
         let on = self.toolbox_open();
-        let running = tasks
-            .service()
-            .toolbox_jobs()
-            .into_iter()
-            .filter(|j| j.status == solen_app::ToolboxJobStatus::Running)
-            .count();
+        let pipeline_running = tasks.active_postprocess_count();
+        let running = tasks.active_media_processing_count();
+        let progress = tasks.active_postprocess_progress();
+        let dot_color = if pipeline_running > 0 {
+            theme::proc()
+        } else {
+            theme::accent()
+        };
         div()
             .id("toolbox")
             .occlude()
@@ -561,16 +553,29 @@ impl Shell {
                     this.toggle_toolbox(window, cx);
                 }
             }))
-            .when(running > 0, |btn| {
-                btn.child(crate::widgets::dot(theme::accent(), 6.))
+            .when_some(progress, |btn, share| {
+                let share = share.clamp(0.08, 1.0);
+                btn.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            ring::arc(bounds, 2.0, 0., 1., theme::outline(), window);
+                            ring::arc(bounds, 2.0, 0., share, dot_color, window);
+                        },
+                    )
+                    .size(px(13.)),
+                )
             })
-            .child(tr!("工具箱", "工具箱", "Toolbox"))
+            .when(running > 0 && progress.is_none(), |btn| {
+                btn.child(crate::widgets::dot(dot_color, 6.))
+            })
+            .child(tr!("媒体处理", "媒體處理", "Media"))
             .when(running > 0, |btn| {
                 btn.child(
                     div()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::accent())
+                        .text_color(dot_color)
                         .child(running.to_string()),
                 )
             })

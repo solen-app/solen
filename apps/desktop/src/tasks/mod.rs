@@ -75,6 +75,10 @@ pub enum TasksEvent {
     TranscodeChanged,
     /// 后台有损转码配置或组件状态发生了变化
     TranscodeConfigChanged,
+    /// 后台多步媒体后处理流水线作业发生了变化
+    PostprocessChanged,
+    /// 媒体后处理流水线预设列表发生了增删改
+    PostprocessPresetsChanged,
     /// 直播预约状态发生了变化
     LiveReservationChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
@@ -263,6 +267,16 @@ pub struct Tasks {
     browser_statuses: Vec<solen_app::BrowserStatus>,
     /// 会话级「全部必选任务完成后睡眠/关机」实时状态与倒计时缓存
     after_queue: solen_app::AfterQueueState,
+    /// 后台多步媒体后处理流水线作业实时快照（按编号降序）
+    pipeline_jobs: Vec<solen_app::PipelineJob>,
+    /// 后台独立有损转码作业实时快照（按编号降序）
+    transcode_jobs: Vec<solen_app::TranscodeJob>,
+    /// 持久化的媒体后处理流水线预设缓存（供新建下载、已完成舞台与工作台实时同步）
+    pipeline_presets: Vec<solen_app::PipelinePreset>,
+    /// 直播预约内存实时快照（由 `Event::LiveReservationChanged` 同步，渲染零 SQLite 查询）
+    live_reservations: Vec<solen_app::LiveReservation>,
+    /// 当前正由用户手动触发「立即检测」在途探活的直播预约编号集合
+    probing_live_reservations: std::collections::HashSet<solen_app::LiveReservationId>,
     /// 已在本次会话触发过离线媒体摘要回填探测的已完成直链任务集合
     probed_file_summaries: std::collections::HashSet<TaskId>,
     pikpak: PikPak,
@@ -375,6 +389,12 @@ impl Tasks {
                                     && b.items.iter().any(|i| {
                                         matches!(i.probe_state, solen_app::BatchProbeState::Probing)
                                     })
+                            }) || this.live_reservations.iter().any(|r| {
+                                matches!(
+                                    r.status,
+                                    solen_app::LiveReservationStatus::Waiting
+                                        | solen_app::LiveReservationStatus::Polling
+                                )
                             }) {
                                 this.rate_at = Instant::now();
                                 cx.notify();
@@ -387,6 +407,16 @@ impl Tasks {
             });
         let plugin_updates = count_plugin_updates(&service);
         let browser_statuses = service.browser_statuses();
+        let pipeline_jobs = service.postprocess_list().unwrap_or_default();
+        let transcode_jobs = service.transcode_list().unwrap_or_default();
+        let pipeline_presets = service.postprocess_presets().unwrap_or_default();
+        let live_reservations = service.live_reservation_list().unwrap_or_default();
+        let probing_live_reservations: std::collections::HashSet<solen_app::LiveReservationId> =
+            live_reservations
+                .iter()
+                .filter(|r| service.is_live_reservation_probing(r.id))
+                .map(|r| r.id)
+                .collect();
         let first_auto_start_hint_armed =
             rows.is_empty() && batches.is_empty() && settings.folder.is_none();
         let mut tasks = Tasks {
@@ -409,6 +439,11 @@ impl Tasks {
             plugin_updates,
             browser_statuses,
             after_queue: solen_app::AfterQueueState::default(),
+            pipeline_jobs,
+            transcode_jobs,
+            pipeline_presets,
+            live_reservations,
+            probing_live_reservations,
             probed_file_summaries: std::collections::HashSet::new(),
             pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
@@ -719,14 +754,63 @@ impl Tasks {
             Event::ToolboxChanged(_) => {
                 cx.emit(TasksEvent::ToolboxChanged);
             }
-            Event::TranscodeChanged(_) => {
+            Event::TranscodeChanged(job) => {
+                if let Some(slot) = self.transcode_jobs.iter_mut().find(|j| j.id == job.id) {
+                    *slot = *job;
+                } else {
+                    self.transcode_jobs.insert(0, *job);
+                }
                 cx.emit(TasksEvent::TranscodeChanged);
             }
             Event::TranscodeConfigChanged(_) => {
                 cx.emit(TasksEvent::TranscodeConfigChanged);
             }
-            Event::LiveReservationChanged(_) => {
+            Event::PostprocessChanged(job) => {
+                if let Some(slot) = self.pipeline_jobs.iter_mut().find(|j| j.id == job.id) {
+                    *slot = *job;
+                } else {
+                    self.pipeline_jobs.insert(0, *job);
+                }
+                cx.emit(TasksEvent::PostprocessChanged);
+            }
+            Event::PostprocessPresetsChanged => {
+                if let Ok(presets) = self.service.postprocess_presets() {
+                    self.pipeline_presets = presets;
+                }
+                cx.emit(TasksEvent::PostprocessPresetsChanged);
+            }
+            Event::LiveReservationChanged(reservation) => {
+                if !Self::is_sentinel_live_reservation(&reservation) {
+                    self.probing_live_reservations.remove(&reservation.id);
+                }
+                if let Some(slot) = self
+                    .live_reservations
+                    .iter_mut()
+                    .find(|r| r.id == reservation.id)
+                {
+                    *slot = *reservation;
+                } else {
+                    self.live_reservations.insert(0, *reservation);
+                }
                 cx.emit(TasksEvent::LiveReservationChanged);
+            }
+            Event::LiveReservationProbing { id, probing } => {
+                let changed = if probing {
+                    self.probing_live_reservations.insert(id)
+                } else {
+                    self.probing_live_reservations.remove(&id)
+                };
+                if changed {
+                    cx.emit(TasksEvent::LiveReservationChanged);
+                }
+            }
+            Event::LiveReservationRemoved { id } => {
+                self.probing_live_reservations.remove(&id);
+                let before = self.live_reservations.len();
+                self.live_reservations.retain(|r| r.id != id);
+                if self.live_reservations.len() != before {
+                    cx.emit(TasksEvent::LiveReservationChanged);
+                }
             }
             Event::BrowserHandoffFailed { browser, reason } => {
                 let name = browser.display_name();
@@ -1268,6 +1352,115 @@ impl Tasks {
 
     pub fn batches(&self) -> &[solen_app::Batch] {
         &self.batches
+    }
+
+    pub fn pipeline_presets(&self) -> &[solen_app::PipelinePreset] {
+        &self.pipeline_presets
+    }
+
+    /// 内存缓存的全部直播预约列表（渲染路径零 SQLite 查询）。
+    pub fn live_reservations(&self) -> &[solen_app::LiveReservation] {
+        &self.live_reservations
+    }
+
+    /// 按编号读取内存缓存中的单条直播预约。
+    pub fn live_reservation(
+        &self,
+        id: solen_app::LiveReservationId,
+    ) -> Option<&solen_app::LiveReservation> {
+        self.live_reservations.iter().find(|r| r.id == id)
+    }
+
+    /// 指定直播预约是否正处于手动触发的在途开播探测中。
+    pub fn is_live_reservation_probing(&self, id: solen_app::LiveReservationId) -> bool {
+        self.probing_live_reservations.contains(&id)
+    }
+
+    /// 判断一条直播预约是否应当作为守候条目显示在左栏「等待开播」分组中。
+    pub fn is_sentinel_live_reservation(res: &solen_app::LiveReservation) -> bool {
+        matches!(
+            res.status,
+            solen_app::LiveReservationStatus::Waiting
+                | solen_app::LiveReservationStatus::Polling
+                | solen_app::LiveReservationStatus::Failed
+        )
+    }
+
+    /// 当前是否存在需要在左栏「等待开播」分组中呈现的直播预约。
+    pub fn has_visible_live_reservations(&self) -> bool {
+        self.live_reservations
+            .iter()
+            .any(Self::is_sentinel_live_reservation)
+    }
+
+    /// 下载工作区是否存在任何左栏条目（单任务、批次或等待开播的直播预约）。
+    pub fn has_workspace_items(&self) -> bool {
+        !self.rows.is_empty() || !self.batches.is_empty() || self.has_visible_live_reservations()
+    }
+
+    /// 正在排队或运行中的后台多步流水线作业数量。
+    pub fn active_postprocess_count(&self) -> usize {
+        self.pipeline_jobs
+            .iter()
+            .filter(|j| j.status.is_active())
+            .count()
+    }
+
+    /// 正在排队或运行中的独立后台转码作业数量。
+    pub fn active_transcode_count(&self) -> usize {
+        self.transcode_jobs
+            .iter()
+            .filter(|j| j.status.is_active())
+            .count()
+    }
+
+    /// 汇总当前所有活跃的媒体处理作业数（多步流水线 + 独立无损处理 + 独立硬件转码）。
+    pub fn active_media_processing_count(&self) -> usize {
+        let lossless = self
+            .service
+            .toolbox_jobs()
+            .into_iter()
+            .filter(|j| j.status == solen_app::ToolboxJobStatus::Running)
+            .count();
+        self.active_postprocess_count() + self.active_transcode_count() + lossless
+    }
+
+    /// 当前活跃后台后处理/转码作业的平均进度（0.0..=1.0），供顶栏环形进度感知。
+    pub fn active_postprocess_progress(&self) -> Option<f32> {
+        let mut count = 0usize;
+        let mut sum = 0f32;
+        for job in self.pipeline_jobs.iter().filter(|j| j.status.is_active()) {
+            count += 1;
+            sum += f32::from(job.progress_permille.min(1000)) / 1000.0;
+        }
+        for job in self.transcode_jobs.iter().filter(|j| j.status.is_active()) {
+            count += 1;
+            sum += f32::from(job.progress_permille.min(1000)) / 1000.0;
+        }
+        (count > 0).then(|| sum / count as f32)
+    }
+
+    /// 查询与指定下载任务关联的最新一条后处理流水线作业（按编号降序取首条）。
+    pub fn latest_postprocess_job_for_task(&self, id: TaskId) -> Option<&solen_app::PipelineJob> {
+        self.pipeline_jobs
+            .iter()
+            .find(|j| j.source_task_id == Some(id))
+    }
+
+    /// 读取指定下载任务绑定的后处理策略（读取失败时回退为 `Auto`）。
+    pub fn task_postprocess_binding(&self, id: TaskId) -> solen_app::TaskPostprocessBinding {
+        self.service
+            .task_postprocess_binding(id)
+            .unwrap_or_default()
+    }
+
+    /// 刷新后台流水线作业缓存（例如清空已结束记录后立即同步视图）。
+    pub fn refresh_postprocess_jobs(&mut self, cx: &mut Context<Self>) {
+        if let Ok(jobs) = self.service.postprocess_list() {
+            self.pipeline_jobs = jobs;
+            cx.emit(TasksEvent::PostprocessChanged);
+            cx.notify();
+        }
     }
 
     pub fn batch(&self, id: solen_app::BatchId) -> Option<&solen_app::Batch> {

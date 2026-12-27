@@ -203,6 +203,7 @@ pub(crate) fn recover_interrupted_live_reservations(tx: &Transaction<'_>) -> Res
     let poll_n = tx.execute(
         "UPDATE live_reservation
          SET status = 'polling',
+             start_at = MAX(start_at, ?1),
              active_task_id = NULL,
              segment_started_at = NULL,
              last_error = NULL
@@ -531,11 +532,13 @@ pub(crate) struct NewLiveReservationRow<'a> {
     pub segment_minutes: Option<u32>,
     pub poll_interval_secs: u32,
     pub max_wait_minutes: u32,
+    pub postprocess_preset_id: Option<&'a str>,
 }
 
 /// 更新直播预约状态的补丁参数。
 pub(crate) struct LiveReservationPatch<'a> {
     pub status: LiveReservationStatus,
+    pub start_at: Option<i64>,
     pub active_task_id: Option<TaskId>,
     pub segment_started_at: Option<i64>,
     pub recorded_task_ids: &'a [TaskId],
@@ -559,8 +562,8 @@ pub(crate) fn insert_live_reservation(
     tx.execute(
         "INSERT INTO live_reservation (
             title, url, headers_json, folder, start_at, end_at, segment_minutes,
-            poll_interval_secs, max_wait_minutes, status, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            poll_interval_secs, max_wait_minutes, status, created_at, postprocess_preset_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             row.title,
             row.url,
@@ -573,6 +576,7 @@ pub(crate) fn insert_live_reservation(
             i64::from(row.max_wait_minutes),
             initial_status.code(),
             now,
+            row.postprocess_preset_id,
         ],
     )?;
     let id = LiveReservationId(tx.last_insert_rowid());
@@ -588,7 +592,7 @@ pub(crate) fn get_live_reservation(
         "SELECT id, title, url, folder, start_at, end_at, segment_minutes,
                 poll_interval_secs, max_wait_minutes, status, active_task_id,
                 segment_started_at, recorded_task_ids_json, last_probe_at, last_error,
-                created_at, finished_at
+                created_at, finished_at, postprocess_preset_id
          FROM live_reservation WHERE id = ?1",
         params![id.0],
         map_live_reservation,
@@ -619,7 +623,7 @@ pub(crate) fn list_live_reservations(tx: &Transaction<'_>) -> Result<Vec<LiveRes
         "SELECT id, title, url, folder, start_at, end_at, segment_minutes,
                 poll_interval_secs, max_wait_minutes, status, active_task_id,
                 segment_started_at, recorded_task_ids_json, last_probe_at, last_error,
-                created_at, finished_at
+                created_at, finished_at, postprocess_preset_id
          FROM live_reservation
          ORDER BY id DESC
          LIMIT 200",
@@ -639,7 +643,7 @@ pub(crate) fn list_active_live_reservations(
         "SELECT id, title, url, folder, start_at, end_at, segment_minutes,
                 poll_interval_secs, max_wait_minutes, status, active_task_id,
                 segment_started_at, recorded_task_ids_json, last_probe_at, last_error,
-                created_at, finished_at
+                created_at, finished_at, postprocess_preset_id
          FROM live_reservation
          WHERE status IN ('waiting', 'polling', 'recording')
          ORDER BY start_at ASC, id ASC",
@@ -674,7 +678,7 @@ pub(crate) fn update_live_reservation_state_guarded(
     let ids_json = serde_json::to_string(&ids_raw)
         .map_err(|e| Error::InvalidInput(format!("序列化录制分段列表失败：{e}")))?;
     let placeholders: Vec<String> = (0..expected_from.len())
-        .map(|i| format!("?{}", i + 9))
+        .map(|i| format!("?{}", i + 10))
         .collect();
     let sql = format!(
         "UPDATE live_reservation
@@ -684,7 +688,8 @@ pub(crate) fn update_live_reservation_state_guarded(
              recorded_task_ids_json = ?5,
              last_probe_at = ?6,
              last_error = ?7,
-             finished_at = ?8
+             finished_at = ?8,
+             start_at = COALESCE(?9, start_at)
          WHERE id = ?1 AND status IN ({})",
         placeholders.join(", ")
     );
@@ -712,6 +717,10 @@ pub(crate) fn update_live_reservation_state_guarded(
             rusqlite::types::Value::Null,
             rusqlite::types::Value::Integer,
         ),
+        patch.start_at.map_or(
+            rusqlite::types::Value::Null,
+            rusqlite::types::Value::Integer,
+        ),
     ];
     for st in expected_from {
         values.push(rusqlite::types::Value::Text(st.code().to_owned()));
@@ -729,6 +738,75 @@ pub(crate) fn delete_live_reservation(
 ) -> Result<bool, Error> {
     let n = tx.execute("DELETE FROM live_reservation WHERE id = ?1", params![id.0])?;
     Ok(n > 0)
+}
+
+/// 将处于 `waiting`、`polling` 或 `failed` 的直播预约切换至立即探测状态（`polling`）：
+/// - 原为 `failed` 时校验活跃直播预约上限，并重置 `start_at = now`、`finished_at = NULL`；
+/// - 原为 `waiting` 且 `start_at > now` 时将 `start_at` 提前至 `now`；
+/// - 原为 `polling` 且已临近或超过等待窗口时顺延 `start_at = now`；
+/// - 清空 `last_error`，返回更新后的快照及是否发生了持久化字段变化。
+pub(crate) fn prepare_live_reservation_probe_now(
+    tx: &Transaction<'_>,
+    id: LiveReservationId,
+    max_active: usize,
+) -> Result<(LiveReservation, bool), Error> {
+    let now = unix_now();
+    let Some(existing) = get_live_reservation(tx, id)? else {
+        return Err(Error::InvalidInput(format!("未找到直播预约 #{}", id.0)));
+    };
+    if existing.end_at.is_some_and(|end| now >= end) {
+        return Err(Error::InvalidInput(
+            "该直播预约已超过计划结束时间，请重新创建预约".to_owned(),
+        ));
+    }
+    match existing.status {
+        LiveReservationStatus::Waiting
+        | LiveReservationStatus::Polling
+        | LiveReservationStatus::Failed => {}
+        LiveReservationStatus::Recording
+        | LiveReservationStatus::Done
+        | LiveReservationStatus::Cancelled => {
+            return Err(Error::InvalidInput(format!(
+                "直播预约 #{} 当前状态不支持立即检测",
+                id.0
+            )));
+        }
+    }
+    if existing.status == LiveReservationStatus::Failed {
+        let active_count = count_active_live_reservations(tx)?;
+        if active_count >= max_active {
+            return Err(Error::InvalidInput(format!(
+                "活跃直播预约最多同时保留 {max_active} 条"
+            )));
+        }
+    }
+    let new_start_at = match existing.status {
+        LiveReservationStatus::Failed => now,
+        LiveReservationStatus::Waiting => existing.start_at.min(now),
+        LiveReservationStatus::Polling => existing.start_at.max(now),
+        LiveReservationStatus::Recording
+        | LiveReservationStatus::Done
+        | LiveReservationStatus::Cancelled => existing.start_at,
+    };
+    let updated = tx.execute(
+        "UPDATE live_reservation
+         SET status = 'polling',
+             start_at = ?2,
+             last_error = NULL,
+             finished_at = NULL
+         WHERE id = ?1 AND status IN ('waiting', 'polling', 'failed')",
+        params![id.0, new_start_at],
+    )?;
+    if updated == 0 {
+        return Err(Error::InvalidInput(format!(
+            "直播预约 #{} 状态已变更，无法立即检测",
+            id.0
+        )));
+    }
+    let fresh = get_live_reservation(tx, id)?
+        .ok_or_else(|| Error::InvalidInput(format!("未找到直播预约 #{}", id.0)))?;
+    let changed = fresh != existing;
+    Ok((fresh, changed))
 }
 
 fn map_transcode_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscodeJob> {
@@ -811,6 +889,7 @@ fn map_live_reservation(row: &rusqlite::Row<'_>) -> rusqlite::Result<LiveReserva
     let last_error: Option<String> = row.get(14)?;
     let created_at: i64 = row.get(15)?;
     let finished_at: Option<i64> = row.get(16)?;
+    let postprocess_preset_id: Option<String> = row.get(17)?;
 
     Ok(LiveReservation {
         id,
@@ -830,6 +909,7 @@ fn map_live_reservation(row: &rusqlite::Row<'_>) -> rusqlite::Result<LiveReserva
         last_error,
         created_at,
         finished_at,
+        postprocess_preset_id,
     })
 }
 

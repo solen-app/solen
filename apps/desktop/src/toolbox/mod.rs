@@ -1,161 +1,103 @@
-//! 离线无损工具箱视图（`ToolboxView`）：
-//! 占满顶栏以下的覆层（与设置页、插件页同级），支持从已完成音视频任务一键带入或选择任意本地媒体文件，
-//! 离线探测轨道并执行无损转封装、提取原音轨、混流外挂音轨与软字幕、关键帧截取与同规格拼接。
+//! 统一媒体处理工作台（`ToolboxView`）：
+//! 占满顶栏以下的全宽工作台覆层，集成「左侧流水线预设与独立后台处理队列 + 右侧多轨时间线与横向模块化组装流水线」。
+//!
+//! 架构约束：
+//! - 所有内置步骤与协议第 3 版插件步骤均通过 `service.postprocess_presets()` 动态聚合的
+//!   `PipelineStepCatalogItem` 渲染，主程序代码零特定插件名硬编码；
+//! - 源媒体文件全程只读，结果经后台独立队列写入新文件（重名自动编号），绝不抢占网络下载并发名额。
 
-mod render;
-mod transcode;
-
-pub use self::render::is_toolbox_media_file;
-pub use self::transcode::TranscodePresetChoice;
+mod pipeline;
+mod sidebar;
+mod timeline;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Subscription, Task, Window,
 };
 use solen_app::toolbox::{
-    AudioExportFormat, CancelToken, ClipRange, CompatibilityReport, ConcatRequest, ConflictPolicy,
-    ExternalAudioInput, ExternalSubtitleInput, ExtractAudioRequest, KeyframeAlign, MediaProbe,
-    RemuxRequest, StreamKind, SubtitleCompatPolicy, TargetContainer, ToolboxRequest,
-    TrackSelection, default_output_path, parse_user_timestamp_us,
+    ConflictPolicy, MediaProbe, StreamKind, format_timestamp_us, parse_user_timestamp_us,
 };
 use solen_app::{
-    LiveReservation, TargetVideoCodec, ToolboxJob, ToolboxJobId, ToolboxJobStatus,
-    TranscodeEnvReport, TranscodeJob,
+    AutoTriggerRule, NewPipelineJobRequest, PROCESSOR_LOSSLESS, PipelineJob, PipelineJobId,
+    PipelinePreset, PipelineStep, PipelineStepCatalogItem, SavePipelinePreset, TaskId,
+    TranscodeEnvReport, is_pipeline_all_lossless, normalize_step_uids,
 };
 
 use crate::tasks::{Tasks, TasksEvent};
 
-/// 无损工具箱向主窗口发出的事件。
+/// 媒体处理工作台向主窗口发出的事件。
 pub enum ToolboxEvent {
     Dismissed,
+    /// 用户点击「前往插件市场扩展…」时请求主窗口切换至插件管理页。
+    OpenPlugins,
 }
 
-/// 左侧工作模式（4 项离线无损模式 + 独立后台有损硬件转码队列 + 直播预约）。
+/// 当前展开的真实浮动下拉菜单。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolboxMode {
-    Remux,
-    ExtractAudio,
-    MuxExternal,
-    ClipConcat,
-    Transcode,
-    LiveReservation,
+pub(super) enum OpenMenu {
+    None,
+    /// 顶栏「新下载自动应用 ▾」
+    AutoTrigger,
+    /// 流水线画布「+ 添加步骤 ▾」
+    AddStep,
+    /// 时间线区「选择/切换媒体文件 ▾」
+    SwitchFile,
 }
 
-/// 截取 / 拼接模式的子页签。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClipConcatSubmode {
-    Clip,
-    Concat,
-}
-
-/// 用户对单条源轨道的勾选与元数据覆写状态。
-#[derive(Debug, Clone)]
-pub(super) struct TrackEdit {
-    pub stream_index: usize,
-    pub selected: bool,
-    pub language: Option<String>,
-    pub title: Option<String>,
-    pub default: bool,
-}
-
-/// 外挂音轨编辑项。
-#[derive(Debug, Clone)]
-pub(super) struct ExternalAudioDraft {
-    pub path: PathBuf,
-    pub language: Option<String>,
-    pub title: String,
-    pub default: bool,
-}
-
-/// 外挂软字幕编辑项。
-#[derive(Debug, Clone)]
-pub(super) struct ExternalSubtitleDraft {
-    pub path: PathBuf,
-    pub language: Option<String>,
-    pub title: String,
-    pub default: bool,
-}
-
+/// 媒体处理工作台主视图状态。
 pub struct ToolboxView {
     pub(super) tasks: Entity<Tasks>,
     pub(super) home: Option<PathBuf>,
-    pub(super) mode: ToolboxMode,
-    pub(super) clip_submode: ClipConcatSubmode,
-    /// 当前加载的主本地媒体文件
+    /// 所有持久化预设与动态聚合的可用步骤目录
+    pub(super) presets: Vec<PipelinePreset>,
+    pub(super) catalog: Vec<PipelineStepCatalogItem>,
+    /// 当前正在编辑的预设编号（`None` 表示尚未保存的新建预设草稿）
+    pub(super) active_preset_id: Option<String>,
+    pub(super) preset_name_input: Entity<InputState>,
+    pub(super) auto_trigger: AutoTriggerRule,
+    pub(super) steps: Vec<PipelineStep>,
+    pub(super) selected_step: Option<usize>,
+    pub(super) dirty: bool,
+    pub(super) next_step_seq: usize,
+    /// 为当前选中步骤的字符串参数维护的输入框映射（按参数 `key` 索引）
+    pub(super) param_text_inputs: BTreeMap<String, Entity<InputState>>,
+    pub(super) param_inputs_step_uid: Option<String>,
+    /// 当前载入的本地媒体文件（`None` 时处于纯预设编辑态）
     pub(super) source_path: Option<PathBuf>,
+    pub(super) source_task_id: Option<TaskId>,
     pub(super) probing: bool,
     pub(super) probe_error: Option<String>,
     pub(super) probe: Option<MediaProbe>,
-    /// 源轨道勾选与覆盖状态（按流下标）
-    pub(super) track_edits: BTreeMap<usize, TrackEdit>,
-    /// 提音轨模式勾选的音轨下标集合
-    pub(super) extract_streams: BTreeSet<usize>,
-    pub(super) audio_format: AudioExportFormat,
-    /// 转封装 / 混流 / 截取 / 拼接目标容器
-    pub(super) target_container: TargetContainer,
-    pub(super) preserve_chapters: bool,
-    pub(super) preserve_cover: bool,
-    pub(super) preserve_metadata: bool,
-    pub(super) subtitle_policy: SubtitleCompatPolicy,
-    /// 实时兼容性预检结果与预检失败原因
-    pub(super) compat: Option<CompatibilityReport>,
-    pub(super) compat_error: Option<String>,
-    pub(super) compat_checking: bool,
-    /// 外挂音轨与外挂软字幕草稿
-    pub(super) external_audios: Vec<ExternalAudioDraft>,
-    pub(super) external_subtitles: Vec<ExternalSubtitleDraft>,
-    /// 关键帧截取起止时间输入框与离线对齐结果
+    /// 时间线保留勾选的源轨道下标集合与入出点输入框
+    pub(super) selected_streams: BTreeSet<usize>,
     pub(super) clip_start_input: Entity<InputState>,
     pub(super) clip_end_input: Entity<InputState>,
-    pub(super) keyframe_align: Option<KeyframeAlign>,
-    pub(super) keyframe_probing: bool,
-    /// 拼接分段列表与自动章节选项
-    pub(super) concat_inputs: Vec<PathBuf>,
-    pub(super) concat_chapters: bool,
-    /// 自定义输出目录（None 时默认输出到源文件所在目录）
+    /// 通过时间线按钮挂载的外挂字幕/音轨路径（同步到 `mux-external` 步骤）
+    pub(super) external_subtitle_path: Option<PathBuf>,
+    pub(super) external_audio_path: Option<PathBuf>,
+    /// 自定义输出目录（`None` 时默认与源文件同目录）
     pub(super) output_dir: Option<PathBuf>,
-    /// 冲突策略（默认自动编号，永不覆盖原文件）
-    pub(super) conflict: ConflictPolicy,
-    /// 最近一次发起操作的局部提示或报错
-    pub(super) feedback: Option<(String, bool)>,
-    /// 会话内离线工具箱作业快照列表
-    pub(super) jobs: Vec<ToolboxJob>,
-    /// 后台有损转码环境探测结果与状态
+    /// 后台多步流水线作业实时快照
+    pub(super) jobs: Vec<PipelineJob>,
+    /// 本地 FFmpeg / 硬件编码环境探测摘要（供硬件编码步骤参考）
     pub(super) transcode_env: Option<TranscodeEnvReport>,
-    pub(super) transcode_probing: bool,
-    pub(super) transcode_jobs: Vec<TranscodeJob>,
-    pub(super) transcode_preset: TranscodePresetChoice,
-    pub(super) target_size_mb_input: Entity<InputState>,
-    pub(super) target_size_codec: TargetVideoCodec,
-    pub(super) mp3_bitrate_kbps: u16,
-    /// 直播预约表单输入与持久化列表
-    pub(super) live_reservations: Vec<LiveReservation>,
-    pub(super) live_url_input: Entity<InputState>,
-    pub(super) live_title_input: Entity<InputState>,
-    pub(super) live_delay_mins_input: Entity<InputState>,
-    pub(super) live_duration_mins_input: Entity<InputState>,
-    pub(super) live_segment_mins_input: Entity<InputState>,
-    /// 后台异步探测任务句柄（换文件时自动取消旧探测）
+    /// 当前打开的浮动下拉菜单
+    pub(super) open_menu: OpenMenu,
+    /// 浮动下拉触发器坐标测量存储（用于自动上下翻转防裁切）
+    pub(super) anchors: crate::widgets::AnchorStore,
+    /// 最近一次操作的局部反馈（内容, 是否错误）
+    pub(super) feedback: Option<(String, bool)>,
+    /// 后台异步探测任务句柄
     probe_task: Option<Task<()>>,
-    compat_task: Option<Task<()>>,
-    keyframe_task: Option<Task<()>>,
     transcode_probe_task: Option<Task<()>>,
-    keyframe_cancel: Option<CancelToken>,
+    _name_sub: Subscription,
     _tasks_sub: Subscription,
 }
 
 impl EventEmitter<ToolboxEvent> for ToolboxView {}
-
-impl Drop for ToolboxView {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.keyframe_cancel.take() {
-            cancel.cancel();
-        }
-    }
-}
 
 impl ToolboxView {
     pub fn new(
@@ -165,6 +107,11 @@ impl ToolboxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let preset_name_input = cx.new(|cx| {
+            crate::i18n::input(window, cx, || {
+                tr!("输入预设名称…", "輸入預設名稱…", "Preset name…")
+            })
+        });
         let clip_start_input = cx.new(|cx| {
             let mut state = crate::i18n::input(window, cx, || "00:00:00");
             state.set_value("00:00:00", window, cx);
@@ -176,85 +123,54 @@ impl ToolboxView {
             })
         });
 
-        let target_size_mb_input = cx.new(|cx| {
-            let mut state = crate::i18n::input(window, cx, || "25");
-            state.set_value("25", window, cx);
-            state
-        });
-        let live_url_input = cx.new(|cx| {
-            crate::i18n::input(window, cx, || {
-                tr!(
-                    "直播流地址（https://…/live.m3u8）",
-                    "直播串流網址（https://…/live.m3u8）",
-                    "Live stream URL (https://…/live.m3u8)"
-                )
-            })
-        });
-        let live_title_input = cx.new(|cx| {
-            crate::i18n::input(window, cx, || {
-                tr!(
-                    "标题（留空自动识别）",
-                    "標題（留空自動識別）",
-                    "Title (optional)"
-                )
-            })
-        });
-        let live_delay_mins_input = cx.new(|cx| {
-            let mut state = crate::i18n::input(window, cx, || {
-                tr!(
-                    "延迟开始（分钟，0=立即）",
-                    "延遲開始（分鐘，0=立即）",
-                    "Start delay (min, 0=now)"
-                )
-            });
-            state.set_value("0", window, cx);
-            state
-        });
-        let live_duration_mins_input = cx.new(|cx| {
-            crate::i18n::input(window, cx, || {
-                tr!(
-                    "定时停止（分钟，可空）",
-                    "定時停止（分鐘，可空）",
-                    "Stop after (min, optional)"
-                )
-            })
-        });
-        let live_segment_mins_input = cx.new(|cx| {
-            crate::i18n::input(window, cx, || {
-                tr!(
-                    "定时分段（分钟，可空）",
-                    "定時分段（分鐘，可空）",
-                    "Split every (min, optional)"
-                )
-            })
+        let svc = tasks.read(cx).service().clone();
+        let report = svc.postprocess_catalog().ok();
+        let presets = report
+            .as_ref()
+            .map(|r| r.presets.clone())
+            .unwrap_or_default();
+        let catalog = report
+            .map(|r| r.catalog)
+            .unwrap_or_else(solen_app::builtin_step_catalog);
+        let jobs = svc.postprocess_list().unwrap_or_default();
+
+        let _name_sub = cx.observe(&preset_name_input, |this: &mut Self, _, cx| {
+            let current = this.preset_name_input.read(cx).value().to_string();
+            let saved_name = this
+                .active_preset_id
+                .as_deref()
+                .and_then(|id| this.presets.iter().find(|p| p.id == id))
+                .map(display_preset_name);
+            if saved_name.as_deref().is_some_and(|n| n != current.trim()) {
+                this.dirty = true;
+            }
+            cx.notify();
         });
 
-        let service_init = tasks.read(cx).service().clone();
-        let jobs = service_init.toolbox_jobs();
-        let transcode_jobs = service_init.transcode_list().unwrap_or_default();
-        let live_reservations = service_init.live_reservation_list().unwrap_or_default();
         let _tasks_sub = cx.subscribe(&tasks, |this: &mut Self, tasks, event: &TasksEvent, cx| {
             let svc = tasks.read(cx).service();
             match event {
-                TasksEvent::ToolboxChanged => {
-                    this.jobs = svc.toolbox_jobs();
+                TasksEvent::PostprocessChanged => {
+                    if let Ok(list) = svc.postprocess_list() {
+                        this.jobs = list;
+                    }
                     cx.notify();
                 }
-                TasksEvent::TranscodeChanged => {
-                    if let Ok(list) = svc.transcode_list() {
-                        this.transcode_jobs = list;
+                TasksEvent::PostprocessPresetsChanged | TasksEvent::PluginsChanged => {
+                    if let Ok(report) = svc.postprocess_catalog() {
+                        this.presets = report.presets;
+                        this.catalog = report.catalog;
+                        // 若当前选中的预设在外部被删，回退到首条预设
+                        if let Some(active_id) = this.active_preset_id.clone()
+                            && !this.presets.iter().any(|p| p.id == active_id)
+                        {
+                            this.active_preset_id = None;
+                        }
                     }
                     cx.notify();
                 }
                 TasksEvent::TranscodeConfigChanged => {
                     this.refresh_transcode_env(cx);
-                    cx.notify();
-                }
-                TasksEvent::LiveReservationChanged => {
-                    if let Ok(list) = svc.live_reservation_list() {
-                        this.live_reservations = list;
-                    }
-                    cx.notify();
                 }
                 _ => {}
             }
@@ -263,704 +179,194 @@ impl ToolboxView {
         let mut view = Self {
             tasks,
             home,
-            mode: ToolboxMode::Remux,
-            clip_submode: ClipConcatSubmode::Clip,
+            presets,
+            catalog,
+            active_preset_id: None,
+            preset_name_input,
+            auto_trigger: AutoTriggerRule::Manual,
+            steps: Vec::new(),
+            selected_step: None,
+            dirty: false,
+            next_step_seq: 100,
+            param_text_inputs: BTreeMap::new(),
+            param_inputs_step_uid: None,
             source_path: None,
+            source_task_id: None,
             probing: false,
             probe_error: None,
             probe: None,
-            track_edits: BTreeMap::new(),
-            extract_streams: BTreeSet::new(),
-            audio_format: AudioExportFormat::Auto,
-            target_container: TargetContainer::Mp4,
-            preserve_chapters: true,
-            preserve_cover: true,
-            preserve_metadata: true,
-            subtitle_policy: SubtitleCompatPolicy::ConvertToMovText,
-            compat: None,
-            compat_error: None,
-            compat_checking: false,
-            external_audios: Vec::new(),
-            external_subtitles: Vec::new(),
+            selected_streams: BTreeSet::new(),
             clip_start_input,
             clip_end_input,
-            keyframe_align: None,
-            keyframe_probing: false,
-            concat_inputs: Vec::new(),
-            concat_chapters: true,
+            external_subtitle_path: None,
+            external_audio_path: None,
             output_dir: None,
-            conflict: ConflictPolicy::AutoNumber,
-            feedback: None,
             jobs,
             transcode_env: None,
-            transcode_probing: false,
-            transcode_jobs,
-            transcode_preset: TranscodePresetChoice::CompatibleMp4,
-            target_size_mb_input,
-            target_size_codec: TargetVideoCodec::H264,
-            mp3_bitrate_kbps: 192,
-            live_reservations,
-            live_url_input,
-            live_title_input,
-            live_delay_mins_input,
-            live_duration_mins_input,
-            live_segment_mins_input,
+            open_menu: OpenMenu::None,
+            anchors: crate::widgets::AnchorStore::new(),
+            feedback: None,
             probe_task: None,
-            compat_task: None,
-            keyframe_task: None,
             transcode_probe_task: None,
-            keyframe_cancel: None,
+            _name_sub,
             _tasks_sub,
         };
-        if let Some(path) = initial_path {
-            view.load_source(path, cx);
+
+        if let Some(first_id) = view.presets.first().map(|p| p.id.clone()) {
+            view.select_preset(&first_id, window, cx);
+        } else {
+            view.create_new_preset(window, cx);
         }
         view.refresh_transcode_env(cx);
+        if let Some(path) = initial_path {
+            view.load_source(path, None, window, cx);
+        }
         view
     }
 
-    /// 载入本地媒体文件并触发后台离线探测。
-    pub fn load_source(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        // 切文件时先取消并清理旧文件的预检与关键帧扫描任务
-        self.compat_task = None;
-        self.compat_checking = false;
-        self.compat = None;
-        self.compat_error = None;
-        if let Some(cancel) = self.keyframe_cancel.take() {
-            cancel.cancel();
+    /// 供主窗口处理 `Esc` 键：若当前展开了下拉菜单则仅收起菜单并返回 `true`，否则返回 `false` 交由主窗口关闭工作台。
+    pub fn dismiss_open_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.open_menu != OpenMenu::None {
+            self.open_menu = OpenMenu::None;
+            cx.notify();
+            return true;
         }
-        self.keyframe_task = None;
-        self.keyframe_probing = false;
-        self.keyframe_align = None;
-
-        self.source_path = Some(path.clone());
-        self.probing = true;
-        self.probe_error = None;
-        self.probe = None;
-        self.feedback = None;
-        self.track_edits.clear();
-        self.extract_streams.clear();
-        if self.concat_inputs.is_empty() {
-            self.concat_inputs.push(path.clone());
-        } else {
-            self.concat_inputs[0] = path.clone();
-        }
-        let handle = self.tasks.read(cx).service().clone();
-        let path_for_probe = path.clone();
-        self.probe_task = Some(cx.spawn(async move |this, cx| {
-            let join = handle.toolbox_probe(path_for_probe);
-            let result = join.await;
-            let _ = this.update(cx, |this, cx| {
-                this.probing = false;
-                match result {
-                    Ok(Ok(probe)) => {
-                        // 默认目标容器：源文件是 MP4/MOV 时默认建议 MKV，否则默认 MP4
-                        let lower = probe.container.to_ascii_lowercase();
-                        this.target_container = if lower.contains("mp4") || lower.contains("mov") {
-                            TargetContainer::Mkv
-                        } else {
-                            TargetContainer::Mp4
-                        };
-                        for track in &probe.tracks {
-                            this.track_edits.insert(
-                                track.index,
-                                TrackEdit {
-                                    stream_index: track.index,
-                                    selected: true,
-                                    language: track.language.clone(),
-                                    title: track.title.clone(),
-                                    default: track.is_default,
-                                },
-                            );
-                            if track.kind == StreamKind::Audio {
-                                this.extract_streams.insert(track.index);
-                            }
-                        }
-                        this.probe = Some(probe);
-                        this.refresh_compatibility(cx);
-                    }
-                    Ok(Err(err)) => {
-                        this.probe_error = Some(err.to_string());
-                    }
-                    Err(_) => {
-                        this.probe_error = Some(
-                            tr!(
-                                "离线探测任务异常中止",
-                                "離線探測任務異常中止",
-                                "Offline probe aborted unexpectedly"
-                            )
-                            .to_owned(),
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
+        false
     }
 
-    pub(super) fn pick_source_file(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(
-                tr!(
-                    "选择本地媒体文件",
-                    "選擇本機媒體檔案",
-                    "Choose local media file"
-                )
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(mut paths))) = picked.await
-                && !paths.is_empty()
-            {
-                let path = paths.swap_remove(0);
-                let _ = this.update(cx, |this, cx| this.load_source(path, cx));
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn pick_output_dir(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(tr!("选择输出目录", "選擇輸出目錄", "Choose output folder").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(mut paths))) = picked.await
-                && !paths.is_empty()
-            {
-                let dir = paths.swap_remove(0);
-                let _ = this.update(cx, |this, cx| {
-                    this.output_dir = Some(dir);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn pick_external_subtitle(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(
-                tr!(
-                    "选择外挂软字幕（.srt / .vtt / .ass）",
-                    "選擇外掛軟字幕（.srt / .vtt / .ass）",
-                    "Choose subtitle files (.srt / .vtt / .ass)"
-                )
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| {
-                    for path in paths {
-                        let title = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Subtitle")
-                            .to_owned();
-                        this.external_subtitles.push(ExternalSubtitleDraft {
-                            path,
-                            language: Some("zho".to_owned()),
-                            title,
-                            default: this.external_subtitles.is_empty(),
-                        });
-                    }
-                    this.refresh_compatibility(cx);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn pick_external_audio(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(
-                tr!(
-                    "选择外挂音轨文件",
-                    "選擇外掛音軌檔案",
-                    "Choose audio track files"
-                )
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| {
-                    for path in paths {
-                        let title = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Audio")
-                            .to_owned();
-                        this.external_audios.push(ExternalAudioDraft {
-                            path,
-                            language: Some("eng".to_owned()),
-                            title,
-                            default: false,
-                        });
-                    }
-                    this.refresh_compatibility(cx);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn pick_concat_segments(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(
-                tr!(
-                    "选择要无损拼接的分段文件",
-                    "選擇要無損拼接的分段檔案",
-                    "Choose segments to concatenate"
-                )
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| {
-                    for p in paths {
-                        this.concat_inputs.push(p);
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// 后台刷新容器与轨道兼容性预检。
-    pub(super) fn refresh_compatibility(&mut self, cx: &mut Context<Self>) {
-        if self.mode == ToolboxMode::ExtractAudio
-            || matches!(
-                self.mode,
-                ToolboxMode::Transcode | ToolboxMode::LiveReservation
-            )
-            || (self.mode == ToolboxMode::ClipConcat
-                && self.clip_submode == ClipConcatSubmode::Concat)
-        {
-            self.compat_task = None;
-            self.compat = None;
-            self.compat_error = None;
-            self.compat_checking = false;
-            return;
-        }
-        let Some(req) = self.build_remux_request_preview(cx) else {
-            self.compat_task = None;
-            self.compat = None;
-            self.compat_error = None;
-            self.compat_checking = false;
-            return;
-        };
-        self.compat_checking = true;
-        self.compat_error = None;
-        let handle = self.tasks.read(cx).service().clone();
-        self.compat_task = Some(cx.spawn(async move |this, cx| {
-            let join = handle.toolbox_check_compatibility(req);
-            let res = join.await;
-            let _ = this.update(cx, |this, cx| {
-                this.compat_checking = false;
-                match res {
-                    Ok(Ok(report)) => {
-                        this.compat = Some(report);
-                        this.compat_error = None;
-                    }
-                    Ok(Err(err)) => {
-                        this.compat = None;
-                        this.compat_error = Some(err.to_string());
-                    }
-                    Err(_) => {
-                        this.compat = None;
-                        this.compat_error = Some(
-                            tr!(
-                                "兼容性预检任务异常中止",
-                                "相容性預檢任務異常中止",
-                                "Compatibility check aborted unexpectedly"
-                            )
-                            .to_owned(),
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    /// 离线探测当前输入起点对应的最近关键帧时刻。
-    pub(super) fn probe_clip_keyframe(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.source_path.clone() else {
-            return;
-        };
-        let raw_start = self.clip_start_input.read(cx).value().to_string();
-        let start_us = match parse_user_timestamp_us(&raw_start) {
-            Ok(v) => v,
-            Err(err) => {
-                self.feedback = Some((err.to_string(), true));
-                cx.notify();
-                return;
-            }
-        };
-        if let Some(prev) = self.keyframe_cancel.take() {
-            prev.cancel();
-        }
-        let cancel = CancelToken::new();
-        self.keyframe_cancel = Some(cancel.clone());
-        self.feedback = None;
-        self.keyframe_probing = true;
-        let handle = self.tasks.read(cx).service().clone();
-        self.keyframe_task = Some(cx.spawn(async move |this, cx| {
-            let res = handle.toolbox_probe_keyframe(path, start_us, cancel).await;
-            let _ = this.update(cx, |this, cx| {
-                this.keyframe_probing = false;
-                match res {
-                    Ok(Ok(align)) => this.keyframe_align = Some(align),
-                    Ok(Err(err)) => this.feedback = Some((err.to_string(), true)),
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
-    pub(super) fn set_target_container(
+    /// 从外部（如已完成任务舞台点击「媒体处理」）直接带入一个本地媒体文件并可选切换预设。
+    pub fn open_with_file(
         &mut self,
-        container: TargetContainer,
+        path: PathBuf,
+        source_task_id: Option<TaskId>,
+        preset_id: Option<&str>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.target_container != container {
-            self.target_container = container;
-            self.refresh_compatibility(cx);
-            cx.notify();
+        if let Some(pid) = preset_id {
+            self.select_preset(pid, window, cx);
         }
+        self.load_source(path, source_task_id, window, cx);
     }
 
-    pub(super) fn toggle_track_selected(&mut self, stream_index: usize, cx: &mut Context<Self>) {
-        if let Some(edit) = self.track_edits.get_mut(&stream_index) {
-            edit.selected = !edit.selected;
-            self.refresh_compatibility(cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_track_default(&mut self, stream_index: usize, cx: &mut Context<Self>) {
-        if let Some(edit) = self.track_edits.get_mut(&stream_index) {
-            edit.default = !edit.default;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn cycle_track_language(&mut self, stream_index: usize, cx: &mut Context<Self>) {
-        const LANGS: [Option<&str>; 5] = [Some("zho"), Some("eng"), Some("jpn"), Some("kor"), None];
-        if let Some(edit) = self.track_edits.get_mut(&stream_index) {
-            let cur_pos = LANGS
-                .iter()
-                .position(|l| l.map(str::to_owned) == edit.language)
-                .unwrap_or(LANGS.len() - 1);
-            edit.language = LANGS[(cur_pos + 1) % LANGS.len()].map(str::to_owned);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn cycle_ext_sub_language(&mut self, idx: usize, cx: &mut Context<Self>) {
-        const LANGS: [&str; 4] = ["zho", "eng", "jpn", "kor"];
-        if let Some(item) = self.external_subtitles.get_mut(idx) {
-            let pos = item
-                .language
-                .as_deref()
-                .and_then(|l| LANGS.iter().position(|x| *x == l))
-                .unwrap_or(LANGS.len() - 1);
-            item.language = Some(LANGS[(pos + 1) % LANGS.len()].to_owned());
-            cx.notify();
-        }
-    }
-
-    pub(super) fn cycle_ext_audio_language(&mut self, idx: usize, cx: &mut Context<Self>) {
-        const LANGS: [&str; 4] = ["zho", "eng", "jpn", "kor"];
-        if let Some(item) = self.external_audios.get_mut(idx) {
-            let pos = item
-                .language
-                .as_deref()
-                .and_then(|l| LANGS.iter().position(|x| *x == l))
-                .unwrap_or(LANGS.len() - 1);
-            item.language = Some(LANGS[(pos + 1) % LANGS.len()].to_owned());
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_extract_stream(&mut self, stream_index: usize, cx: &mut Context<Self>) {
-        if !self.extract_streams.remove(&stream_index) {
-            self.extract_streams.insert(stream_index);
-        }
+    /// 选中并载入一条持久化预设到右侧组装画布。
+    pub fn select_preset(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preset) = self.presets.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let shown_name = display_preset_name(&preset);
+        self.active_preset_id = Some(preset.id.clone());
+        self.preset_name_input.update(cx, |state, cx| {
+            state.set_value(shown_name, window, cx);
+        });
+        self.auto_trigger = preset.auto_trigger;
+        self.steps = preset.steps;
+        normalize_step_uids(&mut self.steps);
+        self.selected_step = (!self.steps.is_empty()).then_some(0);
+        self.dirty = false;
+        self.open_menu = OpenMenu::None;
+        self.feedback = None;
+        self.sync_timeline_from_steps(window, cx);
+        self.rebuild_param_inputs(window, cx);
         cx.notify();
     }
 
-    pub(super) fn preview_output_path(&self) -> Option<PathBuf> {
-        let input = match self.mode {
-            ToolboxMode::ClipConcat if self.clip_submode == ClipConcatSubmode::Concat => {
-                self.concat_inputs.first()?
-            }
-            _ => self.source_path.as_ref()?,
-        };
-        if self.mode == ToolboxMode::ExtractAudio {
-            let first_track = self.probe.as_ref().and_then(|p| {
-                self.extract_streams
-                    .iter()
-                    .next()
-                    .and_then(|idx| p.tracks.iter().find(|t| t.index == *idx))
-            });
-            let ext = match self.audio_format {
-                AudioExportFormat::Auto => first_track
-                    .and_then(|t| t.recommended_audio_ext.as_deref())
-                    .unwrap_or("mka"),
-                fmt => fmt.extension().unwrap_or("mka"),
-            };
-            let suffix = first_track
-                .and_then(|t| t.language.as_deref())
-                .map(|l| format!("track1.{l}"))
-                .unwrap_or_else(|| "track1".to_owned());
-            let mut path = default_output_path(input, &suffix, ext).ok()?;
-            if let Some(dir) = &self.output_dir
-                && let Some(name) = path.file_name()
-            {
-                path = dir.join(name);
-            }
-            return Some(path);
-        }
-        let suffix = match self.mode {
-            ToolboxMode::Remux => "remux",
-            ToolboxMode::ExtractAudio => "track1",
-            ToolboxMode::MuxExternal => "mux",
-            ToolboxMode::ClipConcat => match self.clip_submode {
-                ClipConcatSubmode::Clip => "clip",
-                ClipConcatSubmode::Concat => "concat",
-            },
-            ToolboxMode::Transcode | ToolboxMode::LiveReservation => return None,
-        };
-        let ext = self.target_container.extension();
-        let mut path = default_output_path(input, suffix, ext).ok()?;
-        if let Some(dir) = &self.output_dir
-            && let Some(name) = path.file_name()
-        {
-            path = dir.join(name);
-        }
-        Some(path)
+    /// 新建一条空白草稿预设（默认放入 1 个「无损转封装」步骤便于直接增删组装）。
+    pub fn create_new_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_name = tr!("新建处理预设", "新建處理預設", "New Processing Preset").to_owned();
+        self.active_preset_id = None;
+        self.preset_name_input.update(cx, |state, cx| {
+            state.set_value(default_name, window, cx);
+        });
+        self.auto_trigger = AutoTriggerRule::Manual;
+        let template = self
+            .catalog
+            .iter()
+            .find(|c| c.processor == PROCESSOR_LOSSLESS && c.action == "remux")
+            .or_else(|| self.catalog.first())
+            .cloned();
+        let first_step = template.map(|item| {
+            let uid = self.alloc_step_uid();
+            item.instantiate(uid)
+        });
+        self.steps = first_step.into_iter().collect();
+        self.selected_step = (!self.steps.is_empty()).then_some(0);
+        self.dirty = true;
+        self.open_menu = OpenMenu::None;
+        self.feedback = None;
+        self.sync_timeline_from_steps(window, cx);
+        self.rebuild_param_inputs(window, cx);
+        cx.notify();
     }
 
-    fn build_remux_request_preview(&self, cx: &gpui_kit::App) -> Option<RemuxRequest> {
-        let input = self.source_path.clone()?;
-        let tracks: Vec<TrackSelection> = self
-            .track_edits
-            .values()
-            .filter(|e| e.selected)
-            .map(|e| TrackSelection {
-                stream_index: e.stream_index,
-                language: e.language.clone(),
-                title: e.title.clone(),
-                default: Some(e.default),
-                forced: None,
-            })
-            .collect();
-        let (external_audios, external_subtitles) = if self.mode == ToolboxMode::MuxExternal {
-            (
-                self.external_audios
-                    .iter()
-                    .map(|a| ExternalAudioInput {
-                        path: a.path.clone(),
-                        stream_index: None,
-                        language: a.language.clone(),
-                        title: (!a.title.trim().is_empty()).then(|| a.title.clone()),
-                        default: a.default,
-                    })
-                    .collect(),
-                self.external_subtitles
-                    .iter()
-                    .map(|s| ExternalSubtitleInput {
-                        path: s.path.clone(),
-                        language: s.language.clone(),
-                        title: (!s.title.trim().is_empty()).then(|| s.title.clone()),
-                        default: s.default,
-                        forced: false,
-                    })
-                    .collect(),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let clip = if self.mode == ToolboxMode::ClipConcat
-            && self.clip_submode == ClipConcatSubmode::Clip
-        {
-            let s_raw = self.clip_start_input.read(cx).value().to_string();
-            let e_raw = self.clip_end_input.read(cx).value().to_string();
-            let start_us = parse_user_timestamp_us(&s_raw).ok()?;
-            let end_us = if e_raw.trim().is_empty() {
+    pub(super) fn alloc_step_uid(&mut self) -> String {
+        self.next_step_seq += 1;
+        format!("step-{}", self.next_step_seq)
+    }
+
+    pub(super) fn catalog_item<'a>(
+        &'a self,
+        processor: &str,
+        action: &str,
+    ) -> Option<&'a PipelineStepCatalogItem> {
+        self.catalog
+            .iter()
+            .find(|c| c.processor == processor && c.action == action)
+    }
+
+    pub(super) fn is_all_lossless(&self) -> bool {
+        is_pipeline_all_lossless(&self.steps, &self.catalog)
+    }
+
+    pub(super) fn active_jobs_count(&self) -> usize {
+        self.jobs.iter().filter(|j| j.status.is_active()).count()
+    }
+
+    /// 将当前画布草稿保存（或更新）到 SQLite 持久化预设库，全应用下拉即时生效。
+    pub(super) fn save_current_preset(
+        &mut self,
+        as_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_steps_from_inputs(cx);
+        let mut name = self.preset_name_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            name = tr!("未命名预设", "未命名預設", "Untitled Preset").to_owned();
+        }
+        if as_new {
+            let suffix = tr!("副本", "副本", "Copy");
+            name = format!("{name} ({suffix})");
+        }
+        let req = SavePipelinePreset {
+            id: if as_new {
                 None
             } else {
-                Some(parse_user_timestamp_us(&e_raw).ok()?)
-            };
-            Some(ClipRange { start_us, end_us })
-        } else {
-            None
-        };
-        let output = self.preview_output_path();
-        Some(RemuxRequest {
-            input,
-            output,
-            container: self.target_container,
-            tracks,
-            external_audios,
-            external_subtitles,
-            clip,
-            preserve_chapters: self.preserve_chapters,
-            preserve_cover: self.preserve_cover,
-            preserve_metadata: self.preserve_metadata,
-            subtitle_policy: self.subtitle_policy,
-            conflict: self.conflict,
-        })
-    }
-
-    /// 发起后台离线无损处理。
-    pub(super) fn start_operation(&mut self, cx: &mut Context<Self>) {
-        self.feedback = None;
-        let request = match self.mode {
-            ToolboxMode::Remux | ToolboxMode::MuxExternal => {
-                let Some(req) = self.build_remux_request_preview(cx) else {
-                    self.feedback = Some((
-                        tr!(
-                            "请先选择本地媒体文件",
-                            "請先選擇本機媒體檔案",
-                            "Select a media file first"
-                        )
-                        .to_owned(),
-                        true,
-                    ));
-                    cx.notify();
-                    return;
-                };
-                if req.tracks.is_empty()
-                    && req.external_audios.is_empty()
-                    && req.external_subtitles.is_empty()
-                {
-                    self.feedback = Some((
-                        tr!(
-                            "请至少勾选一条轨道",
-                            "請至少勾選一條軌道",
-                            "Select at least one track"
-                        )
-                        .to_owned(),
-                        true,
-                    ));
-                    cx.notify();
-                    return;
-                }
-                ToolboxRequest::Remux(req)
-            }
-            ToolboxMode::ExtractAudio => {
-                let Some(input) = self.source_path.clone() else {
-                    return;
-                };
-                let audio_streams: Vec<usize> = self.extract_streams.iter().copied().collect();
-                if audio_streams.is_empty() {
-                    self.feedback = Some((
-                        tr!(
-                            "请至少勾选一条音轨进行提取",
-                            "請至少勾選一條音軌進行提取",
-                            "Select at least one audio track to extract"
-                        )
-                        .to_owned(),
-                        true,
-                    ));
-                    cx.notify();
-                    return;
-                }
-                ToolboxRequest::ExtractAudio(ExtractAudioRequest {
-                    input,
-                    output_dir: self.output_dir.clone(),
-                    output_file: None,
-                    audio_streams,
-                    format: self.audio_format,
-                    conflict: self.conflict,
-                })
-            }
-            ToolboxMode::ClipConcat => match self.clip_submode {
-                ClipConcatSubmode::Clip => {
-                    let s_raw = self.clip_start_input.read(cx).value().to_string();
-                    let e_raw = self.clip_end_input.read(cx).value().to_string();
-                    if let Err(err) = parse_user_timestamp_us(&s_raw) {
-                        self.feedback = Some((err.to_string(), true));
-                        cx.notify();
-                        return;
-                    }
-                    if !e_raw.trim().is_empty()
-                        && let Err(err) = parse_user_timestamp_us(&e_raw)
-                    {
-                        self.feedback = Some((err.to_string(), true));
-                        cx.notify();
-                        return;
-                    }
-                    let Some(req) = self.build_remux_request_preview(cx) else {
-                        return;
-                    };
-                    ToolboxRequest::Remux(req)
-                }
-                ClipConcatSubmode::Concat => {
-                    if self.concat_inputs.len() < 2 {
-                        self.feedback = Some((
-                            tr!(
-                                "无损拼接至少需要 2 个分段文件",
-                                "無損拼接至少需要 2 個分段檔案",
-                                "Select at least 2 segments to concatenate"
-                            )
-                            .to_owned(),
-                            true,
-                        ));
-                        cx.notify();
-                        return;
-                    }
-                    ToolboxRequest::Concat(ConcatRequest {
-                        inputs: self.concat_inputs.clone(),
-                        output: self.preview_output_path(),
-                        container: self.target_container,
-                        generate_chapters: self.concat_chapters,
-                        preserve_cover: self.preserve_cover,
-                        preserve_metadata: self.preserve_metadata,
-                        conflict: self.conflict,
-                    })
-                }
+                self.active_preset_id.clone()
             },
-            ToolboxMode::Transcode | ToolboxMode::LiveReservation => return,
+            name,
+            auto_trigger: self.auto_trigger.clone(),
+            steps: self.steps.clone(),
         };
-
         let service = self.tasks.read(cx).service().clone();
-        match service.toolbox_start(request) {
-            Ok(_) => {
-                self.jobs = service.toolbox_jobs();
+        match service.postprocess_save_preset(req) {
+            Ok(saved) => {
+                if let Ok(report) = service.postprocess_catalog() {
+                    self.presets = report.presets;
+                    self.catalog = report.catalog;
+                }
+                self.active_preset_id = Some(saved.id.clone());
+                self.preset_name_input.update(cx, |state, cx| {
+                    state.set_value(saved.name.clone(), window, cx);
+                });
+                self.dirty = false;
                 self.feedback = Some((
-                    tr!(
-                        "已开始离线无损处理（零重编码，原文件保持不变）",
-                        "已開始離線無損處理（零重編碼，原檔案保持不變）",
-                        "Lossless offline job started (stream copy, source untouched)"
-                    )
-                    .to_owned(),
+                    tr_format!(
+                        "已保存预设「{}」",
+                        "已儲存預設「{}」",
+                        "Saved preset \"{}\"",
+                        saved.name
+                    ),
                     false,
                 ));
             }
@@ -971,35 +377,826 @@ impl ToolboxView {
         cx.notify();
     }
 
-    pub(super) fn cancel_job(&mut self, id: ToolboxJobId, cx: &mut Context<Self>) {
+    /// 删除指定自定义预设。
+    pub(super) fn delete_preset(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let service = self.tasks.read(cx).service().clone();
-        let _ = service.toolbox_cancel(id);
-        self.jobs = service.toolbox_jobs();
+        match service.postprocess_delete_preset(id) {
+            Ok(true) => {
+                if let Ok(report) = service.postprocess_catalog() {
+                    self.presets = report.presets;
+                    self.catalog = report.catalog;
+                }
+                if self.active_preset_id.as_deref() == Some(id) {
+                    if let Some(first_id) = self.presets.first().map(|p| p.id.clone()) {
+                        self.select_preset(&first_id, window, cx);
+                    } else {
+                        self.create_new_preset(window, cx);
+                    }
+                }
+                self.feedback = Some((
+                    tr!("已删除预设", "已刪除預設", "Preset deleted").to_owned(),
+                    false,
+                ));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.feedback = Some((crate::i18n::error(&err), true));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 退出文件载入，回到纯预设编辑态。
+    pub(super) fn clear_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.probe_task = None;
+        self.source_path = None;
+        self.source_task_id = None;
+        self.probing = false;
+        self.probe_error = None;
+        self.probe = None;
+        self.selected_streams.clear();
+        self.clip_start_input.update(cx, |state, cx| {
+            state.set_value("00:00:00", window, cx);
+        });
+        self.clip_end_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.open_menu = OpenMenu::None;
+        cx.notify();
+    }
+
+    /// 弹出系统文件选择器载入本地媒体文件。
+    pub(super) fn pick_source_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = OpenMenu::None;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                tr!(
+                    "选择要处理的本地媒体文件",
+                    "選擇要處理的本機媒體檔案",
+                    "Select a local media file"
+                )
+                .into(),
+            ),
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.load_source(path, None, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 载入指定路径的本地媒体文件并异步调用 `solen_toolbox::probe` 探测多轨信息。
+    pub(super) fn load_source(
+        &mut self,
+        path: PathBuf,
+        source_task_id: Option<TaskId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.source_path = Some(path.clone());
+        self.source_task_id = source_task_id;
+        self.probing = true;
+        self.probe_error = None;
+        self.probe = None;
+        self.selected_streams.clear();
+        self.open_menu = OpenMenu::None;
+        self.feedback = None;
+        self.clip_start_input.update(cx, |state, cx| {
+            state.set_value("00:00:00", window, cx);
+        });
+        self.clip_end_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+
+        let service = self.tasks.read(cx).service().clone();
+        let handle = service.toolbox_probe(path);
+        self.probe_task = Some(cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |this, cx| {
+                this.probing = false;
+                match result {
+                    Ok(Ok(probe)) => {
+                        this.selected_streams = probe
+                            .tracks
+                            .iter()
+                            .filter(|t| !t.is_attached_pic)
+                            .map(|t| t.index)
+                            .collect();
+                        this.probe = Some(probe);
+                        this.probe_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        this.probe = None;
+                        this.probe_error = Some(err.to_string());
+                    }
+                    Err(join) => {
+                        this.probe = None;
+                        this.probe_error = Some(join.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// 刷新 FFmpeg 与 GPU 硬件加速环境摘要（供硬件编码步骤展示）。
+    pub(super) fn refresh_transcode_env(&mut self, cx: &mut Context<Self>) {
+        let service = self.tasks.read(cx).service().clone();
+        let handle = service.transcode_probe_env();
+        self.transcode_probe_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(Ok(report)) = handle.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.transcode_env = Some(report);
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    /// 弹出系统文件夹选择器设置自定义输出目录。
+    pub(super) fn pick_output_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                tr!(
+                    "选择成品输出目录",
+                    "選擇成品輸出目錄",
+                    "Select output folder"
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            if let Some(dir) = paths.pop() {
+                let _ = this.update(cx, |this, cx| {
+                    this.output_dir = Some(dir);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 弹出系统文件选择器挂载外挂字幕或外挂音轨，并自动同步到 `mux-external` 步骤。
+    pub(super) fn pick_external_track(
+        &mut self,
+        is_subtitle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = if is_subtitle {
+            tr!(
+                "选择外挂字幕文件（.srt / .vtt / .ass）",
+                "選擇外掛字幕檔案（.srt / .vtt / .ass）",
+                "Select external subtitle (.srt / .vtt / .ass)"
+            )
+        } else {
+            tr!(
+                "选择外挂音轨文件（.m4a / .mp3 / .flac / .opus）",
+                "選擇外掛音軌檔案（.m4a / .mp3 / .flac / .opus）",
+                "Select external audio track"
+            )
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.attach_external_track(is_subtitle, path, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn attach_external_track(
+        &mut self,
+        is_subtitle: bool,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = if is_subtitle {
+            self.external_subtitle_path = Some(path.clone());
+            "subtitle_path"
+        } else {
+            self.external_audio_path = Some(path.clone());
+            "audio_path"
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        if let Some(idx) = self
+            .steps
+            .iter()
+            .position(|s| s.processor == PROCESSOR_LOSSLESS && s.action == "mux-external")
+        {
+            self.steps[idx]
+                .params
+                .insert(key.to_owned(), serde_json::Value::String(path_str));
+            self.selected_step = Some(idx);
+        } else if let Some(item) = self
+            .catalog_item(PROCESSOR_LOSSLESS, "mux-external")
+            .cloned()
+        {
+            let uid = self.alloc_step_uid();
+            let mut step = item.instantiate(uid);
+            step.params
+                .insert(key.to_owned(), serde_json::Value::String(path_str));
+            let insert_at = self
+                .steps
+                .iter()
+                .position(|s| s.processor == PROCESSOR_LOSSLESS && s.action == "trim-tracks")
+                .map_or(0, |i| i + 1);
+            self.steps.insert(insert_at, step);
+            self.selected_step = Some(insert_at);
+        }
+        self.dirty = true;
+        self.rebuild_param_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_external_track(
+        &mut self,
+        is_subtitle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = if is_subtitle {
+            self.external_subtitle_path = None;
+            "subtitle_path"
+        } else {
+            self.external_audio_path = None;
+            "audio_path"
+        };
+        for step in &mut self.steps {
+            if step.processor == PROCESSOR_LOSSLESS && step.action == "mux-external" {
+                step.params
+                    .insert(key.to_owned(), serde_json::Value::String(String::new()));
+            }
+        }
+        self.dirty = true;
+        self.rebuild_param_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 切换时间线某条轨道的保留勾选状态，并与 `trim-tracks` 步骤联动。
+    pub(super) fn toggle_stream_selected(
+        &mut self,
+        stream_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_streams.contains(&stream_index) {
+            if self.selected_streams.len() <= 1 {
+                self.feedback = Some((
+                    tr!(
+                        "至少需要保留 1 条轨道",
+                        "至少需要保留 1 條軌道",
+                        "At least one track must remain selected"
+                    )
+                    .to_owned(),
+                    true,
+                ));
+                cx.notify();
+                return;
+            }
+            self.selected_streams.remove(&stream_index);
+        } else {
+            self.selected_streams.insert(stream_index);
+        }
+        self.ensure_trim_tracks_synced(window, cx);
+        cx.notify();
+    }
+
+    /// 校验并同步时间线入出点与轨道勾选到 `trim-tracks` 步骤（若不含 `trim-tracks` 且存在有效筛选/裁切则自动前置插入）。
+    pub(super) fn sync_trim_tracks_into_steps(&mut self, cx: &Context<Self>) -> Result<(), String> {
+        let start_raw = self.clip_start_input.read(cx).value().trim().to_owned();
+        let end_raw = self.clip_end_input.read(cx).value().trim().to_owned();
+        let start_us = if start_raw.is_empty() || start_raw == "00:00:00" || start_raw == "0:00" {
+            None
+        } else {
+            Some(parse_user_timestamp_us(&start_raw).map_err(|_| {
+                tr_format!(
+                    "入点时间格式无效（{start_raw}），请使用 HH:MM:SS 或 MM:SS",
+                    "入點時間格式無效（{start_raw}），請使用 HH:MM:SS 或 MM:SS",
+                    "Invalid start timestamp ({start_raw}); use HH:MM:SS or MM:SS"
+                )
+            })?)
+        };
+        let end_us = if end_raw.is_empty() {
+            None
+        } else {
+            Some(parse_user_timestamp_us(&end_raw).map_err(|_| {
+                tr_format!(
+                    "出点时间格式无效（{end_raw}），请使用 HH:MM:SS 或 MM:SS",
+                    "出點時間格式無效（{end_raw}），請使用 HH:MM:SS 或 MM:SS",
+                    "Invalid end timestamp ({end_raw}); use HH:MM:SS or MM:SS"
+                )
+            })?)
+        };
+        if let (Some(s), Some(e)) = (start_us, end_us)
+            && e <= s
+        {
+            return Err(tr!(
+                "出点时间必须晚于入点时间",
+                "出點時間必須晚於入點時間",
+                "End time must be later than start time"
+            )
+            .to_owned());
+        }
+        let total_tracks = self.probe.as_ref().map_or(0, |p| {
+            p.tracks.iter().filter(|t| !t.is_attached_pic).count()
+        });
+        let tracks_filtered = total_tracks > 0 && self.selected_streams.len() < total_tracks;
+
+        let idx = match self
+            .steps
+            .iter()
+            .position(|s| s.processor == PROCESSOR_LOSSLESS && s.action == "trim-tracks")
+        {
+            Some(i) => i,
+            None => {
+                if !tracks_filtered && start_us.is_none() && end_us.is_none() {
+                    return Ok(());
+                }
+                let Some(item) = self
+                    .catalog_item(PROCESSOR_LOSSLESS, "trim-tracks")
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                let uid = self.alloc_step_uid();
+                self.steps.insert(0, item.instantiate(uid));
+                self.selected_step = Some(0);
+                // 切换选中步骤后立刻清空旧步骤文本输入框映射，防止跨步骤回写污染
+                self.param_text_inputs.clear();
+                self.param_inputs_step_uid = None;
+                self.dirty = true;
+                0
+            }
+        };
+
+        let step = &mut self.steps[idx];
+        match start_us {
+            Some(v) => {
+                step.params
+                    .insert("start_us".to_owned(), serde_json::Value::from(v));
+            }
+            None => {
+                step.params.remove("start_us");
+            }
+        }
+        match end_us {
+            Some(v) => {
+                step.params
+                    .insert("end_us".to_owned(), serde_json::Value::from(v));
+            }
+            None => {
+                step.params.remove("end_us");
+            }
+        }
+        if tracks_filtered {
+            let list: Vec<serde_json::Value> = self
+                .selected_streams
+                .iter()
+                .map(|i| serde_json::Value::from(*i as u64))
+                .collect();
+            step.params
+                .insert("tracks".to_owned(), serde_json::Value::Array(list));
+        } else {
+            step.params.remove("tracks");
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// 将当前时间线入出点与轨道勾选同步写入 `trim-tracks` 步骤参数（同步后重建选中步骤输入框）。
+    pub(super) fn ensure_trim_tracks_synced(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.sync_trim_tracks_into_steps(cx) {
+            Ok(()) => {
+                self.feedback = None;
+                self.rebuild_param_inputs(window, cx);
+            }
+            Err(msg) => {
+                self.feedback = Some((msg, true));
+            }
+        }
+    }
+
+    /// 切换预设时将步骤内已有的外挂路径与入出点同步到时间线控件。
+    pub(super) fn sync_timeline_from_steps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.external_subtitle_path = None;
+        self.external_audio_path = None;
+        let mut start_text = "00:00:00".to_owned();
+        let mut end_text = String::new();
+        for step in &self.steps {
+            if step.processor == PROCESSOR_LOSSLESS && step.action == "mux-external" {
+                if let Some(sub) = step
+                    .params
+                    .get("subtitle_path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.external_subtitle_path = Some(PathBuf::from(sub));
+                }
+                if let Some(aud) = step
+                    .params
+                    .get("audio_path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.external_audio_path = Some(PathBuf::from(aud));
+                }
+            }
+            if step.processor == PROCESSOR_LOSSLESS && step.action == "trim-tracks" {
+                if let Some(us) = step
+                    .params
+                    .get("start_us")
+                    .and_then(serde_json::Value::as_i64)
+                {
+                    start_text = format_timestamp_us(us);
+                }
+                if let Some(us) = step
+                    .params
+                    .get("end_us")
+                    .and_then(serde_json::Value::as_i64)
+                {
+                    end_text = format_timestamp_us(us);
+                }
+            }
+        }
+        self.clip_start_input.update(cx, |state, cx| {
+            state.set_value(start_text, window, cx);
+        });
+        self.clip_end_input.update(cx, |state, cx| {
+            state.set_value(end_text, window, cx);
+        });
+    }
+
+    /// 为当前选中步骤的 `String` 参数同步构建输入框实体。
+    pub(super) fn rebuild_param_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_step else {
+            self.param_text_inputs.clear();
+            self.param_inputs_step_uid = None;
+            return;
+        };
+        let Some(step) = self.steps.get(idx).cloned() else {
+            self.param_text_inputs.clear();
+            self.param_inputs_step_uid = None;
+            return;
+        };
+        let Some(item) = self.catalog_item(&step.processor, &step.action).cloned() else {
+            self.param_text_inputs.clear();
+            self.param_inputs_step_uid = Some(step.uid);
+            return;
+        };
+        self.param_text_inputs.clear();
+        self.param_inputs_step_uid = Some(step.uid.clone());
+        for param in &item.params {
+            if let solen_app::plugin::PostprocessParamSpec::String {
+                key,
+                default,
+                placeholder,
+                placeholder_i18n,
+                ..
+            } = param
+            {
+                let initial = step
+                    .params
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(default)
+                    .to_owned();
+                let hint = placeholder
+                    .as_deref()
+                    .map(|p| crate::i18n::plugin(p, placeholder_i18n).to_owned())
+                    .unwrap_or_default();
+                let input = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx).placeholder(hint);
+                    state.set_value(initial, window, cx);
+                    state
+                });
+                self.param_text_inputs.insert(key.clone(), input);
+            }
+        }
+    }
+
+    /// 把当前步骤的字符串输入框内容与时间线入出点回写进 `self.steps`。
+    pub(super) fn sync_steps_from_inputs(&mut self, cx: &Context<Self>) {
+        if let Some(idx) = self.selected_step
+            && let Some(step) = self.steps.get_mut(idx)
+            && self.param_inputs_step_uid.as_deref() == Some(step.uid.as_str())
+        {
+            for (key, input) in &self.param_text_inputs {
+                let value = input.read(cx).value().trim().to_owned();
+                step.params
+                    .insert(key.clone(), serde_json::Value::String(value));
+            }
+        }
+        // 同步入出点输入框到已存在的 trim-tracks 步骤
+        if let Some(step) = self
+            .steps
+            .iter_mut()
+            .find(|s| s.processor == PROCESSOR_LOSSLESS && s.action == "trim-tracks")
+        {
+            let start_raw = self.clip_start_input.read(cx).value().trim().to_owned();
+            let end_raw = self.clip_end_input.read(cx).value().trim().to_owned();
+            if start_raw.is_empty() || start_raw == "00:00:00" || start_raw == "0:00" {
+                step.params.remove("start_us");
+            } else if let Ok(us) = parse_user_timestamp_us(&start_raw) {
+                step.params
+                    .insert("start_us".to_owned(), serde_json::Value::from(us));
+            }
+            if end_raw.is_empty() {
+                step.params.remove("end_us");
+            } else if let Ok(us) = parse_user_timestamp_us(&end_raw) {
+                step.params
+                    .insert("end_us".to_owned(), serde_json::Value::from(us));
+            }
+        }
+    }
+
+    /// 从当前画布提交一次后台多步流水线处理作业（自动将非默认入出点与轨道勾选同步入流水线，非法时间戳报错阻断）。
+    pub(super) fn start_processing(&mut self, cx: &mut Context<Self>) {
+        self.sync_steps_from_inputs(cx);
+        if let Err(msg) = self.sync_trim_tracks_into_steps(cx) {
+            self.feedback = Some((msg, true));
+            cx.notify();
+            return;
+        }
+        let Some(source_path) = self.source_path.clone() else {
+            self.feedback = Some((
+                tr!(
+                    "请先选择一个本地媒体文件或已完成任务",
+                    "請先選擇一個本機媒體檔案或已完成任務",
+                    "Choose a local media file or completed task first"
+                )
+                .to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        let preset_name = self.preset_name_input.read(cx).value().trim().to_owned();
+        let req = NewPipelineJobRequest {
+            source_task_id: self.source_task_id,
+            source_path: Some(source_path),
+            preset_id: self.active_preset_id.clone(),
+            preset_name: (!preset_name.is_empty()).then_some(preset_name),
+            steps: Some(self.steps.clone()),
+            output_dir: self.output_dir.clone(),
+            conflict: ConflictPolicy::AutoNumber,
+        };
+        let res = self
+            .tasks
+            .update(cx, |tasks, cx| tasks.enqueue_postprocess(req, cx));
+        match res {
+            Ok(job) => {
+                if let Ok(list) = self.tasks.read(cx).service().postprocess_list() {
+                    self.jobs = list;
+                }
+                self.feedback = Some((
+                    tr_format!(
+                        "已加入处理队列：作业 #{}",
+                        "已加入處理佇列：作業 #{}",
+                        "Added to processing queue: job #{}",
+                        job.id.0
+                    ),
+                    false,
+                ));
+            }
+            Err(msg) => {
+                self.feedback = Some((msg, true));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_job(&mut self, id: PipelineJobId, cx: &mut Context<Self>) {
+        self.tasks
+            .update(cx, |tasks, cx| tasks.cancel_postprocess(id, cx));
+        if let Ok(list) = self.tasks.read(cx).service().postprocess_list() {
+            self.jobs = list;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn retry_job(&mut self, id: PipelineJobId, cx: &mut Context<Self>) {
+        self.tasks
+            .update(cx, |tasks, cx| tasks.retry_postprocess(id, cx));
+        if let Ok(list) = self.tasks.read(cx).service().postprocess_list() {
+            self.jobs = list;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn remove_job(&mut self, id: PipelineJobId, cx: &mut Context<Self>) {
+        let svc = self.tasks.read(cx).service().clone();
+        let _ = svc.postprocess_remove(id);
+        self.tasks
+            .update(cx, |tasks, cx| tasks.refresh_postprocess_jobs(cx));
+        if let Ok(list) = svc.postprocess_list() {
+            self.jobs = list;
+        }
         cx.notify();
     }
 
     pub(super) fn clear_finished_jobs(&mut self, cx: &mut Context<Self>) {
-        let service = self.tasks.read(cx).service().clone();
-        service.toolbox_clear_finished();
-        self.jobs = service.toolbox_jobs();
+        let svc = self.tasks.read(cx).service().clone();
+        let _ = svc.postprocess_clear_finished();
+        self.tasks
+            .update(cx, |tasks, cx| tasks.refresh_postprocess_jobs(cx));
+        if let Ok(list) = svc.postprocess_list() {
+            self.jobs = list;
+        }
         cx.notify();
     }
 
-    pub(super) fn reveal_output(&self, path: &std::path::Path, cx: &mut Context<Self>) {
-        cx.reveal_path(path);
+    /// 列出所有可供快速载入的已完成音视频任务 `(TaskId, 展示名, 输出路径)`（走内存 `Present` 缓存，渲染路径零磁盘 I/O）。
+    pub(super) fn completed_media_tasks(
+        &self,
+        cx: &Context<Self>,
+    ) -> Vec<(TaskId, String, PathBuf)> {
+        let tasks = self.tasks.read(cx);
+        tasks
+            .rows()
+            .iter()
+            .filter(|r| r.task.status == solen_app::Status::Done)
+            .filter_map(|r| {
+                let path = match &r.present {
+                    Some(present) => present
+                        .playable_path
+                        .as_ref()
+                        .or(present.shown.as_ref())
+                        .cloned(),
+                    None => crate::tasks::main_output(&r.task.spec).map(Path::to_path_buf),
+                }?;
+                if !is_toolbox_media_file(&path) {
+                    return None;
+                }
+                Some((r.task.id, r.task.spec.title.clone(), path))
+            })
+            .take(12)
+            .collect()
     }
+}
 
-    pub(super) fn running_jobs_count(&self) -> usize {
-        let lossless = self
-            .jobs
-            .iter()
-            .filter(|j| j.status == ToolboxJobStatus::Running)
-            .count();
-        let transcode = self
-            .transcode_jobs
-            .iter()
-            .filter(|j| j.status.is_active())
-            .count();
-        lossless + transcode
+/// 按可选内置预设编号将默认预设名称本地化为当前界面语言（用户自定义名原样保留）。
+pub fn display_preset_name_by_id(preset_id: Option<&str>, stored_name: &str) -> String {
+    if let Some(id) = preset_id {
+        match (id, stored_name) {
+            ("preset-remux-mkv", "无损转封装 MKV") => {
+                return tr!("无损转封装 MKV", "無損轉封裝 MKV", "Lossless Remux MKV").to_owned();
+            }
+            ("preset-compat-mp4", "转码兼容 MP4 (H.264)") => {
+                return tr!(
+                    "转码兼容 MP4 (H.264)",
+                    "轉碼相容 MP4 (H.264)",
+                    "Compatible MP4 (H.264)"
+                )
+                .to_owned();
+            }
+            ("preset-extract-audio", "提取纯音频") => {
+                return tr!("提取纯音频", "提取純音訊", "Extract Audio").to_owned();
+            }
+            ("preset-limit-25m", "压缩至 25 MB 内") => {
+                return tr!("压缩至 25 MB 内", "壓縮至 25 MB 內", "Compress under 25 MB")
+                    .to_owned();
+            }
+            _ => {}
+        }
+    }
+    stored_name.to_owned()
+}
+
+/// 将内置默认预设名称按当前界面语言本地化（若用户已自定义改名则保留用户输入）。
+pub fn display_preset_name(preset: &PipelinePreset) -> String {
+    if preset.builtin {
+        display_preset_name_by_id(Some(preset.id.as_str()), &preset.name)
+    } else {
+        preset.name.clone()
+    }
+}
+
+/// 将自动触发规则格式化为三语简短标签。
+pub fn auto_trigger_label(rule: &AutoTriggerRule) -> String {
+    match rule {
+        AutoTriggerRule::Manual => tr!("不自动触发", "不自動觸發", "Manual only").to_owned(),
+        AutoTriggerRule::WebmAv1 => tr!(
+            "WebM·AV1 视频自动执行",
+            "WebM·AV1 影片自動執行",
+            "Auto on WebM / AV1 video"
+        )
+        .to_owned(),
+        AutoTriggerRule::AllVideo => {
+            tr!("所有视频自动执行", "所有影片自動執行", "Auto on all videos").to_owned()
+        }
+        AutoTriggerRule::ByCategory { category } => match category.as_str() {
+            "audio" => tr!("按分类自动：音频", "按分類自動：音訊", "Auto: Audio").to_owned(),
+            "video" => tr!("按分类自动：视频", "按分類自動：影片", "Auto: Video").to_owned(),
+            other => tr_format!(
+                "按分类自动：{other}",
+                "按分類自動：{other}",
+                "Auto: {other}"
+            ),
+        },
+    }
+}
+
+/// 将自动触发规则格式化为预设列表上的紧凑短签。
+pub fn auto_trigger_short_badge(rule: &AutoTriggerRule) -> Option<String> {
+    match rule {
+        AutoTriggerRule::Manual => None,
+        AutoTriggerRule::WebmAv1 => Some("WebM·AV1".to_owned()),
+        AutoTriggerRule::AllVideo => Some(tr!("全部视频", "全部影片", "All video").to_owned()),
+        AutoTriggerRule::ByCategory { category } => match category.as_str() {
+            "audio" => Some(tr!("音频", "音訊", "Audio").to_owned()),
+            "video" => Some(tr!("视频", "影片", "Video").to_owned()),
+            other => Some(other.to_owned()),
+        },
+    }
+}
+
+/// 跨平台「在文件管理器中显示」文案。
+pub(super) fn reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr!("在访达中显示", "在 Finder 中顯示", "Show in Finder")
+    } else if cfg!(target_os = "windows") {
+        tr!("在资源管理器中显示", "在檔案總管中顯示", "Show in Explorer")
+    } else {
+        tr!("在文件夹中显示", "在資料夾中顯示", "Show in folder")
+    }
+}
+
+/// 判断给定路径是否为媒体处理工作台支持的本地音视频文件。
+pub fn is_toolbox_media_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "m4v"
+            | "mkv"
+            | "mov"
+            | "ts"
+            | "m2ts"
+            | "m4a"
+            | "mka"
+            | "webm"
+            | "flv"
+            | "aac"
+            | "mp3"
+            | "ac3"
+            | "eac3"
+            | "opus"
+            | "flac"
+            | "ogg"
+            | "wav"
+    )
+}
+
+/// 轨道分类的简短标签（`V1` / `A1` / `S1`）。
+pub(super) fn stream_prefix(kind: StreamKind) -> &'static str {
+    match kind {
+        StreamKind::Video => "V",
+        StreamKind::Audio => "A",
+        StreamKind::Subtitle => "S",
+        StreamKind::Attachment => "D",
     }
 }

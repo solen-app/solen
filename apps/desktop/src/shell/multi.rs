@@ -239,10 +239,8 @@ impl Shell {
         let subtitle = multi_subtitle(&summary);
 
         let mini_radius = 28.;
-        let disc_center = point(
-            px(layout.left + mini_radius),
-            px(TITLE_HEIGHT + 20. + mini_radius),
-        );
+        let top_y = TITLE_HEIGHT + 46.;
+        let disc_center = point(px(layout.left + mini_radius), px(top_y + mini_radius));
         let disc = stage::disc(disc_center, mini_radius, summary.overall_mode, div(), cx);
 
         let size_label = if summary.unknown > 0 {
@@ -326,13 +324,14 @@ impl Shell {
             .top_0()
             .left_0()
             .size_full()
+            .child(self.back_to_home_button(layout.left, TITLE_HEIGHT + 12., cx))
             .child(disc)
             .child(
                 div()
                     .absolute()
                     .left(px(layout.left))
                     .right(px(layout.margin()))
-                    .top(px(TITLE_HEIGHT + 20.))
+                    .top(px(top_y))
                     .bottom(px(24.))
                     .flex()
                     .flex_col()
