@@ -2739,6 +2739,22 @@ impl Shell {
             self.show_home_stage(false, window, cx);
         }
         if let Some(pop_raw) = action.popover.as_deref() {
+            if matches!(
+                pop_raw,
+                "standby-postprocess"
+                    | "live-reservation"
+                    | "live-poll-interval"
+                    | "live-segment"
+                    | "live-postprocess"
+            ) {
+                let on_home_stage = self.overlay.is_none()
+                    && self.section == WorkspaceSection::Download
+                    && !self.list.read(cx).is_multi()
+                    && self.list.read(cx).selected_item().is_none();
+                if !on_home_stage {
+                    self.show_home_stage(false, window, cx);
+                }
+            }
             match pop_raw {
                 "none" => {
                     self.close_popover(cx);

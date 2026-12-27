@@ -493,13 +493,24 @@ fn download_releases_slot_immediately_and_failed_postprocess_retries_with_zero_n
             }
         }
 
-        // B 显式绑定 None，不应产生任何后处理作业
+        // B 显式绑定 None，不应产生任何后处理作业，且完成后内存镜像仍与持久化表一致（仅真正删任务后才清理）
+        assert_eq!(
+            service.task_postprocess_binding(task_b.id).unwrap(),
+            TaskPostprocessBinding::None,
+            "已完成任务的后处理绑定内存镜像不得被 clear_ephemeral 误清除"
+        );
         assert!(
             service
                 .postprocess_jobs_for_task(task_b.id)
                 .unwrap()
                 .is_empty(),
             "绑定 TaskPostprocessBinding::None 的任务绝不应触发自动后处理"
+        );
+        service.forget(task_b.id).await.unwrap().unwrap();
+        assert_eq!(
+            service.task_postprocess_binding(task_b.id).unwrap(),
+            TaskPostprocessBinding::Auto,
+            "任务记录删除后内存镜像应同步清理"
         );
 
         let hits_before_retry = hits_a.load(Ordering::SeqCst);

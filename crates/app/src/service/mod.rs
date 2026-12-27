@@ -4447,6 +4447,7 @@ impl Shared {
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.stream.revoke_task(id);
         self.clear_ephemeral(id);
+        self.postprocess.remove_task_binding(id);
         lock(&self.browsing_pages).remove(&id);
         lock(&self.offers).remove(&id);
         self.events.send(Event::Removed { id });
@@ -4679,7 +4680,6 @@ impl Shared {
         lock(&self.redownload_presets).remove(&id);
         lock(&self.pending_entries).remove(&id);
         lock(&self.pending_account_owners).remove(&id);
-        self.postprocess.remove_task_binding(id);
     }
 
     /// 同步未定稿任务的准备入口约束：粘贴普通直连、显式选定插件与契约直下模式持久保留至定稿或用户主动切换网页/请求头。
