@@ -71,6 +71,8 @@ impl PipelineCancel {
 /// 独立多步流水线队列运行时（锁序始终排在 `Shared::store` 之后）。
 pub(super) struct PostprocessRuntime {
     running: Mutex<HashMap<PipelineJobId, PipelineCancel>>,
+    /// 任务级下载后处理绑定的内存镜像（渲染路径零 SQLite 锁与零磁盘查询）
+    task_bindings: Mutex<HashMap<TaskId, TaskPostprocessBinding>>,
     /// 正在异步探测/入队的自动后处理计数（用于关闭 AfterQueueGate 竞态窗口）
     pending_enqueues: AtomicUsize,
     wake: Arc<Notify>,
@@ -80,9 +82,34 @@ impl PostprocessRuntime {
     pub(super) fn new() -> Self {
         Self {
             running: Mutex::new(HashMap::new()),
+            task_bindings: Mutex::new(HashMap::new()),
             pending_enqueues: AtomicUsize::new(0),
             wake: Arc::new(Notify::new()),
         }
+    }
+
+    pub(super) fn replace_task_bindings(&self, bindings: HashMap<TaskId, TaskPostprocessBinding>) {
+        *lock(&self.task_bindings) = bindings;
+    }
+
+    pub(super) fn set_task_binding(&self, id: TaskId, binding: TaskPostprocessBinding) {
+        let mut map = lock(&self.task_bindings);
+        if matches!(binding, TaskPostprocessBinding::Auto) {
+            map.remove(&id);
+        } else {
+            map.insert(id, binding);
+        }
+    }
+
+    pub(super) fn remove_task_binding(&self, id: TaskId) {
+        lock(&self.task_bindings).remove(&id);
+    }
+
+    pub(super) fn task_binding(&self, id: TaskId) -> TaskPostprocessBinding {
+        lock(&self.task_bindings)
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(super) fn notify(&self) {
@@ -161,13 +188,15 @@ fn sweep_orphan_prefixed_dirs(root: &Path, prefix: &str) {
 }
 
 impl Shared {
-    /// 启动恢复：把上次异常退出时停留在 `running` 的流水线作业标为 `failed`，并扫清强杀残留的孤儿临时目录。
+    /// 启动恢复：把上次异常退出时停留在 `running` 的流水线作业标为 `failed`，预热任务后处理绑定内存镜像，并扫清强杀残留的孤儿临时目录。
     pub(super) fn recover_postprocess_on_start(&self) {
         let mut store = lock(&self.store);
-        let _ = self.write_in(&mut store, |tx| {
+        if let Ok(bindings) = self.write_in(&mut store, |tx| {
             let _ = postprocess_store::recover_interrupted_jobs(tx)?;
-            Ok(())
-        });
+            postprocess_store::list_task_bindings(tx)
+        }) {
+            self.postprocess.replace_task_bindings(bindings);
+        }
         drop(store);
 
         sweep_orphan_prefixed_dirs(
@@ -1525,12 +1554,12 @@ impl Handle {
         Ok(deleted)
     }
 
-    /// 查询任务当前绑定的下载后处理策略（默认 [`TaskPostprocessBinding::Auto`]）。
+    /// 查询任务当前绑定的下载后处理策略（默认 [`TaskPostprocessBinding::Auto`]，纯内存读取，零 SQLite 锁竞争）。
     pub fn task_postprocess_binding(&self, id: TaskId) -> Result<TaskPostprocessBinding, Error> {
-        let mut store = lock(&self.shared.store);
-        store
-            .transaction()
-            .and_then(|tx| postprocess_store::get_task_binding(&tx, id))
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        Ok(self.shared.postprocess.task_binding(id))
     }
 
     /// 为指定任务绑定或更换下载后处理策略（仅任务尚未进入完成终态时产生自动触发作用）。
@@ -1546,20 +1575,24 @@ impl Handle {
             normalize_step_uids(steps);
         }
         binding.validate()?;
-        let mut store = lock(&self.shared.store);
-        self.shared.write_in(&mut store, |tx| {
-            if store::get(tx, id)?.is_none() {
-                return Err(Error::NotFound(id));
-            }
-            if let TaskPostprocessBinding::Preset { preset_id } = &binding
-                && postprocess_store::get_preset(tx, preset_id)?.is_none()
-            {
-                return Err(Error::InvalidInput(format!(
-                    "未找到流水线预设：{preset_id}"
-                )));
-            }
-            postprocess_store::set_task_binding(tx, id, &binding)
-        })
+        {
+            let mut store = lock(&self.shared.store);
+            self.shared.write_in(&mut store, |tx| {
+                if store::get(tx, id)?.is_none() {
+                    return Err(Error::NotFound(id));
+                }
+                if let TaskPostprocessBinding::Preset { preset_id } = &binding
+                    && postprocess_store::get_preset(tx, preset_id)?.is_none()
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "未找到流水线预设：{preset_id}"
+                    )));
+                }
+                postprocess_store::set_task_binding(tx, id, &binding)
+            })?;
+        }
+        self.shared.postprocess.set_task_binding(id, binding);
+        Ok(())
     }
 
     /// 提交一条多步媒体后处理流水线作业至独立后台队列（支持已完成 `source_task_id` 或受控本地文件路径）。

@@ -391,10 +391,11 @@ impl Shell {
             .expect("已由 active_stage_account_offer 确认存在");
         let snap = &st.snapshot;
         let id = row.task.id;
+        let parent_batch = self.active_parent_batch(id, cx);
         let (left, down, bottom) = if layout.single {
             (layout.left, SINGLE_DOWN, PANEL_RIGHT)
         } else {
-            (layout.left - PANEL_OUT, 0., PANEL_BOTTOM)
+            (layout.left - PANEL_OUT, 28., PANEL_BOTTOM)
         };
 
         let disc = stage::disc(
@@ -564,6 +565,12 @@ impl Shell {
                     .single
                     .then(|| self.back_to_list(id, layout.left, cx)),
             )
+            .when(!layout.single, |el| match parent_batch {
+                Some((bid, btitle)) => {
+                    el.child(self.back_to_batch_button(bid, btitle, left, 56., cx))
+                }
+                None => el.child(self.back_to_home_button(left, 56., cx)),
+            })
             .child(disc)
             .child(heading)
             .child(panel)

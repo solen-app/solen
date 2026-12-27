@@ -514,6 +514,13 @@ pub enum Event {
     TranscodeConfigChanged(Box<crate::TranscodeConfig>),
     /// 直播预约状态发生变化
     LiveReservationChanged(Box<crate::LiveReservation>),
+    /// 直播预约开播探测在途状态发生变化（`probing` 为 `true` 表示正在探活，`false` 表示本轮探活已结束）
+    LiveReservationProbing {
+        id: crate::LiveReservationId,
+        probing: bool,
+    },
+    /// 直播预约记录已从任务库中删除
+    LiveReservationRemoved { id: crate::LiveReservationId },
     /// 后台多步媒体后处理流水线作业状态或进度发生变化
     PostprocessChanged(Box<crate::PipelineJob>),
     /// 流水线预设列表或自动触发规则发生变化
@@ -4440,6 +4447,7 @@ impl Shared {
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.stream.revoke_task(id);
         self.clear_ephemeral(id);
+        self.postprocess.remove_task_binding(id);
         lock(&self.browsing_pages).remove(&id);
         lock(&self.offers).remove(&id);
         self.events.send(Event::Removed { id });

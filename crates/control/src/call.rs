@@ -117,6 +117,7 @@ pub enum Call {
     TranscodeList,
     TranscodeClearFinished,
     LiveReservationCreate(LiveReservationCreateParam),
+    LiveReservationProbeNow(Id),
     LiveReservationCancel(Id),
     LiveReservationRemove(Id),
     LiveReservationGet(Id),
@@ -253,6 +254,7 @@ impl Call {
                 read::<Nothing>(params).map(|_| Call::TranscodeClearFinished)?
             }
             "liveReservation.create" => Call::LiveReservationCreate(read(params)?),
+            "liveReservation.probeNow" => Call::LiveReservationProbeNow(read(params)?),
             "liveReservation.cancel" => Call::LiveReservationCancel(read(params)?),
             "liveReservation.remove" => Call::LiveReservationRemove(read(params)?),
             "liveReservation.get" => Call::LiveReservationGet(read(params)?),
@@ -1228,6 +1230,9 @@ pub struct WindowNavigate {
     pub toolbox_open: Option<bool>,
     pub toolbox_path: Option<PathBuf>,
     pub task_id: Option<i64>,
+    pub live_reservation_id: Option<i64>,
+    pub home: Option<bool>,
+    pub popover: Option<String>,
     pub clip_open: Option<bool>,
     pub clip_start: Option<String>,
     pub clip_end: Option<String>,

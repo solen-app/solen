@@ -2239,7 +2239,7 @@ impl Shared {
         if let Some(ref expected) = expected_checksum {
             store::set_expected_checksum(&tx, id, Some(expected))?;
         }
-        if let Some(mut binding) = postprocess {
+        let committed_postprocess = if let Some(mut binding) = postprocess {
             if let crate::TaskPostprocessBinding::Steps { steps } = &mut binding {
                 crate::normalize_step_uids(steps);
             }
@@ -2252,7 +2252,10 @@ impl Shared {
                 )));
             }
             crate::postprocess_store::set_task_binding(&tx, id, &binding)?;
-        }
+            Some(binding)
+        } else {
+            None
+        };
         if start_paused {
             store::set_status(&tx, id, &Status::Paused)?;
         }
@@ -2278,13 +2281,21 @@ impl Shared {
         }
         if start_paused {
             self.commit(tx, applied)?;
+            if let Some(binding) = committed_postprocess {
+                self.postprocess.set_task_binding(id, binding);
+            }
             self.events.send(Event::Added {
                 task: Box::new(task.clone()),
             });
             return Ok(task);
         }
         match self.begin_flow(tx, applied, task, entry, true) {
-            Ok(task) => Ok(task),
+            Ok(task) => {
+                if let Some(binding) = committed_postprocess {
+                    self.postprocess.set_task_binding(id, binding);
+                }
+                Ok(task)
+            }
             Err(error) => {
                 self.clear_ephemeral(id);
                 Err(error)

@@ -11,6 +11,7 @@ mod keys;
 #[cfg(target_os = "macos")]
 pub use keys::OpenSettings;
 mod list;
+mod live_stage;
 mod multi;
 mod notices;
 mod operations;
@@ -213,10 +214,14 @@ pub struct Shell {
     search_input: Entity<InputState>,
     /// 「位置」原生功能区与 `⌘K` 统一浮层状态
     places: Entity<PlacesState>,
-    /// 当前顶层功能区分段（0 个契约插件时固定为 `Download`）
+    /// 当前顶层功能区分段（`下载 · 影视? · 浏览` 主导航常驻）
     section: WorkspaceSection,
+    /// 各浮动下拉菜单触发器的窗口坐标测量存储
+    anchors: widgets::AnchorStore,
     /// 打开着的轻量弹出层
     popover: Option<Popover>,
+    /// 直播预约配置浮层内打开的二级浮动下拉菜单
+    live_res_dropdown: Option<popovers::LiveResDropdown>,
     /// 限速弹出层的编辑状态（与 `popover` 联动）
     speed_popover: Option<SpeedPopoverState>,
     /// 新建下载页当前选择的下载后处理绑定（默认按自动规则匹配）
@@ -272,10 +277,10 @@ pub struct Shell {
     backdrop_timer: Option<gpui_kit::Task<()>>,
     /// 点过一次「放弃任务」、等着再点一次确认的任务
     confirm_discard: Option<TaskId>,
-    /// 点开了「更多」的任务
-    more: Option<TaskId>,
-    /// 点开了底栏「边下边播 / 播放」分体下拉菜单的任务与该刻探测到的本机外部播放器列表
-    play_menu: Option<(TaskId, Vec<crate::player::locate::ExternalPlayer>)>,
+    /// 点开了「更多」的任务与当前菜单项列表（挂载于根浮层自动向上翻转展开）
+    more: Option<(TaskId, Vec<stage::MoreItem>)>,
+    /// 点开了底栏「边下边播 / 播放」分体下拉菜单的任务、是否已完成与探测到的本机外部播放器列表
+    play_menu: Option<(TaskId, bool, Vec<crate::player::locate::ExternalPlayer>)>,
     /// 正在改请求头的停着的任务与编辑框
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
     task_proxy: Option<task_proxy::Editor>,
@@ -353,7 +358,8 @@ impl Shell {
                 PasteEvent::Cleared => this.sync_clipboard_baseline_if_enabled(cx),
             },
         );
-        let list = cx.new(|cx| TaskList::new(tasks.clone(), cx));
+        let anchors = widgets::AnchorStore::new();
+        let list = cx.new(|cx| TaskList::new(tasks.clone(), anchors.clone(), cx));
         let search_input = cx.new(|cx| {
             crate::i18n::input(window, cx, || tr!("搜索任务", "搜尋任務", "Search tasks"))
         });
@@ -436,6 +442,11 @@ impl Shell {
                 } => this.selected_changed(item, from_batch, by, window, cx),
                 ListEvent::SelectionChanged => {
                     this.confirm_bulk = None;
+                    if !this.list.read(cx).is_multi()
+                        && matches!(this.popover, Some(Popover::MultiSpeed | Popover::MultiMore))
+                    {
+                        this.close_popover(cx);
+                    }
                     cx.notify();
                 }
                 ListEvent::OpenConcurrency => {
@@ -549,7 +560,9 @@ impl Shell {
             search_input,
             places,
             section: WorkspaceSection::Download,
+            anchors,
             popover: None,
+            live_res_dropdown: None,
             speed_popover: None,
             new_download_postprocess: solen_app::TaskPostprocessBinding::Auto,
             media_process_menu: None,
@@ -1064,11 +1077,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.question.is_some() {
+        if self.question.is_some() || self.places.read(cx).has_bulk_modal() {
             return;
         }
         let paths = external.paths().to_vec();
         if !paths.is_empty() {
+            if self.places.read(cx).is_cmdk_open() {
+                self.places
+                    .update(cx, |places, cx| places.close_cmdk(window, cx));
+            }
+            if self.overlay.is_some() {
+                self.close_overlay(window, cx);
+            }
+            if self.section != WorkspaceSection::Download {
+                self.switch_workspace_section(WorkspaceSection::Download, window, cx);
+            }
             self.submit_paths(paths, window, cx);
         }
     }
@@ -1089,21 +1112,34 @@ impl Shell {
         }
     }
 
-    /// 回到新建 / 就绪首页：取消当前任务选中，双栏在右侧舞台展示，单栏切到新建视图。
+    /// 回到新建 / 就绪首页：切回「下载」功能区并取消当前任务选中，双栏在右侧舞台展示，单栏切到新建视图。
     pub(super) fn show_home_stage(
         &mut self,
         focus_input: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.question.is_some() {
+        if self.question.is_some() || self.places.read(cx).has_bulk_modal() {
             return;
         }
+        if self.places.read(cx).is_cmdk_open() {
+            self.places
+                .update(cx, |places, cx| places.close_cmdk(window, cx));
+        }
         self.close_overlay(window, cx);
+        if self.section != WorkspaceSection::Download {
+            self.section = WorkspaceSection::Download;
+            let keep_plugin = self.stage_waiting_account_plugin(cx);
+            self.places.update(cx, |places, cx| {
+                places.set_browse_visible(false, keep_plugin.as_deref(), window, cx);
+            });
+        }
         self.popover = None;
+        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
+        self.media_process_menu = None;
         self.list.update(cx, |list, cx| list.clear_selection(cx));
         self.viewing = single_column(window);
         if focus_input {
@@ -1151,6 +1187,30 @@ impl Shell {
     pub fn select_batch(&mut self, id: BatchId, by: By, cx: &mut Context<Self>) {
         self.list
             .update(cx, |list, cx| list.select_batch(id, by, cx));
+    }
+
+    /// 选中等待开播的直播预约 `id`。
+    pub fn select_live_reservation(
+        &mut self,
+        id: solen_app::LiveReservationId,
+        by: By,
+        cx: &mut Context<Self>,
+    ) {
+        self.list
+            .update(cx, |list, cx| list.select_live_reservation(id, by, cx));
+    }
+
+    /// 清除可能隐藏目标的搜索/筛选并选中等待开播的直播预约 `id`。
+    pub fn reveal_live_reservation(
+        &mut self,
+        id: solen_app::LiveReservationId,
+        by: By,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_list_unfiltered(window, cx);
+        self.viewing = true;
+        self.select_live_reservation(id, by, cx);
     }
 
     fn busy_editing(&self, window: &Window, cx: &gpui_kit::App) -> bool {
@@ -1710,6 +1770,21 @@ impl Shell {
         self.more = None;
         self.play_menu = None;
         self.media_process_menu = None;
+        if matches!(
+            self.popover,
+            Some(
+                Popover::TaskSpeed(_)
+                    | Popover::TaskPostprocess(_)
+                    | Popover::StandbyPostprocess
+                    | Popover::MultiSpeed
+                    | Popover::MultiMore
+            )
+        ) || (item.is_some() && self.popover == Some(Popover::LiveReservation))
+        {
+            self.popover = None;
+            self.live_res_dropdown = None;
+            self.speed_popover = None;
+        }
         self.editing_headers = None;
         self.diagnosis = None;
         self.folded = None;
@@ -1934,6 +2009,19 @@ impl Shell {
             .speed_popover
             .as_ref()
             .is_some_and(|s| s.input.read(cx).focus_handle(cx).is_focused(window));
+        let live_res_input_focused = self.popover == Some(Popover::LiveReservation)
+            && self.live_res_form.as_ref().is_some_and(|f| {
+                f.url_input.read(cx).focus_handle(cx).is_focused(window)
+                    || f.title_input.read(cx).focus_handle(cx).is_focused(window)
+                    || f.delay_mins_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || f.duration_mins_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+            });
 
         if self
             .outputs
@@ -1951,6 +2039,7 @@ impl Shell {
             || batch_input_active
             || overlay_input_active
             || speed_input_focused
+            || live_res_input_focused
             || self
                 .search_input
                 .read(cx)
@@ -1997,10 +2086,10 @@ impl Shell {
         }
     }
 
-    /// 待机（既没有单任务也没有任何批次，且覆层没开着）。
+    /// 待机（既没有单任务、批次也没有等待开播的直播预约，且覆层没开着）。
     fn standby(&self, cx: &gpui_kit::App) -> bool {
         let tasks = self.tasks.read(cx);
-        tasks.rows().is_empty() && tasks.batches().is_empty() && self.overlay.is_none()
+        !tasks.has_workspace_items() && self.overlay.is_none()
     }
 
     /// 设置页正开着。
@@ -2061,6 +2150,7 @@ impl Shell {
             return;
         }
         self.popover = None;
+        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
@@ -2212,9 +2302,11 @@ impl Shell {
             return;
         }
         self.popover = None;
+        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
+        self.media_process_menu = None;
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
@@ -2270,9 +2362,11 @@ impl Shell {
             return;
         }
         self.popover = None;
+        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
+        self.media_process_menu = None;
         if let Some(OpenOverlay {
             kind: Overlay::Plugins(view),
             ..
@@ -2425,7 +2519,27 @@ impl Shell {
         }
     }
 
-    /// 切换顶层功能区分段（`下载` / `位置`），自动收起设置或插件管理覆层。
+    /// 响应顶栏主导航标签点击：已在「下载」功能区且无覆层时，再次点击「下载」标签退回新建下载首页。
+    pub(super) fn activate_workspace_tab(
+        &mut self,
+        target: WorkspaceSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        if target == WorkspaceSection::Download
+            && self.overlay.is_none()
+            && self.section == WorkspaceSection::Download
+        {
+            self.show_home_stage(false, window, cx);
+            return;
+        }
+        self.switch_workspace_section(target, window, cx);
+    }
+
+    /// 幂等切换顶层功能区分段（`下载` / `影视` / `浏览`），自动收起设置或插件管理覆层且不清除当前选中项。
     pub(super) fn switch_workspace_section(
         &mut self,
         target: WorkspaceSection,
@@ -2435,11 +2549,17 @@ impl Shell {
         if self.question.is_some() {
             return;
         }
+        if self.places.read(cx).is_cmdk_open() {
+            self.places
+                .update(cx, |places, cx| places.close_cmdk(window, cx));
+        }
         self.close_overlay(window, cx);
         self.popover = None;
+        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
+        self.media_process_menu = None;
         self.section = target;
         let browse_now = target == WorkspaceSection::Places;
         let keep_plugin = (!browse_now)
@@ -2478,9 +2598,11 @@ impl Shell {
         }
         self.close_overlay(window, cx);
         self.popover = None;
+        self.live_res_dropdown = None;
         self.speed_popover = None;
         self.more = None;
         self.play_menu = None;
+        self.media_process_menu = None;
         let sec = self.section;
         self.places.update(cx, |places, cx| {
             places.open_cmdk(sec, initial_text, window, cx);
@@ -2596,6 +2718,100 @@ impl Shell {
             self.sync_stage_inputs(window, cx);
             self.sync_output(window, cx);
         }
+        if let Some(rid) = action.live_reservation_id {
+            if action.section.is_none() {
+                if self.overlay.is_some() {
+                    self.close_overlay(window, cx);
+                }
+                if self.section != WorkspaceSection::Download {
+                    self.switch_workspace_section(WorkspaceSection::Download, window, cx);
+                }
+            }
+            self.reveal_live_reservation(rid, By::Click, window, cx);
+        }
+        if action.home == Some(true) {
+            if self.overlay.is_some() {
+                self.close_overlay(window, cx);
+            }
+            if self.section != WorkspaceSection::Download {
+                self.switch_workspace_section(WorkspaceSection::Download, window, cx);
+            }
+            self.show_home_stage(false, window, cx);
+        }
+        if let Some(pop_raw) = action.popover.as_deref() {
+            if matches!(
+                pop_raw,
+                "standby-postprocess"
+                    | "live-reservation"
+                    | "live-poll-interval"
+                    | "live-segment"
+                    | "live-postprocess"
+            ) {
+                let on_home_stage = self.overlay.is_none()
+                    && self.section == WorkspaceSection::Download
+                    && !self.list.read(cx).is_multi()
+                    && self.list.read(cx).selected_item().is_none();
+                if !on_home_stage {
+                    self.show_home_stage(false, window, cx);
+                }
+            }
+            match pop_raw {
+                "none" => {
+                    self.close_popover(cx);
+                    self.more = None;
+                    self.play_menu = None;
+                    self.media_process_menu = None;
+                }
+                "standby-postprocess" => {
+                    self.more = None;
+                    self.play_menu = None;
+                    self.media_process_menu = None;
+                    self.live_res_dropdown = None;
+                    self.popover = Some(Popover::StandbyPostprocess);
+                }
+                "live-reservation" => {
+                    if self.popover != Some(Popover::LiveReservation) {
+                        self.toggle_live_reservation_popover(window, cx);
+                    }
+                    self.live_res_dropdown = None;
+                }
+                "live-poll-interval" => {
+                    if self.popover != Some(Popover::LiveReservation) {
+                        self.toggle_live_reservation_popover(window, cx);
+                    }
+                    self.live_res_dropdown = Some(popovers::LiveResDropdown::PollInterval);
+                }
+                "live-segment" => {
+                    if self.popover != Some(Popover::LiveReservation) {
+                        self.toggle_live_reservation_popover(window, cx);
+                    }
+                    self.live_res_dropdown = Some(popovers::LiveResDropdown::Segment);
+                }
+                "live-postprocess" => {
+                    if self.popover != Some(Popover::LiveReservation) {
+                        self.toggle_live_reservation_popover(window, cx);
+                    }
+                    self.live_res_dropdown = Some(popovers::LiveResDropdown::Postprocess);
+                }
+                "done-media-process" => {
+                    if let Some(id) = self.selected(cx) {
+                        self.close_popover(cx);
+                        self.more = None;
+                        self.play_menu = None;
+                        self.media_process_menu = Some(id);
+                    }
+                }
+                "kind-filter" => {
+                    self.toggle_popover(Popover::KindFilter, cx);
+                }
+                "global-speed" => {
+                    if self.popover != Some(Popover::GlobalSpeed) {
+                        self.toggle_global_speed_popover(window, cx);
+                    }
+                }
+                other => return Err(format!("未知的 popover: {other}")),
+            }
+        }
         if action.clip_open.is_some() || action.clip_start.is_some() || action.clip_end.is_some() {
             if self.places.read(cx).is_cmdk_open() {
                 let c_open = action.clip_open;
@@ -2695,6 +2911,62 @@ fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, 
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        {
+            let selected_tid = self.selected(cx);
+            let is_multi = self.list.read(cx).is_multi();
+            let has_selection = is_multi || self.list.read(cx).selected_item().is_some();
+            let tasks_ref = self.tasks.read(cx);
+            let stale_popover = match self.popover {
+                Some(Popover::TaskSpeed(tid) | Popover::TaskPostprocess(tid)) => {
+                    is_multi
+                        || selected_tid != Some(tid)
+                        || !tasks_ref.row(tid).is_some_and(|r| {
+                            !matches!(r.task.status, Status::Done | Status::DiscardUnfinished)
+                        })
+                }
+                Some(Popover::StandbyPostprocess | Popover::LiveReservation) => {
+                    self.section != WorkspaceSection::Download
+                        || self.overlay.is_some()
+                        || has_selection
+                }
+                Some(Popover::MultiSpeed | Popover::MultiMore) => !is_multi,
+                Some(
+                    Popover::GlobalSpeed
+                    | Popover::Concurrency
+                    | Popover::KindFilter
+                    | Popover::UpdateReady,
+                )
+                | None => false,
+            };
+            if stale_popover {
+                self.popover = None;
+                self.live_res_dropdown = None;
+                self.speed_popover = None;
+            }
+            if let Some(tid) = self.media_process_menu
+                && (is_multi
+                    || selected_tid != Some(tid)
+                    || !tasks_ref
+                        .row(tid)
+                        .is_some_and(|r| r.task.status == Status::Done))
+            {
+                self.media_process_menu = None;
+            }
+            if let Some((tid, done, _)) = &self.play_menu
+                && (is_multi
+                    || selected_tid != Some(*tid)
+                    || !tasks_ref
+                        .row(*tid)
+                        .is_some_and(|r| (r.task.status == Status::Done) == *done))
+            {
+                self.play_menu = None;
+            }
+            if let Some((tid, _)) = &self.more
+                && (is_multi || selected_tid != Some(*tid) || tasks_ref.row(*tid).is_none())
+            {
+                self.more = None;
+            }
+        }
         if self.task_proxy.as_ref().is_some_and(|editor| {
             self.selected(cx) != Some(editor.id)
                 || !self
@@ -2711,9 +2983,7 @@ impl Render for Shell {
         self.sync_batch_stage(window, cx);
         self.sync_stage_plugin_login(window, cx);
         let caps = self.places.read(cx).capabilities();
-        if (self.section == WorkspaceSection::Places && !caps.has_places)
-            || (self.section == WorkspaceSection::Video && !caps.has_video)
-        {
+        if self.section == WorkspaceSection::Video && !caps.has_video {
             self.section = WorkspaceSection::Download;
             let keep_plugin = self.stage_waiting_account_plugin(cx);
             self.places.update(cx, |places, cx| {
@@ -2754,17 +3024,28 @@ impl Render for Shell {
         } else {
             None
         };
-        let web = if staged && !multi && selected_batch_id.is_none() {
-            self.web_page(cx)
+        let selected_live_res_id = if staged && !multi && selected_batch_id.is_none() {
+            self.list.read(cx).selected_live_reservation()
         } else {
             None
         };
+        let web =
+            if staged && !multi && selected_batch_id.is_none() && selected_live_res_id.is_none() {
+                self.web_page(cx)
+            } else {
+                None
+            };
         let placed = self.place_page(
             web.as_ref().map(|(id, _)| *id),
             single || !in_download_section,
             cx,
         );
-        let scene = if staged && !multi && selected_batch_id.is_none() && web.is_none() {
+        let scene = if staged
+            && !multi
+            && selected_batch_id.is_none()
+            && selected_live_res_id.is_none()
+            && web.is_none()
+        {
             self.scene(rate_at, cx)
         } else {
             None
@@ -2775,22 +3056,23 @@ impl Render for Shell {
             Layout::beside(COLUMN_LEFT + column, width, height)
         };
         self.sync_preview(in_download_section && scene.is_some(), window, cx);
-        let stage_thumb_url = if staged && !multi && selected_batch_id.is_none() {
-            let tasks_ref = self.tasks.read(cx);
-            self.selected_row(tasks_ref, cx)
-                .and_then(stage::offer)
-                .and_then(|offer| match offer {
-                    Offer::WebQuality(resolved) => resolved.media.thumbnail.clone(),
-                    _ => None,
-                })
-                .filter(|u| {
-                    u.trim()
-                        .get(..8)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-                })
-        } else {
-            None
-        };
+        let stage_thumb_url =
+            if staged && !multi && selected_batch_id.is_none() && selected_live_res_id.is_none() {
+                let tasks_ref = self.tasks.read(cx);
+                self.selected_row(tasks_ref, cx)
+                    .and_then(stage::offer)
+                    .and_then(|offer| match offer {
+                        Offer::WebQuality(resolved) => resolved.media.thumbnail.clone(),
+                        _ => None,
+                    })
+                    .filter(|u| {
+                        u.trim()
+                            .get(..8)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                    })
+            } else {
+                None
+            };
         let stage_thumb = stage_thumb_url.and_then(|url| {
             self.places
                 .update(cx, |places, _| places.get_or_queue_image(&url))
@@ -2801,6 +3083,9 @@ impl Render for Shell {
             if let Some(bid) = selected_batch_id {
                 let batch_clone = self.tasks.read(cx).batch(bid).cloned();
                 batch_clone.map(|batch| self.render_batch_stage(&batch, layout, rate_at, cx))
+            } else if let Some(rid) = selected_live_res_id {
+                let res_clone = self.tasks.read(cx).live_reservation(rid).cloned();
+                res_clone.map(|res| self.render_live_reservation_stage(&res, layout, cx))
             } else if let Some(row) = self.selected_row(self.tasks.read(cx), cx) {
                 if let Some(offer) = self.active_stage_account_offer(row) {
                     Some(self.render_stage_plugin_login(row, offer, layout, Instant::now(), cx))
@@ -2878,6 +3163,7 @@ impl Render for Shell {
                     )))
             });
         let single_multi_bar = (multi && single).then(|| self.render_single_multi_bar(cx));
+        let stage_menu = self.render_stage_action_menu(layout, cx);
         let popover = self.render_popover(column, layout, cx);
         let undo_toast = self
             .places
@@ -2887,7 +3173,7 @@ impl Render for Shell {
             .update(cx, |places, cx| places.render_bulk_download_modal(cx));
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
-        let standby_empty = tasks.rows().is_empty() && tasks.batches().is_empty();
+        let standby_empty = !tasks.has_workspace_items();
         widgets::typeset(div())
             .key_context(self.key_context(cx))
             .track_focus(&self.focus)
@@ -2921,6 +3207,7 @@ impl Render for Shell {
             .children(divider)
             .children(stage)
             .children(single_multi_bar)
+            .children(stage_menu)
             .children(popover)
             .child(self.render_notices(tasks, column, standby_empty, cx))
             .children(undo_toast)

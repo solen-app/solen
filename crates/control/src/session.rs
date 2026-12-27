@@ -1236,6 +1236,12 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .map_err(Fault::from)?;
             Done::Now(json!({ "reservation": reservation }))
         }
+        Call::LiveReservationProbeNow(call::Id { id }) => {
+            let reservation = handle
+                .live_reservation_probe_now(solen_app::LiveReservationId(id))
+                .map_err(Fault::from)?;
+            Done::Now(json!({ "reservation": reservation }))
+        }
         Call::LiveReservationCancel(call::Id { id }) => {
             let reservation = handle
                 .live_reservation_cancel(solen_app::LiveReservationId(id))
@@ -1345,6 +1351,9 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 toolbox_open: req.toolbox_open,
                 toolbox_path: req.toolbox_path,
                 task_id: req.task_id.map(solen_app::TaskId),
+                live_reservation_id: req.live_reservation_id.map(solen_app::LiveReservationId),
+                home: req.home,
+                popover: req.popover,
                 clip_open: req.clip_open,
                 clip_start: req.clip_start,
                 clip_end: req.clip_end,

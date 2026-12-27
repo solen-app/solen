@@ -791,6 +791,44 @@ impl PlacesState {
         }
     }
 
+    /// `⌘K` 打开期间聚焦其主输入框。
+    pub fn focus_cmdk_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cmdk
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// 在「浏览」功能区内响应 `⌘F` / `Ctrl+F`：聚焦当前可见的搜索框（总览页、单插件页或全部插件弹窗）；
+    /// 当本机 0 个已启用可浏览插件时返回 `false`，由外层回退唤起 `⌘K`。
+    pub fn focus_active_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active_browse_plugins(cx).is_empty() {
+            return false;
+        }
+        self.overview.scope_menu_open = false;
+        self.plugin_switcher_open = false;
+        self.account_menu_open = false;
+        if self.launcher_open {
+            self.launcher_filter_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+            return true;
+        }
+        match &self.route {
+            BrowseRoute::Overview => {
+                self.overview
+                    .input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            BrowseRoute::Plugin { .. } => {
+                self.plugin_search_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn invalidate_overview_async(&mut self) {
         self.overview.search_seq = self.overview.search_seq.wrapping_add(1);
         self.overview.inspect_seq = self.overview.inspect_seq.wrapping_add(1);

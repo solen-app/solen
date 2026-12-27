@@ -187,6 +187,26 @@ pub(crate) fn delete_task_binding(tx: &Transaction<'_>, task_id: TaskId) -> Resu
     Ok(())
 }
 
+pub(crate) fn list_task_bindings(
+    tx: &Transaction<'_>,
+) -> Result<std::collections::HashMap<TaskId, TaskPostprocessBinding>, Error> {
+    let mut stmt = tx.prepare("SELECT task_id, binding_json FROM task_postprocess")?;
+    let rows = stmt.query_map([], |row| {
+        let id: i64 = row.get(0)?;
+        let raw: String = row.get(1)?;
+        Ok((TaskId(id), raw))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for r in rows {
+        let (id, raw) = r?;
+        let binding: TaskPostprocessBinding = serde_json::from_str(&raw).unwrap_or_default();
+        if !matches!(binding, TaskPostprocessBinding::Auto) {
+            out.insert(id, binding);
+        }
+    }
+    Ok(out)
+}
+
 // --- 多步流水线作业队列 ---
 
 pub(crate) struct NewPipelineJobRow<'a> {

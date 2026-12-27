@@ -158,32 +158,90 @@ impl Row {
     /// `since` 见 [`Row::since`]。
     pub fn new(task: Task, now: Instant, since: u64) -> Row {
         // 存储里的时间是本应用写的 Unix 秒；换不成本地时刻（超出能表示的范围）时不写时刻
-        let at =
+        let created_at =
             crate::clock::local(task.created_at, "%m-%d %H:%M").unwrap_or_else(|| "—".to_owned());
+        let finished_at = task
+            .finished_at
+            .and_then(|ts| crate::clock::local(ts, "%m-%d %H:%M"));
         let file_name = file_name(&task.spec);
         let mut signals = Vec::new();
         signals::push(
             &mut signals,
-            Some(at),
+            Some(created_at.clone()),
             Level::Info,
             signals::Message::Added(file_name.clone()),
         );
-        if let Status::Failed(failure) = &task.status {
+        if task.renamed_from.is_some() {
             signals::push(
                 &mut signals,
-                None,
-                Level::Error,
-                signals::Message::Failed(failure.clone()),
-            );
-        }
-        if let Some(original) = &task.renamed_from {
-            let _ = original;
-            signals::push(
-                &mut signals,
-                None,
+                finished_at.clone().or_else(|| Some(created_at.clone())),
                 Level::Info,
                 signals::Message::DuplicateRenamed(file_name.clone()),
             );
+        }
+        match &task.status {
+            Status::Failed(failure) => {
+                signals::push(
+                    &mut signals,
+                    finished_at,
+                    Level::Error,
+                    signals::Message::Failed(failure.clone()),
+                );
+            }
+            Status::Done => {
+                let done_msg = match (task.result.as_ref(), task.spec.hls()) {
+                    (Some(r), Some(hls)) => {
+                        signals::Message::Written(hls.output.clone(), r.clone())
+                    }
+                    (Some(r), None) => signals::Message::Downloaded(r.bytes),
+                    (None, _) => signals::Message::Done,
+                };
+                signals::push(&mut signals, finished_at.clone(), Level::Info, done_msg);
+                if !task.checksums.is_empty() {
+                    let checksum_sig = if let Some(expected) = task.expected_checksum.as_deref() {
+                        match solen_app::compare_checksum(&task.checksums, expected) {
+                            solen_app::ChecksumMatch::Matched(algo) => {
+                                Some((Level::Info, signals::Message::ChecksumMatched(algo)))
+                            }
+                            solen_app::ChecksumMatch::Mismatched(algo) => {
+                                Some((Level::Warn, signals::Message::ChecksumMismatch(algo)))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        task.checksums
+                            .sha256
+                            .as_deref()
+                            .map(|sha| {
+                                (
+                                    Level::Info,
+                                    signals::Message::ChecksumReady {
+                                        algo: solen_app::ChecksumAlgorithm::Sha256,
+                                        short: format::checksum_short(sha),
+                                    },
+                                )
+                            })
+                            .or_else(|| {
+                                task.checksums.md5.as_deref().map(|md5| {
+                                    (
+                                        Level::Info,
+                                        signals::Message::ChecksumReady {
+                                            algo: solen_app::ChecksumAlgorithm::Md5,
+                                            short: format::checksum_short(md5),
+                                        },
+                                    )
+                                })
+                            })
+                    });
+                    if let Some((lvl, msg)) = checksum_sig {
+                        signals::push(&mut signals, finished_at, lvl, msg);
+                    }
+                }
+            }
+            _ => {}
         }
         let ever_waited = matches!(task.status, Status::Waiting(_));
         Row {
@@ -825,5 +883,38 @@ mod tests {
             ..Progress::default()
         });
         assert!(!task.recording());
+    }
+
+    #[test]
+    fn completed_historical_task_restores_completion_and_checksum_signals_on_restart() {
+        let base = row(Status::Done, false, Some(20));
+        let mut task = base.task.clone();
+        task.created_at = 1_700_000_000;
+        task.finished_at = Some(1_700_000_180);
+        task.result = Some(solen_app::Finished {
+            duration: Some(std::time::Duration::from_secs(120)),
+            bytes: 52_428_800,
+            segment_bytes: false,
+            resolution: Some((1920, 1080)),
+            media: None,
+        });
+        task.checksums.sha256 =
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned());
+        let restored = super::Row::new(task, std::time::Instant::now(), 1);
+        assert_eq!(restored.signals.len(), 3);
+        let expected_done_at = crate::clock::local(1_700_000_180, "%m-%d %H:%M");
+        assert!(matches!(
+            &restored.signals[1].message,
+            crate::signals::Message::Written(..)
+        ));
+        assert_eq!(restored.signals[1].at, expected_done_at);
+        assert!(matches!(
+            &restored.signals[2].message,
+            crate::signals::Message::ChecksumReady {
+                algo: solen_app::ChecksumAlgorithm::Sha256,
+                ..
+            }
+        ));
+        assert_eq!(restored.signals[2].at, expected_done_at);
     }
 }

@@ -10,8 +10,8 @@ use solen_plugin::{
 use crate::TaskId;
 use crate::plugins::PluginAccountState;
 
-/// 顶层功能区可见性汇总（0 插件时均不出现，界面与纯下载器一致）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// 顶层功能区能力汇总（主导航分段切换器由主程序常驻呈现，不依赖已安装契约插件数量）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceCapabilities {
     /// 至少存在一个已安装、启用且正常的 `provides.video` 插件。
     pub has_video: bool,
@@ -19,8 +19,19 @@ pub struct WorkspaceCapabilities {
     pub has_places: bool,
     /// 至少存在一个已启用且声明了搜索能力的契约插件。
     pub has_search: bool,
-    /// 标题栏是否显示「下载 · 影视 · 位置」分段切换器（`has_video || has_places`）。
+    /// 标题栏是否显示「下载 · 浏览」（含可选「影视」）主导航分段切换器（主程序常驻为 `true`）。
     pub show_section_switcher: bool,
+}
+
+impl Default for WorkspaceCapabilities {
+    fn default() -> Self {
+        Self {
+            has_video: false,
+            has_places: false,
+            has_search: false,
+            show_section_switcher: true,
+        }
+    }
 }
 
 /// 位置持久化目标的契约类型。

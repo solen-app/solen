@@ -24,14 +24,23 @@ use crate::ui::TITLE_HEIGHT;
 use crate::widgets::{self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, Kind, Size, Toward};
 use crate::{format, theme};
 
-/// 直播预约弹出层的表单输入状态（支持为录完后的成品绑定自动后处理预设）。
+/// 直播预约配置浮层内打开的二级浮动下拉菜单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiveResDropdown {
+    PollInterval,
+    Segment,
+    Postprocess,
+}
+
+/// 直播预约弹出层的表单输入状态（开播检测间隔、自动分段与录完后处理均采用真实浮动下拉菜单）。
 pub(super) struct LiveReservationForm {
     pub url_input: Entity<InputState>,
     pub title_input: Entity<InputState>,
     pub delay_mins_input: Entity<InputState>,
     pub duration_mins_input: Entity<InputState>,
-    pub segment_mins_input: Entity<InputState>,
-    /// 录完自动执行的后处理流水线预设 ID（`None` 表示按全局自动规则或不额外处理）
+    pub poll_interval_secs: u32,
+    pub segment_minutes: Option<u32>,
+    /// 录完自动执行的后处理流水线预设 ID（`None` 为按自动规则，`Some("none")` 为不做后处理，`Some(id)` 为指定预设）
     pub postprocess_preset_id: Option<String>,
     pub feedback: Option<(String, bool)>,
 }
@@ -86,6 +95,7 @@ pub(super) struct SpeedPopoverState {
 impl Shell {
     pub(super) fn close_popover(&mut self, cx: &mut Context<Self>) {
         self.popover = None;
+        self.live_res_dropdown = None;
         self.speed_popover = None;
         cx.notify();
     }
@@ -95,7 +105,9 @@ impl Shell {
             self.close_popover(cx);
         } else {
             self.popover = Some(target);
+            self.live_res_dropdown = None;
             self.speed_popover = None;
+            this_clear_stage_menus(self);
             cx.notify();
         }
     }
@@ -178,6 +190,8 @@ impl Shell {
         );
         let prev_exact = self.speed_popover.as_ref().is_some_and(|s| s.exact_open);
         let prev_adv = self.speed_popover.as_ref().is_some_and(|s| s.advanced_open);
+        this_clear_stage_menus(self);
+        self.live_res_dropdown = None;
         self.popover = Some(kind);
         self.speed_popover = Some(SpeedPopoverState {
             limited: current.is_some(),
@@ -308,6 +322,121 @@ impl Shell {
         }
     }
 
+    fn place_shell_dropdown(
+        &self,
+        key: &str,
+        layout: Layout,
+        menu_width: f32,
+        est_height: f32,
+        align: widgets::DropdownAlign,
+        fallback: widgets::DropdownPlacement,
+    ) -> widgets::DropdownPlacement {
+        if let Some(rect) = self.anchors.get(key) {
+            widgets::compute_dropdown_placement(
+                rect,
+                layout.width,
+                layout.height,
+                menu_width,
+                est_height,
+                align,
+                TITLE_HEIGHT,
+            )
+        } else {
+            fallback
+        }
+    }
+
+    /// 渲染挂载在窗口根浮层的舞台底栏操作菜单（`[媒体处理 | ▾]`、`[播放 | ▾]`、`更多`），
+    /// 基于触发器真实窗口坐标自动向上翻转展开，彻底杜绝父容器与窗口底边裁切。
+    pub(super) fn render_stage_action_menu(
+        &self,
+        layout: Layout,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let fallback_bottom = 68.0;
+        let fallback_left = (layout.right - 280.0).max(16.0);
+        let card: AnyElement = if let Some(id) = self.media_process_menu {
+            let preset_count = self.tasks.read(cx).pipeline_presets().len();
+            let est_h = (preset_count as f32 * 38.0 + 76.0).clamp(160.0, 420.0);
+            let placement = self.place_shell_dropdown(
+                "stage-media-proc-split",
+                layout,
+                296.0,
+                est_h,
+                widgets::DropdownAlign::End,
+                widgets::DropdownPlacement {
+                    left: fallback_left,
+                    top: None,
+                    bottom: Some(fallback_bottom),
+                    width: 296.0,
+                    max_height: (layout.height - TITLE_HEIGHT - 96.0).max(180.0),
+                    drop_up: true,
+                },
+            );
+            self.render_media_process_floating_menu(id, placement, cx)?
+        } else if let Some((id, is_done, ref externals)) = self.play_menu {
+            let est_h = ((externals.len() + 4) as f32 * 38.0 + 24.0).clamp(140.0, 360.0);
+            let placement = self.place_shell_dropdown(
+                "stage-play-split",
+                layout,
+                232.0,
+                est_h,
+                widgets::DropdownAlign::End,
+                widgets::DropdownPlacement {
+                    left: fallback_left,
+                    top: None,
+                    bottom: Some(fallback_bottom),
+                    width: 232.0,
+                    max_height: (layout.height - TITLE_HEIGHT - 96.0).max(180.0),
+                    drop_up: true,
+                },
+            );
+            self.render_play_floating_menu(id, is_done, externals.clone(), placement, cx)?
+        } else if let Some((id, ref items)) = self.more {
+            let est_h = (items.len() as f32 * 36.0 + 24.0).clamp(120.0, 420.0);
+            let placement = self.place_shell_dropdown(
+                "stage-more-btn",
+                layout,
+                224.0,
+                est_h,
+                widgets::DropdownAlign::End,
+                widgets::DropdownPlacement {
+                    left: fallback_left,
+                    top: None,
+                    bottom: Some(fallback_bottom),
+                    width: 224.0,
+                    max_height: (layout.height - TITLE_HEIGHT - 96.0).max(180.0),
+                    drop_up: true,
+                },
+            );
+            self.render_more_floating_menu(id, items.clone(), placement, cx)?
+        } else {
+            return None;
+        };
+
+        Some(
+            div()
+                .id("stage-menu-layer")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .child(
+                    div()
+                        .id("stage-menu-backdrop")
+                        .occlude()
+                        .absolute()
+                        .size_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this_clear_stage_menus(this);
+                            cx.notify();
+                        })),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     /// 渲染当前打开的弹出层与点击外部关闭的遮罩。
     pub(super) fn render_popover(
         &self,
@@ -318,24 +447,39 @@ impl Shell {
         let popover = self.popover?;
         let card: AnyElement = match popover {
             // 滚动组件会把原元素包在相对定位的容器内，窗口坐标只设置在滚动区外。
-            Popover::GlobalSpeed => div()
-                .absolute()
-                .top(px(TITLE_HEIGHT + 4.))
-                .right(px(14.))
-                .w(px(332.))
-                .child(
-                    self.render_speed_card(
-                        tr!("全局限速", "全域限速", "Global speed limit"),
-                        true,
-                        self.tasks.read(cx).settings().download_limit,
-                        cx,
-                    )
-                    .w_full()
-                    .h_auto()
-                    .max_h(px(layout.height - TITLE_HEIGHT - 18.))
-                    .overflow_y_scrollbar(),
+            Popover::GlobalSpeed => {
+                let placement = self.place_shell_dropdown(
+                    "global-speed-btn",
+                    layout,
+                    332.0,
+                    440.0,
+                    widgets::DropdownAlign::End,
+                    widgets::DropdownPlacement {
+                        left: (layout.width - 332.0 - 14.0).max(12.0),
+                        top: Some(TITLE_HEIGHT + 4.0),
+                        bottom: None,
+                        width: 332.0,
+                        max_height: (layout.height - TITLE_HEIGHT - 18.0).max(200.0),
+                        drop_up: false,
+                    },
+                );
+                widgets::apply_dropdown_placement(
+                    div().child(
+                        self.render_speed_card(
+                            tr!("全局限速", "全域限速", "Global speed limit"),
+                            true,
+                            self.tasks.read(cx).settings().download_limit,
+                            cx,
+                        )
+                        .w_full()
+                        .h_auto()
+                        .max_h(px(placement.max_height))
+                        .overflow_y_scrollbar(),
+                    ),
+                    placement,
                 )
-                .into_any_element(),
+                .into_any_element()
+            }
             Popover::TaskSpeed(id) => {
                 let current = self
                     .tasks
@@ -373,20 +517,44 @@ impl Shell {
                 .w(px(340.))
                 .into_any_element()
             }
-            Popover::Concurrency => self
-                .render_concurrency_card(cx)
-                .absolute()
-                .top(px(TITLE_HEIGHT + 116.))
-                .left(px((COLUMN_LEFT + column - 280.).max(COLUMN_LEFT)))
-                .w(px(280.))
-                .into_any_element(),
-            Popover::KindFilter => self
-                .render_kind_filter_card(cx)
-                .absolute()
-                .top(px(TITLE_HEIGHT + 92.))
-                .left(px((COLUMN_LEFT + column - 168.).max(COLUMN_LEFT)))
-                .w(px(168.))
-                .into_any_element(),
+            Popover::Concurrency => {
+                let placement = self.place_shell_dropdown(
+                    "queue-concurrent-btn",
+                    layout,
+                    280.0,
+                    168.0,
+                    widgets::DropdownAlign::End,
+                    widgets::DropdownPlacement {
+                        left: (COLUMN_LEFT + column - 280.0).max(COLUMN_LEFT),
+                        top: Some(TITLE_HEIGHT + 116.0),
+                        bottom: None,
+                        width: 280.0,
+                        max_height: 240.0,
+                        drop_up: false,
+                    },
+                );
+                widgets::apply_dropdown_placement(self.render_concurrency_card(cx), placement)
+                    .into_any_element()
+            }
+            Popover::KindFilter => {
+                let placement = self.place_shell_dropdown(
+                    "kind-filter-btn",
+                    layout,
+                    168.0,
+                    224.0,
+                    widgets::DropdownAlign::End,
+                    widgets::DropdownPlacement {
+                        left: (COLUMN_LEFT + column - 168.0).max(COLUMN_LEFT),
+                        top: Some(TITLE_HEIGHT + 92.0),
+                        bottom: None,
+                        width: 168.0,
+                        max_height: 280.0,
+                        drop_up: false,
+                    },
+                );
+                widgets::apply_dropdown_placement(self.render_kind_filter_card(cx), placement)
+                    .into_any_element()
+            }
             Popover::MultiMore => self
                 .render_multi_more_card(cx)
                 .absolute()
@@ -394,42 +562,97 @@ impl Shell {
                 .right(px(16.))
                 .w(px(184.))
                 .into_any_element(),
-            Popover::UpdateReady => self
-                .render_update_ready_card(cx)
-                .absolute()
-                .top(px(TITLE_HEIGHT + 4.))
-                .right(px(120.))
-                .w(px(320.))
-                .into_any_element(),
-            Popover::StandbyPostprocess => self
-                .render_postprocess_picker_card(None, cx)
-                .absolute()
-                .bottom(px(108.))
-                .left(px(
-                    (layout.left + (layout.right - layout.left - 360.) / 2.).max(16.)
-                ))
-                .w(px(360.))
-                .max_h(px((layout.height - TITLE_HEIGHT - 140.).max(220.)))
-                .into_any_element(),
-            Popover::TaskPostprocess(id) => self
-                .render_postprocess_picker_card(Some(id), cx)
-                .absolute()
-                .bottom(px(136.))
-                .left(px(layout.left.max(16.)))
-                .w(px(360.))
-                .max_h(px((layout.height - TITLE_HEIGHT - 160.).max(220.)))
-                .into_any_element(),
-            Popover::LiveReservation => self
-                .render_live_reservation_card(cx)
-                .absolute()
-                .top(px(TITLE_HEIGHT + 28.))
-                .left(px(
-                    (layout.left + (layout.right - layout.left - 440.) / 2.).max(16.)
-                ))
-                .w(px(440.))
-                .max_h(px((layout.height - TITLE_HEIGHT - 64.).max(300.)))
-                .into_any_element(),
+            Popover::UpdateReady => {
+                let placement = self.place_shell_dropdown(
+                    "update-ready-pill",
+                    layout,
+                    320.0,
+                    210.0,
+                    widgets::DropdownAlign::End,
+                    widgets::DropdownPlacement {
+                        left: (layout.width - 440.0).max(12.0),
+                        top: Some(TITLE_HEIGHT + 4.0),
+                        bottom: None,
+                        width: 320.0,
+                        max_height: 260.0,
+                        drop_up: false,
+                    },
+                );
+                widgets::apply_dropdown_placement(self.render_update_ready_card(cx), placement)
+                    .into_any_element()
+            }
+            Popover::StandbyPostprocess => {
+                let preset_cnt = self.tasks.read(cx).pipeline_presets().len();
+                let est_h = ((preset_cnt + 2) as f32 * 54.0 + 96.0).clamp(220.0, 400.0);
+                let placement = self.place_shell_dropdown(
+                    "standby-postprocess",
+                    layout,
+                    360.0,
+                    est_h,
+                    widgets::DropdownAlign::Start,
+                    widgets::DropdownPlacement {
+                        left: (layout.left + (layout.right - layout.left - 360.0) / 2.0).max(16.0),
+                        top: None,
+                        bottom: Some(108.0),
+                        width: 360.0,
+                        max_height: (layout.height - TITLE_HEIGHT - 140.0).max(220.0),
+                        drop_up: true,
+                    },
+                );
+                widgets::apply_dropdown_placement(
+                    self.render_postprocess_picker_card(None, cx),
+                    placement,
+                )
+                .into_any_element()
+            }
+            Popover::TaskPostprocess(id) => {
+                let preset_cnt = self.tasks.read(cx).pipeline_presets().len();
+                let est_h = ((preset_cnt + 2) as f32 * 54.0 + 96.0).clamp(220.0, 400.0);
+                let placement = self.place_shell_dropdown(
+                    "task-postprocess",
+                    layout,
+                    360.0,
+                    est_h,
+                    widgets::DropdownAlign::End,
+                    widgets::DropdownPlacement {
+                        left: layout.left.max(16.0),
+                        top: None,
+                        bottom: Some(136.0),
+                        width: 360.0,
+                        max_height: (layout.height - TITLE_HEIGHT - 160.0).max(220.0),
+                        drop_up: true,
+                    },
+                );
+                widgets::apply_dropdown_placement(
+                    self.render_postprocess_picker_card(Some(id), cx),
+                    placement,
+                )
+                .into_any_element()
+            }
+            Popover::LiveReservation => {
+                let area_left = if self.standby(cx) { 20.0 } else { layout.left };
+                let area_right = if self.standby(cx) {
+                    layout.width - 20.0
+                } else {
+                    layout.right
+                };
+                self.render_live_reservation_card(cx)
+                    .absolute()
+                    .top(px(TITLE_HEIGHT + 28.))
+                    .left(px(
+                        (area_left + (area_right - area_left - 448.) / 2.).max(16.)
+                    ))
+                    .w(px(448.))
+                    .max_h(px((layout.height - TITLE_HEIGHT - 56.).max(320.)))
+                    .into_any_element()
+            }
         };
+        let nested_live_dropdown = (popover == Popover::LiveReservation)
+            .then(|| {
+                self.live_res_dropdown
+                    .map(|kind| self.render_live_res_dropdown_layer(kind, layout, cx))
+            })
+            .flatten();
         Some(
             div()
                 .id("popover-layer")
@@ -443,9 +666,16 @@ impl Shell {
                         .occlude()
                         .absolute()
                         .size_full()
-                        .on_click(cx.listener(|this, _, _, cx| this.close_popover(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.live_res_dropdown.take().is_some() {
+                                cx.notify();
+                            } else {
+                                this.close_popover(cx);
+                            }
+                        })),
                 )
                 .child(card)
+                .children(nested_live_dropdown)
                 .into_any_element(),
         )
     }
@@ -2004,7 +2234,7 @@ impl Shell {
             )
     }
 
-    /// 切换打开或关闭直播预约录制浮层（支持选择录完自动执行的后处理预设）。
+    /// 切换打开或关闭直播预约录制浮层（支持真实浮动下拉选择检测间隔、自动分段与录完后处理预设）。
     pub(super) fn toggle_live_reservation_popover(
         &mut self,
         window: &mut Window,
@@ -2041,19 +2271,21 @@ impl Shell {
             let duration_mins_input = cx.new(|cx| {
                 crate::i18n::input(window, cx, || tr!("留空不限", "留空不限", "Optional"))
             });
-            let segment_mins_input = cx.new(|cx| {
-                crate::i18n::input(window, cx, || tr!("留空不分段", "留空不分段", "Optional"))
-            });
             self.live_res_form = Some(LiveReservationForm {
                 url_input,
                 title_input,
                 delay_mins_input,
                 duration_mins_input,
-                segment_mins_input,
+                poll_interval_secs: 30,
+                segment_minutes: None,
                 postprocess_preset_id: None,
                 feedback: None,
             });
+        } else if let Some(form) = self.live_res_form.as_mut() {
+            form.feedback = None;
         }
+        this_clear_stage_menus(self);
+        self.live_res_dropdown = None;
         self.popover = Some(Popover::LiveReservation);
         self.speed_popover = None;
         cx.notify();
@@ -2082,7 +2314,6 @@ impl Shell {
         let title_raw = form.title_input.read(cx).value().trim().to_owned();
         let delay_raw = form.delay_mins_input.read(cx).value().trim().to_owned();
         let duration_raw = form.duration_mins_input.read(cx).value().trim().to_owned();
-        let segment_raw = form.segment_mins_input.read(cx).value().trim().to_owned();
         let delay_mins: i64 = if delay_raw.is_empty() {
             0
         } else {
@@ -2127,33 +2358,11 @@ impl Shell {
                 }
             }
         };
-        let segment_minutes = if segment_raw.is_empty() {
-            None
-        } else {
-            match segment_raw.parse::<u32>() {
-                Ok(v) if v > 0 => Some(v),
-                _ => {
-                    if let Some(f) = self.live_res_form.as_mut() {
-                        f.feedback = Some((
-                            tr!(
-                                "分段时长须为正整数分钟",
-                                "分段時長須為正整數分鐘",
-                                "Segment must be > 0"
-                            )
-                            .to_owned(),
-                            true,
-                        ));
-                    }
-                    cx.notify();
-                    return;
-                }
-            }
-        };
+        let poll_interval_secs = form.poll_interval_secs;
+        let segment_minutes = form.segment_minutes;
         let preset_id = form.postprocess_preset_id.clone();
         let now = crate::clock::unix_now();
-        let tasks = self.tasks.read(cx);
-        let folder = tasks.folder().clone();
-        let service = tasks.service().clone();
+        let folder = self.tasks.read(cx).folder().clone();
         let req = NewLiveReservation {
             title: title_raw,
             url,
@@ -2162,79 +2371,110 @@ impl Shell {
             start_at: now + delay_mins * 60,
             end_at,
             segment_minutes,
-            poll_interval_secs: 30,
+            poll_interval_secs,
             max_wait_minutes: 180,
             postprocess_preset_id: preset_id,
         };
-        match service.live_reservation_create(req) {
-            Ok(_) => {
+        let created = self
+            .tasks
+            .update(cx, |tasks, cx| tasks.create_live_reservation(req, cx));
+        match created {
+            Ok(reservation) => {
                 if let Some(f) = self.live_res_form.as_mut() {
                     f.url_input.update(cx, |s, cx| s.set_value("", window, cx));
                     f.title_input
                         .update(cx, |s, cx| s.set_value("", window, cx));
-                    f.feedback = Some((
-                        tr!(
-                            "已创建直播预约",
-                            "已建立直播預約",
-                            "Live reservation created"
-                        )
-                        .to_owned(),
-                        false,
-                    ));
+                    f.feedback = None;
                 }
+                self.close_popover(cx);
+                self.reveal_live_reservation(reservation.id, super::list::By::Paste, window, cx);
             }
-            Err(err) => {
+            Err(err_msg) => {
                 if let Some(f) = self.live_res_form.as_mut() {
-                    f.feedback = Some((crate::i18n::error(&err), true));
+                    f.feedback = Some((err_msg, true));
                 }
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
-    fn render_live_reservation_card(&self, cx: &Context<Self>) -> gpui_kit::Div {
+    fn render_live_reservation_card(
+        &self,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let Some(form) = self.live_res_form.as_ref() else {
-            return div();
+            return div().id("live-reservation-card-empty");
         };
         let tasks = self.tasks.read(cx);
         let presets = tasks.pipeline_presets().to_vec();
-        let list = tasks.service().live_reservation_list().unwrap_or_default();
+        let list = tasks.live_reservations().to_vec();
 
-        let mut preset_chips: Vec<AnyElement> = Vec::new();
-        preset_chips.push(
-            widgets::chip(
-                "live-res-pp-none",
-                tr!("按自动规则", "按自動規則", "Auto"),
-                form.postprocess_preset_id.is_none(),
-                Toward::Left,
-                cx.listener(|this, _, _, cx| {
-                    if let Some(f) = this.live_res_form.as_mut() {
-                        f.postprocess_preset_id = None;
-                    }
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
+        let poll_open = self.live_res_dropdown == Some(LiveResDropdown::PollInterval);
+        let seg_open = self.live_res_dropdown == Some(LiveResDropdown::Segment);
+        let pp_open = self.live_res_dropdown == Some(LiveResDropdown::Postprocess);
+
+        let poll_label = tr_format!("每 {} 秒", "每 {} 秒", "Every {}s", form.poll_interval_secs);
+        let seg_label = match form.segment_minutes {
+            Some(mins) => tr_format!("每 {mins} 分钟", "每 {mins} 分鐘", "Every {mins} min"),
+            None => tr!("不分段", "不分段", "Continuous").to_owned(),
+        };
+        let pp_label = super::live_stage::reservation_postprocess_label(
+            form.postprocess_preset_id.as_deref(),
+            &presets,
         );
-        for preset in &presets {
-            let pid = preset.id.clone();
-            let selected = form.postprocess_preset_id.as_deref() == Some(pid.as_str());
-            preset_chips.push(
-                widgets::chip(
-                    gpui_kit::SharedString::from(format!("live-res-pp-{pid}")),
-                    crate::toolbox::display_preset_name(preset),
-                    selected,
-                    Toward::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(f) = this.live_res_form.as_mut() {
-                            f.postprocess_preset_id = Some(pid.clone());
-                        }
-                        cx.notify();
-                    }),
+
+        let make_dropdown_trigger = |id: &'static str,
+                                     anchor_key: &'static str,
+                                     value_text: String,
+                                     is_open: bool,
+                                     target: LiveResDropdown| {
+            div()
+                .id(id)
+                .relative()
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(if is_open {
+                    theme::alpha(theme::accent(), 0.55)
+                } else {
+                    theme::outline()
+                })
+                .bg(if is_open {
+                    theme::alpha(theme::accent(), 0.12)
+                } else {
+                    theme::sunken()
+                })
+                .hover(|s| s.bg(theme::hover()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .text_size(px(12.5))
+                .text_color(theme::ink())
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.live_res_dropdown = if this.live_res_dropdown == Some(target) {
+                        None
+                    } else {
+                        Some(target)
+                    };
+                    cx.notify();
+                }))
+                .child(div().min_w_0().truncate().child(value_text))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .text_color(if is_open {
+                            theme::accent()
+                        } else {
+                            theme::ink_3()
+                        })
+                        .child(if is_open { "▴" } else { "▾" }),
                 )
-                .into_any_element(),
-            );
-        }
+                .child(widgets::anchor_probe(&self.anchors, anchor_key))
+        };
 
         let item_rows: Vec<AnyElement> = list
             .into_iter()
@@ -2242,27 +2482,47 @@ impl Shell {
             .map(|res| {
                 let rid: LiveReservationId = res.id;
                 let active = res.status.is_active();
+                let is_sentinel = crate::tasks::Tasks::is_sentinel_live_reservation(&res);
+                let display_title = super::live_stage::reservation_display_title(&res);
                 let preset_tag = res.postprocess_preset_id.as_deref().and_then(|pid| {
-                    presets
-                        .iter()
-                        .find(|p| p.id == pid)
-                        .map(crate::toolbox::display_preset_name)
+                    if pid == "none" {
+                        Some(tr!("不做后处理", "不做後處理", "No post-processing").to_owned())
+                    } else {
+                        presets
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .map(crate::toolbox::display_preset_name)
+                    }
                 });
                 let status_label = match res.status {
                     LiveReservationStatus::Waiting => tr!("等待定时", "等待定時", "Scheduled"),
-                    LiveReservationStatus::Polling => tr!("等待开播", "等待開播", "Waiting"),
+                    LiveReservationStatus::Polling => tr!("等待开播", "等待開播", "Awaiting live"),
                     LiveReservationStatus::Recording => tr!("录制中", "錄製中", "Recording"),
                     LiveReservationStatus::Done => tr!("已完成", "已完成", "Done"),
-                    LiveReservationStatus::Failed => tr!("失败", "失敗", "Failed"),
+                    LiveReservationStatus::Failed => tr!("已停止", "已停止", "Stopped"),
                     LiveReservationStatus::Cancelled => tr!("已取消", "已取消", "Cancelled"),
                 };
                 div()
+                    .id(("live-res-card-item", rid.0 as u64))
                     .px(px(10.))
                     .py(px(7.))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(theme::rule())
                     .bg(theme::wash())
+                    .when(is_sentinel, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(theme::hover()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_popover(cx);
+                                this.reveal_live_reservation(
+                                    rid,
+                                    super::list::By::Click,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2280,7 +2540,7 @@ impl Shell {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::ink())
-                                    .child(res.title),
+                                    .child(display_title),
                             )
                             .child(div().text_size(px(11.)).text_color(theme::ink_3()).child(
                                 match preset_tag {
@@ -2297,8 +2557,10 @@ impl Shell {
                         )
                         .size(Size::Small)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let _ = this.tasks.read(cx).service().live_reservation_cancel(rid);
-                            cx.notify();
+                            cx.stop_propagation();
+                            this.tasks.update(cx, |tasks, cx| {
+                                tasks.cancel_live_reservation(rid, cx);
+                            });
                         }))
                     } else {
                         Button::new(
@@ -2308,8 +2570,10 @@ impl Shell {
                         )
                         .size(Size::Small)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let _ = this.tasks.read(cx).service().live_reservation_remove(rid);
-                            cx.notify();
+                            cx.stop_propagation();
+                            this.tasks.update(cx, |tasks, cx| {
+                                tasks.remove_live_reservation(rid, cx);
+                            });
                         }))
                     })
                     .into_any_element()
@@ -2317,6 +2581,7 @@ impl Shell {
             .collect();
 
         div()
+            .id("live-reservation-card")
             .occlude()
             .p(px(14.))
             .rounded(px(CONTAINER_RADIUS))
@@ -2326,6 +2591,11 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.live_res_dropdown.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -2354,7 +2624,7 @@ impl Shell {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
+                            .gap(px(9.))
                             .child(
                                 widgets::input_frame()
                                     .h(px(34.))
@@ -2370,10 +2640,11 @@ impl Shell {
                             .child(
                                 div()
                                     .flex()
-                                    .gap(px(6.))
+                                    .gap(px(8.))
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(3.))
@@ -2382,13 +2653,68 @@ impl Shell {
                                                     .text_size(px(11.))
                                                     .text_color(theme::ink_3())
                                                     .child(tr!(
-                                                        "延迟(分)",
-                                                        "延遲(分)",
-                                                        "Delay (min)"
+                                                        "开播检测间隔",
+                                                        "開播檢測間隔",
+                                                        "Check interval"
+                                                    )),
+                                            )
+                                            .child(make_dropdown_trigger(
+                                                "live-res-poll-trigger",
+                                                "live-res-poll-trigger",
+                                                poll_label,
+                                                poll_open,
+                                                LiveResDropdown::PollInterval,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::ink_3())
+                                                    .child(tr!(
+                                                        "自动分段",
+                                                        "自動分段",
+                                                        "Auto split"
+                                                    )),
+                                            )
+                                            .child(make_dropdown_trigger(
+                                                "live-res-seg-trigger",
+                                                "live-res-seg-trigger",
+                                                seg_label,
+                                                seg_open,
+                                                LiveResDropdown::Segment,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::ink_3())
+                                                    .child(tr!(
+                                                        "延迟开始(分)",
+                                                        "延遲開始(分)",
+                                                        "Start delay (min)"
                                                     )),
                                             )
                                             .child(
-                                                widgets::input_frame().h(px(30.)).px(px(8.)).child(
+                                                widgets::input_frame().h(px(32.)).px(px(9.)).child(
                                                     Input::new(&form.delay_mins_input)
                                                         .appearance(false),
                                                 ),
@@ -2397,6 +2723,7 @@ impl Shell {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(3.))
@@ -2405,37 +2732,14 @@ impl Shell {
                                                     .text_size(px(11.))
                                                     .text_color(theme::ink_3())
                                                     .child(tr!(
-                                                        "定时停(分)",
-                                                        "定時停(分)",
-                                                        "Stop (min)"
+                                                        "定时截止(分)",
+                                                        "定時截止(分)",
+                                                        "Max duration (min)"
                                                     )),
                                             )
                                             .child(
-                                                widgets::input_frame().h(px(30.)).px(px(8.)).child(
+                                                widgets::input_frame().h(px(32.)).px(px(9.)).child(
                                                     Input::new(&form.duration_mins_input)
-                                                        .appearance(false),
-                                                ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(3.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme::ink_3())
-                                                    .child(tr!(
-                                                        "分段(分)",
-                                                        "分段(分)",
-                                                        "Split (min)"
-                                                    )),
-                                            )
-                                            .child(
-                                                widgets::input_frame().h(px(30.)).px(px(8.)).child(
-                                                    Input::new(&form.segment_mins_input)
                                                         .appearance(false),
                                                 ),
                                             ),
@@ -2445,21 +2749,25 @@ impl Shell {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.))
+                                    .gap(px(4.))
                                     .child(
                                         div()
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::ink_2())
                                             .child(tr!(
-                                                "录完自动执行后处理预设",
-                                                "錄完自動執行後處理預設",
-                                                "Post-processing preset after recording"
+                                                "录完后处理",
+                                                "錄完後處理",
+                                                "Post-processing after recording"
                                             )),
                                     )
-                                    .child(
-                                        div().flex().flex_wrap().gap(px(5.)).children(preset_chips),
-                                    ),
+                                    .child(make_dropdown_trigger(
+                                        "live-res-pp-trigger",
+                                        "live-res-pp-trigger",
+                                        pp_label,
+                                        pp_open,
+                                        LiveResDropdown::Postprocess,
+                                    )),
                             )
                             .when_some(form.feedback.as_ref(), |col, (msg, is_err)| {
                                 col.child(
@@ -2503,4 +2811,482 @@ impl Shell {
                     ),
             )
     }
+
+    /// 渲染直播预约配置卡内的二级真实浮动下拉层（自动上下翻转防裁切，遮罩点击仅关闭二级下拉）。
+    fn render_live_res_dropdown_layer(
+        &self,
+        kind: LiveResDropdown,
+        layout: Layout,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some(form) = self.live_res_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let presets = self.tasks.read(cx).pipeline_presets().to_vec();
+        let fallback_left = (layout.left + (layout.right - layout.left - 320.0) / 2.0).max(16.0);
+
+        let menu_card: AnyElement = match kind {
+            LiveResDropdown::PollInterval => {
+                let choices: [(u32, &'static str, &'static str); 4] = [
+                    (
+                        15,
+                        tr!("每 15 秒", "每 15 秒", "Every 15s"),
+                        tr!(
+                            "高频探活，开播抢录更快",
+                            "高頻探活，開播搶錄更快",
+                            "Fastest detection"
+                        ),
+                    ),
+                    (
+                        30,
+                        tr!("每 30 秒", "每 30 秒", "Every 30s"),
+                        tr!("推荐平衡间隔", "推薦平衡間隔", "Recommended default"),
+                    ),
+                    (
+                        60,
+                        tr!("每 60 秒", "每 60 秒", "Every 60s"),
+                        tr!("常规轮询频率", "常規輪詢頻率", "Standard polling"),
+                    ),
+                    (
+                        120,
+                        tr!("每 120 秒", "每 120 秒", "Every 120s"),
+                        tr!("低频省流守候", "低頻省流守候", "Low-frequency watch"),
+                    ),
+                ];
+                let rows: Vec<AnyElement> = choices
+                    .into_iter()
+                    .map(|(secs, title, sub)| {
+                        let selected = form.poll_interval_secs == secs;
+                        div()
+                            .id(("live-poll-opt", secs as usize))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(if selected {
+                                theme::alpha(theme::accent(), 0.14)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme::hover()))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(f) = this.live_res_form.as_mut() {
+                                    f.poll_interval_secs = secs;
+                                }
+                                this.live_res_dropdown = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if selected {
+                                                theme::accent()
+                                            } else {
+                                                theme::ink()
+                                            })
+                                            .child(title),
+                                    )
+                                    .when(selected, |r| {
+                                        r.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme::accent())
+                                                .child("✓"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::ink_3())
+                                    .child(sub),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                let placement = self.place_shell_dropdown(
+                    "live-res-poll-trigger",
+                    layout,
+                    240.0,
+                    216.0,
+                    widgets::DropdownAlign::Start,
+                    widgets::DropdownPlacement {
+                        left: fallback_left,
+                        top: Some(TITLE_HEIGHT + 210.0),
+                        bottom: None,
+                        width: 240.0,
+                        max_height: 260.0,
+                        drop_up: false,
+                    },
+                );
+                let inner_max_h = (placement.max_height - 14.0).max(120.0);
+                widgets::apply_dropdown_placement(
+                    div()
+                        .id("live-res-poll-menu")
+                        .occlude()
+                        .p(px(6.))
+                        .rounded(px(CONTAINER_RADIUS))
+                        .border_1()
+                        .border_color(theme::outline())
+                        .bg(theme::bg())
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_h(px(inner_max_h))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(rows)
+                                .overflow_y_scrollbar()
+                                .id("live-res-poll-scroll"),
+                        ),
+                    placement,
+                )
+                .into_any_element()
+            }
+            LiveResDropdown::Segment => {
+                let choices: [(Option<u32>, &'static str, &'static str); 4] = [
+                    (
+                        None,
+                        tr!("不分段", "不分段", "Continuous"),
+                        tr!(
+                            "整场直播连续录制为单个文件",
+                            "整場直播連續錄製為單個檔案",
+                            "Record the entire session into a single file"
+                        ),
+                    ),
+                    (
+                        Some(30),
+                        tr!("每 30 分钟分段", "每 30 分鐘分段", "Every 30 minutes"),
+                        tr!(
+                            "到点自动封存并无缝续录下一段",
+                            "到點自動封存並無縫續錄下一段",
+                            "Auto-roll to a new file every 30 min"
+                        ),
+                    ),
+                    (
+                        Some(60),
+                        tr!("每 60 分钟分段", "每 60 分鐘分段", "Every 60 minutes"),
+                        tr!(
+                            "适合长时直播按小时归档",
+                            "適合長時直播按小時歸檔",
+                            "Ideal for archiving multi-hour streams"
+                        ),
+                    ),
+                    (
+                        Some(120),
+                        tr!("每 120 分钟分段", "每 120 分鐘分段", "Every 120 minutes"),
+                        tr!(
+                            "每两小时自动切分一次文件",
+                            "每兩小時自動切分一次檔案",
+                            "Auto-roll every 2 hours"
+                        ),
+                    ),
+                ];
+                let rows: Vec<AnyElement> = choices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (mins, title, sub))| {
+                        let selected = form.segment_minutes == mins;
+                        div()
+                            .id(("live-seg-opt", idx))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(if selected {
+                                theme::alpha(theme::accent(), 0.14)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme::hover()))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(f) = this.live_res_form.as_mut() {
+                                    f.segment_minutes = mins;
+                                }
+                                this.live_res_dropdown = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if selected {
+                                                theme::accent()
+                                            } else {
+                                                theme::ink()
+                                            })
+                                            .child(title),
+                                    )
+                                    .when(selected, |r| {
+                                        r.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme::accent())
+                                                .child("✓"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::ink_3())
+                                    .child(sub),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                let placement = self.place_shell_dropdown(
+                    "live-res-seg-trigger",
+                    layout,
+                    256.0,
+                    224.0,
+                    widgets::DropdownAlign::End,
+                    widgets::DropdownPlacement {
+                        left: fallback_left,
+                        top: Some(TITLE_HEIGHT + 210.0),
+                        bottom: None,
+                        width: 256.0,
+                        max_height: 260.0,
+                        drop_up: false,
+                    },
+                );
+                let inner_max_h = (placement.max_height - 14.0).max(120.0);
+                widgets::apply_dropdown_placement(
+                    div()
+                        .id("live-res-seg-menu")
+                        .occlude()
+                        .p(px(6.))
+                        .rounded(px(CONTAINER_RADIUS))
+                        .border_1()
+                        .border_color(theme::outline())
+                        .bg(theme::bg())
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_h(px(inner_max_h))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(rows)
+                                .overflow_y_scrollbar()
+                                .id("live-res-seg-scroll"),
+                        ),
+                    placement,
+                )
+                .into_any_element()
+            }
+            LiveResDropdown::Postprocess => {
+                let make_pp_opt = |id: String,
+                                   title: String,
+                                   sub: String,
+                                   selected: bool,
+                                   val: Option<String>| {
+                    div()
+                        .id(gpui_kit::SharedString::from(id))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .bg(if selected {
+                            theme::alpha(theme::accent(), 0.14)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme::hover()))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(f) = this.live_res_form.as_mut() {
+                                f.postprocess_preset_id = val.clone();
+                            }
+                            this.live_res_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if selected {
+                                            theme::accent()
+                                        } else {
+                                            theme::ink()
+                                        })
+                                        .child(title),
+                                )
+                                .when(selected, |r| {
+                                    r.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::accent())
+                                            .child("✓"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(theme::ink_3())
+                                .child(sub),
+                        )
+                        .into_any_element()
+                };
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(presets.len() + 3);
+                rows.push(make_pp_opt(
+                    "live-pp-opt-auto".to_owned(),
+                    tr!("按自动规则匹配", "按自動規則符合", "Match auto rules").to_owned(),
+                    tr!(
+                        "录完后按已启用的自动触发预设处理",
+                        "錄完後按已啟用的自動觸發預設處理",
+                        "Follow enabled auto-trigger presets"
+                    )
+                    .to_owned(),
+                    form.postprocess_preset_id.is_none(),
+                    None,
+                ));
+                rows.push(make_pp_opt(
+                    "live-pp-opt-none".to_owned(),
+                    tr!("不做后处理", "不做後處理", "No post-processing").to_owned(),
+                    tr!(
+                        "仅保存原始直播录制文件",
+                        "僅儲存原始直播錄製檔案",
+                        "Keep raw recorded file only"
+                    )
+                    .to_owned(),
+                    form.postprocess_preset_id.as_deref() == Some("none"),
+                    Some("none".to_owned()),
+                ));
+                if !presets.is_empty() {
+                    rows.push(
+                        div()
+                            .my(px(3.))
+                            .h(px(1.))
+                            .w_full()
+                            .bg(theme::rule())
+                            .into_any_element(),
+                    );
+                }
+                for preset in &presets {
+                    let pid = preset.id.clone();
+                    let selected = form.postprocess_preset_id.as_deref() == Some(pid.as_str());
+                    let step_n = preset.steps.iter().filter(|s| s.enabled).count();
+                    rows.push(make_pp_opt(
+                        format!("live-pp-opt-{pid}"),
+                        crate::toolbox::display_preset_name(preset),
+                        tr_format!(
+                            "{step_n} 个步骤 · 每段封存后自动入队",
+                            "{step_n} 個步驟 · 每段封存後自動入佇列",
+                            "{step_n} step(s) · Enqueued after each segment"
+                        ),
+                        selected,
+                        Some(pid),
+                    ));
+                }
+                let est_h = ((presets.len() + 2) as f32 * 50.0 + 28.0).clamp(180.0, 360.0);
+                let placement = self.place_shell_dropdown(
+                    "live-res-pp-trigger",
+                    layout,
+                    360.0,
+                    est_h,
+                    widgets::DropdownAlign::Start,
+                    widgets::DropdownPlacement {
+                        left: fallback_left,
+                        top: Some(TITLE_HEIGHT + 310.0),
+                        bottom: None,
+                        width: 360.0,
+                        max_height: 340.0,
+                        drop_up: false,
+                    },
+                );
+                let inner_max_h = (placement.max_height - 14.0).max(120.0);
+                widgets::apply_dropdown_placement(
+                    div()
+                        .id("live-res-pp-menu")
+                        .occlude()
+                        .p(px(6.))
+                        .rounded(px(CONTAINER_RADIUS))
+                        .border_1()
+                        .border_color(theme::outline())
+                        .bg(theme::bg())
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_h(px(inner_max_h))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(rows)
+                                .overflow_y_scrollbar()
+                                .id("live-res-pp-scroll"),
+                        ),
+                    placement,
+                )
+                .into_any_element()
+            }
+        };
+
+        div()
+            .id("live-res-dd-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.live_res_dropdown = None;
+                cx.notify();
+            }))
+            .child(menu_card)
+            .into_any_element()
+    }
+}
+
+fn this_clear_stage_menus(shell: &mut Shell) {
+    shell.more = None;
+    shell.play_menu = None;
+    shell.media_process_menu = None;
 }

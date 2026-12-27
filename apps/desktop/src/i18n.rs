@@ -598,7 +598,10 @@ pub fn error(err: &solen_app::Error) -> String {
             }
             .to_owned();
         }
-        E::InvalidInput(reason) => (tr!("参数无效", "參數無效", "Invalid input"), reason.clone()),
+        E::InvalidInput(reason) => (
+            tr!("参数无效", "參數無效", "Invalid input"),
+            localize_invalid_input(reason),
+        ),
         E::Store(cause) => (
             tr!(
                 "任务库访问失败",
@@ -690,6 +693,71 @@ pub fn error(err: &solen_app::Error) -> String {
         ),
     };
     format!("{title} · {detail}")
+}
+
+fn localize_invalid_input(reason: &str) -> String {
+    let trimmed = reason.trim();
+    match trimmed {
+        "该直播预约已超过计划结束时间，请重新创建预约" => tr!(
+            "该直播预约已超过计划结束时间，请重新创建预约",
+            "該直播預約已超過計畫結束時間，請重新建立預約",
+            "This live reservation has passed its scheduled end time; create a new reservation"
+        )
+        .to_owned(),
+        "请指定直播预约保存目录或先配置默认下载目录" => tr!(
+            "请指定直播预约保存目录或先配置默认下载目录",
+            "請指定直播預約儲存目錄或先設定預設下載目錄",
+            "Choose a save folder for the live reservation or set a default download folder first"
+        )
+        .to_owned(),
+        _ => {
+            if let Some(num) = trimmed.strip_prefix("未找到直播预约 #") {
+                return tr_format!(
+                    "未找到直播预约 #{num}",
+                    "找不到直播預約 #{num}",
+                    "Live reservation #{num} was not found"
+                );
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("直播预约 #")
+                .and_then(|s| s.strip_suffix(" 当前状态不支持立即检测"))
+            {
+                return tr_format!(
+                    "直播预约 #{rest} 当前状态不支持立即检测",
+                    "直播預約 #{rest} 目前狀態不支援立即檢測",
+                    "Live reservation #{rest} cannot be checked in its current state"
+                );
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("直播预约 #")
+                .and_then(|s| s.strip_suffix(" 状态已变更，无法立即检测"))
+            {
+                return tr_format!(
+                    "直播预约 #{rest} 状态已变更，无法立即检测",
+                    "直播預約 #{rest} 狀態已變更，無法立即檢測",
+                    "Live reservation #{rest} changed state before it could be checked"
+                );
+            }
+            if let Some(max) = trimmed
+                .strip_prefix("活跃直播预约最多同时保留 ")
+                .and_then(|s| s.strip_suffix(" 条"))
+            {
+                return tr_format!(
+                    "活跃直播预约最多同时保留 {max} 条",
+                    "活躍直播預約最多同時保留 {max} 條",
+                    "Up to {max} active live reservations are allowed at once"
+                );
+            }
+            if let Some(pid) = trimmed.strip_prefix("未找到流水线预设：") {
+                return tr_format!(
+                    "未找到流水线预设：{pid}",
+                    "找不到流水線預設：{pid}",
+                    "Pipeline preset not found: {pid}"
+                );
+            }
+            trimmed.to_owned()
+        }
+    }
 }
 
 /// 将插件安装失败原因格式化为三语提示。

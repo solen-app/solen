@@ -71,8 +71,11 @@ async fn wait_transcode_terminal(
         if let Event::TranscodeChanged(job) = ev
             && job.id == id
             && job.status.is_terminal()
+            && let Ok(Some(latest)) = handle.transcode_get(id)
+            && latest.status.is_terminal()
+            && latest.attempts == job.attempts
         {
-            return *job;
+            return latest;
         }
     }
 }
@@ -1240,6 +1243,212 @@ fn live_reservation_rotates_segments_on_schedule() {
     let cancelled = handle.live_reservation_cancel(res.id).unwrap().unwrap();
     assert_eq!(cancelled.status, LiveReservationStatus::Cancelled);
     service.close().unwrap();
+}
+
+#[test]
+fn live_reservation_probe_now_advances_waiting_and_recovers_failed_reservation() {
+    let dir = test_dir("live_probe_now");
+    let ts_bytes = Arc::new(std::fs::read(fixture_ts()).unwrap());
+    let online = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let rt = Runtime::new().unwrap();
+    let addr = rt.block_on(async {
+        let online_for_pl = Arc::clone(&online);
+        let ts_for_seg = Arc::clone(&ts_bytes);
+        let seq = Arc::new(AtomicUsize::new(1));
+        let app = Router::new()
+            .route(
+                "/live.m3u8",
+                get(move || {
+                    let is_on = online_for_pl.load(Ordering::SeqCst);
+                    let cur = seq.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if !is_on {
+                            (StatusCode::NOT_FOUND, "not yet live").into_response()
+                        } else {
+                            let body = format!(
+                                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{cur}\n#EXTINF:1.0,\n/seg.ts\n"
+                            );
+                            (StatusCode::OK, body).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/seg.ts",
+                get(move || {
+                    let data = Arc::clone(&ts_for_seg);
+                    async move { (StatusCode::OK, (*data).clone()) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let (service, mut events) = open_service(&dir.join("solen.db"));
+    let handle = (*service).clone();
+    let now = jiff::Timestamp::now().as_second();
+
+    // 1. 先建一条已超最大等待时间而自动变为 Failed 的预约
+    let expired = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "等待开播手动探测".to_owned(),
+            url: format!("http://{addr}/live.m3u8"),
+            headers: Vec::new(),
+            folder: Some(dir.clone()),
+            start_at: now - 180,
+            end_at: Some(now + 180),
+            segment_minutes: None,
+            poll_interval_secs: 60,
+            max_wait_minutes: 1,
+            postprocess_preset_id: None,
+        })
+        .unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待过期转 Failed 超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(snap) = ev
+                && snap.id == expired.id
+                && snap.status == LiveReservationStatus::Failed
+            {
+                break;
+            }
+        }
+    });
+
+    // 2. 开启上游直播流，调用 live_reservation_probe_now 立即唤醒探测并自动建单进入 Recording（无需等 60s 轮询周期）
+    online.store(true, Ordering::SeqCst);
+    let probed = handle.live_reservation_probe_now(expired.id).unwrap();
+    assert_eq!(probed.status, LiveReservationStatus::Polling);
+    assert!(probed.last_error.is_none());
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待立即探测开播超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(snap) = ev
+                && snap.id == expired.id
+                && snap.status == LiveReservationStatus::Recording
+            {
+                assert!(snap.active_task_id.is_some());
+                break;
+            }
+        }
+    });
+
+    // Recording 状态下再次调用 live_reservation_probe_now 应明确报错
+    assert!(handle.live_reservation_probe_now(expired.id).is_err());
+    let _ = handle.live_reservation_cancel(expired.id).unwrap();
+
+    // 3. 验证在途探活事件对（probing: true -> false）、无结束时间带历史分段预约超时退出不变量及删除通知
+    online.store(false, Ordering::SeqCst);
+    let db_path = dir.join("solen.db");
+    let open_ended = handle
+        .live_reservation_create(NewLiveReservation {
+            title: "无结束时间恢复超时验证".to_owned(),
+            url: format!("http://{addr}/live.m3u8"),
+            headers: Vec::new(),
+            folder: Some(dir.clone()),
+            start_at: now + 3600,
+            end_at: None,
+            segment_minutes: None,
+            poll_interval_secs: 60,
+            max_wait_minutes: 1,
+            postprocess_preset_id: None,
+        })
+        .unwrap();
+    let _ = handle.live_reservation_probe_now(open_ended.id).unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_true = false;
+        let mut saw_false = false;
+        while !(saw_true && saw_false) {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("等待 LiveReservationProbing 事件对超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationProbing { id, probing } = ev
+                && id == open_ended.id
+            {
+                if probing {
+                    saw_true = true;
+                } else {
+                    assert!(saw_true, "probing=false 必须在 probing=true 之后发出");
+                    saw_false = true;
+                }
+            }
+        }
+    });
+
+    service.close().unwrap();
+    drop(events);
+    drop(handle);
+    drop(service);
+
+    // 模拟一条 end_at IS NULL 但已有历史录制分段（recorded_task_ids 非空）且已超过等待窗口的轮询预约，
+    // 验证调度器不会因其曾录制过分段而陷入永久轮询。
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE live_reservation
+             SET status = 'polling',
+                 start_at = ?2,
+                 recorded_task_ids_json = '[999]'
+             WHERE id = ?1",
+            rusqlite::params![open_ended.id.0, now - 180],
+        )
+        .unwrap();
+    }
+    let (service2, mut events2) = open_service(&db_path);
+    let handle2 = (*service2).clone();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events2.recv())
+                .await
+                .expect("等待无结束时间带历史分段预约超时收尾")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationChanged(snap) = ev
+                && snap.id == open_ended.id
+                && snap.status == LiveReservationStatus::Failed
+            {
+                assert!(
+                    snap.last_error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("超过最长等待时间")
+                );
+                break;
+            }
+        }
+    });
+    assert!(handle2.live_reservation_remove(open_ended.id).unwrap());
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, events2.recv())
+                .await
+                .expect("等待 LiveReservationRemoved 事件超时")
+                .expect("事件通道关闭");
+            if let Event::LiveReservationRemoved { id } = ev
+                && id == open_ended.id
+            {
+                break;
+            }
+        }
+    });
+    service2.close().unwrap();
 }
 
 #[cfg(unix)]

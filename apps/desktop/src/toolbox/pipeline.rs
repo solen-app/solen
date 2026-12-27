@@ -42,6 +42,7 @@ impl Render for ToolboxView {
             .px(px(SIDE_PAD))
             .pt(px(10.))
             .pb(px(14.))
+            .child(widgets::anchor_probe(&self.anchors, "toolbox-root"))
             .child(if single {
                 div()
                     .flex_1()
@@ -175,6 +176,7 @@ impl ToolboxView {
                     .child(
                         div()
                             .id("pp-auto-trigger-btn")
+                            .relative()
                             .h(px(30.))
                             .px(px(10.))
                             .rounded(px(CONTROL_RADIUS))
@@ -225,7 +227,8 @@ impl ToolboxView {
                                     .text_size(px(10.))
                                     .text_color(theme::ink_3())
                                     .child(if menu_open { "▴" } else { "▾" }),
-                            ),
+                            )
+                            .child(widgets::anchor_probe(&self.anchors, "pp-auto-trigger-btn")),
                     )
                     .child(
                         Button::new(
@@ -364,6 +367,7 @@ impl ToolboxView {
         nodes.push(
             div()
                 .id("pp-add-step-trigger")
+                .relative()
                 .w(px(126.))
                 .flex_none()
                 .min_h(px(74.))
@@ -412,6 +416,7 @@ impl ToolboxView {
                         .text_color(theme::ink_3())
                         .child(tr!("内置与插件", "內建與外掛", "Built-in & plugins")),
                 )
+                .child(widgets::anchor_probe(&self.anchors, "pp-add-step-trigger"))
                 .into_any_element(),
         );
 
@@ -1643,6 +1648,29 @@ impl ToolboxView {
             .into_any_element()
     }
 
+    fn place_toolbox_dropdown(
+        &self,
+        key: &str,
+        menu_width: f32,
+        est_height: f32,
+        align: widgets::DropdownAlign,
+        fallback_left: f32,
+        fallback_top: f32,
+    ) -> widgets::DropdownPlacement {
+        if let Some((rect, (vw, vh))) = self.anchors.get_local(key, "toolbox-root") {
+            widgets::compute_dropdown_placement(rect, vw, vh, menu_width, est_height, align, 0.0)
+        } else {
+            widgets::DropdownPlacement {
+                left: fallback_left,
+                top: Some(fallback_top),
+                bottom: None,
+                width: menu_width,
+                max_height: est_height.max(360.0),
+                drop_up: false,
+            }
+        }
+    }
+
     fn render_auto_trigger_menu(&self, cx: &Context<Self>) -> AnyElement {
         let choices = [
             (
@@ -1759,22 +1787,29 @@ impl ToolboxView {
             })
             .collect();
 
-        div()
-            .absolute()
-            .top(px(56.))
-            .right(px(140.))
-            .w(px(320.))
-            .p(px(8.))
-            .rounded(px(CONTAINER_RADIUS))
-            .border_1()
-            .border_color(theme::outline())
-            .bg(theme::moon())
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(rows)
-            .into_any_element()
+        let placement = self.place_toolbox_dropdown(
+            "pp-auto-trigger-btn",
+            320.0,
+            250.0,
+            widgets::DropdownAlign::End,
+            680.0,
+            56.0,
+        );
+        widgets::apply_dropdown_placement(
+            div()
+                .p(px(8.))
+                .rounded(px(CONTAINER_RADIUS))
+                .border_1()
+                .border_color(theme::outline())
+                .bg(theme::moon())
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(rows),
+            placement,
+        )
+        .into_any_element()
     }
 
     fn render_add_step_menu(&self, cx: &Context<Self>) -> AnyElement {
@@ -1881,58 +1916,64 @@ impl ToolboxView {
             ));
         }
 
-        div()
-            .absolute()
-            .top(px(140.))
-            .left(px(300.))
-            .w(px(400.))
-            .max_h(px(460.))
-            .p(px(10.))
-            .rounded(px(CONTAINER_RADIUS))
-            .border_1()
-            .border_color(theme::outline())
-            .bg(theme::moon())
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::ink())
-                            .child(tr!(
-                                "向流水线追加步骤",
-                                "向流水線追加步驟",
-                                "Add step to pipeline"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::ink_3())
-                            .child(tr!(
-                                "支持任意顺序串联",
-                                "支援任意順序串聯",
-                                "Chain in any order"
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .id("pp-add-step-menu-scroll")
-                    .child(div().flex().flex_col().gap(px(10.)).children(sections)),
-            )
-            .into_any_element()
+        let placement = self.place_toolbox_dropdown(
+            "pp-add-step-trigger",
+            400.0,
+            460.0,
+            widgets::DropdownAlign::Start,
+            300.0,
+            140.0,
+        );
+        widgets::apply_dropdown_placement(
+            div()
+                .p(px(10.))
+                .rounded(px(CONTAINER_RADIUS))
+                .border_1()
+                .border_color(theme::outline())
+                .bg(theme::moon())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::ink())
+                                .child(tr!(
+                                    "向流水线追加步骤",
+                                    "向流水線追加步驟",
+                                    "Add step to pipeline"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::ink_3())
+                                .child(tr!(
+                                    "支持任意顺序串联",
+                                    "支援任意順序串聯",
+                                    "Chain in any order"
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .id("pp-add-step-menu-scroll")
+                        .child(div().flex().flex_col().gap(px(10.)).children(sections)),
+                ),
+            placement,
+        )
+        .into_any_element()
     }
 
     fn render_catalog_group(
@@ -2067,68 +2108,81 @@ impl ToolboxView {
             })
             .collect();
 
-        div()
-            .absolute()
-            .top(px(108.))
-            .right(px(28.))
-            .w(px(340.))
-            .max_h(px(360.))
-            .p(px(8.))
-            .rounded(px(CONTAINER_RADIUS))
-            .border_1()
-            .border_color(theme::outline())
-            .bg(theme::moon())
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .id("pp-menu-pick-local")
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(theme::alpha(theme::accent(), 0.1))
-                    .hover(|s| s.bg(theme::alpha(theme::accent(), 0.18)))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::accent())
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.pick_source_file(window, cx);
-                    }))
-                    .child(tr!(
-                        "从本机选择视频或音频文件…",
-                        "從本機選擇影片或音訊檔案…",
-                        "Choose local video or audio file…"
-                    )),
-            )
-            .when(!task_rows.is_empty(), |menu| {
-                menu.child(
+        let placement = self.place_toolbox_dropdown(
+            "pp-switch-file-trigger",
+            340.0,
+            340.0,
+            widgets::DropdownAlign::End,
+            620.0,
+            108.0,
+        );
+        widgets::apply_dropdown_placement(
+            div()
+                .p(px(8.))
+                .rounded(px(CONTAINER_RADIUS))
+                .border_1()
+                .border_color(theme::outline())
+                .bg(theme::moon())
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
                     div()
-                        .pt(px(6.))
-                        .border_t_1()
-                        .border_color(theme::rule())
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .px(px(8.))
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::ink_3())
-                                .child(tr!(
-                                    "已完成音视频任务",
-                                    "已完成音視訊任務",
-                                    "Completed media downloads"
-                                )),
-                        )
-                        .children(task_rows),
+                        .id("pp-menu-pick-local")
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(theme::alpha(theme::accent(), 0.1))
+                        .hover(|s| s.bg(theme::alpha(theme::accent(), 0.18)))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent())
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_source_file(window, cx);
+                        }))
+                        .child(tr!(
+                            "从本机选择视频或音频文件…",
+                            "從本機選擇影片或音訊檔案…",
+                            "Choose local video or audio file…"
+                        )),
                 )
-            })
-            .into_any_element()
+                .when(!task_rows.is_empty(), |menu| {
+                    menu.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .pt(px(6.))
+                            .border_t_1()
+                            .border_color(theme::rule())
+                            .overflow_y_scrollbar()
+                            .id("pp-switch-file-scroll")
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_3())
+                                            .child(tr!(
+                                                "已完成音视频任务",
+                                                "已完成音視訊任務",
+                                                "Completed media downloads"
+                                            )),
+                                    )
+                                    .children(task_rows),
+                            ),
+                    )
+                }),
+            placement,
+        )
+        .into_any_element()
     }
 
     fn fallback_output_hint(&self) -> String {

@@ -25,9 +25,7 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Div {
         let tasks = self.tasks.read(cx);
-        let has_tasks = !tasks.rows().is_empty() || !tasks.batches().is_empty();
-        let caps = self.places.read(cx).capabilities();
-        let show_cmdk_bar = caps.show_section_switcher || caps.has_search;
+        let has_items = tasks.has_workspace_items();
         let cmdk_shortcut = if cfg!(target_os = "macos") {
             "⌘K"
         } else {
@@ -43,7 +41,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .when(show_cmdk_bar && has_tasks, |col| {
+            .when(has_items, |col| {
                 col.child(
                     div()
                         .id("column-open-cmdk")
@@ -95,7 +93,7 @@ impl Shell {
                         .child(widgets::kbd(cmdk_shortcut)),
                 )
             })
-            .when(has_tasks, |col| {
+            .when(has_items, |col| {
                 col.child(self.render_tools(single, window, cx))
             })
             // 撑满一栏剩下的高
@@ -182,6 +180,7 @@ impl Shell {
 
         let filter_btn = div()
             .id("kind-filter-btn")
+            .relative()
             .flex_none()
             .h(px(32.))
             .px(px(10.))
@@ -225,7 +224,8 @@ impl Shell {
             })
             .when(!single || filter_active, |el| {
                 el.child(format!("{} ▾", kind_filter.label()))
-            });
+            })
+            .child(widgets::anchor_probe(&self.anchors, "kind-filter-btn"));
 
         let search_focused = self
             .search_input

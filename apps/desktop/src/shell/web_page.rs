@@ -69,7 +69,15 @@ impl Shell {
             Quit::Staying | Quit::Leaving => single && !tasks.notices().is_empty(),
         };
         let page = page.filter(|_| {
-            !self.in_tray && !covered && self.popover.is_none() && self.confirm_bulk.is_none()
+            !self.in_tray
+                && !covered
+                && self.popover.is_none()
+                && self.more.is_none()
+                && self.play_menu.is_none()
+                && self.media_process_menu.is_none()
+                && self.confirm_bulk.is_none()
+                && !self.places.read(cx).is_cmdk_open()
+                && !self.places.read(cx).has_bulk_modal()
         });
         self.pages
             .update(cx, |pages, cx| pages.put_on_screen(page, cx));
@@ -89,10 +97,8 @@ impl Shell {
         let parent_batch = self.active_parent_batch(id, cx);
         let (left, down, bottom) = if layout.single {
             (layout.left, SINGLE_DOWN, WEB_RIGHT)
-        } else if parent_batch.is_some() {
-            (layout.left - WEB_OUT, 28., WEB_BOTTOM)
         } else {
-            (layout.left - WEB_OUT, 0., WEB_BOTTOM)
+            (layout.left - WEB_OUT, 28., WEB_BOTTOM)
         };
         let Heading {
             title,
@@ -278,9 +284,11 @@ impl Shell {
                     .single
                     .then(|| self.back_to_list(id, layout.left, cx)),
             )
-            .when(!layout.single && parent_batch.is_some(), |el| {
-                let (bid, btitle) = parent_batch.expect("上方已判断非空");
-                el.child(self.back_to_batch_button(bid, btitle, left, 56., cx))
+            .when(!layout.single, |el| match parent_batch {
+                Some((bid, btitle)) => {
+                    el.child(self.back_to_batch_button(bid, btitle, left, 56., cx))
+                }
+                None => el.child(self.back_to_home_button(left, 56., cx)),
             })
             .child(disc)
             .child(heading)
