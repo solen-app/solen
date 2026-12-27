@@ -1302,11 +1302,8 @@ impl Shell {
             }
             return;
         }
-        let keep_live_mode = self.overlay.is_none()
-            && self.section == WorkspaceSection::Download
-            && !self.list.read(cx).is_multi()
-            && self.list.read(cx).selected_item().is_none()
-            && self.home_mode == HomeMode::LiveReservation;
+        let keep_live_mode =
+            self.is_home_stage_visible(window, cx) && self.home_mode == HomeMode::LiveReservation;
         self.show_home_stage(false, window, cx);
         if keep_live_mode {
             self.set_home_mode(HomeMode::LiveReservation, false, window, cx);
@@ -2044,11 +2041,8 @@ impl Shell {
             .speed_popover
             .as_ref()
             .is_some_and(|s| s.input.read(cx).focus_handle(cx).is_focused(window));
-        let home_live_active = self.overlay.is_none()
-            && self.section == WorkspaceSection::Download
-            && !self.list.read(cx).is_multi()
-            && self.list.read(cx).selected_item().is_none()
-            && self.home_mode == HomeMode::LiveReservation;
+        let home_live_active =
+            self.is_home_stage_visible(window, cx) && self.home_mode == HomeMode::LiveReservation;
 
         if self
             .outputs
@@ -2114,9 +2108,18 @@ impl Shell {
     }
 
     /// 待机（既没有单任务、批次也没有等待开播的直播预约，且覆层没开着）。
-    fn standby(&self, cx: &gpui_kit::App) -> bool {
+    pub(super) fn standby(&self, cx: &gpui_kit::App) -> bool {
         let tasks = self.tasks.read(cx);
         !tasks.has_workspace_items() && self.overlay.is_none()
+    }
+
+    /// 新建 / 就绪首页当前是否在主窗口中实际可见（双栏无选中态、空库待机态、或窄窗单栏正在查看新建页）。
+    pub(super) fn is_home_stage_visible(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.overlay.is_none()
+            && self.section == WorkspaceSection::Download
+            && !self.list.read(cx).is_multi()
+            && self.list.read(cx).selected_item().is_none()
+            && (!single_column(window) || self.viewing || self.standby(cx))
     }
 
     /// 设置页正开着。
@@ -2770,14 +2773,9 @@ impl Shell {
                     | "live-segment"
                     | "live-postprocess"
                     | "live-window"
-            ) {
-                let on_home_stage = self.overlay.is_none()
-                    && self.section == WorkspaceSection::Download
-                    && !self.list.read(cx).is_multi()
-                    && self.list.read(cx).selected_item().is_none();
-                if !on_home_stage {
-                    self.show_home_stage(false, window, cx);
-                }
+            ) && !self.is_home_stage_visible(window, cx)
+            {
+                self.show_home_stage(false, window, cx);
             }
             match pop_raw {
                 "none" => {
@@ -2945,7 +2943,7 @@ impl Render for Shell {
         {
             let selected_tid = self.selected(cx);
             let is_multi = self.list.read(cx).is_multi();
-            let has_selection = is_multi || self.list.read(cx).selected_item().is_some();
+            let home_visible = self.is_home_stage_visible(window, cx);
             let tasks_ref = self.tasks.read(cx);
             let stale_popover = match self.popover {
                 Some(Popover::TaskSpeed(tid) | Popover::TaskPostprocess(tid)) => {
@@ -2956,16 +2954,10 @@ impl Render for Shell {
                         })
                 }
                 Some(Popover::StandbyPostprocess) => {
-                    self.section != WorkspaceSection::Download
-                        || self.overlay.is_some()
-                        || has_selection
-                        || self.home_mode != HomeMode::Download
+                    !home_visible || self.home_mode != HomeMode::Download
                 }
                 Some(Popover::LiveResDropdown(_)) => {
-                    self.section != WorkspaceSection::Download
-                        || self.overlay.is_some()
-                        || has_selection
-                        || self.home_mode != HomeMode::LiveReservation
+                    !home_visible || self.home_mode != HomeMode::LiveReservation
                 }
                 Some(Popover::MultiSpeed | Popover::MultiMore) => !is_multi,
                 Some(

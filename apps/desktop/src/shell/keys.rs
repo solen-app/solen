@@ -318,14 +318,14 @@ impl Shell {
         {
             self.return_to_batch = None;
             self.select_batch(bid, super::list::By::Key, cx);
-        } else if super::single_column(window) && self.viewing {
+        } else if self.is_home_stage_visible(window, cx)
+            && self.home_mode == super::paste::HomeMode::LiveReservation
+        {
+            self.set_home_mode(super::paste::HomeMode::Download, false, window, cx);
+        } else if super::single_column(window) && self.viewing && !self.standby(cx) {
             self.viewing = false;
         } else if !self.list.read(cx).search().is_empty() {
             self.clear_search(window, cx);
-        } else if self.home_mode == super::paste::HomeMode::LiveReservation
-            && self.list.read(cx).selected_item().is_none()
-        {
-            self.set_home_mode(super::paste::HomeMode::Download, false, window, cx);
         } else if !super::single_column(window) && self.list.read(cx).selected_item().is_some() {
             self.show_home_stage(false, window, cx);
         } else {

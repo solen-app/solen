@@ -564,7 +564,9 @@ impl Shell {
                             Kind::Secondary,
                         )
                         .size(Size::Small)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_popover(cx);
+                            this.set_home_mode(HomeMode::Download, false, window, cx);
                             this.viewing = false;
                             cx.notify();
                         })),
