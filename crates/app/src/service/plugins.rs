@@ -1157,18 +1157,30 @@ impl Shared {
         self.events.send(Event::PluginReposChanged);
     }
 
-    /// 单个仓库 `repository`（须已配置）的索引：
+    /// 单个仓库 `repository`（须已配置）的索引，见 [`Self::plugin_repo_index_with_origin`]。
+    pub(super) async fn plugin_repo_index(
+        self: &Arc<Self>,
+        repository: Option<&str>,
+        policy: IndexPolicy,
+    ) -> Result<(PluginRepo, Arc<IndexView>), Error> {
+        let (repo, view, _) = self
+            .plugin_repo_index_with_origin(repository, policy)
+            .await?;
+        Ok((repo, view))
+    }
+
+    /// 单个仓库 `repository`（须已配置）的索引，同时返回本次是否直接命中内存缓存（`from_cache`）：
     /// - [`IndexPolicy::Cached`]：[`INDEX_FRESH`] 内成功缓存照用；[`INDEX_FAIL_BACKOFF`] 内负缓存直接返回失败；
     /// - [`IndexPolicy::PreferCached`]：[`INDEX_FRESH`] 内成功缓存照用，忽略并清除短时负缓存；
     /// - [`IndexPolicy::Refresh`]：清除负缓存、跳过成功缓存；
     /// - 同一仓库并发请求合并为一次单飞在途拉取并共享当次成功或失败结果，不串行重打。
     ///
     /// 取不到时报 [`Error::PluginIndex`]，不拿过期数据充数。
-    pub(super) async fn plugin_repo_index(
+    async fn plugin_repo_index_with_origin(
         self: &Arc<Self>,
         repository: Option<&str>,
         policy: IndexPolicy,
-    ) -> Result<(PluginRepo, Arc<IndexView>), Error> {
+    ) -> Result<(PluginRepo, Arc<IndexView>, bool), Error> {
         for _ in 0..3 {
             let mut started_flight = None;
             let (repo, mut rx) = {
@@ -1185,7 +1197,7 @@ impl Shared {
                     && let Some((at, view)) = registry.indexes.get(&key)
                     && at.elapsed() < INDEX_FRESH
                 {
-                    return Ok((repo, view.clone()));
+                    return Ok((repo, view.clone(), true));
                 }
                 if self.closed.load(Ordering::Relaxed) {
                     return Err(Error::Closed);
@@ -1245,7 +1257,7 @@ impl Shared {
                 }
             };
             match outcome {
-                FlightOutcome::Ready(view) => return Ok((repo, view)),
+                FlightOutcome::Ready(view) => return Ok((repo, view, false)),
                 FlightOutcome::PluginIndex(reason) => return Err(Error::PluginIndex(reason)),
                 FlightOutcome::InvalidInput(reason) => return Err(Error::InvalidInput(reason)),
                 FlightOutcome::Corrupt(reason) => return Err(Error::Corrupt(reason)),
@@ -1997,72 +2009,108 @@ impl Shared {
                 id: _,
                 channel,
             } => {
-                let (repo, view) = tokio::select! {
-                    result = self.plugin_repo_index(repository.as_deref(), IndexPolicy::PreferCached) => result?,
+                let (mut repo, mut view, from_cache) = tokio::select! {
+                    result = self.plugin_repo_index_with_origin(repository.as_deref(), IndexPolicy::PreferCached) => result?,
                     () = cancel.cancelled() => return Err(InstallError::Cancelled.into()),
                 };
-                let listing = view
-                    .index
-                    .get(id)
-                    .ok_or_else(|| Error::PluginNotFound(id.to_owned()))?;
-                let channel = channel
-                    .clone()
-                    .or_else(|| self.repo_channel(id, &repo.repository))
-                    .unwrap_or_else(|| listing.default_channel.clone());
-                let release =
-                    select_channel_release(listing, &channel, self.plugins.host_compat())?;
-                {
-                    let mut registry = lock(&self.plugins.registry);
-                    if let Some(entry) = registry.entries.get_mut(id)
-                        && entry.job.as_ref().is_some_and(|job| job.id == job_id)
-                        && entry.row.is_none()
-                    {
-                        let (display_name, display_i18n) = release.display_name(listing);
-                        entry.name = display_name.to_owned();
-                        entry.name_i18n = display_i18n.clone();
+                let (mut staged, mut resolved_channel, mut commit) = self
+                    .stage_repo_release(
+                        StageRepoRequest {
+                            id,
+                            job_id,
+                            repo: &repo,
+                            view: &view,
+                            channel: channel.as_deref(),
+                            proxy: &proxy,
+                        },
+                        &progress,
+                        cancel,
+                    )
+                    .await?;
+                let verify_current = |view: &IndexView,
+                                      ch: &str,
+                                      staged: &solen_plugin::Staged|
+                 -> Result<(), Error> {
+                    let listing = view
+                        .index
+                        .get(id)
+                        .ok_or_else(|| Error::PluginNotFound(id.to_owned()))?;
+                    let release = select_channel_release(listing, ch, self.plugins.host_compat())?;
+                    let skip_v1_non_default_claims =
+                        view.index.version == 1 && ch != listing.default_channel;
+                    verify_release_matches_staged(
+                        listing,
+                        release,
+                        staged,
+                        skip_v1_non_default_claims,
+                    )
+                };
+                if let Err(err) = verify_current(&view, &resolved_channel, &staged) {
+                    if from_cache && matches!(err, Error::Install(InstallError::Package(_))) {
+                        let old_coords = view.index.get(id).and_then(|listing| {
+                            select_channel_release(
+                                listing,
+                                &resolved_channel,
+                                self.plugins.host_compat(),
+                            )
+                            .ok()
+                            .map(|rel| (rel.url.clone(), rel.size, rel.sha256.clone()))
+                        });
+                        let (refreshed_repo, refreshed_view, _) = tokio::select! {
+                            result = self.plugin_repo_index_with_origin(repository.as_deref(), IndexPolicy::Refresh) => result?,
+                            () = cancel.cancelled() => return Err(InstallError::Cancelled.into()),
+                        };
+                        repo = refreshed_repo;
+                        view = refreshed_view;
+                        let refreshed_listing = view
+                            .index
+                            .get(id)
+                            .ok_or_else(|| Error::PluginNotFound(id.to_owned()))?;
+                        resolved_channel = channel
+                            .clone()
+                            .or_else(|| self.repo_channel(id, &repo.repository))
+                            .unwrap_or_else(|| refreshed_listing.default_channel.clone());
+                        let refreshed_release = select_channel_release(
+                            refreshed_listing,
+                            &resolved_channel,
+                            self.plugins.host_compat(),
+                        )?;
+                        let same_package = old_coords.is_some_and(|(url, size, sha)| {
+                            url == refreshed_release.url
+                                && size == refreshed_release.size
+                                && sha == refreshed_release.sha256
+                        });
+                        if same_package {
+                            commit = refreshed_release.commit.clone();
+                        } else {
+                            let (new_staged, new_channel, new_commit) = self
+                                .stage_repo_release(
+                                    StageRepoRequest {
+                                        id,
+                                        job_id,
+                                        repo: &repo,
+                                        view: &view,
+                                        channel: channel.as_deref(),
+                                        proxy: &proxy,
+                                    },
+                                    &progress,
+                                    cancel,
+                                )
+                                .await?;
+                            staged = new_staged;
+                            resolved_channel = new_channel;
+                            commit = new_commit;
+                        }
+                        verify_current(&view, &resolved_channel, &staged)?;
+                    } else {
+                        return Err(err);
                     }
                 }
-                let package = Package::Release {
-                    url: &release.url,
-                    size: release.size,
-                    sha256: &release.sha256,
-                };
-                let repo_mirror = (repo.repository.eq_ignore_ascii_case(DEFAULT_REPOSITORY)
-                    && self
-                        .plugins
-                        .repository
-                        .eq_ignore_ascii_case(DEFAULT_REPOSITORY))
-                .then(|| {
-                    self.plugins
-                        .official_mirror
-                        .as_ref()
-                        .map(|m| (self.plugins.index_url.clone(), m.clone()))
-                })
-                .flatten();
-                let repo_fetch = Downloader {
-                    engine: self.engine.clone(),
-                    proxy: proxy.clone(),
-                    official_mirror: repo_mirror,
-                    timeouts: self.plugins.package_timeouts,
-                };
-                let staged = self
-                    .plugins
-                    .home
-                    .stage(package, &repo_fetch, &progress, cancel)
-                    .await?;
-                let skip_v1_non_default_claims =
-                    view.index.version == 1 && channel != listing.default_channel;
-                verify_release_matches_staged(
-                    listing,
-                    release,
-                    &staged,
-                    skip_v1_non_default_claims,
-                )?;
                 let source = PluginSource::Repo {
                     repository: repo.repository,
-                    channel,
+                    channel: resolved_channel,
                 };
-                (staged, source, Some(release.commit.clone()))
+                (staged, source, Some(commit))
             }
             InstallFrom::GitHub {
                 repository,
@@ -2166,6 +2214,66 @@ impl Shared {
             std::panic::resume_unwind(error.into_panic());
         }
         committed
+    }
+
+    /// 按指定索引快照下载并解包仓库插件版本，返回 `(staged, channel, commit)`。
+    async fn stage_repo_release(
+        &self,
+        req: StageRepoRequest<'_>,
+        progress: &(dyn Fn(InstallProgress) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<(solen_plugin::Staged, String, String), Error> {
+        let listing = req
+            .view
+            .index
+            .get(req.id)
+            .ok_or_else(|| Error::PluginNotFound(req.id.to_owned()))?;
+        let channel = req
+            .channel
+            .map(str::to_owned)
+            .or_else(|| self.repo_channel(req.id, &req.repo.repository))
+            .unwrap_or_else(|| listing.default_channel.clone());
+        let release = select_channel_release(listing, &channel, self.plugins.host_compat())?;
+        {
+            let mut registry = lock(&self.plugins.registry);
+            if let Some(entry) = registry.entries.get_mut(req.id)
+                && entry.job.as_ref().is_some_and(|job| job.id == req.job_id)
+                && entry.row.is_none()
+            {
+                let (display_name, display_i18n) = release.display_name(listing);
+                entry.name = display_name.to_owned();
+                entry.name_i18n = display_i18n.clone();
+            }
+        }
+        let package = Package::Release {
+            url: &release.url,
+            size: release.size,
+            sha256: &release.sha256,
+        };
+        let repo_mirror = (req.repo.repository.eq_ignore_ascii_case(DEFAULT_REPOSITORY)
+            && self
+                .plugins
+                .repository
+                .eq_ignore_ascii_case(DEFAULT_REPOSITORY))
+        .then(|| {
+            self.plugins
+                .official_mirror
+                .as_ref()
+                .map(|m| (self.plugins.index_url.clone(), m.clone()))
+        })
+        .flatten();
+        let repo_fetch = Downloader {
+            engine: self.engine.clone(),
+            proxy: req.proxy.clone(),
+            official_mirror: repo_mirror,
+            timeouts: self.plugins.package_timeouts,
+        };
+        let staged = self
+            .plugins
+            .home
+            .stage(package, &repo_fetch, progress, cancel)
+            .await?;
+        Ok((staged, channel, release.commit.clone()))
     }
 
     /// 已装的插件 `id` 从同一仓库 `repository` 装时在用的渠道。
@@ -3039,6 +3147,27 @@ impl Handle {
                 .await
                 .map(|(_, view)| view.index.clone())
         })
+    }
+
+    /// 同步读取内存中仍在有效期的插件仓库索引缓存（不含尚未拉取过的仓库），供界面打开时零白屏展示。
+    pub fn cached_plugin_indexes(&self) -> Vec<RepoIndex> {
+        let registry = lock(&self.shared.plugins.registry);
+        registry
+            .repos
+            .iter()
+            .filter_map(|repo| {
+                let key = repo_key(&repo.repository);
+                let (at, view) = registry.indexes.get(&key)?;
+                if at.elapsed() < INDEX_FRESH {
+                    Some(RepoIndex {
+                        repo: repo.clone(),
+                        result: Ok(view.index.clone()),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// 并发拉取所有已配置插件仓库的索引，单个仓库失败不影响其余仓库。
@@ -4143,6 +4272,16 @@ fn select_channel_release<'a>(
                 Error::Install(InstallError::Incompatible(reason))
             }
         })
+}
+
+/// 仓库插件解包参数。
+struct StageRepoRequest<'a> {
+    id: &'a str,
+    job_id: u64,
+    repo: &'a PluginRepo,
+    view: &'a IndexView,
+    channel: Option<&'a str>,
+    proxy: &'a Proxy,
 }
 
 /// 核对索引选中的 `release` 与解包后包内 `plugin.json` / `claims` / `requirements.lock.json` 一致，任一声明不符即拒绝安装。
