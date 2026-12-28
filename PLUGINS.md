@@ -1,6 +1,8 @@
-# Solen 插件协议（第 1 版与第 2 版）
+# Solen 插件协议（第 1、2、3 版）
 
-插件是由 Solen 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、账号授权、目录浏览、HLS 密钥与分片回调以及资源搜索能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件。
+插件是由 Solen 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、账号授权、目录浏览、HLS 密钥与分片回调、资源搜索以及受控成品后处理能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件。
+
+> 从零编写、调试、打包并提交插件到官方仓库的完整实操教程与脚手架说明，另见官网开发者文档：[solenapp.org/plugins/develop](https://solenapp.org/plugins/develop)。
 
 ---
 
@@ -45,15 +47,18 @@
 
 | 字段 | 必填 | 类型与取值范围 |
 |---|---|---|
-| `protocol` | 是 | 协议主版本号：`1`（无状态单请求模式）或 `2`（支持原生交互界面 `ui`、账号管理与全双工多路复用常驻会话 `session`） |
+| `protocol` | 是 | 协议主版本号：`1`（无状态单请求模式）、`2`（原生交互界面 `ui`、账号管理与全双工多路复用常驻会话 `session`）或 `3`（按能力分层的 `provides` 契约体系与开放后处理流水线，要求 `min_solen_version >= "0.7.12"`） |
 | `id` | 是 | 插件唯一编号：小写 ASCII 字母或数字开头，仅含 `[a-z0-9_-]`，长度 1–64；在插件仓库中须与目录名 `plugins/<id>/` 一致 |
-| `min_solen_version` | 条件必填 | 最低 Solen 版本（含该版本），格式为 `主.次.修订` 三段非负整数（无前导零与后缀），不得低于 `0.7.0`。纯 0.6.x 兼容的协议 1 插件请省略此字段；使用了 `*_i18n` 译文字段、协议 2 或界面协议等 0.7.0 及以上能力的插件必须声明 |
+| `min_solen_version` | 条件必填 | 最低 Solen 版本（含该版本），格式为 `主.次.修订` 三段非负整数（无前导零与后缀），不得低于 `0.7.0`。纯 0.6.x 兼容的协议 1 插件请省略此字段；使用了 `*_i18n` 译文字段、协议 2 或界面协议等 0.7.0 及以上能力的插件必须声明；使用协议 3、`provides` 或协议 3 契约操作时不得低于 `0.7.12`（使用 `provides.postprocess` 需 `0.8.1` 及以上宿主支持运行期流水线） |
 | `name` | 是 | 显示名称，非空字符串 |
+| `badge` | 否 | 简短字母/数字徽标，1–4 位 ASCII 字母或数字（用于原生「浏览」轨道栏与列表标识） |
+| `icon` | 否 | 包内光栅图标相对路径（仅允许 `.png` / `.jpg` / `.jpeg` / `.webp`） |
 | `version` | 是 | 插件版本号，仅含 `[A-Za-z0-9.+-_]`，长度 1–64 |
 | `description` | 否 | 一句话说明，存在时不可为空白 |
 | `author` | 否 | 作者名称，存在时不可为空白 |
 | `entry` | 是 | 包内相对路径（`/` 分隔，禁止 `..`、`.`、反斜杠与绝对路径），须以 `.py` 结尾 |
-| `ops` | 是 | 非空数组，元素不重复。协议 1 支持：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search`；协议 2 另支持：`login`、`logout`、`browse`、`cleanup`（非 `scope: "account"` 插件若声明 `login` 则 `ops` 必须同时包含 `logout`） |
+| `ops` | 是 | 非空数组，元素不重复。协议 1 支持：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search`；协议 2 另支持：`login`、`logout`、`browse`、`cleanup`（非 `scope: "account"` 插件若声明 `login` 则 `ops` 必须同时包含 `logout`）；协议 3 另支持：`claims.resolve_url`、`storage.roots`、`storage.list`、`storage.resolve`、`generic.search`、`generic.list`、`postprocess.run` |
+| `provides` | 否 | 仅允许 `protocol: 3` 声明；声明时至少包含 `claims`、`storage`、`generic`、`postprocess`、`video`、`torrent` 中的一项契约，见第 4.10 节 |
 | `ui` | 条件必填 | 仅用于 `protocol: 2`。`ops` 含 `login` 或 `browse` 时必填。`version` 取 `1` 或 `2`。声明 `browse` 时，`entries` 必须包含 1–16 个入口，例如 `{"key":"media","op":"browse","label":"媒体"}`。入口支持 `label_i18n`，需要登录时加 `"requires_account":true` 并声明 `login` |
 | `session` | 否 | 仅允许 `protocol >= 2` 声明：`{"mode": "stateless"}`（默认）或 `{"mode": "multiplex", "scope": "plugin" \| "account"}` |
 | `runtimes` | 否 | 默认为 `["python"]`；必须包含 `"python"`，需要解 JavaScript 挑战的插件可加 `"quickjs"`。插件包内不得自带可执行二进制文件 |
@@ -540,6 +545,93 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 其他错误以及 `open`、`submit` 失败会结束会话。仍可用的共享进程会收到该 `flow` 的 `event: "cancel"`，携带宿主确认的最后一个 `rev`（尚未收到有效视图时为 `0`）。插件应按 `flow` 幂等清理，即使该会话已经释放也应确认取消。
 
+### 4.10 协议第 3 版契约与沙盒后处理（`protocol: 3` 与 `provides`）
+
+从 Solen `0.7.12` 起开放插件协议第 3 版：插件在 `plugin.json` 中声明 `"protocol": 3`、`"min_solen_version": "0.7.12"`（或更高）以及 `provides` 契约对象，由应用原生渲染「浏览」工作台、`⌘K` 统一浮层与「媒体处理」工作台，插件只按契约回答结构化数据或执行受控步骤，不描述自定义界面布局。协议第 2 版的 `ui` 仍保留用于账号登录与实例配置表单，旧宿主继续经 `index-v2.json` 获取兼容的协议第 1 / 2 版包。
+
+- **握手协商**：`hello` 请求额外携带宿主当前运行期已开放的 `contracts` 版本表（`{"claims": [1], "storage": [1], "generic": [1], "postprocess": [1]}`），`HelloAck` 返回 `"protocol": 3` 及实际协商的 `contracts` 版本映射。
+- **扩展与浏览器 Cookie 零落盘复用**：协议第 3 版插件在用户授权后可由宿主通过内存管道传入同域浏览器/扩展 Cookie，无需声明 `browser-cookies` 权限即可留在三端 OS 沙盒内运行。
+
+#### （1）`provides.claims`（粘贴解析与容器引用）
+
+清单示例：
+
+```json
+"provides": {
+  "claims": {
+    "version": 1,
+    "hosts": ["example.org", "*.example.org"],
+    "patterns": ["^https://example\\.org/items/[^?#]+"]
+  }
+}
+```
+
+- 声明后自动展开并入宿主 `ClaimIndex`（同样支持 `any_host`［需 `any-host` 权限］、`refuse: "drm"` 与 `ask: true`）。
+- 对应操作 `claims.resolve_url` 的 `ok` 载荷须**恰好包含以下两者之一**：
+  - `{"download": [{"id"?, "title"?, "url", "headers"?, "size"?, "duration"?, "expected_checksum"?}]}`（非空数组，支持 `http`/`https`，宿主自动核验并入队或进批量预览）；
+  - `{"open": {"storage": {"account"?, "root", "path"}} | {"generic": {"account"?, "target"}} | {"video": {"instance"?, "work_id"}}}`（在 `⌘K` 浮层首层预览或直达原生功能区）。
+
+#### （2）`provides.storage`（原生「浏览」存储源）
+
+清单声明 `{"version": 1, "accounts": true | false}`，对应操作：
+
+- `storage.roots`：返回 `{"roots": [{"id", "name", "kind": "folder" | "chat" | "group" | "topic", "thumb"?}]}`；
+- `storage.list`：按 `root`、`path` 与可选游标 `cursor`（≤ 256 字节）返回 `{"entries": [{"name", "path", "dir": bool, "size"?, "mtime"?, "mime"?, "duration"?, "resolution"?, "thumb"?}], "next"?}`；支持整文件夹游标分批统计与保留目录层级批量下载；
+- `storage.resolve`：返回 `{"url", "headers"?}`（直链过期时供宿主续传刷新）。
+- 缩略图 `thumb` 支持 `https://`（经宿主代理拉取）或按账号物理隔离的本地 `cache://<相对路径>`（仅限当前账号缓存目录内常规光栅图，禁止路径穿越与符号链接）。
+
+#### （3）`provides.generic`（通用列表、筛选与搜索）
+
+清单声明 `{"version": 1, "search"?: {"filters": [...]}, "lists"?: [{"id", "title", "title_i18n"?, "requires_account"?}]}`（`lists` 最多 16 项，`filters` 最多 4 项，筛选类型限 `select` / `multi` / `toggle`），对应操作 `generic.search` 与 `generic.list`，返回统一 `Page` 结构：
+
+- 支持 `title`、`header`（`description` 纯文本 ≤ 600 字）、`path` 面包屑、`tabs`（≤ 12 项）、`filters`（≤ 4 项）、`sort`、`view`（`"rows" | "grid" | "chips"`；`chips` 单项标题 > 6 字时宿主自动退回 `rows`）、`columns`（≤ 3 列）、`select`（`"none" | "multi"`）、`sections`、`next_cursor`（≤ 256 字节）。
+- 条目 `Item` 包含 `id`、`title`、`subtitle`、`image`、`badges`（≤ 3 个，每个 ≤ 12 字）、`attrs`（15 个封闭词表键：`size`、`duration`、`updated_at`、`year`、`episodes`、`files`、`seeders`、`leechers`、`downloads`、`likes`、`stars`、`resolution`、`language`、`region`、`license`）、`identities` 及 `open`（`{"kind": "download"}` / `{"kind": "page", "target"}` / `{"kind": "expand", "target"}`）。
+
+#### （4）`provides.postprocess`（沙盒成品后处理契约）
+
+自 Solen `0.8.1` 起开放，允许任何插件向「媒体处理」工作台及下载完成后自动流水线注册后处理步骤，且运行在独立于网络下载并发名额的后台队列中。
+
+清单声明（每插件 1–16 个 `actions`，每个动作 0–16 个 `params`）：
+
+```json
+"provides": {
+  "postprocess": {
+    "version": 1,
+    "actions": [
+      {
+        "id": "normalize_audio",
+        "title": "响度归一化",
+        "title_i18n": { "zh-Hant": "響度正規化", "en": "Normalize loudness" },
+        "description": "按 EBU R128 统一音频响度",
+        "input_kinds": ["video", "audio"],
+        "extensions": ["mp4", "mkv", "m4a"],
+        "lossless": false,
+        "output_ext": "mp4",
+        "params": [
+          { "type": "float", "key": "target_lufs", "label": "目标响度 (LUFS)", "default": -16.0, "min": -36.0, "max": -5.0, "step": 0.5 },
+          { "type": "select", "key": "preset", "label": "模式", "default": "speech", "options": [{"value": "speech", "label": "人声"}, {"value": "music", "label": "音乐"}] },
+          { "type": "bool", "key": "keep_chapters", "label": "保留章节", "default": true }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- `input_kinds` 取自 `video`、`audio`、`subtitle`、`any`（默认 `["video"]`）；`extensions` 与 `output_ext` 拒绝可执行或临时后缀；`params` 支持 `select`（1–32 项）、`bool`、`int`、`float`、`string`，宿主据此自动渲染步骤参数栏并在调用前做类型与上下界校验。
+- **操作 `postprocess.run`**：
+  - 请求：`{"id": N, "op": "postprocess.run", "action": "<action_id>", "input": "<规范化源文件路径>", "output_dir": "<专属临时输出目录>", "params": { ... }}`；
+  - 进度通知（可选，无进度最长容忍 15 分钟）：`{"id": N, "stage": "<阶段名>", "progress": {"percent": 42.5, "detail": "..."}}`（或 `bytes` / `total`）；
+  - 成功响应：`{"id": N, "ok": {"output": "<位于 output_dir 内的文件名或路径>", "warnings"?: ["..."], "summary"?: "..."}}`。
+- **强沙盒隔离与原文件防篡改不变量**：
+  - 宿主为每次调用启动独立 worker，在操作系统沙盒中**仅以只读方式暴露单个源输入文件**（绝不开放源下载目录写权限），并在插件缓存下创建专属临时目录 `<cache_dir>/postprocess/.solen-pp-tmp-<uuid>` 作为唯一允许写出的目标目录；
+  - 执行前后宿主对源输入文件分别计算字节长度与 SHA-256 指纹双检，若检测到任何修改立即中止并丢弃临时目录；
+  - 宿主校验 `output` 严格位于该 `.solen-pp-tmp-*` 目录内、非符号链接/重解析点、为非空常规文件且扩展名安全，通过后原子发布为新文件（**永不覆盖原文件**），租约释放、取消或失败时自动彻底删除 `.solen-pp-tmp-*`。
+
+#### （5）冻结预留契约（`provides.video` 与 `provides.torrent`）
+
+`provides.video`（影视多源实例与批量导入）与 `provides.torrent`（跨源种子搜索）的清单结构已在协议第 3 版中冻结，其桌面端原生功能区与运行期跨源调度分别计划在 `0.9.0` 与 `0.9.x` 开放。完整开发指引与官方插件实现示例见 [solenapp.org/plugins/develop](https://solenapp.org/plugins/develop)。
+
 ---
 
 ## 5. 错误种类（`error.kind`）
@@ -675,7 +767,8 @@ python solen_plugin.py verify-lock plugins/<id> --channel stable
 合并入主干或 `follow` 自动更新后，仓库 CI 将各渠道 `.zip` 上传至 GitHub Release，并在固定标签 `index` 的 Release 下同时维护两份索引：
 
 - `index.json`（格式版本 `1`，直链 `https://github.com/<owner>/<repo>/releases/download/index/index.json`）：供 0.6.x 旧版宿主使用，只列出旧客户端可解析、可安装的协议 1 兼容包（不含 `min_solen_version`、`*_i18n` 等 0.7.0 新增清单字段）。
-- `index-v2.json`（格式版本 `2`，直链 `https://github.com/<owner>/<repo>/releases/download/index/index-v2.json`）：供 0.7.0 及以上宿主使用，每条渠道按发布先后从新到旧保留多个可安装版本（按 `(protocol, min_solen_version, ui_version)` 兼容基线各保留最新一版），每版独立记录兼容要求、操作、运行时、权限、认领规则、包地址、大小、SHA-256、依赖信息与 README 地址。新宿主优先拉取 `index-v2.json`（仅在 HTTP 404 时回退 `index.json`），按当前渠道筛选最新兼容版并核对包内清单。
+- `index-v2.json`（格式版本 `2`，直链 `https://github.com/<owner>/<repo>/releases/download/index/index-v2.json`）：供 0.7.0 及以上宿主使用，每条渠道按发布先后从新到旧保留多个可安装版本（按 `(protocol, min_solen_version, ui_version)` 兼容基线各保留最新一版），每版独立记录兼容要求、操作、`provides` 契约、运行时、权限、认领规则、包地址、大小、SHA-256、依赖信息与 README 地址。新宿主优先拉取 `index-v2.json`（仅在 HTTP 404 时回退 `index.json`），按当前渠道筛选最新兼容版并核对包内清单。
+- **双索引 `minisign` 离线验签**：插件仓库可在根目录提交 `registry.pub` 并在 CI 配置 `MINISIGN_SECRET_KEY`，`publish.yml` 会在发布 `index.json` 与 `index-v2.json` 时同步生成并核验对应的 `index.json.minisig` 与 `index-v2.json.minisig` 签名文件供宿主离线验签。
 
 `index.json`（version 1）示例：
 
