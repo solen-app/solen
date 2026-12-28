@@ -24,9 +24,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 固定镜像版本，升级时显式修改；与 check.yml 相同。各平台的格式与 Makefile 的打包方式一致（Windows 在 MSVC 环境里直接运行打包脚本）
+        # 固定 GA 镜像版本，升级时显式修改；与 check.yml 相同。各平台的格式与 Makefile 的打包方式一致（Windows 在 MSVC 环境里直接运行打包脚本）
         include:
-          - os: macos-26
+          - os: macos-15
             formats: app,dmg
           - os: windows-2025
             formats: inno
@@ -160,6 +160,10 @@ jobs:
           cache-key: ${{ runner.os }}-${{ runner.arch }}
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+          cache-on-failure: false
+          cache-all-crates: false
 
       # 在导入与解锁 Apple Developer ID 签名钥匙串之前完成外网拉取与 SHA-256 强验签缓存（零远程脚本执行）
       - name: 拉取并校验 Safari 扩展静态资源包（macOS）
@@ -226,11 +230,20 @@ jobs:
             echo "SOLEN_NOTARY_KEYCHAIN=${KEYCHAIN_PATH}"
           } >> "${GITHUB_ENV}"
 
-      # cargo-packager 的版本只写在这里（macOS 与 Linux 用）。从源码装：它不在 install-action 内置的工具里，那边会退回
-      # cargo-binstall 去取别人预编译的程序
-      - name: cargo-packager
+      # cargo-packager（0.11.8）上游未提供预编译资产，按版本与平台独立缓存单一二进制（约 15 MB），命中即跳过 95s 源码编译
+      - name: 缓存 cargo-packager（macOS / Linux）
         if: runner.os != 'Windows'
-        run: cargo install cargo-packager --locked --version 0.11.8
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-packager
+          key: cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}
+
+      - name: 安装 cargo-packager（macOS / Linux）
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$(cargo packager --version 2>/dev/null || true)" != "cargo-packager 0.11.8" ]; then
+            cargo install cargo-packager --locked --version 0.11.8
+          fi
 
       - name: 打包（macOS / Linux .deb）
         if: runner.os != 'Windows'
@@ -407,3 +420,8 @@ jobs:
           if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
             security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
           fi
+
+      - name: 清理测试与临时产物
+        if: always()
+        shell: bash
+        run: rm -rf target/tmp target/doc
