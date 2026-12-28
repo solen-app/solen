@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use self::ipc::{
     IpcSession, MpvEvent, RawCommand, SessionFiles, StartupFailure, StderrTail, encode_command,
-    encode_observe, is_abnormal_exit, poll_child_exit, startup_failure_from_status,
+    encode_observe, poll_child_exit,
 };
 use self::locate::{ExternalPlayer, detect_external_player, launch_external, locate_builtin};
 
@@ -68,7 +68,6 @@ struct ActiveSession {
     snapshot: PlayerSnapshot,
     child: Arc<Mutex<Child>>,
     cached_exit: Arc<Mutex<Option<ExitStatus>>>,
-    stderr: Arc<StderrTail>,
     ipc_connected: Arc<AtomicBool>,
     host_stopping: Arc<AtomicBool>,
     files: SessionFiles,
@@ -221,7 +220,9 @@ impl Player {
         self.last_language = language;
         // 先检查已打开的内置播放窗是否仍然存活，再清除本次播放前的旧失败记录
         self.reap_exited(cx);
-        self.last_failure = None;
+        if self.last_failure.take().is_some() {
+            cx.notify();
+        }
 
         if let Some(external) = override_external {
             launch_external(&external, &stream_url)?;
@@ -454,7 +455,6 @@ impl Player {
         let child_for_ipc = child_arc.clone();
         let cached_exit = Arc::new(Mutex::new(None));
         let cached_exit_for_ipc = cached_exit.clone();
-        let stderr_for_ipc = stderr_tail.clone();
         let ipc_connected = Arc::new(AtomicBool::new(false));
         let connected_for_ipc = ipc_connected.clone();
         let host_stopping = Arc::new(AtomicBool::new(false));
@@ -481,7 +481,7 @@ impl Player {
                     initial_commands,
                     child: child_for_ipc,
                     cached_exit: cached_exit_for_ipc,
-                    stderr: stderr_for_ipc,
+                    stderr: stderr_tail,
                     connected: connected_for_ipc,
                     host_stopping: host_stopping_for_ipc,
                     cmd_rx,
@@ -531,7 +531,6 @@ impl Player {
             },
             child: child_arc,
             cached_exit,
-            stderr: stderr_tail,
             ipc_connected,
             host_stopping,
             files,
@@ -596,21 +595,11 @@ impl Player {
     }
 
     fn reap_exited(&mut self, cx: &mut Context<Self>) {
-        let exited_status = self
+        let exited = self
             .active
             .as_ref()
-            .and_then(|session| poll_child_exit(&session.child, &session.cached_exit));
-        if let Some(status) = exited_status
-            && let Some(session) = self.active.take()
-        {
-            if !session.host_stopping.load(Ordering::Acquire) && is_abnormal_exit(status) {
-                let failure = startup_failure_from_status(
-                    status,
-                    session.stderr.snapshot_clean(Duration::from_millis(50)),
-                    session.ipc_connected.load(Ordering::Acquire),
-                );
-                self.record_failure(session.snapshot.task_id, failure);
-            }
+            .is_some_and(|session| poll_child_exit(&session.child, &session.cached_exit).is_some());
+        if exited && let Some(session) = self.active.take() {
             self.retire_session(session);
             cx.notify();
         }

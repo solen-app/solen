@@ -1248,27 +1248,46 @@ fn infer_failure_stage(task: &Task, kind: FailureKind) -> &'static str {
     }
 }
 
+fn english_batch_detail(raw: &str, home: Option<&Path>, fallback: &str) -> String {
+    let redacted = redact_text_with_home(raw, home);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        })
+    {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn batch_unusable_summary(
     reason: &BatchUnusable,
     home: Option<&Path>,
 ) -> (&'static str, Option<String>) {
     match reason {
         BatchUnusable::Drm => ("drm", None),
-        BatchUnusable::InvalidLink { detail } => {
-            ("invalid-link", Some(redact_text_with_home(detail, home)))
-        }
+        BatchUnusable::InvalidLink { detail } => (
+            "invalid-link",
+            Some(english_batch_detail(detail, home, "invalid link")),
+        ),
         BatchUnusable::DeadLink { status, detail } => {
             let suffix = status
                 .map(|code| format!("HTTP {code} "))
                 .unwrap_or_default();
             (
                 "dead-link",
-                Some(format!("{suffix}{}", redact_text_with_home(detail, home))),
+                Some(format!(
+                    "{suffix}{}",
+                    english_batch_detail(detail, home, "resource unavailable")
+                )),
             )
         }
-        BatchUnusable::Unsupported { detail } => {
-            ("unsupported", Some(redact_text_with_home(detail, home)))
-        }
+        BatchUnusable::Unsupported { detail } => (
+            "unsupported",
+            Some(english_batch_detail(detail, home, "unsupported resource")),
+        ),
     }
 }
 
@@ -1458,5 +1477,27 @@ mod tests {
         assert!(content.contains("[truncated]"));
         assert!(!content.contains("eyJhbGciOiJIUzI1NiJ9"), "{content}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_unusable_summary_uses_english_fallback_for_cjk_details() {
+        let (code, detail) = batch_unusable_summary(
+            &BatchUnusable::DeadLink {
+                status: Some(404),
+                detail: "请求 https://example.com/a.mp4 失败：HTTP 状态 404".to_owned(),
+            },
+            None,
+        );
+        assert_eq!(code, "dead-link");
+        assert_eq!(detail.as_deref(), Some("HTTP 404 resource unavailable"));
+
+        let (code, detail) = batch_unusable_summary(
+            &BatchUnusable::Unsupported {
+                detail: "不支持该链接".to_owned(),
+            },
+            None,
+        );
+        assert_eq!(code, "unsupported");
+        assert_eq!(detail.as_deref(), Some("unsupported resource"));
     }
 }

@@ -1470,8 +1470,14 @@ impl Shared {
             Ok(_) => error.to_string(),
             Err(read) => format!("{error}。读取批次失败（{read}）"),
         };
-        self.events
-            .record_log("batch.probe", &format!("batch={} {detail}", id.0));
+        self.events.record_log(
+            "batch.probe",
+            &format!(
+                "batch={} {}",
+                id.0,
+                super::english_log_reason(&detail, "probe-persist-failed")
+            ),
+        );
         handle.failures.insert(item, detail);
         drop(failures);
         if let Ok(Some(batch)) = snapshot {

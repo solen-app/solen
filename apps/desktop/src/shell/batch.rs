@@ -4705,8 +4705,8 @@ fn build_active_row_data(
                     tr!("选文件", "選檔案", "Files"),
                 ),
                 Ask::Stream => (
-                    tr!("等待选择视频流", "等待選擇影音串流", "Choose stream").to_owned(),
-                    tr!("选视频流", "選影音串流", "Streams"),
+                    tr!("等待选择媒体", "等待選擇媒體", "Select media").to_owned(),
+                    tr!("选择媒体", "選擇媒體", "Select media"),
                 ),
                 Ask::Confirm => (
                     tr!("开始前确认", "開始前確認", "Confirm").to_owned(),

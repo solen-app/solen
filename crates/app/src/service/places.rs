@@ -1229,7 +1229,7 @@ impl Shared {
             any_matched
         };
 
-        if matched_ids.is_empty() {
+        if matched_ids.is_empty() && preferred_plugin.is_none() {
             return Ok(PasteResolution::PlainUrl {
                 url: url.to_string(),
             });
@@ -1278,6 +1278,11 @@ impl Shared {
         };
 
         let Some(runner) = self.plugins.runner(&target_plugin_id) else {
+            if preferred_plugin.is_some() {
+                return Err(Error::InvalidInput(format!(
+                    "插件 {target_plugin_id} 当前不可用"
+                )));
+            }
             return Ok(PasteResolution::PlainUrl {
                 url: url.to_string(),
             });
