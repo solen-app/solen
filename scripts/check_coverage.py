@@ -11,31 +11,48 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path, PurePosixPath
 from typing import cast
 
 ROOT = Path(__file__).resolve().parent.parent
+_DRIVE_RE = re.compile(r"^([A-Za-z]):/")
 
 
-def _normalize_repo_path(raw_path: str, repo_root: Path) -> str:
-    """将 llvm-cov 报告中的文件路径规整为相对仓库根的 POSIX 路径。"""
+def _canonical_posix(raw_path: str) -> str:
+    """统一路径分隔符为正斜杠，并规整 Windows 盘符大小写以便前缀比对。"""
     normalized = raw_path.replace("\\", "/")
-    root_posix = repo_root.resolve().as_posix().rstrip("/")
+    match = _DRIVE_RE.match(normalized)
+    if match:
+        return f"{match.group(1).lower()}:/{normalized[3:]}"
+    return normalized
+
+
+def _is_absolute_posix(path: str) -> bool:
+    return path.startswith("/") or bool(_DRIVE_RE.match(path))
+
+
+def _normalize_repo_path(raw_path: str, repo_root: Path) -> str | None:
+    """将仓库内文件路径规整为相对仓库根的 POSIX 路径；仓库外绝对路径返回 None。"""
+    normalized = _canonical_posix(raw_path)
+    root_posix = _canonical_posix(repo_root.as_posix()).rstrip("/")
     if normalized.startswith(f"{root_posix}/"):
         return normalized[len(root_posix) + 1 :]
-    if normalized.startswith("./"):
-        return normalized[2:]
+    resolved_posix = _canonical_posix(repo_root.resolve().as_posix()).rstrip("/")
+    if normalized.startswith(f"{resolved_posix}/"):
+        return normalized[len(resolved_posix) + 1 :]
+    if _is_absolute_posix(normalized):
+        return None
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
     return normalized
 
 
 def _matches_crate_src(rel_path: str, crate_dir: str) -> bool:
-    """判断路径是否属于指定 crate 的 src/ 源码目录。"""
+    """判断仓库相对路径是否严格位于指定 crate 的 src/ 源码目录内。"""
     prefix = f"{PurePosixPath(crate_dir.strip('/')).as_posix()}/src/"
-    if rel_path.startswith(prefix):
-        return True
-    # 兼容不同工作目录或容器挂载路径下的绝对路径输出
-    return f"/{prefix}" in rel_path
+    return rel_path.startswith(prefix)
 
 
 def _extract_file_lines(entry: object) -> tuple[str, int, int] | None:
@@ -81,6 +98,8 @@ def summarize_crates(
             continue
         filename, covered, count = parsed
         rel_path = _normalize_repo_path(filename, repo_root)
+        if rel_path is None:
+            continue
         for crate in crate_dirs:
             if _matches_crate_src(rel_path, crate):
                 totals[crate][0] += 1
@@ -127,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="校验 cargo-llvm-cov JSON 摘要中各 crate 的行覆盖率下限")
     parser.add_argument("summary_json", type=Path, help="cargo llvm-cov report --json --summary-only 生成的 JSON 文件")
     parser.add_argument("--min-lines", type=float, default=80.0, help="每个 crate 必须满足的最低行覆盖率百分比")
+    parser.add_argument("--repo-root", type=Path, default=ROOT, help="仓库根目录（用于剥离报告中的绝对路径前缀）")
     parser.add_argument("crates", nargs="+", help="需要校验的 crate 目录（如 crates/app）")
     args = parser.parse_args(argv)
 
@@ -140,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         cast("dict[str, object]", parsed),
         list(args.crates),
         float(args.min_lines),
+        repo_root=args.repo_root,
     )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0

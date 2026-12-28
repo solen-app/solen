@@ -115,7 +115,7 @@ fuzz: libtorrent_present
 			cargo fuzz run --target "$$host" -s none --features targets "$$target" -- -max_total_time=$(FUZZ_SECONDS) || exit 1; \
 		done
 
-# 单次全工作区插桩运行测试并按 crate 断言核心模块行覆盖率不低于 80%（doctest 由复用 target/debug 的 rs_test 执行，避免在 target/llvm-cov-target 外重复整仓编译 target/debug）
+# 单次全工作区插桩运行测试并按 crate 断言核心模块行覆盖率不低于 80%（doctest 由独立的 make rs_test 及 CI 的 macOS/Windows/Linux ARM64 检查执行，避免重复编译整仓 target/debug）
 rs_test_cov: libtorrent_present runtime_present py_env
 	@cargo llvm-cov --version >/dev/null 2>&1 || { echo "缺少 cargo-llvm-cov，版本见 .github/workflows/check.yml"; exit 1; }
 	mkdir -p target/llvm-cov

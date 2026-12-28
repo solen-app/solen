@@ -19,6 +19,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: deps-cache
+  cancel-in-progress: false
+
 jobs:
   build-libtorrent:
     if: inputs.scope == 'all' || inputs.scope == 'libtorrent'

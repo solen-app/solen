@@ -49,8 +49,11 @@ jobs:
           truncated_flag=()
 
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
-            if gh api --paginate "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > "$files_list"; then
-              count=$(wc -l < "$files_list")
+            pr_json="${RUNNER_TEMP}/pr-files.json"
+            if gh api --paginate --slurp "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" > "$pr_json"; then
+              # 同时采集 filename 与重命名的 previous_filename，防止 git mv 源码为文档时绕过编译检查
+              jq -r '.[] | .[] | .filename, (.previous_filename // empty)' "$pr_json" > "$files_list"
+              count=$(jq '[.[] | length] | add // 0' "$pr_json")
               if [ "$count" -ge 3000 ]; then
                 truncated_flag=(--truncated)
               fi
@@ -61,7 +64,7 @@ jobs:
             if [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
               truncated_flag=(--truncated)
             elif compare_json=$(gh api "repos/${GH_REPO}/compare/${PUSH_BEFORE}...${PUSH_AFTER}"); then
-              printf '%s\n' "$compare_json" | jq -r '.files[]?.filename' > "$files_list"
+              printf '%s\n' "$compare_json" | jq -r '.files[]? | .filename, (.previous_filename // empty)' > "$files_list"
               count=$(printf '%s\n' "$compare_json" | jq '.files | length')
               if [ "$count" -ge 300 ]; then
                 truncated_flag=(--truncated)
@@ -153,11 +156,11 @@ jobs:
         with:
           cache-key: ${{ runner.os }}-${{ runner.arch }}
 
-      # 仅在 dev 分支 push 时回写基线缓存，PR 只读复用基线，防止每个 PR 写入数 GB 挤出 10 GB 缓存池
+      # 仅在 dev 分支 push 或默认分支 main 每日定时巡检时回写基线缓存，PR 只读复用基线，防止每个 PR 写入数 GB 挤出 10 GB 缓存池
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.changes.outputs.docs_only != 'true'
         with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'schedule' && github.ref == 'refs/heads/main') }}
           cache-on-failure: false
           cache-all-crates: false
 
@@ -282,7 +285,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'schedule' && github.ref == 'refs/heads/main') }}
           cache-on-failure: false
           cache-all-crates: false
 

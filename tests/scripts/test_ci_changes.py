@@ -44,6 +44,11 @@ def test_packaging_change_enables_linux_packaging_only() -> None:
     assert result == {"docs_only": False, "run_fuzz": False, "linux_packaging": True}
 
 
+def test_action_change_enables_linux_packaging() -> None:
+    result = classify("pull_request", [".github/actions/libtorrent/action.yml"])
+    assert result == {"docs_only": False, "run_fuzz": False, "linux_packaging": True}
+
+
 def test_cargo_lock_enables_both_fuzz_and_linux_packaging() -> None:
     result = classify("pull_request", ["Cargo.lock"])
     assert result == {"docs_only": False, "run_fuzz": True, "linux_packaging": True}

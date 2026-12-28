@@ -61,6 +61,7 @@ LINUX_PACKAGING_PREFIXES = (
     "packaging/",
     "scripts/linux_",
     ".github/workflows/",
+    ".github/actions/",
     "third_party/",
 )
 
