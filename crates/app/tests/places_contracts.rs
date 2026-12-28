@@ -947,6 +947,35 @@ if __name__ == "__main__":
     assert_eq!(roots[0].kind, StorageRootKind::Folder);
 
     // 9. 位置与通用页直接/勾选入队（enqueue_place_items）及「按普通链接下载」跳过认领（add_url_with_paste_choice）
+    // 附：自动探测遇插件返回 unsupported 回退 PlainUrl；显式选定插件时必须原样上抛错误，绝不静默吞错
+    let auto_unsupported = rt.block_on(async {
+        service
+            .inspect_paste("https://drive.example.test/unsupported-path", None)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(
+        auto_unsupported,
+        PasteResolution::PlainUrl {
+            url: "https://drive.example.test/unsupported-path".to_owned(),
+        }
+    );
+    let preferred_unsupported = rt.block_on(async {
+        service
+            .inspect_paste(
+                "https://drive.example.test/unsupported-path",
+                Some("v3-storage".to_owned()),
+            )
+            .await
+            .unwrap()
+    });
+    let err = preferred_unsupported.expect_err("显式指定插件返回 Unsupported 时不应静默降级");
+    assert!(
+        err.to_string().contains("不支持该链接"),
+        "应保留插件原始不支持说明，实际：{err}"
+    );
+
     let direct_dir = dir.join("direct-downloads");
     std::fs::create_dir_all(&direct_dir).unwrap();
     let auth_before = auth_header_seen.load(Ordering::Relaxed);

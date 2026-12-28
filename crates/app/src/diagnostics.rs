@@ -1152,7 +1152,7 @@ fn build_failures_json(
                 "plugin": plugin_id,
                 "incognito": incognito_tasks.contains(&task.id),
                 "hasHeaders": !task.spec.headers.is_empty(),
-                "error": redact_text_with_home(&failure.message, home),
+                "error": redact_text_with_home(&failure.text(crate::Language::English), home),
                 "createdAt": task.created_at,
                 "webSavedBytes": task.web_saved_bytes,
             }));

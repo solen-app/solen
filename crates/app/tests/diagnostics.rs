@@ -670,3 +670,153 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
     service.close().unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+}
+
+#[test]
+fn diagnostics_export_uses_english_for_http_404_and_network_failures() {
+    let root = temp_dir("english-logs");
+    let data_dir = root.join("data");
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let app = axum::Router::new()
+            .route(
+                "/redirect-loop-082.mp4",
+                any(|| async { axum::response::Redirect::temporary("/redirect-loop-082.mp4") }),
+            )
+            .fallback(any(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        (addr, handle)
+    });
+
+    let db_path = data_dir.join("tasks.sqlite");
+    let plugins_root = data_dir.join("plugins");
+    let (service, mut events) = Service::new(
+        Store::open(&db_path).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: plugins_root,
+            bundle: None,
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(&format!("http://{addr}/index-v2.json")).unwrap(),
+            repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
+        },
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+
+    // 触发 HTTP 404 与网络连接被拒两个失败任务，并注入一个含中文 reason 的事件验证日志净化
+    let missing_url = format!("http://{addr}/this-file-does-not-exist-082.mp4");
+    let task_404 = rt
+        .block_on(service.paste(&missing_url, &downloads, 1000))
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    let status_404 = rt.block_on(wait_task_failed(&service, &mut events, task_404.id));
+    assert!(matches!(status_404, Status::Failed(_)));
+
+    let net_url = format!("http://{addr}/redirect-loop-082.mp4");
+    let task_net = rt
+        .block_on(service.paste(&net_url, &downloads, 1001))
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    let status_net = rt.block_on(wait_task_failed(&service, &mut events, task_net.id));
+    assert!(matches!(status_net, Status::Failed(_)), "{status_net:?}");
+
+    service.notify_browser_handoff_failed(
+        solen_app::BrowserKind::Chrome,
+        "内部中文交接错误".to_owned(),
+    );
+
+    let out_zip = root.join("out/diag-english.zip");
+    let report = service
+        .export_diagnostics(
+            &out_zip,
+            DiagnosticsContext {
+                home_dir: Some(root.clone()),
+                ..DiagnosticsContext::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.failed_tasks, 2);
+
+    let file = std::fs::File::open(&out_zip).unwrap();
+    let mut archive = ZipArchive::new(file).unwrap();
+    let mut app_log = String::new();
+    let mut failures_raw = String::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name == "logs/app.log" {
+            entry.read_to_string(&mut app_log).unwrap();
+        } else if name == "failures.json" {
+            entry.read_to_string(&mut failures_raw).unwrap();
+        }
+    }
+
+    assert!(
+        !contains_cjk(&app_log),
+        "logs/app.log 不应包含简体中文字符：\n{app_log}"
+    );
+    assert!(
+        app_log.contains("404") && app_log.contains("task.failed"),
+        "logs/app.log 应记录英文 404 任务失败日志：\n{app_log}"
+    );
+    assert!(
+        app_log.contains("handoff-failed"),
+        "logs/app.log 应保留英文事件回退码：\n{app_log}"
+    );
+    assert!(
+        !contains_cjk(&failures_raw),
+        "failures.json 不应包含简体中文字符：\n{failures_raw}"
+    );
+
+    let failures_doc: Value = serde_json::from_str(&failures_raw).unwrap();
+    let failed_list = failures_doc["failedTasks"].as_array().unwrap();
+    assert_eq!(failed_list.len(), 2);
+    let err_404 = failed_list
+        .iter()
+        .find(|item| item["httpStatus"] == 404)
+        .expect("failures.json 应包含 404 任务")["error"]
+        .as_str()
+        .unwrap();
+    assert!(
+        err_404.contains("404"),
+        "404 任务错误摘要应保留英文状态信息：{err_404}"
+    );
+
+    server_handle.abort();
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1304,7 +1304,7 @@ impl Shared {
             .await
         {
             Ok(out) => out,
-            Err(PluginError::Unsupported(_)) => {
+            Err(PluginError::Unsupported(_)) if preferred_plugin.is_none() => {
                 return Ok(PasteResolution::PlainUrl {
                     url: url.to_string(),
                 });

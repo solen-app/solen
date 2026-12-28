@@ -415,7 +415,15 @@ pub fn failure(kind: FailureKind) -> FailureText {
                         "The Referer or Cookie header may be missing. In your browser’s developer tools, choose “Copy as cURL” for the video request, then select “Paste cURL and retry”."
                     ),
                 ),
-                404 | 410 => (
+                404 => (
+                    tr!("未找到该地址", "找不到該位址", "Resource not found"),
+                    tr!(
+                        "请检查链接是否正确，或稍后重试。",
+                        "請檢查連結是否正確，或稍後重試。",
+                        "Check the link or try again later."
+                    ),
+                ),
+                410 => (
                     tr!(
                         "服务器上已没有这个地址",
                         "伺服器上已沒有這個位址",
@@ -1023,5 +1031,18 @@ mod tests {
         let cjk_short = middle_ellipsis(cjk, 18);
         assert_eq!(cjk_short.chars().count(), 18);
         assert!(cjk_short.ends_with("2.mp4"));
+    }
+
+    #[test]
+    fn http_404_and_410_failure_messages_are_distinct() {
+        let not_found = failure(FailureKind::Status(404));
+        let gone = failure(FailureKind::Status(410));
+        assert_eq!(not_found.short, "404");
+        assert_eq!(gone.short, "410");
+        assert_ne!(not_found.reason, gone.reason);
+        assert_ne!(not_found.advice, gone.advice);
+        assert_eq!(not_found.reason, "未找到该地址");
+        assert_eq!(not_found.advice, Some("请检查链接是否正确，或稍后重试。"));
+        assert_eq!(gone.reason, "服务器上已没有这个地址");
     }
 }

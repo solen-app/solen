@@ -217,12 +217,9 @@ impl Shell {
             }
             _ => false,
         });
-        let has_wide_primary = acts.iter().any(|act| {
-            matches!(
-                act,
-                stage::Act::DuplicateAutoNumber(_) | stage::Act::ReplaceViaPlugin { .. }
-            )
-        });
+        let has_wide_primary = acts
+            .iter()
+            .any(|act| matches!(act, stage::Act::ReplaceViaPlugin { .. }));
         let compact_actions = (stage_width < 700. && acts.len() >= 4)
             || (wide_start_button && stage_width < 780.)
             || (has_wide_primary && stage_width < 760. && acts.len() >= 4);
@@ -2347,11 +2344,19 @@ impl Shell {
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::warn())
-                            .child(tr!(
-                                "内置播放器启动失败",
-                                "內建播放器啟動失敗",
-                                "Built-in player failed to start"
-                            )),
+                            .child(if report.failure.after_connect {
+                                tr!(
+                                    "内置播放器意外退出",
+                                    "內建播放器意外結束",
+                                    "Built-in player closed unexpectedly"
+                                )
+                            } else {
+                                tr!(
+                                    "内置播放器启动失败",
+                                    "內建播放器啟動失敗",
+                                    "Built-in player failed to start"
+                                )
+                            }),
                     )
                     .child(
                         div()

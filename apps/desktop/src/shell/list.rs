@@ -2614,13 +2614,13 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
         (Ask::Files, _) => tr!("等待选择文件", "等待選擇檔案", "Choose files").to_owned(),
         (Ask::Stream, Some(Offer::Streams(streams))) => {
             tr_format!(
-                "找到 {} 个视频来源",
-                "找到 {} 個影片來源",
-                "Video sources found · {}",
+                "找到 {} 个媒体候选",
+                "找到 {} 個媒體候選",
+                "Media candidates · {}",
                 streams.len()
             )
         }
-        (Ask::Stream, _) => tr!("等待选择视频", "等待選擇影片", "Choose video").to_owned(),
+        (Ask::Stream, _) => tr!("等待选择媒体", "等待選擇媒體", "Select media").to_owned(),
         (Ask::Confirm, _) => tr!("开始前确认", "開始前確認", "Confirm before starting").to_owned(),
         (Ask::Page(_), Some(Offer::Browsing(_))) => tr!(
             "在网页中选择视频",
@@ -2673,7 +2673,7 @@ fn ask_label(ask: Ask, offer: Option<&Offer>) -> &'static str {
         }
         Ask::Quality => tr!("选画质", "選畫質", "Choose quality"),
         Ask::Files => tr!("选文件", "選檔案", "Choose files"),
-        Ask::Stream => tr!("选择视频", "選擇影片", "Choose video"),
+        Ask::Stream => tr!("选择媒体", "選擇媒體", "Select media"),
         Ask::Confirm => tr!("确认", "確認", "Confirm"),
         Ask::Page(PageAsk::Challenge) => tr!("验证", "驗證", "Verify"),
         Ask::Page(PageAsk::Login) => tr!("登录", "登入", "Sign in"),
@@ -3134,6 +3134,11 @@ mod tests {
         let seen = look(&waiting, now, 0, (0, 2), None);
         assert_eq!(seen.detail, "a.example · 网站要求人机验证");
         assert_eq!(seen.right, Right::Ask("验证"));
+
+        let stream_waiting = row(5, Status::Waiting(Ask::Stream), 0);
+        let seen_stream = look(&stream_waiting, now, 0, (0, 2), None);
+        assert_eq!(seen_stream.detail, "a.example · 等待选择媒体");
+        assert_eq!(seen_stream.right, Right::Ask("选择媒体"));
 
         let forbidden = row(
             3,

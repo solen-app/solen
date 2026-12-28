@@ -1,10 +1,15 @@
 //! 「下载」一组：新建任务默认保存到哪、请求经哪个代理。
 
-use gpui_kit::{Context, Div, ParentElement as _, PathPromptOptions, Styled as _, div, px};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::{
+    Context, Div, InteractiveElement as _, ParentElement as _, PathPromptOptions, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px,
+};
 use hs_m3u8_core::{Proxy, Url};
 
 use super::{Mode, SettingsView, mode_of, row};
 use crate::route::Route;
+use crate::theme;
 use crate::widgets::{self, Button, Kind, Stat, Toward};
 
 impl SettingsView {
@@ -186,6 +191,9 @@ impl SettingsView {
 
     /// 「保存到」一行。
     pub(super) fn render_folder(&self, cx: &mut Context<Self>) -> Div {
+        let folder = self.tasks.read(cx).folder();
+        let folder_shown = crate::format::path(folder, self.home.as_deref());
+        let folder_full: SharedString = folder.display().to_string().into();
         row(
             tr!("保存到", "儲存到", "Save to"),
             Some(tr!(
@@ -203,11 +211,21 @@ impl SettingsView {
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            widgets::field(crate::format::path(
-                                self.tasks.read(cx).folder(),
-                                self.home.as_deref(),
-                            ))
-                            .flex_1(),
+                            widgets::field(folder_shown)
+                                .id("settings-folder-path")
+                                .flex_1()
+                                .min_w_0()
+                                .tooltip(move |window, cx| {
+                                    let tip = folder_full.clone();
+                                    Tooltip::element(move |_, _| {
+                                        div()
+                                            .max_w(px(520.))
+                                            .text_size(px(12.))
+                                            .text_color(theme::ink())
+                                            .child(tip.clone())
+                                    })
+                                    .build(window, cx)
+                                }),
                         )
                         .child(
                             Button::new(

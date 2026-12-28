@@ -697,6 +697,21 @@ impl Outbox {
     }
 }
 
+/// 诊断日志（`logs/app.log`）统一保持英文，避免将内部中文错误串混入英文机器日志。
+fn contains_cjk(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+}
+
+fn english_log_reason<'a>(reason: &'a str, fallback: &'static str) -> &'a str {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() || contains_cjk(trimmed) {
+        fallback
+    } else {
+        trimmed
+    }
+}
+
 /// 将关键非敏感运行事件摘要写入进程内诊断日志（写入前先在无锁状态下全量脱敏，绝不记录请求头、账号原文或插件登录视图）。
 fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
     let formatted = match event {
@@ -708,7 +723,12 @@ fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
         } => {
             let unsaved_note = unsaved
                 .as_deref()
-                .map(|u| format!(" (unsaved: {u})"))
+                .map(|u| {
+                    format!(
+                        " (unsaved: {})",
+                        english_log_reason(u, "state-persist-failed")
+                    )
+                })
                 .unwrap_or_default();
             Some(crate::diagnostics::AppLog::format_entry(
                 "task.failed",
@@ -716,7 +736,7 @@ fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
                     "task={} kind={} message={}{unsaved_note}",
                     id.0,
                     failure.kind.code(),
-                    failure.message
+                    failure.text(crate::Language::English)
                 ),
             ))
         }
@@ -734,7 +754,11 @@ fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
         )),
         Event::Orphaned { paths, reason } => Some(crate::diagnostics::AppLog::format_entry(
             "fs.orphan",
-            &format!("count={} reason={reason}", paths.len()),
+            &format!(
+                "count={} reason={}",
+                paths.len(),
+                english_log_reason(reason, "cleanup-failed")
+            ),
         )),
         Event::SeedingEnded {
             id,
@@ -742,7 +766,11 @@ fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
             ..
         } => Some(crate::diagnostics::AppLog::format_entry(
             "bt.seed",
-            &format!("task={} failed={reason}", id.0),
+            &format!(
+                "task={} failed={}",
+                id.0,
+                english_log_reason(reason, "seeding-failed")
+            ),
         )),
         Event::Plugin { id } => Some(crate::diagnostics::AppLog::format_entry(
             "plugin",
@@ -750,16 +778,27 @@ fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
         )),
         Event::ChecksumFailed { id, reason } => Some(crate::diagnostics::AppLog::format_entry(
             "checksum",
-            &format!("task={} failed={reason}", id.0),
+            &format!(
+                "task={} failed={}",
+                id.0,
+                english_log_reason(reason, "checksum-failed")
+            ),
         )),
         Event::SpeedLimitUnavailable { reason } => Some(crate::diagnostics::AppLog::format_entry(
             "speed-limit",
-            &format!("unavailable={reason}"),
+            &format!(
+                "unavailable={}",
+                english_log_reason(reason, "settings-unavailable")
+            ),
         )),
         Event::BrowserHandoffFailed { browser, reason } => {
             Some(crate::diagnostics::AppLog::format_entry(
                 "browser",
-                &format!("handoff-failed browser={} reason={reason}", browser.code()),
+                &format!(
+                    "handoff-failed browser={} reason={}",
+                    browser.code(),
+                    english_log_reason(reason, "handoff-failed")
+                ),
             ))
         }
         _ => None,
