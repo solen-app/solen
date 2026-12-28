@@ -3,10 +3,11 @@
 //! - 「立即下载」模式下输入栏内嵌后处理预设与种子文件入口，栏下方保持纯净留白；
 //! - 「直播预约」模式下日蚀光冕切换为直播守候态，复用同一输入栏并在下方居中浮现四项紧凑守候参数胶囊。
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 use hs_m3u8_core::Proxy;
 use solen_scene::Mode;
@@ -465,6 +466,7 @@ impl Shell {
             });
 
         let browser_connected = tasks.any_browser_connected();
+        let folder_full: SharedString = tasks.folder().display().to_string().into();
         let folder_text = {
             let base = format::path(tasks.folder(), self.home.as_deref());
             if tasks.settings().categorize {
@@ -479,10 +481,22 @@ impl Shell {
         };
         let folder_item = div()
             .id("standby-folder-status")
+            .min_w_0()
             .max_w(px(260.))
             .truncate()
             .cursor_pointer()
             .hover(|s| s.text_color(theme::ink()))
+            .tooltip(move |window, cx| {
+                let tip = folder_full.clone();
+                Tooltip::element(move |_, _| {
+                    div()
+                        .max_w(px(520.))
+                        .text_size(px(12.))
+                        .text_color(theme::ink())
+                        .child(tip.clone())
+                })
+                .build(window, cx)
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_settings_at(Section::Download, window, cx);
             }))

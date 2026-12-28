@@ -236,20 +236,17 @@ impl Shell {
             Act::DuplicateRename => {
                 Button::new("dup-rename", tr!("改名", "改名", "Rename"), Kind::Secondary)
             }
-            Act::DuplicateAutoNumber(suggested) => {
-                let short = format::middle_ellipsis(suggested, 24);
-                let mut btn = Button::new(
-                    "dup-auto",
-                    tr_format!("另存为 {short}", "另存為 {short}", "Save as {short}"),
-                    Kind::Primary,
-                )
-                .size(Size::Large)
-                .max_w(px(300.));
-                if short != *suggested {
-                    btn = btn.tooltip(suggested.clone());
-                }
-                btn
-            }
+            Act::DuplicateAutoNumber(suggested) => Button::new(
+                "dup-auto",
+                tr!("另存为副本", "另存為副本", "Save as copy"),
+                Kind::Primary,
+            )
+            .size(Size::Large)
+            .tooltip(tr_format!(
+                "另存为 {suggested}",
+                "另存為 {suggested}",
+                "Save as {suggested}"
+            )),
             Act::ReplaceFromSourcePage { primary } => Button::new(
                 "replace-from-page",
                 tr!(

@@ -70,7 +70,7 @@ fn placeholder_for_mode(mode: HomeMode) -> &'static str {
         HomeMode::Download => tr!(
             "粘贴链接、磁力或 cURL，可一次粘贴多条",
             "貼上連結、磁力或 cURL，可一次貼上多條",
-            "Paste links, magnets or cURL (multi-line supported)"
+            "Paste links, magnets, or cURL…"
         ),
         HomeMode::LiveReservation => tr!(
             "粘贴未开播直播间链接或 .m3u8 / .flv 流地址…",

@@ -610,9 +610,9 @@ impl SettingsView {
         row(
             tr!("诊断包", "診斷包", "Diagnostics"),
             Some(tr!(
-                "导出环境摘要、脱敏配置、日志与失败记录用于排查问题；不包含插件账号会话数据与敏感凭据",
-                "匯出環境摘要、去識別化設定、日誌與失敗紀錄用於排查問題；不包含外掛帳號工作階段資料與敏感憑證",
-                "Export environment summary, redacted settings, logs and failure summaries for troubleshooting. Excludes plugin session data and credentials."
+                "运行日志仅驻留内存，不向磁盘写入明文日志；点击导出脱敏诊断包（含环境、配置、日志与失败摘要，不含账号会话与凭据）",
+                "執行日誌僅駐留記憶體，不向磁碟寫入明文日誌；點擊匯出去識別化診斷包（含環境、設定、日誌與失敗摘要，不含帳號工作階段與憑證）",
+                "Runtime logs stay in memory and are not written to disk in plain text. Click to export a redacted bundle (environment, settings, logs and failures; excludes sessions and credentials)."
             )),
             div()
                 .flex()

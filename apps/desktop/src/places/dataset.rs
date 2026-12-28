@@ -1114,40 +1114,45 @@ impl PlacesState {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .when(is_auth || self.plugin_supports_login(&pid, cx), |row| {
-                                    let pid_login = pid.clone();
-                                    row.child(
-                                        Button::new(
-                                            SharedString::from(format!(
-                                                "dataset-err-login-{host:?}"
-                                            )),
-                                            if host == DatasetHost::CmdKPreview {
-                                                tr!(
-                                                    "在浏览中登录 →",
-                                                    "在瀏覽中登入 →",
-                                                    "Sign in in Browse →"
-                                                )
-                                            } else {
-                                                tr!("登录账号", "登入帳號", "Sign in")
-                                            },
-                                            if is_auth {
-                                                Kind::Primary
-                                            } else {
-                                                Kind::Secondary
-                                            },
+                                .when(
+                                    is_auth
+                                        || (ds.account_id.is_none()
+                                            && self.plugin_supports_login(&pid, cx)),
+                                    |row| {
+                                        let pid_login = pid.clone();
+                                        row.child(
+                                            Button::new(
+                                                SharedString::from(format!(
+                                                    "dataset-err-login-{host:?}"
+                                                )),
+                                                if host == DatasetHost::CmdKPreview {
+                                                    tr!(
+                                                        "在浏览中登录 →",
+                                                        "在瀏覽中登入 →",
+                                                        "Sign in in Browse →"
+                                                    )
+                                                } else {
+                                                    tr!("登录账号", "登入帳號", "Sign in")
+                                                },
+                                                if is_auth {
+                                                    Kind::Primary
+                                                } else {
+                                                    Kind::Secondary
+                                                },
+                                            )
+                                            .size(Size::Small)
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_plugin_and_start_login(
+                                                        pid_login.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                         )
-                                        .size(Size::Small)
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.open_plugin_and_start_login(
-                                                    pid_login.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
-                                    )
-                                })
+                                    },
+                                )
                                 .child(
                                     Button::new(
                                         SharedString::from(format!("dataset-err-retry-{host:?}")),

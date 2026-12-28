@@ -153,6 +153,8 @@ pub struct PluginsView {
     pub(super) sites: Vec<SiteChoice>,
     pub(super) repos: Vec<PluginRepo>,
     pub(super) index: IndexState,
+    /// 后台是否正在拉取最新仓库索引（已有列表时不回退到加载态，避免闪烁）
+    pub(super) refreshing_index: bool,
     pub(super) tab: ViewTab,
     /// 仓库视图中按单个仓库筛选；`None` 表示全部仓库
     pub(super) repo_filter: Option<String>,
@@ -216,13 +218,14 @@ impl PluginsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (host_compat, installed, sites, repos) = {
+        let (host_compat, installed, sites, repos, cached_indexes) = {
             let service = tasks.read(cx).service();
             (
                 service.host_compat(),
                 service.plugins(),
                 service.plugin_sites(),
                 service.plugin_repos(),
+                service.cached_plugin_indexes(),
             )
         };
         let search = cx.new(|cx| {
@@ -259,7 +262,7 @@ impl PluginsView {
                     {
                         this.repo_filter = None;
                     }
-                    this.load_index(false, window, cx);
+                    this.load_index(this.refreshing_index, false, window, cx);
                 }
                 _ => {}
             },
@@ -297,13 +300,19 @@ impl PluginsView {
         let default_selected = (target.is_none() && default_tab == ViewTab::Installed)
             .then(|| installed.first().map(|p| p.id.clone()))
             .flatten();
+        let initial_index = if cached_indexes.is_empty() {
+            IndexState::Loading
+        } else {
+            IndexState::Ready(cached_indexes)
+        };
         let mut view = PluginsView {
             tasks,
             host_compat,
             installed,
             sites,
             repos,
-            index: IndexState::Loading,
+            index: initial_index,
+            refreshing_index: false,
             tab: default_tab,
             repo_filter: None,
             category: Category::All,
@@ -340,7 +349,8 @@ impl PluginsView {
         } else if let Some(first_id) = default_selected {
             view.pick_selected(first_id, None, window, cx);
         }
-        view.load_index(false, window, cx);
+        // 每次打开插件页自动在后台强制更新最新索引；已有缓存时保留列表零白屏，失败时不冲掉已有缓存
+        view.load_index(true, true, window, cx);
         view
     }
 
@@ -466,20 +476,26 @@ impl PluginsView {
         false
     }
 
-    /// 拉取全部已配置插件仓库的索引（`refresh` 为 true 时跳过一小时缓存强制重取）。
+    /// 拉取全部已配置插件仓库的索引（`refresh` 为 true 时跳过一小时缓存强制重取；
+    /// `preserve_on_error` 为 true 时，后台静默刷新若单仓失败但此前已有成功缓存则保留旧列表不覆盖成报错）。
     pub(super) fn load_index(
         &mut self,
         refresh: bool,
+        preserve_on_error: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.index = IndexState::Loading;
+        self.refreshing_index = true;
+        if !matches!(self.index, IndexState::Ready(_)) {
+            self.index = IndexState::Loading;
+        }
         let handle = self.tasks.read(cx).service().plugin_indexes(refresh);
         self._index_task = cx.spawn_in(window, async move |this, cx| {
             let fetched = handle.await;
             let _closed = this.update_in(cx, |this, window, cx| {
+                this.refreshing_index = false;
                 this.repos = this.tasks.read(cx).service().plugin_repos();
-                let result = match fetched {
+                let mut result = match fetched {
                     Ok(list) => list,
                     Err(join) => this
                         .repos
@@ -495,6 +511,20 @@ impl PluginsView {
                         })
                         .collect(),
                 };
+                if preserve_on_error && let IndexState::Ready(previous) = &this.index {
+                    for entry in &mut result {
+                        if entry.result.is_err()
+                            && let Some(prev) = previous.iter().find(|old| {
+                                old.repo
+                                    .repository
+                                    .eq_ignore_ascii_case(&entry.repo.repository)
+                                    && old.result.is_ok()
+                            })
+                        {
+                            entry.result = prev.result.clone();
+                        }
+                    }
+                }
                 this.index = IndexState::Ready(result);
                 // 索引就绪后同步一次已装列表（`update` 字段会随索引重算）
                 this.refresh_installed(window, cx);

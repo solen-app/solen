@@ -7,7 +7,7 @@ pub mod ipc;
 pub mod locate;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +18,8 @@ use solen_app::{Language, StreamPlayerMode, TaskId, Theme};
 use tokio::sync::mpsc;
 
 use self::ipc::{
-    MpvEvent, RawCommand, SessionFiles, StartupFailure, StderrTail, encode_command, encode_observe,
+    IpcSession, MpvEvent, RawCommand, SessionFiles, StartupFailure, StderrTail, encode_command,
+    encode_observe, poll_child_exit,
 };
 use self::locate::{ExternalPlayer, detect_external_player, launch_external, locate_builtin};
 
@@ -66,7 +67,9 @@ struct ActiveSession {
     generation: u64,
     snapshot: PlayerSnapshot,
     child: Arc<Mutex<Child>>,
+    cached_exit: Arc<Mutex<Option<ExitStatus>>>,
     ipc_connected: Arc<AtomicBool>,
+    host_stopping: Arc<AtomicBool>,
     files: SessionFiles,
     cmd_tx: mpsc::UnboundedSender<RawCommand>,
     ipc_thread: Option<std::thread::JoinHandle<()>>,
@@ -83,7 +86,7 @@ pub struct PlayerStartupFailure {
     pub fallback_external: Option<ExternalPlayer>,
 }
 
-/// 将内置播放器启动失败格式化为面向用户的三语说明（保留退出码/信号与截断后的干净 stderr）。
+/// 将内置播放器启动失败或播放期间异常退出格式化为面向用户的三语说明（保留退出码/信号与截断后的干净 stderr）。
 pub fn format_startup_failure(failure: &StartupFailure, language: Language) -> String {
     let reason = if let Some(sig) = failure.signal {
         match language {
@@ -92,11 +95,21 @@ pub fn format_startup_failure(failure: &StartupFailure, language: Language) -> S
             Language::English => format!("Built-in player terminated unexpectedly (signal {sig})"),
         }
     } else if let Some(code) = failure.exit_code {
-        match language {
-            Language::Hans => format!("内置播放器启动后退出（退出码 {code}）"),
-            Language::Hant => format!("內建播放器啟動後結束（結束碼 {code}）"),
-            Language::English => {
-                format!("Built-in player exited during startup (exit code {code})")
+        if failure.after_connect {
+            match language {
+                Language::Hans => format!("内置播放器意外退出（退出码 {code}）"),
+                Language::Hant => format!("內建播放器意外結束（結束碼 {code}）"),
+                Language::English => {
+                    format!("Built-in player exited unexpectedly (exit code {code})")
+                }
+            }
+        } else {
+            match language {
+                Language::Hans => format!("内置播放器启动后退出（退出码 {code}）"),
+                Language::Hant => format!("內建播放器啟動後結束（結束碼 {code}）"),
+                Language::English => {
+                    format!("Built-in player exited during startup (exit code {code})")
+                }
             }
         }
     } else if failure.timed_out {
@@ -147,6 +160,7 @@ impl Player {
     }
 
     fn retire_session(&mut self, session: ActiveSession) {
+        session.host_stopping.store(true, Ordering::Release);
         self.reapers.retain(|h| !h.is_finished());
         if let Some(handle) = terminate_in_background(session) {
             self.reapers.push(handle);
@@ -204,7 +218,11 @@ impl Player {
         } = req;
         self.last_theme = theme;
         self.last_language = language;
-        self.last_failure = None;
+        // 先检查已打开的内置播放窗是否仍然存活，再清除本次播放前的旧失败记录
+        self.reap_exited(cx);
+        if self.last_failure.take().is_some() {
+            cx.notify();
+        }
 
         if let Some(external) = override_external {
             launch_external(&external, &stream_url)?;
@@ -223,9 +241,6 @@ impl Player {
             launch_external(&external, &stream_url)?;
             return Ok(Some(external.name.to_owned()));
         }
-
-        // 先检查已打开的内置播放窗是否仍然存活
-        self.reap_exited(cx);
 
         if let Some(active) = &mut self.active {
             let same_stream =
@@ -415,7 +430,7 @@ impl Player {
                     "Could not start the built-in player. {error}"
                 )
             })?;
-        let stderr_tail = StderrTail::spawn(child.stderr.take());
+        let stderr_tail = Arc::new(StderrTail::spawn(child.stderr.take()));
 
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
@@ -438,8 +453,12 @@ impl Player {
 
         let child_arc = Arc::new(Mutex::new(child));
         let child_for_ipc = child_arc.clone();
+        let cached_exit = Arc::new(Mutex::new(None));
+        let cached_exit_for_ipc = cached_exit.clone();
         let ipc_connected = Arc::new(AtomicBool::new(false));
         let connected_for_ipc = ipc_connected.clone();
+        let host_stopping = Arc::new(AtomicBool::new(false));
+        let host_stopping_for_ipc = host_stopping.clone();
         let endpoint = files.ipc_endpoint.clone();
         let ipc_thread = match std::thread::Builder::new()
             .name("solen-player-ipc".to_owned())
@@ -452,19 +471,22 @@ impl Player {
                         exit_code: None,
                         signal: None,
                         timed_out: false,
+                        after_connect: false,
                         stderr_tail: String::new(),
                     }));
                     return;
                 };
-                rt.block_on(ipc::run_ipc_session(
+                rt.block_on(ipc::run_ipc_session(IpcSession {
                     endpoint,
                     initial_commands,
-                    child_for_ipc,
-                    stderr_tail,
-                    connected_for_ipc,
+                    child: child_for_ipc,
+                    cached_exit: cached_exit_for_ipc,
+                    stderr: stderr_tail,
+                    connected: connected_for_ipc,
+                    host_stopping: host_stopping_for_ipc,
                     cmd_rx,
                     event_tx,
-                ));
+                }));
             }) {
             Ok(handle) => handle,
             Err(error) => {
@@ -508,7 +530,9 @@ impl Player {
                 speed: 1.0,
             },
             child: child_arc,
+            cached_exit,
             ipc_connected,
+            host_stopping,
             files,
             cmd_tx,
             ipc_thread: Some(ipc_thread),
@@ -516,6 +540,17 @@ impl Player {
         });
         cx.notify();
         Ok(())
+    }
+
+    fn record_failure(&mut self, task_id: TaskId, failure: StartupFailure) {
+        let seq = self.next_failure_seq;
+        self.next_failure_seq = self.next_failure_seq.wrapping_add(1);
+        self.last_failure = Some(PlayerStartupFailure {
+            seq,
+            task_id,
+            failure,
+            fallback_external: detect_external_player(),
+        });
     }
 
     fn apply_event(&mut self, generation: u64, event: MpvEvent, cx: &mut Context<Self>) -> bool {
@@ -550,14 +585,7 @@ impl Player {
                 if let Some(session) = self.active.take() {
                     self.retire_session(session);
                 }
-                let seq = self.next_failure_seq;
-                self.next_failure_seq = self.next_failure_seq.wrapping_add(1);
-                self.last_failure = Some(PlayerStartupFailure {
-                    seq,
-                    task_id,
-                    failure,
-                    fallback_external: detect_external_player(),
-                });
+                self.record_failure(task_id, failure);
                 cx.notify();
                 return false;
             }
@@ -567,14 +595,10 @@ impl Player {
     }
 
     fn reap_exited(&mut self, cx: &mut Context<Self>) {
-        let exited = self.active.as_ref().is_some_and(|session| {
-            session
-                .child
-                .lock()
-                .ok()
-                .and_then(|mut c| c.try_wait().ok().flatten())
-                .is_some()
-        });
+        let exited = self
+            .active
+            .as_ref()
+            .is_some_and(|session| poll_child_exit(&session.child, &session.cached_exit).is_some());
         if exited && let Some(session) = self.active.take() {
             self.retire_session(session);
             cx.notify();
@@ -715,6 +739,7 @@ fn terminate_in_background(session: ActiveSession) -> Option<std::thread::JoinHa
 }
 
 fn terminate_and_clean(mut session: ActiveSession) {
+    session.host_stopping.store(true, Ordering::Release);
     let graceful = session.ipc_connected.load(Ordering::Acquire);
     let _ = session.cmd_tx.send(encode_command(json!(["quit"])));
     drop(session.cmd_tx);
