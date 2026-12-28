@@ -164,7 +164,7 @@ jobs:
           cache-on-failure: false
           cache-all-crates: false
 
-      # 三端均通过 install-action 秒装预编译 cargo-nextest；Linux 另装 cargo-deny 与 cargo-llvm-cov，按需装 cargo-fuzz
+      # Linux 与 macOS 通过 install-action 秒装预编译 cargo-nextest；Linux 另装 cargo-deny 与 cargo-llvm-cov，按需装 cargo-fuzz
       - name: 安装 cargo-nextest、cargo-deny 与 cargo-llvm-cov（Linux）
         if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Linux'
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
@@ -177,8 +177,8 @@ jobs:
         with:
           tool: cargo-fuzz@0.13.2
 
-      - name: 安装 cargo-nextest（macOS / Windows）
-        if: needs.changes.outputs.docs_only != 'true' && runner.os != 'Linux'
+      - name: 安装 cargo-nextest（macOS）
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'macOS'
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest@0.9.148
@@ -225,13 +225,10 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
-      - name: 测试（Windows，cargo-nextest 并行）
+      # Windows 更新测试会拉起脱离父进程独立存活的后台更新脚本子进程，使用 cargo test（含 doctest）避免 nextest 句柄树泄漏误判与 4 核多进程争抢超时
+      - name: 测试（Windows）
         if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
-        run: cargo nextest run --workspace
-
-      - name: 文档测试（Windows）
-        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
-        run: cargo test --workspace --doc
+        run: cargo test --workspace
 
       # 清理临时目录、rustdoc 产物、覆盖率报告与工作区插桩二进制（保留第三方依赖 rlib），显著压缩 rust-cache 体积
       - name: 清理缓存无关产物
