@@ -1,0 +1,192 @@
+name: deps-cache
+
+# 手动构建并固化五平台 C++ 静态库（libtorrent + OpenSSL + Boost 头文件，以及 Windows ARM64 静态 FFmpeg）到内部
+# prerelease（标签 ci-deps-cache）。该 Release 固定标记 prerelease=true 且 latest=false，永不污染正式版 releases/latest
+# 与官网发布统计（sync-release.mjs / stats/releases.js 均跳过 prerelease）。
+# 仅在更新 third_party/libtorrent/build.sh 或 third_party/ffmpeg/build.sh 后按需手动触发。
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 要构建固化的依赖范围
+        type: choice
+        default: all
+        options:
+          - all
+          - libtorrent
+          - ffmpeg
+
+permissions:
+  contents: read
+
+jobs:
+  build-libtorrent:
+    if: inputs.scope == 'all' || inputs.scope == 'libtorrent'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+          - os: windows-2025
+            win_arch: x64
+          - os: windows-11-arm
+            win_arch: arm64
+          - os: ubuntu-24.04
+          - os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: MSVC 环境（Windows）
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/msvc-env
+        with:
+          arch: ${{ matrix.win_arch }}
+
+      - name: MSYS2 环境（Windows）
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: MSYS
+          path-type: inherit
+          update: false
+          install: xz
+
+      - name: 准备 Strawberry Perl（Windows ARM64）
+        if: runner.os == 'Windows' && matrix.win_arch == 'arm64'
+        shell: pwsh
+        run: |
+          $perlOk = $false
+          $perlCmd = Get-Command perl.exe -ErrorAction SilentlyContinue
+          if ($perlCmd) {
+            $osName = & $perlCmd.Source -e 'print $^O' 2>$null
+            if ($LASTEXITCODE -eq 0 -and $osName -eq 'MSWin32') { $perlOk = $true }
+          }
+          if (-not $perlOk) {
+            choco install -y strawberryperl --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "安装 Strawberry Perl 失败（退出码 $LASTEXITCODE）" }
+            'C:\Strawberry\perl\bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: 从源码编译 libtorrent
+        uses: ./.github/actions/libtorrent
+        with:
+          cache-key: ""
+          allow-prebuilt: "false"
+
+      - name: 打包并生成 SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256_file() {
+            if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
+          }
+          sha256_stdin() {
+            if command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'; else shasum -a 256 | awk '{print $1}'; fi
+          }
+          script_hash=$(tr -d '\r' < third_party/libtorrent/build.sh | sha256_stdin)
+          hash16=${script_hash:0:16}
+          asset="libtorrent-${RUNNER_OS}-${RUNNER_ARCH}-${hash16}.tar.gz"
+          mkdir -p out
+          tar -czf "out/${asset}" -C third_party/libtorrent/dist .
+          printf '%s  %s\n' "$(sha256_file "out/${asset}")" "${asset}" > "out/${asset}.sha256"
+          cat "out/${asset}.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deps-libtorrent-${{ runner.os }}-${{ runner.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  build-ffmpeg-win-arm64:
+    if: inputs.scope == 'all' || inputs.scope == 'ffmpeg'
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: MSVC 环境（Windows ARM64）
+        uses: ./.github/actions/msvc-env
+        with:
+          arch: arm64
+
+      - name: MSYS2 环境（Windows ARM64）
+        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: MSYS
+          path-type: inherit
+          update: false
+          install: xz make diffutils
+
+      - name: 从源码编译静态 LGPL FFmpeg（Windows ARM64）
+        uses: ./.github/actions/ffmpeg
+        with:
+          cache-key: ""
+          allow-prebuilt: "false"
+
+      - name: 打包并生成 SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          script_hash=$(tr -d '\r' < third_party/ffmpeg/build.sh | sha256sum | awk '{print $1}')
+          hash16=${script_hash:0:16}
+          asset="ffmpeg-${RUNNER_OS}-${RUNNER_ARCH}-${hash16}.tar.gz"
+          mkdir -p out
+          tar -czf "out/${asset}" -C third_party/ffmpeg/dist .
+          printf '%s  %s\n' "$(sha256sum "out/${asset}" | awk '{print $1}')" "${asset}" > "out/${asset}.sha256"
+          cat "out/${asset}.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deps-ffmpeg-Windows-ARM64
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: [build-libtorrent, build-ffmpeg-win-arm64]
+    if: always() && (needs.build-libtorrent.result == 'success' || needs.build-ffmpeg-win-arm64.result == 'success') && needs.build-libtorrent.result != 'failure' && needs.build-ffmpeg-win-arm64.result != 'failure' && needs.build-libtorrent.result != 'cancelled' && needs.build-ffmpeg-win-arm64.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: deps-*
+          merge-multiple: true
+          path: deps-out
+
+      - name: 上传至内部 prerelease（ci-deps-cache）并核验不污染 releases/latest
+        run: |
+          set -euo pipefail
+          tag="ci-deps-cache"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --prerelease \
+              --latest=false \
+              --target "${GITHUB_SHA}" \
+              --title "CI Prebuilt Native Dependencies Cache" \
+              --notes "Internal prerelease storing prebuilt C++ static libraries (libtorrent/OpenSSL/Boost headers and Windows ARM64 FFmpeg) for GitHub Actions CI. Not an application release."
+          fi
+          gh release upload "$tag" deps-out/* --clobber
+          latest=$(gh api "repos/${GH_REPO}/releases/latest" --jq .tag_name)
+          if [ "$latest" = "$tag" ]; then
+            echo "::error::releases/latest 异常指向了 ${tag}"
+            exit 1
+          fi
+          echo "releases/latest 保持为正式版：${latest}"
+          {
+            echo "### ci-deps-cache 上传摘要"
+            echo ""
+            echo "| 文件 | SHA-256 |"
+            echo "|---|---|"
+            for f in deps-out/*.sha256; do
+              sha=$(awk 'NR==1 {print $1}' "$f")
+              name=$(awk 'NR==1 {print $2}' "$f")
+              printf '| `%s` | `%s` |\n' "$name" "$sha"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

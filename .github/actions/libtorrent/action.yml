@@ -1,10 +1,14 @@
 name: libtorrent
-description: 恢复缓存的 libtorrent、OpenSSL 静态库与 Boost 头文件，没有时用 third_party/libtorrent/build.sh 编译到 third_party/libtorrent/dist。Windows 上要先有 MSVC 环境与 MSYS2，OpenSSL 的配置用运行机自带的 Strawberry Perl
+description: 恢复缓存或内部 prerelease（ci-deps-cache）固化的 libtorrent、OpenSSL 静态库与 Boost 头文件；无匹配预编译包时自动回退 third_party/libtorrent/build.sh 从核对过 SHA-256 的源码编入 third_party/libtorrent/dist
 
 inputs:
   cache-key:
-    description: 缓存键里区分构建环境的部分（运行机、容器镜像）；为空时不用缓存，从核对过 SHA-256 的源码包现编
+    description: 缓存键里区分构建环境的部分（运行机、容器镜像）；为空时不用缓存与预编译包，直接源码现编
     required: true
+  allow-prebuilt:
+    description: 是否允许在 actions/cache 未命中时从内部 prerelease（ci-deps-cache）拉取匹配脚本哈希的预编译归档
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -17,19 +21,118 @@ runs:
         path: third_party/libtorrent/dist
         key: libtorrent-${{ inputs.cache-key }}-${{ hashFiles('third_party/libtorrent/build.sh') }}
 
+    - name: 从内部 prerelease（ci-deps-cache）拉取预编译 libtorrent
+      id: prebuilt
+      if: steps.cache.outputs.cache-hit != 'true' && inputs.cache-key != '' && inputs.allow-prebuilt == 'true'
+      shell: bash
+      env:
+        CACHE_KEY: ${{ inputs.cache-key }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        sha256_file() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+          else
+            shasum -a 256 "$1" | awk '{print $1}'
+          fi
+        }
+        sha256_stdin() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum | awk '{print $1}'
+          else
+            shasum -a 256 | awk '{print $1}'
+          fi
+        }
+
+        script_hash=$(tr -d '\r' < third_party/libtorrent/build.sh | sha256_stdin)
+        hash16=${script_hash:0:16}
+        asset="libtorrent-${CACHE_KEY}-${hash16}.tar.gz"
+        base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/ci-deps-cache"
+        tmp_dir="${RUNNER_TEMP}/prebuilt-libtorrent"
+        rm -rf "$tmp_dir"
+        mkdir -p "$tmp_dir"
+
+        curl_auth=()
+        if [ -n "${GH_TOKEN:-}" ]; then
+          curl_auth=(-H "Authorization: Bearer ${GH_TOKEN}")
+        fi
+
+        sha_code=$(curl --location --silent --show-error --retry 3 --retry-delay 2 \
+          "${curl_auth[@]}" -o "${tmp_dir}/${asset}.sha256" -w '%{http_code}' \
+          "${base_url}/${asset}.sha256" || true)
+        if [ "$sha_code" != "200" ]; then
+          echo "::notice::ci-deps-cache 未命中 ${asset}.sha256（HTTP ${sha_code}），回退至源码编译"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        tar_code=$(curl --location --silent --show-error --retry 3 --retry-delay 2 \
+          "${curl_auth[@]}" -o "${tmp_dir}/${asset}" -w '%{http_code}' \
+          "${base_url}/${asset}" || true)
+        if [ "$tar_code" != "200" ]; then
+          echo "::notice::ci-deps-cache 未命中 ${asset}（HTTP ${tar_code}），回退至源码编译"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        expected_sha=$(awk 'NR==1 {print tolower($1)}' "${tmp_dir}/${asset}.sha256")
+        if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "::error::${asset}.sha256 格式无效：${expected_sha}"
+          exit 1
+        fi
+        actual_sha=$(sha256_file "${tmp_dir}/${asset}" | tr '[:upper:]' '[:lower:]')
+        if [ "$actual_sha" != "$expected_sha" ]; then
+          echo "::error::${asset} SHA-256 校验失败：期望 ${expected_sha}，实际 ${actual_sha}"
+          exit 1
+        fi
+
+        rm -rf third_party/libtorrent/dist
+        mkdir -p third_party/libtorrent/dist
+        tar -xzf "${tmp_dir}/${asset}" -C third_party/libtorrent/dist
+
+        if [ ! -f third_party/libtorrent/dist/.solen-libtorrent ]; then
+          echo "::error::预编译包 ${asset} 缺少 .solen-libtorrent 标记"
+          exit 1
+        fi
+        marker_hash=$(tr -d '\r' < third_party/libtorrent/dist/.solen-libtorrent | sha256_stdin)
+        if [ "$marker_hash" != "$script_hash" ]; then
+          echo "::notice::预编译包 ${asset} 内部脚本摘要与当前仓库不符，回退至源码编译"
+          rm -rf third_party/libtorrent/dist
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # 与当前检出行尾保持一致，满足 Makefile 的 cmp -s 逐字节核对
+        cp third_party/libtorrent/build.sh third_party/libtorrent/dist/.solen-libtorrent
+
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          req_libs=(torrent-rasterbar.lib libssl.lib libcrypto.lib)
+        else
+          req_libs=(libtorrent-rasterbar.a libssl.a libcrypto.a)
+        fi
+        for lib in "${req_libs[@]}"; do
+          if [ ! -f "third_party/libtorrent/dist/lib/${lib}" ]; then
+            echo "::error::预编译包 ${asset} 缺少 lib/${lib}"
+            exit 1
+          fi
+        done
+        rm -rf "$tmp_dir"
+        echo "已从 ci-deps-cache 恢复预编译 libtorrent：${asset}（SHA-256 ${actual_sha}）"
+        echo "hit=true" >> "$GITHUB_OUTPUT"
+
     # CMake 按 Ninja 生成
     - name: Ninja（Linux）
-      if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true' && runner.os == 'Linux'
       shell: bash
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
 
     - name: Ninja（macOS）
-      if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true' && runner.os == 'macOS'
       shell: bash
       run: command -v ninja >/dev/null || brew install ninja
 
     - name: 编译 libtorrent（Windows）
-      if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true' && runner.os == 'Windows'
       shell: msys2 {0}
       run: |
         # MSYS2 coreutils 的 link.exe 会遮住 MSVC 的链接器
@@ -37,6 +140,6 @@ runs:
         bash third_party/libtorrent/build.sh third_party/libtorrent/dist third_party/libtorrent/build
 
     - name: 编译 libtorrent
-      if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true' && runner.os != 'Windows'
       shell: bash
       run: bash third_party/libtorrent/build.sh third_party/libtorrent/dist third_party/libtorrent/build

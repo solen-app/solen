@@ -1,10 +1,14 @@
 name: ffmpeg-arm64
-description: 为尚未提供上游预编译包的 Windows ARM64 目标构建并缓存 LGPL 2.1 精简静态 FFmpeg 9.1，并设置 FFMPEG_DIR
+description: 为尚未提供上游预编译包的 Windows ARM64 目标恢复或构建 LGPL 2.1 精简静态 FFmpeg 9.1，并设置 FFMPEG_DIR
 
 inputs:
   cache-key:
     description: 缓存键里区分构建环境的部分
     required: true
+  allow-prebuilt:
+    description: 是否允许在 actions/cache 未命中时从内部 prerelease（ci-deps-cache）拉取匹配脚本哈希的预编译归档
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -17,8 +21,93 @@ runs:
         path: third_party/ffmpeg/dist
         key: ffmpeg-src-${{ inputs.cache-key }}-${{ hashFiles('third_party/ffmpeg/build.sh') }}
 
+    - name: 从内部 prerelease（ci-deps-cache）拉取预编译静态 FFmpeg
+      id: prebuilt
+      if: steps.cache.outputs.cache-hit != 'true' && inputs.cache-key != '' && inputs.allow-prebuilt == 'true'
+      shell: bash
+      env:
+        CACHE_KEY: ${{ inputs.cache-key }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        sha256_file() {
+          sha256sum "$1" | awk '{print $1}'
+        }
+        sha256_stdin() {
+          sha256sum | awk '{print $1}'
+        }
+
+        script_hash=$(tr -d '\r' < third_party/ffmpeg/build.sh | sha256_stdin)
+        hash16=${script_hash:0:16}
+        asset="ffmpeg-${CACHE_KEY}-${hash16}.tar.gz"
+        base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/ci-deps-cache"
+        tmp_dir="${RUNNER_TEMP}/prebuilt-ffmpeg"
+        rm -rf "$tmp_dir"
+        mkdir -p "$tmp_dir"
+
+        curl_auth=()
+        if [ -n "${GH_TOKEN:-}" ]; then
+          curl_auth=(-H "Authorization: Bearer ${GH_TOKEN}")
+        fi
+
+        sha_code=$(curl --location --silent --show-error --retry 3 --retry-delay 2 \
+          "${curl_auth[@]}" -o "${tmp_dir}/${asset}.sha256" -w '%{http_code}' \
+          "${base_url}/${asset}.sha256" || true)
+        if [ "$sha_code" != "200" ]; then
+          echo "::notice::ci-deps-cache 未命中 ${asset}.sha256（HTTP ${sha_code}），回退至源码编译"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        tar_code=$(curl --location --silent --show-error --retry 3 --retry-delay 2 \
+          "${curl_auth[@]}" -o "${tmp_dir}/${asset}" -w '%{http_code}' \
+          "${base_url}/${asset}" || true)
+        if [ "$tar_code" != "200" ]; then
+          echo "::notice::ci-deps-cache 未命中 ${asset}（HTTP ${tar_code}），回退至源码编译"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        expected_sha=$(awk 'NR==1 {print tolower($1)}' "${tmp_dir}/${asset}.sha256")
+        if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "::error::${asset}.sha256 格式无效：${expected_sha}"
+          exit 1
+        fi
+        actual_sha=$(sha256_file "${tmp_dir}/${asset}" | tr '[:upper:]' '[:lower:]')
+        if [ "$actual_sha" != "$expected_sha" ]; then
+          echo "::error::${asset} SHA-256 校验失败：期望 ${expected_sha}，实际 ${actual_sha}"
+          exit 1
+        fi
+
+        rm -rf third_party/ffmpeg/dist
+        mkdir -p third_party/ffmpeg/dist
+        tar -xzf "${tmp_dir}/${asset}" -C third_party/ffmpeg/dist
+
+        if [ ! -f third_party/ffmpeg/dist/.solen-ffmpeg ]; then
+          echo "::error::预编译包 ${asset} 缺少 .solen-ffmpeg 标记"
+          exit 1
+        fi
+        marker_hash=$(tr -d '\r' < third_party/ffmpeg/dist/.solen-ffmpeg | sha256_stdin)
+        if [ "$marker_hash" != "$script_hash" ]; then
+          echo "::notice::预编译包 ${asset} 内部脚本摘要与当前仓库不符，回退至源码编译"
+          rm -rf third_party/ffmpeg/dist
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        cp third_party/ffmpeg/build.sh third_party/ffmpeg/dist/.solen-ffmpeg
+
+        for lib in avformat.lib avcodec.lib avutil.lib; do
+          if [ ! -f "third_party/ffmpeg/dist/lib/${lib}" ]; then
+            echo "::error::预编译包 ${asset} 缺少 lib/${lib}"
+            exit 1
+          fi
+        done
+        rm -rf "$tmp_dir"
+        echo "已从 ci-deps-cache 恢复预编译静态 FFmpeg：${asset}（SHA-256 ${actual_sha}）"
+        echo "hit=true" >> "$GITHUB_OUTPUT"
+
     - name: 编译静态 LGPL FFmpeg（Windows ARM64）
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true'
       shell: msys2 {0}
       run: |
         # MSYS2 coreutils 的 link.exe 会遮住 MSVC 的链接器
