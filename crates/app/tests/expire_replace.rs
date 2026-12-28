@@ -2530,6 +2530,87 @@ fn serve_counted_range_stream(
         .unwrap()
 }
 
+/// 多连接分段下载的过期门闩：等待前序分段写盘达标后再对 `start >= cutoff` 的尾段请求放行过期响应，
+/// 消除尾段连接率先收到 `410` 取消在途前序连接导致的落盘字节数竞态。
+struct ExpireGate {
+    open: std::sync::atomic::AtomicBool,
+    notify: Notify,
+}
+
+impl ExpireGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: std::sync::atomic::AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        if self.open.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.open.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+async fn serve_expiring_at_offset_gated(
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    content_type: &str,
+    cutoff: usize,
+    expired_code: StatusCode,
+    gate: &ExpireGate,
+) -> Response {
+    if *method != Method::HEAD
+        && let Some(raw_range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(spec) = raw_range.strip_prefix("bytes=")
+        && let Some((start_s, _)) = spec.split_once('-')
+        && let Ok(start) = start_s.trim().parse::<usize>()
+        && start >= cutoff
+    {
+        gate.wait().await;
+    }
+    serve_expiring_at_offset(method, headers, body, content_type, cutoff, expired_code)
+}
+
+async fn wait_saved_and_expire(
+    events: &mut Events,
+    id: TaskId,
+    min_bytes: u64,
+    gate: &ExpireGate,
+    label: &str,
+) -> Status {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await.expect("事件通道不应关闭") {
+                Event::FileProgress { id: pid, progress }
+                    if pid == id && progress.bytes >= min_bytes =>
+                {
+                    gate.release();
+                }
+                Event::Ended {
+                    id: eid, status, ..
+                } if eid == id => return status,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等待落盘达标并触发过期结束超时（{label}）"))
+}
+
 /// 场景 B：大文件（6 MiB）按校验器强度三级续传与换源复核，消除全量双重重读：
 /// - 一级（同 URL + 强 ETag）：恢复续传时对已落盘区间的真实流式复核流量 <= 96 KiB（64 KiB 尾块 If-Range + identify 首块）；
 /// - 二级（跨签名 URL + expected_checksum 且全局 ChecksumMode::Off）：
@@ -2570,6 +2651,9 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
     let tier3_saved_ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let tier2_old_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tier3_old_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tier1_expire_gate = ExpireGate::new();
+    let tier2_expire_gate = ExpireGate::new();
+    let tier3_expire_gate = ExpireGate::new();
 
     let base = rt.block_on({
         let payload = payload.clone();
@@ -2587,6 +2671,9 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
         let tier3_saved_ranges = tier3_saved_ranges.clone();
         let tier2_old_expired = tier2_old_expired.clone();
         let tier3_old_expired = tier3_old_expired.clone();
+        let tier1_expire_gate = tier1_expire_gate.clone();
+        let tier2_expire_gate = tier2_expire_gate.clone();
+        let tier3_expire_gate = tier3_expire_gate.clone();
         async move {
             let app = axum::Router::new().fallback(
                 move |method: Method, headers: HeaderMap, uri: Uri| {
@@ -2605,18 +2692,23 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
                     let tier3_saved_ranges = tier3_saved_ranges.clone();
                     let tier2_old_expired = tier2_old_expired.clone();
                     let tier3_old_expired = tier3_old_expired.clone();
+                    let tier1_expire_gate = tier1_expire_gate.clone();
+                    let tier2_expire_gate = tier2_expire_gate.clone();
+                    let tier3_expire_gate = tier3_expire_gate.clone();
                     async move {
                         match uri.path() {
                             "/tier1.bin" => {
                                 let mut resp = if !tier1_reopen.load(Ordering::Relaxed) {
-                                    serve_expiring_at_offset(
+                                    serve_expiring_at_offset_gated(
                                         &method,
                                         &headers,
                                         &payload,
                                         "application/zip",
                                         CUTOFF as usize,
                                         StatusCode::GONE,
+                                        &tier1_expire_gate,
                                     )
+                                    .await
                                 } else {
                                     serve_counted_range_stream(
                                         &method,
@@ -2635,14 +2727,16 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
                                 if tier2_old_expired.load(Ordering::Relaxed) {
                                     return (StatusCode::GONE, "expired").into_response();
                                 }
-                                serve_expiring_at_offset(
+                                serve_expiring_at_offset_gated(
                                     &method,
                                     &headers,
                                     &payload,
                                     "application/zip",
                                     CUTOFF as usize,
                                     StatusCode::GONE,
+                                    &tier2_expire_gate,
                                 )
+                                .await
                             }
                             "/tier2-fresh.bin" => serve_counted_range_stream(
                                 &method,
@@ -2656,14 +2750,16 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
                                 if tier3_old_expired.load(Ordering::Relaxed) {
                                     return (StatusCode::GONE, "expired").into_response();
                                 }
-                                serve_expiring_at_offset(
+                                serve_expiring_at_offset_gated(
                                     &method,
                                     &headers,
                                     &payload,
                                     "application/zip",
                                     CUTOFF as usize,
                                     StatusCode::GONE,
+                                    &tier3_expire_gate,
                                 )
+                                .await
                             }
                             "/tier3-mid-tampered.bin" => {
                                 let data = mid_tampered.lock().unwrap().clone();
@@ -2710,16 +2806,16 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
             .unwrap();
         let id = pasted.remove(0).unwrap().id;
         assert!(matches!(
-            wait_ended_at(&mut events, id, "tier1-break").await,
+            wait_saved_and_expire(&mut events, id, CUTOFF, &tier1_expire_gate, "tier1-break").await,
             Status::Failed(_)
         ));
         let saved = match service.inspect(id).await.unwrap().unwrap() {
             Some(Saved::File(s)) => s.bytes,
             other => panic!("tier1 应已有落盘进度：{other:?}"),
         };
-        assert!(
-            saved >= 2 * 1024 * 1024,
-            "tier1 首次应落盘 >= 2 MiB，实测 {saved}"
+        assert_eq!(
+            saved, CUTOFF,
+            "tier1 首次应完整落盘前 {CUTOFF} B，实测 {saved}"
         );
         let ranges = read_saved_ranges(service.task(id).unwrap().work_dir.as_deref().unwrap());
         *tier1_saved_ranges.lock().unwrap() = ranges;
@@ -2756,16 +2852,17 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
             .unwrap();
         let id = pasted.remove(0).unwrap().id;
         assert!(matches!(
-            wait_ended_at(&mut events, id, "tier2-expire").await,
+            wait_saved_and_expire(&mut events, id, CUTOFF, &tier2_expire_gate, "tier2-expire")
+                .await,
             Status::Failed(_)
         ));
         let saved = match service.inspect(id).await.unwrap().unwrap() {
             Some(Saved::File(s)) => s.bytes,
             other => panic!("tier2 应已有落盘进度：{other:?}"),
         };
-        assert!(
-            saved >= 2 * 1024 * 1024,
-            "tier2 首次应落盘 >= 2 MiB，实测 {saved}"
+        assert_eq!(
+            saved, CUTOFF,
+            "tier2 首次应完整落盘前 {CUTOFF} B，实测 {saved}"
         );
         let ranges = read_saved_ranges(service.task(id).unwrap().work_dir.as_deref().unwrap());
         *tier2_saved_ranges.lock().unwrap() = ranges;
@@ -2835,16 +2932,17 @@ fn tiered_resume_and_replace_bounds_overhead_and_enforces_integrity() {
             .unwrap();
         let id = pasted.remove(0).unwrap().id;
         assert!(matches!(
-            wait_ended_at(&mut events, id, "tier3-expire").await,
+            wait_saved_and_expire(&mut events, id, CUTOFF, &tier3_expire_gate, "tier3-expire")
+                .await,
             Status::Failed(_)
         ));
         let saved = match service.inspect(id).await.unwrap().unwrap() {
             Some(Saved::File(s)) => s.bytes,
             other => panic!("tier3 应已有落盘进度：{other:?}"),
         };
-        assert!(
-            saved >= 2 * 1024 * 1024,
-            "tier3 首次应落盘 >= 2 MiB，实测 {saved}"
+        assert_eq!(
+            saved, CUTOFF,
+            "tier3 首次应完整落盘前 {CUTOFF} B，实测 {saved}"
         );
         {
             let mut tampered = mid_tampered.lock().unwrap();

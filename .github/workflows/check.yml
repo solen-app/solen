@@ -83,19 +83,19 @@ jobs:
       matrix:
         # 固定 GA 镜像版本，升级时显式修改并同步 main 分支保护 required_status_checks
         os: [macos-15, windows-2025, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ needs.changes.outputs.docs_only == 'true' && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 60
     steps:
       - name: 纯文档变更快速放行（非 Linux）
-        if: needs.changes.outputs.docs_only == 'true' && runner.os != 'Linux'
+        if: needs.changes.outputs.docs_only == 'true' && matrix.os != 'ubuntu-24.04'
         shell: bash
         run: echo "仅变更文档或截图资产，跳过编译与重型测试"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.docs_only != 'true' || runner.os == 'Linux'
+        if: needs.changes.outputs.docs_only != 'true' || matrix.os == 'ubuntu-24.04'
 
       - name: 纯文档变更轻量校验（Linux）
-        if: needs.changes.outputs.docs_only == 'true' && runner.os == 'Linux'
+        if: needs.changes.outputs.docs_only == 'true' && matrix.os == 'ubuntu-24.04'
         run: |
           set -euo pipefail
           scripts/check_no_suppression.sh
