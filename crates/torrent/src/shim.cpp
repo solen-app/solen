@@ -265,6 +265,9 @@ rust::String Session::add(lt::add_torrent_params params, std::string const& id, 
 	m_ids[h] = id;
 	m_added_trackers.erase(id);
 	m_flush_requests.erase(id);
+	m_seed_flushed.erase(id);
+	m_seed_flush_triggered.erase(id);
+	m_seed_awaiting_flush.erase(id);
 	return rust::String(id);
 }
 
@@ -348,6 +351,8 @@ bool Session::removing(rust::Str id) const {
 void Session::mark_lost() const {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	for (auto& entry : m_removing) entry.second.lost = true;
+	// 丢事件可能丢掉 cache_flushed_alert，清空已触发标记让后续 have_piece 可自动补发 flush_cache 自愈
+	m_seed_flush_triggered.clear();
 }
 
 bool Session::current(std::string const& id, lt::torrent_handle const& handle) const {
@@ -365,6 +370,9 @@ bool Session::still_removing(std::string const& id) const {
 	m_removing.erase(found);
 	m_added_trackers.erase(id);
 	m_flush_requests.erase(id);
+	m_seed_flushed.erase(id);
+	m_seed_flush_triggered.erase(id);
+	m_seed_awaiting_flush.erase(id);
 	return false;
 }
 
@@ -480,6 +488,9 @@ void Session::removed(std::string const& id, bool files_settled) const {
 		m_removing.erase(found);
 		m_added_trackers.erase(id);
 		m_flush_requests.erase(id);
+		m_seed_flushed.erase(id);
+		m_seed_flush_triggered.erase(id);
+		m_seed_awaiting_flush.erase(id);
 	}
 }
 
@@ -613,6 +624,14 @@ void Session::set_wanted_files(rust::Str id, rust::Slice<std::int32_t const> wan
 	if (!info) throw std::invalid_argument("还没有种子信息");
 	std::vector<lt::download_priority_t> priorities = build_file_priorities(info->layout(), wanted);
 	h.prioritize_files(priorities);
+	std::lock_guard<std::mutex> lock(m_mutex);
+	std::string const key = string_of(id);
+	auto const found = m_handles.find(key);
+	if (found != m_handles.end() && found->second == h) {
+		m_seed_flushed.erase(key);
+		m_seed_flush_triggered.erase(key);
+		m_seed_awaiting_flush.erase(key);
+	}
 }
 
 void Session::set_sequential(rust::Str id, bool enabled) const {
@@ -659,6 +678,22 @@ bool Session::have_piece(rust::Str id, std::int32_t piece) const {
 	h.get_download_queue(queue);
 	for (lt::partial_piece_info const& entry : queue) {
 		if (entry.piece_index == pi) return false;
+	}
+	// 全部分片通过内存校验进入 seeding 后，libtorrent 的 torrent::completed() 会立即销毁 piece_picker，导致
+	// get_download_queue() 返回空，但 pread_disk_io 的后台写盘（torrent::finished() 派发的 async_release_files）
+	// 可能尚未完成，直接读盘在 Windows NTFS 上会读到稀疏文件的全 0 空洞。须待 cache_flushed_alert 确认落盘后放行。
+	lt::torrent_status const st = h.status(lt::status_flags_t{});
+	if (st.is_seeding) {
+		std::string const key = string_of(id);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (m_seed_flushed.count(key) == 0) {
+			auto const found = m_handles.find(key);
+			if (found != m_handles.end() && found->second == h && m_seed_flush_triggered.insert(key).second) {
+				m_seed_awaiting_flush.insert(key);
+				found->second.flush_cache();
+			}
+			return false;
+		}
 	}
 	return h.have_piece(pi);
 }
@@ -837,7 +872,18 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			}
 			out.push_back(alert_of(AlertKind::Metadata, *a, id_of(t->handle)));
 		} else if (auto* t = lt::alert_cast<lt::torrent_finished_alert>(a)) {
-			out.push_back(alert_of(AlertKind::Finished, *a, id_of(t->handle)));
+			std::string const id = id_of(t->handle);
+			{
+				// 本轮完成事件入队早于随后的 async_release_files 刷盘完成；重置落盘确认并开始等待本轮 cache_flushed_alert
+				std::lock_guard<std::mutex> lock(m_mutex);
+				auto const found = m_handles.find(id);
+				if (found != m_handles.end() && found->second == t->handle) {
+					m_seed_flushed.erase(id);
+					m_seed_flush_triggered.erase(id);
+					m_seed_awaiting_flush.insert(id);
+				}
+			}
+			out.push_back(alert_of(AlertKind::Finished, *a, id));
 		} else if (auto* t = lt::alert_cast<lt::save_resume_data_alert>(a)) {
 			std::string const id = id_of(t->handle);
 			drop_added_trackers(id, t->params);
@@ -847,8 +893,33 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 		} else if (auto* t = lt::alert_cast<lt::save_resume_data_failed_alert>(a)) {
 			out.push_back(alert_of(AlertKind::ResumeDataFailed, *a, id_of(t->handle)));
 		} else if (auto* t = lt::alert_cast<lt::cache_flushed_alert>(a)) {
-			// libtorrent 在种子下完时也自己释放文件、发这个事件：只转出 flush 要的
+			// libtorrent 在种子下完时也自己释放文件、发这个事件：仅在等待本轮落盘确认且仍为活跃 seeding 种子时记录已落盘
 			std::string const id = id_of(t->handle);
+			bool should_check_seeding = false;
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				auto const found = m_handles.find(id);
+				should_check_seeding = found != m_handles.end()
+					&& found->second == t->handle
+					&& m_seed_awaiting_flush.count(id) > 0;
+			}
+			if (should_check_seeding) {
+				bool is_seeding = false;
+				try {
+					is_seeding = t->handle.status(lt::status_flags_t{}).is_seeding;
+				} catch (lt::system_error const& e) {
+					if (e.code() != lt::errors::invalid_torrent_handle) throw;
+				}
+				if (is_seeding) {
+					std::lock_guard<std::mutex> lock(m_mutex);
+					auto const found = m_handles.find(id);
+					if (found != m_handles.end()
+						&& found->second == t->handle
+						&& m_seed_awaiting_flush.erase(id) > 0) {
+						m_seed_flushed.insert(id);
+					}
+				}
+			}
 			if (flush_requested(id)) out.push_back(alert_of(AlertKind::CacheFlushed, *a, id));
 		} else if (auto* t = lt::alert_cast<lt::file_prio_alert>(a)) {
 			out.push_back(alert_of(AlertKind::FilePrio, *a, id_of(t->handle)));

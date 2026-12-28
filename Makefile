@@ -1,13 +1,13 @@
 .PHONY: acceptance acceptance_app check fuzz libtorrent libtorrent_present player player_present icons installer_bg licenses package \
-	rs_check rs_fmt rs_lint rs_clippy rs_doc rs_test rs_cov py_env py_check py_test
+	rs_check rs_fmt rs_lint rs_clippy rs_doc rs_test rs_test_cov rs_cov py_env py_check py_test
 
 # 仓库里 Python 脚本的开发环境：uv 把开发工具装进 .venv
 export UV_PYTHON ?= 3.12
 
 check: rs_check py_check py_test
 
-# Rust 的全部检查；CI 按平台调用其中的子目标
-rs_check: rs_fmt rs_lint rs_clippy rs_doc rs_test rs_cov
+# Rust 的全部检查；CI 按平台调用其中的子目标（Linux 单次插桩完成测试与 80% 覆盖率校验）
+rs_check: rs_fmt rs_lint rs_clippy rs_doc rs_test_cov
 
 rs_fmt:
 	cargo fmt --all --check
@@ -79,8 +79,13 @@ rs_clippy: libtorrent_present runtime_present
 rs_doc: libtorrent_present runtime_present
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 
+# 有 cargo-nextest 时走并行进程隔离执行并补跑 doctest，本机未安装时自动回退 cargo test
 rs_test: libtorrent_present runtime_present
-	cargo test --workspace
+	@if cargo nextest --version >/dev/null 2>&1; then \
+		cargo nextest run --workspace && cargo test --workspace --doc; \
+	else \
+		cargo test --workspace; \
+	fi
 
 # 发版前的验收（crates/app/tests/acceptance.rs）：对真实网站、PyPI、BT 网络与 PikPak 跑，要联网；只填端口的代理一项要
 # 环境变量 SOLEN_ACCEPT_PROXY_PORT（本机代理的端口），PikPak 一项要在浏览器里确认登录。逐个串行跑、打出过程；
@@ -110,14 +115,31 @@ fuzz: libtorrent_present
 			cargo fuzz run --target "$$host" -s none --features targets "$$target" -- -max_total_time=$(FUZZ_SECONDS) || exit 1; \
 		done
 
-# 任务存储与生命周期（app）、网盘的登录与接口（cloud）、插件协议、安装校验与进程管理（plugin）的行覆盖各不低于 80%
-rs_cov: libtorrent_present runtime_present
+# 单次全工作区插桩运行测试并按 crate 断言核心模块行覆盖率不低于 80%（doctest 由独立的 make rs_test 及 CI 的 macOS/Windows/Linux ARM64 检查执行，避免重复编译整仓 target/debug）
+rs_test_cov: libtorrent_present runtime_present py_env
 	@cargo llvm-cov --version >/dev/null 2>&1 || { echo "缺少 cargo-llvm-cov，版本见 .github/workflows/check.yml"; exit 1; }
-	# 源码改动后旧的插桩产物会混进统计，先清掉
+	mkdir -p target/llvm-cov
 	cargo llvm-cov clean --workspace
-	cargo llvm-cov -p solen-app --fail-under-lines 80 --summary-only
-	cargo llvm-cov -p solen-cloud --fail-under-lines 80 --summary-only
-	cargo llvm-cov -p solen-plugin --fail-under-lines 80 --summary-only
+	@if cargo nextest --version >/dev/null 2>&1; then \
+		cargo llvm-cov nextest --workspace --no-report; \
+	else \
+		cargo llvm-cov test --workspace --no-report; \
+	fi
+	cargo llvm-cov report --json --summary-only --output-path target/llvm-cov/summary.json
+	uv run --no-sync python scripts/check_coverage.py target/llvm-cov/summary.json --min-lines 80 crates/app crates/cloud crates/plugin
+
+# 单独核验三个核心 crate（app、cloud、plugin）行覆盖各不低于 80%
+rs_cov: libtorrent_present runtime_present py_env
+	@cargo llvm-cov --version >/dev/null 2>&1 || { echo "缺少 cargo-llvm-cov，版本见 .github/workflows/check.yml"; exit 1; }
+	mkdir -p target/llvm-cov
+	cargo llvm-cov clean --workspace
+	@if cargo nextest --version >/dev/null 2>&1; then \
+		cargo llvm-cov nextest -p solen-app -p solen-cloud -p solen-plugin --no-report; \
+	else \
+		cargo llvm-cov test -p solen-app -p solen-cloud -p solen-plugin --no-report; \
+	fi
+	cargo llvm-cov report --json --summary-only --output-path target/llvm-cov/summary.json
+	uv run --no-sync python scripts/check_coverage.py target/llvm-cov/summary.json --min-lines 80 crates/app crates/cloud crates/plugin
 
 # BT 引擎（crates/torrent）静态链接的 libtorrent、OpenSSL 与 Boost 的头文件，由 third_party/libtorrent/build.sh 编译；
 # 装好的须是当前那份脚本装的（标记文件是脚本的副本）：改了脚本而本地没重新构建时在这里失败

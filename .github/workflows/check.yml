@@ -2,31 +2,113 @@ name: check
 
 on:
   push:
-    branches: [main, dev]
+    branches: [dev]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # 每日 UTC 03:00 定时巡检（运行完整模糊测试与 Linux ARM64 打包校验）
+    - cron: "0 3 * * *"
+
+# 同一 PR 或同一非 main 分支有新提交时立即取消在途旧运行
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        # 固定镜像版本，升级时显式修改
-        os: [macos-26, windows-2025, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+  # 变更路径分类（约 5 秒）：驱动纯文档秒过与 Fuzz / Linux ARM64 打包按需触发。
+  # 不使用 on.pull_request.paths-ignore，确保 main 分支保护的三个必检状态始终上报绿灯、永不悬空。
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      run_fuzz: ${{ steps.classify.outputs.run_fuzz }}
+      linux_packaging: ${{ steps.classify.outputs.linux_packaging }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: 识别变更路径范围
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          files_list="${RUNNER_TEMP}/changed-files.txt"
+          : > "$files_list"
+          truncated_flag=()
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            pr_json="${RUNNER_TEMP}/pr-files.json"
+            if gh api --paginate --slurp "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" > "$pr_json"; then
+              # 同时采集 filename 与重命名的 previous_filename，防止 git mv 源码为文档时绕过编译检查
+              jq -r '.[] | .[] | .filename, (.previous_filename // empty)' "$pr_json" > "$files_list"
+              count=$(jq '[.[] | length] | add // 0' "$pr_json")
+              if [ "$count" -ge 3000 ]; then
+                truncated_flag=(--truncated)
+              fi
+            else
+              truncated_flag=(--truncated)
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              truncated_flag=(--truncated)
+            elif compare_json=$(gh api "repos/${GH_REPO}/compare/${PUSH_BEFORE}...${PUSH_AFTER}"); then
+              printf '%s\n' "$compare_json" | jq -r '.files[]? | .filename, (.previous_filename // empty)' > "$files_list"
+              count=$(printf '%s\n' "$compare_json" | jq '.files | length')
+              if [ "$count" -ge 300 ]; then
+                truncated_flag=(--truncated)
+              fi
+            else
+              truncated_flag=(--truncated)
+            fi
+          fi
+
+          python3 scripts/ci_changes.py --event "$EVENT_NAME" "${truncated_flag[@]}" < "$files_list" | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    needs: changes
+    strategy:
+      fail-fast: false
+      matrix:
+        # 固定 GA 镜像版本，升级时显式修改并同步 main 分支保护 required_status_checks
+        os: [macos-15, windows-2025, ubuntu-24.04]
+    runs-on: ${{ needs.changes.outputs.docs_only == 'true' && 'ubuntu-24.04' || matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: 纯文档变更快速放行（非 Linux）
+        if: needs.changes.outputs.docs_only == 'true' && matrix.os != 'ubuntu-24.04'
+        shell: bash
+        run: echo "仅变更文档或截图资产，跳过编译与重型测试"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.docs_only != 'true' || matrix.os == 'ubuntu-24.04'
+
+      - name: 纯文档变更轻量校验（Linux）
+        if: needs.changes.outputs.docs_only == 'true' && matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          scripts/check_no_suppression.sh
+          version=$(python3 scripts/release.py version)
+          python3 scripts/release.py notes "$version" >/dev/null
+          echo "文档与更新日志格式校验通过（v${version}）"
+
       - name: MSVC 环境（Windows）
-        if: runner.os == 'Windows'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
         uses: ./.github/actions/msvc-env
 
       - name: libtorrent 的 MSYS2 环境（Windows）
-        if: runner.os == 'Windows'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         with:
           msystem: MSYS
@@ -37,14 +119,16 @@ jobs:
       # 桌面应用（GPUI）链接的系统库：fontconfig（构建脚本经 pkg-config 找，连带 freetype）、xkbcommon 与它的 X11 部分；
       # 内置网页（wry）要 WebKitGTK 4.1 与 GTK 3；appstream 与 desktop-file-utils 用于校验 Linux 元数据
       - name: 桌面界面的系统库（Linux）
-        if: runner.os == 'Linux'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv appstream desktop-file-utils
 
       # 仓库里 Python 脚本（第三方声明、图标、运行时）的开发工具；uv 的版本取 pyproject.toml 的
       # required-version
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        if: needs.changes.outputs.docs_only != 'true'
 
       - name: 缓存 FFmpeg 预编译包
+        if: needs.changes.outputs.docs_only != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -55,42 +139,62 @@ jobs:
           restore-keys: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: libtorrent
+        if: needs.changes.outputs.docs_only != 'true'
         uses: ./.github/actions/libtorrent
         with:
           cache-key: ${{ runner.os }}-${{ runner.arch }}
 
       - name: 随应用带的 Python 与 QuickJS-NG
+        if: needs.changes.outputs.docs_only != 'true'
         uses: ./.github/actions/runtime
         with:
           cache-key: ${{ runner.os }}-${{ runner.arch }}
 
       - name: 随应用带的内置播放器内核
+        if: needs.changes.outputs.docs_only != 'true'
         uses: ./.github/actions/player
         with:
           cache-key: ${{ runner.os }}-${{ runner.arch }}
 
+      # 仅在 dev 分支 push 或默认分支 main 每日定时巡检时回写基线缓存，PR 只读复用基线，防止每个 PR 写入数 GB 挤出 10 GB 缓存池
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'schedule' && github.ref == 'refs/heads/main') }}
+          cache-on-failure: false
+          cache-all-crates: false
 
-      # 检查项定义在 Makefile 里。依赖图、许可证、覆盖率与 Python 脚本的检查与平台无关，只在 Linux 上查；格式、clippy、
-      # 文档与测试涉及各平台专属的代码（cfg 下的），三个平台都查
-      - name: 安装 cargo-deny、cargo-llvm-cov 与 cargo-fuzz（Linux）
-        if: runner.os == 'Linux'
+      # Linux 与 macOS 通过 install-action 秒装预编译 cargo-nextest；Linux 另装 cargo-deny 与 cargo-llvm-cov，按需装 cargo-fuzz
+      - name: 安装 cargo-nextest、cargo-deny 与 cargo-llvm-cov（Linux）
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Linux'
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
-          tool: cargo-deny@0.20.2,cargo-llvm-cov@0.9.1,cargo-fuzz@0.13.2
+          tool: cargo-nextest@0.9.148,cargo-deny@0.20.2,cargo-llvm-cov@0.9.1
 
-      - name: 全部检查（Linux）
-        if: runner.os == 'Linux'
+      - name: 按需安装 cargo-fuzz（Linux）
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Linux' && needs.changes.outputs.run_fuzz == 'true'
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-fuzz@0.13.2
+
+      - name: 安装 cargo-nextest（macOS）
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'macOS'
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest@0.9.148
+
+      - name: 全部检查（Linux，单次插桩合并测试与覆盖率）
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Linux'
         run: |
           make check
           uv run --no-sync python scripts/linux_flatpak.py validate --strict-tools
 
-      - name: 模糊测试（Linux）
-        if: runner.os == 'Linux'
+      - name: 模糊测试（Linux，按路径或定时触发）
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Linux' && needs.changes.outputs.run_fuzz == 'true'
         run: make fuzz FUZZ_SECONDS=20
 
       - name: 保留模糊测试触发的输入（Linux）
-        if: runner.os == 'Linux' && failure()
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Linux' && needs.changes.outputs.run_fuzz == 'true' && failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts
@@ -98,48 +202,58 @@ jobs:
           if-no-files-found: ignore
 
       - name: 格式、clippy、文档、测试（macOS）
-        if: runner.os == 'macOS'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'macOS'
         run: make rs_fmt rs_clippy rs_doc rs_test
 
-      # Windows 在 MSVC 环境里直接运行与 Makefile 的
-      # rs_fmt、rs_clippy、rs_doc、rs_test 相同的命令。每条命令单独一步：PowerShell 里一步跑几条命令时，只有最后一条的
-      # 退出码算数
-      # 同 Makefile 里 rs_clippy、rs_doc、rs_test 经 runtime_present 依赖的 py_env：插件测试要项目的 .venv。上面
-      # 「随应用带的运行时」只在缓存没命中时才建它，不能指望
+      # Windows 在 MSVC 环境里直接运行与 Makefile 相同的检查命令。每条命令单独一步：PowerShell 里一步跑几条命令时，
+      # 只有最后一条的退出码算数。
       - name: Python 环境（Windows）
-        if: runner.os == 'Windows'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
         run: uv sync --locked
 
       - name: 格式（Windows）
-        if: runner.os == 'Windows'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
         run: cargo fmt --all --check
 
       - name: clippy（Windows）
-        if: runner.os == 'Windows'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: 文档（Windows）
-        if: runner.os == 'Windows'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
         run: cargo doc --workspace --no-deps --document-private-items
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+      # Windows 更新测试会拉起脱离父进程独立存活的后台更新脚本子进程，使用 cargo test（含 doctest）避免 nextest 句柄树泄漏误判与 4 核多进程争抢超时
       - name: 测试（Windows）
-        if: runner.os == 'Windows'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Windows'
         run: cargo test --workspace
 
-      - name: 清理测试临时目录（避免 rust-cache 归档 target/tmp）
-        if: always()
+      # 清理临时目录、rustdoc 产物、覆盖率报告与工作区插桩二进制（保留第三方依赖 rlib），显著压缩 rust-cache 体积
+      - name: 清理缓存无关产物
+        if: always() && needs.changes.outputs.docs_only != 'true'
         shell: bash
-        run: rm -rf target/tmp
+        run: |
+          rm -rf target/tmp target/doc target/llvm-cov fuzz/target
+          if [ "${RUNNER_OS}" = "Linux" ] && command -v cargo-llvm-cov >/dev/null 2>&1; then
+            cargo llvm-cov clean --workspace || true
+          fi
 
   linux-arm64:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: 桌面界面的系统库（Linux ARM64）
+        if: needs.changes.outputs.linux_packaging != 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv
+
       - name: 桌面界面的系统库与打包工具（Linux ARM64）
+        if: needs.changes.outputs.linux_packaging == 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev mpv rpm flatpak appstream desktop-file-utils librsvg2-common
 
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
@@ -167,11 +281,26 @@ jobs:
           cache-key: ${{ runner.os }}-${{ runner.arch }}
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'schedule' && github.ref == 'refs/heads/main') }}
+          cache-on-failure: false
+          cache-all-crates: false
 
-      - name: 编译与测试（Linux ARM64）
-        run: make rs_clippy rs_test
+      - name: 安装 cargo-nextest（Linux ARM64，打包验证路径）
+        if: needs.changes.outputs.linux_packaging == 'true'
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest@0.9.148
 
-      - name: 打包并验证 .rpm / Flatpak 与 Fedora 容器安装（Linux ARM64）
+      - name: 跨平台编译与 clippy 校验（Linux ARM64）
+        run: make rs_clippy
+
+      - name: 测试（Linux ARM64，按路径触发）
+        if: needs.changes.outputs.linux_packaging == 'true'
+        run: make rs_test
+
+      - name: 打包并验证 .rpm / Flatpak 与 Fedora 容器安装（Linux ARM64，按路径触发）
+        if: needs.changes.outputs.linux_packaging == 'true'
         run: |
           cargo build --release --locked -p solen
           uv run --no-sync python scripts/linux_rpm.py --arch aarch64 --skip-build
@@ -187,7 +316,8 @@ jobs:
             ! ldd /usr/bin/solen | grep -F 'not found'
           "
 
-      - name: 清理测试临时目录
+      # 移除 target/release 避免把发布产物写入 check 缓存（发版 release 缓存由 desktop.yml 独立维护）
+      - name: 清理测试与发布临时产物
         if: always()
         shell: bash
-        run: rm -rf target/tmp
+        run: rm -rf target/tmp target/doc target/release

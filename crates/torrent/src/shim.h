@@ -121,6 +121,11 @@ private:
 	// 调了 flush、还没报来写完的次数，按编号：写完的事件按它转出，其余的（种子下完时 libtorrent 自己发的）不转。下完时
 	// 自发的那条若在请求之后才到，会被当作请求的结果：它写盘时已下的就是全部要下的，与请求的保证相同
 	mutable std::map<std::string, int> m_flush_requests;
+	// 种子进入 seeding 后（piece_picker 已销毁、get_download_queue 为空）是否已收到本轮完成后的 cache_flushed_alert
+	// 确认 pread_disk_io 写缓存全部落盘，以及是否处于等待本轮落盘确认 / 已由 have_piece 幂等触发过 flush_cache 的状态
+	mutable std::set<std::string> m_seed_flushed;
+	mutable std::set<std::string> m_seed_flush_triggered;
+	mutable std::set<std::string> m_seed_awaiting_flush;
 	// add_trackers 给各种子补的 tracker，按编号：写续传数据时去掉，不随种子存下；再加入同一个种子时清空
 	mutable std::map<std::string, std::set<std::string>> m_added_trackers;
 	// 守着上面几张表；加入时整个过程持有，取事件时查编号不会早于登记
