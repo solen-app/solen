@@ -25,6 +25,10 @@ const CONNECT_RETRY: Duration = Duration::from_millis(35);
 const MAX_STDERR_TAIL: usize = 2048;
 /// 子进程早退后等待 stderr 排空线程收敛的最长时间。
 const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(150);
+/// IPC 建连后意外断连时等待子进程回收退出状态的最长时间。
+const POST_IPC_EXIT_WAIT: Duration = Duration::from_millis(250);
+/// IPC 建连后短时轮询子进程退出状态的间隔。
+const POST_IPC_EXIT_POLL: Duration = Duration::from_millis(15);
 /// 界面展示的 stderr 尾部最大字符数。
 const MAX_DIAG_CHARS: usize = 360;
 /// 界面展示的 stderr 尾部最多行数。
@@ -154,15 +158,17 @@ fn random_hex_16() -> Result<String, String> {
     Ok(out)
 }
 
-/// 内置播放器在建立 IPC 之前启动失败的诊断信息。
+/// 内置播放器启动失败或播放期间异常退出的诊断信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupFailure {
     /// 非正常退出时的退出码（被信号终止或超时时为 `None`）
     pub exit_code: Option<i32>,
-    /// Unix 下被系统信号终止时的信号编号（如 `SIGKILL = 9`、`SIGABRT = 6`）
+    /// Unix 下被系统信号终止时的信号编号（如 `SIGKILL = 9`、`SIGABRT = 6`、`SIGSEGV = 11`）
     pub signal: Option<i32>,
     /// 等待建立 IPC 超时仍未就绪
     pub timed_out: bool,
+    /// `true` 表示 IPC 已建连后（如加载媒体或初始化视频输出时）子进程异常崩溃/非零退出
+    pub after_connect: bool,
     /// 清洗并截断后的尾部 `stderr` 诊断摘要（无输出时为空字符串）
     pub stderr_tail: String,
 }
@@ -294,7 +300,7 @@ pub enum MpvEvent {
     Eof(bool),
     /// IPC 建立后正常关闭，或上层主动取消本次会话
     Closed,
-    /// IPC 建立前子进程崩溃、早退或超时未监听
+    /// 子进程启动失败（IPC 建立前早退/超时）或建连后异常崩溃/非零退出
     StartupFailed(StartupFailure),
 }
 
@@ -319,19 +325,44 @@ pub fn encode_observe(id: u64, property: &str) -> RawCommand {
     encode_command(json!(["observe_property", id, property]))
 }
 
-/// 异步连接 `mpv` IPC 端点，建立全双工读写循环；连接阶段实时感知子进程早退与上层停止信号，
-/// 区分「IPC 建立前启动失败」与「已建立后的正常关闭」。`connected` 在握手成功后置 `true`。
-pub async fn run_ipc_session(
-    endpoint: String,
-    initial_commands: Vec<RawCommand>,
-    child: Arc<Mutex<Child>>,
-    stderr: StderrTail,
-    connected: Arc<AtomicBool>,
-    mut cmd_rx: mpsc::UnboundedReceiver<RawCommand>,
-    event_tx: mpsc::UnboundedSender<MpvEvent>,
-) {
+/// 单个内置播放器 IPC 会话所需的全部句柄与状态。
+pub struct IpcSession {
+    pub endpoint: String,
+    pub initial_commands: Vec<RawCommand>,
+    pub child: Arc<Mutex<Child>>,
+    pub cached_exit: Arc<Mutex<Option<ExitStatus>>>,
+    pub stderr: Arc<StderrTail>,
+    pub connected: Arc<AtomicBool>,
+    pub host_stopping: Arc<AtomicBool>,
+    pub cmd_rx: mpsc::UnboundedReceiver<RawCommand>,
+    pub event_tx: mpsc::UnboundedSender<MpvEvent>,
+}
+
+/// 异步连接 `mpv` IPC 端点，建立全双工读写循环；连接前后均实时感知子进程异常退出与上层主动停止信号，
+/// 区分「宿主主动关闭 / 正常退出」与「启动失败或建连后崩溃 / 非零退出」。`connected` 在握手成功后置 `true`。
+pub async fn run_ipc_session(session: IpcSession) {
+    let IpcSession {
+        endpoint,
+        initial_commands,
+        child,
+        cached_exit,
+        stderr,
+        connected,
+        host_stopping,
+        mut cmd_rx,
+        event_tx,
+    } = session;
     let mut queued = Vec::new();
-    let stream = match connect_with_retry(&endpoint, &child, &mut cmd_rx, &mut queued).await {
+    let stream = match connect_with_retry(
+        &endpoint,
+        &child,
+        &cached_exit,
+        &host_stopping,
+        &mut cmd_rx,
+        &mut queued,
+    )
+    .await
+    {
         Ok(stream) => stream,
         Err(ConnectError::Cancelled) => {
             let _ = event_tx.send(MpvEvent::Closed);
@@ -341,17 +372,19 @@ pub async fn run_ipc_session(
             let _ = event_tx.send(MpvEvent::StartupFailed(startup_failure_from_status(
                 status,
                 stderr.snapshot_clean(STDERR_DRAIN_WAIT),
+                false,
             )));
             return;
         }
         Err(ConnectError::TimedOut) => {
-            let failure = if let Some(status) = try_child_exit_status(&child) {
-                startup_failure_from_status(status, stderr.snapshot_clean(STDERR_DRAIN_WAIT))
+            let failure = if let Some(status) = poll_child_exit(&child, &cached_exit) {
+                startup_failure_from_status(status, stderr.snapshot_clean(STDERR_DRAIN_WAIT), false)
             } else {
                 StartupFailure {
                     exit_code: None,
                     signal: None,
                     timed_out: true,
+                    after_connect: false,
                     stderr_tail: stderr.snapshot_clean(Duration::from_millis(20)),
                 }
             };
@@ -362,18 +395,80 @@ pub async fn run_ipc_session(
     connected.store(true, Ordering::Release);
     let mut commands = initial_commands;
     commands.extend(queued);
-    pump_stream(stream, commands, &mut cmd_rx, &event_tx).await;
+    let host_requested_stop = pump_stream(stream, commands, &mut cmd_rx, &event_tx).await;
+    if !host_requested_stop
+        && !host_stopping.load(Ordering::Acquire)
+        && let Some(status) = wait_post_ipc_exit(&child, &cached_exit, &host_stopping).await
+        && is_abnormal_exit(status)
+    {
+        let _ = event_tx.send(MpvEvent::StartupFailed(startup_failure_from_status(
+            status,
+            stderr.snapshot_clean(STDERR_DRAIN_WAIT),
+            true,
+        )));
+        return;
+    }
     let _ = event_tx.send(MpvEvent::Closed);
 }
 
-fn try_child_exit_status(child: &Arc<Mutex<Child>>) -> Option<ExitStatus> {
-    child
+/// 原子检查并缓存子进程退出状态，避免 `reap_exited` 与 IPC 线程并发 `try_wait` 丢失 `ExitStatus`。
+pub fn poll_child_exit(
+    child: &Arc<Mutex<Child>>,
+    cached: &Arc<Mutex<Option<ExitStatus>>>,
+) -> Option<ExitStatus> {
+    if let Ok(guard) = cached.lock()
+        && let Some(status) = *guard
+    {
+        return Some(status);
+    }
+    let status = child
         .lock()
         .ok()
-        .and_then(|mut c| c.try_wait().ok().flatten())
+        .and_then(|mut c| c.try_wait().ok().flatten())?;
+    if let Ok(mut guard) = cached.lock() {
+        *guard = Some(status);
+    }
+    Some(status)
 }
 
-fn startup_failure_from_status(status: ExitStatus, stderr_tail: String) -> StartupFailure {
+/// 判断子进程退出状态是否为异常退出（被信号终止或非零退出码）。
+pub fn is_abnormal_exit(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if status.signal().is_some() {
+            return true;
+        }
+    }
+    status.code() != Some(0)
+}
+
+async fn wait_post_ipc_exit(
+    child: &Arc<Mutex<Child>>,
+    cached: &Arc<Mutex<Option<ExitStatus>>>,
+    host_stopping: &Arc<AtomicBool>,
+) -> Option<ExitStatus> {
+    let deadline = tokio::time::Instant::now() + POST_IPC_EXIT_WAIT;
+    loop {
+        if host_stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(status) = poll_child_exit(child, cached) {
+            return Some(status);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        tokio::time::sleep(POST_IPC_EXIT_POLL.min(deadline - now)).await;
+    }
+}
+
+pub fn startup_failure_from_status(
+    status: ExitStatus,
+    stderr_tail: String,
+    after_connect: bool,
+) -> StartupFailure {
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt as _;
@@ -385,6 +480,7 @@ fn startup_failure_from_status(status: ExitStatus, stderr_tail: String) -> Start
         exit_code: status.code(),
         signal,
         timed_out: false,
+        after_connect,
         stderr_tail,
     }
 }
@@ -416,12 +512,17 @@ async fn wait_retry_or_cancel(
 async fn connect_with_retry(
     endpoint: &str,
     child: &Arc<Mutex<Child>>,
+    cached_exit: &Arc<Mutex<Option<ExitStatus>>>,
+    host_stopping: &Arc<AtomicBool>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
     queued: &mut Vec<RawCommand>,
 ) -> Result<tokio::net::UnixStream, ConnectError> {
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
-        if let Some(status) = try_child_exit_status(child) {
+        if host_stopping.load(Ordering::Acquire) {
+            return Err(ConnectError::Cancelled);
+        }
+        if let Some(status) = poll_child_exit(child, cached_exit) {
             return Err(ConnectError::Exited(status));
         }
         match tokio::net::UnixStream::connect(endpoint).await {
@@ -442,13 +543,18 @@ async fn connect_with_retry(
 async fn connect_with_retry(
     endpoint: &str,
     child: &Arc<Mutex<Child>>,
+    cached_exit: &Arc<Mutex<Option<ExitStatus>>>,
+    host_stopping: &Arc<AtomicBool>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
     queued: &mut Vec<RawCommand>,
 ) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, ConnectError> {
     use tokio::net::windows::named_pipe::ClientOptions;
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
-        if let Some(status) = try_child_exit_status(child) {
+        if host_stopping.load(Ordering::Acquire) {
+            return Err(ConnectError::Cancelled);
+        }
+        if let Some(status) = poll_child_exit(child, cached_exit) {
             return Err(ConnectError::Exited(status));
         }
         match ClientOptions::new().open(endpoint) {
@@ -465,22 +571,28 @@ async fn connect_with_retry(
     }
 }
 
+/// 返回 `true` 表示本次循环因宿主主动请求退出（收到 `quit`、命令通道关闭或事件端断开）而结束。
 async fn pump_stream<S>(
     stream: S,
     initial_commands: Vec<RawCommand>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
     event_tx: &mpsc::UnboundedSender<MpvEvent>,
-) where
+) -> bool
+where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut host_requested_stop = false;
     for cmd in initial_commands {
+        if cmd.contains(r#"["quit"]"#) {
+            host_requested_stop = true;
+        }
         if write_half.write_all(cmd.as_bytes()).await.is_err() {
-            return;
+            return host_requested_stop;
         }
     }
     if write_half.flush().await.is_err() {
-        return;
+        return host_requested_stop;
     }
 
     let mut reader = BufReader::new(read_half);
@@ -495,6 +607,7 @@ async fn pump_stream<S>(
                         if let Some(ev) = parse_ipc_line(&line)
                             && event_tx.send(ev).is_err()
                         {
+                            host_requested_stop = true;
                             break;
                         }
                     }
@@ -503,17 +616,24 @@ async fn pump_stream<S>(
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
                     Some(cmd) => {
+                        if cmd.contains(r#"["quit"]"#) {
+                            host_requested_stop = true;
+                        }
                         if write_half.write_all(cmd.as_bytes()).await.is_err()
                             || write_half.flush().await.is_err()
                         {
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        host_requested_stop = true;
+                        break;
+                    }
                 }
             }
         }
     }
+    host_requested_stop
 }
 
 /// 解析 `mpv` IPC 返回的单行 JSON 事件。
@@ -618,27 +738,32 @@ mod tests {
             .spawn()
             .unwrap();
 
-        let stderr = StderrTail::spawn(child.stderr.take());
+        let stderr = Arc::new(StderrTail::spawn(child.stderr.take()));
         let child_arc = Arc::new(Mutex::new(child));
+        let cached_exit = Arc::new(Mutex::new(None));
+        let host_stopping = Arc::new(AtomicBool::new(false));
         let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
 
         let connected = Arc::new(AtomicBool::new(false));
-        rt.block_on(run_ipc_session(
+        rt.block_on(run_ipc_session(IpcSession {
             endpoint,
-            Vec::new(),
-            child_arc,
+            initial_commands: Vec::new(),
+            child: child_arc,
+            cached_exit,
             stderr,
-            connected.clone(),
+            connected: connected.clone(),
+            host_stopping,
             cmd_rx,
             event_tx,
-        ));
+        }));
         assert!(!connected.load(Ordering::Acquire));
         let ev = event_rx.try_recv().unwrap();
         match ev {
             MpvEvent::StartupFailed(failure) => {
                 assert_eq!(failure.exit_code, Some(42));
                 assert!(!failure.timed_out);
+                assert!(!failure.after_connect);
                 assert!(
                     failure.stderr_tail.contains("dyld: library missing"),
                     "{}",
@@ -647,5 +772,157 @@ mod tests {
             }
             other => panic!("expected StartupFailed, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_connect_nonzero_exit_reports_failure_while_clean_or_host_stop_closes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. IPC 建连后子进程异常非零退出：必须发出带 after_connect=true 与 stderr 摘要的 StartupFailed
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("crash.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let accept_task = tokio::spawn(async move {
+                let (_conn, _) = listener.accept().await.unwrap();
+                // 立即关闭模拟 mpv 崩溃后断开 IPC
+            });
+
+            let mut child = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "echo 'vkCreateDevice failed: GPU crashed' >&2; exit 139",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stderr = Arc::new(StderrTail::spawn(child.stderr.take()));
+            let child_arc = Arc::new(Mutex::new(child));
+            let cached_exit = Arc::new(Mutex::new(None));
+            let connected = Arc::new(AtomicBool::new(false));
+            let host_stopping = Arc::new(AtomicBool::new(false));
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+            run_ipc_session(IpcSession {
+                endpoint: sock.to_string_lossy().into_owned(),
+                initial_commands: Vec::new(),
+                child: child_arc,
+                cached_exit,
+                stderr,
+                connected: connected.clone(),
+                host_stopping,
+                cmd_rx,
+                event_tx,
+            })
+            .await;
+            accept_task.await.unwrap();
+
+            assert!(connected.load(Ordering::Acquire));
+            match event_rx.try_recv().unwrap() {
+                MpvEvent::StartupFailed(failure) => {
+                    assert!(failure.after_connect);
+                    assert_eq!(failure.exit_code, Some(139));
+                    assert!(
+                        failure.stderr_tail.contains("GPU crashed"),
+                        "{}",
+                        failure.stderr_tail
+                    );
+                }
+                other => panic!("expected post-connect StartupFailed, got {other:?}"),
+            }
+        });
+
+        // 2. IPC 建连后子进程以退出码 0 正常关闭：发出 Closed 而非错误
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("clean.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let accept_task = tokio::spawn(async move {
+                let (_conn, _) = listener.accept().await.unwrap();
+            });
+
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stderr = Arc::new(StderrTail::spawn(child.stderr.take()));
+            let child_arc = Arc::new(Mutex::new(child));
+            let cached_exit = Arc::new(Mutex::new(None));
+            let connected = Arc::new(AtomicBool::new(false));
+            let host_stopping = Arc::new(AtomicBool::new(false));
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+            run_ipc_session(IpcSession {
+                endpoint: sock.to_string_lossy().into_owned(),
+                initial_commands: Vec::new(),
+                child: child_arc,
+                cached_exit,
+                stderr,
+                connected: connected.clone(),
+                host_stopping,
+                cmd_rx,
+                event_tx,
+            })
+            .await;
+            accept_task.await.unwrap();
+
+            assert!(connected.load(Ordering::Acquire));
+            assert_eq!(event_rx.try_recv().unwrap(), MpvEvent::Closed);
+        });
+
+        // 3. 宿主主动标记停止（如切换任务/关闭播放窗）：即便子进程非零退出也不误报崩溃
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("stop.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let accept_task = tokio::spawn(async move {
+                let (_conn, _) = listener.accept().await.unwrap();
+            });
+
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 137"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stderr = Arc::new(StderrTail::spawn(child.stderr.take()));
+            let child_arc = Arc::new(Mutex::new(child));
+            let cached_exit = Arc::new(Mutex::new(None));
+            let connected = Arc::new(AtomicBool::new(false));
+            let host_stopping = Arc::new(AtomicBool::new(false));
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+            // 宿主主动下发 quit 指令
+            cmd_tx.send(encode_command(json!(["quit"]))).unwrap();
+            run_ipc_session(IpcSession {
+                endpoint: sock.to_string_lossy().into_owned(),
+                initial_commands: Vec::new(),
+                child: child_arc,
+                cached_exit,
+                stderr,
+                connected: connected.clone(),
+                host_stopping,
+                cmd_rx,
+                event_tx,
+            })
+            .await;
+            accept_task.await.unwrap();
+
+            assert!(connected.load(Ordering::Acquire));
+            assert_eq!(event_rx.try_recv().unwrap(), MpvEvent::Closed);
+        });
     }
 }
