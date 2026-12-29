@@ -555,6 +555,26 @@ fn ensure_open(
         return false;
     };
     let pages = cx.global::<MainWindow>().pages.clone();
+    // 先于 `find(cx)` 检查 `opening`：建窗闭包同步写入 `MainWindow.open` 后至 `finish_open` 清理 `opening`
+    // 之前，后续请求须按 FIFO 排入同一等待队列并合流 `activate`，避免抢跑覆盖先到请求或早于启动回调执行。
+    if let Some(opening) = cx.global_mut::<MainWindow>().opening.as_mut() {
+        opening.activate |= activate;
+        let waiter: OpenWaiter = match link {
+            Some(link) => Box::new(move |opened, cx| {
+                if let Ok((handle, shell)) = &opened {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            shell.handed_over(Handoff::Link(link), window, cx)
+                        });
+                    });
+                }
+                on_ready(opened, cx);
+            }),
+            None => Box::new(on_ready),
+        };
+        opening.waiters.push(waiter);
+        return true;
+    }
     if let Some((handle, shell)) = find(cx) {
         if activate {
             cx.activate(true);
@@ -573,24 +593,6 @@ fn ensure_open(
         } else {
             on_ready(Ok((handle, shell)), cx);
         }
-        return true;
-    }
-    if let Some(opening) = cx.global_mut::<MainWindow>().opening.as_mut() {
-        opening.activate |= activate;
-        let waiter: OpenWaiter = match link {
-            Some(link) => Box::new(move |opened, cx| {
-                if let Ok((handle, shell)) = &opened {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        shell.update(cx, |shell, cx| {
-                            shell.handed_over(Handoff::Link(link), window, cx)
-                        });
-                    });
-                }
-                on_ready(opened, cx);
-            }),
-            None => Box::new(on_ready),
-        };
-        opening.waiters.push(waiter);
         return true;
     }
     let updates_for_build = updates.clone();
