@@ -203,31 +203,74 @@
     });
   }
 
-  const HTTP_INIT_KEYS = [
+  const HTTP_INIT_KEYS = new Set([
     "headers",
     "body",
     "bodyBase64",
     "timeoutMs",
     "followRedirects",
     "responseType",
-  ];
+  ]);
+
+  function isPlainObject(value) {
+    return (
+      Boolean(value) &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      !(value instanceof ArrayBuffer) &&
+      !ArrayBuffer.isView(value)
+    );
+  }
 
   function isHttpRequestInit(value) {
+    if (!isPlainObject(value)) {
+      return false;
+    }
+    const keys = Object.keys(value);
+    if (keys.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < keys.length; i++) {
+      if (!HTTP_INIT_KEYS.has(keys[i])) {
+        return false;
+      }
+    }
     if (
-      !value ||
-      typeof value !== "object" ||
-      Array.isArray(value) ||
-      value instanceof ArrayBuffer ||
-      ArrayBuffer.isView(value)
+      Object.prototype.hasOwnProperty.call(value, "headers") &&
+      value.headers !== undefined &&
+      !isPlainObject(value.headers)
     ) {
       return false;
     }
-    for (let i = 0; i < HTTP_INIT_KEYS.length; i++) {
-      if (Object.prototype.hasOwnProperty.call(value, HTTP_INIT_KEYS[i])) {
-        return true;
-      }
+    if (
+      Object.prototype.hasOwnProperty.call(value, "bodyBase64") &&
+      value.bodyBase64 !== undefined &&
+      typeof value.bodyBase64 !== "string"
+    ) {
+      return false;
     }
-    return false;
+    if (
+      Object.prototype.hasOwnProperty.call(value, "timeoutMs") &&
+      value.timeoutMs !== undefined &&
+      typeof value.timeoutMs !== "number"
+    ) {
+      return false;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(value, "followRedirects") &&
+      value.followRedirects !== undefined &&
+      typeof value.followRedirects !== "boolean"
+    ) {
+      return false;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(value, "responseType") &&
+      value.responseType !== undefined &&
+      typeof value.responseType !== "string"
+    ) {
+      return false;
+    }
+    return true;
   }
 
   function makeHostApi(boundReqId) {
@@ -352,9 +395,27 @@
   let customDispatch = null;
   let pluginMeta = null;
   let helloHandler = null;
+  let solenServing = false;
   let readerStarted = false;
   let readerClosed = false;
+  let eofExitTimer = null;
+  const queuedInboundLines = [];
+  const MAX_QUEUED_INBOUND_LINES = 64;
   const activeContexts = new Map();
+
+  function rejectPendingHostCalls(message) {
+    for (const waiter of pendingHostCalls.values()) {
+      waiter.reject(new HostError("cancelled", message));
+    }
+    pendingHostCalls.clear();
+  }
+
+  function flushQueuedInboundLines() {
+    while (!readerClosed && queuedInboundLines.length > 0) {
+      const nextLine = queuedInboundLines.shift();
+      processRawLine(nextLine);
+    }
+  }
 
   // 指数扩容接收缓冲，避免大响应下每 16 KiB 整块拷贝导致 O(N^2) 内存放大
   let pendingBuf = new Uint8Array(16384);
@@ -437,7 +498,17 @@
       return;
     }
 
-    // 4. 标准 Solen 协议请求帧
+    // 4. 若插件在启动消息循环前提前调用了 `host.*`，先暂存非 `host_id` 入站协议帧，待注册监听后重放
+    if (!solenServing) {
+      if (queuedInboundLines.length < MAX_QUEUED_INBOUND_LINES) {
+        queuedInboundLines.push(lineStr);
+      } else {
+        writeStderr("solen inbound queue overflow before listener registration\n");
+      }
+      return;
+    }
+
+    // 5. 标准 Solen 协议请求帧
     handleProtocolRequest(msg);
   }
 
@@ -643,19 +714,23 @@
           processRawLine(lastLine);
         }
         // 清理未决 host 调用
-        for (const waiter of pendingHostCalls.values()) {
-          waiter.reject(new HostError("cancelled", "host pipe closed"));
-        }
-        pendingHostCalls.clear();
+        rejectPendingHostCalls("host pipe closed");
         if (ioLineListener) {
           const listener = ioLineListener;
           ioLineListener = null;
+          if (eofExitTimer !== null) {
+            _clearTimeout(eofExitTimer);
+          }
+          // 留出 250ms 给异步 onShutdown 清理；若回调正常调用 close() 会立即取消该兜底定时器
+          eofExitTimer = _setTimeout(() => {
+            eofExitTimer = null;
+            _exit(0);
+          }, 250);
           try {
             listener(null);
           } catch (err) {
             writeStderr("solen __solen_io EOF listener error: " + String(err) + "\n");
           }
-          _setTimeout(() => _exit(0), 0);
         } else {
           _exit(0);
         }
@@ -664,6 +739,10 @@
       appendPending(readChunkView, n);
       let start = 0;
       for (let i = 0; i < pendingLen; i++) {
+        if (readerClosed) {
+          pendingLen = 0;
+          return;
+        }
         if (pendingBuf[i] === 0x0a) {
           let end = i;
           if (end > start && pendingBuf[end - 1] === 0x0d) {
@@ -672,6 +751,10 @@
           const line = decodeUtf8(pendingBuf.subarray(start, end));
           start = i + 1;
           processRawLine(line);
+          if (readerClosed) {
+            pendingLen = 0;
+            return;
+          }
         }
       }
       if (start > 0) {
@@ -691,7 +774,18 @@
       }
       ioLineListener = handler;
       readerClosed = false;
+      if (eofExitTimer !== null) {
+        _clearTimeout(eofExitTimer);
+        eofExitTimer = null;
+      }
       ensureReaderStarted();
+      flushQueuedInboundLines();
+    },
+    hostForRequest(reqId) {
+      if (typeof reqId === "number" && Number.isFinite(reqId)) {
+        return makeHostApi(Math.trunc(reqId));
+      }
+      return rootHost;
     },
     writeLine(line) {
       _out.puts(String(line) + "\n");
@@ -701,12 +795,23 @@
       writeStderr(text);
     },
     exit(code) {
+      if (eofExitTimer !== null) {
+        _clearTimeout(eofExitTimer);
+        eofExitTimer = null;
+      }
       _exit(typeof code === "number" && Number.isFinite(code) ? Math.trunc(code) : 0);
     },
     close() {
       _setReadHandler(_inFd, null);
       readerStarted = false;
       readerClosed = true;
+      ioLineListener = null;
+      queuedInboundLines.length = 0;
+      if (eofExitTimer !== null) {
+        _clearTimeout(eofExitTimer);
+        eofExitTimer = null;
+      }
+      rejectPendingHostCalls("host io closed");
     },
   });
 
@@ -729,17 +834,23 @@
       if (typeof fn === "function") {
         customDispatch = fn;
       }
+      solenServing = true;
       ensureReaderStarted();
+      flushQueuedInboundLines();
     },
     run() {
+      solenServing = true;
       ensureReaderStarted();
+      flushQueuedInboundLines();
     },
     send(frame) {
       sendFrame(frame);
     },
     onMessage(fn) {
       customMessageListener = fn;
+      solenServing = true;
       ensureReaderStarted();
+      flushQueuedInboundLines();
     },
   });
 })();

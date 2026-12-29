@@ -17,6 +17,7 @@ use solen_plugin::{
     RunnerConfig, RuntimeKind, SlotGateRegistry,
 };
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -624,6 +625,8 @@ fn quickjs_rejects_builtin_module_imports_and_private_network_manifest() {
 #[tokio::test]
 async fn quickjs_solen_io_bridge_sdk_compat_post_kv_cancel_and_shutdown() {
     let qjs = bundled_qjs_path();
+    let slow_entered = Arc::new(Notify::new());
+    let slow_entered_bg = slow_entered.clone();
 
     let app = Router::new()
         .route(
@@ -657,9 +660,13 @@ async fn quickjs_solen_io_bridge_sdk_compat_post_kv_cancel_and_shutdown() {
         )
         .route(
             "/slow",
-            get(|| async {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                (StatusCode::OK, "done")
+            get(move || {
+                let notify = slow_entered_bg.clone();
+                async move {
+                    notify.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    (StatusCode::OK, "done")
+                }
             }),
         );
 
@@ -789,6 +796,32 @@ async function handleResolve(reqId, req, state) {{
       throw new Error("post(url, body, opts) failed: " + JSON.stringify(rThreeArg));
     }}
 
+    // 6. 含 `body`/`headers` 等同名业务字段的 2 参数普通 JSON payload 不得被误判为 init
+    const rPayloadWithBody = await globalThis.host.http.post(BASE + "/post-raw", {{
+      title: "bug",
+      body: "details",
+    }});
+    const payloadWithBodyParsed = JSON.parse(rPayloadWithBody.text || "{{}}");
+    if (
+      rPayloadWithBody.status !== 200 ||
+      payloadWithBodyParsed.echo !== '{{"title":"bug","body":"details"}}'
+    ) {{
+      throw new Error("post(url, jsonWithBodyKey) failed: " + JSON.stringify(rPayloadWithBody));
+    }}
+
+    const rPayloadWithHeadersArr = await globalThis.host.http.post(BASE + "/post-raw", {{
+      headers: ["col1", "col2"],
+    }});
+    const payloadWithHeadersArrParsed = JSON.parse(rPayloadWithHeadersArr.text || "{{}}");
+    if (
+      rPayloadWithHeadersArr.status !== 200 ||
+      payloadWithHeadersArrParsed.echo !== '{{"headers":["col1","col2"]}}'
+    ) {{
+      throw new Error(
+        "post(url, jsonWithHeadersArray) failed: " + JSON.stringify(rPayloadWithHeadersArr)
+      );
+    }}
+
     return {{
       download: [{{ title: "post-compat-ok", url: BASE + "/post-json" }}],
     }};
@@ -813,7 +846,7 @@ async function handleResolve(reqId, req, state) {{
     }};
   }}
 
-  if (u.includes("/slow-cancel")) {{
+  if (u.includes("/slow-cancel-sync")) {{
     // 同步阶段发起首个 host.http.get，验证 __solen_io 同步绑定 currentReqId 使宿主联动取消生效
     await globalThis.host.http.get(BASE + "/slow");
     if (state.aborted) {{
@@ -823,6 +856,21 @@ async function handleResolve(reqId, req, state) {{
     }}
     return {{
       download: [{{ title: "slow-done", url: BASE + "/post-json" }}],
+    }};
+  }}
+
+  if (u.includes("/slow-cancel-after-await")) {{
+    // 通过 __solen_io.hostForRequest(reqId) 绑定请求，验证跨多次 await 仍保持请求级取消联动
+    const reqHost = io.hostForRequest(reqId);
+    await reqHost.kv.set("sdk:before_slow", true);
+    await reqHost.http.get(BASE + "/slow");
+    if (state.aborted) {{
+      const err = new Error("request cancelled");
+      err.kind = "cancelled";
+      throw err;
+    }}
+    return {{
+      download: [{{ title: "slow-after-await-done", url: BASE + "/post-json" }}],
     }};
   }}
 
@@ -955,27 +1003,33 @@ io.onLine((line) => {{
         }
     }
 
-    // 验证 cancel 联动中止在途 host.http
-    let req_cancel = CancellationToken::new();
-    let req_cancel_bg = req_cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        req_cancel_bg.cancel();
-    });
-    let slow_url = Url::parse("https://sdk-bridge.example.test/slow-cancel").unwrap();
-    let started = std::time::Instant::now();
-    let err = runner
-        .resolve_url(&slow_url, None, None, &req_cancel)
-        .await
-        .expect_err("取消挂起的 host.http 请求应返回 Cancelled");
-    assert!(
-        matches!(err, PluginError::Cancelled),
-        "预期 Cancelled，实际 {err:?}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "取消不应等待 30 秒慢请求"
-    );
+    // 验证同步阶段及跨 await（经 hostForRequest）的 cancel 联动中止在途 host.http
+    for slow_path in [
+        "https://sdk-bridge.example.test/slow-cancel-sync",
+        "https://sdk-bridge.example.test/slow-cancel-after-await",
+    ] {
+        let req_cancel = CancellationToken::new();
+        let req_cancel_bg = req_cancel.clone();
+        let wait_entered = slow_entered.clone();
+        tokio::spawn(async move {
+            wait_entered.notified().await;
+            req_cancel_bg.cancel();
+        });
+        let slow_url = Url::parse(slow_path).unwrap();
+        let started = std::time::Instant::now();
+        let err = runner
+            .resolve_url(&slow_url, None, None, &req_cancel)
+            .await
+            .expect_err("取消挂起的 host.http 请求应返回 Cancelled");
+        assert!(
+            matches!(err, PluginError::Cancelled),
+            "{slow_path} 预期 Cancelled，实际 {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{slow_path} 取消不应等待 30 秒慢请求"
+        );
+    }
 
     runner.stop_workers().await;
     server.abort();
