@@ -313,7 +313,7 @@ impl Gpu {
         });
         self.device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(FRAME_TIMEOUT),
             })
             .map_err(|error| Error::Gpu(error.to_string()))?;
@@ -355,6 +355,7 @@ impl Gpu {
             format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene readback"),

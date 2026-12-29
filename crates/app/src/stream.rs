@@ -1074,10 +1074,7 @@ fn verify_content_range(
         return false;
     }
     let total_str = total_part.trim();
-    if total_str != "*" && total_str.parse::<u64>().ok() != Some(expected_total) {
-        return false;
-    }
-    true
+    total_str == "*" || total_str.parse::<u64>().ok() == Some(expected_total)
 }
 
 struct RemoteRangeRequest<'a> {

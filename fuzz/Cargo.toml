@@ -56,3 +56,6 @@ path = "targets/torrent.rs"
 required-features = ["targets"]
 test = false
 doc = false
+
+[lints]
+workspace = true

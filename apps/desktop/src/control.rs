@@ -146,8 +146,7 @@ impl Control {
             let navigating = cx.spawn(async move |this, cx| {
                 while let Some((action, reply)) = nav_rx.recv().await {
                     let alive = this.update(cx, |_, cx| {
-                        let outcome = crate::main_window::handle_navigate_control(action, cx);
-                        let _gone = reply.send(outcome);
+                        crate::main_window::handle_navigate_control(action, reply, cx);
                     });
                     if alive.is_err() {
                         break;

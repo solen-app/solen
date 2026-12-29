@@ -20,7 +20,7 @@ members = [
 [workspace.package]
 version = "0.8.2"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.101"
 license = "MIT"
 repository = "https://github.com/solen-app/solen"
 
@@ -43,8 +43,8 @@ getrandom = "0.4.3"
 # 控制协议自己接受连接：axum::serve 不限连接数，也不限读请求头用多久
 hyper = { version = "1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["service", "tokio"] }
-# 桌面界面：gpui-kit 精确锁定它所用的 GPUI 快照（gpui-pre），升级时两者一起改
-gpui-kit = "=0.9.1"
+# 桌面界面：gpui-kit 精确锁定 1.2.0 稳定线，关闭默认 gpui-pre 以纯启用 gpui-fast 跨帧布局缓存后端；升级时连同第三方许可证声明一起核对
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 # Linux 上嵌网页用的 GTK 3 绑定，与 wry 0.57.2 用的同一版
 gtk = "0.18"
 # 下载与转封装。HLS、DASH 与 FFmpeg 绑定的配套版本由核心锁定。

@@ -455,21 +455,26 @@ fn main() {
                             tasks.tell(problem, cx);
                         }
                     });
-                    if let Err(error) = main_window::show(link, cx).expect("任务状态刚装上") {
-                        report_fatal_startup(
-                            tr!("启动失败", "啟動失敗", "Startup failed"),
-                            &tr_format!(
-                                "无法创建应用窗口：{error}",
-                                "無法建立應用程式視窗：{error}",
-                                "Could not create the application window. {error}"
-                            ),
-                            allow_native_dialogs,
-                        );
-                        std::process::exit(1);
-                    }
-                    #[cfg(target_os = "windows")]
-                    STARTUP_COMPLETE.store(true, Ordering::Release);
-                    disk_access::DiskAccessGuide::consume_relaunch_retry(cx);
+                    assert!(
+                        main_window::show(link, cx, move |result, cx| {
+                            if let Err(error) = result {
+                                report_fatal_startup(
+                                    tr!("启动失败", "啟動失敗", "Startup failed"),
+                                    &tr_format!(
+                                        "无法创建应用窗口：{error}",
+                                        "無法建立應用程式視窗：{error}",
+                                        "Could not create the application window. {error}"
+                                    ),
+                                    allow_native_dialogs,
+                                );
+                                std::process::exit(1);
+                            }
+                            #[cfg(target_os = "windows")]
+                            STARTUP_COMPLETE.store(true, Ordering::Release);
+                            disk_access::DiskAccessGuide::consume_relaunch_retry(cx);
+                        }),
+                        "任务状态刚装上"
+                    );
                 }
                 Err(failure) => {
                     cx.set_quit_mode(QuitMode::LastWindowClosed);
@@ -484,16 +489,19 @@ fn main() {
                         window_min_size: None,
                         ..main_window::options(cx)
                     };
-                    if let Err(error) =
-                        gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| failure))
-                    {
-                        report_fatal_startup(
-                            &title,
-                            &format!("{detail}\n\n({error})"),
-                            allow_native_dialogs,
-                        );
-                        std::process::exit(1);
-                    }
+                    let open_task =
+                        gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| failure));
+                    cx.spawn(async move |_| {
+                        if let Err(error) = open_task.await {
+                            report_fatal_startup(
+                                &title,
+                                &format!("{detail}\n\n({error})"),
+                                allow_native_dialogs,
+                            );
+                            std::process::exit(1);
+                        }
+                    })
+                    .detach();
                 }
             }
         });

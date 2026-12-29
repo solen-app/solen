@@ -49,7 +49,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         format::bytes(progress.wanted)
     );
     let reachable = (progress.peers > 0 && progress.pieces > 0)
-        .then(|| progress.reachable as f32 / progress.pieces as f32);
+        .then_some(progress.reachable as f32 / progress.pieces as f32);
     let (state, tone_now, big, line, shown, stages, at) = match progress.phase {
         TorrentPhase::Checking { progress: share } => (
             tr!("校验中", "驗證中", "Verifying"),

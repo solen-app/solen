@@ -1437,7 +1437,7 @@ impl Tasks {
             count += 1;
             sum += f32::from(job.progress_permille.min(1000)) / 1000.0;
         }
-        (count > 0).then(|| sum / count as f32)
+        (count > 0).then_some(sum / count as f32)
     }
 
     /// 查询与指定下载任务关联的最新一条后处理流水线作业（按编号降序取首条）。

@@ -1008,34 +1008,6 @@ pub struct SetPluginSetting {
     pub value: Value,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn set_speed_limit_requires_explicit_limit_field() {
-        let missing = serde_json::from_str::<SetSpeedLimit>(r#"{"id": 1}"#);
-        assert!(missing.is_err());
-
-        let cleared: SetSpeedLimit =
-            serde_json::from_str(r#"{"id": 1, "limit": null}"#).expect("null 表示解除限速");
-        assert_eq!(cleared.id, 1);
-        assert_eq!(cleared.limit, None);
-
-        let capped: SetSpeedLimit =
-            serde_json::from_str(r#"{"id": 2, "limit": 5000000}"#).expect("正数限速");
-        assert_eq!(capped.id, 2);
-        assert_eq!(capped.limit, NonZeroU64::new(5_000_000));
-    }
-
-    #[test]
-    fn tasks_act_rejects_local_shell_open_action() {
-        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "open"}"#).is_err());
-        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "play"}"#).is_err());
-        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "reveal"}"#).is_err());
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetPluginSite {
@@ -1428,4 +1400,32 @@ pub struct BulkConfirmParam {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BulkCancelParam {
     pub plan_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_speed_limit_requires_explicit_limit_field() {
+        let missing = serde_json::from_str::<SetSpeedLimit>(r#"{"id": 1}"#);
+        assert!(missing.is_err());
+
+        let cleared: SetSpeedLimit =
+            serde_json::from_str(r#"{"id": 1, "limit": null}"#).expect("null 表示解除限速");
+        assert_eq!(cleared.id, 1);
+        assert_eq!(cleared.limit, None);
+
+        let capped: SetSpeedLimit =
+            serde_json::from_str(r#"{"id": 2, "limit": 5000000}"#).expect("正数限速");
+        assert_eq!(capped.id, 2);
+        assert_eq!(capped.limit, NonZeroU64::new(5_000_000));
+    }
+
+    #[test]
+    fn tasks_act_rejects_local_shell_open_action() {
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "open"}"#).is_err());
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "play"}"#).is_err());
+        assert!(serde_json::from_str::<Act>(r#"{"id": 1, "action": "reveal"}"#).is_err());
+    }
 }

@@ -1,10 +1,8 @@
 //! 文字与小件：窗口根的排字、等宽字、说明、出错的一行与说明、「复制」、圆点、检测的一项。
 
-use std::sync::Arc;
-
 use gpui_kit::{
-    Div, ElementId, FontFallbacks, FontFeatures, Hsla, InteractiveElement as _, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled, div, px,
+    Div, ElementId, FontFallbacks, FontFeatureTag, FontFeatures, Hsla, InteractiveElement as _,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled, div, px,
 };
 
 use super::{MONO, TEXT_LINE};
@@ -31,7 +29,10 @@ pub fn typeset<E: Styled>(mut root: E) -> E {
     root.text_style().font_fallbacks =
         Some(FontFallbacks::from_fonts(fonts.map(str::to_owned).into()));
     root.font_family(super::SANS)
-        .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+        .font_features(FontFeatures::new([(
+            FontFeatureTag::expect_valid(*b"tnum"),
+            1,
+        )]))
 }
 
 /// 用等宽字（地址、路径、时刻）；同一段里的中文落到系统字体。
