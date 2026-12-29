@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Redirect;
 use axum::routing::{get, post};
 use solen_plugin::conformance::{CheckOptions, run_check};
@@ -619,4 +619,365 @@ fn quickjs_rejects_builtin_module_imports_and_private_network_manifest() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[tokio::test]
+async fn quickjs_solen_io_bridge_sdk_compat_post_kv_cancel_and_shutdown() {
+    let qjs = bundled_qjs_path();
+
+    let app = Router::new()
+        .route(
+            "/post-json",
+            post(|headers: HeaderMap, body: String| async move {
+                let mode = headers
+                    .get("x-sdk-mode")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                axum::Json(serde_json::json!({
+                    "ok": true,
+                    "mode": mode,
+                    "echo": body,
+                }))
+            }),
+        )
+        .route(
+            "/post-raw",
+            post(|headers: HeaderMap, body: String| async move {
+                let mode = headers
+                    .get("x-sdk-mode")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                axum::Json(serde_json::json!({
+                    "mode": mode,
+                    "echo": body,
+                }))
+            }),
+        )
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                (StatusCode::OK, "done")
+            }),
+        );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let root = temp_dir("sdk-io-bridge");
+    let plugin_dir = root.join("plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    let manifest = serde_json::json!({
+        "protocol": 3,
+        "id": "qjs-sdk-bridge-demo",
+        "min_solen_version": "0.9.0",
+        "name": "SDK IO Bridge Demo",
+        "version": "1.0.0",
+        "entry": "main.mjs",
+        "runtimes": ["quickjs"],
+        "network": ["api.example.com"],
+        "settings": [
+            { "key": "endpoint", "title": "Endpoint", "type": "string", "default": "" }
+        ],
+        "ops": ["claims.resolve_url"],
+        "session": { "mode": "multiplex", "scope": "plugin" },
+        "provides": {
+            "claims": {
+                "version": 1,
+                "hosts": ["sdk-bridge.example.test"],
+                "patterns": ["^https://sdk-bridge\\.example\\.test/"]
+            }
+        }
+    });
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // 模拟 @solen/plugin-sdk 仅经 globalThis.__solen_io 与 globalThis.host 驱动协议第 3 版全流程
+    let script = format!(
+        r#"
+const BASE = {base_url:?};
+const io = globalThis.__solen_io;
+if (!io || !Object.isFrozen(io)) {{
+  throw new Error("__solen_io missing or not frozen");
+}}
+if (
+  typeof globalThis.std !== "undefined" ||
+  typeof globalThis.os !== "undefined" ||
+  typeof globalThis.bjson !== "undefined"
+) {{
+  throw new Error("std/os/bjson globals must stay deleted");
+}}
+io.writeErr("sdk-bridge boot\n");
+
+const inflight = new Map();
+
+function writeFrame(obj) {{
+  io.writeLine(JSON.stringify(obj));
+}}
+
+async function handleResolve(reqId, req, state) {{
+  const u = String(req.url || "");
+  if (u.includes("/post-compat")) {{
+    // 1. SDK 2 参数 init 对象（含 headers / body / responseType）
+    const rInit = await globalThis.host.http.post(BASE + "/post-json", {{
+      headers: {{ "X-Sdk-Mode": "init-json" }},
+      body: JSON.stringify({{ hello: "sdk" }}),
+      responseType: "json",
+    }});
+    if (
+      rInit.status !== 200 ||
+      !rInit.json ||
+      rInit.json.mode !== "init-json" ||
+      rInit.json.echo !== '{{"hello":"sdk"}}'
+    ) {{
+      throw new Error("post(url, init) failed: " + JSON.stringify(rInit));
+    }}
+
+    // 2. SDK 2 参数无 body 选项对象（不应将 init 对象误当 JSON body 发出）
+    const rNoBody = await globalThis.host.http.post(BASE + "/post-json", {{
+      headers: {{ "X-Sdk-Mode": "headers-only" }},
+      responseType: "json",
+    }});
+    if (
+      rNoBody.status !== 200 ||
+      !rNoBody.json ||
+      rNoBody.json.mode !== "headers-only" ||
+      rNoBody.json.echo !== ""
+    ) {{
+      throw new Error("post(url, headersOnlyInit) failed: " + JSON.stringify(rNoBody));
+    }}
+
+    // 3. 兼容 2 参数纯字符串 body
+    const rRawStr = await globalThis.host.http.post(BASE + "/post-raw", "raw-text-body");
+    const rawStrParsed = JSON.parse(rRawStr.text || "{{}}");
+    if (rRawStr.status !== 200 || rawStrParsed.echo !== "raw-text-body") {{
+      throw new Error("post(url, rawString) failed: " + JSON.stringify(rRawStr));
+    }}
+
+    // 4. 兼容 2 参数 Uint8Array 二进制 body
+    const rRawBytes = await globalThis.host.http.post(
+      BASE + "/post-raw",
+      new Uint8Array([115, 100, 107])
+    );
+    const rawBytesParsed = JSON.parse(rRawBytes.text || "{{}}");
+    if (rRawBytes.status !== 200 || rawBytesParsed.echo !== "sdk") {{
+      throw new Error("post(url, Uint8Array) failed: " + JSON.stringify(rRawBytes));
+    }}
+
+    // 5. 兼容 3 参数 post(url, body, opts)
+    const rThreeArg = await globalThis.host.http.post(
+      BASE + "/post-raw",
+      "legacy-three-arg",
+      {{ headers: {{ "X-Sdk-Mode": "legacy3" }}, responseType: "json" }}
+    );
+    if (
+      rThreeArg.status !== 200 ||
+      !rThreeArg.json ||
+      rThreeArg.json.mode !== "legacy3" ||
+      rThreeArg.json.echo !== "legacy-three-arg"
+    ) {{
+      throw new Error("post(url, body, opts) failed: " + JSON.stringify(rThreeArg));
+    }}
+
+    return {{
+      download: [{{ title: "post-compat-ok", url: BASE + "/post-json" }}],
+    }};
+  }}
+
+  if (u.includes("/kv-roundtrip")) {{
+    await globalThis.host.kv.set("sdk:k1", {{ ok: true, n: 7 }});
+    const got = await globalThis.host.kv.get("sdk:k1");
+    if (!got || got.ok !== true || got.n !== 7) {{
+      throw new Error("kv get mismatch: " + JSON.stringify(got));
+    }}
+    const keys = await globalThis.host.kv.list("sdk:");
+    if (keys.join(",") !== "sdk:k1") {{
+      throw new Error("kv list mismatch: " + keys.join(","));
+    }}
+    const deleted = await globalThis.host.kv.delete("sdk:k1");
+    if (!deleted) {{
+      throw new Error("kv delete returned false");
+    }}
+    return {{
+      download: [{{ title: "kv-roundtrip-ok", url: BASE + "/post-json" }}],
+    }};
+  }}
+
+  if (u.includes("/slow-cancel")) {{
+    // 同步阶段发起首个 host.http.get，验证 __solen_io 同步绑定 currentReqId 使宿主联动取消生效
+    await globalThis.host.http.get(BASE + "/slow");
+    if (state.aborted) {{
+      const err = new Error("request cancelled");
+      err.kind = "cancelled";
+      throw err;
+    }}
+    return {{
+      download: [{{ title: "slow-done", url: BASE + "/post-json" }}],
+    }};
+  }}
+
+  const err = new Error("unknown url");
+  err.kind = "unsupported";
+  throw err;
+}}
+
+io.onLine((line) => {{
+  if (line === null) {{
+    io.close();
+    return;
+  }}
+  const msg = JSON.parse(line);
+  const reqId = msg.id;
+  if (msg.op === "hello") {{
+    writeFrame({{
+      id: reqId,
+      ok: {{
+        id: "qjs-sdk-bridge-demo",
+        version: "1.0.0",
+        protocol: 3,
+        session: "multiplex",
+        ops: ["claims.resolve_url"],
+        contracts: {{ claims: 1 }},
+      }},
+    }});
+    return;
+  }}
+  if (msg.op === "cancel") {{
+    const target = inflight.get(msg.target_id);
+    if (target) {{
+      target.aborted = true;
+    }}
+    writeFrame({{ id: reqId, ok: {{ cancelled: true }} }});
+    return;
+  }}
+  if (msg.op === "control") {{
+    writeFrame({{ id: reqId, ok: {{}} }});
+    return;
+  }}
+  if (msg.op === "shutdown") {{
+    writeFrame({{ id: reqId, ok: {{}} }});
+    io.close();
+    return;
+  }}
+  if (msg.op === "claims.resolve_url") {{
+    const state = {{ aborted: false }};
+    inflight.set(reqId, state);
+    handleResolve(reqId, msg, state).then(
+      (ok) => {{
+        inflight.delete(reqId);
+        if (state.aborted) {{
+          writeFrame({{ id: reqId, error: {{ kind: "cancelled", message: "cancelled" }} }});
+        }} else {{
+          writeFrame({{ id: reqId, ok }});
+        }}
+      }},
+      (err) => {{
+        inflight.delete(reqId);
+        const kind = state.aborted
+          ? "cancelled"
+          : err && typeof err.kind === "string"
+            ? err.kind
+            : "other";
+        const message = err && err.message ? String(err.message) : String(err);
+        writeFrame({{ id: reqId, error: {{ kind, message }} }});
+      }}
+    );
+    return;
+  }}
+  writeFrame({{
+    id: reqId,
+    error: {{ kind: "unsupported", message: "unsupported op: " + String(msg.op) }},
+  }});
+}});
+"#
+    );
+    std::fs::write(plugin_dir.join("main.mjs"), script).unwrap();
+
+    let mut check_runtimes = BTreeMap::new();
+    check_runtimes.insert(RuntimeKind::QuickJs, qjs);
+
+    // 1. conformance::run_check 覆盖 hello 握手与 shutdown 优雅关闭
+    let report = run_check(&CheckOptions {
+        plugin_dir: plugin_dir.clone(),
+        runtimes: check_runtimes.clone(),
+        site_dir: None,
+        claims_tests: None,
+        max_ask: None,
+        static_claims_only: false,
+        timeout: Duration::from_secs(15),
+    })
+    .await
+    .expect("经 __solen_io 驱动的插件 plugin-check 应通过");
+    assert_eq!(report.plugin_id, "qjs-sdk-bridge-demo");
+    assert_eq!(report.contracts.get("claims"), Some(&1));
+
+    // 2. Runner 验证 host.http.post 全部签名、host.kv、cancel 联动与 shutdown
+    let mut user_settings = BTreeMap::new();
+    user_settings.insert("endpoint".to_owned(), serde_json::json!(base_url));
+    let plugin = LoadedPlugin::load(&plugin_dir).unwrap();
+    let runner = Runner::new(RunnerConfig {
+        plugin,
+        runtimes: check_runtimes,
+        site_dir: None,
+        data_dir: root.join("data"),
+        cache_dir: root.join("cache"),
+        sdk_dir: root.join("sdk"),
+        settings: user_settings,
+        timeout: Duration::from_secs(15),
+        slot_gates: Arc::new(SlotGateRegistry::new()),
+        initial_proxy: String::new(),
+        initial_speed_limit: None,
+    });
+    let cancel = CancellationToken::new();
+
+    for path in [
+        "https://sdk-bridge.example.test/post-compat",
+        "https://sdk-bridge.example.test/kv-roundtrip",
+    ] {
+        let url = Url::parse(path).unwrap();
+        let res = runner
+            .resolve_url(&url, None, None, &cancel)
+            .await
+            .unwrap_or_else(|err| panic!("{path} 失败：{err}"));
+        match res {
+            solen_plugin::ResolveUrlOutput::Download(items) => assert_eq!(items.len(), 1),
+            other => panic!("预期 Download，实际 {other:?}"),
+        }
+    }
+
+    // 验证 cancel 联动中止在途 host.http
+    let req_cancel = CancellationToken::new();
+    let req_cancel_bg = req_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        req_cancel_bg.cancel();
+    });
+    let slow_url = Url::parse("https://sdk-bridge.example.test/slow-cancel").unwrap();
+    let started = std::time::Instant::now();
+    let err = runner
+        .resolve_url(&slow_url, None, None, &req_cancel)
+        .await
+        .expect_err("取消挂起的 host.http 请求应返回 Cancelled");
+    assert!(
+        matches!(err, PluginError::Cancelled),
+        "预期 Cancelled，实际 {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "取消不应等待 30 秒慢请求"
+    );
+
+    runner.stop_workers().await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
 }

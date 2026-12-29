@@ -1,6 +1,7 @@
 // Solen QuickJS-NG 受控插件引导层（通过 `qjs --std --memory-limit <kb> -I solen_plugin_qjs.js -m <entry.js> serve` 加载）。
 // 启动瞬间捕获最小 stdio 与事件循环句柄至 IIFE 私有闭包，立即从 globalThis 移除 std / os / bjson，
-// 仅向插件暴露受控异步 `globalThis.host`（http / crypto / kv）与协议通信接口 `globalThis.solen`。
+// 仅向插件暴露受控异步 `globalThis.host`（http / crypto / kv）、协议通信接口 `globalThis.solen`
+// 以及供 `@solen/plugin-sdk` 接入的受控行级 I/O 桥 `globalThis.__solen_io`。
 
 (function () {
   "use strict";
@@ -19,6 +20,13 @@
   const _setReadHandler = _os.setReadHandler;
   const _setTimeout = _os.setTimeout;
   const _clearTimeout = _os.clearTimeout;
+  const _eintr = typeof _os.EINTR === "number" ? -_os.EINTR : -4;
+  const _eagain =
+    typeof _os.EAGAIN === "number"
+      ? -_os.EAGAIN
+      : _os.platform === "darwin"
+        ? -35
+        : -11;
 
   // 立即摘除底层模块全局入口与直接 eval，阻断插件脚本直接访问文件系统、环境变量或执行动态代码。
   delete globalThis.std;
@@ -195,6 +203,33 @@
     });
   }
 
+  const HTTP_INIT_KEYS = [
+    "headers",
+    "body",
+    "bodyBase64",
+    "timeoutMs",
+    "followRedirects",
+    "responseType",
+  ];
+
+  function isHttpRequestInit(value) {
+    if (
+      !value ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      value instanceof ArrayBuffer ||
+      ArrayBuffer.isView(value)
+    ) {
+      return false;
+    }
+    for (let i = 0; i < HTTP_INIT_KEYS.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(value, HTTP_INIT_KEYS[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function makeHostApi(boundReqId) {
     const httpRequest = (opts) => {
       if (!opts || typeof opts !== "object" || typeof opts.url !== "string") {
@@ -211,6 +246,10 @@
         payload.bodyBase64 = bytesToBase64(opts.body);
       } else if (opts.body instanceof ArrayBuffer) {
         payload.bodyBase64 = bytesToBase64(new Uint8Array(opts.body));
+      } else if (ArrayBuffer.isView(opts.body)) {
+        payload.bodyBase64 = bytesToBase64(
+          new Uint8Array(opts.body.buffer, opts.body.byteOffset, opts.body.byteLength)
+        );
       } else if (typeof opts.body === "string") {
         payload.body = opts.body;
       } else if (opts.body !== undefined && opts.body !== null) {
@@ -236,10 +275,17 @@
       get(url, opts) {
         return httpRequest(Object.assign({}, opts || {}, { url, method: "GET" }));
       },
-      post(url, body, opts) {
+      post(url, bodyOrInit, opts) {
+        if (opts === undefined && isHttpRequestInit(bodyOrInit)) {
+          return httpRequest(Object.assign({}, bodyOrInit, { url, method: "POST" }));
+        }
         const merged = Object.assign({}, opts || {}, { url, method: "POST" });
-        if (body !== undefined && merged.body === undefined && merged.bodyBase64 === undefined) {
-          merged.body = body;
+        if (
+          bodyOrInit !== undefined &&
+          merged.body === undefined &&
+          merged.bodyBase64 === undefined
+        ) {
+          merged.body = bodyOrInit;
         }
         return httpRequest(merged);
       },
@@ -301,11 +347,13 @@
 
   // 协议消息循环与处理器分发。
   const opHandlers = new Map();
+  let ioLineListener = null;
   let customMessageListener = null;
   let customDispatch = null;
   let pluginMeta = null;
   let helloHandler = null;
   let readerStarted = false;
+  let readerClosed = false;
   const activeContexts = new Map();
 
   // 指数扩容接收缓冲，避免大响应下每 16 KiB 整块拷贝导致 O(N^2) 内存放大
@@ -335,11 +383,19 @@
     try {
       msg = JSON.parse(lineStr);
     } catch (err) {
+      if (ioLineListener) {
+        try {
+          ioLineListener(lineStr);
+        } catch (cbErr) {
+          writeStderr("solen __solen_io listener error: " + String(cbErr) + "\n");
+        }
+        return;
+      }
       writeStderr("invalid JSON from host: " + String(err) + "\n");
       return;
     }
 
-    // 1. 宿主对插件 `host_op` 反向调用的回复帧
+    // 1. 宿主对插件 `host_op` 反向调用的回复帧（永远优先由引导层消费）
     if (msg && typeof msg.host_id === "number") {
       const waiter = pendingHostCalls.get(msg.host_id);
       if (waiter) {
@@ -353,7 +409,27 @@
       return;
     }
 
-    // 2. 若插件注册了原始消息监听，直接移交
+    // 2. 若插件经 `globalThis.__solen_io.onLine` 接管协议行（如 @solen/plugin-sdk）
+    if (ioLineListener) {
+      const prevReqId = currentReqId;
+      currentReqId =
+        msg &&
+        typeof msg.id === "number" &&
+        Number.isFinite(msg.id) &&
+        msg.op !== "cancel"
+          ? Math.trunc(msg.id)
+          : null;
+      try {
+        ioLineListener(lineStr);
+      } catch (err) {
+        writeStderr("solen __solen_io listener error: " + String(err) + "\n");
+      } finally {
+        currentReqId = prevReqId;
+      }
+      return;
+    }
+
+    // 3. 若插件注册了原始消息监听，直接移交
     if (customMessageListener) {
       Promise.resolve(customMessageListener(msg)).catch((err) => {
         writeStderr("solen message listener error: " + String(err) + "\n");
@@ -361,7 +437,7 @@
       return;
     }
 
-    // 3. 标准 Solen 协议请求帧
+    // 4. 标准 Solen 协议请求帧
     handleProtocolRequest(msg);
   }
 
@@ -546,18 +622,43 @@
   }
 
   function ensureReaderStarted() {
-    if (readerStarted) return;
+    if (readerStarted || readerClosed) return;
     readerStarted = true;
     _setReadHandler(_inFd, () => {
       const n = _read(_inFd, readChunkBuf, 0, readChunkBuf.byteLength);
+      if (n < 0 && (n === _eintr || n === _eagain)) {
+        return;
+      }
       if (n <= 0) {
         _setReadHandler(_inFd, null);
+        readerStarted = false;
+        readerClosed = true;
+        if (pendingLen > 0) {
+          let end = pendingLen;
+          if (end > 0 && pendingBuf[end - 1] === 0x0d) {
+            end -= 1;
+          }
+          const lastLine = decodeUtf8(pendingBuf.subarray(0, end));
+          pendingLen = 0;
+          processRawLine(lastLine);
+        }
         // 清理未决 host 调用
         for (const waiter of pendingHostCalls.values()) {
           waiter.reject(new HostError("cancelled", "host pipe closed"));
         }
         pendingHostCalls.clear();
-        _exit(0);
+        if (ioLineListener) {
+          const listener = ioLineListener;
+          ioLineListener = null;
+          try {
+            listener(null);
+          } catch (err) {
+            writeStderr("solen __solen_io EOF listener error: " + String(err) + "\n");
+          }
+          _setTimeout(() => _exit(0), 0);
+        } else {
+          _exit(0);
+        }
         return;
       }
       appendPending(readChunkView, n);
@@ -582,6 +683,32 @@
       }
     });
   }
+
+  globalThis.__solen_io = Object.freeze({
+    onLine(handler) {
+      if (typeof handler !== "function") {
+        throw new TypeError("__solen_io.onLine requires a function");
+      }
+      ioLineListener = handler;
+      readerClosed = false;
+      ensureReaderStarted();
+    },
+    writeLine(line) {
+      _out.puts(String(line) + "\n");
+      _out.flush();
+    },
+    writeErr(text) {
+      writeStderr(text);
+    },
+    exit(code) {
+      _exit(typeof code === "number" && Number.isFinite(code) ? Math.trunc(code) : 0);
+    },
+    close() {
+      _setReadHandler(_inFd, null);
+      readerStarted = false;
+      readerClosed = true;
+    },
+  });
 
   globalThis.solen = Object.freeze({
     PluginFailError,
