@@ -39,20 +39,24 @@ const SYSTEM_READ_DIRS: &[&str] = &[
     "/usr/share/zoneinfo",
 ];
 
-/// 系统名称解析、时区与协议表文件（存在时授予单文件只读权限；为软链接时 `PathFd` 自动跟随至真实目标文件）。
+/// 系统时区与动态链接只读文件（无网络隔离时仍可读）。
 const SYSTEM_READ_FILES: &[&str] = &[
+    "/etc/localtime",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/dev/random",
+    "/dev/urandom",
+];
+
+/// 仅允许联网插件读取的名称解析与协议表文件（`allow_network == false` 时不开放）。
+const SYSTEM_NET_READ_FILES: &[&str] = &[
     "/etc/resolv.conf",
     "/etc/hosts",
     "/etc/nsswitch.conf",
     "/etc/gai.conf",
     "/etc/host.conf",
-    "/etc/localtime",
     "/etc/protocols",
     "/etc/services",
-    "/etc/ld.so.cache",
-    "/etc/ld.so.conf",
-    "/dev/random",
-    "/dev/urandom",
 ];
 
 /// 允许读写的字符设备节点。
@@ -124,10 +128,16 @@ fn build_ruleset(policy: &Policy) -> Result<RulesetCreated, Error> {
     });
     let fs_rw_device = make_bitflags!(AccessFs::{ReadFile | WriteFile | Truncate});
 
+    let net_access = if policy.allow_network {
+        make_bitflags!(AccessNet::{BindTcp})
+    } else {
+        make_bitflags!(AccessNet::{BindTcp | ConnectTcp})
+    };
+
     let mut created = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(TARGET_ABI))
-        .and_then(|r| r.handle_access(AccessNet::BindTcp))
+        .and_then(|r| r.handle_access(net_access))
         .and_then(|r| r.scope(make_bitflags!(Scope::{AbstractUnixSocket | Signal})))
         .and_then(Ruleset::create)
         .map_err(|err| Error::Setup(format!("创建 Landlock 规则集失败：{err}")))?;
@@ -144,11 +154,16 @@ fn build_ruleset(policy: &Policy) -> Result<RulesetCreated, Error> {
     for path in SYSTEM_RW_DEVICES {
         add_optional_path(&mut created, Path::new(path), fs_rw_device)?;
     }
-    for path in SYSTEM_DNS_RUNTIME_DIRS {
-        add_optional_path(&mut created, Path::new(path), AccessFs::ReadFile.into())?;
-    }
-    for path in SYSTEM_DNS_SOCKET_DIRS {
-        add_optional_path(&mut created, Path::new(path), AccessFs::ResolveUnix.into())?;
+    if policy.allow_network {
+        for path in SYSTEM_NET_READ_FILES {
+            add_optional_path(&mut created, Path::new(path), AccessFs::ReadFile.into())?;
+        }
+        for path in SYSTEM_DNS_RUNTIME_DIRS {
+            add_optional_path(&mut created, Path::new(path), AccessFs::ReadFile.into())?;
+        }
+        for path in SYSTEM_DNS_SOCKET_DIRS {
+            add_optional_path(&mut created, Path::new(path), AccessFs::ResolveUnix.into())?;
+        }
     }
 
     for dir in &policy.read_only_dirs {

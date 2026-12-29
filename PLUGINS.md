@@ -1,6 +1,6 @@
 # Solen 插件协议（第 1、2、3 版）
 
-插件是由 Solen 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、账号授权、目录浏览、HLS 密钥与分片回调、资源搜索以及受控成品后处理能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件。
+插件是由 Solen 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、账号授权、目录浏览、云离线转存、HLS 密钥与分片回调、资源搜索以及受控成品后处理能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件及纯 QuickJS（`.js` / `.mjs`）插件。
 
 > 从零编写、调试、打包并提交插件到官方仓库的完整实操教程与脚手架说明，另见官网开发者文档：[solenapp.org/plugins/develop](https://solenapp.org/plugins/develop)。
 
@@ -56,12 +56,13 @@
 | `version` | 是 | 插件版本号，仅含 `[A-Za-z0-9.+-_]`，长度 1–64 |
 | `description` | 否 | 一句话说明，存在时不可为空白 |
 | `author` | 否 | 作者名称，存在时不可为空白 |
-| `entry` | 是 | 包内相对路径（`/` 分隔，禁止 `..`、`.`、反斜杠与绝对路径），须以 `.py` 结尾 |
-| `ops` | 是 | 非空数组，元素不重复。协议 1 支持：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search`；协议 2 另支持：`login`、`logout`、`browse`、`cleanup`（非 `scope: "account"` 插件若声明 `login` 则 `ops` 必须同时包含 `logout`）；协议 3 另支持：`claims.resolve_url`、`storage.roots`、`storage.list`、`storage.resolve`、`generic.search`、`generic.list`、`postprocess.run` |
-| `provides` | 否 | 仅允许 `protocol: 3` 声明；声明时至少包含 `claims`、`storage`、`generic`、`postprocess`、`video`、`torrent` 中的一项契约，见第 4.10 节 |
+| `entry` | 是 | 包内相对路径（`/` 分隔，禁止 `..`、`.`、反斜杠与绝对路径）；Python 插件须以 `.py` 结尾，纯 QuickJS 插件（`runtimes: ["quickjs"]`）须以 `.js` 或 `.mjs` 结尾 |
+| `ops` | 是 | 非空数组，元素不重复。协议 1 支持：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search`；协议 2 另支持：`login`、`logout`、`browse`、`cleanup`（非 `scope: "account"` 插件若声明 `login` 则 `ops` 必须同时包含 `logout`）；协议 3 另支持：`claims.resolve_url`、`storage.roots`、`storage.list`、`storage.resolve`、`generic.search`、`generic.list`、`postprocess.run`、`cloud.offload`、`cloud.poll`、`cloud.files`、`cloud.link`、`cloud.cleanup` |
+| `provides` | 否 | 仅允许 `protocol: 3` 声明；声明时至少包含 `claims`、`storage`、`generic`、`postprocess`、`cloud`、`video`、`torrent` 中的一项契约，见第 4.10 节 |
 | `ui` | 条件必填 | 仅用于 `protocol: 2`。`ops` 含 `login` 或 `browse` 时必填。`version` 取 `1` 或 `2`。声明 `browse` 时，`entries` 必须包含 1–16 个入口，例如 `{"key":"media","op":"browse","label":"媒体"}`。入口支持 `label_i18n`，需要登录时加 `"requires_account":true` 并声明 `login` |
 | `session` | 否 | 仅允许 `protocol >= 2` 声明：`{"mode": "stateless"}`（默认）或 `{"mode": "multiplex", "scope": "plugin" \| "account"}` |
-| `runtimes` | 否 | 默认为 `["python"]`；必须包含 `"python"`，需要解 JavaScript 挑战的插件可加 `"quickjs"`。插件包内不得自带可执行二进制文件 |
+| `runtimes` | 否 | 默认为 `["python"]`；支持 `["python"]`、`["python", "quickjs"]` 或纯 QuickJS 插件 `["quickjs"]`（纯 QuickJS 插件不得声明 `requires` 或 `follow`）。插件包内不得自带可执行二进制文件 |
+| `network` | 否 | 允许纯 QuickJS 插件通过 `host.http` 访问的域名白名单（同 `HostPattern` 格式，如 `["api.example.com", "*.example.org"]`）。未声明 `"any-host"` 权限时，`host.http` 严格仅放行 `network` 白名单匹配的域名以及当前请求/插件设置中由用户亲自配置的实例主机，并默认拦截未显式授权的本机回环、私网与链路本地云元数据 SSRF 地址（如 `169.254.169.254`） |
 | `permissions` | 否 | 数组，元素取 `"browser-cookies"` 或 `"any-host"`，不可重复 |
 | `requires` | 否 | PyPI 依赖声明数组（PEP 508 写法）；有此项时发布包须带对应的 `requirements.lock.json` |
 | `channels` | 否 | 渠道映射 `{ "<渠道名>": { "prerelease": bool } }`；省略时仅有默认稳定渠道 `stable` |
@@ -628,7 +629,50 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
   - 执行前后宿主对源输入文件分别计算字节长度与 SHA-256 指纹双检，若检测到任何修改立即中止并丢弃临时目录；
   - 宿主校验 `output` 严格位于该 `.solen-pp-tmp-*` 目录内、非符号链接/重解析点、为非空常规文件且扩展名安全，通过后原子发布为新文件（**永不覆盖原文件**），租约释放、取消或失败时自动彻底删除 `.solen-pp-tmp-*`。
 
-#### （5）冻结预留契约（`provides.video` 与 `provides.torrent`）
+#### （5）`provides.cloud`（通用云离线契约）
+
+自 Solen `0.9.0` 起开放通用云离线契约 `provides.cloud`（`version: 1`），内置 PikPak 已平滑迁出为独立云离线插件，任意实现了 `provides.cloud` 的已登录插件均可承接 `magnet:`、`ed2k://` 或 `.torrent` 云端离线转存与宿主高速多连接取回（并统一走宿主 `md5` / `sha1` / `sha256` / `gcid` 摘要核验层）。
+
+清单示例：
+
+```json
+"provides": {
+  "cloud": {
+    "version": 1,
+    "schemes": ["magnet", "ed2k", "torrent"],
+    "accounts": true
+  }
+}
+```
+
+对应操作：
+
+- `cloud.offload`：输入 `{"scheme": "magnet" | "ed2k" | "torrent", "uri"?, "torrent_base64"?, "name"?, "proxy"?}`，返回 `{"job_id": "<非空字符串>", "name"?}`；
+- `cloud.poll`：输入 `{"job_id", "proxy"?}`，返回 `{"phase": "queued" | "running" | "paused" | "complete" | "failed" | "missing", "progress": 0..100, "file_ref"?, "message"?}`；
+- `cloud.files`：输入 `{"job_id", "file_ref"?, "proxy"?}`，返回 `{"root_name"?, "is_folder"?: bool, "files": [{"id", "path", "size", "checksum"?: {"algorithm": "md5" | "sha1" | "sha256" | "gcid", "value": "<hex>"}, "complete"?: bool, "trashed"?: bool}]}`；
+- `cloud.link`：输入 `{"job_id", "file_id", "proxy"?}`，返回 `{"url"?, "headers"?, "trashed"?: bool, "gone"?: bool}`（下载直链过期 401/403/410 时由宿主自动重取）；
+- `cloud.cleanup`（可选）：全部文件取回并核验通过后调用，输入 `{"job_id", "file_ids": [...], "proxy"?}`，返回 `{"cleaned"?: bool}`，清理云端临时副本。
+
+#### （6）QuickJS-NG 受控 `host.*` 宿主运行时（`runtimes: ["quickjs"]`）
+
+纯 QuickJS 插件无需 Python 环境与 `requirements.lock.json`，由宿主内置 QuickJS-NG 引擎按以下方式启动：
+
+```text
+qjs --std --memory-limit <KiB> -I <solen_plugin_qjs.js> -m <entry.js|mjs> serve
+```
+
+- **双重纵深沙盒**：
+  1. JS 引导层 `solen_plugin_qjs.js` 在 IIFE 闭包内捕获最小 `std.in` / `std.out` / `std.err` 与事件循环句柄后，**立即执行 `delete globalThis.std; delete globalThis.os; delete globalThis.bjson;`**，并将 `print` / `console` 重定向至 `stderr`；
+  2. 操作系统层沙盒（macOS Seatbelt / Linux Landlock / Windows Job Object）对纯 QuickJS 进程进一步收紧：**禁止直接发起网络出站连接、禁止创建子进程（fork/exec）、不开放外部任意目录**，迫使所有网络访问必须经由宿主受控反向通道 `host.http` 完成核验与代理路由。
+- **全双工 stdio 反向受控调用帧**：
+  - 插件发出：`{"host_id": <u64>, "req_id": <u64|null>, "host_op": "<op>", "params": { ... }}`
+  - 宿主回复：`{"host_id": <u64>, "ok": { ... }}` 或 `{"host_id": <u64>, "error": {"kind": "<kind>", "message": "<msg>"}}`
+- **冻结 `globalThis.host` 异步 API（全部返回 `Promise`）**：
+  - `host.http.request({ url, method?, headers?, body?, bodyBase64?, timeoutMs?, followRedirects?, responseType?: "text" | "json" | "bytes" })`（及便捷方法 `host.http.get` / `host.http.post`）：100% 在 Rust 宿主侧执行 `network` 白名单与用户实例主机核验、DNS 解析后 IP 二次校验与逐跳重定向 SSRF 防护（拦截 `169.254.169.254` 等元数据与未授权回环/私网地址）、复用代理配置、联动 `req_id` 请求级取消与报错凭据脱敏。
+  - `host.crypto.digest(algorithm: "md5" | "sha1" | "sha256", data)` -> `Promise<string>`（小写 hex）；`host.crypto.hmac(algorithm: "sha1" | "sha256", key, data)` -> `Promise<{ hex, base64 }>`；`host.crypto.randomBytes(length)` -> `Promise<string>`（小写 hex）。
+  - `host.kv.get(key)` / `host.kv.set(key, value)` / `host.kv.delete(key)` / `host.kv.list(prefix?)`：按当前进程槽 `data_dir` 隔离持久化 JSON 键值（单键 `<= 128B`、单值 `<= 256 KiB`、单槽总配额 `<= 16 MiB`）。
+
+#### （7）冻结预留契约（`provides.video` 与 `provides.torrent`）
 
 `provides.video`（影视多源实例与批量导入）与 `provides.torrent`（跨源种子搜索）的清单结构已在协议第 3 版中冻结，其桌面端原生功能区与运行期跨源调度分别计划在 `0.9.0` 与 `0.9.x` 开放。完整开发指引与官方插件实现示例见 [solenapp.org/plugins/develop](https://solenapp.org/plugins/develop)。
 

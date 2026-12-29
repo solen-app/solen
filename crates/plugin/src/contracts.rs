@@ -53,6 +53,7 @@ pub enum ContractKind {
     Storage,
     Generic,
     Postprocess,
+    Cloud,
 }
 
 impl ContractKind {
@@ -64,6 +65,7 @@ impl ContractKind {
             ContractKind::Storage => "storage",
             ContractKind::Generic => "generic",
             ContractKind::Postprocess => "postprocess",
+            ContractKind::Cloud => "cloud",
         }
     }
 
@@ -75,6 +77,7 @@ impl ContractKind {
             "storage" => Some(ContractKind::Storage),
             "generic" => Some(ContractKind::Generic),
             "postprocess" => Some(ContractKind::Postprocess),
+            "cloud" => Some(ContractKind::Cloud),
             _ => None,
         }
     }
@@ -89,6 +92,7 @@ impl ContractKind {
                 | ContractKind::Storage
                 | ContractKind::Generic
                 | ContractKind::Postprocess
+                | ContractKind::Cloud
         )
     }
 }
@@ -108,10 +112,11 @@ pub fn default_supported_contracts() -> BTreeMap<ContractKind, Vec<u32>> {
         (ContractKind::Storage, vec![CONTRACT_VERSION_1]),
         (ContractKind::Generic, vec![CONTRACT_VERSION_1]),
         (ContractKind::Postprocess, vec![CONTRACT_VERSION_1]),
+        (ContractKind::Cloud, vec![CONTRACT_VERSION_1]),
     ])
 }
 
-/// 宿主在 `hello` 握手中通告的已开放运行期契约版本表。
+/// 宿主在 `hello` 握手中通告的已开放运行期契约版本表（`claims` / `video` / `torrent` / `storage` / `generic` / `postprocess` / `cloud`）。
 pub fn runtime_hello_contracts() -> BTreeMap<&'static str, Vec<u32>> {
     BTreeMap::from([
         (ContractKind::Claims.as_str(), vec![CONTRACT_VERSION_1]),
@@ -120,6 +125,7 @@ pub fn runtime_hello_contracts() -> BTreeMap<&'static str, Vec<u32>> {
         (ContractKind::Storage.as_str(), vec![CONTRACT_VERSION_1]),
         (ContractKind::Generic.as_str(), vec![CONTRACT_VERSION_1]),
         (ContractKind::Postprocess.as_str(), vec![CONTRACT_VERSION_1]),
+        (ContractKind::Cloud.as_str(), vec![CONTRACT_VERSION_1]),
     ])
 }
 
@@ -155,6 +161,8 @@ pub struct ProvidesSpec {
     pub generic: Option<GenericContractSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postprocess: Option<PostprocessContractSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudContractSpec>,
 }
 
 impl ProvidesSpec {
@@ -166,6 +174,7 @@ impl ProvidesSpec {
             && self.storage.is_none()
             && self.generic.is_none()
             && self.postprocess.is_none()
+            && self.cloud.is_none()
     }
 
     /// 列出全部已声明契约及其版本号。
@@ -188,6 +197,9 @@ impl ProvidesSpec {
         }
         if let Some(p) = &self.postprocess {
             out.insert(ContractKind::Postprocess, p.version);
+        }
+        if let Some(c) = &self.cloud {
+            out.insert(ContractKind::Cloud, c.version);
         }
         out
     }
@@ -226,6 +238,11 @@ impl ProvidesSpec {
             .is_some_and(|p| !p.actions.is_empty())
     }
 
+    /// 该插件是否声明了通用云离线能力（`cloud`）。
+    pub fn contributes_cloud(&self) -> bool {
+        self.cloud.as_ref().is_some_and(|c| !c.schemes.is_empty())
+    }
+
     /// 该插件是否声明了任何译文字段（供 `min_solen_version` 检查使用）。
     pub fn uses_i18n(&self) -> bool {
         let video_i18n = self
@@ -258,7 +275,7 @@ impl ProvidesSpec {
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.is_empty() {
             return Err(ManifestError(
-                "provides 声明时至少须包含一份契约（claims / video / torrent / storage / generic / postprocess）"
+                "provides 声明时至少须包含一份契约（claims / video / torrent / storage / generic / postprocess / cloud）"
                     .to_owned(),
             ));
         }
@@ -279,6 +296,9 @@ impl ProvidesSpec {
         }
         if let Some(postprocess) = &self.postprocess {
             postprocess.validate()?;
+        }
+        if let Some(cloud) = &self.cloud {
+            cloud.validate()?;
         }
         Ok(())
     }
@@ -2775,6 +2795,359 @@ pub fn validate_and_normalize_generic_page(page: &mut GenericPage) -> Result<(),
         page.view = GenericView::Rows;
     }
     Ok(())
+}
+
+/// `provides.cloud` 支持提交的云离线来源协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudScheme {
+    Magnet,
+    Ed2k,
+    Torrent,
+}
+
+impl CloudScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CloudScheme::Magnet => "magnet",
+            CloudScheme::Ed2k => "ed2k",
+            CloudScheme::Torrent => "torrent",
+        }
+    }
+}
+
+fn default_cloud_schemes() -> Vec<CloudScheme> {
+    vec![CloudScheme::Magnet]
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// `provides.cloud`：通用云离线契约声明（第 1 版）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudContractSpec {
+    #[serde(default = "default_contract_version")]
+    pub version: u32,
+    #[serde(default = "default_cloud_schemes")]
+    pub schemes: Vec<CloudScheme>,
+    #[serde(default = "default_true_bool")]
+    pub accounts: bool,
+}
+
+impl CloudContractSpec {
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.version == 0 {
+            return Err(ManifestError(
+                "provides.cloud.version 须为正整数".to_owned(),
+            ));
+        }
+        if self.schemes.is_empty() {
+            return Err(ManifestError(
+                "provides.cloud.schemes 不能为空（至少声明 magnet / ed2k / torrent 之一）"
+                    .to_owned(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for scheme in &self.schemes {
+            if !seen.insert(*scheme) {
+                return Err(ManifestError(format!(
+                    "provides.cloud.schemes 中包含重复项：{}",
+                    scheme.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn supports_scheme(&self, scheme: CloudScheme) -> bool {
+        self.schemes.contains(&scheme)
+    }
+}
+
+/// `provides.cloud` 文件摘要算法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudChecksumAlgo {
+    Md5,
+    Sha1,
+    Sha256,
+    Gcid,
+}
+
+impl CloudChecksumAlgo {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CloudChecksumAlgo::Md5 => "md5",
+            CloudChecksumAlgo::Sha1 => "sha1",
+            CloudChecksumAlgo::Sha256 => "sha256",
+            CloudChecksumAlgo::Gcid => "gcid",
+        }
+    }
+
+    pub fn expected_hex_len(self) -> usize {
+        match self {
+            CloudChecksumAlgo::Md5 => 32,
+            CloudChecksumAlgo::Sha1 | CloudChecksumAlgo::Gcid => 40,
+            CloudChecksumAlgo::Sha256 => 64,
+        }
+    }
+}
+
+/// `provides.cloud` 单个文件的期望摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudChecksum {
+    pub algorithm: CloudChecksumAlgo,
+    pub value: String,
+}
+
+/// `cloud.offload` 的校验后返回结构。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudOffloadOutput {
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// `cloud.poll` 返回的云端离线任务阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudPollPhase {
+    Queued,
+    Running,
+    Paused,
+    Complete,
+    Failed,
+    Missing,
+}
+
+/// `cloud.poll` 的校验后返回结构。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudPollOutput {
+    pub phase: CloudPollPhase,
+    pub progress: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// `cloud.files` 返回的单个云端文件元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFileItem {
+    pub id: String,
+    /// 相对根目录的路径（以 `/` 分隔，单文件时可为空串或文件名）。
+    pub path: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<CloudChecksum>,
+    pub complete: bool,
+    pub trashed: bool,
+}
+
+/// `cloud.files` 的校验后返回结构。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFilesOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
+    pub is_folder: bool,
+    pub files: Vec<CloudFileItem>,
+}
+
+/// `cloud.link` 的校验后返回结构。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudLinkOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    pub trashed: bool,
+    pub gone: bool,
+}
+
+/// `cloud.cleanup` 的校验后返回结构。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudCleanupOutput {
+    pub cleaned: bool,
+}
+
+/// 解析并校验 `cloud.offload` 的 `ok` 载荷。
+pub fn parse_cloud_offload_ok(value: serde_json::Value) -> Result<CloudOffloadOutput, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        job_id: String,
+        #[serde(default)]
+        name: Option<String>,
+    }
+    let raw: Raw = serde_json::from_value(value)
+        .map_err(|err| format!("cloud.offload 响应格式错误：{err}"))?;
+    validate_single_line(&raw.job_id, "cloud.offload.job_id", 256)?;
+    let name = match raw.name {
+        Some(n) if !n.trim().is_empty() => {
+            validate_single_line(&n, "cloud.offload.name", 512)?;
+            Some(n)
+        }
+        _ => None,
+    };
+    Ok(CloudOffloadOutput {
+        job_id: raw.job_id,
+        name,
+    })
+}
+
+/// 解析并校验 `cloud.poll` 的 `ok` 载荷。
+pub fn parse_cloud_poll_ok(value: serde_json::Value) -> Result<CloudPollOutput, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        phase: CloudPollPhase,
+        #[serde(default)]
+        progress: u8,
+        #[serde(default)]
+        file_ref: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+    }
+    let raw: Raw =
+        serde_json::from_value(value).map_err(|err| format!("cloud.poll 响应格式错误：{err}"))?;
+    let progress = raw.progress.min(100);
+    if let Some(fref) = &raw.file_ref {
+        validate_single_line(fref, "cloud.poll.file_ref", 256)?;
+    }
+    let message = match raw.message {
+        Some(m) if !m.trim().is_empty() => {
+            validate_multiline(&m, "cloud.poll.message", 1024)?;
+            Some(m)
+        }
+        _ => None,
+    };
+    Ok(CloudPollOutput {
+        phase: raw.phase,
+        progress,
+        file_ref: raw.file_ref,
+        message,
+    })
+}
+
+/// 解析并校验 `cloud.files` 的 `ok` 载荷。
+pub fn parse_cloud_files_ok(value: serde_json::Value) -> Result<CloudFilesOutput, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawFile {
+        id: String,
+        #[serde(default)]
+        path: String,
+        size: u64,
+        #[serde(default)]
+        checksum: Option<CloudChecksum>,
+        #[serde(default = "default_true_bool")]
+        complete: bool,
+        #[serde(default)]
+        trashed: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        #[serde(default)]
+        root_name: Option<String>,
+        #[serde(default)]
+        is_folder: bool,
+        files: Vec<RawFile>,
+    }
+    let raw: Raw =
+        serde_json::from_value(value).map_err(|err| format!("cloud.files 响应格式错误：{err}"))?;
+    if let Some(root_name) = &raw.root_name {
+        validate_single_line(root_name, "cloud.files.root_name", 512)?;
+    }
+    if raw.files.len() > 20_000 {
+        return Err("cloud.files.files 数量超出 20000 条上限".to_owned());
+    }
+    let mut files = Vec::with_capacity(raw.files.len());
+    for (idx, item) in raw.files.into_iter().enumerate() {
+        validate_single_line(&item.id, &format!("cloud.files.files[{idx}].id"), 256)?;
+        validate_path_string(&item.path, &format!("cloud.files.files[{idx}].path"))?;
+        let checksum = match item.checksum {
+            Some(cs) => {
+                let hex = cs.value.trim().to_ascii_lowercase();
+                if hex.len() != cs.algorithm.expected_hex_len()
+                    || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(format!(
+                        "cloud.files.files[{idx}].checksum 的 {} 摘要长度或十六进制格式不合法",
+                        cs.algorithm.as_str()
+                    ));
+                }
+                Some(CloudChecksum {
+                    algorithm: cs.algorithm,
+                    value: hex,
+                })
+            }
+            None => None,
+        };
+        files.push(CloudFileItem {
+            id: item.id,
+            path: item.path,
+            size: item.size,
+            checksum,
+            complete: item.complete,
+            trashed: item.trashed,
+        });
+    }
+    Ok(CloudFilesOutput {
+        root_name: raw.root_name,
+        is_folder: raw.is_folder,
+        files,
+    })
+}
+
+/// 解析并校验 `cloud.link` 的 `ok` 载荷。
+pub fn parse_cloud_link_ok(value: serde_json::Value) -> Result<CloudLinkOutput, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        trashed: bool,
+        #[serde(default)]
+        gone: bool,
+    }
+    let raw: Raw =
+        serde_json::from_value(value).map_err(|err| format!("cloud.link 响应格式错误：{err}"))?;
+    if !raw.trashed && !raw.gone {
+        let Some(url) = raw.url.as_deref() else {
+            return Err("cloud.link 未标明 trashed/gone 时必须提供 url".to_owned());
+        };
+        validate_http_url(url, "cloud.link.url")?;
+    } else if let Some(url) = raw.url.as_deref() {
+        validate_http_url(url, "cloud.link.url")?;
+    }
+    let headers = validate_headers(raw.headers, "cloud.link.headers")?;
+    Ok(CloudLinkOutput {
+        url: raw.url,
+        headers,
+        trashed: raw.trashed,
+        gone: raw.gone,
+    })
+}
+
+/// 解析并校验 `cloud.cleanup` 的 `ok` 载荷。
+pub fn parse_cloud_cleanup_ok(value: serde_json::Value) -> Result<CloudCleanupOutput, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        #[serde(default = "default_true_bool")]
+        cleaned: bool,
+    }
+    let raw: Raw = serde_json::from_value(value)
+        .map_err(|err| format!("cloud.cleanup 响应格式错误：{err}"))?;
+    Ok(CloudCleanupOutput {
+        cleaned: raw.cleaned,
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -345,8 +345,12 @@ pub(crate) enum DraftKind {
         /// 要下的文件（[`crate::TorrentFile::index`]），至少一个
         wanted: Vec<i32>,
     },
-    /// 云离线：[`Draft::url`] 为磁力链接，没有请求头；开始后提交给网盘（要先登录），网盘下完后取回全部文件
-    Cloud { provider: CloudProvider },
+    /// 云离线：[`Draft::url`] 为磁力 / eD2k / 种子地址，交由实现了 `provides.cloud` 的插件离线并取回
+    Cloud {
+        provider: CloudProvider,
+        plugin: Option<String>,
+        user: String,
+    },
     /// 网页视频（插件解析）：[`Draft::url`] 为网页地址，请求头只能有 Cookie（解析与下载时带上）
     Web(Box<WebDraft>),
 }
@@ -471,6 +475,8 @@ pub struct TorrentSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudSpec {
     pub provider: CloudProvider,
+    /// 绑定的 `provides.cloud` 插件编号（历史内置 PikPak 迁出前的旧任务为 `None`，新任务或重新绑定后的任务为 `Some(plugin_id)`）。
+    pub plugin: Option<String>,
     /// 建任务时登录的账号的用户编号：网盘上的离线任务与文件只在这个账号下，换了账号要换回来才能继续
     pub user: String,
     /// 网盘上离线任务的编号；提交成了才有（新建时在本机先记下任务，开始运行后才提交）
@@ -515,10 +521,13 @@ impl WebSpec {
     }
 }
 
-/// 提供云离线的网盘。
+/// 提供云离线的来源类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudProvider {
+    /// 历史内置 PikPak 迁出前的旧任务记录（不再内置执行，需绑定 `provides.cloud` 插件继续）。
     PikPak,
+    /// 通用 `provides.cloud` 插件云离线任务。
+    Plugin,
 }
 
 /// 云离线任务里的一个文件：网盘下完、列出文件时记下。
@@ -530,7 +539,9 @@ pub struct CloudFile {
     pub path: String,
     /// 字节数
     pub size: u64,
-    /// 网盘给的 GCID（见 [`solen_cloud::pikpak::gcid`]），40 位小写十六进制
+    /// 期望摘要算法（历史 PikPak 旧记录固定为 `Some(ChecksumAlgorithm::Gcid)`，无摘要时为 `None`）。
+    pub checksum_algo: Option<crate::checksum::ChecksumAlgorithm>,
+    /// 期望摘要的小写十六进制值（与 `checksum_algo` 对应；无摘要时为空串）
     pub gcid: String,
     /// 已取回、核心装到了输出位置（还没校验）：输出位置上的东西是这个任务的，可以校验、不符时删
     pub fetched: bool,

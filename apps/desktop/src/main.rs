@@ -207,6 +207,17 @@ fn main() {
     if let Some(caller) = native_messaging::detect_invocation(&raw_args) {
         std::process::exit(native_messaging::run_stdio_bridge(caller));
     }
+    // 本机分权 MCP stdio 桥接模式（`solen --mcp-stdio`）：在初始化任何图形上下文前直接以标准输入输出转发至运行中桌面宿主。
+    if raw_args.iter().any(|arg| arg == "--mcp-stdio") {
+        let code = match resolve_data_dir() {
+            Ok(data_dir) => solen_control::run_mcp_stdio_bridge(&data_dir.mcp()),
+            Err(err) => {
+                eprintln!("无法定位 Solen 数据目录：{err}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     i18n::set_default(solen_app::Language::system());
     // 尽早注册已知的便携版崩溃日志目录（绝不创建目录或认领陌生 data/），确保 GPUI 平台与 DirectX
     // 初始化阶段发生 panic 时也能落盘到便携 data/crashes/；待完整解析数据目录后会再次更新。
@@ -401,6 +412,7 @@ fn main() {
                     cx.set_quit_mode(QuitMode::Explicit);
                     let update_dir = data_dir.update();
                     let control_file = data_dir.control();
+                    let mcp_file = data_dir.mcp();
                     let bridge_file = data_dir.browser_bridge();
                     let relaunch_retry_file = data_dir.relaunch_retry();
                     let data_dir_root = data_dir.root.clone();
@@ -424,7 +436,14 @@ fn main() {
                         cx,
                     );
                     main_window::install(tasks.clone(), pages, updates, cx);
-                    Control::install(tasks.clone(), control_file, control_port, portable, cx);
+                    Control::install(
+                        tasks.clone(),
+                        control_file,
+                        mcp_file,
+                        control_port,
+                        portable,
+                        cx,
+                    );
                     native_messaging::BrowserBridge::install(
                         tasks.clone(),
                         bridge_file,

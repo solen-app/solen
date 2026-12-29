@@ -121,6 +121,7 @@ const EXTENDED_STARTUPINFO_PRESENT: Dword = 0x0008_0000;
 const CREATE_NO_WINDOW: Dword = 0x0800_0000;
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 
+const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: Dword = 0x0000_0008;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
 
@@ -962,7 +963,8 @@ pub(crate) fn spawn(spec: &SpawnSpec, policy: Option<&Policy>) -> Result<Spawned
         .as_ref()
         .map(|dir| to_wide_nul(dir.as_os_str()));
 
-    let job = create_kill_on_close_job()?;
+    let allow_fork = policy.is_none_or(|p| p.allow_fork);
+    let job = create_kill_on_close_job(allow_fork)?;
 
     let (in_parent, in_child) = setup_stdio_pair(spec.stdin, true)?;
     let (out_parent, out_child) = setup_stdio_pair(spec.stdout, false)?;
@@ -1151,7 +1153,7 @@ fn win_handle_to_tokio_file(handle: WinHandle) -> tokio::fs::File {
     tokio::fs::File::from_std(std_file)
 }
 
-fn create_kill_on_close_job() -> Result<WinHandle, SpawnError> {
+fn create_kill_on_close_job(allow_fork: bool) -> Result<WinHandle, SpawnError> {
     // SAFETY: 创建匿名独立 Job Object，无需外部指针参数。
     let raw_job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     let job = WinHandle::new(raw_job).ok_or_else(|| {
@@ -1163,6 +1165,10 @@ fn create_kill_on_close_job() -> Result<WinHandle, SpawnError> {
     let mut info = JobObjectExtendedLimitInformation::default();
     // 刻意不开启 `JOB_OBJECT_LIMIT_BREAKAWAY_OK` 或 `SILENT_BREAKAWAY_OK`，杜绝子进程脱离进程树回收
     info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if !allow_fork {
+        info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.basic_limit_information.active_process_limit = 1;
+    }
     let job_raw = job.as_raw();
     let info_ptr = (&raw const info).cast::<c_void>();
     let info_size = core::mem::size_of::<JobObjectExtendedLimitInformation>() as Dword;

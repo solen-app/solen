@@ -51,7 +51,7 @@ mod web_task;
 mod web_tests;
 
 pub use batches::SubmitOutcome;
-pub use cloud::{CloudPhase, CloudProgress};
+pub use cloud::{CloudPhase, CloudPluginOption, CloudProgress};
 pub use output::{OutputEntries, OutputPreview};
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
@@ -80,7 +80,201 @@ use crate::{
     OutputKind, OutputSpec, SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec,
     TorrentInfo, TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
 };
-use solen_cloud::pikpak::{self, Session};
+use solen_cloud::pikpak;
+
+/// MCP 创建下载任务的幂等结果。
+#[derive(Debug, Clone)]
+pub struct McpCreateOutcome {
+    pub task: Task,
+    /// `true` 表示命中幂等键或同归一化 URL 在途任务，直接复用原任务而未重复新建。
+    pub deduplicated: bool,
+    /// 命中去重时的原因（`"idempotency_key"` 或 `"in_flight_url"`）。
+    pub deduplication_reason: Option<&'static str>,
+}
+
+/// 归一化下载 URL（供 MCP 幂等建单与同链接在途查重使用）：
+/// - 小写协议与主机名、去掉默认端口（HTTP 80 / HTTPS 443）、去掉 `#fragment`；
+/// - `magnet:` 链接提取标准化的 info_hash（统一小写，去重排序追踪器无关参数）。
+pub fn normalize_mcp_url(url: &Url) -> String {
+    if url.scheme().eq_ignore_ascii_case("magnet")
+        && let Some(hash) = crate::batch::magnet_info_hash(url)
+    {
+        return format!("magnet:?xt=urn:btih:{}", hash.to_ascii_lowercase());
+    }
+    let mut cloned = url.clone();
+    cloned.set_fragment(None);
+    let scheme = cloned.scheme().to_ascii_lowercase();
+    if (scheme == "http" && cloned.port() == Some(80))
+        || (scheme == "https" && cloned.port() == Some(443))
+    {
+        let _ = cloned.set_port(None);
+    }
+    cloned.as_str().to_owned()
+}
+
+/// 校验 MCP 创建下载的 HTTP/HTTPS 目标地址：阻断云元数据、内网重绑定域、未指定及本机回环地址。
+async fn validate_mcp_download_url(url: &Url) -> Result<(), Error> {
+    let Some(raw_host) = url.host_str() else {
+        return Err(Error::InvalidInput("下载链接缺少主机名".to_owned()));
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".internal")
+        || host.ends_with(".local")
+        || host.ends_with(".nip.io")
+        || host.ends_with(".sslip.io")
+        || host.ends_with(".xip.io")
+        || matches!(
+            host.as_str(),
+            "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+        )
+    {
+        return Err(Error::InvalidInput(format!(
+            "MCP 不允许创建指向本机、内网或云元数据主机的下载：{host}"
+        )));
+    }
+    let check_ip = |ip: std::net::IpAddr| -> Result<(), Error> {
+        let canonical = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        let blocked = match canonical {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if blocked {
+            return Err(Error::InvalidInput(format!(
+                "MCP 不允许创建指向本机回环或链路本地地址的下载：{canonical}"
+            )));
+        }
+        Ok(())
+    };
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return check_ip(ip);
+    }
+    let is_rfc2606_reserved = host == "test"
+        || host.ends_with(".test")
+        || host == "example"
+        || host.ends_with(".example")
+        || host == "invalid"
+        || host.ends_with(".invalid");
+    if !is_rfc2606_reserved {
+        let port = url.port_or_known_default().unwrap_or(80);
+        if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
+            for addr in addrs {
+                check_ip(addr.ip())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验 MCP 指定的保存目录严格落在用户默认下载目录 `base_folder` 之内（防止经 MCP 写任意系统或插件目录，含悬空符号链接逃逸）。
+fn validate_mcp_target_folder(base_folder: &Path, requested: &Path) -> Result<PathBuf, Error> {
+    if !requested.is_absolute() {
+        return Err(Error::RelativeFolder(requested.to_path_buf()));
+    }
+    if requested.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(Error::InvalidInput(
+            "MCP 保存目录不允许包含 '..' 或 '.' 路径段".to_owned(),
+        ));
+    }
+    let canonical_base = std::fs::canonicalize(base_folder)
+        .or_else(|_| std::path::absolute(base_folder))
+        .map_err(|cause| Error::Io {
+            action: crate::IoAction::Normalize,
+            path: base_folder.to_path_buf(),
+            cause,
+        })?;
+    // 先将路径重组为无尾斜杠的标准 PathBuf，防止 POSIX 尾斜杠触发悬空符号链接返回 NotFound
+    let normalized_req: PathBuf = requested.components().collect();
+    let mut existing = normalized_req.clone();
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(Error::InvalidInput(
+                        "MCP 保存目录路径中禁止包含符号链接".to_owned(),
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    break;
+                };
+                existing = parent.to_path_buf();
+            }
+            Err(cause) => {
+                return Err(Error::Io {
+                    action: crate::IoAction::Normalize,
+                    path: existing,
+                    cause,
+                });
+            }
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing)
+        .or_else(|_| std::path::absolute(&existing))
+        .map_err(|cause| Error::Io {
+            action: crate::IoAction::Normalize,
+            path: existing,
+            cause,
+        })?;
+    for seg in suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+    if !resolved.starts_with(&canonical_base) {
+        return Err(Error::InvalidInput(format!(
+            "MCP 保存目录必须位于默认下载目录（{}）或其子目录内",
+            canonical_base.display()
+        )));
+    }
+    // 最终基于 canonical_base 逐段检查每一层相对分量，彻底消除路径别名（如 `/tmp` vs `/private/tmp`）与尾斜杠差异
+    if let Ok(rel) = resolved.strip_prefix(&canonical_base) {
+        let mut cursor = canonical_base.clone();
+        for comp in rel.components() {
+            cursor.push(comp.as_os_str());
+            match std::fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Error::InvalidInput(
+                        "MCP 保存目录路径中禁止包含符号链接".to_owned(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(cause) => {
+                    return Err(Error::Io {
+                        action: crate::IoAction::Normalize,
+                        path: cursor,
+                        cause,
+                    });
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
 
 /// 同一任务两次进度事件之间至少隔多久：界面每秒最多重画十次进度。
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -1225,11 +1419,8 @@ struct Shared {
     language: watch::Sender<Option<crate::Language>>,
     /// 在做种的（含正在加入会话、还没开始的）：停止做种经它找到，登记与查询都在 `store` 锁内
     seeders: Mutex<HashMap<TaskId, SeedControl>>,
-    /// PikPak 的登录状态，各云离线任务共用（refresh_token 只能用一次，各用各的会互相作废）；第一次用到时照存储里的
-    /// 账号建，登录换掉、退出登录清掉
-    pikpak: Mutex<Option<Arc<Session>>>,
-    /// PikPak 的接口所在
-    pikpak_endpoints: pikpak::Endpoints,
+    /// MCP 创建下载任务时的幂等查重串行门（防超时并发重试造成 TOCTOU 重复建单）
+    mcp_create_gate: tokio::sync::Mutex<()>,
     /// 插件的状态、安装与认领
     plugins: plugins::Plugins,
     /// 插件原生 `login` / `browse` 活跃交互会话表
@@ -1406,7 +1597,7 @@ impl Service {
         mut store: Store,
         max_requests: NonZeroUsize,
         network: TorrentNetwork,
-        pikpak: pikpak::Endpoints,
+        _pikpak: pikpak::Endpoints,
         plugins: PluginConfig,
     ) -> Result<(Service, Events), Error> {
         let tx = store.transaction()?;
@@ -1543,8 +1734,7 @@ impl Service {
             seeding: watch::Sender::new(settings.seeding),
             language: watch::Sender::new(settings.language),
             seeders: Mutex::new(HashMap::new()),
-            pikpak: Mutex::new(None),
-            pikpak_endpoints: pikpak,
+            mcp_create_gate: tokio::sync::Mutex::new(()),
             plugins,
             plugin_flows: plugin_accounts::PluginFlows::new(),
             bulk_downloads: places::BulkDownloadRegistry::new(),
@@ -1728,11 +1918,6 @@ impl Service {
             }
             while set.join_next().await.is_some() {}
         });
-        // 在途的换令牌发出后旧的 refresh_token 即作废：等它收下、存好新的（一次接口请求的时限内）
-        let session = lock(&self.shared.pikpak).clone();
-        if let Some(session) = session {
-            runtime.block_on(session.settle());
-        }
         let flushed = self.flush();
         lock(&self.shared.video_choices).clear();
         lock(&self.shared.private_videos).clear();
@@ -2481,12 +2666,206 @@ impl Handle {
         self.shared.choose(id, answer, Some(&name))
     }
 
-    /// 把还没定下的磁力任务 `id` 交给网盘 `provider` 云离线（整包离线，不分文件），存到建任务时给的保存目录：在取
-    /// 种子信息的停掉，任务随即定下为云离线任务并开始；返回准备中的任务。任务已定下、来源不是磁力链接时报
-    /// [`Error::InvalidInput`]，没登录网盘时报 [`Error::NotLoggedIn`]，正在放弃时报 [`Error::Discarding`]。
+    /// 把还没定下的磁力 / eD2k / 种子任务 `id` 交给已就绪的 `provides.cloud` 云离线插件，存到建任务时给的保存目录。
     pub fn offload(&self, id: TaskId, provider: crate::CloudProvider) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
-        self.shared.offload(id, provider)
+        self.shared.offload(id, provider, None, None)
+    }
+
+    /// 把还没定下的磁力 / eD2k / 种子任务 `id` 交给指定 `provides.cloud` 插件与可选账号云离线。
+    pub fn offload_with_plugin(
+        &self,
+        id: TaskId,
+        plugin_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Task, Error> {
+        let _entered = self.runtime().enter();
+        self.shared.offload(
+            id,
+            crate::CloudProvider::Plugin,
+            Some(plugin_id),
+            account_id,
+        )
+    }
+
+    /// 列出所有已启用且声明了 `provides.cloud` 的插件及其当前账号就绪状态。
+    pub fn cloud_plugins(&self) -> Vec<CloudPluginOption> {
+        self.shared.cloud_plugins()
+    }
+
+    /// 将已有云离线任务（含历史内置 PikPak 迁出后遗留的未完成任务）显式绑定至指定 `provides.cloud` 插件与可选账号，
+    /// 保留全部本地分片与数据库进度以便无缝续传（绝不自动移交旧凭据）。
+    pub fn bind_cloud_plugin(
+        &self,
+        id: TaskId,
+        plugin_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Task, Error> {
+        let mut store = lock(&self.shared.store);
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        if lock(&self.shared.discarding).contains(&id) {
+            return Err(Error::Discarding(id));
+        }
+        if lock(&self.shared.running).contains_key(&id) {
+            return Err(Error::Running(id));
+        }
+        let tx = store.transaction()?;
+        let applied = self.shared.apply_unsaved(&tx)?;
+        let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+        if task.spec.cloud().is_none() {
+            return Err(Error::InvalidInput(
+                "仅云离线任务支持绑定云离线插件".to_owned(),
+            ));
+        }
+        let scheme = match task.spec.url.scheme() {
+            "ed2k" => solen_plugin::CloudScheme::Ed2k,
+            "file" => solen_plugin::CloudScheme::Torrent,
+            _ => solen_plugin::CloudScheme::Magnet,
+        };
+        let (resolved_plugin, resolved_account) =
+            self.shared
+                .resolve_ready_cloud_plugin_in(&tx, Some(plugin_id), account_id, scheme)?;
+        store::bind_cloud_plugin(&tx, id, &resolved_plugin, resolved_account.as_deref())?;
+        let updated = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+        self.shared.commit(tx, applied)?;
+        self.shared.events.send(Event::Changed {
+            task: Box::new(updated.clone()),
+        });
+        Ok(updated)
+    }
+
+    /// 检查旧 `cloud_account` 表中是否仍存有未清除的历史 PikPak 凭据（仅返回布尔值，绝不读取或移交令牌）。
+    pub fn has_legacy_pikpak_credentials(&self) -> Result<bool, Error> {
+        let mut store = lock(&self.shared.store);
+        let tx = store.transaction()?;
+        store::has_legacy_pikpak_account(&tx)
+    }
+
+    /// 应用户主动请求彻底清除旧 `cloud_account` 表中的历史 PikPak 凭据。
+    pub fn clear_legacy_pikpak_credentials(&self) -> Result<bool, Error> {
+        self.shared.write(store::clear_legacy_pikpak_account)
+    }
+
+    /// 本机分权 MCP 幂等创建下载任务：
+    /// 1. 优先按 `idempotency_key` 命中既有现存任务直接返回；
+    /// 2. 否则按归一化 URL 匹配在途/非终态任务（防止客户端超时重试引发重复建单重下）；
+    /// 3. 均未命中时新建任务并落库幂等键映射。
+    pub fn mcp_create_download(
+        &self,
+        raw_url: String,
+        folder: Option<PathBuf>,
+        filename: Option<String>,
+        idempotency_key: Option<String>,
+        paused: bool,
+    ) -> JoinHandle<Result<McpCreateOutcome, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            let _guard = shared.mcp_create_gate.lock().await;
+            let trimmed = raw_url.trim();
+            let parsed = if let Some(ed2k) = crate::intake::parse_ed2k_url(trimmed) {
+                ed2k
+            } else {
+                Url::parse(trimmed)
+                    .map_err(|err| Error::InvalidInput(format!("链接格式无效：{err}")))?
+            };
+            match parsed.scheme() {
+                "http" | "https" => {
+                    validate_mcp_download_url(&parsed).await?;
+                }
+                "magnet" | "ed2k" => {}
+                other => {
+                    return Err(Error::InvalidInput(format!(
+                        "MCP 创建下载仅支持 http、https、magnet 或 ed2k 链接（收到 {other}）"
+                    )));
+                }
+            }
+            let normalized = normalize_mcp_url(&parsed);
+            let clean_key = idempotency_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned);
+            if let Some(ref key) = clean_key
+                && key.len() > 128
+            {
+                return Err(Error::InvalidInput(
+                    "idempotency_key 长度不得超过 128 字节".to_owned(),
+                ));
+            }
+            let now = unix_now();
+            // 1. 检查幂等键与在途同归一化 URL
+            let (existing, default_folder) = {
+                let mut store = lock(&shared.store);
+                let tx = store.transaction()?;
+                let settings = store::settings(&tx)?;
+                if let Some(ref key) = clean_key
+                    && let Some(existing_id) = store::mcp_idempotency_lookup(&tx, key)?
+                    && let Some(task) = store::get(&tx, existing_id)?
+                {
+                    return Ok(McpCreateOutcome {
+                        task,
+                        deduplicated: true,
+                        deduplication_reason: Some("idempotency_key"),
+                    });
+                }
+                let tasks = store::list(&tx)?;
+                let in_flight = tasks.into_iter().find(|t| {
+                    matches!(
+                        t.status,
+                        Status::Preparing
+                            | Status::Running
+                            | Status::Queued
+                            | Status::Paused
+                            | Status::Waiting(_)
+                    ) && normalize_mcp_url(&t.spec.url) == normalized
+                });
+                (in_flight, settings.folder)
+            };
+            if let Some(task) = existing {
+                if let Some(ref key) = clean_key {
+                    shared.write(|tx| {
+                        store::mcp_idempotency_record(tx, key, &normalized, task.id, now)
+                    })?;
+                }
+                return Ok(McpCreateOutcome {
+                    task,
+                    deduplicated: true,
+                    deduplication_reason: Some("in_flight_url"),
+                });
+            }
+
+            let base_folder = default_folder.ok_or_else(|| {
+                Error::InvalidInput("未配置默认保存目录，无法通过 MCP 创建下载".to_owned())
+            })?;
+            let target_folder = match folder {
+                None => base_folder,
+                Some(requested) => validate_mcp_target_folder(&base_folder, &requested)?,
+            };
+            let intake = Intake {
+                url: parsed,
+                headers: Vec::new(),
+                post_body: None,
+                folder: target_folder,
+            };
+            let options = AddOptions {
+                suggested_filename: filename,
+                start_paused: paused,
+                ..AddOptions::default()
+            };
+            let task = shared.add_with_options(intake, options, now).await?;
+            if let Some(ref key) = clean_key {
+                shared.write(|tx| {
+                    store::mcp_idempotency_record(tx, key, &normalized, task.id, now)
+                })?;
+            }
+            Ok(McpCreateOutcome {
+                task,
+                deduplicated: false,
+                deduplication_reason: None,
+            })
+        })
     }
 
     /// 注册网页宿主：之后要到网页里找流的任务经它开网页，`pace` 为找流的几个时长。注册时宿主算作开得了网页。
@@ -3291,60 +3670,19 @@ impl Handle {
             .spawn_blocking(move || update::install(&downloaded.path, &downloaded.dir))
     }
 
-    /// 开始登录 PikPak（经设置里的代理）：要一个登录码，之后在后台按间隔问确认了没有，确认了即把账号记进存储、换上新的
-    /// 登录状态（之后开始的云离线任务用它）。返回的句柄在任何执行器上都可等待，释放它即取消；登录码过期报
-    /// [`Error::PikPak`]（[`pikpak::Error::LoginExpired`]）。
+    /// 内置 PikPak 已迁出为独立云离线插件，此兼容入口不再直接发起内置登录。
     pub fn login_pikpak(&self) -> AbortOnDropHandle<Result<PikPakLogin, Error>> {
-        let shared = self.shared.clone();
         AbortOnDropHandle::new(self.runtime().spawn(async move {
-            let http = hs_m3u8_core::HttpOptions {
-                proxy: shared.settings()?.proxy,
-                ..hs_m3u8_core::HttpOptions::default()
-            };
-            let endpoints = shared.pikpak_endpoints.clone();
-            let mut login = pikpak::login::start(&shared.engine, &http, &endpoints).await?;
-            let (user_code, url, expires_at) =
-                (login.user_code.clone(), login.url.clone(), login.expires_at);
-            let runtime = shared.runtime.clone();
-            let polling = runtime.spawn(async move {
-                loop {
-                    tokio::time::sleep(login.interval).await;
-                    match login.poll(&shared.engine, &http, &endpoints).await? {
-                        pikpak::login::Poll::Pending => {}
-                        pikpak::login::Poll::Done(account) => {
-                            // 照存储里的账号取（还没建时建出），与同时开始的任务用的是同一个
-                            let current = match shared.pikpak_session() {
-                                Ok(session) => Some(session),
-                                Err(Error::NotLoggedIn) => None,
-                                Err(error) => return Err(error),
-                            };
-                            match current {
-                                // 同一账号重新登录：在用的登录状态换上新令牌，在跑的任务不受影响
-                                Some(session) if session.user_id() == account.user_id => {
-                                    session.adopt(account).await?;
-                                }
-                                _ => {
-                                    let session = shared.new_pikpak_session(account.clone());
-                                    shared.set_pikpak(Some(&account), Some(session))?;
-                                }
-                            }
-                            return Ok(());
-                        }
-                    }
-                }
-            });
-            Ok(PikPakLogin {
-                user_code,
-                url,
-                expires_at,
-                done: AbortOnDropHandle::new(polling),
-            })
+            Err(Error::InvalidInput(
+                "内置 PikPak 已迁出为独立云离线插件，请在插件市场安装并登录对应云离线插件"
+                    .to_owned(),
+            ))
         }))
     }
 
-    /// 退出 PikPak：从存储里删掉账号，登录状态作废：在运行的云离线任务下一次调网盘时以登录失效停下，之后的要重新登录。
+    /// 兼容入口：彻底清除旧 `cloud_account` 表中历史遗留的 PikPak 凭据。
     pub fn logout_pikpak(&self) -> Result<(), Error> {
-        self.shared.set_pikpak(None, None)
+        self.clear_legacy_pikpak_credentials().map(|_| ())
     }
 
     /// 云离线任务的文件与各自下完没有（列出文件之前为空），任务不在运行时显示已下多少；没有这个任务时报
@@ -3356,11 +3694,9 @@ impl Handle {
         store::cloud_files(&tx, id)
     }
 
-    /// 登录了的 PikPak 账号的用户编号；没登录时为 None。
+    /// 内置 PikPak 已迁出为独立云离线插件：绝不自动读取旧 `cloud_account` 凭据，始终返回 `None`。
     pub fn pikpak_user(&self) -> Result<Option<String>, Error> {
-        let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        Ok(store::pikpak_account(&tx)?.map(|account| account.user_id))
+        Ok(None)
     }
 
     /// BT 任务存着的续传数据里的种子信息：任务不在运行时显示要下多少、已下多少。没有这个 BT 任务时报
@@ -4007,7 +4343,7 @@ impl Handle {
             let data_root = store.path().and_then(Path::parent).map(Path::to_path_buf);
             let tx = store.transaction()?;
             let settings = store::settings(&tx)?;
-            let pikpak_configured = store::pikpak_account(&tx)?.is_some();
+            let pikpak_configured = store::has_legacy_pikpak_account(&tx)?;
             let tasks = store::list(&tx)?;
             let batches = crate::batch_store::list_batches(&tx)?;
             (data_root, settings, pikpak_configured, tasks, batches)
@@ -4409,22 +4745,6 @@ fn unix_now() -> i64 {
 }
 
 impl Shared {
-    /// 把 PikPak 账号记成 `account`（None 为退出登录），提交了才换上登录状态 `session`、作废旧的；提交与换在 `store` 锁内
-    /// 做，与旧登录状态换了令牌要写存储的（见 [`Shared::new_pikpak_session`]）不会交错。写不进时什么也不换。
-    fn set_pikpak(
-        &self,
-        account: Option<&pikpak::Account>,
-        session: Option<Arc<Session>>,
-    ) -> Result<(), Error> {
-        let mut store = lock(&self.store);
-        let tx = store.transaction()?;
-        let applied = self.apply_unsaved(&tx)?;
-        store::set_pikpak_account(&tx, account)?;
-        self.commit(tx, applied)?;
-        self.replace_pikpak(session);
-        Ok(())
-    }
-
     /// 在一个事务里先补写没写进去的结束状态，再做 `f`，然后提交（见 [`Shared::commit`]）。
     fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T, Error>) -> Result<T, Error> {
         self.write_in(&mut lock(&self.store), f)
@@ -5725,9 +6045,19 @@ impl Shared {
                 web_task::check_headers(&draft.headers)?;
                 None
             }
-            DraftKind::Cloud { provider } => {
-                let mut spec =
-                    self.cloud_spec(draft.url, folder, *provider, !draft.headers.is_empty())?;
+            DraftKind::Cloud {
+                provider,
+                plugin,
+                user,
+            } => {
+                let mut spec = self.cloud_spec(
+                    draft.url,
+                    folder,
+                    *provider,
+                    plugin.clone(),
+                    user.clone(),
+                    !draft.headers.is_empty(),
+                )?;
                 spec.source_page = draft.source_page.clone();
                 spec.source_browser = draft.source_browser;
                 return commit(Established {
@@ -5736,7 +6066,7 @@ impl Shared {
                     resume: None,
                     overwrite: false,
                     renamed_from: None,
-                    plugin_account: None,
+                    plugin_account: draft.plugin_account.as_deref(),
                 })
                 .map(|_| EstablishOutcome::Settled);
             }
@@ -6233,27 +6563,28 @@ impl Shared {
         }
     }
 
-    /// 云离线任务的规格：把磁力链接 `url` 交给网盘 `provider`（属于现在登录的账号）；提交、等网盘下完都在任务的运行里
-    /// 做，失败的以任务失败报出。内容的根到列出文件时才在保存目录 `folder` 里定下。带了请求头（`has_headers`）、不是
-    /// 磁力链接时报 [`Error::InvalidInput`]，没登录时报 [`Error::NotLoggedIn`]。
+    /// 云离线任务的规格：把 `magnet:` / `ed2k://` / `.torrent` 交给已就绪的 `provides.cloud` 插件。
     fn cloud_spec(
         self: &Arc<Self>,
         url: Url,
         folder: PathBuf,
         provider: crate::CloudProvider,
+        plugin: Option<String>,
+        user: String,
         has_headers: bool,
     ) -> Result<TaskSpec, Error> {
         if has_headers {
             return Err(Error::InvalidInput("云离线任务没有请求头".to_owned()));
         }
-        if url.scheme() != "magnet" {
-            return Err(Error::InvalidInput("云离线只收磁力链接".to_owned()));
+        if !matches!(url.scheme(), "magnet" | "ed2k" | "file") {
+            return Err(Error::InvalidInput(
+                "云离线仅支持 magnet、ed2k 链接或 .torrent 种子".to_owned(),
+            ));
         }
-        let crate::CloudProvider::PikPak = provider;
-        let session = self.pikpak_session()?;
         let spec = CloudSpec {
             provider,
-            user: session.user_id().to_owned(),
+            plugin,
+            user,
             job: None,
             before: None,
             folder,
@@ -10154,17 +10485,6 @@ fn output_options(task: &Task) -> Result<OutputOptions, Error> {
         };
     }
     Ok(options)
-}
-
-/// 调用接口失败时服务器可能已处理了请求（见 [`Engine::call`]）：可能已发出，或已收到响应头而没读完响应体。
-fn may_have_taken_effect(error: &hs_m3u8_core::Error) -> bool {
-    matches!(
-        error,
-        hs_m3u8_core::Error::Call {
-            sent: hs_m3u8_core::Sent::Maybe | hs_m3u8_core::Sent::Answered { .. },
-            ..
-        }
-    )
 }
 
 /// `apply_unsaved` 写进事务、待提交后从内存待补写表清理的条目。

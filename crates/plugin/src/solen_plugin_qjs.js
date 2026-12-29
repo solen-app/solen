@@ -1,0 +1,618 @@
+// Solen QuickJS-NG 受控插件引导层（通过 `qjs --std --memory-limit <kb> -I solen_plugin_qjs.js -m <entry.js> serve` 加载）。
+// 启动瞬间捕获最小 stdio 与事件循环句柄至 IIFE 私有闭包，立即从 globalThis 移除 std / os / bjson，
+// 仅向插件暴露受控异步 `globalThis.host`（http / crypto / kv）与协议通信接口 `globalThis.solen`。
+
+(function () {
+  "use strict";
+
+  const _std = globalThis.std;
+  const _os = globalThis.os;
+  if (!_std || !_os) {
+    throw new Error("solen_plugin_qjs bootstrap requires --std");
+  }
+
+  const _inFd = _std.in.fileno();
+  const _out = _std.out;
+  const _err = _std.err;
+  const _exit = _std.exit;
+  const _read = _os.read;
+  const _setReadHandler = _os.setReadHandler;
+  const _setTimeout = _os.setTimeout;
+  const _clearTimeout = _os.clearTimeout;
+
+  // 立即摘除底层模块全局入口与直接 eval，阻断插件脚本直接访问文件系统、环境变量或执行动态代码。
+  delete globalThis.std;
+  delete globalThis.os;
+  delete globalThis.bjson;
+  delete globalThis.eval;
+
+  function writeStderr(text) {
+    try {
+      _err.puts(String(text));
+      _err.flush();
+    } catch (_) {
+      // 忽略标准错误写入异常
+    }
+  }
+
+  // 重定向 print 与 console 到 stderr，严禁污染 stdout 协议流。
+  globalThis.print = function (...args) {
+    writeStderr(args.map((a) => String(a)).join(" ") + "\n");
+  };
+  const _console = Object.freeze({
+    log: (...args) => writeStderr(args.map(formatLogArg).join(" ") + "\n"),
+    info: (...args) => writeStderr(args.map(formatLogArg).join(" ") + "\n"),
+    warn: (...args) => writeStderr("[warn] " + args.map(formatLogArg).join(" ") + "\n"),
+    error: (...args) => writeStderr("[error] " + args.map(formatLogArg).join(" ") + "\n"),
+    debug: (...args) => writeStderr("[debug] " + args.map(formatLogArg).join(" ") + "\n"),
+  });
+  globalThis.console = _console;
+  if (typeof globalThis.setTimeout !== "function") {
+    globalThis.setTimeout = _setTimeout;
+  }
+  if (typeof globalThis.clearTimeout !== "function") {
+    globalThis.clearTimeout = _clearTimeout;
+  }
+
+  function formatLogArg(val) {
+    if (typeof val === "string") return val;
+    try {
+      return JSON.stringify(val);
+    } catch (_) {
+      return String(val);
+    }
+  }
+
+  // 纯 ASCII 安全 JSON 序列化（转义全部非 ASCII 字符与非法浮点，符合 Solen 协议第 3 节）。
+  function encodeProtocolJson(obj) {
+    const raw = JSON.stringify(obj, (_key, value) => {
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        return null;
+      }
+      return value;
+    });
+    let out = "";
+    for (let i = 0; i < raw.length; i++) {
+      const code = raw.charCodeAt(i);
+      if (code < 0x80) {
+        out += raw[i];
+      } else {
+        out += "\\u" + code.toString(16).padStart(4, "0");
+      }
+    }
+    return out;
+  }
+
+  function sendFrame(obj) {
+    _out.puts(encodeProtocolJson(obj) + "\n");
+    _out.flush();
+  }
+
+  // Base64 编码（无外部依赖，供 Uint8Array -> host.* 二进制传输）。
+  const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function bytesToBase64(bytes) {
+    let out = "";
+    const len = bytes.length;
+    for (let i = 0; i < len; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < len ? bytes[i + 1] : 0;
+      const c = i + 2 < len ? bytes[i + 2] : 0;
+      const triple = (a << 16) | (b << 8) | c;
+      out += B64_CHARS[(triple >> 18) & 63];
+      out += B64_CHARS[(triple >> 12) & 63];
+      out += i + 1 < len ? B64_CHARS[(triple >> 6) & 63] : "=";
+      out += i + 2 < len ? B64_CHARS[triple & 63] : "=";
+    }
+    return out;
+  }
+
+  // UTF-8 流式解码器（正确处理跨块多字节 UTF-8 字符）。
+  function decodeUtf8(bytes) {
+    let out = "";
+    let i = 0;
+    const len = bytes.length;
+    while (i < len) {
+      const b0 = bytes[i++];
+      if (b0 < 0x80) {
+        out += String.fromCharCode(b0);
+      } else if ((b0 & 0xe0) === 0xc0 && i < len) {
+        const b1 = bytes[i++];
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+      } else if ((b0 & 0xf0) === 0xe0 && i + 1 < len) {
+        const b1 = bytes[i++];
+        const b2 = bytes[i++];
+        out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+      } else if ((b0 & 0xf8) === 0xf0 && i + 2 < len) {
+        const b1 = bytes[i++];
+        const b2 = bytes[i++];
+        const b3 = bytes[i++];
+        const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      } else {
+        out += "\ufffd";
+      }
+    }
+    return out;
+  }
+
+  function normalizeBinaryInput(data) {
+    if (typeof data === "string") {
+      return { utf8: data };
+    }
+    if (data instanceof Uint8Array) {
+      return { base64: bytesToBase64(data) };
+    }
+    if (data instanceof ArrayBuffer) {
+      return { base64: bytesToBase64(new Uint8Array(data)) };
+    }
+    if (ArrayBuffer.isView(data)) {
+      return { base64: bytesToBase64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) };
+    }
+    if (data && typeof data === "object") {
+      const out = {};
+      if (typeof data.utf8 === "string") out.utf8 = data.utf8;
+      if (typeof data.base64 === "string") out.base64 = data.base64;
+      if (typeof data.hex === "string") out.hex = data.hex;
+      return out;
+    }
+    throw new TypeError("binary input must be string, Uint8Array, or { utf8 | base64 | hex }");
+  }
+
+  // Host 反向 RPC 状态。
+  let nextHostId = 1;
+  const pendingHostCalls = new Map();
+  let currentReqId = null;
+
+  class HostError extends Error {
+    constructor(kind, message) {
+      super(message || "host operation failed");
+      this.name = "HostError";
+      this.kind = kind || "other";
+    }
+  }
+
+  class PluginFailError extends Error {
+    constructor(kind, message, reason) {
+      super(message || "plugin error");
+      this.name = "PluginFailError";
+      this.kind = kind || "other";
+      this.reason = reason || null;
+    }
+  }
+
+  function callHost(op, params, explicitReqId) {
+    ensureReaderStarted();
+    const hostId = nextHostId++;
+    const reqId = explicitReqId !== undefined ? explicitReqId : currentReqId;
+    return new Promise((resolve, reject) => {
+      pendingHostCalls.set(hostId, { resolve, reject });
+      sendFrame({
+        host_id: hostId,
+        req_id: reqId === undefined ? null : reqId,
+        host_op: op,
+        params: params || {},
+      });
+    });
+  }
+
+  function makeHostApi(boundReqId) {
+    const httpRequest = (opts) => {
+      if (!opts || typeof opts !== "object" || typeof opts.url !== "string") {
+        return Promise.reject(new HostError("invalid_input", "host.http.request requires { url }"));
+      }
+      const payload = {
+        url: opts.url,
+        method: opts.method || "GET",
+      };
+      if (opts.headers && typeof opts.headers === "object") {
+        payload.headers = opts.headers;
+      }
+      if (opts.body instanceof Uint8Array) {
+        payload.bodyBase64 = bytesToBase64(opts.body);
+      } else if (opts.body instanceof ArrayBuffer) {
+        payload.bodyBase64 = bytesToBase64(new Uint8Array(opts.body));
+      } else if (typeof opts.body === "string") {
+        payload.body = opts.body;
+      } else if (opts.body !== undefined && opts.body !== null) {
+        payload.body = JSON.stringify(opts.body);
+      }
+      if (typeof opts.bodyBase64 === "string") {
+        payload.bodyBase64 = opts.bodyBase64;
+      }
+      if (typeof opts.timeoutMs === "number") {
+        payload.timeoutMs = opts.timeoutMs;
+      }
+      if (typeof opts.followRedirects === "boolean") {
+        payload.followRedirects = opts.followRedirects;
+      }
+      if (typeof opts.responseType === "string") {
+        payload.responseType = opts.responseType;
+      }
+      return callHost("http.request", payload, boundReqId);
+    };
+
+    const http = Object.freeze({
+      request: httpRequest,
+      get(url, opts) {
+        return httpRequest(Object.assign({}, opts || {}, { url, method: "GET" }));
+      },
+      post(url, body, opts) {
+        const merged = Object.assign({}, opts || {}, { url, method: "POST" });
+        if (body !== undefined && merged.body === undefined && merged.bodyBase64 === undefined) {
+          merged.body = body;
+        }
+        return httpRequest(merged);
+      },
+    });
+
+    const crypto = Object.freeze({
+      digest(algorithm, data) {
+        return callHost(
+          "crypto.digest",
+          { algorithm: String(algorithm), data: normalizeBinaryInput(data) },
+          boundReqId
+        ).then((res) => (typeof res === "string" ? res : res.hex));
+      },
+      hmac(algorithm, key, data) {
+        return callHost(
+          "crypto.hmac",
+          {
+            algorithm: String(algorithm),
+            key: normalizeBinaryInput(key),
+            data: normalizeBinaryInput(data),
+          },
+          boundReqId
+        );
+      },
+      randomBytes(length) {
+        return callHost("crypto.randomBytes", { length: Number(length) }, boundReqId).then((res) =>
+          typeof res === "string" ? res : res.hex
+        );
+      },
+    });
+
+    const kv = Object.freeze({
+      get(key) {
+        return callHost("kv.get", { key: String(key) }, boundReqId).then((res) =>
+          res && Object.prototype.hasOwnProperty.call(res, "value") ? res.value : null
+        );
+      },
+      set(key, value) {
+        return callHost("kv.set", { key: String(key), value }, boundReqId).then(() => undefined);
+      },
+      delete(key) {
+        return callHost("kv.delete", { key: String(key) }, boundReqId).then((res) =>
+          Boolean(res && res.deleted)
+        );
+      },
+      list(prefix) {
+        const params = prefix === undefined || prefix === null ? {} : { prefix: String(prefix) };
+        return callHost("kv.list", params, boundReqId).then((res) =>
+          res && Array.isArray(res.keys) ? res.keys : []
+        );
+      },
+    });
+
+    return Object.freeze({ http, crypto, kv, HostError });
+  }
+
+  const rootHost = makeHostApi(undefined);
+  globalThis.host = rootHost;
+
+  // 协议消息循环与处理器分发。
+  const opHandlers = new Map();
+  let customMessageListener = null;
+  let customDispatch = null;
+  let pluginMeta = null;
+  let helloHandler = null;
+  let readerStarted = false;
+  const activeContexts = new Map();
+
+  // 指数扩容接收缓冲，避免大响应下每 16 KiB 整块拷贝导致 O(N^2) 内存放大
+  let pendingBuf = new Uint8Array(16384);
+  let pendingLen = 0;
+  const readChunkBuf = new ArrayBuffer(16384);
+  const readChunkView = new Uint8Array(readChunkBuf);
+
+  function appendPending(src, count) {
+    const needed = pendingLen + count;
+    if (needed > pendingBuf.length) {
+      let nextCap = pendingBuf.length || 16384;
+      while (nextCap < needed) {
+        nextCap *= 2;
+      }
+      const grown = new Uint8Array(nextCap);
+      grown.set(pendingBuf.subarray(0, pendingLen), 0);
+      pendingBuf = grown;
+    }
+    pendingBuf.set(src.subarray(0, count), pendingLen);
+    pendingLen = needed;
+  }
+
+  function processRawLine(lineStr) {
+    if (!lineStr || !lineStr.trim()) return;
+    let msg;
+    try {
+      msg = JSON.parse(lineStr);
+    } catch (err) {
+      writeStderr("invalid JSON from host: " + String(err) + "\n");
+      return;
+    }
+
+    // 1. 宿主对插件 `host_op` 反向调用的回复帧
+    if (msg && typeof msg.host_id === "number") {
+      const waiter = pendingHostCalls.get(msg.host_id);
+      if (waiter) {
+        pendingHostCalls.delete(msg.host_id);
+        if (msg.error) {
+          waiter.reject(new HostError(msg.error.kind, msg.error.message));
+        } else {
+          waiter.resolve(msg.ok);
+        }
+      }
+      return;
+    }
+
+    // 2. 若插件注册了原始消息监听，直接移交
+    if (customMessageListener) {
+      Promise.resolve(customMessageListener(msg)).catch((err) => {
+        writeStderr("solen message listener error: " + String(err) + "\n");
+      });
+      return;
+    }
+
+    // 3. 标准 Solen 协议请求帧
+    handleProtocolRequest(msg);
+  }
+
+  function createRequestContext(reqId, req) {
+    let cancelled = false;
+    const cancelListeners = [];
+    const ctx = {
+      id: reqId,
+      req,
+      host: makeHostApi(reqId),
+      get isCancelled() {
+        return cancelled;
+      },
+      checkCancelled() {
+        if (cancelled) {
+          throw new PluginFailError("cancelled", "request cancelled");
+        }
+      },
+      onCancel(cb) {
+        if (typeof cb !== "function") return;
+        if (cancelled) {
+          try {
+            cb();
+          } catch (_) {
+            // 忽略回调异常
+          }
+        } else {
+          cancelListeners.push(cb);
+        }
+      },
+      stage(name) {
+        sendFrame({ id: reqId, stage: String(name) });
+      },
+      progress(bytes, total) {
+        sendFrame({
+          id: reqId,
+          progress: {
+            bytes: bytes === undefined || bytes === null ? null : Number(bytes),
+            total: total === undefined || total === null ? null : Number(total),
+          },
+        });
+      },
+      _markCancelled() {
+        if (cancelled) return;
+        cancelled = true;
+        while (cancelListeners.length > 0) {
+          const cb = cancelListeners.shift();
+          try {
+            cb();
+          } catch (_) {
+            // 忽略回调异常
+          }
+        }
+      },
+    };
+    return ctx;
+  }
+
+  function handleProtocolRequest(msg) {
+    if (!msg || typeof msg.id !== "number" || typeof msg.op !== "string") {
+      return;
+    }
+    const reqId = msg.id;
+    const op = msg.op;
+
+    if (op === "cancel") {
+      const targetId = msg.target_id;
+      const targetCtx = activeContexts.get(targetId);
+      if (targetCtx) {
+        targetCtx._markCancelled();
+      }
+      sendFrame({ id: reqId, ok: { cancelled: true } });
+      return;
+    }
+
+    if (op === "control") {
+      const handler = opHandlers.get("control");
+      if (handler) {
+        runHandler(reqId, msg, handler);
+      } else {
+        sendFrame({ id: reqId, ok: {} });
+      }
+      return;
+    }
+
+    if (op === "shutdown") {
+      const handler = opHandlers.get("shutdown");
+      const finish = () => {
+        sendFrame({ id: reqId, ok: {} });
+        _setReadHandler(_inFd, null);
+        _exit(0);
+      };
+      if (handler) {
+        Promise.resolve()
+          .then(() => handler(createRequestContext(reqId, msg), msg))
+          .then(finish, finish);
+      } else {
+        finish();
+      }
+      return;
+    }
+
+    if (op === "hello") {
+      const handler = helloHandler || opHandlers.get("hello");
+      if (handler) {
+        runHandler(reqId, msg, handler);
+      } else if (pluginMeta) {
+        const ack = {
+          id: pluginMeta.id,
+          version: pluginMeta.version,
+          ops: pluginMeta.ops,
+        };
+        if (pluginMeta.protocol !== undefined) ack.protocol = pluginMeta.protocol;
+        if (pluginMeta.ui_version !== undefined) ack.ui_version = pluginMeta.ui_version;
+        if (pluginMeta.session !== undefined) ack.session = pluginMeta.session;
+        if (pluginMeta.contracts !== undefined) ack.contracts = pluginMeta.contracts;
+        sendFrame({ id: reqId, ok: ack });
+      } else if (customDispatch) {
+        runHandler(reqId, msg, customDispatch);
+      } else {
+        sendFrame({
+          id: reqId,
+          error: { kind: "other", message: "plugin did not register hello handler" },
+        });
+      }
+      return;
+    }
+
+    const handler = opHandlers.get(op) || customDispatch;
+    if (!handler) {
+      sendFrame({
+        id: reqId,
+        error: { kind: "unsupported", message: "unsupported op: " + op },
+      });
+      return;
+    }
+    runHandler(reqId, msg, handler);
+  }
+
+  function runHandler(reqId, req, handler) {
+    const ctx = createRequestContext(reqId, req);
+    activeContexts.set(reqId, ctx);
+    const prevReqId = currentReqId;
+    currentReqId = reqId;
+    let promise;
+    try {
+      promise = Promise.resolve(handler(ctx, req));
+    } catch (err) {
+      promise = Promise.reject(err);
+    } finally {
+      currentReqId = prevReqId;
+    }
+    promise.then(
+      (result) => {
+        activeContexts.delete(reqId);
+        if (ctx.isCancelled) {
+          sendFrame({
+            id: reqId,
+            error: { kind: "cancelled", message: "request cancelled" },
+          });
+          return;
+        }
+        sendFrame({ id: reqId, ok: result === undefined ? {} : result });
+      },
+      (err) => {
+        activeContexts.delete(reqId);
+        if (err && (err instanceof PluginFailError || err instanceof HostError)) {
+          const payload = { kind: err.kind || "other", message: err.message || String(err) };
+          if (err.reason) payload.reason = err.reason;
+          sendFrame({ id: reqId, error: payload });
+        } else if (ctx.isCancelled) {
+          sendFrame({
+            id: reqId,
+            error: { kind: "cancelled", message: "request cancelled" },
+          });
+        } else {
+          const message = err && err.message ? String(err.message) : String(err);
+          sendFrame({ id: reqId, error: { kind: "other", message } });
+        }
+      }
+    );
+  }
+
+  function ensureReaderStarted() {
+    if (readerStarted) return;
+    readerStarted = true;
+    _setReadHandler(_inFd, () => {
+      const n = _read(_inFd, readChunkBuf, 0, readChunkBuf.byteLength);
+      if (n <= 0) {
+        _setReadHandler(_inFd, null);
+        // 清理未决 host 调用
+        for (const waiter of pendingHostCalls.values()) {
+          waiter.reject(new HostError("cancelled", "host pipe closed"));
+        }
+        pendingHostCalls.clear();
+        _exit(0);
+        return;
+      }
+      appendPending(readChunkView, n);
+      let start = 0;
+      for (let i = 0; i < pendingLen; i++) {
+        if (pendingBuf[i] === 0x0a) {
+          let end = i;
+          if (end > start && pendingBuf[end - 1] === 0x0d) {
+            end -= 1;
+          }
+          const line = decodeUtf8(pendingBuf.subarray(start, end));
+          start = i + 1;
+          processRawLine(line);
+        }
+      }
+      if (start > 0) {
+        const remain = pendingLen - start;
+        if (remain > 0) {
+          pendingBuf.copyWithin(0, start, pendingLen);
+        }
+        pendingLen = remain;
+      }
+    });
+  }
+
+  globalThis.solen = Object.freeze({
+    PluginFailError,
+    HostError,
+    fail(kind, message, reason) {
+      throw new PluginFailError(kind, message, reason);
+    },
+    meta(info) {
+      pluginMeta = info;
+    },
+    onHello(fn) {
+      helloHandler = fn;
+    },
+    on(op, fn) {
+      opHandlers.set(String(op), fn);
+    },
+    serve(fn) {
+      if (typeof fn === "function") {
+        customDispatch = fn;
+      }
+      ensureReaderStarted();
+    },
+    run() {
+      ensureReaderStarted();
+    },
+    send(frame) {
+      sendFrame(frame);
+    },
+    onMessage(fn) {
+      customMessageListener = fn;
+      ensureReaderStarted();
+    },
+  });
+})();

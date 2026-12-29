@@ -15,14 +15,15 @@ use tokio::sync::{
 use tokio_util::sync::CancellationToken;
 
 use crate::contracts::{ContractKind, runtime_hello_contracts};
+use crate::host_ops::{HostOpFrame, HostOpsContext, extract_request_instance_hosts};
 use crate::manifest::{
     LoadedPlugin, Manifest, Op, PROTOCOL_V2, PROTOCOL_V3, Permission, RuntimeKind, SessionMode,
     SessionScope, UI_VERSIONS,
 };
 use crate::protocol::{CookieReason, HelloAck, PluginError, WireError};
 use crate::runner::{
-    HELLO_TIMEOUT, REPLY_LIMIT, STDERR_TAIL, STDERR_WAIT, STOP_WAIT, classify_spawn_error,
-    clean_spawn_spec, materialize_sdk,
+    HELLO_TIMEOUT, QUICKJS_MEMORY_LIMIT_KB, REPLY_LIMIT, STDERR_TAIL, STDERR_WAIT, STOP_WAIT,
+    classify_spawn_error, clean_spawn_spec, materialize_qjs_sdk, materialize_sdk,
 };
 
 /// `login` / `browse` 打开会话（`event: "open"`）的单次请求终态限时（30 秒）。
@@ -554,6 +555,8 @@ struct RawFrame {
 struct PendingEntry {
     intermediate_tx: Option<mpsc::UnboundedSender<IntermediateEvent>>,
     done_tx: oneshot::Sender<Result<TerminalReply, PluginError>>,
+    cancel: CancellationToken,
+    request_hosts: BTreeSet<String>,
     task_id: Option<i64>,
     download_speed_limit: Option<u64>,
     is_download: bool,
@@ -571,9 +574,12 @@ pub struct MultiplexSpawnSpec {
     pub base_cache_dir: PathBuf,
     pub sdk_dir: PathBuf,
     pub effective_settings: BTreeMap<String, serde_json::Value>,
+    /// 仅包含用户实际保存的设置项（绝不含 `manifest.settings[*].default`，供 `host.http` 判定用户显式配置的实例主机）。
+    pub user_settings: BTreeMap<String, serde_json::Value>,
     pub initial_proxy: String,
     pub initial_speed_limit: Option<u64>,
     pub slot_gates: Arc<SlotGateRegistry>,
+    pub kv_lock: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// 绑定在某 `MultiplexProc` 上的活跃交互 `flow` 守卫：存活期间阻止空闲回收与提前排干，进程重置时自动感知。
@@ -608,6 +614,10 @@ pub struct MultiplexProc {
     slot_data_dir: PathBuf,
     slot_cache_dir: PathBuf,
     suppress_stderr: bool,
+    host_ops: HostOpsContext,
+    busy_reply_tx: tokio::sync::mpsc::Sender<String>,
+    proc_cancel: CancellationToken,
+    current_proxy: Mutex<String>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, PendingEntry>>,
@@ -681,28 +691,50 @@ impl MultiplexProc {
         std::fs::create_dir_all(&spec.sdk_dir).map_err(|err| {
             PluginError::Broken(format!("创建目录 {} 失败：{err}", spec.sdk_dir.display()))
         })?;
-        let sdk_path = materialize_sdk(&spec.sdk_dir)?;
-        let python = spec
-            .runtimes
-            .get(&RuntimeKind::Python)
-            .expect("上方已核对 Python 运行时存在");
-
-        let mut command = clean_spawn_spec(python);
-        command
-            .current_dir(&slot_data_dir)
-            .env("TMPDIR", &tmp_dir)
-            .env("TEMP", &tmp_dir)
-            .env("TMP", &tmp_dir)
-            .arg("-I")
-            .arg("-X")
-            .arg("utf8")
-            .arg(&sdk_path)
-            .arg("--boot")
-            .arg(&spec.plugin.dir)
-            .arg(&spec.plugin.manifest.entry);
-        if let Some(site_dir) = &spec.site_dir {
-            command.arg(site_dir);
-        }
+        let is_qjs_only = spec.plugin.manifest.is_quickjs_only();
+        let (sdk_path, mut command, primary_program) = if is_qjs_only {
+            let qjs_sdk = materialize_qjs_sdk(&spec.sdk_dir)?;
+            let qjs = spec
+                .runtimes
+                .get(&RuntimeKind::QuickJs)
+                .expect("上方已核对 QuickJS 运行时存在");
+            let mut cmd = clean_spawn_spec(qjs);
+            cmd.current_dir(&slot_data_dir)
+                .env("TMPDIR", &tmp_dir)
+                .env("TEMP", &tmp_dir)
+                .env("TMP", &tmp_dir)
+                .arg("--std")
+                .arg("--memory-limit")
+                .arg(QUICKJS_MEMORY_LIMIT_KB)
+                .arg("-I")
+                .arg(&qjs_sdk)
+                .arg("-m")
+                .arg(spec.plugin.entry_path())
+                .arg("serve");
+            (qjs_sdk, cmd, qjs.clone())
+        } else {
+            let py_sdk = materialize_sdk(&spec.sdk_dir)?;
+            let python = spec
+                .runtimes
+                .get(&RuntimeKind::Python)
+                .expect("上方已核对 Python 运行时存在");
+            let mut cmd = clean_spawn_spec(python);
+            cmd.current_dir(&slot_data_dir)
+                .env("TMPDIR", &tmp_dir)
+                .env("TEMP", &tmp_dir)
+                .env("TMP", &tmp_dir)
+                .arg("-I")
+                .arg("-X")
+                .arg("utf8")
+                .arg(&py_sdk)
+                .arg("--boot")
+                .arg(&spec.plugin.dir)
+                .arg(&spec.plugin.manifest.entry);
+            if let Some(site_dir) = &spec.site_dir {
+                cmd.arg(site_dir);
+            }
+            (py_sdk, cmd, python.clone())
+        };
         command
             .stdin(StdioMode::Piped)
             .stdout(StdioMode::Piped)
@@ -713,7 +745,7 @@ impl MultiplexProc {
             })
             .kill_on_drop(true);
 
-        let mut effective_python = python.clone();
+        let mut effective_primary = primary_program.clone();
         let mut sandbox_policy: Option<solen_sandbox::Policy> = None;
         if !spec
             .plugin
@@ -732,13 +764,13 @@ impl MultiplexProc {
                 let policy = build_slot_sandbox_policy(
                     &spec.plugin,
                     &spec.runtimes,
-                    python,
+                    &primary_program,
                     &sdk_path,
                     spec.site_dir.as_deref(),
                     &slot_data_dir,
                     &slot_cache_dir,
                 )?;
-                effective_python = policy.effective_program(python);
+                effective_primary = policy.effective_program(&primary_program);
                 sandbox_policy = Some(policy);
             }
         }
@@ -781,8 +813,10 @@ impl MultiplexProc {
             .runtimes
             .iter()
             .filter_map(|kind| {
-                let path = if *kind == RuntimeKind::Python {
-                    Some(&effective_python)
+                let path = if (!is_qjs_only && *kind == RuntimeKind::Python)
+                    || (is_qjs_only && *kind == RuntimeKind::QuickJs)
+                {
+                    Some(&effective_primary)
                 } else {
                     spec.runtimes.get(kind)
                 };
@@ -790,6 +824,13 @@ impl MultiplexProc {
             })
             .collect();
 
+        let host_ops = HostOpsContext::new_with_kv_lock(
+            &spec.plugin.manifest,
+            &spec.user_settings,
+            slot_data_dir.clone(),
+            spec.kv_lock
+                .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(()))),
+        );
         let hello_account = if role == SessionRole::Account {
             spec.account_id.as_deref()
         } else {
@@ -814,6 +855,8 @@ impl MultiplexProc {
             &mut stdout,
             &spec.plugin.manifest,
             &hello,
+            &host_ops,
+            &spec.initial_proxy,
             cancel,
         )
         .await;
@@ -839,11 +882,16 @@ impl MultiplexProc {
         };
 
         let plugin_id = spec.plugin.manifest.id.clone();
+        let (busy_reply_tx, mut busy_reply_rx) = tokio::sync::mpsc::channel::<String>(64);
         let proc = Arc::new(Self {
             slot_key: spec.slot_key,
             slot_data_dir,
             slot_cache_dir,
             suppress_stderr,
+            host_ops,
+            busy_reply_tx,
+            proc_cancel: CancellationToken::new(),
+            current_proxy: Mutex::new(spec.initial_proxy.clone()),
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
@@ -865,6 +913,40 @@ impl MultiplexProc {
         spec.slot_gates.register_proc(&plugin_id, &proc);
 
         let proc_bg = proc.clone();
+        // 单一常驻有界拒绝帧回写任务：满额时不再为每条超限帧无界 spawn，彻底防 stdout 刷帧 OOM；
+        // 写 stdin 全程监听 proc_cancel，强杀子进程时立即释放 stdin 锁，绝不与 lifecycle 死锁。
+        let proc_busy = proc.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = proc_busy.proc_cancel.cancelled() => break,
+                    maybe_line = busy_reply_rx.recv() => {
+                        let Some(reply) = maybe_line else {
+                            break;
+                        };
+                        let write_fut = async {
+                            let mut stdin_guard = proc_busy.stdin.lock().await;
+                            if let Some(stdin) = stdin_guard.as_mut() {
+                                let line = format!("{reply}\n");
+                                if stdin.write_all(line.as_bytes()).await.is_ok() {
+                                    let _ = stdin.flush().await;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        let keep_going = tokio::select! {
+                            () = proc_busy.proc_cancel.cancelled() => false,
+                            ok = write_fut => ok,
+                        };
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let handle = tokio::spawn(async move {
             run_multiplex_lifecycle(
                 proc_bg,
@@ -1067,6 +1149,9 @@ impl MultiplexProc {
                     if let Some(proxy) = proxy {
                         self.control_direct
                             .store(proxy.is_empty(), Ordering::Release);
+                        proxy.clone_into(
+                            &mut self.current_proxy.lock().expect("current_proxy 锁不会中毒"),
+                        );
                     }
                     Ok(())
                 }
@@ -1206,6 +1291,14 @@ impl MultiplexProc {
         target_id: u64,
         mut target_done_rx: oneshot::Receiver<Result<TerminalReply, PluginError>>,
     ) -> Result<TerminalReply, PluginError> {
+        if let Some(entry) = self
+            .pending
+            .lock()
+            .expect("pending 锁不会中毒")
+            .get(&target_id)
+        {
+            entry.cancel.cancel();
+        }
         let cancel_payload = serde_json::json!({
             "op": "cancel",
             "target_id": target_id,
@@ -1252,6 +1345,14 @@ impl MultiplexProc {
         target_done_rx: oneshot::Receiver<Result<TerminalReply, PluginError>>,
         timeout_err: PluginError,
     ) -> Result<TerminalReply, PluginError> {
+        if let Some(entry) = self
+            .pending
+            .lock()
+            .expect("pending 锁不会中毒")
+            .get(&target_id)
+        {
+            entry.cancel.cancel();
+        }
         let cancel_payload = serde_json::json!({
             "op": "cancel",
             "target_id": target_id,
@@ -1325,6 +1426,7 @@ impl MultiplexProc {
             return Err(PluginError::Replacing);
         };
 
+        let request_hosts = extract_request_instance_hosts(&payload);
         let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
         payload
             .as_object_mut()
@@ -1340,6 +1442,8 @@ impl MultiplexProc {
                 PendingEntry {
                     intermediate_tx,
                     done_tx,
+                    cancel: CancellationToken::new(),
+                    request_hosts,
                     task_id: options.task_id,
                     download_speed_limit: options.download_speed_limit,
                     is_download: options.is_download,
@@ -1439,6 +1543,8 @@ async fn greet_multiplex(
     stdout: &mut BufReader<ChildStdout>,
     manifest: &Manifest,
     hello: &serde_json::Value,
+    host_ops: &HostOpsContext,
+    initial_proxy: &str,
     cancel: &CancellationToken,
 ) -> Result<HelloAck, GreetFailure> {
     let wrote = async {
@@ -1451,6 +1557,7 @@ async fn greet_multiplex(
     }
 
     let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    let empty_hosts = BTreeSet::new();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut partial = Vec::new();
@@ -1475,6 +1582,49 @@ async fn greet_multiplex(
             return Err(GreetFailure::Broken(format!(
                 "hello 单行响应超过 {REPLY_LIMIT} 字节"
             )));
+        }
+        if let Ok(host_frame) = serde_json::from_str::<HostOpFrame>(&line) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let reply = match tokio::time::timeout(
+                rem,
+                host_ops.execute(
+                    host_frame,
+                    Some(initial_proxy),
+                    &empty_hosts,
+                    cancel.child_token(),
+                ),
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err(_) => {
+                    return Err(GreetFailure::Broken(format!(
+                        "hello 阶段 host_op 超过 {} 秒未响应",
+                        HELLO_TIMEOUT.as_secs()
+                    )));
+                }
+            };
+            let write_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let write_res = tokio::time::timeout(write_rem, async {
+                stdin.write_all(format!("{reply}\n").as_bytes()).await?;
+                stdin.flush().await
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    return Err(GreetFailure::Broken(format!(
+                        "写入 hello 阶段 host_op 响应失败：{err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(GreetFailure::Broken(format!(
+                        "写入 hello 阶段 host_op 响应超过 {} 秒超时",
+                        HELLO_TIMEOUT.as_secs()
+                    )));
+                }
+            }
+            continue;
         }
         let env: RawFrame = serde_json::from_str(&line)
             .map_err(|err| GreetFailure::Broken(format!("hello 响应不是合法 JSON：{err}")))?;
@@ -1613,10 +1763,16 @@ async fn run_multiplex_lifecycle(
     };
 
     proc.closed.store(true, Ordering::Release);
-    let taken_stdin = proc.stdin.lock().await.take();
+    proc.proc_cancel.cancel();
 
     match decision {
         StopDecision::GracefulShutdown => {
+            let taken_stdin = tokio::time::timeout(Duration::from_secs(2), async {
+                proc.stdin.lock().await.take()
+            })
+            .await
+            .ok()
+            .flatten();
             if let Some(stdin) = taken_stdin {
                 let shutdown_id = proc.next_id.fetch_add(1, Ordering::AcqRel);
                 let _ =
@@ -1630,16 +1786,17 @@ async fn run_multiplex_lifecycle(
             fail_all_remaining(&proc, None, "插件进程已关闭", false);
         }
         StopDecision::ForceKill { cause_id, reason } => {
-            drop(taken_stdin);
+            // 先强杀子进程（立刻关闭管道读端并唤醒所有阻塞于 stdin 的回写任务），再回收 stdin 锁，杜绝死锁。
             force_kill_child(&mut child).await;
+            let _ = proc.stdin.lock().await.take();
             if let Some(mut reading) = stderr_task.take() {
                 let _ = tokio::time::timeout(STDERR_WAIT, &mut reading).await;
             }
             fail_all_remaining(&proc, cause_id, &reason, cause_id.is_some());
         }
         StopDecision::UnexpectedExit(reason) => {
-            drop(taken_stdin);
             force_kill_child(&mut child).await;
+            let _ = proc.stdin.lock().await.take();
             if let Some(mut reading) = stderr_task.take() {
                 let _ = tokio::time::timeout(STDERR_WAIT, &mut reading).await;
             }
@@ -1649,7 +1806,56 @@ async fn run_multiplex_lifecycle(
     }
 }
 
-fn dispatch_multiplex_line(proc: &MultiplexProc, raw_line: &str) -> Result<(), String> {
+fn dispatch_multiplex_line(proc: &Arc<MultiplexProc>, raw_line: &str) -> Result<(), String> {
+    // 优先识别插件发出的宿主受控反向调用帧（含 `host_id` 与 `host_op`），在 spawn 前先取信号量防无界 spawn OOM。
+    if let Ok(host_frame) = serde_json::from_str::<HostOpFrame>(raw_line) {
+        let Some(permit) = proc.host_ops.try_acquire_permit() else {
+            let busy = HostOpsContext::busy_reply(host_frame.host_id);
+            if proc.busy_reply_tx.try_send(busy.to_string()).is_err() {
+                return Err(
+                    "插件反向宿主调用并发超限且有界拒绝队列已满，强制终止异常子进程".to_owned(),
+                );
+            }
+            return Ok(());
+        };
+        let (req_cancel, req_hosts) = match host_frame.req_id {
+            Some(req_id) => proc
+                .pending
+                .lock()
+                .expect("pending 锁不会中毒")
+                .get(&req_id)
+                .map(|entry| (entry.cancel.child_token(), entry.request_hosts.clone()))
+                .unwrap_or_else(|| (proc.proc_cancel.child_token(), BTreeSet::new())),
+            None => (proc.proc_cancel.child_token(), BTreeSet::new()),
+        };
+        let proxy = proc
+            .current_proxy
+            .lock()
+            .expect("current_proxy 锁不会中毒")
+            .clone();
+        let proc_bg = proc.clone();
+        tokio::spawn(async move {
+            let reply = proc_bg
+                .host_ops
+                .execute_with_permit(permit, host_frame, Some(&proxy), &req_hosts, req_cancel)
+                .await;
+            let write_fut = async {
+                let mut stdin_guard = proc_bg.stdin.lock().await;
+                if let Some(stdin) = stdin_guard.as_mut() {
+                    let line = format!("{reply}\n");
+                    if stdin.write_all(line.as_bytes()).await.is_ok() {
+                        let _ = stdin.flush().await;
+                    }
+                }
+            };
+            tokio::select! {
+                () = proc_bg.proc_cancel.cancelled() => {}
+                () = write_fut => {}
+            }
+        });
+        return Ok(());
+    }
+
     let frame: RawFrame =
         serde_json::from_str(raw_line).map_err(|err| format!("响应不是合法的协议 JSON：{err}"))?;
     let max_allocated = proc.next_id.load(Ordering::Acquire);
@@ -1712,6 +1918,7 @@ fn fail_all_remaining(
     reason: &str,
     collateral_for_peers: bool,
 ) {
+    proc.proc_cancel.cancel();
     {
         let mut tokens = proc.flow_tokens.lock().expect("flow_tokens 锁不会中毒");
         for tok in tokens.drain(..) {
@@ -1734,6 +1941,7 @@ fn fail_all_remaining(
     proc.settled_notify.notify_waiters();
 
     for (req_id, entry) in drained {
+        entry.cancel.cancel();
         let decorated = proc.decorate_reason(reason, entry.suppress_stderr);
         let err = if let Some(error) = proc.control_error() {
             error
@@ -1788,26 +1996,37 @@ fn format_reason(reason: &str, stderr: &Arc<Mutex<String>>, suppress_stderr: boo
 fn build_slot_sandbox_policy(
     plugin: &LoadedPlugin,
     runtimes: &BTreeMap<RuntimeKind, PathBuf>,
-    python: &Path,
+    primary_runtime: &Path,
     sdk_path: &Path,
     site_dir: Option<&Path>,
     slot_data_dir: &Path,
     slot_cache_dir: &Path,
 ) -> Result<solen_sandbox::Policy, PluginError> {
     let mut policy = solen_sandbox::Policy::new();
-    policy
-        .allow_python_runtime(python)
-        .map_err(|err| PluginError::Broken(format!("解析 Python 沙盒路径失败：{err}")))?;
-    for kind in &plugin.manifest.runtimes {
-        if *kind == RuntimeKind::Python {
-            continue;
+    let is_qjs_only = plugin.manifest.is_quickjs_only();
+    if is_qjs_only {
+        policy.allow_exec_file(primary_runtime);
+        if let Ok(real_rt) = std::fs::canonicalize(primary_runtime)
+            && real_rt != *primary_runtime
+        {
+            policy.allow_exec_file(real_rt);
         }
-        if let Some(rt_path) = runtimes.get(kind) {
-            policy.allow_exec_file(rt_path);
-            if let Ok(real_rt) = std::fs::canonicalize(rt_path)
-                && real_rt != *rt_path
-            {
-                policy.allow_exec_file(real_rt);
+        policy.forbid_network().forbid_fork();
+    } else {
+        policy
+            .allow_python_runtime(primary_runtime)
+            .map_err(|err| PluginError::Broken(format!("解析 Python 沙盒路径失败：{err}")))?;
+        for kind in &plugin.manifest.runtimes {
+            if *kind == RuntimeKind::Python {
+                continue;
+            }
+            if let Some(rt_path) = runtimes.get(kind) {
+                policy.allow_exec_file(rt_path);
+                if let Ok(real_rt) = std::fs::canonicalize(rt_path)
+                    && real_rt != *rt_path
+                {
+                    policy.allow_exec_file(real_rt);
+                }
             }
         }
     }
@@ -1816,11 +2035,13 @@ fn build_slot_sandbox_policy(
         .parent()
         .expect("materialize_sdk 始终写出到 sdk-<hash> 子目录下");
     policy.allow_read_only_dir(sdk_version_dir);
-    if let Some(site_dir) = site_dir {
-        policy.allow_read_map_dir(site_dir);
+    if !is_qjs_only {
+        if let Some(site_dir) = site_dir {
+            policy.allow_read_map_dir(site_dir);
+        }
+        policy
+            .allow_read_write_dir(slot_data_dir)
+            .allow_read_write_dir(slot_cache_dir);
     }
-    policy
-        .allow_read_write_dir(slot_data_dir)
-        .allow_read_write_dir(slot_cache_dir);
     Ok(policy)
 }

@@ -84,8 +84,9 @@ pub use browser::{
 };
 pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
 pub use checksum::{
-    ChecksumAlgorithm, ChecksumMatch, ChecksumMode, Checksums, compare as compare_checksum,
-    compute as compute_checksum, parse_expected as parse_expected_checksum, sha256_hex,
+    ChecksumAlgorithm, ChecksumMatch, ChecksumMode, Checksums, Gcid, compare as compare_checksum,
+    compute as compute_checksum, compute_algorithm as compute_checksum_algorithm, gcid_piece_size,
+    parse_expected as parse_expected_checksum, sha256_hex,
 };
 pub use crash::{set_crash_dir, write_crash_log, write_startup_error_log};
 pub use data_dir::{DataDir, clear_relaunch_retry, take_relaunch_retry, write_relaunch_retry};
@@ -152,12 +153,13 @@ pub use schedule::{
 };
 pub use service::{
     AddOptions, Answer, AppendSubtitles, AppendSubtitlesOutcome, AppendableSubtitleTrack,
-    BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event,
-    Events, GitHub, Handle, MediaStreamKind, MediaStreamOrigin, MediaWarning, MismatchItem, Offer,
-    OutputEntries, OutputPreview, PasteProbeHandle, PasteVideoPreview, PasteVideoProbe,
-    PikPakLogin, PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, RequiredTracksCheck,
-    Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome,
-    UnconfirmedSource, UpdateDownload, WebProgress, can_append_subtitles, default_web_subtitles,
+    BrowserVideo, CloudPhase, CloudPluginOption, CloudProgress, Downloaded, DuplicateChoice,
+    DuplicateOffer, Event, Events, GitHub, Handle, McpCreateOutcome, MediaStreamKind,
+    MediaStreamOrigin, MediaWarning, MismatchItem, Offer, OutputEntries, OutputPreview,
+    PasteProbeHandle, PasteVideoPreview, PasteVideoProbe, PikPakLogin, PluginConfig, Recognized,
+    ReplaceInput, ReplaceOutcome, RequiredTracksCheck, Resolved, Service, Setting, Snapshot, Stage,
+    Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload,
+    WebProgress, can_append_subtitles, default_web_subtitles, normalize_mcp_url,
     resolve_required_hls_tracks, resolve_required_web_tracks, subtitle_format_label,
 };
 pub use settings::{

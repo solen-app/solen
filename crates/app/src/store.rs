@@ -23,6 +23,7 @@ use crate::{
     Settings, Status, StreamPlayerMode, Task, TaskId, TaskSpec, Theme, TorrentSpec, UpdateMode,
     WebSpec, naming,
 };
+#[cfg(test)]
 use solen_cloud::pikpak::Account;
 use solen_plugin::{FormatKey, Permission, Track};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
@@ -31,7 +32,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 45] = [
+const MIGRATIONS: [Migration; 46] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -77,7 +78,250 @@ const MIGRATIONS: [Migration; 45] = [
     crate::transcode_store::migrate_v43,
     crate::postprocess_store::migrate_v44,
     crate::video_store::migrate_v45,
+    migrate_v46_cloud_and_mcp,
 ];
+
+/// 第 46 版：开放通用云离线协议（`provides.cloud`）任务列与多算法文件摘要、以及默认关闭的分权本机 MCP 设置与幂等表。
+fn migrate_v46_cloud_and_mcp(tx: &Transaction<'_>) -> Result<(), Error> {
+    let counter = task_counter(tx)?;
+    tx.execute_batch(
+        "CREATE TABLE task_v46 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL CHECK (kind IN ('pending', 'hls', 'file', 'torrent', 'cloud', 'web')),
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            headers TEXT NOT NULL,
+            source_page TEXT,
+            source_browser TEXT CHECK (source_browser IS NULL OR source_browser IN ('chrome', 'edge', 'firefox')),
+            preference TEXT,
+            output_kind TEXT CHECK (output_kind IN ('mp4', 'hls', 'both')),
+            mp4_path TEXT,
+            hls_path TEXT,
+            live INTEGER CHECK (live IN (0, 1)),
+            audio_only INTEGER NOT NULL DEFAULT 0 CHECK (audio_only IN (0, 1)),
+            file_path TEXT,
+            file_length INTEGER CHECK (file_length >= 0),
+            file_accepts_ranges INTEGER CHECK (file_accepts_ranges IN (0, 1)),
+            file_etag TEXT,
+            file_etag_origin TEXT,
+            file_last_modified TEXT,
+            file_content_type TEXT,
+            chunk_size INTEGER CHECK (chunk_size > 0),
+            torrent_info_hash TEXT UNIQUE CHECK (length(torrent_info_hash) = 40
+                                                 AND torrent_info_hash NOT GLOB '*[^0-9a-f]*'),
+            torrent_root TEXT,
+            torrent_resume BLOB,
+            torrent_trusted INTEGER CHECK (torrent_trusted IN (0, 1)),
+            torrent_seeding INTEGER CHECK (torrent_seeding IN (0, 1)),
+            cloud_provider TEXT CHECK (cloud_provider IN ('pikpak', 'plugin')),
+            cloud_plugin TEXT CHECK (cloud_plugin IS NULL OR (kind = 'cloud' AND cloud_plugin != '')),
+            cloud_user TEXT CHECK (cloud_user != ''),
+            cloud_job TEXT CHECK (cloud_job != ''),
+            cloud_before TEXT CHECK (cloud_before IS NULL OR cloud_job IS NULL),
+            cloud_folder TEXT,
+            cloud_root TEXT,
+            web_extractor TEXT CHECK (web_extractor != ''),
+            web_video_id TEXT CHECK (web_video_id != ''),
+            web_video TEXT CHECK (web_video != ''),
+            web_audio TEXT CHECK (web_audio != ''),
+            web_container TEXT CHECK (web_container IN ('mp4', 'matroska', 'original')),
+            web_path TEXT,
+            web_plugin TEXT CHECK (web_plugin != ''),
+            folder TEXT,
+            auto_categorize INTEGER NOT NULL DEFAULT 1 CHECK (auto_categorize IN (0, 1)),
+            ask TEXT CHECK (ask IN ('quality', 'files', 'stream', 'confirm', 'page-challenge', 'page-login',
+                                    'page-play', 'components', 'duplicate', 'account-required')),
+            pending_torrent BLOB,
+            work_dir TEXT,
+            status TEXT NOT NULL CHECK (status IN ('preparing', 'waiting', 'running', 'queued', 'paused', 'failed',
+                                                   'done', 'discard-unfinished')),
+            error TEXT,
+            failure TEXT CHECK (
+                (status = 'failed') = (failure IS NOT NULL)
+                AND (failure IS NULL
+                     OR failure IN ('network', 'certificate', 'disk', 'output-taken', 'source-changed', 'not-expected',
+                                    'malformed', 'stalled', 'nothing-to-write', 'mp4-unsupported', 'unsupported',
+                                    'unrecoverable', 'cloud-login', 'cloud-quota', 'cloud-failed', 'cloud-api',
+                                    'integrity', 'web-login', 'web-geo', 'web-extract', 'web-gone',
+                                    'web-changed', 'web-denied', 'web-blocked', 'web-cookies',
+                                    'web-cookies-denied', 'plugin', 'other')
+                     OR failure GLOB 'status:[0-9][0-9][0-9]')
+            ),
+            cookie_reason TEXT CHECK (cookie_reason IS NULL OR (failure IS 'web-cookies' AND json_valid(cookie_reason))),
+            created_at INTEGER NOT NULL,
+            finished_at INTEGER,
+            active_ms INTEGER NOT NULL DEFAULT 0 CHECK (active_ms >= 0),
+            total INTEGER CHECK (total >= 0),
+            duration_ms INTEGER CHECK (duration_ms >= 0),
+            bytes INTEGER CHECK (bytes >= 0),
+            width INTEGER CHECK (width > 0),
+            height INTEGER CHECK (height > 0),
+            write_only INTEGER NOT NULL DEFAULT 0 CHECK (write_only IN (0, 1)),
+            queue_pos INTEGER NOT NULL DEFAULT 0,
+            speed_limit INTEGER CHECK (speed_limit > 0),
+            overwrite INTEGER NOT NULL DEFAULT 0 CHECK (overwrite IN (0, 1)),
+            renamed_from TEXT CHECK (renamed_from != ''),
+            sha256 TEXT CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+            md5 TEXT CHECK (length(md5) = 32 AND md5 NOT GLOB '*[^0-9a-f]*'),
+            expected_checksum TEXT CHECK (expected_checksum != ''),
+            batch_id INTEGER,
+            plugin_account TEXT CHECK (plugin_account != '' AND length(plugin_account) <= 128),
+            account_wait TEXT CHECK (account_wait IS NULL OR (json_valid(account_wait) AND json_type(account_wait) = 'object')),
+            web_saved_bytes INTEGER NOT NULL DEFAULT 0 CHECK (web_saved_bytes >= 0),
+            recording TEXT CHECK (
+                recording IS NULL OR (kind = 'hls' AND live = 1 AND json_valid(recording) AND json_type(recording) = 'object')
+            ),
+            segment_bytes INTEGER NOT NULL DEFAULT 0 CHECK (
+                segment_bytes = 0 OR (segment_bytes = 1 AND kind = 'hls' AND bytes IS NOT NULL)
+            ),
+            browser_videos TEXT CHECK (
+                browser_videos IS NULL OR (kind = 'pending' AND source_browser IS NOT NULL
+                AND json_valid(browser_videos) AND json_type(browser_videos) = 'array')
+            ),
+            proxy TEXT CHECK (
+                proxy IS NULL OR proxy IN ('system','direct') OR proxy GLOB 'url:?*'
+            ),
+            reselect_video INTEGER NOT NULL DEFAULT 0 CHECK (reselect_video IN (0, 1)),
+            private_headers INTEGER NOT NULL DEFAULT 0 CHECK (private_headers IN (0, 1)),
+            page_tracks TEXT CHECK (
+                page_tracks IS NULL OR (kind='web' AND private_headers=0 AND json_valid(page_tracks) AND json_array_length(page_tracks)=2)
+            ),
+            video_copy INTEGER NOT NULL DEFAULT 0 CHECK (video_copy IN (0,1)),
+            hls_container TEXT NOT NULL DEFAULT 'mp4' CHECK (hls_container IN ('mp4', 'matroska')),
+            hls_subtitles TEXT NOT NULL DEFAULT 'embed' CHECK (hls_subtitles IN ('embed', 'srt', 'both')),
+            media_summary TEXT CHECK (media_summary IS NULL OR (json_valid(media_summary) AND json_type(media_summary) = 'object')),
+            scheduled_at INTEGER CHECK (scheduled_at IS NULL OR scheduled_at > 0),
+            torrent_sequential INTEGER NOT NULL DEFAULT 0 CHECK (torrent_sequential IN (0, 1)),
+            torrent_first_last INTEGER NOT NULL DEFAULT 0 CHECK (torrent_first_last IN (0, 1)),
+            hls_clip_start_ms INTEGER CHECK (hls_clip_start_ms IS NULL OR (kind = 'hls' AND live = 0 AND hls_clip_start_ms >= 0)),
+            hls_clip_end_ms INTEGER CHECK (hls_clip_end_ms IS NULL OR (hls_clip_start_ms IS NOT NULL AND hls_clip_end_ms > hls_clip_start_ms)),
+            failure_detail TEXT CHECK (failure_detail IS NULL OR (json_valid(failure_detail) AND json_type(failure_detail) = 'object')),
+            live_options TEXT CHECK (live_options IS NULL OR (kind = 'hls' AND live = 1 AND json_valid(live_options) AND json_type(live_options) = 'object')),
+            flv_live INTEGER NOT NULL DEFAULT 0 CHECK (flv_live IN (0, 1) AND (flv_live = 0 OR (kind = 'hls' AND live = 1))),
+            flv_segments TEXT CHECK (flv_segments IS NULL OR (flv_live = 1 AND json_valid(flv_segments) AND json_type(flv_segments) = 'array')),
+            web_subtitles TEXT CHECK (web_subtitles IS NULL OR (kind = 'web' AND json_valid(web_subtitles) AND json_type(web_subtitles) = 'array')),
+            web_subtitle_delivery TEXT CHECK (web_subtitle_delivery IS NULL OR (kind = 'web' AND web_subtitle_delivery IN ('embed', 'srt', 'both'))),
+            CHECK (status != 'preparing' OR kind = 'pending'),
+            CHECK (status != 'waiting' OR kind = 'pending' OR (kind = 'web' AND ask = 'account-required')),
+            CHECK (status NOT IN ('running', 'queued', 'done') OR kind != 'pending'),
+            CHECK ((status = 'waiting') = (ask IS NOT NULL)),
+            CHECK ((ask IS 'account-required') = (account_wait IS NOT NULL)),
+            CHECK (kind IN ('pending', 'web', 'cloud') OR plugin_account IS NULL),
+            CHECK (kind = 'web' OR web_saved_bytes = 0),
+            CHECK ((kind = 'pending') = (folder IS NOT NULL)),
+            CHECK (kind != 'pending' OR work_dir IS NULL),
+            CHECK (pending_torrent IS NULL OR (kind = 'pending' AND torrent_info_hash IS NOT NULL)),
+            CHECK (kind != 'hls' OR (preference IS NOT NULL AND output_kind IS NOT NULL AND live IS NOT NULL)),
+            CHECK (kind = 'hls' OR (preference IS NULL AND output_kind IS NULL AND live IS NULL AND mp4_path IS NULL
+                                    AND hls_path IS NULL AND total IS NULL AND write_only = 0)),
+            CHECK ((kind = 'file') = (file_path IS NOT NULL AND file_accepts_ranges IS NOT NULL)),
+            CHECK (kind = 'file' OR (file_path IS NULL AND file_accepts_ranges IS NULL AND file_length IS NULL
+                                     AND file_etag IS NULL AND file_etag_origin IS NULL AND file_last_modified IS NULL
+                                     AND file_content_type IS NULL AND chunk_size IS NULL)),
+            CHECK ((kind = 'torrent') = (torrent_root IS NOT NULL AND torrent_resume IS NOT NULL
+                                         AND torrent_trusted IS NOT NULL AND torrent_seeding IS NOT NULL)),
+            CHECK (kind = 'torrent' OR (torrent_root IS NULL AND torrent_resume IS NULL AND torrent_trusted IS NULL
+                                        AND torrent_seeding IS NULL)),
+            CHECK (kind != 'torrent' OR torrent_info_hash IS NOT NULL),
+            CHECK (kind IN ('torrent', 'pending') OR torrent_info_hash IS NULL),
+            CHECK (torrent_seeding IS NOT 1 OR status = 'done'),
+            CHECK (kind != 'torrent' OR (work_dir IS NULL AND headers = '[]')),
+            CHECK ((kind = 'cloud') = (cloud_provider IS NOT NULL AND cloud_user IS NOT NULL
+                                       AND cloud_folder IS NOT NULL)),
+            CHECK (kind = 'cloud' OR (cloud_provider IS NULL AND cloud_plugin IS NULL AND cloud_user IS NULL AND cloud_job IS NULL
+                                      AND cloud_before IS NULL AND cloud_folder IS NULL AND cloud_root IS NULL)),
+            CHECK (kind != 'cloud' OR (headers = '[]' AND (cloud_root IS NULL) = (work_dir IS NULL)
+                                       AND (cloud_root IS NULL OR cloud_job IS NOT NULL))),
+            CHECK ((kind = 'web') = (web_extractor IS NOT NULL AND web_video_id IS NOT NULL
+                                     AND web_container IS NOT NULL AND web_path IS NOT NULL
+                                     AND web_plugin IS NOT NULL)),
+            CHECK (kind = 'web' OR (web_extractor IS NULL AND web_video_id IS NULL AND web_video IS NULL
+                                    AND web_audio IS NULL AND web_container IS NULL AND web_path IS NULL
+                                    AND web_plugin IS NULL)),
+            CHECK (kind != 'web' OR ((web_video IS NOT NULL OR web_audio IS NOT NULL) AND work_dir IS NOT NULL))
+        ) STRICT;
+        INSERT INTO task_v46 (
+            id, kind, title, url, headers, source_page, source_browser, preference, output_kind, mp4_path, hls_path,
+            live, audio_only, file_path, file_length, file_accepts_ranges, file_etag, file_etag_origin,
+            file_last_modified, file_content_type, chunk_size, torrent_info_hash, torrent_root,
+            torrent_resume, torrent_trusted, torrent_seeding, cloud_provider, cloud_plugin, cloud_user, cloud_job,
+            cloud_before, cloud_folder, cloud_root, web_extractor, web_video_id, web_video, web_audio,
+            web_container, web_path, web_plugin, folder, auto_categorize, ask, pending_torrent,
+            work_dir, status, error, failure, cookie_reason, created_at, finished_at, active_ms,
+            total, duration_ms, bytes, width, height, write_only, queue_pos, speed_limit, overwrite,
+            renamed_from, sha256, md5, expected_checksum, batch_id, plugin_account, account_wait,
+            web_saved_bytes, recording, segment_bytes, browser_videos, proxy, reselect_video,
+            private_headers, page_tracks, video_copy, hls_container, hls_subtitles, media_summary,
+            scheduled_at, torrent_sequential, torrent_first_last, hls_clip_start_ms, hls_clip_end_ms,
+            failure_detail, live_options, flv_live, flv_segments, web_subtitles, web_subtitle_delivery
+        )
+        SELECT
+            id, kind, title, url, headers, source_page, source_browser, preference, output_kind, mp4_path, hls_path,
+            live, audio_only, file_path, file_length, file_accepts_ranges, file_etag, file_etag_origin,
+            file_last_modified, file_content_type, chunk_size, torrent_info_hash, torrent_root,
+            torrent_resume, torrent_trusted, torrent_seeding, cloud_provider, NULL, cloud_user, cloud_job,
+            cloud_before, cloud_folder, cloud_root, web_extractor, web_video_id, web_video, web_audio,
+            web_container, web_path, web_plugin, folder, auto_categorize, ask, pending_torrent,
+            work_dir, status, error, failure, cookie_reason, created_at, finished_at, active_ms,
+            total, duration_ms, bytes, width, height, write_only, queue_pos, speed_limit, overwrite,
+            renamed_from, sha256, md5, expected_checksum, batch_id, plugin_account, account_wait,
+            web_saved_bytes, recording, segment_bytes, browser_videos, proxy, reselect_video,
+            private_headers, page_tracks, video_copy, hls_container, hls_subtitles, media_summary,
+            scheduled_at, torrent_sequential, torrent_first_last, hls_clip_start_ms, hls_clip_end_ms,
+            failure_detail, live_options, flv_live, flv_segments, web_subtitles, web_subtitle_delivery
+        FROM task;
+        DROP TABLE task;
+        ALTER TABLE task_v46 RENAME TO task;
+        CREATE INDEX idx_task_batch ON task(batch_id) WHERE batch_id IS NOT NULL;
+
+        CREATE TABLE cloud_file_v46 (
+            task_id INTEGER NOT NULL,
+            seq INTEGER NOT NULL CHECK (seq >= 0),
+            file_id TEXT NOT NULL CHECK (file_id != ''),
+            path TEXT NOT NULL,
+            size INTEGER NOT NULL CHECK (size >= 0),
+            checksum_algo TEXT NOT NULL DEFAULT 'gcid' CHECK (checksum_algo IN ('gcid', 'sha256', 'sha1', 'md5', 'none')),
+            gcid TEXT NOT NULL CHECK (
+                (checksum_algo = 'none' AND gcid = '')
+                OR (checksum_algo IN ('gcid', 'sha1') AND length(gcid) = 40 AND gcid NOT GLOB '*[^0-9a-f]*')
+                OR (checksum_algo = 'sha256' AND length(gcid) = 64 AND gcid NOT GLOB '*[^0-9a-f]*')
+                OR (checksum_algo = 'md5' AND length(gcid) = 32 AND gcid NOT GLOB '*[^0-9a-f]*')
+            ),
+            fetched INTEGER NOT NULL DEFAULT 0 CHECK (fetched IN (0, 1)),
+            done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
+            skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
+            CHECK (done = 0 OR fetched = 1),
+            CHECK (skipped = 0 OR fetched = 0),
+            PRIMARY KEY (task_id, seq),
+            UNIQUE (task_id, path)
+        ) STRICT;
+        INSERT INTO cloud_file_v46 (task_id, seq, file_id, path, size, checksum_algo, gcid, fetched, done, skipped)
+            SELECT task_id, seq, file_id, path, size, 'gcid', gcid, fetched, done, skipped FROM cloud_file;
+        DROP TABLE cloud_file;
+        ALTER TABLE cloud_file_v46 RENAME TO cloud_file;
+
+        ALTER TABLE settings ADD COLUMN mcp_enabled INTEGER NOT NULL DEFAULT 0
+            CHECK (mcp_enabled IN (0, 1));
+        ALTER TABLE settings ADD COLUMN mcp_port INTEGER
+            CHECK (mcp_port IS NULL OR (mcp_port >= 1024 AND mcp_port <= 65535));
+        ALTER TABLE settings ADD COLUMN mcp_token TEXT
+            CHECK (mcp_token IS NULL OR length(mcp_token) >= 8);
+        ALTER TABLE settings ADD COLUMN mcp_allow_query INTEGER NOT NULL DEFAULT 0
+            CHECK (mcp_allow_query IN (0, 1));
+        ALTER TABLE settings ADD COLUMN mcp_allow_search INTEGER NOT NULL DEFAULT 0
+            CHECK (mcp_allow_search IN (0, 1));
+        ALTER TABLE settings ADD COLUMN mcp_allow_create INTEGER NOT NULL DEFAULT 0
+            CHECK (mcp_allow_create IN (0, 1));
+
+        CREATE TABLE mcp_idempotency (
+            key TEXT PRIMARY KEY CHECK (length(key) >= 1 AND length(key) <= 128),
+            normalized_url TEXT NOT NULL CHECK (normalized_url != ''),
+            task_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;",
+    )?;
+    keep_task_counter(tx, counter)
+}
 
 /// 第 42 版：网页视频任务新增已选字幕轨 JSON 数组列（`web_subtitles`）与字幕交付方式列（`web_subtitle_delivery`）。
 fn add_web_subtitles(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1950,7 +2194,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy,
                        hls_container, hls_subtitles, media_summary, scheduled_at, torrent_sequential, torrent_first_last, \
                        hls_clip_start_ms, hls_clip_end_ms, failure_detail, live_options, flv_live, flv_segments, \
-                       web_subtitles, web_subtitle_delivery";
+                       web_subtitles, web_subtitle_delivery, cloud_plugin";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2562,6 +2806,7 @@ struct Columns<'a> {
     /// 还在下，不做种
     torrent_seeding: Option<bool>,
     cloud_provider: Option<&'static str>,
+    cloud_plugin: Option<&'a str>,
     cloud_user: Option<&'a str>,
     cloud_job: Option<&'a str>,
     cloud_before: Option<String>,
@@ -2618,6 +2863,7 @@ impl<'a> Columns<'a> {
             torrent_trusted: None,
             torrent_seeding: None,
             cloud_provider: None,
+            cloud_plugin: None,
             cloud_user: None,
             cloud_job: None,
             cloud_before: None,
@@ -2733,6 +2979,7 @@ impl<'a> Columns<'a> {
                     )));
                 }
                 columns.cloud_provider = Some(provider_code(cloud.provider));
+                columns.cloud_plugin = cloud.plugin.as_deref();
                 columns.cloud_user = Some(cloud.user.as_str());
                 columns.cloud_job = cloud.job.as_deref();
                 columns.cloud_before = cloud.before.as_ref().map(to_json);
@@ -2990,7 +3237,7 @@ pub fn settle_with(
         |row| row.get(0),
     )?;
     let plugin_account = match &spec.kind {
-        Kind::Web(_) => {
+        Kind::Web(_) | Kind::Cloud(_) => {
             if let Some(acc) = options.plugin_account {
                 solen_plugin::validate_account_id(acc).map_err(Error::InvalidInput)?;
             }
@@ -3017,7 +3264,7 @@ pub fn settle_with(
                          hls_container = ?46, hls_subtitles = ?47,
                          hls_clip_start_ms = ?48, hls_clip_end_ms = ?49,
                          live_options = ?50, flv_live = ?51, flv_segments = NULL,
-                         web_subtitles = ?52, web_subtitle_delivery = ?53
+                         web_subtitles = ?52, web_subtitle_delivery = ?53, cloud_plugin = ?54
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -3073,6 +3320,7 @@ pub fn settle_with(
             columns.flv_live,
             columns.web_subtitles,
             columns.web_subtitle_delivery,
+            columns.cloud_plugin,
         ],
     )?;
     if settled == 0 {
@@ -4101,15 +4349,19 @@ pub fn set_cloud_root(
         let size = i64::try_from(file.size).map_err(|_| {
             Error::InvalidInput(format!("网盘报的文件大小 {} 字节超出范围", file.size))
         })?;
+        let algo_code = file
+            .checksum_algo
+            .map_or("none", crate::checksum::ChecksumAlgorithm::code);
         let inserted = tx.execute(
-            "INSERT INTO cloud_file (task_id, seq, file_id, path, size, gcid, fetched, done)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO cloud_file (task_id, seq, file_id, path, size, checksum_algo, gcid, fetched, done)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 id.0,
                 i64::try_from(seq).expect("文件数远小于 i64 的上限"),
                 file.id,
                 file.path,
                 size,
+                algo_code,
                 file.gcid,
                 file.fetched,
                 file.done
@@ -4135,7 +4387,7 @@ pub fn set_cloud_root(
 /// 反斜杠、冒号）报 [`Error::Corrupt`]：本应用写入的都合要求，拼出的路径不会越出内容的根。
 pub fn cloud_files(tx: &Transaction<'_>, id: TaskId) -> Result<Vec<CloudFile>, Error> {
     let mut statement = tx.prepare(
-        "SELECT file_id, path, size, gcid, fetched, done, skipped FROM cloud_file WHERE task_id = ?1
+        "SELECT file_id, path, size, checksum_algo, gcid, fetched, done, skipped FROM cloud_file WHERE task_id = ?1
          ORDER BY seq",
     )?;
     let rows = statement.query_map([id.0], |row| {
@@ -4144,13 +4396,14 @@ pub fn cloud_files(tx: &Transaction<'_>, id: TaskId) -> Result<Vec<CloudFile>, E
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
             row.get::<_, String>(3)?,
-            row.get::<_, bool>(4)?,
+            row.get::<_, String>(4)?,
             row.get::<_, bool>(5)?,
             row.get::<_, bool>(6)?,
+            row.get::<_, bool>(7)?,
         ))
     })?;
     rows.map(|row| {
-        let (file_id, path, size, gcid, fetched, done, skipped) = row?;
+        let (file_id, path, size, algo_raw, gcid, fetched, done, skipped) = row?;
         // 反斜杠与冒号在 Windows 上会换掉路径的根（`C:x`、`\\x`）
         let safe = path.is_empty()
             || path
@@ -4159,10 +4412,18 @@ pub fn cloud_files(tx: &Transaction<'_>, id: TaskId) -> Result<Vec<CloudFile>, E
         if !safe {
             return Err(Error::Corrupt(format!("{id}的文件路径 {path:?}")));
         }
+        let checksum_algo = match algo_raw.as_str() {
+            "none" => None,
+            other => Some(
+                crate::checksum::ChecksumAlgorithm::parse(other)
+                    .ok_or_else(|| Error::Corrupt(format!("{id}的校验算法 {other:?}")))?,
+            ),
+        };
         Ok(CloudFile {
             id: file_id,
             path,
             size: u64::try_from(size).map_err(|_| Error::Corrupt(format!("{id}的文件大小")))?,
+            checksum_algo,
             gcid,
             fetched,
             done,
@@ -4170,6 +4431,46 @@ pub fn cloud_files(tx: &Transaction<'_>, id: TaskId) -> Result<Vec<CloudFile>, E
         })
     })
     .collect()
+}
+
+/// 将云离线任务显式绑定至指定 `provides.cloud` 插件与可选账号（用于历史内置 PikPak 遗留任务平滑迁移续传，绝不自动移交旧凭据）。
+pub fn bind_cloud_plugin(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    plugin_id: &str,
+    account_id: Option<&str>,
+) -> Result<(), Error> {
+    if plugin_id.trim().is_empty() {
+        return Err(Error::InvalidInput("云离线插件编号不能为空".to_owned()));
+    }
+    if let Some(acc) = account_id {
+        solen_plugin::validate_account_id(acc).map_err(Error::InvalidInput)?;
+    }
+    if tx.execute(
+        "UPDATE task SET cloud_provider = 'plugin', cloud_plugin = ?2, plugin_account = ?3
+         WHERE id = ?1 AND kind = 'cloud'",
+        params![id.0, plugin_id, account_id],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 检查旧 `cloud_account` 表中是否仍存有未清除的历史 PikPak 凭据（仅返回布尔值，绝不自动读取或移交令牌）。
+pub fn has_legacy_pikpak_account(tx: &Transaction<'_>) -> Result<bool, Error> {
+    let exists: i64 = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cloud_account WHERE provider = 'pikpak')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+/// 应用户主动请求彻底清除旧 `cloud_account` 表中历史遗留的 PikPak 凭据。
+pub fn clear_legacy_pikpak_account(tx: &Transaction<'_>) -> Result<bool, Error> {
+    let deleted = tx.execute("DELETE FROM cloud_account WHERE provider = 'pikpak'", [])?;
+    Ok(deleted > 0)
 }
 
 /// 记下云离线任务提交到网盘后网盘给的离线任务编号 `job`（不能为空），清掉提交中的标记；没有这个还没提交过的云离线
@@ -4191,6 +4492,7 @@ pub fn set_cloud_job(tx: &Transaction<'_>, id: TaskId, job: &str) -> Result<(), 
 
 /// 记下云离线任务正要提交：`before` 为提交前网盘上已有的同一链接的离线任务编号，提交结果不明（发出后断开、退出）时
 /// 下次按它找这之后新建的那个。没有这个还没提交过的云离线任务时报 [`Error::NotFound`]。
+#[cfg(test)]
 pub fn set_cloud_before(tx: &Transaction<'_>, id: TaskId, before: &[String]) -> Result<(), Error> {
     if tx.execute(
         "UPDATE task SET cloud_before = ?2 WHERE id = ?1 AND kind = 'cloud' AND cloud_job IS NULL",
@@ -4200,17 +4502,6 @@ pub fn set_cloud_before(tx: &Transaction<'_>, id: TaskId, before: &[String]) -> 
         return Err(Error::NotFound(id));
     }
     Ok(())
-}
-
-/// 除 `id` 外各云离线任务记着的离线任务编号：查回结果不明的提交时排除它们，不认领别的任务的。
-pub fn cloud_jobs_except(tx: &Transaction<'_>, id: TaskId) -> Result<Vec<String>, Error> {
-    let mut statement = tx.prepare(
-        "SELECT cloud_job FROM task WHERE kind = 'cloud' AND cloud_job IS NOT NULL AND id != ?1",
-    )?;
-    let jobs = statement
-        .query_map([id.0], |row| row.get(0))?
-        .collect::<Result<Vec<String>, _>>()?;
-    Ok(jobs)
 }
 
 /// 网盘上的离线任务不在了（用户在网页或 App 里删了）：清掉记着的编号，继续时重新提交。只用于还没列出文件的；没有
@@ -4280,6 +4571,7 @@ pub fn set_cloud_file_skipped(tx: &Transaction<'_>, id: TaskId, seq: usize) -> R
 }
 
 /// 登录了的 PikPak 账号；没登录时为 None。
+#[cfg(test)]
 pub fn pikpak_account(tx: &Transaction<'_>) -> Result<Option<Account>, Error> {
     Ok(tx
         .query_row(
@@ -4300,6 +4592,7 @@ pub fn pikpak_account(tx: &Transaction<'_>) -> Result<Option<Account>, Error> {
 }
 
 /// 记下 PikPak 账号（替换已有的）；None 为退出登录。
+#[cfg(test)]
 pub fn set_pikpak_account(tx: &Transaction<'_>, account: Option<&Account>) -> Result<(), Error> {
     match account {
         Some(account) => tx.execute(
@@ -4403,6 +4696,7 @@ struct Row {
     flv_segments: Option<String>,
     web_subtitles: Option<String>,
     web_subtitle_delivery: Option<String>,
+    cloud_plugin: Option<String>,
 }
 
 impl Row {
@@ -4490,6 +4784,7 @@ impl Row {
             flv_segments: row.get(79)?,
             web_subtitles: row.get(80)?,
             web_subtitle_delivery: row.get(81)?,
+            cloud_plugin: row.get(82)?,
         })
     }
 
@@ -4524,6 +4819,7 @@ impl Row {
                     .map_err(|_| corrupt("提交前已有的离线任务"))?;
                 Some(CloudSpec {
                     provider: parse_provider(&provider).ok_or_else(|| corrupt("网盘"))?,
+                    plugin: self.cloud_plugin,
                     user,
                     job,
                     before,
@@ -4976,6 +5272,7 @@ fn parse_container(code: &str) -> Option<Container> {
 fn provider_code(provider: CloudProvider) -> &'static str {
     match provider {
         CloudProvider::PikPak => "pikpak",
+        CloudProvider::Plugin => "plugin",
     }
 }
 
@@ -4983,6 +5280,7 @@ fn provider_code(provider: CloudProvider) -> &'static str {
 fn parse_provider(code: &str) -> Option<CloudProvider> {
     match code {
         "pikpak" => Some(CloudProvider::PikPak),
+        "plugin" => Some(CloudProvider::Plugin),
         _ => None,
     }
 }
@@ -5051,6 +5349,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         update_mode: String,
         required_audio_languages: String,
         required_subtitle_languages: String,
+        mcp_enabled: bool,
+        mcp_port: Option<u16>,
+        mcp_allow_query: bool,
+        mcp_allow_search: bool,
+        mcp_allow_create: bool,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
@@ -5058,7 +5361,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
                 clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port, stream_player,
-                update_mode, required_audio_languages, required_subtitle_languages
+                update_mode, required_audio_languages, required_subtitle_languages,
+                mcp_enabled, mcp_port, mcp_allow_query, mcp_allow_search, mcp_allow_create
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -5097,6 +5401,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 update_mode: row.get(31)?,
                 required_audio_languages: row.get(32)?,
                 required_subtitle_languages: row.get(33)?,
+                mcp_enabled: row.get(34)?,
+                mcp_port: row.get(35)?,
+                mcp_allow_query: row.get(36)?,
+                mcp_allow_search: row.get(37)?,
+                mcp_allow_create: row.get(38)?,
             })
         },
     )?;
@@ -5135,6 +5444,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         update_mode,
         required_audio_languages,
         required_subtitle_languages,
+        mcp_enabled,
+        mcp_port,
+        mcp_allow_query,
+        mcp_allow_search,
+        mcp_allow_create,
     } = row;
     let parse_lang_list = |raw: &str, what: &str| -> Result<Vec<String>, Error> {
         let parsed: Vec<String> =
@@ -5167,6 +5481,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         Some(port) => NonZeroU16::new(port)
             .ok_or_else(|| Error::Corrupt("设置里 aria2 RPC 的端口".to_owned()))?,
         None => Settings::ARIA2_PORT,
+    };
+    let mcp_port = match mcp_port {
+        Some(port) => NonZeroU16::new(port)
+            .ok_or_else(|| Error::Corrupt("设置里 MCP Server 的端口".to_owned()))?,
+        None => Settings::MCP_PORT,
     };
     let torrent_proxy = torrent_proxy
         .map(|text| {
@@ -5232,6 +5551,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         control_port,
         aria2_enabled,
         aria2_port,
+        mcp_enabled,
+        mcp_port,
+        mcp_allow_query,
+        mcp_allow_search,
+        mcp_allow_create,
         max_concurrent,
         download_limit: download_limit
             .map(|v| {
@@ -5506,6 +5830,109 @@ pub fn set_aria2_token(tx: &Transaction<'_>, token: &str) -> Result<(), Error> {
     tx.execute(
         "UPDATE settings SET aria2_token = ?1 WHERE id = 1",
         params![token],
+    )?;
+    Ok(())
+}
+
+/// 记下是否开启本机分权 MCP Server。
+pub fn set_mcp_enabled(tx: &Transaction<'_>, enabled: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET mcp_enabled = ?1 WHERE id = 1",
+        params![enabled],
+    )?;
+    Ok(())
+}
+
+/// 记下本机分权 MCP Server 监听端口（1024–65535）。
+pub fn set_mcp_port(tx: &Transaction<'_>, port: NonZeroU16) -> Result<(), Error> {
+    if port.get() < 1024 {
+        return Err(Error::InvalidInput(
+            "MCP Server 端口须在 1024 到 65535 之间".to_owned(),
+        ));
+    }
+    tx.execute(
+        "UPDATE settings SET mcp_port = ?1 WHERE id = 1",
+        params![port.get()],
+    )?;
+    Ok(())
+}
+
+/// 记下 MCP 查询分权开关。
+pub fn set_mcp_allow_query(tx: &Transaction<'_>, allow: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET mcp_allow_query = ?1 WHERE id = 1",
+        params![allow],
+    )?;
+    Ok(())
+}
+
+/// 记下 MCP 搜索与浏览分权开关。
+pub fn set_mcp_allow_search(tx: &Transaction<'_>, allow: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET mcp_allow_search = ?1 WHERE id = 1",
+        params![allow],
+    )?;
+    Ok(())
+}
+
+/// 记下 MCP 创建下载任务分权开关。
+pub fn set_mcp_allow_create(tx: &Transaction<'_>, allow: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET mcp_allow_create = ?1 WHERE id = 1",
+        params![allow],
+    )?;
+    Ok(())
+}
+
+/// 读取本机分权 MCP Server 独立高熵 Bearer 令牌；尚未生成时为 None。
+pub fn mcp_token(tx: &Transaction<'_>) -> Result<Option<String>, Error> {
+    Ok(
+        tx.query_row("SELECT mcp_token FROM settings WHERE id = 1", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// 记下本机分权 MCP Server 独立高熵 Bearer 令牌（至少 8 字节）。
+pub fn set_mcp_token(tx: &Transaction<'_>, token: &str) -> Result<(), Error> {
+    if token.len() < 8 {
+        return Err(Error::InvalidInput(
+            "MCP 令牌长度至少为 8 个字符".to_owned(),
+        ));
+    }
+    tx.execute(
+        "UPDATE settings SET mcp_token = ?1 WHERE id = 1",
+        params![token],
+    )?;
+    Ok(())
+}
+
+/// 查询 MCP 幂等键是否已对应现存任务。
+pub fn mcp_idempotency_lookup(tx: &Transaction<'_>, key: &str) -> Result<Option<TaskId>, Error> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT m.task_id FROM mcp_idempotency m
+             INNER JOIN task t ON t.id = m.task_id
+             WHERE m.key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.map(TaskId))
+}
+
+/// 写入或刷新 MCP 幂等键映射。
+pub fn mcp_idempotency_record(
+    tx: &Transaction<'_>,
+    key: &str,
+    normalized_url: &str,
+    task_id: TaskId,
+    created_at: i64,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT OR REPLACE INTO mcp_idempotency (key, normalized_url, task_id, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![key, normalized_url, task_id.0, created_at],
     )?;
     Ok(())
 }
@@ -6410,6 +6837,7 @@ mod tests {
             source_browser: None,
             kind: Kind::Cloud(CloudSpec {
                 provider: CloudProvider::PikPak,
+                plugin: None,
                 user: "user-1".into(),
                 job: job.map(str::to_owned),
                 before: None,
@@ -6424,6 +6852,7 @@ mod tests {
             id: id.into(),
             path: path.into(),
             size: 7,
+            checksum_algo: Some(crate::checksum::ChecksumAlgorithm::Gcid),
             gcid: "6805ed701e6ea96597858628f8999a955d441d9d".into(),
             fetched: false,
             done: false,

@@ -375,7 +375,9 @@ impl Message {
             Self::ChecksumReady { algo, short } => {
                 let name = match algo {
                     solen_app::ChecksumAlgorithm::Sha256 => "SHA-256",
+                    solen_app::ChecksumAlgorithm::Sha1 => "SHA-1",
                     solen_app::ChecksumAlgorithm::Md5 => "MD5",
+                    solen_app::ChecksumAlgorithm::Gcid => "GCID",
                 };
                 tr_format!(
                     "{name} 已校验 · {short}",
@@ -386,7 +388,9 @@ impl Message {
             Self::ChecksumMatched(algo) => {
                 let name = match algo {
                     solen_app::ChecksumAlgorithm::Sha256 => "SHA-256",
+                    solen_app::ChecksumAlgorithm::Sha1 => "SHA-1",
                     solen_app::ChecksumAlgorithm::Md5 => "MD5",
+                    solen_app::ChecksumAlgorithm::Gcid => "GCID",
                 };
                 tr_format!(
                     "{name} 与期望值一致",
@@ -397,7 +401,9 @@ impl Message {
             Self::ChecksumMismatch(algo) => {
                 let name = match algo {
                     solen_app::ChecksumAlgorithm::Sha256 => "SHA-256",
+                    solen_app::ChecksumAlgorithm::Sha1 => "SHA-1",
                     solen_app::ChecksumAlgorithm::Md5 => "MD5",
+                    solen_app::ChecksumAlgorithm::Gcid => "GCID",
                 };
                 tr_format!(
                     "{name} 与期望值不一致",

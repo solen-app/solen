@@ -67,6 +67,11 @@ impl DataDir {
         self.root.join("control.json")
     }
 
+    /// 本机分权 MCP Server 运行信息文件（`<root>/mcp.json`，仅本人可读写，供 `--mcp-stdio` 桥接读取）。
+    pub fn mcp(&self) -> PathBuf {
+        self.root.join("mcp.json")
+    }
+
     /// 程序旁的旧库可能与其他程序共用 data，更新目录及其失败记录使用 Solen 专用名称。
     pub fn update(&self) -> PathBuf {
         self.root.join(if self.portable {

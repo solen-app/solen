@@ -1,41 +1,72 @@
-//! 云离线任务：提交磁力链接给网盘，等网盘下完，列出文件、定下内容的根，再逐个取直链交给核心分段下载，按网盘给的 GCID
-//! 校验，全部通过才算完成。各文件下完即记进存储，暂停或失败后继续时只补没下完的。
+//! 通用云离线任务引擎（基于插件协议第 3 版 `provides.cloud`）：
+//!
+//! 任意实现了 `provides.cloud` 契约的已启用插件均可承接 `magnet:`、`ed2k://` 或 `.torrent` 的云端离线提交、
+//! 进度轮询（`cloud.poll`）、文件清单列举（`cloud.files`）、直链获取与过期刷新（`cloud.link`）、
+//! 宿主引擎高速多连接取回与统一摘要核验（`md5` / `sha1` / `sha256` / `gcid`）以及完成后临时副本清理（`cloud.cleanup`）。
+//!
+//! 历史内置 PikPak 迁出兼容策略：
+//! - 已完成旧任务 100% 原样保留；
+//! - 未完成旧任务（已提交轮询中、部分分片已取回本地）保留全部数据库进度与本地已下分片，绝不自动读取或移交旧
+//!   `cloud_account` 凭据；未绑定云离线插件时给出清晰书面引导，用户安装并登录对应 `provides.cloud` 插件后即可无缝续传。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use hs_m3u8_core::{
-    CancellationToken, FileOutputOptions, FileProgress, FileRequest, HttpErrorKind, HttpOptions,
-    Leftover, Proxy, Source, WorkDirProblem,
+    CancellationToken, FileOutputOptions, FileProgress, FileRequest, HttpErrorKind, Leftover,
+    Proxy, Source, Url, WorkDirProblem,
 };
-use solen_cloud::pikpak::{self, Client, Entry, Phase, Reason, Session, gcid::Gcid};
+use solen_plugin::{
+    CloudChecksumAlgo, CloudOffloadRequest, CloudPollPhase, CloudScheme, Op, PluginError, Runner,
+};
 
 use super::{Event, Shared, Work, lock, throttled};
+use crate::checksum::{self, ChecksumAlgorithm};
 use crate::naming::{self, CloudPlace};
+use crate::plugins::PluginAccountState;
 use crate::store;
 use crate::{CloudFile, CloudSpec, Error, Failure, FailureKind, Status, Task, TaskId, TaskSpec};
 
-/// 网盘还在下时多久问一次进度。
+/// 云端仍在离线下载时的默认轮询间隔。
 const POLL: Duration = Duration::from_secs(5);
-/// 一个文件的直链被拒时最多重取几次直链。
+/// 单文件直链被拒时最多重取直链的次数。
 const RELINKS: u32 = 3;
-/// 等网盘下完时，接口连着暂时失败（网络、5xx、请求太频繁）多久才算失败：几小时的离线下载里偶尔一次不算。
+/// 云端轮询期间允许连续暂时性错误（网络波动/限流/5xx）的累计容忍时长。
 const POLL_TOLERANCE: Duration = Duration::from_secs(5 * 60);
-/// 校验时每次读多少字节。
-const VERIFY_CHUNK: usize = 1 << 20;
-/// 网盘文件夹最多套几层：防网盘回的目录结构打转。
-const MAX_DEPTH: usize = 32;
+/// 云离线 `.torrent` 种子文件允许的最大字节数（16 MiB，防 OOM）。
+pub(super) const MAX_CLOUD_TORRENT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 返回任务私有的云离线 `.torrent` 缓存文件路径（`<data_dir>/tmp/cloud-torrents/task-<id>.torrent`）。
+pub(super) fn cloud_torrent_cache_path(data_dir: &Path, id: TaskId) -> PathBuf {
+    data_dir
+        .join("tmp")
+        .join("cloud-torrents")
+        .join(format!("task-{}.torrent", id.0))
+}
+
+/// 当前已安装且声明 `provides.cloud` 的插件概览，供上层选择云离线通道。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudPluginOption {
+    pub plugin_id: String,
+    pub name: String,
+    pub schemes: Vec<CloudScheme>,
+    pub requires_account: bool,
+    pub account_id: Option<String>,
+    /// 该插件此刻是否已就绪（无需账号，或已有有效已登录账号）。
+    pub ready: bool,
+}
 
 /// 运行中的云离线任务的进度。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudProgress {
-    /// 网盘在下：阶段与百分比（0 到 100）
+    /// 云端仍在离线下载：阶段与百分比（0 到 100）
     Remote { phase: CloudPhase, percent: u8 },
-    /// 网盘下完了，在列文件
+    /// 云端离线已完成，正在列举文件列表
     Listing,
-    /// 在下第 `index` 个文件（从 0 起），共 `count` 个；`done` 为之前的文件已下完的字节数，`total` 为全部文件的，
-    /// `received` 为这次运行从网络读到的字节数（各文件合计，同 [`FileProgress::received`] 按它的变化算速度）
+    /// 正在取回第 `index` 个文件（从 0 起），共 `count` 个；`done` 为之前文件已完成字节数，`total` 为全部未跳过文件总字节数，
+    /// `received` 为本次运行从网络读到的累计字节数
     Fetching {
         index: usize,
         count: usize,
@@ -44,9 +75,9 @@ pub enum CloudProgress {
         received: u64,
         file: Box<FileProgress>,
     },
-    /// 第 `index` 个文件（保存位置 `output`）在网盘上被删了（或删进了回收站），跳过它
+    /// 第 `index` 个文件（保存位置 `output`）在云端已删除或移入回收站，跳过它
     Skipped { index: usize, output: PathBuf },
-    /// 在校验第 `index` 个文件，已读 `checked` 字节；其余同 [`CloudProgress::Fetching`]
+    /// 正在核验第 `index` 个文件的摘要，已读 `checked` 字节
     Verifying {
         index: usize,
         count: usize,
@@ -56,156 +87,247 @@ pub enum CloudProgress {
     },
 }
 
-/// 网盘上的离线下载还没完成时在哪一步。
+/// 云端离线下载尚未完成时的阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudPhase {
-    /// 网盘收下了，在排队
     Queued,
     Running,
-    /// 在网页或 App 里被暂停了，恢复后才接着下
     Paused,
 }
 
-/// 备好了的云离线任务。
+/// 准备就绪的云离线任务句柄。
 pub(super) struct CloudRun {
     pub cancel: CancellationToken,
     pub speed_limit: tokio::sync::watch::Sender<Option<std::num::NonZeroU64>>,
-    /// 停下的结果，连同各文件收尾时核心没删掉的东西
     pub work: Work<(Outcome, Vec<Leftover>)>,
 }
 
-/// 云离线任务停下的结果。
+/// 云离线任务停止的结果。
 pub(super) enum Outcome {
-    /// 全部文件下完并校验过：字节数
+    /// 全部文件取回并核验通过：总字节数
     Finished(u64),
-    /// 网盘离线完成并列完文件后，本地取回阶段因下载名额已满进入排队
+    /// 云端离线完成并列完文件后，本地取回阶段因下载并发名额已满转入排队
     Queued,
     Paused,
     Failed(Failure),
 }
 
-/// 网盘的失败翻译成任务的失败。
-pub(super) fn failure(error: &pikpak::Error) -> Failure {
-    let kind = match error {
-        pikpak::Error::Transport(error) => FailureKind::of(error),
-        pikpak::Error::Rejected(rejection) => match rejection.reason() {
-            // 换过令牌、重申过 captcha 之后仍被拒
-            Reason::LoginExpired | Reason::AccessExpired | Reason::Captcha => {
-                FailureKind::CloudLogin
-            }
-            Reason::Quota => FailureKind::CloudQuota,
-            Reason::RateLimited => FailureKind::Status(429),
-            // 网盘或途中的网关出错，不是离线下载本身失败
-            Reason::Other if rejection.status >= 500 => FailureKind::Status(rejection.status),
-            Reason::Other => FailureKind::CloudFailed,
-        },
-        pikpak::Error::Unrecognized(_) => FailureKind::CloudApi,
-        // 简化：要人机验证也按登录失效报出、在消息里给出验证页；真遇到时看验证后怎么接着用，再单列一种失败与操作
-        pikpak::Error::Verification(_)
-        | pikpak::Error::LoginExpired
-        | pikpak::Error::LoginDenied
-        | pikpak::Error::LoggedOut => FailureKind::CloudLogin,
-        pikpak::Error::Save(_) => FailureKind::Disk,
-        pikpak::Error::NoRandom(_) => FailureKind::Other,
-    };
-    let message = match error {
-        pikpak::Error::Verification(url) => {
-            format!("PikPak 要求人机验证：在浏览器里打开 {url} 通过后再继续")
-        }
-        error => error.to_string(),
-    };
-    Failure {
-        kind,
-        message,
-        detail: None,
-    }
-}
-
 impl Shared {
-    /// PikPak 的登录状态：还没有时照存储里的账号建；没登录时报 [`Error::NotLoggedIn`]。调用方不能持着 `store` 锁
-    /// （持着时用 [`Shared::pikpak_session_in`]）。
-    pub(super) fn pikpak_session(self: &Arc<Self>) -> Result<Arc<Session>, Error> {
+    /// 列出所有已启用且声明了 `provides.cloud` 的插件及其当前账号就绪状态。
+    pub(super) fn cloud_plugins(&self) -> Vec<CloudPluginOption> {
+        let runners = self.plugins.active_runners();
+        if runners.is_empty() {
+            return Vec::new();
+        }
         let mut store = lock(&self.store);
-        let tx = store.transaction()?;
-        self.pikpak_session_in(&tx)
-    }
-
-    /// 同 [`Shared::pikpak_session`]，账号从调用方持着 `store` 锁开的事务 `tx` 读（锁的顺序：先 `store` 再 `pikpak`）。
-    pub(super) fn pikpak_session_in(
-        self: &Arc<Self>,
-        tx: &rusqlite::Transaction<'_>,
-    ) -> Result<Arc<Session>, Error> {
-        let mut slot = lock(&self.pikpak);
-        if let Some(session) = &*slot {
-            return Ok(session.clone());
-        }
-        let account = store::pikpak_account(tx)?.ok_or(Error::NotLoggedIn)?;
-        let created = self.new_pikpak_session(account);
-        *slot = Some(created.clone());
-        Ok(created)
-    }
-
-    /// 以 `account` 建 PikPak 的登录状态：换了的令牌写进存储；它已作废（退出登录、换了账号）时不写，那次换令牌失败。
-    /// 是否作废在 `store` 锁内判，与作废它的 [`Shared::replace_pikpak`] 不会交错。
-    pub(super) fn new_pikpak_session(self: &Arc<Self>, account: pikpak::Account) -> Arc<Session> {
-        let shared = Arc::downgrade(self);
-        let endpoints = self.pikpak_endpoints.clone();
-        Arc::new_cyclic(|this: &std::sync::Weak<Session>| {
-            let this = this.clone();
-            Session::new(
-                endpoints,
-                account,
-                Box::new(move |account| {
-                    let shared = shared.upgrade().ok_or("应用正在退出")?;
-                    shared
-                        .write(|tx| {
-                            if this.upgrade().is_none_or(|session| session.is_retired()) {
-                                return Err(Error::NotLoggedIn);
-                            }
-                            store::set_pikpak_account(tx, Some(account))
-                        })
-                        .map_err(|error| error.to_string())
-                }),
-            )
-        })
-    }
-
-    /// 换掉 PikPak 的登录状态（登录了新的为 Some，退出登录为 None），旧的作废、不再发请求与写存储。调用方持着 `store`
-    /// 锁，已提交了存储里的账号（见 [`Shared::set_pikpak`]）。
-    pub(super) fn replace_pikpak(&self, session: Option<Arc<Session>>) {
-        let old = std::mem::replace(&mut *lock(&self.pikpak), session);
-        if let Some(old) = old {
-            old.retire();
-        }
-    }
-
-    /// 经代理 `proxy` 调 PikPak 接口的客户端；`session` 为登录状态。
-    pub(super) fn pikpak_client(&self, session: Arc<Session>, proxy: Proxy) -> Client {
-        let http = HttpOptions {
-            proxy,
-            ..HttpOptions::default()
+        let Ok(tx) = store.transaction() else {
+            return Vec::new();
         };
-        Client::new(self.engine.clone(), http, session)
+        let mut out = Vec::new();
+        for (plugin_id, runner) in runners {
+            let manifest = &runner.plugin().manifest;
+            let Some(cloud_spec) = manifest.provides.as_ref().and_then(|p| p.cloud.as_ref()) else {
+                continue;
+            };
+            let accounts = store::plugin_accounts(&tx, &plugin_id).unwrap_or_default();
+            let active_account = accounts
+                .iter()
+                .find(|a| a.is_default && a.state == PluginAccountState::Active)
+                .or_else(|| {
+                    accounts
+                        .iter()
+                        .find(|a| a.state == PluginAccountState::Active)
+                })
+                .map(|a| a.account_id.clone());
+            let ready = !cloud_spec.accounts || active_account.is_some();
+            out.push(CloudPluginOption {
+                plugin_id,
+                name: manifest.name.clone(),
+                schemes: cloud_spec.schemes.clone(),
+                requires_account: cloud_spec.accounts,
+                account_id: active_account,
+                ready,
+            });
+        }
+        out
     }
 
-    /// 备好云离线任务 `task`（经代理 `proxy`，取直链与下载走同一出口），登录状态从调用方持着 `store` 锁开的事务 `tx`
-    /// 读；没登录时报 [`Error::NotLoggedIn`]。调用方须在运行时里。
+    /// 查找指定 `plugin_id`（或兼容缺省）且支持 `scheme` 的就绪 `provides.cloud` 插件与生效账号。
+    pub(super) fn resolve_ready_cloud_plugin_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        preferred_plugin: Option<&str>,
+        preferred_account: Option<&str>,
+        scheme: CloudScheme,
+    ) -> Result<(String, Option<String>), Error> {
+        let runners = self.plugins.active_runners();
+        let mut matched_without_login = false;
+        for (plugin_id, runner) in runners {
+            if let Some(target) = preferred_plugin
+                && plugin_id != target
+            {
+                continue;
+            }
+            let manifest = &runner.plugin().manifest;
+            let Some(cloud_spec) = manifest.provides.as_ref().and_then(|p| p.cloud.as_ref()) else {
+                continue;
+            };
+            if !cloud_spec.supports_scheme(scheme) {
+                if preferred_plugin.is_some() {
+                    return Err(Error::InvalidInput(format!(
+                        "插件 {plugin_id} 不支持 {} 协议的云离线",
+                        scheme.as_str()
+                    )));
+                }
+                continue;
+            }
+            if !cloud_spec.accounts {
+                return Ok((plugin_id, preferred_account.map(str::to_owned)));
+            }
+            let accounts = store::plugin_accounts(tx, &plugin_id)?;
+            let selected = if let Some(acc) = preferred_account {
+                accounts
+                    .iter()
+                    .find(|a| a.account_id == acc && a.state == PluginAccountState::Active)
+                    .map(|a| a.account_id.clone())
+            } else {
+                accounts
+                    .iter()
+                    .find(|a| a.is_default && a.state == PluginAccountState::Active)
+                    .or_else(|| {
+                        accounts
+                            .iter()
+                            .find(|a| a.state == PluginAccountState::Active)
+                    })
+                    .map(|a| a.account_id.clone())
+            };
+            if let Some(acc) = selected {
+                return Ok((plugin_id, Some(acc)));
+            }
+            matched_without_login = true;
+        }
+        if matched_without_login {
+            return Err(Error::NotLoggedIn);
+        }
+        Err(Error::InvalidInput(match preferred_plugin {
+            Some(id) => format!("未安装或未启用支持云离线（provides.cloud）的插件 {id}"),
+            None => format!(
+                "未安装支持 {} 的云离线插件：请先在插件市场安装并登录云离线插件",
+                scheme.as_str()
+            ),
+        }))
+    }
+
+    /// 备好云离线任务 `task`（经代理 `proxy`）；绝不读取或移交历史 `cloud_account` 凭据。
     pub(super) fn launch_cloud(
         self: &Arc<Self>,
         tx: &rusqlite::Transaction<'_>,
         task: &Task,
         proxy: Proxy,
     ) -> Result<CloudRun, Error> {
-        let client = self.pikpak_client(self.pikpak_session_in(tx)?, proxy.clone());
+        struct CloudBinding {
+            runner: Arc<Runner>,
+            account_id: Option<String>,
+            configured_hosts: std::collections::BTreeSet<String>,
+        }
+        let spec = task.spec.cloud().expect("只为云离线任务开始").clone();
+        let plugin_binding: Result<CloudBinding, Failure> = match spec.plugin.as_deref() {
+            None => {
+                // 历史内置 PikPak 迁出旧任务：保留全部本地分片与数据库进度，给出清晰书面引导，绝不自动移交旧凭据
+                Err(Failure {
+                    kind: FailureKind::CloudLogin,
+                    message: legacy_pikpak_migration_guidance(spec.root.is_some()),
+                    detail: None,
+                })
+            }
+            Some(plugin_id) => match self.plugins.runner(plugin_id) {
+                None => Err(Failure {
+                    kind: FailureKind::Plugin,
+                    message: format!(
+                        "未找到云离线插件 {plugin_id}：已保留全部已下载分片与进度，请安装并启用该插件后继续"
+                    ),
+                    detail: None,
+                }),
+                Some(runner) => {
+                    let manifest = &runner.plugin().manifest;
+                    let Some(cloud_spec) =
+                        manifest.provides.as_ref().and_then(|p| p.cloud.as_ref())
+                    else {
+                        return Err(Error::InvalidInput(format!(
+                            "插件 {plugin_id} 未声明 provides.cloud 契约"
+                        )));
+                    };
+                    let account = if cloud_spec.accounts {
+                        let accounts = store::plugin_accounts(tx, plugin_id)?;
+                        let target_acc = task.plugin_account.as_deref();
+                        let found = if let Some(acc) = target_acc {
+                            accounts
+                                .iter()
+                                .find(|a| {
+                                    a.account_id == acc && a.state == PluginAccountState::Active
+                                })
+                                .map(|a| a.account_id.clone())
+                        } else {
+                            accounts
+                                .iter()
+                                .find(|a| a.is_default && a.state == PluginAccountState::Active)
+                                .or_else(|| {
+                                    accounts
+                                        .iter()
+                                        .find(|a| a.state == PluginAccountState::Active)
+                                })
+                                .map(|a| a.account_id.clone())
+                        };
+                        match found {
+                            Some(acc) => Some(acc),
+                            None => {
+                                return Ok(immediate_cloud_failure(Failure {
+                                    kind: FailureKind::CloudLogin,
+                                    message: format!(
+                                        "云离线插件「{}」尚未登录有效账号，请登录后继续（已保留全部已下载分片与进度）",
+                                        manifest.name
+                                    ),
+                                    detail: None,
+                                }));
+                            }
+                        }
+                    } else {
+                        task.plugin_account.clone()
+                    };
+                    let mut configured_hosts = std::collections::BTreeSet::new();
+                    for val in runner.user_settings().values() {
+                        collect_hosts_from_value(val, &mut configured_hosts);
+                    }
+                    Ok(CloudBinding {
+                        runner,
+                        account_id: account,
+                        configured_hosts,
+                    })
+                }
+            },
+        };
+
         let cancel = CancellationToken::new();
         let (speed_tx, speed_rx) = tokio::sync::watch::channel(task.speed_limit);
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
         let work = Box::pin(async move {
+            let CloudBinding {
+                runner,
+                account_id,
+                configured_hosts,
+            } = match plugin_binding {
+                Ok(binding) => binding,
+                Err(failure) => return (Outcome::Failed(failure), Vec::new()),
+            };
             let leftovers = Mutex::new(Vec::new());
+            let plugin_proxy = resolve_plugin_proxy(&proxy);
             let ctx = Ctx {
-                client: &client,
+                runner: &runner,
+                account_id: account_id.as_deref(),
                 proxy: &proxy,
+                plugin_proxy: plugin_proxy.as_ref(),
+                configured_hosts: &configured_hosts,
                 cancel: &token,
                 speed_limit: &speed_rx,
                 leftovers: &leftovers,
@@ -228,21 +350,9 @@ impl Shared {
     async fn run_cloud(self: &Arc<Self>, task: &Task, ctx: Ctx<'_>) -> Result<u64, Stop> {
         let id = task.id;
         let mut spec = task.spec.cloud().expect("只为云离线任务开始").clone();
-        let user = ctx.client.session().user_id();
-        if user != spec.user {
-            return Err(Stop::failed(
-                FailureKind::CloudLogin,
-                format!(
-                    "这个任务是用另一个 PikPak 账号（用户 {}）建的，现在登录的是用户 {user}：登录回那个账号再继续",
-                    spec.user
-                ),
-            ));
-        }
         if spec.job.is_none() {
-            let job = self
-                .submit_cloud(id, &task.spec.url, spec.before.take(), ctx)
-                .await?;
-            spec.job = Some(job);
+            let job_id = self.submit_cloud(id, task, ctx).await?;
+            spec.job = Some(job_id);
         }
         let (root, work_dir, files) = match (&spec.root, &task.work_dir) {
             (Some(root), Some(work_dir)) => {
@@ -256,7 +366,6 @@ impl Shared {
                 if ctx.cancel.is_cancelled() {
                     return Err(Stop::Paused);
                 }
-                // 网盘离线完成并定下根后，进入本地取回阶段才申请「同时下载数」名额；名额已满则转入排队
                 match self.acquire_cloud_fetch_slot(id) {
                     Ok(true) => listed,
                     Ok(false) => return Err(Stop::Queued),
@@ -264,8 +373,9 @@ impl Shared {
                     Err(error) => return Err(Stop::store(error)),
                 }
             }
-            _ => unreachable!("存储的约束保证根与任务目录一起定下"),
+            _ => unreachable!("存储约束保证云离线根路径与任务目录成对存在"),
         };
+
         let count = files.len();
         let mut total: u64 = files
             .iter()
@@ -277,10 +387,10 @@ impl Shared {
             .filter(|file| file.done)
             .map(|file| file.size)
             .sum();
-        let mut received = 0;
-        let job = spec.job.as_deref().expect("列文件之前已提交");
-        // 没跳过的文件数
+        let mut received = 0u64;
+        let job_id = spec.job.as_deref().expect("列文件之前已提交");
         let mut kept = files.iter().filter(|file| !file.skipped).count();
+
         for (index, file) in files.iter().enumerate() {
             if file.done || file.skipped {
                 continue;
@@ -296,10 +406,7 @@ impl Shared {
                 received,
             };
             match (exists(&output).await.map_err(Stop::Failed)?, file.fetched) {
-                // 上次取回、装上了输出，还没校验就停了
                 (true, true) => {}
-                // 没记上取回（装上输出后存储写不进、或正好退出）：内容与网盘的相符即认领、记为下完，不符的不是这个
-                // 任务的、不删
                 (true, false) => {
                     self.verify_cloud_file(at, file, &output, &file_dir, ctx.cancel, false)
                         .await?;
@@ -312,7 +419,7 @@ impl Shared {
                     continue;
                 }
                 (false, _) => match self
-                    .fetch_cloud_file(at, file, &output, &file_dir, job, ctx)
+                    .fetch_cloud_file(at, file, &output, &file_dir, job_id, ctx)
                     .await?
                 {
                     Some(read) => {
@@ -331,8 +438,8 @@ impl Shared {
                                 output: output.clone(),
                             },
                         );
-                        total -= file.size;
-                        kept -= 1;
+                        total = total.saturating_sub(file.size);
+                        kept = kept.saturating_sub(1);
                         continue;
                     }
                 },
@@ -346,15 +453,30 @@ impl Shared {
         if kept == 0 {
             return Err(Stop::failed(
                 FailureKind::Unrecoverable,
-                "网盘上下到的文件都被删了，没有可取回的：只能放弃".to_owned(),
+                "云端离线文件已被全部删除，没有可取回的内容".to_owned(),
             ));
         }
-        // 各文件的任务目录装上输出后已删，剩下空的父目录
+
+        // 全部文件校验通过后，尽最大努力清理插件自建的云端临时副本（失败不影响已完成结果）
+        if ctx.runner.plugin().manifest.ops.contains(&Op::CloudCleanup) {
+            let file_ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
+            let cleanup_cancel = CancellationToken::new();
+            let _ = ctx
+                .runner
+                .cloud_cleanup(
+                    ctx.account_id,
+                    job_id,
+                    &file_ids,
+                    ctx.plugin_proxy,
+                    &cleanup_cancel,
+                )
+                .await;
+        }
+
         let removed = tokio::fs::remove_dir(&work_dir).await;
         if let Err(error) = removed
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            // 输出都已校验过，留下的空目录不影响结果
             self.events.send(Event::Orphaned {
                 paths: vec![work_dir],
                 reason: format!("删不掉：{error}"),
@@ -363,168 +485,292 @@ impl Shared {
         Ok(total)
     }
 
-    /// 等网盘下完，列出文件，定下内容的根与任务目录并记进存储；返回根、任务目录与文件。
+    /// 向 `provides.cloud` 插件提交 `cloud.offload` 并落库 `job_id`。
+    async fn submit_cloud(
+        self: &Arc<Self>,
+        id: TaskId,
+        task: &Task,
+        ctx: Ctx<'_>,
+    ) -> Result<String, Stop> {
+        let torrent_cache = cloud_torrent_cache_path(&self.data_dir, id);
+        let torrent_bytes = if task.spec.url.scheme() == "file" {
+            let source_path = if tokio::fs::try_exists(&torrent_cache).await.unwrap_or(false) {
+                torrent_cache.clone()
+            } else {
+                task.spec.url.to_file_path().map_err(|()| {
+                    Stop::failed(
+                        FailureKind::Unsupported,
+                        "云离线种子文件路径无效".to_owned(),
+                    )
+                })?
+            };
+            let meta = tokio::fs::metadata(&source_path).await.map_err(|err| {
+                Stop::failed(
+                    FailureKind::Disk,
+                    format!("无法读取云离线种子文件 {}：{err}", source_path.display()),
+                )
+            })?;
+            if meta.len() > MAX_CLOUD_TORRENT_BYTES {
+                return Err(Stop::failed(
+                    FailureKind::Unsupported,
+                    format!(
+                        "种子文件超过 {} MiB 上限",
+                        MAX_CLOUD_TORRENT_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
+            let raw = tokio::fs::read(&source_path).await.map_err(|err| {
+                Stop::failed(FailureKind::Disk, format!("读取云离线种子文件失败：{err}"))
+            })?;
+            Some(raw)
+        } else {
+            None
+        };
+        let restored_ed2k = if task.spec.url.scheme() == "ed2k" {
+            task.spec
+                .url
+                .as_str()
+                .strip_prefix("ed2k:|")
+                .map(|rest| format!("ed2k://|{rest}"))
+        } else {
+            None
+        };
+        let (scheme, uri, torrent_b64) = match task.spec.url.scheme() {
+            "magnet" => (CloudScheme::Magnet, Some(task.spec.url.as_str()), None),
+            "ed2k" => (
+                CloudScheme::Ed2k,
+                Some(restored_ed2k.as_deref().unwrap_or(task.spec.url.as_str())),
+                None,
+            ),
+            "file" if torrent_bytes.is_some() => (
+                CloudScheme::Torrent,
+                None,
+                torrent_bytes
+                    .as_deref()
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+            ),
+            other => {
+                return Err(Stop::failed(
+                    FailureKind::Unsupported,
+                    format!("云离线不支持 {other} 协议"),
+                ));
+            }
+        };
+        let out = ctx
+            .runner
+            .cloud_offload(
+                CloudOffloadRequest {
+                    account_id: ctx.account_id,
+                    scheme,
+                    uri,
+                    torrent_base64: torrent_b64.as_deref(),
+                    name: (!task.spec.title.is_empty()).then_some(task.spec.title.as_str()),
+                    proxy: ctx.plugin_proxy,
+                },
+                ctx.cancel,
+            )
+            .await
+            .map_err(Stop::plugin)?;
+        self.write(|tx| store::set_cloud_job(tx, id, &out.job_id))
+            .map_err(Stop::store)?;
+        let _ = tokio::fs::remove_file(&torrent_cache).await;
+        Ok(out.job_id)
+    }
+
+    /// 轮询 `cloud.poll` 直到完成，再经 `cloud.files` 列举文件并定下本地根目录与任务目录。
     async fn list_cloud(
         self: &Arc<Self>,
         id: TaskId,
         spec: &CloudSpec,
         ctx: Ctx<'_>,
     ) -> Result<(PathBuf, PathBuf, Vec<CloudFile>), Stop> {
-        let (client, cancel) = (ctx.client, ctx.cancel);
         let job_id = spec.job.as_deref().expect("列文件之前已提交");
-        // 接口连着暂时失败的起点；成功一次即清掉
         let mut failing: Option<tokio::time::Instant> = None;
-        let job = loop {
-            let job = match until(cancel, client.job(job_id)).await? {
-                Ok(job) => {
+        let file_ref = loop {
+            let poll = match ctx
+                .runner
+                .cloud_poll(ctx.account_id, job_id, ctx.plugin_proxy, ctx.cancel)
+                .await
+            {
+                Ok(out) => {
                     failing = None;
-                    job
+                    out
                 }
-                Err(error) if transient(&error) => {
+                Err(PluginError::Cancelled) => return Err(Stop::Paused),
+                Err(err) if plugin_error_transient(&err) => {
                     let since = *failing.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= POLL_TOLERANCE {
-                        return Err(Stop::cloud(error));
+                        return Err(Stop::plugin(err));
                     }
-                    until(cancel, tokio::time::sleep(POLL)).await?;
+                    until(ctx.cancel, tokio::time::sleep(POLL)).await?;
                     continue;
                 }
-                Err(error) => return Err(Stop::cloud(error)),
+                Err(err) => return Err(Stop::plugin(err)),
             };
-            let Some(job) = job else {
-                self.write(|tx| store::clear_cloud_job(tx, id))
-                    .map_err(Stop::store)?;
-                return Err(Stop::failed(
-                    FailureKind::CloudFailed,
-                    "网盘上的这个离线任务不在了（可能在网页或 App 里删了）：继续即重新提交（再用一次离线次数）"
-                        .to_owned(),
-                ));
-            };
-            let phase = match job.phase {
-                Phase::Pending => Some(CloudPhase::Queued),
-                Phase::Running => Some(CloudPhase::Running),
-                Phase::Paused => Some(CloudPhase::Paused),
-                Phase::Complete | Phase::Failed => None,
+            let phase = match poll.phase {
+                CloudPollPhase::Queued => Some(CloudPhase::Queued),
+                CloudPollPhase::Running => Some(CloudPhase::Running),
+                CloudPollPhase::Paused => Some(CloudPhase::Paused),
+                CloudPollPhase::Complete | CloudPollPhase::Failed | CloudPollPhase::Missing => None,
             };
             if let Some(phase) = phase {
                 self.cloud_progress(
                     id,
                     CloudProgress::Remote {
                         phase,
-                        percent: job.progress,
+                        percent: poll.progress,
                     },
                 );
             }
-            match job.phase {
-                Phase::Complete => break job,
-                Phase::Failed => {
-                    let reason = if job.message.is_empty() {
-                        "网盘没有说原因".to_owned()
-                    } else {
-                        job.message
-                    };
+            match poll.phase {
+                CloudPollPhase::Complete => break poll.file_ref,
+                CloudPollPhase::Missing => {
                     self.write(|tx| store::clear_cloud_job(tx, id))
                         .map_err(Stop::store)?;
                     return Err(Stop::failed(
                         FailureKind::CloudFailed,
-                        format!(
-                            "网盘上的离线下载失败了：{reason}；继续即重新提交（再用一次离线次数）"
-                        ),
+                        "云端离线任务已不存在：继续将重新提交离线任务".to_owned(),
                     ));
                 }
-                Phase::Pending | Phase::Running | Phase::Paused => {
-                    until(cancel, tokio::time::sleep(POLL)).await?;
+                CloudPollPhase::Failed => {
+                    let reason = poll
+                        .message
+                        .unwrap_or_else(|| "云端未返回具体原因".to_owned());
+                    self.write(|tx| store::clear_cloud_job(tx, id))
+                        .map_err(Stop::store)?;
+                    return Err(Stop::failed(
+                        FailureKind::CloudFailed,
+                        format!("云端离线下载失败：{reason}；继续将重新提交离线任务"),
+                    ));
+                }
+                CloudPollPhase::Queued | CloudPollPhase::Running | CloudPollPhase::Paused => {
+                    until(ctx.cancel, tokio::time::sleep(POLL)).await?;
                 }
             }
         };
+
         self.cloud_progress(id, CloudProgress::Listing);
-        let top_id = job.file.ok_or_else(|| {
-            Stop::failed(
-                FailureKind::CloudApi,
-                "网盘说离线下载完成了，却没给出下到的文件".to_owned(),
+        let listed = ctx
+            .runner
+            .cloud_files(
+                ctx.account_id,
+                job_id,
+                file_ref.as_deref(),
+                ctx.plugin_proxy,
+                ctx.cancel,
             )
-        })?;
-        let top = match until(cancel, client.entry(&top_id)).await? {
-            Ok(top) if !top.trashed => top,
-            Err(error) if !maybe_gone(&error) => return Err(Stop::cloud(error)),
-            // 在回收站里，或可能删了
-            gone => {
-                self.write(|tx| store::clear_cloud_job(tx, id))
-                    .map_err(Stop::store)?;
-                let reason = gone
-                    .err()
-                    .map_or(String::new(), |error| format!("（{error}）"));
-                return Err(Stop::failed(
-                    FailureKind::CloudFailed,
-                    format!(
-                        "网盘上下到的内容不在了，可能在网页或 App 里删了{reason}：继续即重新提交（再用一次离线次数）"
-                    ),
-                ));
-            }
-        };
-        let mut found = Vec::new();
-        if top.folder {
-            until(cancel, walk(client, &top, &mut Vec::new(), &mut found))
-                .await?
-                .map_err(Stop::cloud)?;
-        } else {
-            found.push((Vec::new(), top.clone()));
-        }
-        // 用户在网页或 App 里删进回收站的（多为广告文件）不要
-        found.retain(|(_, entry)| !entry.trashed);
-        if found.is_empty() {
+            .await
+            .map_err(Stop::plugin)?;
+
+        let mut active_items: Vec<_> = listed.files.into_iter().filter(|f| !f.trashed).collect();
+        if active_items.is_empty() {
             return Err(Stop::failed(
                 FailureKind::CloudFailed,
-                "网盘上下到的文件夹是空的（或都在回收站里）：从回收站恢复后继续，或放弃".to_owned(),
+                "云端离线结果为空或文件已全部移入回收站".to_owned(),
             ));
         }
-        let missing: Vec<&str> = found
+        let incomplete: Vec<&str> = active_items
             .iter()
-            .filter(|(_, entry)| !entry.complete)
-            .map(|(_, entry)| entry.name.as_str())
+            .filter(|f| !f.complete)
+            .map(|f| {
+                if f.path.is_empty() {
+                    f.id.as_str()
+                } else {
+                    f.path.as_str()
+                }
+            })
             .collect();
-        if !missing.is_empty() {
+        if !incomplete.is_empty() {
             return Err(Stop::failed(
                 FailureKind::CloudFailed,
                 format!(
-                    "网盘上有 {} 个文件没下完整：{}。在网页或 App 里把它们删进回收站后继续，只取回其余的",
-                    missing.len(),
-                    missing.join("、")
+                    "云端有 {} 个文件尚未下载完整：{}",
+                    incomplete.len(),
+                    incomplete.join("、")
                 ),
             ));
         }
-        let places: Vec<CloudPlace> = found
-            .iter()
-            .map(|(folders, entry)| CloudPlace {
-                folders: folders.clone(),
-                file: (entry.name.clone(), entry.id.clone()),
-            })
-            .collect();
-        let paths = if top.folder {
+
+        let is_folder = listed.is_folder || active_items.len() > 1;
+        let paths = if is_folder {
+            let places: Vec<CloudPlace> = active_items
+                .iter()
+                .map(|item| {
+                    let parts: Vec<&str> = item
+                        .path
+                        .split('/')
+                        .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
+                        .collect();
+                    let (folders, file_name) = match parts.split_last() {
+                        Some((last, parents)) => (
+                            parents
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| ((*p).to_owned(), format!("d{i}:{p}")))
+                                .collect(),
+                            (*last).to_owned(),
+                        ),
+                        None => (Vec::new(), item.id.clone()),
+                    };
+                    CloudPlace {
+                        folders,
+                        file: (file_name, item.id.clone()),
+                    }
+                })
+                .collect();
             naming::cloud_paths(&places)
         } else {
             vec![String::new()]
         };
-        let files: Vec<CloudFile> = found
-            .into_iter()
+
+        let root_title = listed
+            .root_name
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| {
+                active_items
+                    .first()
+                    .and_then(|f| f.path.rsplit('/').next())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| job_id.to_owned());
+
+        let files: Vec<CloudFile> = active_items
+            .drain(..)
             .zip(paths)
-            .map(|((_, entry), path)| CloudFile {
-                id: entry.id,
-                path,
-                size: entry.size,
-                gcid: entry.gcid.expect("文件都有 GCID（读出时已核对）"),
-                fetched: false,
-                done: false,
-                skipped: false,
+            .map(|(item, path)| {
+                let (checksum_algo, digest) = match item.checksum {
+                    Some(cs) => {
+                        let algo = match cs.algorithm {
+                            CloudChecksumAlgo::Md5 => ChecksumAlgorithm::Md5,
+                            CloudChecksumAlgo::Sha1 => ChecksumAlgorithm::Sha1,
+                            CloudChecksumAlgo::Sha256 => ChecksumAlgorithm::Sha256,
+                            CloudChecksumAlgo::Gcid => ChecksumAlgorithm::Gcid,
+                        };
+                        (Some(algo), cs.value)
+                    }
+                    None => (None, String::new()),
+                };
+                CloudFile {
+                    id: item.id,
+                    path,
+                    size: item.size,
+                    checksum_algo,
+                    gcid: digest,
+                    fetched: false,
+                    done: false,
+                    skipped: false,
+                }
             })
             .collect();
-        // 取名与写入之间别的任务可能占了同一个根：写入时报 PathTaken 就重新取名（同新建）
+
         loop {
             let taken = self.write(store::taken_paths).map_err(Stop::store)?;
             let seen = taken.clone();
             let (folder, name, single, fallback) = (
                 spec.folder.clone(),
-                top.name.clone(),
-                !top.folder,
+                root_title.clone(),
+                !is_folder,
                 job_id.to_owned(),
             );
             let (_, root) = super::named(&spec.folder, move || {
@@ -533,7 +779,6 @@ impl Shared {
             .await
             .map_err(Stop::store)?;
             let work_dir = naming::file_work_dir(&root);
-            // 标题换成了根名
             let rooted = self.change(|tx| {
                 store::set_cloud_root(tx, id, &root, &work_dir, &files)?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
@@ -547,48 +792,63 @@ impl Shared {
         }
     }
 
-    /// 取直链、交给核心下载第 `at.index` 个文件到 `output`（任务目录 `file_dir`），返回从网络读到的字节数（各次合计）；
-    /// 用户在网盘上删了它（离线任务 `job` 下到的内容里已没有它，或它在回收站里）时为 None。
-    /// 以网盘的文件编号加 GCID 担保内容身份，直链每次签名不同也沿用已下的范围（内容对不对由之后的 GCID 校验核对）。
-    /// 直链被拒时重取；接连 [`RELINKS`] 个直链一个字节没下到就被拒时以云端失败报出（可再继续）。任务目录续不了（记录
-    /// 与这次的对不上）时删掉它从头下一次：目录只属于这个文件，内容有 GCID 把关。
+    /// 经插件 `cloud.link` 获取或刷新直链，交给宿主引擎多连接断点续传取回第 `at.index` 个文件。
     async fn fetch_cloud_file(
         self: &Arc<Self>,
         at: Position,
         file: &CloudFile,
         output: &Path,
         file_dir: &Path,
-        job: &str,
+        job_id: &str,
         ctx: Ctx<'_>,
     ) -> Result<Option<u64>, Stop> {
-        let (client, proxy, cancel) = (ctx.client, ctx.proxy, ctx.cancel);
-        let mut relinked = 0;
+        let mut relinked = 0u32;
         let mut reset = false;
-        // 之前几次（直链被拒前）读到的
-        let mut received = 0;
+        let mut received = 0u64;
         loop {
-            let entry = match until(cancel, client.entry(&file.id)).await? {
-                Ok(entry) if entry.trashed => return Ok(None),
-                Ok(entry) => entry,
-                Err(error) => {
-                    if maybe_gone(&error) && !self.still_listed(job, &file.id, ctx).await? {
-                        return Ok(None);
-                    }
-                    return Err(Stop::cloud(error));
-                }
-            };
-            let link = entry.link.ok_or_else(|| {
+            let link_out = ctx
+                .runner
+                .cloud_link(
+                    ctx.account_id,
+                    job_id,
+                    &file.id,
+                    ctx.plugin_proxy,
+                    ctx.cancel,
+                )
+                .await
+                .map_err(Stop::plugin)?;
+            if link_out.trashed || link_out.gone {
+                return Ok(None);
+            }
+            let raw_url = link_out.url.ok_or_else(|| {
                 Stop::failed(
                     FailureKind::CloudApi,
-                    format!("网盘没给出 {} 的直链", file.path),
+                    format!("云离线插件未返回 {} 的下载地址", file.path),
                 )
             })?;
-            let mut source = Source::new(link);
-            source.http.proxy = proxy.clone();
+            let link = Url::parse(&raw_url).map_err(|err| {
+                Stop::failed(
+                    FailureKind::CloudApi,
+                    format!("云离线插件返回的直链不合法：{err}"),
+                )
+            })?;
+            // 强制对 cloud.link 返回的直链及重定向链逐跳执行 SSRF 校验，防止恶意插件借宿主下载引擎触达云元数据、本机或未授权内网
+            let (verified_link, verified_headers) = resolve_and_verify_cloud_link(
+                &link,
+                &link_out.headers,
+                ctx.proxy,
+                ctx.configured_hosts,
+                ctx.cancel,
+            )
+            .await?;
+            let mut source = Source::new(verified_link);
+            source.http.proxy = ctx.proxy.clone();
+            source.http.headers = verified_headers;
             let mut options = FileOutputOptions::new(output.to_path_buf());
             options.work_dir = Some(file_dir.to_path_buf());
             let mut request = FileRequest::new(source, options);
-            request.identity = Some(format!("pikpak:{}:{}", file.id, file.gcid));
+            // 保留对历史已下 PikPak 分片目录 `pikpak:<id>:<gcid>` 的无缝续传兼容（零重复下载）
+            request.identity = Some(cloud_file_identity(file, file_dir));
             request.speed_limit = *ctx.speed_limit.borrow();
             request.expected = Some(hs_m3u8_core::Expected {
                 length: Some(file.size),
@@ -630,7 +890,7 @@ impl Shared {
                     Ok(()) = speed_rx.changed() => {
                         control.set_speed_limit(*speed_rx.borrow_and_update());
                     }
-                    () = cancel.cancelled() => {
+                    () = ctx.cancel.cancelled() => {
                         control.cancel();
                         break waiting.await;
                     }
@@ -652,20 +912,18 @@ impl Shared {
             };
             if unresumable(&error) {
                 if reset {
-                    // 同一次里重下后仍核对不上（多为各连接落到了给出不同验证器的节点）：再继续时还会重下
                     return Err(Stop::failed(
                         FailureKind::CloudFailed,
                         format!("{} 的直链重下后仍核对不上：{error}", output.display()),
                     ));
                 }
                 reset = true;
-                self.reset_file_dir(file_dir, output, cancel).await?;
+                self.reset_file_dir(file_dir, output, ctx.cancel).await?;
                 continue;
             }
             if !link_rejected(&error) {
                 return Err(Stop::core(error));
             }
-            // 这个直链下到过东西（过期前在正常续传）时重新计数：只有接连被拒才算下不了
             if read > 0 {
                 relinked = 0;
             }
@@ -673,7 +931,7 @@ impl Shared {
                 return Err(Stop::failed(
                     FailureKind::CloudFailed,
                     format!(
-                        "{} 的直链接连重取了 {RELINKS} 次仍下不了：{error}",
+                        "{} 的直链接连重取了 {RELINKS} 次仍无法下载：{error}",
                         output.display()
                     ),
                 ));
@@ -682,9 +940,7 @@ impl Shared {
         }
     }
 
-    /// 按网盘给的 GCID 校验第 `at.index` 个文件 `output`。不符时：`owned`（这个任务取回的）删掉它、记为没取回，以
-    /// [`FailureKind::Integrity`] 失败，删不掉的以磁盘一类的失败报出；不是这个任务取回的不删，以
-    /// [`FailureKind::OutputTaken`] 失败。
+    /// 使用宿主统一校验层（`md5` / `sha1` / `sha256` / `gcid`）核验已取回文件。
     async fn verify_cloud_file(
         self: &Arc<Self>,
         at: Position,
@@ -694,10 +950,27 @@ impl Shared {
         cancel: &CancellationToken,
         owned: bool,
     ) -> Result<(), Stop> {
+        let Some(algo) = file.checksum_algo else {
+            // 插件未提供摘要时核对精确文件长度
+            let meta = tokio::fs::metadata(output).await.map_err(|err| {
+                Stop::failed(
+                    FailureKind::Disk,
+                    format!("读不了 {}：{err}", output.display()),
+                )
+            })?;
+            if meta.len() == file.size {
+                return Ok(());
+            }
+            let what = format!("有 {} 字节，云端记录为 {} 字节", meta.len(), file.size);
+            return self
+                .handle_verify_mismatch(at, output, file_dir, cancel, owned, &what)
+                .await;
+        };
+
         let (path, size, cancelled) = (output.to_path_buf(), file.size, cancel.clone());
         let events = self.events.clone();
-        let checked: Result<String, u64> = tokio::task::spawn_blocking(move || {
-            gcid_of(&path, size, &cancelled, |checked| {
+        let checked = tokio::task::spawn_blocking(move || {
+            checksum::compute_algorithm(&path, algo, Some(size), &cancelled, |checked| {
                 events.send(Event::CloudProgress {
                     id: at.id,
                     progress: Box::new(CloudProgress::Verifying {
@@ -711,12 +984,41 @@ impl Shared {
             })
         })
         .await
-        .expect("校验不会 panic，运行时关闭时本任务也一起丢弃")?;
-        let what = match checked {
-            Ok(gcid) if gcid == file.gcid => return Ok(()),
-            Ok(gcid) => format!("与网盘给的 GCID 不符（网盘 {}，下到的 {gcid}）", file.gcid),
-            Err(read) => format!("有 {read} 字节，网盘上是 {} 字节", file.size),
+        .expect("校验不会 panic，运行时关闭时本任务也一起丢弃");
+
+        let outcome = match checked {
+            Ok(res) => res,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Err(Stop::Paused),
+            Err(err) => {
+                return Err(Stop::failed(
+                    FailureKind::Disk,
+                    format!("读不了 {}：{err}", output.display()),
+                ));
+            }
         };
+
+        let what = match outcome {
+            Ok(actual) if actual.eq_ignore_ascii_case(&file.gcid) => return Ok(()),
+            Ok(actual) => format!(
+                "与云端 {} 摘要不符（期望 {}，实际 {actual}）",
+                algo.code().to_ascii_uppercase(),
+                file.gcid
+            ),
+            Err(read) => format!("有 {read} 字节，云端记录为 {} 字节", file.size),
+        };
+        self.handle_verify_mismatch(at, output, file_dir, cancel, owned, &what)
+            .await
+    }
+
+    async fn handle_verify_mismatch(
+        self: &Arc<Self>,
+        at: Position,
+        output: &Path,
+        file_dir: &Path,
+        cancel: &CancellationToken,
+        owned: bool,
+        what: &str,
+    ) -> Result<(), Stop> {
         if !owned {
             return Err(Stop::failed(
                 FailureKind::OutputTaken,
@@ -735,7 +1037,6 @@ impl Shared {
                 ),
             ));
         }
-        // 留着的任务目录（收尾没删掉的）会让重下时原样装回同一份内容
         self.reset_file_dir(file_dir, output, cancel).await?;
         self.write(|tx| store::set_cloud_file_fetched(tx, at.id, at.index, false))
             .map_err(Stop::store)?;
@@ -745,84 +1046,6 @@ impl Shared {
         ))
     }
 
-    /// 把磁力链接 `link` 提交给网盘，记下网盘给的离线任务编号并返回。发出前先在存储里记下提交前网盘上已有的同一链接
-    /// 的任务（`before`，上次提交结果不明时为那次记下的）：结果不明（发出后断开、没读完响应、网关出错、退出）时，下次
-    /// 按它找之后新建的那个（别的本机任务记着的除外），找到即用它，不重复提交。
-    async fn submit_cloud(
-        self: &Arc<Self>,
-        id: TaskId,
-        link: &hs_m3u8_core::Url,
-        before: Option<Vec<String>>,
-        ctx: Ctx<'_>,
-    ) -> Result<String, Stop> {
-        let (client, cancel) = (ctx.client, ctx.cancel);
-        let link = link.as_str();
-        let job = match before {
-            // 上次提交结果不明
-            Some(before) => match self.find_submitted(id, link, &before, ctx).await? {
-                Some(job) => job,
-                None => self.submit_once(id, link, &before, ctx).await?,
-            },
-            None => {
-                let before = until(cancel, client.job_ids_for(link))
-                    .await?
-                    .map_err(Stop::cloud)?;
-                self.write(|tx| store::set_cloud_before(tx, id, &before))
-                    .map_err(Stop::store)?;
-                self.submit_once(id, link, &before, ctx).await?
-            }
-        };
-        self.write(|tx| store::set_cloud_job(tx, id, &job.id))
-            .map_err(Stop::store)?;
-        Ok(job.id)
-    }
-
-    /// 提交一次（提交中的标记已记下）；结果不明时在 `before` 之外找新建的那个，找不到照原样报错（标记留着，下次再找）。
-    async fn submit_once(
-        &self,
-        id: TaskId,
-        link: &str,
-        before: &[String],
-        ctx: Ctx<'_>,
-    ) -> Result<pikpak::Job, Stop> {
-        let (client, cancel) = (ctx.client, ctx.cancel);
-        let error = match until(cancel, client.submit(link)).await? {
-            Ok(job) => return Ok(job),
-            Err(error) => error,
-        };
-        let unclear = match &error {
-            pikpak::Error::Transport(error) => super::may_have_taken_effect(error),
-            // 网关出错时网盘可能已收下
-            pikpak::Error::Rejected(rejection) => rejection.status >= 500,
-            _ => false,
-        };
-        if !unclear {
-            return Err(Stop::cloud(error));
-        }
-        match self.find_submitted(id, link, before, ctx).await? {
-            Some(job) => Ok(job),
-            None => Err(Stop::cloud(error)),
-        }
-    }
-
-    /// 结果不明的那次提交建的离线任务：提交的是 `link`、不在 `before` 里、也不是别的本机任务记着的；没有时为 None。
-    async fn find_submitted(
-        &self,
-        id: TaskId,
-        link: &str,
-        before: &[String],
-        ctx: Ctx<'_>,
-    ) -> Result<Option<pikpak::Job>, Stop> {
-        let mut known = self
-            .write(|tx| store::cloud_jobs_except(tx, id))
-            .map_err(Stop::store)?;
-        known.extend_from_slice(before);
-        until(ctx.cancel, ctx.client.find_job(link, &known))
-            .await?
-            .map_err(Stop::cloud)
-    }
-
-    /// 删掉文件 `output` 的任务目录 `file_dir`（没有时什么也不做）；删不掉时以磁盘一类的失败报出。
     async fn reset_file_dir(
         &self,
         file_dir: &Path,
@@ -843,38 +1066,6 @@ impl Shared {
         }
     }
 
-    /// 离线任务 `job` 下到的内容里还有不在回收站的文件 `file_id`；查不清（任务或下到的内容本身取不到）时为 true，由
-    /// 调用方照原样报错，不当作删了。
-    async fn still_listed(&self, job: &str, file_id: &str, ctx: Ctx<'_>) -> Result<bool, Stop> {
-        let (client, cancel) = (ctx.client, ctx.cancel);
-        let Some(top_id) = until(cancel, client.job(job))
-            .await?
-            .map_err(Stop::cloud)?
-            .and_then(|job| job.file)
-        else {
-            return Ok(true);
-        };
-        let top = match until(cancel, client.entry(&top_id)).await? {
-            Ok(top) => top,
-            // 下到的内容整个删了
-            Err(error) if maybe_gone(&error) => return Ok(false),
-            Err(_) => return Ok(true),
-        };
-        if top.trashed {
-            return Ok(false);
-        }
-        if !top.folder {
-            return Ok(top.id == file_id);
-        }
-        let mut found = Vec::new();
-        until(cancel, walk(client, &top, &mut Vec::new(), &mut found))
-            .await?
-            .map_err(Stop::cloud)?;
-        Ok(found
-            .iter()
-            .any(|(_, entry)| entry.id == file_id && !entry.trashed))
-    }
-
     fn cloud_progress(&self, id: TaskId, progress: CloudProgress) {
         self.events.send(Event::CloudProgress {
             id,
@@ -882,14 +1073,14 @@ impl Shared {
         });
     }
 
-    /// 放弃云离线任务的文件：各文件的核心任务目录、已装上的输出，再删空了的目录（内容的根、子目录与任务目录）；
-    /// 删不掉、或里面有不是这个任务的东西时报 [`Error::ContentLeft`]。
+    /// 放弃云离线任务的文件：各文件的核心任务目录、已装上的输出，再删空了的目录。
     pub(super) async fn discard_cloud(
         self: &Arc<Self>,
         id: TaskId,
         spec: &CloudSpec,
         work_dir: Option<&Path>,
     ) -> Result<(), Error> {
+        let _ = tokio::fs::remove_file(cloud_torrent_cache_path(&self.data_dir, id)).await;
         let (Some(root), Some(work_dir)) = (&spec.root, work_dir) else {
             return Ok(());
         };
@@ -912,7 +1103,6 @@ impl Shared {
                 return Err(left(leftover.to_string()));
             }
         }
-        // 只删这个任务取回的；没取回的位置上即使有东西也不是它的
         for file in files.iter().filter(|file| file.fetched) {
             let output = output_of(root, &file.path);
             match tokio::fs::remove_file(&output).await {
@@ -921,7 +1111,6 @@ impl Shared {
                 Err(error) => return Err(left(format!("删不掉 {}：{error}", output.display()))),
             }
         }
-        // 由深到浅删空了的目录：先各文件所在的子目录，再内容的根（单文件时根就是文件，上面已删）与任务目录
         let mut dirs: Vec<PathBuf> = files
             .iter()
             .filter(|file| !file.path.is_empty())
@@ -954,18 +1143,366 @@ impl Shared {
     }
 }
 
-/// 一次运行里各步共用的：调网盘的客户端、下载经的代理（与取直链同一出口）、暂停的信号。
+/// 生成历史内置 PikPak 迁出后的书面迁移引导说明（绝不自动移交旧凭据）。
+pub(crate) fn legacy_pikpak_migration_guidance(has_local_files: bool) -> String {
+    if has_local_files {
+        "内置 PikPak 已迁出为独立云离线插件，已完整保留所有已下载分片与进度（旧账号凭据不会自动移交）。请安装并登录支持云离线协议（provides.cloud）的插件后，将此任务绑定至该插件继续下载，无需重新下载。"
+            .to_owned()
+    } else {
+        "内置 PikPak 已迁出为独立云离线插件，原云端任务进度已完整保留（旧账号凭据不会自动移交）。请安装并登录支持云离线协议（provides.cloud）的插件后，将此任务绑定至该插件继续取回。"
+            .to_owned()
+    }
+}
+
+fn immediate_cloud_failure(failure: Failure) -> CloudRun {
+    let cancel = CancellationToken::new();
+    let (speed_tx, _) = tokio::sync::watch::channel(None);
+    CloudRun {
+        cancel,
+        speed_limit: speed_tx,
+        work: Box::pin(async move { (Outcome::Failed(failure), Vec::new()) }),
+    }
+}
+
+/// 恒定生成云离线文件身份：
+/// 仅当 `file_dir` 中已存在历史旧内置 PikPak 写入的 `"pikpak:"` 状态标记时沿用 `pikpak:<id>:<gcid>` 实现零重下续传；
+/// 所有新任务自首次创建起恒定使用 `cloud:<id>:<gcid>`，避免暂停续传或直链刷新后 identity 漂移清空分片。
+fn cloud_file_identity(file: &CloudFile, file_dir: &Path) -> String {
+    if file.checksum_algo == Some(ChecksumAlgorithm::Gcid)
+        && !file.gcid.is_empty()
+        && work_dir_has_legacy_pikpak_identity(file_dir, &file.id, &file.gcid)
+    {
+        format!("pikpak:{}:{}", file.id, file.gcid)
+    } else if !file.gcid.is_empty() {
+        format!("cloud:{}:{}", file.id, file.gcid)
+    } else {
+        format!("cloud:{}:{}", file.id, file.size)
+    }
+}
+
+fn work_dir_has_legacy_pikpak_identity(file_dir: &Path, file_id: &str, gcid: &str) -> bool {
+    let job_path = file_dir.join("job.json");
+    let Ok(meta) = std::fs::metadata(&job_path) else {
+        return false;
+    };
+    if meta.len() > 256 * 1024 {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&job_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(digest) = parsed.get("identity_digest").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let expected = checksum::sha256_hex(format!("pikpak:{file_id}:{gcid}").as_bytes());
+    digest.eq_ignore_ascii_case(&expected)
+}
+
+fn collect_hosts_from_value(val: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            if let Ok(url) = Url::parse(s.trim())
+                && let Some(host) = url.host_str()
+            {
+                out.insert(host.trim_end_matches('.').to_ascii_lowercase());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_hosts_from_value(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_hosts_from_value(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 校验 `cloud.link` 返回的直链防止 SSRF：
+/// 永久拒绝云元数据与未指定地址；仅允许公网 IP 或用户在该插件 `settings` 中亲自配置的实例主机；
+/// 无代理模式下 DNS 解析失败或空结果按 fail-closed 拦截。
+async fn validate_cloud_link_ssrf(
+    url: &Url,
+    configured_hosts: &std::collections::BTreeSet<String>,
+    using_proxy: bool,
+) -> Result<(), Stop> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Stop::failed(
+            FailureKind::CloudApi,
+            format!(
+                "云离线直链仅允许 http/https 协议，已拦截 {}://",
+                url.scheme()
+            ),
+        ));
+    }
+    let Some(raw_host) = url.host_str() else {
+        return Err(Stop::failed(
+            FailureKind::CloudApi,
+            "云离线直链缺少主机名".to_owned(),
+        ));
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return Err(Stop::failed(
+            FailureKind::CloudApi,
+            format!("已拦截云离线直链指向云元数据主机：{host}"),
+        ));
+    }
+    let user_configured = configured_hosts.contains(&host);
+    if !user_configured
+        && (host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".internal")
+            || host.ends_with(".local")
+            || host.ends_with(".nip.io")
+            || host.ends_with(".sslip.io")
+            || host.ends_with(".xip.io"))
+    {
+        return Err(Stop::failed(
+            FailureKind::CloudApi,
+            format!("已拦截云离线直链指向未授权本机或内网域名：{host}"),
+        ));
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    let check_ip = |ip: std::net::IpAddr| -> Result<(), Stop> {
+        let canonical = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        let is_metadata_or_unspecified = match canonical {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if is_metadata_or_unspecified {
+            return Err(Stop::failed(
+                FailureKind::CloudApi,
+                format!("已拦截云离线直链指向链路本地或云元数据地址：{canonical}"),
+            ));
+        }
+        let is_private_or_loopback = match canonical {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_multicast() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+        if is_private_or_loopback && !user_configured {
+            return Err(Stop::failed(
+                FailureKind::CloudApi,
+                format!("已拦截云离线直链指向未授权内网或回环地址：{canonical}"),
+            ));
+        }
+        Ok(())
+    };
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return check_ip(ip);
+    }
+    if using_proxy {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|err| {
+            Stop::failed(
+                FailureKind::Network,
+                format!("云离线直链域名解析失败（{host}）：{err}"),
+            )
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Stop::failed(
+            FailureKind::Network,
+            format!("云离线直链域名未解析到可用地址：{host}"),
+        ));
+    }
+    for addr in addrs {
+        check_ip(addr.ip())?;
+    }
+    Ok(())
+}
+
+/// 按实际生效的代理配置解析访问 `url` 时是否经由代理（`Proxy::System` 须按 `system_proxy()` 实测，
+/// 未命中系统代理时一律视作直连，绝不跳过 DNS SSRF 校验）。
+fn effective_proxy_for_url(proxy: &Proxy, url: &Url) -> Result<Option<Url>, Stop> {
+    super::resolve::proxy_url_for(proxy, url).map_err(|err| {
+        Stop::failed(
+            FailureKind::Network,
+            format!("解析云离线代理配置失败：{err}"),
+        )
+    })
+}
+
+/// 预解并逐跳校验 `cloud.link` 返回的直链及 3xx 重定向链：
+/// 使用与下载引擎一致的 `GET` + `Range: bytes=0-0` 方法做 fail-closed 逐跳校验，
+/// 封堵 `HEAD`/`GET` 响应不一致、连接断开静默放行及 302 跳转至云元数据或未授权内网。
+async fn resolve_and_verify_cloud_link(
+    initial: &Url,
+    initial_headers: &[(String, String)],
+    proxy: &Proxy,
+    configured_hosts: &std::collections::BTreeSet<String>,
+    cancel: &CancellationToken,
+) -> Result<(Url, Vec<(String, String)>), Stop> {
+    let mut current = initial.clone();
+    let mut headers = initial_headers.to_vec();
+
+    const MAX_REDIRECTS: usize = 5;
+    for hop in 0..=MAX_REDIRECTS {
+        let hop_proxy = effective_proxy_for_url(proxy, &current)?;
+        let using_proxy = hop_proxy.is_some();
+        validate_cloud_link_ssrf(&current, configured_hosts, using_proxy).await?;
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15));
+        if let Some(ref proxy_url) = hop_proxy {
+            let reqwest_proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|err| {
+                Stop::failed(
+                    FailureKind::Network,
+                    format!("云离线直链代理配置无效：{err}"),
+                )
+            })?;
+            builder = builder.proxy(reqwest_proxy);
+        } else {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|err| {
+            Stop::failed(
+                FailureKind::Network,
+                format!("初始化直链校验客户端失败：{err}"),
+            )
+        })?;
+
+        let mut req = client
+            .get(current.clone())
+            .header(reqwest::header::RANGE, "bytes=0-0");
+        for (name, value) in &headers {
+            if name.eq_ignore_ascii_case("range") {
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                req = req.header(hn, hv);
+            }
+        }
+        let resp = tokio::select! {
+            () = cancel.cancelled() => return Err(Stop::Paused),
+            res = req.send() => res,
+        }
+        .map_err(|err| Stop::failed(FailureKind::Network, format!("云离线直链预检失败：{err}")))?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                return Err(Stop::failed(
+                    FailureKind::CloudApi,
+                    "云离线直链重定向次数超过 5 次上限".to_owned(),
+                ));
+            }
+            let Some(location) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(Stop::failed(
+                    FailureKind::CloudApi,
+                    "云离线直链返回重定向但缺少 Location 头".to_owned(),
+                ));
+            };
+            let next = current.join(location).map_err(|err| {
+                Stop::failed(
+                    FailureKind::CloudApi,
+                    format!("云离线直链重定向目标不合法：{err}"),
+                )
+            })?;
+            let same_origin = next.scheme() == current.scheme()
+                && next.host_str() == current.host_str()
+                && next.port_or_known_default() == current.port_or_known_default();
+            if !same_origin {
+                headers.retain(|(name, _)| {
+                    !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "authorization" | "cookie" | "proxy-authorization"
+                    )
+                });
+            }
+            current = next;
+            continue;
+        }
+        return Ok((current, headers));
+    }
+    Ok((current, headers))
+}
+
+fn resolve_plugin_proxy(proxy: &Proxy) -> Option<Url> {
+    match proxy {
+        Proxy::Url(url) => Some(url.clone()),
+        Proxy::Direct | Proxy::System => None,
+    }
+}
+
+fn plugin_error_transient(err: &PluginError) -> bool {
+    matches!(
+        err,
+        PluginError::Network(_)
+            | PluginError::Connection { .. }
+            | PluginError::RateLimited(_)
+            | PluginError::TimedOut(_)
+    )
+}
+
+fn failure_from_plugin(err: &PluginError) -> Failure {
+    let kind = match err {
+        PluginError::AccountRequired { .. } | PluginError::Login(_) => FailureKind::CloudLogin,
+        PluginError::RateLimited(_) => FailureKind::Status(429),
+        PluginError::Network(_) | PluginError::Connection { .. } | PluginError::TimedOut(_) => {
+            FailureKind::Network
+        }
+        PluginError::Disk(_) => FailureKind::Disk,
+        PluginError::Unsupported(_) => FailureKind::Unsupported,
+        PluginError::Broken(_) | PluginError::Crashed(_) => FailureKind::Plugin,
+        _ => FailureKind::CloudFailed,
+    };
+    Failure {
+        kind,
+        message: err.to_string(),
+        detail: None,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
-    client: &'a Client,
+    runner: &'a Arc<Runner>,
+    account_id: Option<&'a str>,
     proxy: &'a Proxy,
+    plugin_proxy: Option<&'a Url>,
+    configured_hosts: &'a std::collections::BTreeSet<String>,
     cancel: &'a CancellationToken,
     speed_limit: &'a tokio::sync::watch::Receiver<Option<std::num::NonZeroU64>>,
-    /// 各文件收尾时核心没删掉的东西，任务停下时一并报出
     leftovers: &'a Mutex<Vec<Leftover>>,
 }
 
-/// 一个文件在任务里的位置，报进度用。
 #[derive(Debug, Clone, Copy)]
 struct Position {
     id: TaskId,
@@ -973,11 +1510,9 @@ struct Position {
     count: usize,
     done: u64,
     total: u64,
-    /// 这次运行之前的文件从网络读到的字节数
     received: u64,
 }
 
-/// 云离线任务没跑完的原因。
 enum Stop {
     Queued,
     Paused,
@@ -993,11 +1528,13 @@ impl Stop {
         })
     }
 
-    fn cloud(error: pikpak::Error) -> Stop {
-        Stop::Failed(failure(&error))
+    fn plugin(error: PluginError) -> Stop {
+        match error {
+            PluginError::Cancelled => Stop::Paused,
+            other => Stop::Failed(failure_from_plugin(&other)),
+        }
     }
 
-    /// 核心报的错误；取消（暂停）为 [`Stop::Paused`]。
     fn core(error: hs_m3u8_core::Error) -> Stop {
         match error {
             hs_m3u8_core::Error::Cancelled => Stop::Paused,
@@ -1005,41 +1542,13 @@ impl Stop {
         }
     }
 
-    /// 存储读写或取名出错：任务停下，以磁盘一类的失败报出（处理后可再继续）。
     fn store(error: Error) -> Stop {
         Stop::failed(FailureKind::Disk, error.to_string())
     }
 }
 
-/// 等 `future`，`cancel` 先到时为 [`Stop::Paused`]。
 async fn until<T>(cancel: &CancellationToken, future: impl Future<Output = T>) -> Result<T, Stop> {
     cancel.run_until_cancelled(future).await.ok_or(Stop::Paused)
-}
-
-/// 递归列出网盘文件夹 `folder` 里的文件，连同各自所在的各级文件夹（`path`，名字与编号）放进 `found`。
-async fn walk(
-    client: &Client,
-    folder: &Entry,
-    path: &mut Vec<(String, String)>,
-    found: &mut Vec<(Vec<(String, String)>, Entry)>,
-) -> Result<(), pikpak::Error> {
-    if path.len() >= MAX_DEPTH {
-        return Err(pikpak::Error::Unrecognized(format!(
-            "文件夹套了 {MAX_DEPTH} 层以上"
-        )));
-    }
-    for entry in client.children(&folder.id).await? {
-        if entry.folder && entry.trashed {
-            // 删进回收站的文件夹：里面的一概不要
-        } else if entry.folder {
-            path.push((entry.name.clone(), entry.id.clone()));
-            Box::pin(walk(client, &entry, path, found)).await?;
-            path.pop();
-        } else {
-            found.push((path.clone(), entry));
-        }
-    }
-    Ok(())
 }
 
 /// 文件在内容的根 `root` 下的位置：`path` 为空时就是根。
@@ -1052,7 +1561,6 @@ pub(super) fn output_of(root: &Path, path: &str) -> PathBuf {
     }
 }
 
-/// `path` 上已有东西（上次下完、装上了输出，还没校验就停了）。
 async fn exists(path: &Path) -> Result<bool, Failure> {
     tokio::fs::try_exists(path).await.map_err(|error| Failure {
         kind: FailureKind::Disk,
@@ -1061,19 +1569,6 @@ async fn exists(path: &Path) -> Result<bool, Failure> {
     })
 }
 
-/// 网盘自己（带错误名，不是途中的网关、代理回的）拒绝得像是东西不在了：4xx，不是登录、额度、频率一类。
-fn maybe_gone(error: &pikpak::Error) -> bool {
-    matches!(
-        error,
-        pikpak::Error::Rejected(rejection)
-            if (400..500).contains(&rejection.status)
-                && !rejection.name.is_empty()
-                && rejection.reason() == Reason::Other
-    )
-}
-
-/// 文件的任务目录续不了：记录与这次的对不上（同一直链换了验证器、总长度变了、核对不了是同一份）。记录读不了的
-/// （坏了、是更新的版本写的）放弃也删不掉，照原样报出。
 fn unresumable(error: &hs_m3u8_core::Error) -> bool {
     matches!(
         error,
@@ -1084,7 +1579,6 @@ fn unresumable(error: &hs_m3u8_core::Error) -> bool {
     )
 }
 
-/// 直链被拒：过期了或换了出口，重取一个再下。
 fn link_rejected(error: &hs_m3u8_core::Error) -> bool {
     match error {
         hs_m3u8_core::Error::Http {
@@ -1096,62 +1590,31 @@ fn link_rejected(error: &hs_m3u8_core::Error) -> bool {
     }
 }
 
-/// 读 `path` 算 GCID（总长 `size` 字节），每读一块调 `checked`（已读字节数）：长度是 `size` 时为 Ok(GCID)，不是时为
-/// Err(实际字节数)。`cancel` 取消时为 [`Stop::Paused`]，读不了时以磁盘一类的失败报出。
-fn gcid_of(
-    path: &Path,
-    size: u64,
-    cancel: &CancellationToken,
-    mut checked: impl FnMut(u64),
-) -> Result<Result<String, u64>, Stop> {
-    use std::io::Read as _;
-    let disk = |error: std::io::Error| {
-        Stop::failed(
-            FailureKind::Disk,
-            format!("读不了 {}：{error}", path.display()),
-        )
+/// 新建云离线任务时的规格：从磁力 `dn` 或 eD2k 文件名提取显示标题。
+pub(super) fn draft_spec(spec: CloudSpec, url: Url) -> TaskSpec {
+    let name = if url.scheme() == "magnet" {
+        url.query_pairs()
+            .find(|(key, _)| key == "dn")
+            .map(|(_, name)| naming::clean_title(&name))
+            .unwrap_or_default()
+    } else if url.scheme() == "ed2k" {
+        // ed2k://|file|<文件名>|<大小>|<哈希>|/
+        let parts: Vec<&str> = url.as_str().split('|').collect();
+        parts
+            .get(2)
+            .map(|raw| {
+                let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+                naming::clean_title(&decoded)
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
     };
-    let mut reader = std::fs::File::open(path).map_err(disk)?;
-    let mut gcid = Gcid::new(size);
-    let mut buffer = vec![0; VERIFY_CHUNK];
-    let mut read: u64 = 0;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(Stop::Paused);
-        }
-        let n = reader.read(&mut buffer).map_err(disk)?;
-        if n == 0 {
-            break;
-        }
-        read += n as u64;
-        gcid.update(&buffer[..n]);
-        checked(read);
-    }
-    if read != size {
-        return Ok(Err(read));
-    }
-    Ok(Ok(gcid.finish()))
-}
-
-/// 暂时的失败：网络（核心判为可重试的）、网盘或网关出错（5xx）、请求太频繁；过一阵再试可能就好。
-fn transient(error: &pikpak::Error) -> bool {
-    match error {
-        pikpak::Error::Transport(error) => error.retryable(),
-        pikpak::Error::Rejected(rejection) => rejection.transient(),
-        _ => false,
-    }
-}
-
-/// 新建云离线任务时的规格：标题取磁力链接的显示名（`dn`，整理成文件主名），没有或什么都不剩时为「磁力链接」；列出
-/// 文件、定下根后换成根名。
-pub(super) fn draft_spec(spec: CloudSpec, url: hs_m3u8_core::Url) -> TaskSpec {
-    let name = url
-        .query_pairs()
-        .find(|(key, _)| key == "dn")
-        .map(|(_, name)| naming::clean_title(&name))
-        .unwrap_or_default();
     let title = if name.is_empty() {
-        "磁力链接".to_owned()
+        match url.scheme() {
+            "ed2k" => "eD2k 云离线".to_owned(),
+            _ => "云离线任务".to_owned(),
+        }
     } else {
         name
     };
@@ -1174,5 +1637,306 @@ pub(super) fn ending(outcome: Outcome) -> (Status, Option<crate::Finished>) {
         }
         Outcome::Paused => (Status::Paused, None),
         Outcome::Failed(failure) => (Status::Failed(failure), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cloud_link_ssrf_blocks_metadata_private_loopback_and_unresolvable_dns() {
+        let empty = BTreeSet::new();
+        for bad in [
+            "ftp://example.com/file.bin",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata/latest/meta-data/",
+            "http://instance-data/latest/",
+            "http://localhost/file.bin",
+            "http://sub.localhost/file.bin",
+            "http://service.internal/file.bin",
+            "http://nas.local/file.bin",
+            "http://169.254.169.254.nip.io/file.bin",
+            "http://127.0.0.1.sslip.io/file.bin",
+            "http://10.0.0.1.xip.io/file.bin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://0.0.0.0/file.bin",
+            "http://127.0.0.1:8080/file.bin",
+            "http://10.0.0.5/file.bin",
+            "http://100.64.0.1/file.bin",
+            "http://[::1]/file.bin",
+            "http://[::]/file.bin",
+            "http://[fe80::1]/file.bin",
+            "http://[fc00::1]/file.bin",
+            "http://[::ffff:169.254.169.254]/file.bin",
+            "http://[::ffff:127.0.0.1]/file.bin",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert!(
+                validate_cloud_link_ssrf(&url, &empty, false).await.is_err(),
+                "未授权直链必须被拦截：{bad}"
+            );
+        }
+
+        // 无代理模式下不存在域名 DNS 解析失败必须 fail-closed
+        let unresolvable = Url::parse("https://nonexistent.invalid/file.bin").unwrap();
+        assert!(
+            validate_cloud_link_ssrf(&unresolvable, &empty, false)
+                .await
+                .is_err()
+        );
+        // 经代理时允许未在本机 DNS 解析的公网域名，但仍强制拦截元数据与内网后缀
+        assert!(
+            validate_cloud_link_ssrf(&unresolvable, &empty, true)
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_cloud_link_ssrf(
+                &Url::parse("http://admin.internal/x").unwrap(),
+                &empty,
+                true
+            )
+            .await
+            .is_err()
+        );
+
+        // 用户显式配置的回环主机放行，但云元数据 IP 即便配置也永久拒绝
+        let mut configured = BTreeSet::new();
+        configured.insert("127.0.0.1".to_owned());
+        configured.insert("169.254.169.254".to_owned());
+        assert!(
+            validate_cloud_link_ssrf(
+                &Url::parse("http://127.0.0.1:9000/ok.bin").unwrap(),
+                &configured,
+                false
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            validate_cloud_link_ssrf(
+                &Url::parse("http://169.254.169.254/latest").unwrap(),
+                &configured,
+                false
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_and_verify_cloud_link_blocks_302_to_metadata_loops_and_strips_cross_origin_auth()
+     {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/to-meta" => "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                        "/no-loc" => "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                        "/loop" => format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}/loop\r\nContent-Length: 0\r\n\r\n"),
+                        "/to-ok" => format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/final\r\nContent-Length: 0\r\n\r\n", addr.port()),
+                        "/final" => "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\r\nA".to_owned(),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut configured = BTreeSet::new();
+        configured.insert("127.0.0.1".to_owned());
+        configured.insert("localhost".to_owned());
+        let cancel = CancellationToken::new();
+        let headers = vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("Cookie".to_owned(), "sid=abc".to_owned()),
+            ("X-Custom".to_owned(), "keep".to_owned()),
+            ("Range".to_owned(), "bytes=0-10".to_owned()),
+        ];
+
+        // 1. 302 跳转至云元数据 IP 被硬拦截
+        let err_meta = resolve_and_verify_cloud_link(
+            &Url::parse(&format!("http://{addr}/to-meta")).unwrap(),
+            &headers,
+            &Proxy::Direct,
+            &configured,
+            &cancel,
+        )
+        .await;
+        assert!(err_meta.is_err(), "302 指向云元数据必须失败");
+
+        // 2. 302 缺少 Location 头 fail-closed
+        let err_noloc = resolve_and_verify_cloud_link(
+            &Url::parse(&format!("http://{addr}/no-loc")).unwrap(),
+            &headers,
+            &Proxy::Direct,
+            &configured,
+            &cancel,
+        )
+        .await;
+        assert!(err_noloc.is_err());
+
+        // 3. 重定向超过 5 次上限报错
+        let err_loop = resolve_and_verify_cloud_link(
+            &Url::parse(&format!("http://{addr}/loop")).unwrap(),
+            &headers,
+            &Proxy::Direct,
+            &configured,
+            &cancel,
+        )
+        .await;
+        assert!(err_loop.is_err());
+
+        // 4. 跨主机合法重定向剥离 Authorization / Cookie，保留普通头
+        let Ok((final_url, final_headers)) = resolve_and_verify_cloud_link(
+            &Url::parse(&format!("http://{addr}/to-ok")).unwrap(),
+            &headers,
+            &Proxy::Direct,
+            &configured,
+            &cancel,
+        )
+        .await
+        else {
+            panic!("合法跨主机跳转应通过");
+        };
+        assert_eq!(final_url.path(), "/final");
+        assert!(
+            !final_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("cookie")),
+            "跨源重定向必须剥离敏感认证头"
+        );
+        assert!(final_headers.iter().any(|(k, _)| k == "X-Custom"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn cloud_identity_host_collection_and_error_mapping_cover_edge_cases() {
+        let dir =
+            std::env::temp_dir().join(format!("solen-cloud-unit-ident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file = CloudFile {
+            id: "fid-1".to_owned(),
+            path: "sub/a.bin".to_owned(),
+            size: 1024,
+            checksum_algo: Some(ChecksumAlgorithm::Gcid),
+            gcid: "AABBCC".to_owned(),
+            fetched: false,
+            done: false,
+            skipped: false,
+        };
+        assert_eq!(cloud_file_identity(&file, &dir), "cloud:fid-1:AABBCC");
+
+        let digest = checksum::sha256_hex(b"pikpak:fid-1:AABBCC");
+        std::fs::write(
+            dir.join("job.json"),
+            serde_json::to_vec(&serde_json::json!({ "identity_digest": digest })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cloud_file_identity(&file, &dir), "pikpak:fid-1:AABBCC");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut no_hash_file = file.clone();
+        no_hash_file.gcid.clear();
+        assert_eq!(
+            cloud_file_identity(&no_hash_file, Path::new("/nonexistent")),
+            "cloud:fid-1:1024"
+        );
+
+        let mut hosts = BTreeSet::new();
+        collect_hosts_from_value(
+            &serde_json::json!({
+                "endpoint": "https://NAS.Example.Local.:8443/api",
+                "mirrors": ["http://127.0.0.1:9999/x", "not-a-url", 42]
+            }),
+            &mut hosts,
+        );
+        assert!(hosts.contains("nas.example.local"));
+        assert!(hosts.contains("127.0.0.1"));
+
+        assert!(plugin_error_transient(&PluginError::Network("net".into())));
+        assert!(plugin_error_transient(&PluginError::RateLimited(
+            "429".into()
+        )));
+        assert!(!plugin_error_transient(&PluginError::Unsupported(
+            "u".into()
+        )));
+
+        assert_eq!(
+            failure_from_plugin(&PluginError::Login("need login".into())).kind,
+            FailureKind::CloudLogin
+        );
+        assert_eq!(
+            failure_from_plugin(&PluginError::RateLimited("429".into())).kind,
+            FailureKind::Status(429)
+        );
+        assert_eq!(
+            failure_from_plugin(&PluginError::TimedOut(30)).kind,
+            FailureKind::Network
+        );
+        assert_eq!(
+            failure_from_plugin(&PluginError::Disk("d".into())).kind,
+            FailureKind::Disk
+        );
+        assert_eq!(
+            failure_from_plugin(&PluginError::Unsupported("u".into())).kind,
+            FailureKind::Unsupported
+        );
+        assert_eq!(
+            failure_from_plugin(&PluginError::Broken("b".into())).kind,
+            FailureKind::Plugin
+        );
+        assert_eq!(
+            failure_from_plugin(&PluginError::Other("o".into())).kind,
+            FailureKind::CloudFailed
+        );
+
+        assert_eq!(output_of(Path::new("/dl"), ""), PathBuf::from("/dl"));
+        assert_eq!(
+            output_of(Path::new("/dl"), "a/b.bin"),
+            PathBuf::from("/dl/a/b.bin")
+        );
+
+        let ed2k_url = crate::intake::parse_ed2k_url(
+            "ed2k://|file|My%20Movie.mkv|1024|0123456789abcdef0123456789abcdef|/",
+        )
+        .unwrap();
+        let spec = draft_spec(
+            CloudSpec {
+                provider: crate::CloudProvider::Plugin,
+                plugin: Some("demo".to_owned()),
+                user: "u".to_owned(),
+                job: None,
+                before: None,
+                folder: PathBuf::from("/dl"),
+                root: None,
+            },
+            ed2k_url,
+        );
+        assert_eq!(spec.title, "My Movie.mkv");
     }
 }

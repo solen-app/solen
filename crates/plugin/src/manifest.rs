@@ -148,6 +148,16 @@ pub enum Op {
     GenericList,
     #[serde(rename = "postprocess.run")]
     PostprocessRun,
+    #[serde(rename = "cloud.offload")]
+    CloudOffload,
+    #[serde(rename = "cloud.poll")]
+    CloudPoll,
+    #[serde(rename = "cloud.files")]
+    CloudFiles,
+    #[serde(rename = "cloud.link")]
+    CloudLink,
+    #[serde(rename = "cloud.cleanup")]
+    CloudCleanup,
 }
 
 impl Op {
@@ -181,6 +191,11 @@ impl Op {
             Op::GenericSearch => "generic.search",
             Op::GenericList => "generic.list",
             Op::PostprocessRun => "postprocess.run",
+            Op::CloudOffload => "cloud.offload",
+            Op::CloudPoll => "cloud.poll",
+            Op::CloudFiles => "cloud.files",
+            Op::CloudLink => "cloud.link",
+            Op::CloudCleanup => "cloud.cleanup",
         }
     }
 
@@ -214,6 +229,11 @@ impl Op {
             "generic.search" => Some(Op::GenericSearch),
             "generic.list" => Some(Op::GenericList),
             "postprocess.run" => Some(Op::PostprocessRun),
+            "cloud.offload" => Some(Op::CloudOffload),
+            "cloud.poll" => Some(Op::CloudPoll),
+            "cloud.files" => Some(Op::CloudFiles),
+            "cloud.link" => Some(Op::CloudLink),
+            "cloud.cleanup" => Some(Op::CloudCleanup),
             _ => None,
         }
     }
@@ -243,6 +263,11 @@ impl Op {
                 | Op::GenericSearch
                 | Op::GenericList
                 | Op::PostprocessRun
+                | Op::CloudOffload
+                | Op::CloudPoll
+                | Op::CloudFiles
+                | Op::CloudLink
+                | Op::CloudCleanup
         )
     }
 }
@@ -805,6 +830,9 @@ pub struct Manifest {
     pub ops: Vec<Op>,
     #[serde(default = "default_runtimes")]
     pub runtimes: Vec<RuntimeKind>,
+    /// 允许通过 `host.http` 访问的域名白名单（未声明 `any-host` 权限时生效）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<HostPattern>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<Permission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -871,6 +899,12 @@ impl Manifest {
         }
     }
 
+    /// 是否为纯 QuickJS-NG 插件（`runtimes` 仅含 `"quickjs"`，不依赖 CPython）。
+    pub fn is_quickjs_only(&self) -> bool {
+        self.runtimes.contains(&RuntimeKind::QuickJs)
+            && !self.runtimes.contains(&RuntimeKind::Python)
+    }
+
     /// 清单声明的界面协议版本（未声明 `ui` 时为 `None`）。
     pub fn ui_version(&self) -> Option<u32> {
         self.ui.as_ref().map(|ui| ui.version)
@@ -880,6 +914,8 @@ impl Manifest {
     pub fn required_min_solen_version(&self) -> Option<SolenVersion> {
         if self.protocol >= PROTOCOL_V3
             || self.provides.is_some()
+            || !self.network.is_empty()
+            || self.is_quickjs_only()
             || self.ops.iter().any(|op| op.requires_protocol_v3())
         {
             return Some(MIN_PROTOCOL_V3_SOLEN_VERSION);
@@ -999,10 +1035,36 @@ impl Manifest {
             return Err(ManifestError::new("author 存在时不能为空"));
         }
         validate_rel_path(&self.entry, "entry")?;
-        if !std::path::Path::new(&self.entry)
+        if self.runtimes.is_empty() {
+            return Err(ManifestError::new("runtimes 不能为空"));
+        }
+        ensure_unique(&self.runtimes, "runtimes")?;
+        ensure_unique(&self.network, "network")?;
+        for pattern in &self.network {
+            validate_manifest_network_pattern(pattern)?;
+        }
+        let entry_ext = std::path::Path::new(&self.entry)
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
-        {
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        if self.is_quickjs_only() {
+            if !matches!(entry_ext.as_deref(), Some("js" | "mjs")) {
+                return Err(ManifestError::new(format!(
+                    "纯 QuickJS 插件入口文件 {} 须为 .js 或 .mjs 脚本",
+                    self.entry
+                )));
+            }
+            if !self.requires.is_empty() {
+                return Err(ManifestError::new(
+                    "纯 QuickJS 插件不得声明 Python 依赖 requires",
+                ));
+            }
+            if self.follow.is_some() {
+                return Err(ManifestError::new(
+                    "纯 QuickJS 插件不得声明 Python 上游跟随 follow",
+                ));
+            }
+        } else if entry_ext.as_deref() != Some("py") {
             return Err(ManifestError::new(format!(
                 "入口文件 {} 须为 .py 脚本",
                 self.entry
@@ -1030,10 +1092,6 @@ impl Manifest {
                 }
             }
         }
-        if !self.runtimes.contains(&RuntimeKind::Python) {
-            return Err(ManifestError::new("runtimes 必须包含 python"));
-        }
-        ensure_unique(&self.runtimes, "runtimes")?;
         ensure_unique(&self.permissions, "permissions")?;
 
         // 校验 session 与 ops 的组合约束
@@ -1235,6 +1293,20 @@ impl Manifest {
                     "provides.postprocess 要求 ops 包含 postprocess.run",
                 ));
             }
+            if provides.cloud.is_some() {
+                for required in [
+                    Op::CloudOffload,
+                    Op::CloudPoll,
+                    Op::CloudFiles,
+                    Op::CloudLink,
+                ] {
+                    if !self.ops.contains(&required) {
+                        return Err(ManifestError::new(format!(
+                            "provides.cloud 要求 ops 包含 {required}"
+                        )));
+                    }
+                }
+            }
         }
 
         for req in &self.requires {
@@ -1416,6 +1488,9 @@ impl LoadedPlugin {
                 ManifestError::new(format!("入口脚本不存在：{}", entry_path.display())).into(),
             );
         }
+        if manifest.is_quickjs_only() {
+            crate::host_ops::scan_quickjs_package_sources(&dir).map_err(ManifestError::new)?;
+        }
         let mut rules = match &manifest.claims {
             ClaimsSource::Inline(rules) => rules.clone(),
             ClaimsSource::File(rel) => {
@@ -1446,6 +1521,35 @@ impl LoadedPlugin {
     pub fn entry_path(&self) -> PathBuf {
         resolve_rel_path(&self.dir, &self.manifest.entry)
     }
+}
+
+/// 校验清单 `network` 白名单项：禁止插件作者自声明 `localhost` 或回环/私网/链路本地/未指定 IP，
+/// 防止绕过宿主 SSRF 防护（自建内网服务须由用户在插件设置或实例字段中亲自配置）。
+fn validate_manifest_network_pattern(pattern: &HostPattern) -> Result<(), ManifestError> {
+    let raw = match pattern {
+        HostPattern::Exact(h) | HostPattern::Subdomains(h) => h.trim_end_matches('.'),
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "metadata"
+        || lower == "metadata.google.internal"
+        || lower == "metadata.goog"
+        || lower == "instance-data"
+    {
+        return Err(ManifestError::new(format!(
+            "清单 network 白名单禁止声明本机或云元数据主机：{raw}"
+        )));
+    }
+    let unbracketed = lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>()
+        && !crate::host_ops::is_public_unicast_ip(ip)
+    {
+        return Err(ManifestError::new(format!(
+            "清单 network 白名单禁止声明非公网 IP 地址：{raw}"
+        )));
+    }
+    Ok(())
 }
 
 /// 原始 `plugin.json` 兼容预检结果：返回该清单是否可由 0.6.x 旧宿主解析安装。
@@ -1496,6 +1600,7 @@ pub(crate) fn inspect_raw_manifest(
     let has_ui_key = obj.contains_key("ui");
     let has_session_key = obj.contains_key("session");
     let has_provides_key = obj.contains_key("provides");
+    let has_network_key = obj.contains_key("network");
     if protocol < PROTOCOL_V2 && (has_ui_key || has_session_key) {
         return Err(
             ManifestError::new("protocol < 2 的插件清单禁止携带 ui 或 session 字段").into(),
@@ -1610,6 +1715,7 @@ pub(crate) fn inspect_raw_manifest(
         && !has_ui_key
         && !has_session_key
         && !has_provides_key
+        && !has_network_key
         && !uses_i18n)
 }
 

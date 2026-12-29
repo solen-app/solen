@@ -338,6 +338,9 @@ pub(crate) fn link(line: &str) -> Result<Url, InputError> {
     if let Some(url) = torrent_link(line) {
         return Ok(url);
     }
+    if let Some(url) = parse_ed2k_url(line) {
+        return Ok(url);
+    }
     let inner = special_link::unwrap(line)
         .transpose()
         .map_err(InputError::InvalidLink)?;
@@ -345,6 +348,26 @@ pub(crate) fn link(line: &str) -> Result<Url, InputError> {
         Some(inner) => http_link(&inner).ok_or(InputError::Scheme(inner)),
         None => http_link(line).ok_or(InputError::Unsupported),
     }
+}
+
+/// 解析 eD2k 链接（兼容 `ed2k://|file|...` 与 `ed2k:|file|...`），统一存为 RFC 3986 合法的 `ed2k:|...` 形式。
+pub fn parse_ed2k_url(text: &str) -> Option<Url> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = if lower.starts_with("ed2k://|") {
+        format!("ed2k:{}", &trimmed[7..])
+    } else if lower.starts_with("ed2k:|") {
+        trimmed.to_owned()
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = normalized.split('|').collect();
+    if parts.len() < 6 || !parts[1].eq_ignore_ascii_case("file") || parts[2].is_empty() {
+        return None;
+    }
+    Url::parse(&normalized)
+        .ok()
+        .filter(|u| u.scheme() == "ed2k")
 }
 
 fn http_link(text: &str) -> Option<Url> {

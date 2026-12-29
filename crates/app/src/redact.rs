@@ -51,6 +51,7 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "captcha_token",
     "control_token",
     "aria2_token",
+    "mcp_token",
     "sub_token",
     "sig",
     "signature",

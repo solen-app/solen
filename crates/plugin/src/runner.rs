@@ -1,6 +1,6 @@
 //! 插件进程生命周期管理：启动引导、`hello` 握手与自检、协议 1 无状态进程池、协议 2 全双工多路复用槽与交互会话 `FlowSession`。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -16,16 +16,19 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::contracts::{
-    GenericPage, InstanceCallPayload, PostprocessProgress, PostprocessRunOutput,
+    CloudCleanupOutput, CloudFilesOutput, CloudLinkOutput, CloudOffloadOutput, CloudPollOutput,
+    CloudScheme, GenericPage, InstanceCallPayload, PostprocessProgress, PostprocessRunOutput,
     PostprocessRunRequest, ResolveUrlOutput, StorageListOutput, StorageResolveOutput, StorageRoot,
     TorrentFileEntry, TorrentSearchOutput, TorrentSearchQuery, ValidateInstanceOutput,
     VideoBrowseQuery, VideoCategory, VideoDetail, VideoResolveOutput, VideoWorkPage,
-    parse_generic_page_ok, parse_postprocess_run_ok, parse_resolve_url_ok, parse_storage_list_ok,
-    parse_storage_resolve_ok, parse_storage_roots_ok, parse_torrent_files_ok,
-    parse_torrent_search_ok, parse_validate_instance_ok, parse_video_categories_ok,
-    parse_video_detail_ok, parse_video_resolve_ok, parse_video_works_ok, validate_cursor,
-    validate_path_string,
+    parse_cloud_cleanup_ok, parse_cloud_files_ok, parse_cloud_link_ok, parse_cloud_offload_ok,
+    parse_cloud_poll_ok, parse_generic_page_ok, parse_postprocess_run_ok, parse_resolve_url_ok,
+    parse_storage_list_ok, parse_storage_resolve_ok, parse_storage_roots_ok,
+    parse_torrent_files_ok, parse_torrent_search_ok, parse_validate_instance_ok,
+    parse_video_categories_ok, parse_video_detail_ok, parse_video_resolve_ok, parse_video_works_ok,
+    validate_cursor, validate_path_string,
 };
+use crate::host_ops::{HostOpFrame, HostOpsContext, extract_request_instance_hosts};
 use crate::manifest::{
     Isolation, LoadedPlugin, Op, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, Permission,
     RuntimeKind, SessionMode, SessionScope, UiEntryOp,
@@ -49,6 +52,10 @@ use crate::ui::{
 
 /// 随应用分发的 Python 辅助与引导模块源码。
 pub const PYTHON_SDK: &str = include_str!("solen_plugin.py");
+/// 随应用分发的 QuickJS-NG 受控引导脚本源码。
+pub const QUICKJS_SDK: &str = include_str!("solen_plugin_qjs.js");
+/// QuickJS-NG 单个插件进程的内存上限（KiB，128 MiB）。
+pub(crate) const QUICKJS_MEMORY_LIMIT_KB: &str = "131072";
 
 /// 单个无状态插件同时运行的最大常驻 `resolve` 进程数。
 pub const WORKERS: usize = 2;
@@ -117,6 +124,8 @@ struct Worker {
     /// 单请求进程当前收到的代理，用于在分发错误前移除插件回显的地址与凭据。
     proxy: String,
     suppress_stderr: bool,
+    host_ops: HostOpsContext,
+    request_hosts: BTreeSet<String>,
     child: Option<Child>,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     stdin: Option<ChildStdin>,
@@ -292,6 +301,8 @@ pub struct Runner {
     retired: AtomicBool,
     /// 用户经浏览器扩展或本机浏览器读取的纯内存站点 Cookie 状态（单锁原子维护代际、来源与授权站点，绝不落盘）。
     browser_cookies: Mutex<BrowserCookieState>,
+    /// 按槽数据目录共享的 `host.kv` 互斥锁，消除无状态多 Worker 并发写 `.solen-kv.json` 丢写竞态。
+    kv_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -362,7 +373,16 @@ impl Runner {
             closing: CancellationToken::new(),
             retired: AtomicBool::new(false),
             browser_cookies: Mutex::new(BrowserCookieState::default()),
+            kv_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn kv_lock_for(&self, slot_data_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.kv_locks.lock().expect("kv_locks 锁不会中毒");
+        locks
+            .entry(slot_data_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// 开始一次异步浏览器 Cookie 导入并返回新代际号；提交时须核对代际仍一致，防止慢任务覆盖新状态或复活已断开登录态。
@@ -463,6 +483,11 @@ impl Runner {
 
     pub fn plugin(&self) -> &LoadedPlugin {
         &self.config.plugin
+    }
+
+    /// 返回用户实际保存的插件设置键值映射（绝不含 `manifest.settings[*].default`，供宿主安全核验用户显式配置的实例主机）。
+    pub fn user_settings(&self) -> &BTreeMap<String, serde_json::Value> {
+        &self.config.settings
     }
 
     /// 覆盖无状态空闲子进程的自动回收时限（默认 180 秒）。
@@ -1675,6 +1700,169 @@ impl Runner {
             )
             .await?;
         parse_validate_instance_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `cloud.offload` 提交磁力、eD2k 或种子到云离线插件。
+    pub async fn cloud_offload(
+        &self,
+        request: CloudOffloadRequest<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<CloudOffloadOutput, PluginError> {
+        let proxy_url = request.proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::CloudOffload.as_str(),
+            "account": request.account_id,
+            "account_id": request.account_id,
+            "scheme": request.scheme.as_str(),
+            "proxy": proxy_url,
+        });
+        if let Some(obj) = req.as_object_mut() {
+            if let Some(u) = request.uri {
+                obj.insert("uri".to_owned(), serde_json::Value::String(u.to_owned()));
+            }
+            if let Some(tb) = request.torrent_base64 {
+                obj.insert(
+                    "torrent_base64".to_owned(),
+                    serde_json::Value::String(tb.to_owned()),
+                );
+            }
+            if let Some(n) = request.name {
+                obj.insert("name".to_owned(), serde_json::Value::String(n.to_owned()));
+            }
+        }
+        let ok = self
+            .call_contract_rpc(
+                Op::CloudOffload,
+                request.account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout,
+                cancel,
+            )
+            .await?;
+        parse_cloud_offload_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `cloud.poll` 轮询云端离线任务进度与状态。
+    pub async fn cloud_poll(
+        &self,
+        account_id: Option<&str>,
+        job_id: &str,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<CloudPollOutput, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::CloudPoll.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "job_id": job_id,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::CloudPoll,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_cloud_poll_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `cloud.files` 列出云端离线任务完成后的全部文件与摘要。
+    pub async fn cloud_files(
+        &self,
+        account_id: Option<&str>,
+        job_id: &str,
+        file_ref: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<CloudFilesOutput, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::CloudFiles.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "job_id": job_id,
+            "file_ref": file_ref,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::CloudFiles,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout.min(FLOW_SUBMIT_TIMEOUT),
+                cancel,
+            )
+            .await?;
+        parse_cloud_files_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `cloud.link` 获取或刷新单个云端文件的下载直链与附加请求头。
+    pub async fn cloud_link(
+        &self,
+        account_id: Option<&str>,
+        job_id: &str,
+        file_id: &str,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<CloudLinkOutput, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::CloudLink.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "job_id": job_id,
+            "file_id": file_id,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::CloudLink,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                self.config.timeout,
+                cancel,
+            )
+            .await?;
+        parse_cloud_link_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `cloud.cleanup` 清理云离线插件自建的临时离线任务或副本。
+    pub async fn cloud_cleanup(
+        &self,
+        account_id: Option<&str>,
+        job_id: &str,
+        file_ids: &[String],
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<CloudCleanupOutput, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::CloudCleanup.as_str(),
+            "account": account_id,
+            "account_id": account_id,
+            "job_id": job_id,
+            "file_ids": file_ids,
+            "proxy": proxy_url,
+        });
+        let ok = self
+            .call_contract_rpc(
+                Op::CloudCleanup,
+                account_id,
+                req,
+                proxy_url.is_empty(),
+                BEST_EFFORT_OP_TIMEOUT,
+                cancel,
+            )
+            .await?;
+        parse_cloud_cleanup_ok(ok).map_err(PluginError::Crashed)
     }
 
     /// 执行协议 3 契约 RPC（自动适配 `multiplex` 与 `stateless` 双模式）。
@@ -2893,6 +3081,15 @@ impl Runner {
             let st = self.current_control().await?;
             (st.proxy.clone(), st.limit_for(&slot_key))
         };
+        let (_, raw_scope) = self.config.plugin.manifest.effective_session();
+        let scope = raw_scope.unwrap_or(SessionScope::Plugin);
+        let (slot_data_dir_key, _, _) = crate::multiplex::slot_paths_and_role(
+            scope,
+            &self.config.data_dir,
+            &self.config.cache_dir,
+            &slot_key,
+        );
+        let kv_lock = Some(self.kv_lock_for(&slot_data_dir_key));
         let spec = MultiplexSpawnSpec {
             plugin: self.config.plugin.clone(),
             slot_key,
@@ -2903,9 +3100,11 @@ impl Runner {
             base_cache_dir: self.config.cache_dir.clone(),
             sdk_dir: self.config.sdk_dir.clone(),
             effective_settings: self.effective_settings.clone(),
+            user_settings: self.config.settings.clone(),
             initial_proxy: initial_proxy.clone(),
             initial_speed_limit,
             slot_gates: self.config.slot_gates.clone(),
+            kv_lock,
         };
         let (proc, ack) = MultiplexProc::spawn(spec, cancel).await?;
         // hello 等待期间进程尚未加入广播。补齐差异与登记必须在同一读锁内完成。
@@ -3344,12 +3543,14 @@ impl Runner {
             None
         };
 
+        let is_qjs_only = self.config.plugin.manifest.is_quickjs_only();
         let (sdk_path, tmp_dir) = prepare_dirs_and_sdk_at(
             &self.config.data_dir,
             &self.config.cache_dir,
             &proc_data_dir,
             &proc_cache_dir,
             &self.config.sdk_dir,
+            is_qjs_only,
         )?;
         let roots = [
             self.config.cache_dir.as_path(),
@@ -3363,28 +3564,49 @@ impl Runner {
                 ))
             })?;
         }
-        let python = self
-            .config
-            .runtimes
-            .get(&RuntimeKind::Python)
-            .expect("上方已核对 Python 运行时在列");
-
-        let mut command = clean_spawn_spec(python);
-        command
-            .current_dir(&proc_data_dir)
-            .env("TMPDIR", &tmp_dir)
-            .env("TEMP", &tmp_dir)
-            .env("TMP", &tmp_dir)
-            .arg("-I")
-            .arg("-X")
-            .arg("utf8")
-            .arg(&sdk_path)
-            .arg("--boot")
-            .arg(&self.config.plugin.dir)
-            .arg(&self.config.plugin.manifest.entry);
-        if let Some(site_dir) = &self.config.site_dir {
-            command.arg(site_dir);
-        }
+        let (mut command, primary_program) = if is_qjs_only {
+            let qjs = self
+                .config
+                .runtimes
+                .get(&RuntimeKind::QuickJs)
+                .expect("上方已核对 QuickJS 运行时在列");
+            let mut cmd = clean_spawn_spec(qjs);
+            cmd.current_dir(&proc_data_dir)
+                .env("TMPDIR", &tmp_dir)
+                .env("TEMP", &tmp_dir)
+                .env("TMP", &tmp_dir)
+                .arg("--std")
+                .arg("--memory-limit")
+                .arg(QUICKJS_MEMORY_LIMIT_KB)
+                .arg("-I")
+                .arg(&sdk_path)
+                .arg("-m")
+                .arg(self.config.plugin.entry_path())
+                .arg("serve");
+            (cmd, qjs.clone())
+        } else {
+            let python = self
+                .config
+                .runtimes
+                .get(&RuntimeKind::Python)
+                .expect("上方已核对 Python 运行时在列");
+            let mut cmd = clean_spawn_spec(python);
+            cmd.current_dir(&proc_data_dir)
+                .env("TMPDIR", &tmp_dir)
+                .env("TEMP", &tmp_dir)
+                .env("TMP", &tmp_dir)
+                .arg("-I")
+                .arg("-X")
+                .arg("utf8")
+                .arg(&sdk_path)
+                .arg("--boot")
+                .arg(&self.config.plugin.dir)
+                .arg(&self.config.plugin.manifest.entry);
+            if let Some(site_dir) = &self.config.site_dir {
+                cmd.arg(site_dir);
+            }
+            (cmd, python.clone())
+        };
         command
             .stdin(StdioMode::Piped)
             .stdout(StdioMode::Piped)
@@ -3395,7 +3617,7 @@ impl Runner {
             })
             .kill_on_drop(true);
 
-        let mut effective_python = python.clone();
+        let mut effective_primary = primary_program.clone();
         let mut sandbox_policy: Option<solen_sandbox::Policy> = None;
         if !self
             .config
@@ -3413,14 +3635,14 @@ impl Runner {
             }
             if solen_sandbox::support_for_path(&proc_data_dir).is_supported() {
                 let policy = self.build_sandbox_policy_at(
-                    python,
+                    &primary_program,
                     &sdk_path,
                     &proc_data_dir,
                     &proc_cache_dir,
                     extra_rw_dirs,
                     extra_ro_files,
                 )?;
-                effective_python = policy.effective_program(python);
+                effective_primary = policy.effective_program(&primary_program);
                 sandbox_policy = Some(policy);
             }
         }
@@ -3457,10 +3679,18 @@ impl Runner {
             }))
         };
 
+        let host_ops = HostOpsContext::new_with_kv_lock(
+            &self.config.plugin.manifest,
+            &self.config.settings,
+            proc_data_dir.clone(),
+            self.kv_lock_for(&proc_data_dir),
+        );
         let mut worker = Worker {
             protocol,
             proxy: String::new(),
             suppress_stderr,
+            host_ops,
+            request_hosts: BTreeSet::new(),
             child: Some(child),
             dying: dying.clone(),
             stdin: Some(stdin),
@@ -3478,8 +3708,10 @@ impl Runner {
             .runtimes
             .iter()
             .filter_map(|kind| {
-                let path = if *kind == RuntimeKind::Python {
-                    Some(&effective_python)
+                let path = if (!is_qjs_only && *kind == RuntimeKind::Python)
+                    || (is_qjs_only && *kind == RuntimeKind::QuickJs)
+                {
+                    Some(&effective_primary)
                 } else {
                     self.config.runtimes.get(kind)
                 };
@@ -3570,7 +3802,7 @@ impl Runner {
 
     fn build_sandbox_policy_at(
         &self,
-        python: &Path,
+        primary_runtime: &Path,
         sdk_path: &Path,
         data_dir: &Path,
         cache_dir: &Path,
@@ -3578,19 +3810,30 @@ impl Runner {
         extra_ro_files: &[PathBuf],
     ) -> Result<solen_sandbox::Policy, PluginError> {
         let mut policy = solen_sandbox::Policy::new();
-        policy
-            .allow_python_runtime(python)
-            .map_err(|err| PluginError::Broken(format!("解析 Python 沙盒路径失败：{err}")))?;
-        for kind in &self.config.plugin.manifest.runtimes {
-            if *kind == RuntimeKind::Python {
-                continue;
+        let is_qjs_only = self.config.plugin.manifest.is_quickjs_only();
+        if is_qjs_only {
+            policy.allow_exec_file(primary_runtime);
+            if let Ok(real_rt) = std::fs::canonicalize(primary_runtime)
+                && real_rt != *primary_runtime
+            {
+                policy.allow_exec_file(real_rt);
             }
-            if let Some(rt_path) = self.config.runtimes.get(kind) {
-                policy.allow_exec_file(rt_path);
-                if let Ok(real_rt) = std::fs::canonicalize(rt_path)
-                    && real_rt != *rt_path
-                {
-                    policy.allow_exec_file(real_rt);
+            policy.forbid_network().forbid_fork();
+        } else {
+            policy
+                .allow_python_runtime(primary_runtime)
+                .map_err(|err| PluginError::Broken(format!("解析 Python 沙盒路径失败：{err}")))?;
+            for kind in &self.config.plugin.manifest.runtimes {
+                if *kind == RuntimeKind::Python {
+                    continue;
+                }
+                if let Some(rt_path) = self.config.runtimes.get(kind) {
+                    policy.allow_exec_file(rt_path);
+                    if let Ok(real_rt) = std::fs::canonicalize(rt_path)
+                        && real_rt != *rt_path
+                    {
+                        policy.allow_exec_file(real_rt);
+                    }
                 }
             }
         }
@@ -3599,12 +3842,14 @@ impl Runner {
             .parent()
             .expect("materialize_sdk 始终写出到 sdk-<hash> 子目录下");
         policy.allow_read_only_dir(sdk_version_dir);
-        if let Some(site_dir) = &self.config.site_dir {
-            policy.allow_read_map_dir(site_dir);
+        if !is_qjs_only {
+            if let Some(site_dir) = &self.config.site_dir {
+                policy.allow_read_map_dir(site_dir);
+            }
+            policy
+                .allow_read_write_dir(data_dir)
+                .allow_read_write_dir(cache_dir);
         }
-        policy
-            .allow_read_write_dir(data_dir)
-            .allow_read_write_dir(cache_dir);
         for dir in extra_rw_dirs {
             policy.allow_read_write_dir(dir);
         }
@@ -3615,12 +3860,24 @@ impl Runner {
     }
 }
 
+/// 调用协议 3 `cloud.offload` 的入参。
+#[derive(Debug, Clone, Copy)]
+pub struct CloudOffloadRequest<'a> {
+    pub account_id: Option<&'a str>,
+    pub scheme: CloudScheme,
+    pub uri: Option<&'a str>,
+    pub torrent_base64: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub proxy: Option<&'a Url>,
+}
+
 fn prepare_dirs_and_sdk_at(
     root_data_dir: &Path,
     root_cache_dir: &Path,
     data_dir: &Path,
     cache_dir: &Path,
     sdk_dir: &Path,
+    is_qjs_only: bool,
 ) -> Result<(PathBuf, PathBuf), PluginError> {
     let tmp_dir = cache_dir.join("tmp");
     let roots = [root_data_dir, root_cache_dir];
@@ -3632,7 +3889,11 @@ fn prepare_dirs_and_sdk_at(
     std::fs::create_dir_all(sdk_dir).map_err(|error| {
         PluginError::Broken(format!("创建目录 {} 失败：{error}", sdk_dir.display()))
     })?;
-    let sdk = materialize_sdk(sdk_dir)?;
+    let sdk = if is_qjs_only {
+        materialize_qjs_sdk(sdk_dir)?
+    } else {
+        materialize_sdk(sdk_dir)?
+    };
     Ok((sdk, tmp_dir))
 }
 
@@ -4549,8 +4810,27 @@ fn resolve_in_work_dir(
 
 /// 将内嵌的 `solen_plugin.py` 原子写出为 `<sdk_dir>/sdk-<hash>/solen_plugin.py` 并返回其路径。
 pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
+    materialize_embedded_file(sdk_dir, "sdk", "solen_plugin.py", PYTHON_SDK.as_bytes())
+}
+
+/// 将内嵌的 `solen_plugin_qjs.js` 原子写出为 `<sdk_dir>/sdk-qjs-<hash>/solen_plugin_qjs.js` 并返回其路径。
+pub fn materialize_qjs_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
+    materialize_embedded_file(
+        sdk_dir,
+        "sdk-qjs",
+        "solen_plugin_qjs.js",
+        QUICKJS_SDK.as_bytes(),
+    )
+}
+
+fn materialize_embedded_file(
+    sdk_dir: &Path,
+    prefix: &str,
+    filename: &str,
+    content: &[u8],
+) -> Result<PathBuf, PluginError> {
     let mut hasher = Sha256::new();
-    hasher.update(PYTHON_SDK.as_bytes());
+    hasher.update(content);
     let hex: String = hasher
         .finalize()
         .iter()
@@ -4559,8 +4839,8 @@ pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
             let _ = write!(out, "{byte:02x}");
             out
         });
-    let versioned_dir = sdk_dir.join(format!("sdk-{}", &hex[..12]));
-    let target = versioned_dir.join("solen_plugin.py");
+    let versioned_dir = sdk_dir.join(format!("{prefix}-{}", &hex[..12]));
+    let target = versioned_dir.join(filename);
     if target.is_file() {
         return Ok(target);
     }
@@ -4572,8 +4852,8 @@ pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
     })?;
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp = versioned_dir.join(format!("solen_plugin.{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&temp, PYTHON_SDK.as_bytes()).map_err(|error| {
+    let temp = versioned_dir.join(format!("{filename}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&temp, content).map_err(|error| {
         PluginError::Broken(format!("写入辅助模块 {} 失败：{error}", temp.display()))
     })?;
     if let Err(error) = std::fs::rename(&temp, &target) {
@@ -4761,6 +5041,7 @@ enum Waited {
 }
 
 async fn send_line(worker: &mut Worker, request: &serde_json::Value) -> Result<(), String> {
+    worker.request_hosts = extract_request_instance_hosts(request);
     if let Some(proxy) = request.get("proxy").and_then(serde_json::Value::as_str) {
         if worker.proxy != proxy {
             worker.stderr.lock().expect("stderr 锁不会中毒").clear();
@@ -4784,29 +5065,81 @@ async fn send_line(worker: &mut Worker, request: &serde_json::Value) -> Result<(
 }
 
 async fn wait_line(worker: &mut Worker, limit: Duration, cancel: &CancellationToken) -> Waited {
-    tokio::select! {
-        line = tokio::time::timeout(limit, read_line(worker)) => match line {
-            Ok(line) => Waited::Line(line),
-            Err(_elapsed) => Waited::TimedOut,
-        },
-        () = cancel.cancelled() => Waited::Cancelled,
-    }
+    let deadline = tokio::time::Instant::now() + limit;
+    let host_cancel = cancel.child_token();
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let mut partial = Vec::new();
+    let outcome = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break Waited::Cancelled,
+            Some(reply) = reply_rx.recv() => {
+                let Some(stdin) = worker.stdin.as_mut() else {
+                    break Waited::Line(Err("子进程标准输入已关闭".to_owned()));
+                };
+                let text = format!("{reply}\n");
+                if let Err(err) = stdin.write_all(text.as_bytes()).await {
+                    break Waited::Line(Err(format!("写入 host_op 响应失败：{err}")));
+                }
+                if let Err(err) = stdin.flush().await {
+                    break Waited::Line(Err(format!("刷新 host_op 响应失败：{err}")));
+                }
+            }
+            line = tokio::time::timeout(remaining, read_line_buffered(worker, &mut partial)) => {
+                match line {
+                    Err(_elapsed) => break Waited::TimedOut,
+                    Ok(Err(err)) => break Waited::Line(Err(err)),
+                    Ok(Ok(text)) => {
+                        if let Ok(host_frame) = serde_json::from_str::<HostOpFrame>(&text) {
+                            let Some(permit) = worker.host_ops.try_acquire_permit() else {
+                                let _ = reply_tx.send(HostOpsContext::busy_reply(host_frame.host_id));
+                                continue;
+                            };
+                            let host_ops = worker.host_ops.clone();
+                            let proxy = worker.proxy.clone();
+                            let req_hosts = worker.request_hosts.clone();
+                            let op_cancel = host_cancel.child_token();
+                            let tx = reply_tx.clone();
+                            tokio::spawn(async move {
+                                let reply = host_ops
+                                    .execute_with_permit(
+                                        permit,
+                                        host_frame,
+                                        Some(&proxy),
+                                        &req_hosts,
+                                        op_cancel,
+                                    )
+                                    .await;
+                                let _ = tx.send(reply);
+                            });
+                            continue;
+                        }
+                        break Waited::Line(Ok(text));
+                    }
+                }
+            }
+        }
+    };
+    host_cancel.cancel();
+    outcome
 }
 
-async fn read_line(worker: &mut Worker) -> Result<String, String> {
+async fn read_line_buffered(worker: &mut Worker, partial: &mut Vec<u8>) -> Result<String, String> {
     let stdout = worker
         .stdout
         .as_mut()
         .ok_or_else(|| "子进程标准输出已关闭".to_owned())?;
-    let mut reply = String::new();
     let read = stdout
-        .take(REPLY_LIMIT as u64)
-        .read_line(&mut reply)
+        .take((REPLY_LIMIT - partial.len()) as u64)
+        .read_until(b'\n', partial)
         .await
         .map_err(|error| format!("读取响应失败：{error}"))?;
     if read == 0 {
         return Err("进程意外退出".to_owned());
     }
+    let reply = String::from_utf8(std::mem::take(partial))
+        .map_err(|error| format!("响应不是合法 UTF-8：{error}"))?;
     if !reply.ends_with('\n') {
         return Err(format!("单行响应超过 {REPLY_LIMIT} 字节"));
     }

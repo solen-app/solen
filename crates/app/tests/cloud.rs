@@ -1,1059 +1,1009 @@
-//! 云离线任务的端到端测试：真实的 SQLite 文件、服务与核心的分段下载，对着测试内的本地模拟 PikPak（设备授权登录、离线
-//! 任务、文件夹、带签名的直链；直链支持范围请求，一般带 ETag）。服务自带 tokio 运行时，在测试自己的运行时外面建、外面
-//! 丢弃；等事件与本地服务在测试的运行时里。
+//! 通用云离线协议（`provides.cloud`）、历史内置 PikPak 三类任务零数据丢失平滑迁出
+//! 以及 MCP 幂等建单查重的端到端集成测试（使用真实 QuickJS-NG 插件进程 + 本地 HTTP 服务器 + 真实 SQLite）。
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use axum::Json;
-use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use hs_m3u8_core::Url;
+use axum::{Json, Router};
+use hs_m3u8_core::{Proxy, Url};
 use serde_json::{Value, json};
-use solen_app::pikpak::gcid::Gcid;
+use solen_app::plugin::{Bundle, Bundled};
 use solen_app::{
-    CloudProgress, CloudProvider, Error, Event, FailureKind, Kind, Service, Status, Step, Store,
-    Task, TaskId,
+    Accept, CloudProgress, CloudProvider, Event, Events, FailureKind, Gcid, GitHub, InstallFrom,
+    Intake, Kind, PluginConfig, PluginState, Service, Status, Store, TaskId, TorrentNetwork,
+    sha256_hex,
 };
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, mpsc};
 
 const MAGNET: &str = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Show";
+const ED2K: &str = "ed2k://|file|Clip.bin|262144|0123456789abcdef0123456789abcdef|/";
 
-/// 网盘上的一个文件。
-struct Remote {
-    id: &'static str,
-    name: &'static str,
-    body: Vec<u8>,
-    /// 网盘给的 GCID；None 时照内容算
-    gcid: Option<&'static str>,
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
 }
 
-/// 模拟接口的状态。
-struct Fake {
-    /// 离线任务下到的：文件夹 Show（a.bin 与子文件夹 Sub/b.bin）
-    files: Vec<Remote>,
-    /// 各文件的直链被取了几次
-    links: HashMap<String, u32>,
-    /// 这些文件的直链第一次下载时回 403（过期）
-    expire_once: Vec<&'static str>,
-    /// 下载 `held` 这个文件时挂着，直到打开
-    hold_b: Arc<Gate>,
-    /// 收到下载 `held` 的请求时通知
-    b_requested: Arc<Notify>,
-    /// 挂着的是哪个文件，默认 b.bin
-    held: &'static str,
-    /// 提交离线下载的次数
-    submits: u32,
-    /// 提交时照常建任务，但响应体发到一半断开
-    break_submit: bool,
-    /// 离线任务列表里的任务编号，新的在前；提交一次加一个 `VTask<次数>`
-    jobs: Vec<String>,
-    /// 登录得到的用户编号
-    user: &'static str,
-    /// b.bin 的直链不带 ETag、每次最多给 64 KiB，第一个直链的第二个请求回 403
-    b_unverifiable: bool,
-    /// 下载 b.bin 的各个请求：（第几个直链，Range 的起点）
-    b_requests: Vec<(String, u64)>,
-    /// b.bin 在网盘上还没处理完（没有 GCID）
-    b_incomplete: bool,
-    /// b.bin 在回收站里
-    b_trashed: bool,
-    /// 离线任务列表是空的（任务被删了，或刚提交的还没列出来）
-    jobs_hidden: bool,
-    /// 离线任务列表里的任务都是失败的
-    jobs_failed: bool,
-    /// 子文件夹 Sub 在回收站里
-    sub_trashed: bool,
-    /// b.bin 被彻底删了：取它回 404，Sub 里也列不出它
-    b_gone: bool,
-    /// 下到的整个文件夹 Show 被彻底删了：取 Show 与 b.bin 都回 404
-    show_gone: bool,
-    /// b.bin 的直链每次最多给 64 KiB（带 ETag）
-    b_chunked: bool,
-    /// 只挂着 `held` 从中间开始的请求（第一个请求照常回，任务目录里已有记录）
-    hold_tail: bool,
-    /// 直链不随取的次数变（同一个签名地址）
-    stable_links: bool,
-    /// b.bin 的 ETag 后缀：换了即同一直链给出了另一个验证器（落到了另一个 CDN 节点）
-    b_etag: &'static str,
-}
-
-#[derive(Default)]
-struct Gate {
-    open: Mutex<bool>,
-    opened: Notify,
-}
-
-impl Gate {
-    async fn pass(&self) {
-        loop {
-            let opened = self.opened.notified();
-            if *self.open.lock().unwrap() {
-                return;
+fn runtime_bundle() -> Bundle {
+    static BUNDLE: std::sync::OnceLock<Bundle> = std::sync::OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let dist = workspace_root().join("third_party/runtime/dist");
+            let env = std::fs::read_to_string(dist.join("bundle.env"))
+                .expect("缺少 third_party/runtime/dist/bundle.env，请先运行 make runtime");
+            let get = |key: &str| {
+                env.lines()
+                    .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                    .unwrap_or_else(|| panic!("bundle.env 缺少 {key}"))
+                    .to_owned()
+            };
+            let quickjs = get("QUICKJS_FILE");
+            Bundle {
+                python: Bundled {
+                    id: get("PYTHON_ID"),
+                    bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+                    executable: get("PYTHON_EXECUTABLE"),
+                },
+                quickjs: Bundled {
+                    id: get("QUICKJS_ID"),
+                    bytes: std::fs::read(dist.join(&quickjs)).unwrap().into(),
+                    executable: quickjs,
+                },
             }
-            opened.await;
-        }
-    }
+        })
+        .clone()
+}
 
-    fn open(&self) {
-        *self.open.lock().unwrap() = true;
-        self.opened.notify_waiters();
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
     }
 }
 
-type Shared = Arc<Mutex<Fake>>;
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
-fn body(len: usize, seed: u32) -> Vec<u8> {
+fn test_dir(name: &str) -> TempDir {
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("solen-app-cloud-{}-{name}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDir(dir)
+}
+
+fn body_bytes(len: usize, seed: u32) -> Vec<u8> {
     (0..len as u32)
         .map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(seed) >> 13) as u8)
         .collect()
 }
 
-fn gcid(body: &[u8]) -> String {
-    let mut gcid = Gcid::new(body.len() as u64);
-    gcid.update(body);
-    gcid.finish()
+fn gcid_hex(body: &[u8]) -> String {
+    let mut g = Gcid::new(body.len() as u64);
+    g.update(body);
+    g.finish()
 }
 
-async fn device_code() -> Response {
-    Json(json!({ "device_code": "dc", "user_code": "ABCD", "expires_in": 300, "interval": 1 }))
-        .into_response()
+struct RemoteFile {
+    id: String,
+    path: String,
+    body: Vec<u8>,
+    algo: &'static str,
+    checksum: String,
+    trashed: bool,
 }
 
-async fn auth_token(State(fake): State<Shared>, Json(body): Json<Value>) -> Response {
-    assert_ne!(body["grant_type"], "refresh_token", "测试里令牌不会过期");
-    let user = fake.lock().unwrap().user;
+struct FakeCloudApi {
+    files: Vec<RemoteFile>,
+    submits: u32,
+    polls: u32,
+    links: HashMap<String, u32>,
+    cleanups: Vec<(String, Vec<String>)>,
+    expire_once: Vec<String>,
+    download_hits: HashMap<String, u32>,
+    last_torrent_b64: Option<String>,
+    base_url: String,
+}
+
+type ApiState = Arc<Mutex<FakeCloudApi>>;
+
+async fn api_offload(State(state): State<ApiState>, Json(req): Json<Value>) -> Response {
+    let mut s = state.lock().unwrap();
+    s.submits += 1;
+    let job_id = format!("JOB-{}", s.submits);
+    let scheme = req["scheme"].as_str().unwrap_or("magnet");
+    if let Some(b64) = req["torrent_base64"].as_str() {
+        s.last_torrent_b64 = Some(b64.to_owned());
+    }
     Json(json!({
-        "access_token": "a1", "refresh_token": "r1", "expires_in": 7200, "sub": user,
+        "job_id": job_id,
+        "name": if scheme == "ed2k" { "Clip.bin" } else { "Show" }
     }))
     .into_response()
 }
 
-async fn captcha_init() -> Response {
-    Json(json!({ "captcha_token": "c1", "expires_in": 300 })).into_response()
-}
-
-fn authorized(headers: &HeaderMap) -> bool {
-    headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer a1")
-}
-
-fn task_body(id: &str, failed: bool) -> Value {
-    let (phase, message) = if failed {
-        ("PHASE_TYPE_ERROR", "没有可用的连接")
+async fn api_poll(State(state): State<ApiState>, Json(req): Json<Value>) -> Response {
+    let mut s = state.lock().unwrap();
+    s.polls += 1;
+    let job_id = req["job_id"].as_str().unwrap_or("");
+    let phase = if s.polls == 1 && job_id == "JOB-1" {
+        "running"
     } else {
-        ("PHASE_TYPE_COMPLETE", "")
+        "complete"
     };
-    json!({
-        "kind": "drive#task", "id": id, "name": "Show", "phase": phase, "message": message,
-        "progress": 100, "file_id": "VShow", "file_size": "0", "params": { "url": MAGNET },
-    })
+    let progress = if phase == "complete" { 100 } else { 60 };
+    Json(json!({
+        "phase": phase,
+        "progress": progress,
+        "file_ref": "root-1"
+    }))
+    .into_response()
 }
 
-async fn submit(
-    State(fake): State<Shared>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    assert!(authorized(&headers));
-    assert_eq!(body["url"]["url"], MAGNET);
-    let mut fake = fake.lock().unwrap();
-    fake.submits += 1;
-    let id = format!("VTask{}", fake.submits);
-    fake.jobs.insert(0, id.clone());
-    if fake.break_submit {
-        // 声明的长度比发出的长：发完这几个字节连接即断，客户端收到了响应头、没读完响应体
-        return ([(header::CONTENT_LENGTH, "1000")], "{\"task\"").into_response();
-    }
-    Json(json!({ "task": task_body(&id, false) })).into_response()
+async fn api_files(State(state): State<ApiState>) -> Response {
+    let s = state.lock().unwrap();
+    let list: Vec<Value> = s
+        .files
+        .iter()
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "path": f.path,
+                "size": f.body.len() as u64,
+                "checksum": { "algorithm": f.algo, "value": f.checksum },
+                "complete": true,
+                "trashed": f.trashed
+            })
+        })
+        .collect();
+    Json(json!({
+        "root_name": "Show",
+        "is_folder": true,
+        "files": list
+    }))
+    .into_response()
 }
 
-/// 离线任务列表，最近的在前；`filters` 只认按编号筛（`{"id":{"in":"<编号>"}}`），`{}` 为不筛。
-async fn tasks(
-    State(fake): State<Shared>,
+async fn api_link(State(state): State<ApiState>, Json(req): Json<Value>) -> Response {
+    let mut s = state.lock().unwrap();
+    let file_id = req["file_id"].as_str().unwrap_or("").to_owned();
+    let count = s.links.entry(file_id.clone()).or_insert(0);
+    *count += 1;
+    let seq = *count;
+    let url = format!("{}/dl/{file_id}/{seq}", s.base_url);
+    Json(json!({
+        "url": url,
+        "headers": { "X-Cloud-Token": "secret-link-token" }
+    }))
+    .into_response()
+}
+
+async fn api_cleanup(State(state): State<ApiState>, Json(req): Json<Value>) -> Response {
+    let mut s = state.lock().unwrap();
+    let job_id = req["job_id"].as_str().unwrap_or("").to_owned();
+    let ids = req["file_ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    s.cleanups.push((job_id, ids));
+    Json(json!({ "cleaned": true })).into_response()
+}
+
+async fn api_download(
+    State(state): State<ApiState>,
+    UrlPath((file_id, seq)): UrlPath<(String, u32)>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    assert!(authorized(&headers));
-    let filters: Value = serde_json::from_str(&query["filters"]).unwrap();
-    let only = filters["id"]["in"].as_str();
-    let fake = fake.lock().unwrap();
-    let tasks: Vec<Value> = if fake.jobs_hidden {
-        Vec::new()
-    } else {
-        fake.jobs
+    let (body, expired) = {
+        let mut s = state.lock().unwrap();
+        *s.download_hits.entry(file_id.clone()).or_insert(0) += 1;
+        let expired = seq == 1 && s.expire_once.iter().any(|x| x == &file_id);
+        let body = s
+            .files
             .iter()
-            .filter(|id| only.is_none_or(|only| only == id.as_str()))
-            .map(|id| task_body(id, fake.jobs_failed))
-            .collect()
+            .find(|f| f.id == file_id)
+            .map(|f| f.body.clone());
+        (body, expired)
     };
-    Json(json!({ "tasks": tasks })).into_response()
-}
-
-fn file_json(fake: &Fake, remote: &Remote, base: &str) -> Value {
-    let count = if fake.stable_links {
-        0
-    } else {
-        fake.links.get(remote.id).copied().unwrap_or(0)
+    if expired {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(body) = body else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let incomplete = remote.id == "VB" && fake.b_incomplete;
-    let (phase, hash) = if incomplete {
-        ("PHASE_TYPE_RUNNING", String::new())
-    } else {
-        (
-            "PHASE_TYPE_COMPLETE",
-            remote
-                .gcid
-                .map(str::to_owned)
-                .unwrap_or_else(|| gcid(&remote.body))
-                .to_uppercase(),
-        )
-    };
-    json!({
-        "kind": "drive#file", "id": remote.id, "name": remote.name, "phase": phase,
-        "trashed": remote.id == "VB" && fake.b_trashed,
-        "size": remote.body.len().to_string(),
-        "hash": hash,
-        "web_content_link": format!("{base}dl/{}?n={count}", remote.id),
-    })
-}
-
-fn base(headers: &HeaderMap) -> String {
-    format!(
-        "http://{}/",
-        headers.get(header::HOST).unwrap().to_str().unwrap()
-    )
-}
-
-async fn children(
-    State(fake): State<Shared>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    assert!(authorized(&headers));
-    let fake = fake.lock().unwrap();
-    let base = base(&headers);
-    let files = match query["parent_id"].as_str() {
-        "VShow" => vec![
-            file_json(&fake, &fake.files[0], &base),
-            json!({ "kind": "drive#folder", "id": "VSub", "name": "Sub", "trashed": fake.sub_trashed }),
-        ],
-        "VSub" if fake.b_gone => Vec::new(),
-        "VSub" => vec![file_json(&fake, &fake.files[1], &base)],
-        other => panic!("没有这个文件夹：{other}"),
-    };
-    Json(json!({ "files": files, "next_page_token": "" })).into_response()
-}
-
-async fn entry(
-    State(fake): State<Shared>,
-    headers: HeaderMap,
-    UrlPath(id): UrlPath<String>,
-) -> Response {
-    assert!(authorized(&headers));
-    let mut fake = fake.lock().unwrap();
-    if (id == "VShow" || id == "VB") && fake.show_gone {
+    let len = body.len();
+    let etag = format!("\"etag-{file_id}\"");
+    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(spec) = range.strip_prefix("bytes=")
+        && let Some((start_s, end_s)) = spec.split_once('-')
+    {
+        let start: usize = start_s.parse().unwrap_or(0);
+        let end: usize = end_s
+            .parse::<usize>()
+            .ok()
+            .map(|e| e.min(len.saturating_sub(1)))
+            .unwrap_or_else(|| len.saturating_sub(1));
+        if start >= len || start > end {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        }
+        let slice = body[start..=end].to_vec();
         return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "file_not_found", "error_code": 5, "error_description": "" })),
-        )
-            .into_response();
-    }
-    if id == "VShow" {
-        return Json(json!({ "kind": "drive#folder", "id": "VShow", "name": "Show" }))
-            .into_response();
-    }
-    if id == "VB" && fake.b_gone {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "file_not_found", "error_code": 5, "error_description": "" })),
-        )
-            .into_response();
-    }
-    *fake.links.entry(id.clone()).or_default() += 1;
-    let remote = fake.files.iter().find(|remote| remote.id == id).unwrap();
-    Json(file_json(&fake, remote, &base(&headers))).into_response()
-}
-
-/// 直链：支持 `Range: bytes=a-` 与 `bytes=a-b`，带强 ETag；`expire_once` 里的第一个链接回 403；`b_unverifiable` 时
-/// b.bin 见 [`Fake::b_unverifiable`]。
-async fn download(
-    State(fake): State<Shared>,
-    headers: HeaderMap,
-    UrlPath(id): UrlPath<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let range_start = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("bytes="))
-        .and_then(|value| value.split_once('-'))
-        .map_or(0, |(start, _)| start.parse::<u64>().unwrap());
-    let (data, hold, unverifiable, chunked) = {
-        let mut fake = fake.lock().unwrap();
-        if query["n"] == "1" && fake.expire_once.contains(&id.as_str()) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        if id == "VB" {
-            fake.b_requests.push((query["n"].clone(), range_start));
-        }
-        let unverifiable = id == "VB" && fake.b_unverifiable;
-        if unverifiable && query["n"] == "1" && range_start > 0 {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        let remote = fake.files.iter().find(|remote| remote.id == id).unwrap();
-        let held = id == fake.held && (!fake.hold_tail || range_start > 0);
-        if held {
-            fake.b_requested.notify_one();
-        }
-        (
-            remote.body.clone(),
-            held.then(|| fake.hold_b.clone()),
-            unverifiable,
-            id == "VB" && fake.b_chunked,
-        )
-    };
-    if let Some(gate) = hold {
-        gate.pass().await;
-    }
-    let len = data.len() as u64;
-    let etag = if id == "VB" {
-        format!("\"{id}{}\"", fake.lock().unwrap().b_etag)
-    } else {
-        format!("\"{id}\"")
-    };
-    let range = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("bytes="))
-        .and_then(|value| value.split_once('-'))
-        .map(|(start, end)| {
-            let start: u64 = start.parse().unwrap();
-            let end = if end.is_empty() {
-                len - 1
-            } else {
-                end.parse::<u64>().unwrap().min(len - 1)
-            };
-            // 每次最多给 64 KiB：客户端从给到的地方接着请求
-            let end = if unverifiable || chunked {
-                end.min(start + 65_535)
-            } else {
-                end
-            };
-            (start, end)
-        });
-    let mut response = match range {
-        Some((start, end)) => (
             StatusCode::PARTIAL_CONTENT,
             [
-                (header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")),
                 (header::ACCEPT_RANGES, "bytes".to_owned()),
+                (header::ETAG, etag),
+                (header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")),
+                (header::CONTENT_LENGTH, slice.len().to_string()),
             ],
-            data[start as usize..=end as usize].to_vec(),
+            slice,
         )
-            .into_response(),
-        None => data.into_response(),
-    };
-    if !unverifiable {
-        response
-            .headers_mut()
-            .insert(header::ETAG, etag.parse().unwrap());
+            .into_response();
     }
-    response
-}
-
-/// 起模拟接口，返回它的地址与状态。
-async fn start(files: Vec<Remote>) -> (Url, Shared) {
-    let fake = Shared::new(Mutex::new(Fake {
-        files,
-        links: HashMap::new(),
-        expire_once: Vec::new(),
-        hold_b: Arc::new(Gate::default()),
-        b_requested: Arc::new(Notify::new()),
-        submits: 0,
-        break_submit: false,
-        jobs: Vec::new(),
-        user: "user-1",
-        b_unverifiable: false,
-        b_requests: Vec::new(),
-        b_incomplete: false,
-        b_trashed: false,
-        jobs_hidden: false,
-        jobs_failed: false,
-        sub_trashed: false,
-        b_gone: false,
-        show_gone: false,
-        b_chunked: false,
-        hold_tail: false,
-        stable_links: false,
-        b_etag: "",
-        held: "VB",
-    }));
-    fake.lock().unwrap().hold_b.open();
-    let app = axum::Router::new()
-        .route("/v1/auth/device/code", post(device_code))
-        .route("/v1/auth/token", post(auth_token))
-        .route("/v1/shield/captcha/init", post(captcha_init))
-        .route("/drive/v1/files", post(submit).get(children))
-        .route("/drive/v1/files/{id}", get(entry))
-        .route("/drive/v1/tasks", get(tasks))
-        .route("/dl/{id}", get(download))
-        .with_state(fake.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (base, fake)
-}
-
-fn remotes(b_gcid: Option<&'static str>) -> Vec<Remote> {
-    vec![
-        Remote {
-            id: "VA",
-            name: "a.bin",
-            body: body(300_007, 1),
-            gcid: None,
-        },
-        Remote {
-            id: "VB",
-            name: "b.bin",
-            body: body(70_001, 2),
-            gcid: b_gcid,
-        },
-    ]
-}
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("cloud")
-        .join(name);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn runtime() -> Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
-fn service(dir: &Path, base: &Url) -> (Service, mpsc::UnboundedReceiver<Event>) {
-    let service = Service::new(
-        Store::open(&dir.join("tasks.sqlite")).unwrap(),
-        NonZeroUsize::new(8).unwrap(),
-        solen_app::TorrentNetwork::Loopback {
-            public_trackers: Vec::new(),
-        },
-        solen_app::pikpak::Endpoints::at(base.clone()),
-        // 网页视频不在这里测：不给组件
-        solen_app::PluginConfig::without_plugins(std::env::temp_dir().join("solen-no-plugins")),
+    (
+        StatusCode::OK,
+        [
+            (header::ACCEPT_RANGES, "bytes".to_owned()),
+            (header::ETAG, etag),
+            (header::CONTENT_LENGTH, len.to_string()),
+        ],
+        body,
     )
-    .unwrap();
-    service.0.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
-    service
+        .into_response()
 }
 
-/// 走一遍设备授权登录。
-fn log_in(rt: &Runtime, service: &Service) {
-    let login = rt.block_on(service.login_pikpak()).unwrap().unwrap();
-    assert_eq!(login.user_code, "ABCD");
-    rt.block_on(login.done).unwrap().unwrap();
-    assert_eq!(service.pikpak_user().unwrap().as_deref(), Some("user-1"));
-}
-
-/// 粘贴磁力链接、存到 `folder`，在它取种子信息时交给 PikPak 云离线；返回定下的云离线任务。
-fn offload(rt: &Runtime, service: &Service, folder: PathBuf) -> Task {
-    let mut events = service.subscribe();
-    let mut pasted = rt.block_on(service.paste(MAGNET, &folder, 1)).unwrap();
-    let id = match pasted.pop() {
-        Some(Ok(task)) if pasted.is_empty() => task.id,
-        other => panic!("应建出一个任务：{other:?}"),
-    };
-    service.offload(id, CloudProvider::PikPak).unwrap();
-    rt.block_on(async {
-        loop {
-            match events.recv().await.expect("服务还在，事件通道不会关闭") {
-                Event::Changed { task } if task.id == id && task.spec.pending().is_none() => {
-                    return *task;
-                }
-                Event::Ended { id: at, status, .. } if at == id => {
-                    panic!("没定下就停了：{status:?}")
-                }
-                _ => {}
-            }
-        }
-    })
-}
-
-/// 等到任务 `id` 停下、状态写进存储，返回它的状态；中途的云离线进度交给 `on_progress`。
-async fn ended(
-    events: &mut mpsc::UnboundedReceiver<Event>,
-    id: TaskId,
-    mut on_progress: impl FnMut(&CloudProgress),
-) -> Status {
-    loop {
-        match events.recv().await.expect("服务还在，事件通道不会关闭") {
-            Event::CloudProgress { id: at, progress } if at == id => on_progress(&progress),
-            Event::Ended {
-                id: at,
-                status,
-                unsaved,
-                ..
-            } if at == id => {
-                assert!(unsaved.is_none(), "没写进存储：{unsaved:?}");
-                return status;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// 提交、等网盘下完、列出文件定下根（标题换成根名），逐个下载并校验；直链过期的重取一次。
-#[test]
-fn a_cloud_task_fetches_and_verifies_every_file() {
-    let dir = test_dir("done");
-    let folder = dir.join("out");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    fake.lock().unwrap().expire_once = vec!["VA"];
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-
-    let task = offload(&rt, &service, folder.clone());
-    assert_eq!(task.spec.title, "Show");
-    let mut verified = false;
-    let status = rt.block_on(ended(&mut events, task.id, |progress| {
-        verified |= matches!(progress, CloudProgress::Verifying { .. });
+fn start_fake_api(
+    rt: &Runtime,
+    files: Vec<RemoteFile>,
+    expire_once: Vec<String>,
+) -> (ApiState, String) {
+    let state = Arc::new(Mutex::new(FakeCloudApi {
+        files,
+        submits: 0,
+        polls: 0,
+        links: HashMap::new(),
+        cleanups: Vec::new(),
+        expire_once,
+        download_hits: HashMap::new(),
+        last_torrent_b64: None,
+        base_url: String::new(),
     }));
-    assert_eq!(status, Status::Done);
-    assert!(verified);
-    let root = folder.join("Show");
-    let files = remotes(None);
-    assert_eq!(std::fs::read(root.join("a.bin")).unwrap(), files[0].body);
-    assert_eq!(
-        std::fs::read(root.join("Sub").join("b.bin")).unwrap(),
-        files[1].body
-    );
-    // 各文件的任务目录与它们的父目录都已删
-    assert!(!folder.join("Show.hsdl").exists());
-    let task = service.task(task.id).unwrap();
-    let Kind::Cloud(spec) = &task.spec.kind else {
-        panic!("还是云离线任务");
-    };
-    assert_eq!(spec.root.as_deref(), Some(root.as_path()));
-    assert_eq!(task.result.unwrap().bytes, 370_008);
-    // a.bin 的第一个直链过期，重取了一次
-    assert_eq!(fake.lock().unwrap().links["VA"], 2);
+    let addr = rt.block_on(async {
+        let app = Router::new()
+            .route("/offload", post(api_offload))
+            .route("/poll", post(api_poll))
+            .route("/files", post(api_files))
+            .route("/link", post(api_link))
+            .route("/cleanup", post(api_cleanup))
+            .route("/dl/{file_id}/{seq}", get(api_download))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+    let base = format!("http://{addr}");
+    state.lock().unwrap().base_url = base.clone();
+    (state, base)
 }
 
-/// 下完的文件与网盘给的 GCID 不符：删掉它，以校验不符失败；之前下完的照样记着。
-#[test]
-fn a_file_that_does_not_match_its_gcid_is_removed() {
-    let dir = test_dir("mismatch");
-    let folder = dir.join("out");
-    let rt = runtime();
-    let (base, _fake) = rt.block_on(start(remotes(Some(
-        "0000000000000000000000000000000000000000",
-    ))));
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, folder.clone());
-    match rt.block_on(ended(&mut events, task.id, |_| {})) {
-        Status::Failed(failure) => assert_eq!(failure.kind, FailureKind::Integrity),
-        other => panic!("应以校验不符失败：{other:?}"),
-    }
-    assert!(folder.join("Show").join("a.bin").exists());
-    assert!(!folder.join("Show").join("Sub").join("b.bin").exists());
-}
-
-/// 下到一半暂停，再放弃：下了的文件、各文件的任务目录与内容的根都删掉，记录也删掉。
-#[test]
-fn discarding_a_paused_cloud_task_removes_what_it_fetched() {
-    let dir = test_dir("discard");
-    let folder = dir.join("out");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    let gate = Arc::new(Gate::default());
-    fake.lock().unwrap().hold_b = gate.clone();
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, folder.clone());
-    // 等到在下第二个文件（b.bin 挂着）时暂停：挂着的请求收不到响应，进度要到读超时才变，所以等服务器收到请求
-    let requested = fake.lock().unwrap().b_requested.clone();
-    rt.block_on(requested.notified());
-    service.pause(task.id);
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Paused
-    );
-    assert!(folder.join("Show").join("a.bin").exists());
-    rt.block_on(service.discard(task.id)).unwrap().unwrap();
-    gate.open();
-    assert!(!folder.join("Show").exists());
-    assert!(!folder.join("Show.hsdl").exists());
-    assert!(matches!(service.task(task.id), Err(Error::NotFound(_))));
-}
-
-/// 没登录时交给网盘报没登录，任务照旧在取种子信息；定下了的任务、不是磁力链接的不能交。
-#[test]
-fn offloading_needs_a_login_and_an_unsettled_magnet() {
-    let dir = test_dir("no-login");
-    let rt = runtime();
-    let (base, _fake) = rt.block_on(start(remotes(None)));
-    let (service, _events) = service(&dir, &base);
-    let mut pasted = rt
-        .block_on(service.paste(MAGNET, &dir.join("out"), 1))
-        .unwrap();
-    let id = pasted.remove(0).unwrap().id;
-    match service.offload(id, CloudProvider::PikPak) {
-        Err(Error::NotLoggedIn) => {}
-        other => panic!("应报没登录：{other:?}"),
-    }
-    let task = service.task(id).unwrap();
-    assert_eq!(task.status, Status::Preparing);
-    assert!(matches!(
-        service.stage(id).unwrap(),
-        Some(solen_app::Stage::Working(Step::Metadata(_)))
-    ));
-    // 同一条磁力链接已在这个任务里
-    let again = rt
-        .block_on(service.paste(MAGNET, &dir.join("out"), 2))
-        .unwrap();
-    assert!(
-        matches!(again.as_slice(), [Err(rejected)] if matches!(*rejected.reason, Error::TorrentTaken(at) if at == id)),
-        "{again:?}"
-    );
-
-    log_in(&rt, &service);
-    let mut events = service.subscribe();
-    let cloud = service.offload(id, CloudProvider::PikPak).unwrap();
-    assert_eq!(cloud.status, Status::Preparing);
-    rt.block_on(async {
-        loop {
-            if let Event::Changed { task } = events.recv().await.unwrap()
-                && task.id == id
-                && task.spec.cloud().is_some()
-            {
-                break;
+/// 写入一个使用纯 QuickJS-NG（`runtimes: ["quickjs"]`）实现的 `provides.cloud` 插件。
+fn write_qjs_cloud_plugin(dir: &Path, api_base: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let manifest = json!({
+        "protocol": 3,
+        "id": "demo-cloud",
+        "min_solen_version": "0.8.0",
+        "name": "Demo Cloud Offload",
+        "version": "1.0.0",
+        "entry": "main.mjs",
+        "runtimes": ["quickjs"],
+        "permissions": ["any-host"],
+        "ops": [
+            "cloud.offload",
+            "cloud.poll",
+            "cloud.files",
+            "cloud.link",
+            "cloud.cleanup"
+        ],
+        "settings": [
+            { "key": "server", "title": "Server", "type": "string", "default": "" }
+        ],
+        "provides": {
+            "cloud": {
+                "version": 1,
+                "schemes": ["magnet", "ed2k", "torrent"],
+                "accounts": false
             }
         }
     });
-    // 定下为云离线任务之后种子不再占着：同一条磁力链接可以另建任务由本机下
-    let mut local = rt
-        .block_on(service.paste(MAGNET, &dir.join("out"), 3))
+    std::fs::write(
+        dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let script = format!(
+        r#"
+const BASE = "{api_base}";
+solen.meta({{
+  id: "demo-cloud",
+  version: "1.0.0",
+  protocol: 3,
+  ops: ["cloud.offload", "cloud.poll", "cloud.files", "cloud.link", "cloud.cleanup"],
+  contracts: {{ cloud: 1 }}
+}});
+solen.serve(async (ctx, req) => {{
+  const postJson = async (path, payload) => {{
+    const r = await ctx.host.http.post(BASE + path, JSON.stringify(payload), {{
+      headers: {{ "Content-Type": "application/json" }},
+      responseType: "json",
+    }});
+    if (r.status !== 200) {{
+      solen.fail("network", "HTTP " + r.status);
+    }}
+    return r.json;
+  }};
+  if (req.op === "cloud.offload") {{
+    return await postJson("/offload", req);
+  }}
+  if (req.op === "cloud.poll") {{
+    return await postJson("/poll", req);
+  }}
+  if (req.op === "cloud.files") {{
+    return await postJson("/files", req);
+  }}
+  if (req.op === "cloud.link") {{
+    return await postJson("/link", req);
+  }}
+  if (req.op === "cloud.cleanup") {{
+    return await postJson("/cleanup", req);
+  }}
+  solen.fail("unsupported", "unknown op " + req.op);
+}});
+"#
+    );
+    std::fs::write(dir.join("main.mjs"), script).unwrap();
+}
+
+fn plugin_config(root: PathBuf) -> PluginConfig {
+    PluginConfig {
+        root,
+        bundle: Some(runtime_bundle()),
+        repository: "solen-app/plugins".to_owned(),
+        index: Url::parse("http://127.0.0.1:9/index-v2.json").unwrap(),
+        repo_index_base: None,
+        official_mirror: None,
+        index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+        package_timeouts: None,
+        github: GitHub {
+            api: Url::parse("http://127.0.0.1:9/").unwrap(),
+            archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+        },
+        legacy: None,
+        update_every: None,
+        host_compat: solen_app::plugin::HostCompat::current(),
+    }
+}
+
+fn wait_plugin_ready(rt: &Runtime, service: &Service, events: &mut Events, id: &str) {
+    rt.block_on(async {
+        loop {
+            if let Some(info) = service.plugins().into_iter().find(|p| p.id == id) {
+                match info.state {
+                    PluginState::Ready => return,
+                    PluginState::Installing(_) | PluginState::Updating(_) => {}
+                    other => panic!("插件 {id} 安装失败：{other:?}"),
+                }
+            }
+            if events.recv().await.is_none() {
+                panic!("事件通道提前关闭");
+            }
+        }
+    });
+}
+
+fn wait_ended(rt: &Runtime, events: &mut Events, id: TaskId) -> Status {
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(ev) = events.recv().await {
+                if let Event::Ended {
+                    id: got, status, ..
+                } = ev
+                    && got == id
+                {
+                    return status;
+                }
+            }
+            panic!("事件通道提前关闭");
+        })
+        .await
+        .expect("等待任务结束超时")
+    })
+}
+
+fn install_demo_cloud(
+    rt: &Runtime,
+    service: &Service,
+    events: &mut Events,
+    src: &Path,
+    api_base: &str,
+) {
+    service
+        .install_plugin(
+            "demo-cloud",
+            InstallFrom::Local(src.to_path_buf()),
+            Accept {
+                permissions: vec![solen_app::plugin::Permission::AnyHost],
+                sites: Default::default(),
+            },
+        )
         .unwrap();
-    let local = local.remove(0).unwrap().id;
-    assert!(service.offload(local, CloudProvider::PikPak).is_ok());
-    rt.block_on(service.discard(local)).unwrap().unwrap();
-    rt.block_on(service.discard(id)).unwrap().unwrap();
-    assert!(service.tasks().unwrap().is_empty());
+    wait_plugin_ready(rt, service, events, "demo-cloud");
+    // 由用户显式配置实例端点（仅用户保存的 settings 允许放行本机回环端点，manifest 默认值绝不获豁免）
+    service
+        .set_plugin_setting("demo-cloud", "server", json!(api_base))
+        .unwrap();
 }
 
-/// 提交时收到了响应头、没读完响应体（网盘已建了任务）：在提交前没有的任务里按链接找回它，不重发、也不认领之前提交过
-/// 同一链接的旧任务；网盘上只新建了一个。
 #[test]
-fn a_submit_cut_off_after_the_server_answered_is_found_not_resent() {
-    let dir = test_dir("cut-off");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    {
-        let mut fake = fake.lock().unwrap();
-        fake.break_submit = true;
-        fake.jobs = vec!["VTask0".to_owned()];
-    }
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, dir.join("out"));
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
-    );
-    let task = service.task(task.id).unwrap();
-    let Kind::Cloud(spec) = &task.spec.kind else {
-        panic!("是云离线任务");
+fn generic_cloud_plugin_end_to_end_offload_poll_files_link_checksum_and_cleanup() {
+    let rt = Runtime::new().unwrap();
+    let dir = test_dir("e2e");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+
+    let a_bytes = body_bytes(32 * 1024, 11);
+    let b_bytes = body_bytes(96 * 1024, 29);
+    let trash_bytes = body_bytes(4096, 7);
+    let files = vec![
+        RemoteFile {
+            id: "f-a".to_owned(),
+            path: "a.bin".to_owned(),
+            checksum: gcid_hex(&a_bytes),
+            algo: "gcid",
+            body: a_bytes.clone(),
+            trashed: false,
+        },
+        RemoteFile {
+            id: "f-b".to_owned(),
+            path: "Sub/b.bin".to_owned(),
+            checksum: sha256_hex(&b_bytes),
+            algo: "sha256",
+            body: b_bytes.clone(),
+            trashed: false,
+        },
+        RemoteFile {
+            id: "f-trash".to_owned(),
+            path: "trash.bin".to_owned(),
+            checksum: gcid_hex(&trash_bytes),
+            algo: "gcid",
+            body: trash_bytes,
+            trashed: true,
+        },
+    ];
+    let (api, base) = start_fake_api(&rt, files, vec!["f-b".to_owned()]);
+    let plugin_src = dir.join("plugin-src");
+    write_qjs_cloud_plugin(&plugin_src, &base);
+
+    let (service, mut events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        plugin_config(dir.join("plugins")),
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+    service.set_folder(&out).unwrap();
+
+    // 未装插件时 cloud_plugins 为空，offload 明确拒绝
+    assert!(service.cloud_plugins().is_empty());
+    let pending = rt
+        .block_on(service.add(
+            Intake {
+                url: Url::parse(MAGNET).unwrap(),
+                headers: Vec::new(),
+                post_body: None,
+                folder: out.clone(),
+            },
+            10,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(service.offload(pending.id, CloudProvider::Plugin).is_err());
+
+    // 安装纯 QuickJS 的 provides.cloud 插件
+    install_demo_cloud(&rt, &service, &mut events, &plugin_src, &base);
+    let options = service.cloud_plugins();
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].plugin_id, "demo-cloud");
+    assert!(options[0].ready);
+
+    // 转交云离线并跑通全链路（含 f-b 首次 403 刷新直链、GCID + SHA-256 双算法校验、跳过回收站、cloud.cleanup）
+    let task = service
+        .offload_with_plugin(pending.id, "demo-cloud", None)
+        .unwrap();
+    let mut saw_remote = false;
+    let mut saw_verifying = false;
+    let status = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    Event::CloudProgress { id, progress } if id == task.id => match *progress {
+                        CloudProgress::Remote { .. } => saw_remote = true,
+                        CloudProgress::Verifying { .. } => saw_verifying = true,
+                        _ => {}
+                    },
+                    Event::Ended { id, status, .. } if id == task.id => return status,
+                    _ => {}
+                }
+            }
+            panic!("事件通道关闭");
+        })
+        .await
+        .expect("等待云离线完成超时")
+    });
+    assert_eq!(status, Status::Done);
+    assert!(saw_remote, "应发出云端轮询进度事件");
+    assert!(saw_verifying, "应发出摘要校验进度事件");
+
+    let saved = service.task(task.id).unwrap();
+    let Kind::Cloud(spec) = &saved.spec.kind else {
+        panic!("预期 Cloud 任务");
     };
-    assert_eq!(spec.job.as_deref(), Some("VTask1"));
-    assert_eq!(fake.lock().unwrap().submits, 1);
-}
+    assert_eq!(spec.provider, CloudProvider::Plugin);
+    assert_eq!(spec.plugin.as_deref(), Some("demo-cloud"));
+    let root = spec.root.as_ref().unwrap();
+    assert_eq!(std::fs::read(root.join("a.bin")).unwrap(), a_bytes);
+    assert_eq!(std::fs::read(root.join("Sub/b.bin")).unwrap(), b_bytes);
+    assert!(!root.join("trash.bin").exists(), "回收站文件应自动跳过");
 
-/// 重开应用后（登录状态还没建）继续暂停了的云离线任务：照常接着下完。
-#[test]
-fn a_paused_cloud_task_resumes_after_reopening() {
-    let dir = test_dir("reopen");
-    let folder = dir.join("out");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    let gate = Arc::new(Gate::default());
-    fake.lock().unwrap().hold_b = gate.clone();
-    let id = {
-        let (service, mut events) = service(&dir, &base);
-        log_in(&rt, &service);
-        let task = offload(&rt, &service, folder.clone());
-        let requested = fake.lock().unwrap().b_requested.clone();
-        rt.block_on(requested.notified());
-        service.pause(task.id);
-        assert_eq!(
-            rt.block_on(ended(&mut events, task.id, |_| {})),
-            Status::Paused
-        );
-        task.id
-    };
-    gate.open();
-    let (service, mut events) = service(&dir, &base);
-    service.resume(id).unwrap();
-    assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
+    let snap = api.lock().unwrap();
+    assert_eq!(snap.submits, 1);
     assert_eq!(
-        std::fs::read(folder.join("Show").join("Sub").join("b.bin")).unwrap(),
-        remotes(None)[1].body
+        snap.links.get("f-b").copied(),
+        Some(2),
+        "f-b 403 后应自动刷新一次直链"
     );
-}
+    assert_eq!(snap.cleanups.len(), 1, "全部校验通过后应调用 cloud.cleanup");
+    drop(snap);
 
-/// 直链不带 ETag：取回到一半直链被拒，换了直链后凭担保的内容身份接着已下的范围下完，校验通过。
-#[test]
-fn a_link_without_a_validator_resumes_by_the_vouched_identity() {
-    let dir = test_dir("unverifiable");
-    let folder = dir.join("out");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    fake.lock().unwrap().b_unverifiable = true;
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, folder.clone());
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
-    );
-    assert_eq!(
-        std::fs::read(folder.join("Show").join("Sub").join("b.bin")).unwrap(),
-        remotes(None)[1].body
-    );
-    let fake = fake.lock().unwrap();
-    // 第一个被拒，第二个接着下完
-    assert_eq!(fake.links["VB"], 2);
-    let resumed: Vec<u64> = fake
-        .b_requests
-        .iter()
-        .filter(|(link, _)| link == "2")
-        .map(|&(_, start)| start)
-        .collect();
+    // 验证 ed2k 链接也能自动路由到通用 provides.cloud 插件完成云离线下载
+    let ed2k_url = solen_app::intake::parse_ed2k_url(ED2K).unwrap();
+    let ed2k_task = rt
+        .block_on(service.add(
+            Intake {
+                url: ed2k_url,
+                headers: Vec::new(),
+                post_body: None,
+                folder: out.clone(),
+            },
+            20,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait_ended(&rt, &mut events, ed2k_task.id), Status::Done);
+
+    // 验证本地 .torrent 种子文件通过 offload_with_plugin 走锁外临时缓存 + torrent_base64 上传 + 自动清理缓存
+    let torrent_path = dir.join("sample.torrent");
+    let torrent_bytes =
+        b"d4:infod6:lengthi4096e4:name8:demo.bin12:piece lengthi4096e6:pieces20:01234567890123456789ee";
+    std::fs::write(&torrent_path, torrent_bytes).unwrap();
+    let pending_torrent = rt
+        .block_on(service.add(
+            Intake {
+                url: Url::from_file_path(&torrent_path).unwrap(),
+                headers: Vec::new(),
+                post_body: None,
+                folder: out.clone(),
+            },
+            30,
+        ))
+        .unwrap()
+        .unwrap();
+    let torrent_task = service
+        .offload_with_plugin(pending_torrent.id, "demo-cloud", None)
+        .unwrap();
+    // 移走原临时种子文件，验证私有缓存仍可确保 cloud.offload 成功上传
+    let _ = std::fs::remove_file(&torrent_path);
+    assert_eq!(wait_ended(&rt, &mut events, torrent_task.id), Status::Done);
     assert!(
-        !resumed.is_empty() && !resumed.contains(&0),
-        "第二个直链应从已下的地方接着请求：{:?}",
-        fake.b_requests
+        api.lock().unwrap().last_torrent_b64.is_some(),
+        ".torrent 云离线提交必须上传 torrent_base64"
     );
-}
 
-/// 网盘上有文件还没处理完：不取回缺了的内容当作完成，以云端失败报出。
-#[test]
-fn an_incomplete_cloud_file_fails_the_task() {
-    let dir = test_dir("incomplete");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    fake.lock().unwrap().b_incomplete = true;
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, dir.join("out"));
-    match rt.block_on(ended(&mut events, task.id, |_| {})) {
-        Status::Failed(failure) => {
-            assert_eq!(failure.kind, FailureKind::CloudFailed);
-            assert!(failure.message.contains("b.bin"), "{}", failure.message);
-        }
-        other => panic!("应以云端失败停下：{other:?}"),
-    }
-}
-
-/// 换了账号再继续：以登录失效停下、写明要登录哪个账号，不当成网盘上没有这个任务。
-#[test]
-fn resuming_under_another_account_asks_for_the_right_one() {
-    let dir = test_dir("other-account");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    let gate = Arc::new(Gate::default());
-    fake.lock().unwrap().hold_b = gate.clone();
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, dir.join("out"));
-    let requested = fake.lock().unwrap().b_requested.clone();
-    rt.block_on(requested.notified());
-    service.pause(task.id);
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Paused
-    );
-    gate.open();
-    service.logout_pikpak().unwrap();
-    assert!(matches!(service.resume(task.id), Err(Error::NotLoggedIn)));
-    fake.lock().unwrap().user = "user-2";
-    let login = rt.block_on(service.login_pikpak()).unwrap().unwrap();
-    rt.block_on(login.done).unwrap().unwrap();
-    service.resume(task.id).unwrap();
-    match rt.block_on(ended(&mut events, task.id, |_| {})) {
-        Status::Failed(failure) => {
-            assert_eq!(failure.kind, FailureKind::CloudLogin);
-            assert!(failure.message.contains("user-1"), "{}", failure.message);
-        }
-        other => panic!("应以登录失效停下：{other:?}"),
-    }
-}
-
-/// 用户在网页里把 b.bin 删进了回收站：跳过它，只取回 a.bin。
-#[test]
-fn files_in_the_recycle_bin_are_skipped() {
-    let dir = test_dir("trashed");
-    let folder = dir.join("out");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    fake.lock().unwrap().b_trashed = true;
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, folder.clone());
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
-    );
-    assert!(folder.join("Show").join("a.bin").exists());
-    assert!(!folder.join("Show").join("Sub").exists());
-}
-
-/// 网盘上的离线任务不在了：以云端失败停下、清掉编号；继续即重新提交，照常下完。
-#[test]
-fn a_vanished_cloud_job_is_submitted_again_on_resume() {
-    let dir = test_dir("vanished");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    fake.lock().unwrap().jobs_hidden = true;
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, dir.join("out"));
-    match rt.block_on(ended(&mut events, task.id, |_| {})) {
-        Status::Failed(failure) => assert_eq!(failure.kind, FailureKind::CloudFailed),
-        other => panic!("应以云端失败停下：{other:?}"),
-    }
-    assert_eq!(
-        service.task(task.id).unwrap().spec.cloud().unwrap().job,
-        None
-    );
-    fake.lock().unwrap().jobs_hidden = false;
-    service.resume(task.id).unwrap();
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
-    );
-    assert_eq!(fake.lock().unwrap().submits, 2);
-}
-
-/// 提交结果不明、当时也没查到新建的任务：记着提交中，继续时先查到它，不再提交第二次。
-#[test]
-fn an_unclear_submit_is_looked_up_again_before_resubmitting() {
-    let dir = test_dir("unclear");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    {
-        let mut fake = fake.lock().unwrap();
-        fake.break_submit = true;
-        fake.jobs_hidden = true;
-    }
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, dir.join("out"));
-    assert!(matches!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Failed(_)
-    ));
+    // 验证摘要校验不匹配时拒绝标为完成并返回明确的校验失败
+    api.lock().unwrap().files[0].checksum = "0".repeat(40);
+    let bad_magnet = "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=BadChecksum";
+    let bad_pending = rt
+        .block_on(service.add(
+            Intake {
+                url: Url::parse(bad_magnet).unwrap(),
+                headers: Vec::new(),
+                post_body: None,
+                folder: out.clone(),
+            },
+            40,
+        ))
+        .unwrap()
+        .unwrap();
+    let bad_task = service
+        .offload_with_plugin(bad_pending.id, "demo-cloud", None)
+        .unwrap();
+    let bad_status = wait_ended(&rt, &mut events, bad_task.id);
     assert!(
-        service
-            .task(task.id)
-            .unwrap()
-            .spec
-            .cloud()
-            .unwrap()
-            .before
-            .is_some()
+        matches!(bad_status, Status::Failed(_)),
+        "摘要不匹配必须失败而非完成，实得 {bad_status:?}"
     );
+}
+
+#[test]
+fn legacy_pikpak_tasks_migrate_zero_loss_zero_credential_leak_and_resume_without_redownload() {
+    let rt = Runtime::new().unwrap();
+    let dir = test_dir("legacy-migration");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let db_path = dir.join("tasks.sqlite");
+
+    let a_bytes = body_bytes(32 * 1024, 3);
+    let b_bytes = body_bytes(64 * 1024, 9);
+    let a_gcid = gcid_hex(&a_bytes);
+    let b_gcid = gcid_hex(&b_bytes);
+
+    let files = vec![
+        RemoteFile {
+            id: "f-a".to_owned(),
+            path: "a.bin".to_owned(),
+            checksum: a_gcid.clone(),
+            algo: "gcid",
+            body: a_bytes.clone(),
+            trashed: false,
+        },
+        RemoteFile {
+            id: "f-b".to_owned(),
+            path: "Sub/b.bin".to_owned(),
+            checksum: b_gcid.clone(),
+            algo: "gcid",
+            body: b_bytes.clone(),
+            trashed: false,
+        },
+    ];
+    let (api, base) = start_fake_api(&rt, files, Vec::new());
+    let plugin_src = dir.join("plugin-src");
+    write_qjs_cloud_plugin(&plugin_src, &base);
+
+    // 先建库落盘，再直接写入模拟升级前遗留的 PikPak 旧凭据与三类旧任务（A 已完成 / B 已提交轮询中 / C 部分文件已取回）
     {
-        let mut fake = fake.lock().unwrap();
-        fake.break_submit = false;
-        fake.jobs_hidden = false;
+        let store = Store::open(&db_path).unwrap();
+        drop(store);
     }
-    service.resume(task.id).unwrap();
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
-    );
-    assert_eq!(fake.lock().unwrap().submits, 1);
-}
+    let done_root = out.join("LegacyDone");
+    std::fs::create_dir_all(&done_root).unwrap();
+    std::fs::write(done_root.join("a.bin"), &a_bytes).unwrap();
 
-/// 同一账号重新登录：在跑的任务换上新令牌接着下（之后取 b.bin 的直链照常），不被打断。
-#[test]
-fn logging_in_again_as_the_same_user_keeps_running_tasks() {
-    let dir = test_dir("relogin");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    let gate = Arc::new(Gate::default());
-    {
-        let mut fake = fake.lock().unwrap();
-        fake.hold_b = gate.clone();
-        fake.held = "VA";
+    let partial_root = out.join("LegacyPartial");
+    std::fs::create_dir_all(&partial_root).unwrap();
+    std::fs::write(partial_root.join("a.bin"), &a_bytes).unwrap();
+    let partial_work = out.join(".LegacyPartial.hsdl");
+    let sentinel_dir = partial_work.join("1");
+    std::fs::create_dir_all(&sentinel_dir).unwrap();
+    let legacy_digest = sha256_hex(format!("pikpak:f-b:{b_gcid}").as_bytes());
+    std::fs::write(
+        sentinel_dir.join("job.json"),
+        serde_json::to_vec(&json!({ "identity_digest": legacy_digest })).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        sentinel_dir.join("sentinel.part"),
+        b"keep-my-partial-progress",
+    )
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO cloud_account (provider, user_id, device_id, refresh_token, access_token, access_expires_at)
+         VALUES ('pikpak', 'legacy-user-42', 'legacy-dev-1', 'SECRET_REFRESH_TOKEN', 'SECRET_ACCESS_TOKEN', 9999999999)",
+        [],
+    )
+    .unwrap();
+    // 任务 A：已完成历史 PikPak 任务
+    let done_work = out.join(".LegacyDone.hsdl");
+    conn.execute(
+        "INSERT INTO task (id, title, url, headers, status, created_at, finished_at, kind, work_dir, cloud_provider, cloud_plugin, cloud_user, cloud_job, cloud_folder, cloud_root, bytes)
+         VALUES (101, 'LegacyDone', ?1, '[]', 'done', 100, 200, 'cloud', ?2, 'pikpak', NULL, 'legacy-user-42', 'LEGACY_DONE_JOB', ?3, ?4, ?5)",
+        rusqlite::params![
+            MAGNET,
+            done_work.to_str().unwrap(),
+            out.to_str().unwrap(),
+            done_root.to_str().unwrap(),
+            a_bytes.len() as i64
+        ],
+    )
+    .unwrap();
+    // 任务 B：已提交云端轮询中历史 PikPak 任务
+    conn.execute(
+        "INSERT INTO task (id, title, url, headers, status, created_at, kind, cloud_provider, cloud_plugin, cloud_user, cloud_job, cloud_folder)
+         VALUES (102, 'LegacyRemote', ?1, '[]', 'paused', 101, 'cloud', 'pikpak', NULL, 'legacy-user-42', 'LEGACY_JOB_B', ?2)",
+        rusqlite::params![MAGNET, out.to_str().unwrap()],
+    )
+    .unwrap();
+    // 任务 C：部分分片已取回本地历史 PikPak 任务（文件 0 已完成，文件 1 待取回）
+    conn.execute(
+        "INSERT INTO task (id, title, url, headers, status, created_at, kind, work_dir, cloud_provider, cloud_plugin, cloud_user, cloud_job, cloud_folder, cloud_root)
+         VALUES (103, 'LegacyPartial', ?1, '[]', 'paused', 102, 'cloud', ?2, 'pikpak', NULL, 'legacy-user-42', 'LEGACY_JOB_C', ?3, ?4)",
+        rusqlite::params![
+            MAGNET,
+            partial_work.to_str().unwrap(),
+            out.to_str().unwrap(),
+            partial_root.to_str().unwrap()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cloud_file (task_id, seq, file_id, path, size, checksum_algo, gcid, fetched, done, skipped)
+         VALUES (103, 0, 'f-a', 'a.bin', ?1, 'gcid', ?2, 1, 1, 0),
+                (103, 1, 'f-b', 'Sub/b.bin', ?3, 'gcid', ?4, 0, 0, 0)",
+        rusqlite::params![a_bytes.len() as i64, a_gcid, b_bytes.len() as i64, b_gcid],
+    )
+    .unwrap();
+    drop(conn);
+
+    // 重新打开服务验证零数据丢失、零凭据自动移交与清晰引导
+    let (service, mut events) = Service::new(
+        Store::open(&db_path).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        plugin_config(dir.join("plugins")),
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+    service.set_folder(&out).unwrap();
+
+    // 凭据红线：绝不自动读取旧 PikPak 账号
+    assert_eq!(service.pikpak_user().unwrap(), None);
+    assert!(service.has_legacy_pikpak_credentials().unwrap());
+
+    // 三类旧任务 100% 保留
+    assert_eq!(service.task(TaskId(101)).unwrap().status, Status::Done);
+    assert_eq!(std::fs::read(done_root.join("a.bin")).unwrap(), a_bytes);
+    assert!(service.task(TaskId(102)).is_ok());
+    assert!(service.task(TaskId(103)).is_ok());
+
+    // 未绑定插件时尝试恢复旧任务 B 与 C：报清晰书面引导，且不删任务 C 任何本地分片
+    service.resume(TaskId(102)).unwrap();
+    let s102 = wait_ended(&rt, &mut events, TaskId(102));
+    match s102 {
+        Status::Failed(f) => {
+            assert_eq!(f.kind, FailureKind::CloudLogin);
+            assert!(f.message.contains("provides.cloud"));
+            assert!(!f.message.contains("SECRET_ACCESS_TOKEN"));
+        }
+        other => panic!("预期未绑定插件返回 CloudLogin 引导，实得 {other:?}"),
     }
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, dir.join("out"));
-    let requested = fake.lock().unwrap().b_requested.clone();
-    rt.block_on(requested.notified());
-    log_in(&rt, &service);
-    gate.open();
+    service.resume(TaskId(103)).unwrap();
+    let s103 = wait_ended(&rt, &mut events, TaskId(103));
+    assert!(matches!(s103, Status::Failed(ref f) if f.kind == FailureKind::CloudLogin));
+    assert!(
+        sentinel_dir.join("sentinel.part").is_file(),
+        "未绑定插件失败时严禁删除已有本地分片"
+    );
+    assert!(partial_root.join("a.bin").is_file());
+
+    // 用户主动彻底清除历史旧凭据
+    assert!(service.clear_legacy_pikpak_credentials().unwrap());
+    assert!(!service.has_legacy_pikpak_credentials().unwrap());
+
+    // 安装通用 provides.cloud 插件并显式绑定旧任务 B 与 C，无缝续传完成
+    install_demo_cloud(&rt, &service, &mut events, &plugin_src, &base);
+    service
+        .bind_cloud_plugin(TaskId(102), "demo-cloud", None)
+        .unwrap();
+    service.resume(TaskId(102)).unwrap();
+    assert_eq!(wait_ended(&rt, &mut events, TaskId(102)), Status::Done);
+    // 任务 B 原已有 LEGACY_JOB_B，绝不重复提交 cloud.offload！
     assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
+        api.lock().unwrap().submits,
+        0,
+        "已提交云端轮询中的历史任务续传不得重复提交 cloud.offload"
+    );
+
+    // 清掉下载计数后恢复任务 C：应跳过已完成的 a.bin，只取回未完成的 b.bin 并通过 GCID 校验
+    api.lock().unwrap().download_hits.clear();
+    let _ = std::fs::remove_file(sentinel_dir.join("sentinel.part"));
+    let _ = std::fs::remove_file(sentinel_dir.join("job.json"));
+    service
+        .bind_cloud_plugin(TaskId(103), "demo-cloud", None)
+        .unwrap();
+    service.resume(TaskId(103)).unwrap();
+    assert_eq!(wait_ended(&rt, &mut events, TaskId(103)), Status::Done);
+    assert_eq!(std::fs::read(partial_root.join("a.bin")).unwrap(), a_bytes);
+    assert_eq!(
+        std::fs::read(partial_root.join("Sub/b.bin")).unwrap(),
+        b_bytes
+    );
+    let hits = api.lock().unwrap().download_hits.clone();
+    assert_eq!(
+        hits.get("f-a").copied().unwrap_or(0),
+        0,
+        "已完成文件 a.bin 绝不重复下载"
+    );
+    assert!(
+        hits.get("f-b").copied().unwrap_or(0) >= 1,
+        "未完成文件 b.bin 正常拉取完成"
     );
 }
 
-/// 用户把子文件夹删进了回收站：里面的一概不要，只取回其余的。
 #[test]
-fn folders_in_the_recycle_bin_are_skipped() {
-    let dir = test_dir("trashed-folder");
-    let folder = dir.join("out");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    fake.lock().unwrap().sub_trashed = true;
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, folder.clone());
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
-    );
-    assert!(folder.join("Show").join("a.bin").exists());
-    assert!(!folder.join("Show").join("Sub").exists());
-}
+fn mcp_create_download_is_idempotent_by_key_and_normalized_url() {
+    let rt = Runtime::new().unwrap();
+    let dir = test_dir("mcp-idempotent");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
 
-/// 列出文件之后用户在网盘上删了 b.bin（删进回收站、彻底删了，或连整个文件夹一起删了）：取到它时跳过，其余的照常
-/// 下完。
-#[test]
-fn a_file_deleted_after_listing_is_skipped() {
-    for (name, how) in [
-        ("deleted-trashed", "trashed"),
-        ("deleted-gone", "gone"),
-        ("deleted-folder", "folder"),
+    let (service, _events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig::without_plugins(dir.join("plugins")),
+    )
+    .unwrap();
+    service.set_folder(&out).unwrap();
+
+    // 首次创建（paused = true，保持在途状态便于稳定查重）
+    let first = rt
+        .block_on(service.mcp_create_download(
+            "https://example.test:443/archive/pkg.zip#section1".to_owned(),
+            Some(out.clone()),
+            None,
+            Some("req-idem-001".to_owned()),
+            true,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(!first.deduplicated);
+
+    // 1. 相同 idempotency_key 重试直接返回原任务
+    let second = rt
+        .block_on(service.mcp_create_download(
+            "https://example.test/archive/pkg.zip".to_owned(),
+            Some(out.clone()),
+            None,
+            Some("req-idem-001".to_owned()),
+            true,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(second.deduplicated);
+    assert_eq!(second.deduplication_reason, Some("idempotency_key"));
+    assert_eq!(second.task.id, first.task.id);
+
+    // 2. 更换 key（或省略 key）但归一化 URL 相同，命中在途任务防重下
+    let third = rt
+        .block_on(service.mcp_create_download(
+            "https://example.test/archive/pkg.zip#other".to_owned(),
+            Some(out.clone()),
+            None,
+            Some("req-idem-002".to_owned()),
+            true,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(third.deduplicated);
+    assert_eq!(third.deduplication_reason, Some("in_flight_url"));
+    assert_eq!(third.task.id, first.task.id);
+
+    assert_eq!(service.tasks().unwrap().len(), 1);
+
+    // 3. 验证 MCP 建单安全边界（危险域名/IP、非允许协议、超长幂等键、相对路径与越界/符号链接目录）
+    for bad_url in [
+        "ftp://example.test/a.bin",
+        "http://127.0.0.1:8080/a.bin",
+        "http://[::1]/a.bin",
+        "http://[fe80::1]/a.bin",
+        "http://[::ffff:169.254.169.254]/latest",
+        "http://169.254.169.254.nip.io/latest",
+        "http://metadata.google.internal/v1",
+        "http://db.internal/dump",
     ] {
-        let dir = test_dir(name);
-        let folder = dir.join("out");
-        let rt = runtime();
-        let (base, fake) = rt.block_on(start(remotes(None)));
-        let gate = Arc::new(Gate::default());
-        {
-            let mut fake = fake.lock().unwrap();
-            fake.hold_b = gate.clone();
-            fake.held = "VA";
-        }
-        let (service, mut events) = service(&dir, &base);
-        log_in(&rt, &service);
-        let task = offload(&rt, &service, folder.clone());
-        let requested = fake.lock().unwrap().b_requested.clone();
-        rt.block_on(requested.notified());
-        {
-            let mut fake = fake.lock().unwrap();
-            match how {
-                "gone" => fake.b_gone = true,
-                "folder" => fake.show_gone = true,
-                _ => fake.b_trashed = true,
-            }
-        }
-        gate.open();
-        let mut skipped = Vec::new();
-        let status = rt.block_on(ended(&mut events, task.id, |progress| {
-            if let CloudProgress::Skipped { output, .. } = progress {
-                skipped.push(output.clone());
-            }
-        }));
-        assert_eq!(status, Status::Done, "{name}");
-        assert_eq!(skipped, [folder.join("Show").join("Sub").join("b.bin")]);
-        assert!(folder.join("Show").join("a.bin").exists());
-        let files = service.cloud_files(task.id).unwrap();
-        assert!(files[0].done && !files[1].fetched && files[1].skipped);
+        assert!(
+            rt.block_on(service.mcp_create_download(bad_url.to_owned(), None, None, None, true,))
+                .unwrap()
+                .is_err(),
+            "MCP 必须拒绝危险 URL：{bad_url}"
+        );
     }
-}
-
-/// 网盘上的离线下载失败了：清掉编号，继续即重新提交。
-#[test]
-fn a_failed_cloud_job_is_submitted_again_on_resume() {
-    let dir = test_dir("job-failed");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    fake.lock().unwrap().jobs_failed = true;
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, dir.join("out"));
-    match rt.block_on(ended(&mut events, task.id, |_| {})) {
-        Status::Failed(failure) => {
-            assert_eq!(failure.kind, FailureKind::CloudFailed);
-            assert!(
-                failure.message.contains("没有可用的连接"),
-                "{}",
-                failure.message
-            );
-        }
-        other => panic!("应以云端失败停下：{other:?}"),
-    }
-    assert_eq!(
-        service.task(task.id).unwrap().spec.cloud().unwrap().job,
-        None
-    );
-    fake.lock().unwrap().jobs_failed = false;
-    service.resume(task.id).unwrap();
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
-    );
-    assert_eq!(fake.lock().unwrap().submits, 2);
-}
-
-/// 文件的任务目录续不了（同一个直链续传时给出了另一个 ETag，多为落到了另一个 CDN 节点）：删掉它从头下这个文件，
-/// 照样下完、校验通过。
-#[test]
-fn an_unresumable_file_work_dir_is_started_over() {
-    let dir = test_dir("unresumable");
-    let folder = dir.join("out");
-    let rt = runtime();
-    let (base, fake) = rt.block_on(start(remotes(None)));
-    let gate = Arc::new(Gate::default());
-    {
-        let mut fake = fake.lock().unwrap();
-        fake.hold_b = gate.clone();
-        fake.b_chunked = true;
-        fake.hold_tail = true;
-        fake.stable_links = true;
-    }
-    let (service, mut events) = service(&dir, &base);
-    log_in(&rt, &service);
-    let task = offload(&rt, &service, folder.clone());
-    let requested = fake.lock().unwrap().b_requested.clone();
-    rt.block_on(requested.notified());
-    service.pause(task.id);
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Paused
-    );
     assert!(
-        folder.join("Show.hsdl").join("1").join("job.json").exists(),
-        "第一个请求之后任务目录里应已有记录"
+        rt.block_on(service.mcp_create_download(
+            "https://example.test/ok.zip".to_owned(),
+            None,
+            None,
+            Some("k".repeat(129)),
+            true,
+        ))
+        .unwrap()
+        .is_err(),
+        "超长 idempotency_key 必须被拒绝"
     );
-    fake.lock().unwrap().b_etag = "-v2";
-    gate.open();
-    service.resume(task.id).unwrap();
-    assert_eq!(
-        rt.block_on(ended(&mut events, task.id, |_| {})),
-        Status::Done
-    );
-    assert_eq!(
-        std::fs::read(folder.join("Show").join("Sub").join("b.bin")).unwrap(),
-        remotes(None)[1].body
-    );
+    for bad_folder in [
+        PathBuf::from("relative/sub"),
+        out.join("../escape"),
+        dir.join("outside"),
+    ] {
+        assert!(
+            rt.block_on(service.mcp_create_download(
+                "https://example.test/ok2.zip".to_owned(),
+                Some(bad_folder.clone()),
+                None,
+                None,
+                true,
+            ))
+            .unwrap()
+            .is_err(),
+            "MCP 必须拒绝非法保存目录：{}",
+            bad_folder.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        let dangling = out.join("dangling-sub");
+        std::os::unix::fs::symlink(dir.join("outside/nonexistent"), &dangling).unwrap();
+        assert!(
+            rt.block_on(service.mcp_create_download(
+                "https://example.test/ok3.zip".to_owned(),
+                Some(PathBuf::from(format!("{}/", dangling.display()))),
+                None,
+                None,
+                true,
+            ))
+            .unwrap()
+            .is_err(),
+            "MCP 必须拒绝带尾斜杠的悬空符号链接目录"
+        );
+    }
+
+    // 4. 验证 MCP 设置项持久化往返
+    service.set_mcp_enabled(true).unwrap();
+    service.set_mcp_allow_query(true).unwrap();
+    service.set_mcp_allow_search(true).unwrap();
+    service.set_mcp_allow_create(true).unwrap();
+    let mcp_port = std::num::NonZeroU16::new(27688).unwrap();
+    service.set_mcp_port(mcp_port).unwrap();
+    let cfg = service.settings().unwrap();
+    assert!(cfg.mcp_enabled);
+    assert!(cfg.mcp_allow_query);
+    assert!(cfg.mcp_allow_search);
+    assert!(cfg.mcp_allow_create);
+    assert_eq!(cfg.mcp_port, mcp_port);
 }

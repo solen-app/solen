@@ -36,6 +36,11 @@ pub enum Setting {
     ControlPort(NonZeroU16),
     Aria2Enabled(bool),
     Aria2Port(NonZeroU16),
+    McpEnabled(bool),
+    McpPort(NonZeroU16),
+    McpAllowQuery(bool),
+    McpAllowSearch(bool),
+    McpAllowCreate(bool),
     MaxConcurrent(u8),
     DownloadLimit(Option<NonZeroU64>),
     Categorize(bool),
@@ -114,6 +119,11 @@ impl Setting {
             Setting::ControlPort(port) => store::set_control_port(tx, *port),
             Setting::Aria2Enabled(enabled) => store::set_aria2_enabled(tx, *enabled),
             Setting::Aria2Port(port) => store::set_aria2_port(tx, *port),
+            Setting::McpEnabled(enabled) => store::set_mcp_enabled(tx, *enabled),
+            Setting::McpPort(port) => store::set_mcp_port(tx, *port),
+            Setting::McpAllowQuery(allow) => store::set_mcp_allow_query(tx, *allow),
+            Setting::McpAllowSearch(allow) => store::set_mcp_allow_search(tx, *allow),
+            Setting::McpAllowCreate(allow) => store::set_mcp_allow_create(tx, *allow),
             Setting::MaxConcurrent(count) => store::set_max_concurrent(tx, *count),
             Setting::DownloadLimit(limit) => store::set_download_limit(tx, *limit),
             Setting::Categorize(enabled) => store::set_categorize(tx, *enabled),
@@ -263,6 +273,11 @@ impl Shared {
                 | Setting::ControlPort(_)
                 | Setting::Aria2Enabled(_)
                 | Setting::Aria2Port(_)
+                | Setting::McpEnabled(_)
+                | Setting::McpPort(_)
+                | Setting::McpAllowQuery(_)
+                | Setting::McpAllowSearch(_)
+                | Setting::McpAllowCreate(_)
                 | Setting::MaxConcurrent(_)
                 | Setting::DownloadLimit(_)
                 | Setting::Categorize(_)
@@ -416,6 +431,43 @@ impl Handle {
     /// 记下本机 aria2 JSON-RPC 2.0 鉴权密钥（至少 8 字节）。
     pub fn set_aria2_token(&self, token: &str) -> Result<(), Error> {
         self.shared.write(|tx| store::set_aria2_token(tx, token))
+    }
+
+    /// 开关本机分权 MCP Server（默认关闭）。
+    pub fn set_mcp_enabled(&self, enabled: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::McpEnabled(enabled)])
+    }
+
+    /// 设置本机分权 MCP Server 监听端口（1024–65535）。
+    pub fn set_mcp_port(&self, port: NonZeroU16) -> Result<(), Error> {
+        self.configure(vec![Setting::McpPort(port)])
+    }
+
+    /// 开关 MCP 分权：查询任务列表、单任务进度与汇总状态（默认关闭）。
+    pub fn set_mcp_allow_query(&self, allow: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::McpAllowQuery(allow)])
+    }
+
+    /// 开关 MCP 分权：调用已启用插件执行搜索、列表、详情与解析（默认关闭）。
+    pub fn set_mcp_allow_search(&self, allow: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::McpAllowSearch(allow)])
+    }
+
+    /// 开关 MCP 分权：创建下载任务（默认关闭）。
+    pub fn set_mcp_allow_create(&self, allow: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::McpAllowCreate(allow)])
+    }
+
+    /// 读取本机 MCP Server 独立高熵 Bearer 令牌；尚未生成时为 None。
+    pub fn mcp_token(&self) -> Result<Option<String>, Error> {
+        let mut store = lock(&self.shared.store);
+        let tx = store.transaction()?;
+        store::mcp_token(&tx)
+    }
+
+    /// 记下本机 MCP Server 独立高熵 Bearer 令牌（至少 8 字节；绝不复用主控制协议令牌）。
+    pub fn set_mcp_token(&self, token: &str) -> Result<(), Error> {
+        self.shared.write(|tx| store::set_mcp_token(tx, token))
     }
 
     /// 记下同时下载任务数上限（1 到 10）：调大时排队的任务随即按顺序启动，调小时已在下载的不受影响。

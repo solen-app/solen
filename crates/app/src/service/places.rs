@@ -1,6 +1,6 @@
 //! 协议第 3 版功能区聚合、位置操作、统一粘贴解析、两阶段游标分批下载与 HTTPS 图片代理服务层。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -512,11 +512,26 @@ impl Handle {
         text: &str,
         preferred_plugin: Option<String>,
     ) -> JoinHandle<Result<PasteResolution, Error>> {
+        self.inspect_paste_excluding(text, preferred_plugin, HashSet::new())
+    }
+
+    /// 统一 URL / 粘贴解析入口，并在启动任何插件 `claim`/`resolve_url` 之前彻底跳过 `excluded_plugins`
+    /// （供本机 MCP 等需要隔离 `adult` 插件的通道使用，防止触发被隔离插件进程）。
+    pub fn inspect_paste_excluding(
+        &self,
+        text: &str,
+        preferred_plugin: Option<String>,
+        excluded_plugins: HashSet<String>,
+    ) -> JoinHandle<Result<PasteResolution, Error>> {
         let shared = self.shared.clone();
         let text = text.to_owned();
         self.runtime().spawn(async move {
             shared
-                .inspect_paste(&text, preferred_plugin.as_deref())
+                .inspect_paste_with_exclusions(
+                    &text,
+                    preferred_plugin.as_deref(),
+                    &excluded_plugins,
+                )
                 .await
         })
     }
@@ -747,8 +762,15 @@ impl Shared {
         if scan.host_drm_plugin.is_some() {
             return (true, false);
         }
+        let empty_excluded = HashSet::new();
         let (host_matched, host_drm) = self
-            .evaluate_paste_candidates(url, &scan.host_matches, scan.host_drm_plugin, cancel)
+            .evaluate_paste_candidates(
+                url,
+                &scan.host_matches,
+                scan.host_drm_plugin,
+                &empty_excluded,
+                cancel,
+            )
             .await;
         if host_drm.is_some() {
             return (true, false);
@@ -761,6 +783,7 @@ impl Shared {
                 url,
                 &scan.any_host_matches,
                 scan.any_host_drm_plugin,
+                &empty_excluded,
                 cancel,
             )
             .await;
@@ -803,8 +826,15 @@ impl Shared {
         if scan.host_drm_plugin.is_some() {
             return false;
         }
+        let empty_excluded = HashSet::new();
         let (host_matched, host_drm) = self
-            .evaluate_paste_candidates(url, &scan.host_matches, scan.host_drm_plugin, cancel)
+            .evaluate_paste_candidates(
+                url,
+                &scan.host_matches,
+                scan.host_drm_plugin,
+                &empty_excluded,
+                cancel,
+            )
             .await;
         if host_drm.is_some() {
             return false;
@@ -823,6 +853,7 @@ impl Shared {
                 url,
                 &scan.any_host_matches,
                 scan.any_host_drm_plugin,
+                &empty_excluded,
                 cancel,
             )
             .await;
@@ -1176,10 +1207,11 @@ impl Shared {
     }
 
     /// 统一 URL 粘贴解析（供 `⌘K` 与下载页共用）：收集全部认领候选插件、执行协议 3 `claims.resolve_url` 并预加载容器首层数据。
-    pub(super) async fn inspect_paste(
+    pub(super) async fn inspect_paste_with_exclusions(
         self: &Arc<Self>,
         raw_text: &str,
         preferred_plugin: Option<&str>,
+        excluded_plugins: &HashSet<String>,
     ) -> Result<PasteResolution, Error> {
         let trimmed = raw_text.trim();
         let url = Url::parse(trimmed)
@@ -1189,14 +1221,30 @@ impl Shared {
                 url: url.to_string(),
             });
         }
+        if let Some(chosen) = preferred_plugin
+            && excluded_plugins.contains(chosen)
+        {
+            return Err(Error::InvalidInput(format!(
+                "插件 {chosen} 已被当前通道隔离"
+            )));
+        }
 
         let claims = self.plugins.claims();
         let scan = claims.inspect_candidates_sync(&url);
         let cancel = CancellationToken::new();
 
         // 分层评估：主机级规则（含 DRM 与 ask: true 异步确认）严格优先于 any_host 规则；任何同层 DRM 拒绝不被其他插件掩盖
+        let host_drm_init = scan
+            .host_drm_plugin
+            .filter(|pid| !excluded_plugins.contains(pid));
         let (host_matched, host_drm) = self
-            .evaluate_paste_candidates(&url, &scan.host_matches, scan.host_drm_plugin, &cancel)
+            .evaluate_paste_candidates(
+                &url,
+                &scan.host_matches,
+                host_drm_init,
+                excluded_plugins,
+                &cancel,
+            )
             .await;
         if let Some(drm_plugin) = host_drm {
             return Ok(PasteResolution::Drm {
@@ -1205,11 +1253,15 @@ impl Shared {
             });
         }
 
+        let any_drm_init = scan
+            .any_host_drm_plugin
+            .filter(|pid| !excluded_plugins.contains(pid));
         let (any_matched, any_drm) = if host_matched.is_empty() {
             self.evaluate_paste_candidates(
                 &url,
                 &scan.any_host_matches,
-                scan.any_host_drm_plugin,
+                any_drm_init,
+                excluded_plugins,
                 &cancel,
             )
             .await
@@ -1364,11 +1416,15 @@ impl Shared {
         url: &Url,
         candidates: &[solen_plugin::ClaimCandidateMatch],
         initial_drm: Option<String>,
+        excluded_plugins: &HashSet<String>,
         cancel: &CancellationToken,
     ) -> (Vec<String>, Option<String>) {
         let mut matched = Vec::new();
         let mut drm = initial_drm;
         for cand in candidates {
+            if excluded_plugins.contains(&cand.plugin_id) {
+                continue;
+            }
             if !cand.needs_ask {
                 matched.push(cand.plugin_id.clone());
                 continue;
@@ -2106,10 +2162,7 @@ impl Shared {
                                 crate::checksum::parse_expected(raw_sum).ok_or_else(|| {
                                     Error::InvalidInput("期望校验值格式不合法".to_owned())
                                 })?;
-                            let prefix = match algo {
-                                crate::ChecksumAlgorithm::Sha256 => "sha256",
-                                crate::ChecksumAlgorithm::Md5 => "md5",
-                            };
+                            let prefix = algo.code();
                             Some(format!("{prefix}:{hex}"))
                         }
                         _ => None,

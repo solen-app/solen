@@ -21,8 +21,6 @@ pub struct PikPak {
 /// 等用户在浏览器里确认的登录。
 #[derive(Clone)]
 pub struct Pending {
-    /// 确认页上显示的码，供用户核对
-    pub user_code: String,
     /// 在系统浏览器里打开的确认页
     pub url: Url,
 }
@@ -70,7 +68,6 @@ impl Tasks {
                 }
             };
             let pending = Pending {
-                user_code: login.user_code.clone(),
                 url: login.url.clone(),
             };
             let shown = this.update(cx, |this, cx| {
@@ -92,31 +89,6 @@ impl Tasks {
             };
             finish(&this, cx, result);
         }));
-        cx.notify();
-    }
-
-    /// 不再等这次登录。
-    pub fn cancel_pikpak_login(&mut self, cx: &mut Context<Self>) {
-        self.pikpak.login = None;
-        self.pikpak._login = None;
-        cx.notify();
-    }
-
-    /// 在浏览器里再打开一次确认页。
-    pub fn reopen_pikpak_login(&self, cx: &mut Context<Self>) {
-        if let Some(Some(pending)) = &self.pikpak.login {
-            cx.open_url(pending.url.as_str());
-        }
-    }
-
-    /// 退出 PikPak：删掉存着的账号。
-    pub fn logout_pikpak(&mut self, cx: &mut Context<Self>) {
-        self.pikpak.error = self
-            .service
-            .logout_pikpak()
-            .err()
-            .map(|error| crate::i18n::error(&error));
-        self.reload_pikpak();
         cx.notify();
     }
 }

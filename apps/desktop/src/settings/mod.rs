@@ -4,7 +4,6 @@
 mod about;
 mod appearance;
 mod browser;
-mod cloud;
 mod control;
 mod files;
 mod flow;
@@ -68,12 +67,11 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 8] = [
+    const ALL: [Section; 7] = [
         Section::Download,
         Section::Queue,
         Section::Torrent,
         Section::Browser,
-        Section::Cloud,
         Section::Appearance,
         Section::Control,
         Section::About,
@@ -454,14 +452,18 @@ impl SettingsView {
         self.queue.follow(settings, window, cx);
         self.browser.follow(settings, window, cx);
         self.flow.follow(settings, window, cx);
-        self.control.enabled = settings.control_enabled;
+        self.control.follow(settings, window, cx);
         cx.notify();
     }
 
-    /// 换到 `section` 这一组。
+    /// 换到 `section` 这一组（历史 `Section::Cloud` 已迁出为通用云离线插件，回退至「下载」分组）。
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
-        self.section = section;
-        if section == Section::Browser {
+        self.section = if section == Section::Cloud {
+            Section::Download
+        } else {
+            section
+        };
+        if self.section == Section::Browser {
             self.tasks
                 .update(cx, |tasks, cx| tasks.refresh_browser_statuses(cx));
         }
@@ -505,7 +507,7 @@ impl Render for SettingsView {
                 ]
             }
             Section::Browser => self.render_browser(cx),
-            Section::Cloud => vec![self.render_pikpak(cx)],
+            Section::Cloud => vec![self.render_folder(cx)],
             Section::Appearance => vec![self.render_language(cx), self.render_theme(cx)],
             Section::Control => self.render_control(cx),
             Section::About => vec![
