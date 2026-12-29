@@ -1,0 +1,931 @@
+//! 影视与磁力同构多源实例、跨源拆开记忆、追更、搜索历史与隔离收藏持久化（SQLite 第 45 版迁移）。
+//!
+//! 所有读写函数均接受调用方已开启的事务，事务边界属于服务层。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{OptionalExtension as _, Transaction, params};
+
+use crate::Error;
+use crate::video::{
+    CIRCUIT_COOLDOWN_MS, CIRCUIT_FAILURE_THRESHOLD, FollowedWork, InstanceContractKind,
+    IsolatedFavorite, NewIsolatedFavorite, NewPluginInstance, PluginInstance, SearchHistoryItem,
+    UpdatePluginInstance, WorkSourceRef,
+};
+
+/// 最多保留的搜索历史条数。
+const MAX_SEARCH_HISTORY_ITEMS: i64 = 100;
+
+/// 第 45 版迁移：新增同构多源实例表、影视拆开记录表、影视追更表、搜索历史表及隔离收藏表。
+pub(crate) fn migrate_v45(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "CREATE TABLE plugin_instance (
+            id TEXT PRIMARY KEY CHECK (id != '' AND length(id) <= 128),
+            plugin_id TEXT NOT NULL REFERENCES plugin (id) ON DELETE CASCADE,
+            contract TEXT NOT NULL CHECK (contract IN ('video', 'torrent')),
+            name TEXT NOT NULL CHECK (name != ''),
+            fields_json TEXT NOT NULL CHECK (json_valid(fields_json) AND json_type(fields_json) = 'object'),
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+            is_adult INTEGER NOT NULL DEFAULT 0 CHECK (is_adult IN (0, 1)),
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            last_latency_ms INTEGER CHECK (last_latency_ms IS NULL OR last_latency_ms >= 0),
+            consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+            circuit_until_ms INTEGER CHECK (circuit_until_ms IS NULL OR circuit_until_ms >= 0),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE INDEX idx_plugin_instance_contract_order
+            ON plugin_instance (contract, sort_order, created_at);
+        CREATE INDEX idx_plugin_instance_plugin
+            ON plugin_instance (plugin_id, contract);
+
+        CREATE TABLE video_merge_split (
+            work_ref_key TEXT PRIMARY KEY CHECK (work_ref_key != ''),
+            created_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE video_follow (
+            merge_key TEXT PRIMARY KEY CHECK (merge_key != ''),
+            title TEXT NOT NULL CHECK (title != ''),
+            year INTEGER,
+            kind TEXT NOT NULL CHECK (kind != ''),
+            poster TEXT,
+            identities_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(identities_json) AND json_type(identities_json) = 'object'),
+            sources_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(sources_json) AND json_type(sources_json) = 'array'),
+            known_episodes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(known_episodes_json) AND json_type(known_episodes_json) = 'array'),
+            new_episodes_count INTEGER NOT NULL DEFAULT 0 CHECK (new_episodes_count >= 0),
+            auto_enqueue INTEGER NOT NULL DEFAULT 0 CHECK (auto_enqueue IN (0, 1)),
+            last_checked_at INTEGER,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE search_history_config (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))
+        ) STRICT;
+
+        INSERT INTO search_history_config (singleton, enabled) VALUES (1, 1);
+
+        CREATE TABLE search_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query TEXT NOT NULL CHECK (query != ''),
+            scope TEXT NOT NULL CHECK (scope != ''),
+            created_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE UNIQUE INDEX idx_search_history_unique
+            ON search_history (query, scope);
+        CREATE INDEX idx_search_history_created
+            ON search_history (created_at DESC, id DESC);
+
+        CREATE TABLE isolated_favorite (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contract TEXT NOT NULL CHECK (contract IN ('video', 'torrent', 'storage', 'generic')),
+            plugin_id TEXT NOT NULL CHECK (plugin_id != ''),
+            instance_id TEXT,
+            account_id TEXT,
+            item_key TEXT NOT NULL CHECK (item_key != ''),
+            title TEXT NOT NULL CHECK (title != ''),
+            subtitle TEXT,
+            payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload_json)),
+            created_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE UNIQUE INDEX idx_isolated_favorite_scope_unique
+            ON isolated_favorite (
+                contract,
+                plugin_id,
+                coalesce(instance_id, ''),
+                coalesce(account_id, ''),
+                item_key
+            );
+        CREATE INDEX idx_isolated_favorite_created
+            ON isolated_favorite (created_at DESC, id DESC);",
+    )?;
+    Ok(())
+}
+
+fn read_instance_row(row: &rusqlite::Row<'_>) -> Result<PluginInstance, Error> {
+    let id: String = row.get(0)?;
+    let contract_raw: String = row.get(2)?;
+    let contract = InstanceContractKind::parse(&contract_raw).ok_or_else(|| {
+        Error::Corrupt(format!("plugin_instance {id} 的 contract：{contract_raw}"))
+    })?;
+    let fields_raw: String = row.get(4)?;
+    let fields: BTreeMap<String, serde_json::Value> = serde_json::from_str(&fields_raw)
+        .map_err(|err| Error::Corrupt(format!("plugin_instance {id} 的 fields_json：{err}")))?;
+    let enabled_i: i64 = row.get(5)?;
+    let adult_i: i64 = row.get(6)?;
+    let failures_i: i64 = row.get(9)?;
+    Ok(PluginInstance {
+        id,
+        plugin_id: row.get(1)?,
+        contract,
+        name: row.get(3)?,
+        fields,
+        enabled: enabled_i != 0,
+        is_adult: adult_i != 0,
+        sort_order: row.get(7)?,
+        last_latency_ms: row.get(8)?,
+        consecutive_failures: u32::try_from(failures_i).unwrap_or(u32::MAX),
+        circuit_until_ms: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+/// 列出所有（或指定契约类型）的同构多源实例，按 `sort_order ASC, created_at ASC` 排序。
+pub(crate) fn list_instances(
+    tx: &Transaction<'_>,
+    contract: Option<InstanceContractKind>,
+) -> Result<Vec<PluginInstance>, Error> {
+    let mut out = Vec::new();
+    match contract {
+        Some(kind) => {
+            let mut stmt = tx.prepare(
+                "SELECT id, plugin_id, contract, name, fields_json, enabled, is_adult,
+                        sort_order, last_latency_ms, consecutive_failures, circuit_until_ms,
+                        created_at, updated_at
+                 FROM plugin_instance
+                 WHERE contract = ?1
+                 ORDER BY sort_order ASC, created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![kind.as_str()], |row| Ok(read_instance_row(row)))?;
+            for r in rows {
+                out.push(r??);
+            }
+        }
+        None => {
+            let mut stmt = tx.prepare(
+                "SELECT id, plugin_id, contract, name, fields_json, enabled, is_adult,
+                        sort_order, last_latency_ms, consecutive_failures, circuit_until_ms,
+                        created_at, updated_at
+                 FROM plugin_instance
+                 ORDER BY contract ASC, sort_order ASC, created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| Ok(read_instance_row(row)))?;
+            for r in rows {
+                out.push(r??);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 按编号查询单条实例。
+pub(crate) fn get_instance(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<Option<PluginInstance>, Error> {
+    tx.query_row(
+        "SELECT id, plugin_id, contract, name, fields_json, enabled, is_adult,
+                sort_order, last_latency_ms, consecutive_failures, circuit_until_ms,
+                created_at, updated_at
+         FROM plugin_instance
+         WHERE id = ?1",
+        params![id],
+        |row| Ok(read_instance_row(row)),
+    )
+    .optional()?
+    .transpose()
+}
+
+/// 新增一条同构插件实例。
+pub(crate) fn insert_instance(
+    tx: &Transaction<'_>,
+    id: &str,
+    input: &NewPluginInstance,
+    now: i64,
+) -> Result<PluginInstance, Error> {
+    if id.trim().is_empty() || id.len() > 128 {
+        return Err(Error::InvalidInput("实例编号不合法".to_owned()));
+    }
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(Error::InvalidInput(
+            "实例名称不能为空或包含控制字符".to_owned(),
+        ));
+    }
+    let fields_json = serde_json::to_string(&input.fields)
+        .map_err(|err| Error::InvalidInput(format!("实例字段序列化失败：{err}")))?;
+    let next_order: i64 = tx.query_row(
+        "SELECT coalesce(max(sort_order) + 1, 0) FROM plugin_instance WHERE contract = ?1",
+        params![input.contract.as_str()],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO plugin_instance (
+            id, plugin_id, contract, name, fields_json, enabled, is_adult,
+            sort_order, last_latency_ms, consecutive_failures, circuit_until_ms,
+            created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 0, NULL, ?9, ?9)",
+        params![
+            id,
+            input.plugin_id,
+            input.contract.as_str(),
+            name,
+            fields_json,
+            i64::from(input.enabled),
+            i64::from(input.is_adult),
+            next_order,
+            now,
+        ],
+    )?;
+    get_instance(tx, id)?
+        .ok_or_else(|| Error::Corrupt(format!("刚写入的 plugin_instance {id} 未能读回")))
+}
+
+/// 更新一条同构插件实例的名称、字段、启停或成人标记。
+pub(crate) fn update_instance(
+    tx: &Transaction<'_>,
+    input: &UpdatePluginInstance,
+    now: i64,
+) -> Result<PluginInstance, Error> {
+    let Some(mut cur) = get_instance(tx, &input.id)? else {
+        return Err(Error::InvalidInput(format!("实例 {} 不存在", input.id)));
+    };
+    if let Some(name) = &input.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(
+                "实例名称不能为空或包含控制字符".to_owned(),
+            ));
+        }
+        cur.name = trimmed.to_owned();
+    }
+    if let Some(fields) = &input.fields {
+        cur.fields = fields.clone();
+    }
+    if let Some(enabled) = input.enabled {
+        cur.enabled = enabled;
+    }
+    if let Some(is_adult) = input.is_adult {
+        cur.is_adult = is_adult;
+    }
+    let fields_json = serde_json::to_string(&cur.fields)
+        .map_err(|err| Error::InvalidInput(format!("实例字段序列化失败：{err}")))?;
+    tx.execute(
+        "UPDATE plugin_instance
+         SET name = ?2, fields_json = ?3, enabled = ?4, is_adult = ?5, updated_at = ?6
+         WHERE id = ?1",
+        params![
+            cur.id,
+            cur.name,
+            fields_json,
+            i64::from(cur.enabled),
+            i64::from(cur.is_adult),
+            now,
+        ],
+    )?;
+    get_instance(tx, &cur.id)?
+        .ok_or_else(|| Error::Corrupt(format!("更新后的 plugin_instance {} 未能读回", cur.id)))
+}
+
+/// 删除指定实例。
+pub(crate) fn delete_instance(tx: &Transaction<'_>, id: &str) -> Result<bool, Error> {
+    let changed = tx.execute("DELETE FROM plugin_instance WHERE id = ?1", params![id])?;
+    Ok(changed > 0)
+}
+
+/// 记录某次实例调用成功：刷新延迟并重置连续失败与熔断状态。
+pub(crate) fn record_instance_success(
+    tx: &Transaction<'_>,
+    id: &str,
+    latency_ms: u64,
+    now: i64,
+) -> Result<(), Error> {
+    let latency_i64 = i64::try_from(latency_ms).unwrap_or(i64::MAX);
+    tx.execute(
+        "UPDATE plugin_instance
+         SET last_latency_ms = ?2, consecutive_failures = 0, circuit_until_ms = NULL, updated_at = ?3
+         WHERE id = ?1",
+        params![id, latency_i64, now],
+    )?;
+    Ok(())
+}
+
+/// 记录某次实例调用超时或报错：累加连续失败计数，达到阈值时自动进入熔断冷却。
+pub(crate) fn record_instance_failure(
+    tx: &Transaction<'_>,
+    id: &str,
+    now_ms: i64,
+    now_secs: i64,
+) -> Result<Option<i64>, Error> {
+    let Some(cur) = get_instance(tx, id)? else {
+        return Ok(None);
+    };
+    let next_failures = cur.consecutive_failures.saturating_add(1);
+    let circuit_until = if next_failures >= CIRCUIT_FAILURE_THRESHOLD {
+        Some(now_ms.saturating_add(CIRCUIT_COOLDOWN_MS))
+    } else {
+        cur.circuit_until_ms
+    };
+    tx.execute(
+        "UPDATE plugin_instance
+         SET consecutive_failures = ?2, circuit_until_ms = ?3, updated_at = ?4
+         WHERE id = ?1",
+        params![id, i64::from(next_failures), circuit_until, now_secs],
+    )?;
+    Ok(circuit_until)
+}
+
+/// 手动重置某实例的熔断冷却与失败计数。
+pub(crate) fn reset_instance_circuit(
+    tx: &Transaction<'_>,
+    id: &str,
+    now: i64,
+) -> Result<bool, Error> {
+    let changed = tx.execute(
+        "UPDATE plugin_instance
+         SET consecutive_failures = 0, circuit_until_ms = NULL, updated_at = ?2
+         WHERE id = ?1",
+        params![id, now],
+    )?;
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 影视跨源手动拆开记录
+// ---------------------------------------------------------------------------
+
+pub(crate) fn list_merge_splits(tx: &Transaction<'_>) -> Result<BTreeSet<String>, Error> {
+    let mut stmt = tx.prepare("SELECT work_ref_key FROM video_merge_split")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut out = BTreeSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn add_merge_split(
+    tx: &Transaction<'_>,
+    work_ref_key: &str,
+    now: i64,
+) -> Result<(), Error> {
+    if work_ref_key.trim().is_empty() {
+        return Err(Error::InvalidInput("拆分作品键不能为空".to_owned()));
+    }
+    tx.execute(
+        "INSERT INTO video_merge_split (work_ref_key, created_at)
+         VALUES (?1, ?2)
+         ON CONFLICT (work_ref_key) DO NOTHING",
+        params![work_ref_key, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn remove_merge_split(tx: &Transaction<'_>, work_ref_key: &str) -> Result<bool, Error> {
+    let changed = tx.execute(
+        "DELETE FROM video_merge_split WHERE work_ref_key = ?1",
+        params![work_ref_key],
+    )?;
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 影视追更持久化
+// ---------------------------------------------------------------------------
+
+fn read_followed_row(row: &rusqlite::Row<'_>) -> Result<FollowedWork, Error> {
+    let merge_key: String = row.get(0)?;
+    let year_i: Option<i64> = row.get(2)?;
+    let ids_raw: String = row.get(5)?;
+    let sources_raw: String = row.get(6)?;
+    let eps_raw: String = row.get(7)?;
+    let new_cnt_i: i64 = row.get(8)?;
+    let auto_i: i64 = row.get(9)?;
+    let identities = serde_json::from_str(&ids_raw)
+        .map_err(|err| Error::Corrupt(format!("video_follow {merge_key} identities：{err}")))?;
+    let sources: Vec<WorkSourceRef> = serde_json::from_str(&sources_raw)
+        .map_err(|err| Error::Corrupt(format!("video_follow {merge_key} sources：{err}")))?;
+    let known_episodes: Vec<String> = serde_json::from_str(&eps_raw)
+        .map_err(|err| Error::Corrupt(format!("video_follow {merge_key} episodes：{err}")))?;
+    Ok(FollowedWork {
+        merge_key,
+        title: row.get(1)?,
+        year: year_i.and_then(|y| u32::try_from(y).ok()),
+        kind: row.get(3)?,
+        poster: row.get(4)?,
+        identities,
+        sources,
+        known_episodes,
+        new_episodes_count: u32::try_from(new_cnt_i).unwrap_or(0),
+        auto_enqueue: auto_i != 0,
+        last_checked_at: row.get(10)?,
+        created_at: row.get(11)?,
+    })
+}
+
+pub(crate) fn list_followed_works(tx: &Transaction<'_>) -> Result<Vec<FollowedWork>, Error> {
+    let mut stmt = tx.prepare(
+        "SELECT merge_key, title, year, kind, poster, identities_json, sources_json,
+                known_episodes_json, new_episodes_count, auto_enqueue, last_checked_at, created_at
+         FROM video_follow
+         ORDER BY new_episodes_count DESC, created_at DESC",
+    )?;
+    let rows = stmt.query_map([], |row| Ok(read_followed_row(row)))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r??);
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_followed_keys(tx: &Transaction<'_>) -> Result<BTreeSet<String>, Error> {
+    let mut stmt = tx.prepare("SELECT merge_key FROM video_follow")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut out = BTreeSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_followed_work(tx: &Transaction<'_>, work: &FollowedWork) -> Result<(), Error> {
+    let ids_json = serde_json::to_string(&work.identities)
+        .map_err(|err| Error::InvalidInput(format!("追更标识序列化失败：{err}")))?;
+    let sources_json = serde_json::to_string(&work.sources)
+        .map_err(|err| Error::InvalidInput(format!("追更来源序列化失败：{err}")))?;
+    let eps_json = serde_json::to_string(&work.known_episodes)
+        .map_err(|err| Error::InvalidInput(format!("追更分集序列化失败：{err}")))?;
+    tx.execute(
+        "INSERT INTO video_follow (
+            merge_key, title, year, kind, poster, identities_json, sources_json,
+            known_episodes_json, new_episodes_count, auto_enqueue, last_checked_at, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT (merge_key) DO UPDATE SET
+            title = excluded.title,
+            year = excluded.year,
+            kind = excluded.kind,
+            poster = excluded.poster,
+            identities_json = excluded.identities_json,
+            sources_json = excluded.sources_json,
+            known_episodes_json = excluded.known_episodes_json,
+            new_episodes_count = excluded.new_episodes_count,
+            auto_enqueue = excluded.auto_enqueue,
+            last_checked_at = excluded.last_checked_at",
+        params![
+            work.merge_key,
+            work.title,
+            work.year.map(i64::from),
+            work.kind,
+            work.poster,
+            ids_json,
+            sources_json,
+            eps_json,
+            i64::from(work.new_episodes_count),
+            i64::from(work.auto_enqueue),
+            work.last_checked_at,
+            work.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_followed_work(tx: &Transaction<'_>, merge_key: &str) -> Result<bool, Error> {
+    let changed = tx.execute(
+        "DELETE FROM video_follow WHERE merge_key = ?1",
+        params![merge_key],
+    )?;
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 搜索历史（可开关、单条删除、一键清空）
+// ---------------------------------------------------------------------------
+
+pub(crate) fn search_history_enabled(tx: &Transaction<'_>) -> Result<bool, Error> {
+    let val: Option<i64> = tx
+        .query_row(
+            "SELECT enabled FROM search_history_config WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(val.unwrap_or(1) != 0)
+}
+
+pub(crate) fn set_search_history_enabled(tx: &Transaction<'_>, enabled: bool) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO search_history_config (singleton, enabled) VALUES (1, ?1)
+         ON CONFLICT (singleton) DO UPDATE SET enabled = excluded.enabled",
+        params![i64::from(enabled)],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_search_history(
+    tx: &Transaction<'_>,
+    limit: usize,
+) -> Result<Vec<SearchHistoryItem>, Error> {
+    let lim = i64::try_from(limit.clamp(1, 100)).unwrap_or(20);
+    let mut stmt = tx.prepare(
+        "SELECT id, query, scope, created_at
+         FROM search_history
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![lim], |row| {
+        Ok(SearchHistoryItem {
+            id: row.get(0)?,
+            query: row.get(1)?,
+            scope: row.get(2)?,
+            created_at: row.get(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn record_search_history(
+    tx: &Transaction<'_>,
+    query: &str,
+    scope: &str,
+    now: i64,
+) -> Result<Option<SearchHistoryItem>, Error> {
+    if !search_history_enabled(tx)? {
+        return Ok(None);
+    }
+    let q = query.trim();
+    let sc = scope.trim();
+    if q.is_empty() || sc.is_empty() || q.len() > 256 || q.chars().any(char::is_control) {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO search_history (query, scope, created_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT (query, scope) DO UPDATE SET created_at = excluded.created_at",
+        params![q, sc, now],
+    )?;
+    // 裁剪超出上限的旧记录
+    tx.execute(
+        "DELETE FROM search_history
+         WHERE id NOT IN (
+             SELECT id FROM search_history ORDER BY created_at DESC, id DESC LIMIT ?1
+         )",
+        params![MAX_SEARCH_HISTORY_ITEMS],
+    )?;
+    let item = tx.query_row(
+        "SELECT id, query, scope, created_at FROM search_history WHERE query = ?1 AND scope = ?2",
+        params![q, sc],
+        |row| {
+            Ok(SearchHistoryItem {
+                id: row.get(0)?,
+                query: row.get(1)?,
+                scope: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        },
+    )?;
+    Ok(Some(item))
+}
+
+pub(crate) fn delete_search_history_item(tx: &Transaction<'_>, id: i64) -> Result<bool, Error> {
+    let changed = tx.execute("DELETE FROM search_history WHERE id = ?1", params![id])?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn clear_search_history(tx: &Transaction<'_>) -> Result<usize, Error> {
+    let deleted = tx.execute("DELETE FROM search_history", [])?;
+    Ok(deleted)
+}
+
+// ---------------------------------------------------------------------------
+// 按来源 / 实例 / 账号严格隔离的收藏（绝不触发下载）
+// ---------------------------------------------------------------------------
+
+pub(crate) fn list_isolated_favorites(
+    tx: &Transaction<'_>,
+    contract: Option<&str>,
+    plugin_id: Option<&str>,
+    instance_id: Option<&str>,
+    account_id: Option<&str>,
+) -> Result<Vec<IsolatedFavorite>, Error> {
+    let mut stmt = tx.prepare(
+        "SELECT id, contract, plugin_id, instance_id, account_id, item_key,
+                title, subtitle, payload_json, created_at
+         FROM isolated_favorite
+         WHERE (?1 IS NULL OR contract = ?1)
+           AND (?2 IS NULL OR plugin_id = ?2)
+           AND (?3 IS NULL OR instance_id = ?3)
+           AND (?4 IS NULL OR account_id = ?4)
+         ORDER BY created_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map(
+        params![contract, plugin_id, instance_id, account_id],
+        |row| {
+            Ok(IsolatedFavorite {
+                id: row.get(0)?,
+                contract: row.get(1)?,
+                plugin_id: row.get(2)?,
+                instance_id: row.get(3)?,
+                account_id: row.get(4)?,
+                item_key: row.get(5)?,
+                title: row.get(6)?,
+                subtitle: row.get(7)?,
+                payload_json: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        },
+    )?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// 切换隔离收藏状态：已存在同作用域收藏则删除并返回 `Ok(None)`，否则写入并返回 `Ok(Some(favorite))`。
+pub(crate) fn toggle_isolated_favorite(
+    tx: &Transaction<'_>,
+    input: &NewIsolatedFavorite,
+    now: i64,
+) -> Result<Option<IsolatedFavorite>, Error> {
+    if !matches!(
+        input.contract.as_str(),
+        "video" | "torrent" | "storage" | "generic"
+    ) {
+        return Err(Error::InvalidInput(format!(
+            "不支持的收藏契约类型：{}",
+            input.contract
+        )));
+    }
+    if input.plugin_id.trim().is_empty()
+        || input.item_key.trim().is_empty()
+        || input.title.trim().is_empty()
+    {
+        return Err(Error::InvalidInput(
+            "收藏的插件编号、条目标识与标题均不能为空".to_owned(),
+        ));
+    }
+    let existing_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM isolated_favorite
+             WHERE contract = ?1
+               AND plugin_id = ?2
+               AND coalesce(instance_id, '') = coalesce(?3, '')
+               AND coalesce(account_id, '') = coalesce(?4, '')
+               AND item_key = ?5",
+            params![
+                input.contract,
+                input.plugin_id,
+                input.instance_id,
+                input.account_id,
+                input.item_key,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing_id {
+        tx.execute("DELETE FROM isolated_favorite WHERE id = ?1", params![id])?;
+        return Ok(None);
+    }
+    let payload = if input.payload_json.trim().is_empty() {
+        "{}"
+    } else {
+        input.payload_json.trim()
+    };
+    tx.execute(
+        "INSERT INTO isolated_favorite (
+            contract, plugin_id, instance_id, account_id, item_key,
+            title, subtitle, payload_json, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            input.contract,
+            input.plugin_id,
+            input.instance_id,
+            input.account_id,
+            input.item_key,
+            input.title.trim(),
+            input
+                .subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            payload,
+            now,
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    let row = tx.query_row(
+        "SELECT id, contract, plugin_id, instance_id, account_id, item_key,
+                title, subtitle, payload_json, created_at
+         FROM isolated_favorite
+         WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(IsolatedFavorite {
+                id: r.get(0)?,
+                contract: r.get(1)?,
+                plugin_id: r.get(2)?,
+                instance_id: r.get(3)?,
+                account_id: r.get(4)?,
+                item_key: r.get(5)?,
+                title: r.get(6)?,
+                subtitle: r.get(7)?,
+                payload_json: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        },
+    )?;
+    Ok(Some(row))
+}
+
+pub(crate) fn delete_isolated_favorite(tx: &Transaction<'_>, id: i64) -> Result<bool, Error> {
+    let changed = tx.execute("DELETE FROM isolated_favorite WHERE id = ?1", params![id])?;
+    Ok(changed > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use solen_plugin::VideoIdentities;
+
+    fn temp_store() -> (Store, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("tasks.sqlite")).unwrap();
+        (store, dir)
+    }
+
+    fn seed_plugin(tx: &Transaction<'_>, id: &str) {
+        tx.execute(
+            "INSERT INTO plugin (id, state, source, path, version, slot, enabled, installed_at)
+             VALUES (?1, 'installed', 'local', '/tmp/vod', '1.0.0', 's1', 1, 100)",
+            params![id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn instance_crud_circuit_breaker_and_cascade_work() {
+        let (mut store, _dir) = temp_store();
+        let tx = store.transaction().unwrap();
+        seed_plugin(&tx, "vod-plug");
+
+        let inst = insert_instance(
+            &tx,
+            "inst-1",
+            &NewPluginInstance {
+                plugin_id: "vod-plug".to_owned(),
+                contract: InstanceContractKind::Video,
+                name: "家庭媒体库".to_owned(),
+                fields: BTreeMap::from([(
+                    "api".to_owned(),
+                    serde_json::json!("https://a.example"),
+                )]),
+                enabled: true,
+                is_adult: false,
+            },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(inst.name, "家庭媒体库");
+        assert!(inst.enabled);
+
+        // 连续失败两次触发熔断冷却
+        assert!(
+            record_instance_failure(&tx, "inst-1", 10_000, 10)
+                .unwrap()
+                .is_none()
+        );
+        let until = record_instance_failure(&tx, "inst-1", 11_000, 11).unwrap();
+        assert!(until.is_some());
+        let reloaded = get_instance(&tx, "inst-1").unwrap().unwrap();
+        assert!(reloaded.is_circuit_open(12_000));
+
+        // 成功后清零失败与熔断
+        record_instance_success(&tx, "inst-1", 42, 12).unwrap();
+        let ok_inst = get_instance(&tx, "inst-1").unwrap().unwrap();
+        assert_eq!(ok_inst.last_latency_ms, Some(42));
+        assert_eq!(ok_inst.consecutive_failures, 0);
+        assert!(ok_inst.circuit_until_ms.is_none());
+
+        // 更新并删除
+        let updated = update_instance(
+            &tx,
+            &UpdatePluginInstance {
+                id: "inst-1".to_owned(),
+                name: Some("专线节点".to_owned()),
+                fields: None,
+                enabled: Some(false),
+                is_adult: Some(true),
+            },
+            20,
+        )
+        .unwrap();
+        assert_eq!(updated.name, "专线节点");
+        assert!(!updated.enabled);
+        assert!(updated.is_adult);
+        assert!(delete_instance(&tx, "inst-1").unwrap());
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn follow_search_history_and_isolated_favorites_persist_cleanly() {
+        let (mut store, _dir) = temp_store();
+        let tx = store.transaction().unwrap();
+
+        // 追更
+        let fw = FollowedWork {
+            merge_key: "tmdb:284910".to_owned(),
+            title: "星际信标".to_owned(),
+            year: Some(2026),
+            kind: "series".to_owned(),
+            poster: None,
+            identities: VideoIdentities {
+                tmdb: Some("284910".to_owned()),
+                douban: None,
+                imdb: Some("tt3109482".to_owned()),
+            },
+            sources: Vec::new(),
+            known_episodes: vec!["E01".to_owned()],
+            new_episodes_count: 1,
+            auto_enqueue: false,
+            last_checked_at: Some(500),
+            created_at: 400,
+        };
+        upsert_followed_work(&tx, &fw).unwrap();
+        assert_eq!(list_followed_works(&tx).unwrap().len(), 1);
+        assert!(delete_followed_work(&tx, "tmdb:284910").unwrap());
+
+        // 搜索历史开关与清空
+        assert!(search_history_enabled(&tx).unwrap());
+        let h1 = record_search_history(&tx, "Sintel 4K", "all", 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(h1.query, "Sintel 4K");
+        set_search_history_enabled(&tx, false).unwrap();
+        assert!(
+            record_search_history(&tx, "关闭时不写入", "all", 101)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(list_search_history(&tx, 10).unwrap().len(), 1);
+        assert_eq!(clear_search_history(&tx).unwrap(), 1);
+
+        // 隔离收藏：同 item_key 不同 instance_id 互相独立
+        let f1 = toggle_isolated_favorite(
+            &tx,
+            &NewIsolatedFavorite {
+                contract: "video".to_owned(),
+                plugin_id: "vod".to_owned(),
+                instance_id: Some("i1".to_owned()),
+                account_id: None,
+                item_key: "w1".to_owned(),
+                title: "星际信标".to_owned(),
+                subtitle: None,
+                payload_json: "{}".to_owned(),
+            },
+            200,
+        )
+        .unwrap();
+        let f2 = toggle_isolated_favorite(
+            &tx,
+            &NewIsolatedFavorite {
+                contract: "video".to_owned(),
+                plugin_id: "vod".to_owned(),
+                instance_id: Some("i2".to_owned()),
+                account_id: None,
+                item_key: "w1".to_owned(),
+                title: "星际信标".to_owned(),
+                subtitle: None,
+                payload_json: "{}".to_owned(),
+            },
+            201,
+        )
+        .unwrap();
+        assert!(f1.is_some() && f2.is_some());
+        assert_eq!(
+            list_isolated_favorites(&tx, Some("video"), Some("vod"), Some("i1"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        // 再次 toggle 同作用域即取消收藏
+        assert!(
+            toggle_isolated_favorite(
+                &tx,
+                &NewIsolatedFavorite {
+                    contract: "video".to_owned(),
+                    plugin_id: "vod".to_owned(),
+                    instance_id: Some("i1".to_owned()),
+                    account_id: None,
+                    item_key: "w1".to_owned(),
+                    title: "星际信标".to_owned(),
+                    subtitle: None,
+                    payload_json: "{}".to_owned(),
+                },
+                202,
+            )
+            .unwrap()
+            .is_none()
+        );
+        tx.commit().unwrap();
+    }
+}

@@ -1192,6 +1192,10 @@ pub enum DiskAccessGuideOp {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowNavigate {
     pub section: Option<String>,
+    pub video_instances_modal: Option<bool>,
+    pub video_instances_tab: Option<String>,
+    pub video_work_tab: Option<String>,
+    pub locale: Option<String>,
     pub plugin_id: Option<String>,
     pub account_id: Option<String>,
     pub cmdk_open: Option<bool>,

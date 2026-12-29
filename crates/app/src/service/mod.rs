@@ -44,6 +44,7 @@ mod speed;
 mod subtitles;
 mod toolbox;
 mod transcode;
+mod video;
 mod web_task;
 /// 符号链接只在类 Unix 系统上建
 #[cfg(all(test, unix))]
@@ -525,6 +526,8 @@ pub enum Event {
     PostprocessChanged(Box<crate::PipelineJob>),
     /// 流水线预设列表或自动触发规则发生变化
     PostprocessPresetsChanged,
+    /// 同构多源实例、影视追更、拆开记忆、搜索历史或隔离收藏发生变化
+    VideoStateChanged,
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。

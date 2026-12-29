@@ -68,14 +68,15 @@ use crate::tasks::{Pasted, Row, Submitted, Tasks, TasksEvent};
 use crate::theme;
 use crate::toolbox::{ToolboxEvent, ToolboxView};
 use crate::updates::Updates;
+use crate::video::{VideoEvent, VideoState};
 use crate::widgets;
 
 /// 列表一栏离窗口左边多远、与右边的间距、离顶栏多远。
-const COLUMN_LEFT: f32 = 20.;
+const COLUMN_LEFT: f32 = 16.;
 const COLUMN_TOP: f32 = 8.;
-/// 列表一栏的宽：窗口宽的 41%，限在这两者之间。
-const COLUMN_MIN: f32 = 420.;
-const COLUMN_MAX: f32 = 592.;
+/// 列表一栏的宽（方向 A 拍板收敛）：窗口宽的 31%，限在 396–448 之间。
+const COLUMN_MIN: f32 = 396.;
+const COLUMN_MAX: f32 = 448.;
 
 /// 窗口的最小宽与最小高。
 pub const MIN_WIDTH: f32 = 560.;
@@ -88,9 +89,9 @@ pub fn single_column(window: &Window) -> bool {
     f32::from(window.viewport_size().width) < TWO_COLUMNS
 }
 
-/// 双栏、窗口宽 `width` 时列表一栏的宽：41%，限在 [`COLUMN_MIN`] 到 [`COLUMN_MAX`]；右边放不下舞台时先收这一栏。
+/// 双栏、窗口宽 `width` 时列表一栏的宽：31%，限在 [`COLUMN_MIN`] 到 [`COLUMN_MAX`]；右边放不下舞台时先收这一栏。
 fn column_width(width: f32) -> f32 {
-    (width * 0.41)
+    (width * 0.31)
         .clamp(COLUMN_MIN, COLUMN_MAX)
         .min(width - COLUMN_LEFT - skeleton::STAGE_ROOM)
         .max(COLUMN_MIN)
@@ -216,7 +217,9 @@ pub struct Shell {
     search_input: Entity<InputState>,
     /// 「位置」原生功能区与 `⌘K` 统一浮层状态
     places: Entity<PlacesState>,
-    /// 当前顶层功能区分段（`下载 · 影视? · 浏览` 主导航常驻）
+    /// 「影视」原生功能区与影视/磁力同构多源实例管理器状态
+    video: Entity<VideoState>,
+    /// 当前顶层功能区分段（`下载 · 影视 · 浏览` 左栏顶冠常驻）
     section: WorkspaceSection,
     /// 各浮动下拉菜单触发器的窗口坐标测量存储
     anchors: widgets::AnchorStore,
@@ -408,6 +411,36 @@ impl Shell {
         let home_dir = dirs::home_dir();
         let places = cx.new(|cx| PlacesState::new(tasks.clone(), home_dir.clone(), window, cx));
         let places_observed = cx.observe(&places, |_, _, cx| cx.notify());
+        let video = cx.new(|cx| VideoState::new(tasks.clone(), window, cx));
+        let video_observed = cx.observe(&video, |_, _, cx| cx.notify());
+        let video_sub = cx.subscribe_in(
+            &video,
+            window,
+            |this: &mut Self, _, event: &VideoEvent, window, cx| match event {
+                VideoEvent::OpenPlugins => {
+                    this.open_plugins(None, window, cx);
+                }
+                VideoEvent::Tell(msg) => {
+                    this.tell(msg.clone(), cx);
+                }
+                VideoEvent::RevealTask(task_id) => {
+                    this.switch_workspace_section(WorkspaceSection::Download, window, cx);
+                    this.reveal_task(*task_id, By::Paste, window, cx);
+                }
+                VideoEvent::StartStreamTask { task_id, title } => {
+                    this.switch_workspace_section(WorkspaceSection::Download, window, cx);
+                    this.reveal_task(*task_id, By::Paste, window, cx);
+                    this.tell(
+                        tr_format!(
+                            "已为「{title}」开启顺序下载，可在任务舞台启动内置播放器边下边播",
+                            "已為「{title}」開啟順序下載，可在任務舞台啟動內建播放器邊下邊播",
+                            "Sequential download started for \"{title}\"; launch built-in player from stage"
+                        ),
+                        cx,
+                    );
+                }
+            },
+        );
         let places_sub = cx.subscribe_in(
             &places,
             window,
@@ -447,6 +480,25 @@ impl Shell {
                     {
                         this.reveal_task(*task_id, By::Paste, window, cx);
                     }
+                }
+                PlacesEvent::OpenVideoWork(work) => {
+                    let w = (**work).clone();
+                    this.switch_workspace_section(WorkspaceSection::Video, window, cx);
+                    this.video.update(cx, |v, cx| {
+                        v.open_work(w, crate::video::WorkDetailTab::Online, cx);
+                    });
+                }
+                PlacesEvent::StartStreamTask { task_id, title } => {
+                    this.switch_workspace_section(WorkspaceSection::Download, window, cx);
+                    this.reveal_task(*task_id, By::Paste, window, cx);
+                    this.tell(
+                        tr_format!(
+                            "已为「{title}」开启顺序下载，可在任务舞台启动内置播放器边下边播",
+                            "已為「{title}」開啟順序下載，可在任務舞台啟動內建播放器邊下邊播",
+                            "Sequential download started for \"{title}\"; launch built-in player from stage"
+                        ),
+                        cx,
+                    );
                 }
                 PlacesEvent::Tell(msg) => {
                     this.tell(msg.clone(), cx);
@@ -540,7 +592,8 @@ impl Shell {
                 | TasksEvent::TranscodeChanged
                 | TasksEvent::TranscodeConfigChanged
                 | TasksEvent::PostprocessChanged
-                | TasksEvent::LiveReservationChanged => {
+                | TasksEvent::LiveReservationChanged
+                | TasksEvent::VideoStateChanged => {
                     cx.notify();
                 }
                 TasksEvent::HandedOver(_)
@@ -583,6 +636,7 @@ impl Shell {
             paste,
             search_input,
             places,
+            video,
             section: WorkspaceSection::Download,
             anchors,
             popover: None,
@@ -650,6 +704,8 @@ impl Shell {
                     searched,
                     places_observed,
                     places_sub,
+                    video_observed,
+                    video_sub,
                     picked,
                     changed,
                     reconfigured,
@@ -1240,6 +1296,7 @@ impl Shell {
 
     fn busy_editing(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         (window.is_window_active() && self.paste.read(cx).typing(window, cx))
+            || self.video.read(cx).any_input_focused(window, cx)
             || !matches!(
                 self.clipboard_suppression(window, cx),
                 crate::clipboard::ClipboardSuppression::None
@@ -2588,6 +2645,7 @@ impl Shell {
         self.media_process_menu = None;
         self.section = target;
         let browse_now = target == WorkspaceSection::Places;
+        let video_now = target == WorkspaceSection::Video;
         let keep_plugin = (!browse_now)
             .then(|| self.stage_waiting_account_plugin(cx))
             .flatten();
@@ -2597,6 +2655,9 @@ impl Shell {
                 places.ensure_initial_place_loaded(window, cx);
             }
         });
+        if video_now {
+            self.video.update(cx, |video, cx| video.ensure_loaded(cx));
+        }
         cx.notify();
     }
 
@@ -2657,9 +2718,19 @@ impl Shell {
         if let Some((w, h)) = action.resize {
             window.resize(gpui_kit::size(px(w), px(h)));
         }
+        if let Some(locale_raw) = action.locale.as_deref() {
+            let lang = match locale_raw {
+                "zh-Hans" | "zh-CN" => solen_app::Language::Hans,
+                "zh-Hant" | "zh-TW" => solen_app::Language::Hant,
+                "en" => solen_app::Language::English,
+                other => return Err(format!("未知的 locale: {other}")),
+            };
+            crate::i18n::set(lang, cx);
+        }
         if let Some(sec_raw) = action.section.as_deref() {
             let target = match sec_raw {
                 "download" => WorkspaceSection::Download,
+                "video" => WorkspaceSection::Video,
                 "browse" | "places" => WorkspaceSection::Places,
                 other => return Err(format!("未知的 section: {other}")),
             };
@@ -2676,6 +2747,17 @@ impl Shell {
                     });
                 }
             }
+        }
+        if action.video_instances_modal.is_some()
+            || action.video_instances_tab.is_some()
+            || action.video_work_tab.is_some()
+        {
+            let m = action.video_instances_modal;
+            let it = action.video_instances_tab.clone();
+            let wt = action.video_work_tab.clone();
+            self.video.update(cx, |video, cx| {
+                video.apply_control_video_state(m, it.as_deref(), wt.as_deref(), cx);
+            });
         }
         if let Some(plugins_open) = action.plugins_open {
             if plugins_open {
@@ -3011,14 +3093,6 @@ impl Render for Shell {
         self.sync_output(window, cx);
         self.sync_batch_stage(window, cx);
         self.sync_stage_plugin_login(window, cx);
-        let caps = self.places.read(cx).capabilities();
-        if self.section == WorkspaceSection::Video && !caps.has_video {
-            self.section = WorkspaceSection::Download;
-            let keep_plugin = self.stage_waiting_account_plugin(cx);
-            self.places.update(cx, |places, cx| {
-                places.set_browse_visible(false, keep_plugin.as_deref(), window, cx);
-            });
-        }
         let in_download_section = self.section == WorkspaceSection::Download;
         let done_names: BTreeSet<String> = self
             .tasks
@@ -3038,12 +3112,12 @@ impl Render for Shell {
         } else {
             column_width(width)
         };
-        let standby = in_download_section && self.standby(cx);
+        let standby = in_download_section && single && self.standby(cx);
         let multi = in_download_section
             && !standby
             && self.overlay.is_none()
             && self.list.read(cx).is_multi();
-        // 单栏多选时不进舞台（底部悬浮操作栏）；双栏多选时展示多选舞台
+        // 单栏多选时不进舞台（底部悬浮操作栏）；双栏下右侧舞台始终与左栏顶冠并列直通顶栏
         let staged = in_download_section
             && !standby
             && self.overlay.is_none()
@@ -3147,14 +3221,178 @@ impl Render for Shell {
                 .flex()
                 .child(content)
                 .into_any_element()
-        } else if !in_download_section {
-            self.places
-                .update(cx, |places, cx| {
-                    places.render_places_workspace(width, single, &done_names, cx)
-                })
-                .into_any_element()
+        } else if self.section == WorkspaceSection::Video {
+            let side_inner = self
+                .video
+                .update(cx, |video, cx| video.render_sidebar_inner(cx));
+            let video_entity = self.video.clone();
+            let stage_view = self.places.update(cx, |places, cx| {
+                video_entity.update(cx, |video, cx| video.render_stage(places, cx))
+            });
+            if single {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(COLUMN_LEFT))
+                            .pt(px(COLUMN_TOP))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(self.render_sidebar_crown(cx))
+                            .child(self.render_sidebar_cmdk_trigger(cx)),
+                    )
+                    .child(stage_view)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(column))
+                            .ml(px(COLUMN_LEFT))
+                            .mt(px(COLUMN_TOP))
+                            .mb(px(crate::ui::PAD))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(self.render_sidebar_crown(cx))
+                            .child(self.render_sidebar_cmdk_trigger(cx))
+                            .child(side_inner),
+                    )
+                    .child(
+                        div()
+                            .ml(px(20.))
+                            .my(px(10.))
+                            .w(px(1.))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                                180.,
+                                gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 0.),
+                                gpui_kit::linear_color_stop(
+                                    theme::alpha(theme::accent(), 0.18),
+                                    1.,
+                                ),
+                            )))
+                            .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                                180.,
+                                gpui_kit::linear_color_stop(
+                                    theme::alpha(theme::accent(), 0.18),
+                                    0.,
+                                ),
+                                gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 1.),
+                            ))),
+                    )
+                    .child(stage_view)
+                    .into_any_element()
+            }
+        } else if self.section == WorkspaceSection::Places {
+            let browse_side = self
+                .places
+                .update(cx, |places, cx| places.render_browse_sidebar_inner(cx));
+            let browse_stage = self.places.update(cx, |places, cx| {
+                places.render_browse_stage_for_crown(width, single, &done_names, cx)
+            });
+            if single {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(COLUMN_LEFT))
+                            .pt(px(COLUMN_TOP))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(self.render_sidebar_crown(cx))
+                            .child(self.render_sidebar_cmdk_trigger(cx)),
+                    )
+                    .child(browse_stage)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(column))
+                            .ml(px(COLUMN_LEFT))
+                            .mt(px(COLUMN_TOP))
+                            .mb(px(crate::ui::PAD))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(self.render_sidebar_crown(cx))
+                            .child(self.render_sidebar_cmdk_trigger(cx))
+                            .child(browse_side),
+                    )
+                    .child(
+                        div()
+                            .ml(px(20.))
+                            .my(px(10.))
+                            .w(px(1.))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                                180.,
+                                gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 0.),
+                                gpui_kit::linear_color_stop(
+                                    theme::alpha(theme::accent(), 0.18),
+                                    1.,
+                                ),
+                            )))
+                            .child(div().flex_1().bg(gpui_kit::linear_gradient(
+                                180.,
+                                gpui_kit::linear_color_stop(
+                                    theme::alpha(theme::accent(), 0.18),
+                                    0.,
+                                ),
+                                gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.02), 1.),
+                            ))),
+                    )
+                    .child(browse_stage)
+                    .into_any_element()
+            }
         } else if standby {
-            self.render_home_stage(None, window, cx).into_any_element()
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(COLUMN_LEFT))
+                        .pt(px(COLUMN_TOP))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(self.render_sidebar_crown(cx))
+                        .child(self.render_sidebar_cmdk_trigger(cx)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_home_stage(None, window, cx)),
+                )
+                .into_any_element()
         } else if single && staged {
             div().into_any_element()
         } else {
@@ -3163,6 +3401,9 @@ impl Render for Shell {
         };
         let cmdk_overlay = self.places.update(cx, |places, cx| {
             places.render_cmdk_overlay(width, height, single, &done_names, cx)
+        });
+        let video_instances_modal = self.video.update(cx, |video, cx| {
+            video.render_instances_modal(width, height, cx)
         });
         self.places.update(cx, |places, cx| {
             places.pump_images_if_needed(window, cx);
@@ -3240,6 +3481,7 @@ impl Render for Shell {
             .children(popover)
             .child(self.render_notices(tasks, column, standby_empty, cx))
             .children(undo_toast)
+            .children(video_instances_modal)
             .children(cmdk_overlay)
             .children(places_bulk_modal)
             .children(self.bulk_panel(width, height, cx))
@@ -3284,13 +3526,11 @@ mod tests {
 
     #[test]
     fn the_column_follows_the_window_width() {
-        assert_eq!(TWO_COLUMNS, 1084.);
+        assert_eq!(TWO_COLUMNS, COLUMN_LEFT + COLUMN_MIN + skeleton::STAGE_ROOM);
         assert_eq!(column_width(2000.), COLUMN_MAX);
         assert_eq!(column_width(TWO_COLUMNS), COLUMN_MIN);
-        // 41% 比右边放得下的宽：收到右边刚好放得下
-        let width = TWO_COLUMNS + 20.;
-        assert!(width * 0.41 > COLUMN_MIN + 20.);
-        assert!((column_width(width) - (COLUMN_MIN + 20.)).abs() < 0.01);
+        assert!((column_width(1280.) - 396.8).abs() < 0.05);
+        assert!((column_width(1440.) - 446.4).abs() < 0.05);
     }
 
     #[test]

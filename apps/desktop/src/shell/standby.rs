@@ -29,7 +29,7 @@ const MIN_RADIUS: f32 = 110.;
 const CENTER_TOP: f32 = 348.;
 const DISC_GAP: f32 = 58.;
 /// 一体化单行输入栏的标准最大宽；窗口窄时两边各留 [`SIDE`]。
-const BAR_WIDTH: f32 = 656.;
+const BAR_WIDTH: f32 = 716.;
 const SIDE: f32 = 20.;
 /// 底部环境状态行离窗口底边多远。
 const FOOT_BOTTOM: f32 = 20.;
@@ -91,7 +91,7 @@ impl Shell {
                 label: pp_label.into(),
                 explicit: pp_explicit,
                 open: pp_open,
-                show_prefix: bar_width >= 560.,
+                show_prefix: bar_width >= 700.,
             };
         }
 

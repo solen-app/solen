@@ -15,10 +15,17 @@ from solen_plugin import (
     Plugin,
     StorageEntry,
     StorageRoot,
+    TorrentItem,
+    VideoCategory,
+    VideoDetail,
+    VideoWork,
     download_items,
     open_generic,
     open_storage,
     open_video,
+    validate_instance_failed,
+    validate_instance_ok,
+    video_resolve_result,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +71,15 @@ def _build_v3_plugin(tmp_path: Path) -> Plugin:
                     "storage.resolve",
                     "generic.search",
                     "generic.list",
+                    "video.categories",
+                    "video.search",
+                    "video.browse",
+                    "video.detail",
+                    "video.resolve",
+                    "video.validate_instance",
+                    "torrent.search",
+                    "torrent.files",
+                    "torrent.validate_instance",
                 ],
                 "runtimes": ["python"],
                 "session": {"mode": "multiplex", "scope": "plugin"},
@@ -75,7 +91,18 @@ def _build_v3_plugin(tmp_path: Path) -> Plugin:
                         "search": {"filters": []},
                         "lists": [{"id": "featured", "title": "精选"}],
                     },
-                    "video": {"version": CONTRACT_VERSION_1, "search": True, "browse": False},
+                    "video": {
+                        "version": CONTRACT_VERSION_1,
+                        "search": True,
+                        "browse": True,
+                        "instances": {"import": "lines", "fields": [{"type": "text", "key": "api", "label": "API"}]},
+                    },
+                    "torrent": {
+                        "version": CONTRACT_VERSION_1,
+                        "search": True,
+                        "files": True,
+                        "instances": {"import": "lines", "fields": [{"type": "text", "key": "api", "label": "API"}]},
+                    },
                 },
             }
         ),
@@ -136,7 +163,75 @@ def _build_v3_plugin(tmp_path: Path) -> Plugin:
         }
         return page
 
+    _attach_video_handlers(plugin)
+    _attach_torrent_handlers(plugin)
     return plugin
+
+
+def _attach_video_handlers(plugin: Plugin) -> None:
+    @plugin.on_video_categories
+    def video_categories(_ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        cats: list[VideoCategory] = [{"id": "movie", "label": "电影", "kind": "movie"}]
+        return {"categories": cats}
+
+    @plugin.on_video_search
+    def video_search(_ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        works: list[VideoWork] = [{"id": "w-1", "title": f"搜索:{req.get('q')}", "kind": "movie"}]
+        return {"works": works}
+
+    @plugin.on_video_browse
+    def video_browse(_ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        works: list[VideoWork] = [{"id": "w-1", "title": "星际信标", "kind": "series", "year": 2026}]
+        return {"works": works}
+
+    @plugin.on_video_detail
+    def video_detail(_ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        detail: VideoDetail = {
+            "work": {"id": str(req.get("work_id") or "w-1"), "title": "星际信标", "kind": "series"},
+            "lines": [{"id": "l1", "name": "主线", "format": "m3u8", "episodes": [{"id": "e1", "name": "E01"}]}],
+        }
+        return detail
+
+    @plugin.on_video_resolve
+    def video_resolve(_ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        return video_resolve_result(
+            "https://cdn.example.org/e1.m3u8",
+            "hls",
+            headers={"Referer": "https://cdn.example.org/"},
+        )
+
+    @plugin.on_video_validate_instance
+    def video_validate(_ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        fields = solen_plugin.as_mapping(req.get("fields")) or {}
+        if str(fields.get("api") or "").startswith("https://"):
+            return validate_instance_ok("家庭影视源")
+        return validate_instance_failed("地址须以 https:// 开头")
+
+
+def _attach_torrent_handlers(plugin: Plugin) -> None:
+    @plugin.on_torrent_search
+    def torrent_search(_ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        items: list[TorrentItem] = [
+            {
+                "name": "Sintel.2010.4K.Remux.mkv",
+                "infohash": "a" * 40,
+                "size": 4096,
+                "seeders": 120,
+                "leechers": 5,
+            }
+        ]
+        return {"torrents": items}
+
+    @plugin.on_torrent_files
+    def torrent_files(_ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        return {"files": [{"path": "Sintel/Sintel.mkv", "size": 4096}]}
+
+    @plugin.on_torrent_validate_instance
+    def torrent_validate(_ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        fields = solen_plugin.as_mapping(req.get("fields")) or {}
+        if str(fields.get("api") or "").startswith("https://"):
+            return validate_instance_ok("Torznab 节点")
+        return validate_instance_failed("无效接口")
 
 
 def test_v3_contract_negotiation_and_rpc_decorators(tmp_path: Path) -> None:
@@ -159,7 +254,7 @@ def test_v3_contract_negotiation_and_rpc_decorators(tmp_path: Path) -> None:
                 "op": "hello",
                 "protocol": PROTOCOL_V3,
                 "ui_versions": [1, 2],
-                "contracts": {"claims": [1], "storage": [1], "generic": [1]},
+                "contracts": {"claims": [1], "video": [1], "torrent": [1], "storage": [1], "generic": [1]},
                 "session": {"mode": "multiplex", "scope": "plugin", "role": "worker", "account_id": None},
                 "data_dir": str(tmp_path / "data"),
                 "cache_dir": str(tmp_path / "cache"),
@@ -171,8 +266,7 @@ def test_v3_contract_negotiation_and_rpc_decorators(tmp_path: Path) -> None:
         ok_ack = solen_plugin.as_mapping(_recv(rep_r).get("ok"))
         assert ok_ack is not None
         assert ok_ack["protocol"] == PROTOCOL_V3
-        # 冻结但未开放的 video 不影响握手，开放的 claims/storage/generic 协商完成
-        assert ok_ack["contracts"] == {"claims": 1, "storage": 1, "generic": 1}
+        assert ok_ack["contracts"] == {"claims": 1, "video": 1, "torrent": 1, "storage": 1, "generic": 1}
 
         _send(req_w, {"id": 1, "op": "claims.resolve_url", "url": "https://files.example.org/dir"})
         assert _recv(rep_r)["ok"] == {"open": {"storage": {"root": "drive", "path": "/dir"}}}
@@ -207,6 +301,8 @@ def test_v3_contract_negotiation_and_rpc_decorators(tmp_path: Path) -> None:
         assert list_ok is not None
         assert list_ok["title"] == "列表：featured"
 
+        _assert_video_torrent_rpcs(req_w, rep_r)
+
         _send(req_w, {"id": 10, "op": "shutdown"})
         assert _recv(rep_r) == {"id": 10, "ok": {}}
         server.join(timeout=3.0)
@@ -214,6 +310,49 @@ def test_v3_contract_negotiation_and_rpc_decorators(tmp_path: Path) -> None:
     finally:
         for stream in (req_w, req_r, rep_w, rep_r):
             stream.close()
+
+
+def _assert_video_torrent_rpcs(req_w: TextIO, rep_r: TextIO) -> None:
+    _send(
+        req_w,
+        {"id": 11, "op": "video.categories", "instance": {"id": "i1", "fields": {"api": "https://vod.example.org"}}},
+    )
+    assert _recv(rep_r)["ok"] == {"categories": [{"id": "movie", "label": "电影", "kind": "movie"}]}
+
+    _send(req_w, {"id": 12, "op": "video.search", "q": "信标", "instance": {"id": "i1", "fields": {}}})
+    assert _recv(rep_r)["ok"] == {"works": [{"id": "w-1", "title": "搜索:信标", "kind": "movie"}]}
+
+    _send(req_w, {"id": 13, "op": "video.browse", "category": "all", "instance": {"id": "i1", "fields": {}}})
+    assert _recv(rep_r)["ok"] == {"works": [{"id": "w-1", "title": "星际信标", "kind": "series", "year": 2026}]}
+
+    _send(req_w, {"id": 14, "op": "video.detail", "work_id": "w-1", "instance": {"id": "i1", "fields": {}}})
+    det_ok = solen_plugin.as_mapping(_recv(rep_r).get("ok"))
+    assert det_ok is not None
+    assert len(solen_plugin.as_list(det_ok.get("lines"))) == 1
+
+    _send(req_w, {"id": 15, "op": "video.resolve", "episode_id": "e1", "instance": {"id": "i1", "fields": {}}})
+    assert _recv(rep_r)["ok"] == {
+        "url": "https://cdn.example.org/e1.m3u8",
+        "kind": "hls",
+        "headers": {"Referer": "https://cdn.example.org/"},
+    }
+
+    _send(req_w, {"id": 16, "op": "video.validate_instance", "fields": {"api": "https://vod.example.org"}})
+    assert _recv(rep_r)["ok"] == {"ok": True, "name": "家庭影视源"}
+
+    _send(req_w, {"id": 17, "op": "video.validate_instance", "fields": {"api": "ftp://bad"}})
+    assert _recv(rep_r)["ok"] == {"ok": False, "reason": "地址须以 https:// 开头"}
+
+    _send(req_w, {"id": 18, "op": "torrent.search", "q": "Sintel", "instance": {"id": "t1", "fields": {}}})
+    bt_ok = solen_plugin.as_mapping(_recv(rep_r).get("ok"))
+    assert bt_ok is not None
+    assert len(solen_plugin.as_list(bt_ok.get("torrents"))) == 1
+
+    _send(req_w, {"id": 19, "op": "torrent.files", "infohash": "a" * 40, "instance": {"id": "t1", "fields": {}}})
+    assert _recv(rep_r)["ok"] == {"files": [{"path": "Sintel/Sintel.mkv", "size": 4096}]}
+
+    _send(req_w, {"id": 20, "op": "torrent.validate_instance", "fields": {"api": "https://bt.example.org"}})
+    assert _recv(rep_r)["ok"] == {"ok": True, "name": "Torznab 节点"}
 
 
 def test_v3_hello_rejects_incompatible_contract_version(tmp_path: Path) -> None:

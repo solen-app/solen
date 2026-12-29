@@ -139,6 +139,17 @@ pub fn capabilities_summary(provides: Option<&ProvidesSpec>, ops: &[Op]) -> Stri
                 Op::PostprocessRun => {
                     push(tr!("媒体后处理", "媒體後處理", "Media post-processing"))
                 }
+                Op::VideoCategories
+                | Op::VideoSearch
+                | Op::VideoBrowse
+                | Op::VideoDetail
+                | Op::VideoResolve
+                | Op::VideoValidateInstance => {
+                    push(tr!("影视数据源", "影視資料源", "Video source"))
+                }
+                Op::TorrentSearch | Op::TorrentFiles | Op::TorrentValidateInstance => {
+                    push(tr!("种子搜索", "種子搜尋", "Torrent search"))
+                }
                 Op::Claim | Op::Options | Op::Logout | Op::Cleanup => {}
             }
         }

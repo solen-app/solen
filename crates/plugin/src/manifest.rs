@@ -118,6 +118,24 @@ pub enum Op {
     Cleanup,
     #[serde(rename = "claims.resolve_url")]
     ClaimsResolveUrl,
+    #[serde(rename = "video.categories")]
+    VideoCategories,
+    #[serde(rename = "video.search")]
+    VideoSearch,
+    #[serde(rename = "video.browse")]
+    VideoBrowse,
+    #[serde(rename = "video.detail")]
+    VideoDetail,
+    #[serde(rename = "video.resolve")]
+    VideoResolve,
+    #[serde(rename = "video.validate_instance")]
+    VideoValidateInstance,
+    #[serde(rename = "torrent.search")]
+    TorrentSearch,
+    #[serde(rename = "torrent.files")]
+    TorrentFiles,
+    #[serde(rename = "torrent.validate_instance")]
+    TorrentValidateInstance,
     #[serde(rename = "storage.roots")]
     StorageRoots,
     #[serde(rename = "storage.list")]
@@ -148,6 +166,15 @@ impl Op {
             Op::Logout => "logout",
             Op::Cleanup => "cleanup",
             Op::ClaimsResolveUrl => "claims.resolve_url",
+            Op::VideoCategories => "video.categories",
+            Op::VideoSearch => "video.search",
+            Op::VideoBrowse => "video.browse",
+            Op::VideoDetail => "video.detail",
+            Op::VideoResolve => "video.resolve",
+            Op::VideoValidateInstance => "video.validate_instance",
+            Op::TorrentSearch => "torrent.search",
+            Op::TorrentFiles => "torrent.files",
+            Op::TorrentValidateInstance => "torrent.validate_instance",
             Op::StorageRoots => "storage.roots",
             Op::StorageList => "storage.list",
             Op::StorageResolve => "storage.resolve",
@@ -172,6 +199,15 @@ impl Op {
             "logout" => Some(Op::Logout),
             "cleanup" => Some(Op::Cleanup),
             "claims.resolve_url" => Some(Op::ClaimsResolveUrl),
+            "video.categories" => Some(Op::VideoCategories),
+            "video.search" => Some(Op::VideoSearch),
+            "video.browse" => Some(Op::VideoBrowse),
+            "video.detail" => Some(Op::VideoDetail),
+            "video.resolve" => Some(Op::VideoResolve),
+            "video.validate_instance" => Some(Op::VideoValidateInstance),
+            "torrent.search" => Some(Op::TorrentSearch),
+            "torrent.files" => Some(Op::TorrentFiles),
+            "torrent.validate_instance" => Some(Op::TorrentValidateInstance),
             "storage.roots" => Some(Op::StorageRoots),
             "storage.list" => Some(Op::StorageList),
             "storage.resolve" => Some(Op::StorageResolve),
@@ -192,6 +228,15 @@ impl Op {
         matches!(
             self,
             Op::ClaimsResolveUrl
+                | Op::VideoCategories
+                | Op::VideoSearch
+                | Op::VideoBrowse
+                | Op::VideoDetail
+                | Op::VideoResolve
+                | Op::VideoValidateInstance
+                | Op::TorrentSearch
+                | Op::TorrentFiles
+                | Op::TorrentValidateInstance
                 | Op::StorageRoots
                 | Op::StorageList
                 | Op::StorageResolve
@@ -1137,6 +1182,51 @@ impl Manifest {
                 if generic.lists.iter().any(|entry| entry.requires_account) && !has_login {
                     return Err(ManifestError::new(
                         "provides.generic.lists 声明 requires_account 时，ops 必须包含 login",
+                    ));
+                }
+            }
+            if let Some(video) = &provides.video {
+                for required in [Op::VideoDetail, Op::VideoResolve] {
+                    if !self.ops.contains(&required) {
+                        return Err(ManifestError::new(format!(
+                            "provides.video 要求 ops 包含 {required}"
+                        )));
+                    }
+                }
+                if video.search && !self.ops.contains(&Op::VideoSearch) {
+                    return Err(ManifestError::new(
+                        "provides.video.search 为 true 时要求 ops 包含 video.search",
+                    ));
+                }
+                if video.browse {
+                    for required in [Op::VideoCategories, Op::VideoBrowse] {
+                        if !self.ops.contains(&required) {
+                            return Err(ManifestError::new(format!(
+                                "provides.video.browse 为 true 时要求 ops 包含 {required}"
+                            )));
+                        }
+                    }
+                }
+                if video.instances.is_some() && !self.ops.contains(&Op::VideoValidateInstance) {
+                    return Err(ManifestError::new(
+                        "provides.video.instances 要求 ops 包含 video.validate_instance",
+                    ));
+                }
+            }
+            if let Some(torrent) = &provides.torrent {
+                if torrent.search && !self.ops.contains(&Op::TorrentSearch) {
+                    return Err(ManifestError::new(
+                        "provides.torrent.search 为 true 时要求 ops 包含 torrent.search",
+                    ));
+                }
+                if torrent.files && !self.ops.contains(&Op::TorrentFiles) {
+                    return Err(ManifestError::new(
+                        "provides.torrent.files 为 true 时要求 ops 包含 torrent.files",
+                    ));
+                }
+                if torrent.instances.is_some() && !self.ops.contains(&Op::TorrentValidateInstance) {
+                    return Err(ManifestError::new(
+                        "provides.torrent.instances 要求 ops 包含 torrent.validate_instance",
                     ));
                 }
             }

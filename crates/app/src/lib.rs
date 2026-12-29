@@ -52,6 +52,8 @@ pub mod transcode;
 mod transcode_store;
 mod update;
 mod update_live;
+pub mod video;
+mod video_store;
 pub mod web;
 
 pub use actions::{
@@ -177,6 +179,7 @@ pub use task::{
     TaskId, TaskProxy, TaskSpec, TorrentSpec, TrackOutcome, UnpreservedItem, WebSpec,
     WebSubtitleSpec,
 };
+pub use tokio_util::sync::CancellationToken;
 pub use toolbox::{ToolboxJob, ToolboxJobId, ToolboxJobKind, ToolboxJobStatus};
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,
@@ -197,3 +200,16 @@ pub use update::{
     take_failure as take_update_failure,
 };
 pub use update_live::{LiveUpdateEvent, UpdateSubscription};
+pub use video::{
+    BatchImportFormat, BatchImportItemStatus, BatchImportPreview, BatchImportPreviewItem,
+    CIRCUIT_COOLDOWN_MS, CIRCUIT_FAILURE_THRESHOLD, CrossSourceSearchChunk,
+    DEFAULT_INSTANCE_TIMEOUT_MS, FollowUpdateItem, FollowedWork, InstanceContractKind,
+    IsolatedFavorite, MergedTorrentItem, MergedVideoWork, MergedWorkDetail, NewIsolatedFavorite,
+    NewPluginInstance, ParsedBatchCandidate, PluginInstance, ResolvedEpisodePlayable,
+    SearchHistoryItem, SourceQueryState, SourceQueryStatus, TorrentFilesResult,
+    TorrentSearchAggregate, TorrentSourceHit, UpdatePluginInstance, VideoBrowseResult,
+    VideoSourceLineGroup, WorkSourceRef, build_clean_magnet_uri, collect_episode_names_from_detail,
+    compute_work_merge_key, extract_primary_url_from_fields, is_sensitive_field_key,
+    merge_torrent_hits, merge_video_works, normalize_instance_url, normalize_work_title,
+    parse_batch_import_input, primary_text_field_key, redact_instance_fields,
+};

@@ -1342,6 +1342,10 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             };
             let reply = context.host.navigate_window(crate::WindowNavigateAction {
                 section: req.section,
+                video_instances_modal: req.video_instances_modal,
+                video_instances_tab: req.video_instances_tab,
+                video_work_tab: req.video_work_tab,
+                locale: req.locale,
                 plugin_id: req.plugin_id,
                 account_id: req.account_id,
                 cmdk_open: req.cmdk_open,

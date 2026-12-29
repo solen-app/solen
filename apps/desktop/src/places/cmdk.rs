@@ -20,11 +20,12 @@ use gpui_kit::{
     Subscription, Task, Window, div, px,
 };
 use solen_app::plugin::{
-    ContractDownloadItem, GenericItem, GenericItemOpen, ImageAspect, StorageRootKind,
+    ContractDownloadItem, GenericItem, GenericItemOpen, ImageAspect, StorageRootKind, VideoWork,
 };
 use solen_app::{
-    PasteClaimCandidate, PasteResolution, PinnedPlace, PlaceAccountRow, PlaceDownloadItem,
-    RecentPlace,
+    IsolatedFavorite, MergedTorrentItem, MergedVideoWork, PasteClaimCandidate, PasteResolution,
+    PinnedPlace, PlaceAccountRow, PlaceDownloadItem, RecentPlace, SearchHistoryItem,
+    SourceQueryState, SourceQueryStatus, TorrentSourceHit, WorkSourceRef,
 };
 
 use super::attr::{extract_attr_size, file_ext_badge, summarize_header_attrs};
@@ -44,6 +45,8 @@ const CMDK_TOP_OFFSET: f32 = 62.;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdKScope {
     All,
+    Video,
+    Torrent,
     Places,
     Other,
 }
@@ -52,8 +55,20 @@ impl CmdKScope {
     pub fn label(self) -> &'static str {
         match self {
             CmdKScope::All => tr!("全部", "全部", "All"),
-            CmdKScope::Places => tr!("已存", "已存", "Saved"),
-            CmdKScope::Other => tr!("在线来源", "線上來源", "Sources"),
+            CmdKScope::Video => tr!("影视作品", "影視作品", "Video"),
+            CmdKScope::Torrent => tr!("磁力种子", "磁力種子", "Torrents"),
+            CmdKScope::Places => tr!("位置与已存", "位置與已存", "Places"),
+            CmdKScope::Other => tr!("在线仓库", "線上倉庫", "Sources"),
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            CmdKScope::All => "all",
+            CmdKScope::Video => "video",
+            CmdKScope::Torrent => "torrent",
+            CmdKScope::Places => "places",
+            CmdKScope::Other => "other",
         }
     }
 }
@@ -112,11 +127,28 @@ pub enum CmdKSearchHit {
         account_id: Option<String>,
         item: GenericItem,
     },
+    RemoteVideo(Box<MergedVideoWork>),
+    RemoteTorrent(Box<MergedTorrentItem>),
 }
 
 impl CmdKSearchHit {
     pub fn is_places_hit(&self) -> bool {
-        !matches!(self, CmdKSearchHit::RemoteGeneric { .. })
+        matches!(
+            self,
+            CmdKSearchHit::Pinned(_)
+                | CmdKSearchHit::Account(_)
+                | CmdKSearchHit::Recent(_)
+                | CmdKSearchHit::StageStorageDir { .. }
+                | CmdKSearchHit::StageStorageFile { .. }
+        )
+    }
+
+    pub fn is_video_hit(&self) -> bool {
+        matches!(self, CmdKSearchHit::RemoteVideo(_))
+    }
+
+    pub fn is_torrent_hit(&self) -> bool {
+        matches!(self, CmdKSearchHit::RemoteTorrent(_))
     }
 }
 
@@ -164,6 +196,16 @@ pub struct CmdKState {
     pub scope: CmdKScope,
     pub paste: Option<CmdKPasteState>,
     pub remote_hits: Vec<CmdKSearchHit>,
+    pub video_raw_hits: Vec<(WorkSourceRef, VideoWork)>,
+    pub torrent_raw_hits: Vec<(TorrentSourceHit, solen_app::plugin::TorrentSearchItem)>,
+    pub merged_videos: Vec<MergedVideoWork>,
+    pub merged_torrents: Vec<MergedTorrentItem>,
+    pub stream_statuses: Vec<SourceQueryStatus>,
+    pub stream_running: bool,
+    pub stream_cancel: Option<solen_app::CancellationToken>,
+    pub search_history_enabled: bool,
+    pub search_history: Vec<SearchHistoryItem>,
+    pub isolated_favorites: Vec<IsolatedFavorite>,
     pub search_total_sources: usize,
     pub search_done_sources: usize,
     pub failed_sources: Vec<FailedSearchSource>,
@@ -1536,41 +1578,80 @@ impl PlacesState {
         };
 
         let all_hits = self.collect_cmdk_hits(CmdKScope::All);
+        let video_count = all_hits.iter().filter(|h| h.is_video_hit()).count();
+        let torrent_count = all_hits.iter().filter(|h| h.is_torrent_hit()).count();
         let places_count = all_hits.iter().filter(|h| h.is_places_hit()).count();
-        let other_count = all_hits.len().saturating_sub(places_count);
+        let other_count = all_hits
+            .iter()
+            .filter(|h| matches!(h, CmdKSearchHit::RemoteGeneric { .. }))
+            .count();
         let visible_hits: Vec<CmdKSearchHit> = all_hits
             .into_iter()
             .filter(|h| match active_scope {
                 CmdKScope::All => true,
+                CmdKScope::Video => h.is_video_hit(),
+                CmdKScope::Torrent => h.is_torrent_hit(),
                 CmdKScope::Places => h.is_places_hit(),
-                CmdKScope::Other => !h.is_places_hit(),
+                CmdKScope::Other => matches!(h, CmdKSearchHit::RemoteGeneric { .. }),
             })
             .collect();
 
         let has_query = !self.cmdk.query.trim().is_empty();
-        let total_src = self.cmdk.search_total_sources;
-        let done_src = self.cmdk.search_done_sources;
+        let total_src = self.cmdk.search_total_sources + self.cmdk.stream_statuses.len();
+        let done_src = self.cmdk.search_done_sources + self.cmdk.stream_statuses.len();
         let failed_src = self.cmdk.failed_sources.len();
 
-        let status_text = if has_query && total_src > 0 {
-            if done_src < total_src {
+        let status_text = if has_query && (total_src > 0 || self.cmdk.stream_running) {
+            let mut ok_latencies: Vec<u64> = Vec::new();
+            let mut circuit_names: Vec<String> = Vec::new();
+            let mut ok_stream_cnt = 0usize;
+            for st in &self.cmdk.stream_statuses {
+                match &st.state {
+                    SourceQueryState::Ok { latency_ms, .. } => {
+                        ok_stream_cnt += 1;
+                        ok_latencies.push(*latency_ms);
+                    }
+                    SourceQueryState::CircuitOpen { .. } | SourceQueryState::TimedOut { .. } => {
+                        circuit_names.push(st.source_name.clone());
+                    }
+                    SourceQueryState::Failed { .. } | SourceQueryState::Pending => {}
+                }
+            }
+            let total_ok = ok_stream_cnt + self.cmdk.search_done_sources.saturating_sub(failed_src);
+            if self.cmdk.stream_running
+                || self.cmdk.search_done_sources < self.cmdk.search_total_sources
+            {
                 Some(tr_format!(
-                    "正在搜索 {done_src}/{total_src} 个插件…",
-                    "正在搜尋 {done_src}/{total_src} 個外掛…",
-                    "Searching {done_src}/{total_src} plugins…"
+                    "流式并发聚合中 · {total_ok} 源已返回…",
+                    "串流並行聚合中 · {total_ok} 源已回傳…",
+                    "Streaming search · {total_ok} responded…"
+                ))
+            } else if !circuit_names.is_empty() {
+                let first_c = &circuit_names[0];
+                Some(tr_format!(
+                    "{total_ok}/{total_src} 源已返回 · {first_c} 超时已熔断",
+                    "{total_ok}/{total_src} 源已回傳 · {first_c} 逾時已熔斷",
+                    "{total_ok}/{total_src} responded · {first_c} circuit open"
+                ))
+            } else if !ok_latencies.is_empty() {
+                let min_ms = ok_latencies.iter().copied().min().unwrap_or(0);
+                let max_ms = ok_latencies.iter().copied().max().unwrap_or(0);
+                Some(tr_format!(
+                    "{total_ok}/{total_src} 源已返回 ({min_ms}–{max_ms} ms)",
+                    "{total_ok}/{total_src} 源已回傳 ({min_ms}–{max_ms} ms)",
+                    "{total_ok}/{total_src} responded ({min_ms}–{max_ms} ms)"
                 ))
             } else if failed_src > 0 {
-                let ok_src = total_src.saturating_sub(failed_src);
                 Some(tr_format!(
-                    "{ok_src} 个插件已返回 · {failed_src} 个返回错误",
-                    "{ok_src} 個外掛已回傳 · {failed_src} 個回傳錯誤",
-                    "{ok_src} responded · {failed_src} returned errors"
+                    "{total_ok} 个来源已返回 · {failed_src} 个返回错误",
+                    "{total_ok} 個來源已回傳 · {failed_src} 個回傳錯誤",
+                    "{total_ok} responded · {failed_src} errors"
                 ))
             } else {
                 Some(tr_format!(
-                    "{total_src} 个插件已返回",
-                    "{total_src} 個外掛已回傳",
-                    "{total_src} plugins responded"
+                    "{done_src} 个来源已返回",
+                    "{done_src} 個來源已回傳",
+                    "{done_src} sources responded"
                 ))
             }
         } else {
@@ -1598,7 +1679,11 @@ impl PlacesState {
                         .children(scopes.iter().copied().map(|sc| {
                             let on = sc == active_scope;
                             let count = match sc {
-                                CmdKScope::All => places_count + other_count,
+                                CmdKScope::All => {
+                                    video_count + torrent_count + places_count + other_count
+                                }
+                                CmdKScope::Video => video_count,
+                                CmdKScope::Torrent => torrent_count,
                                 CmdKScope::Places => places_count,
                                 CmdKScope::Other => other_count,
                             };
@@ -1671,9 +1756,19 @@ impl PlacesState {
         let failure_banners =
             self.render_failed_search_banners(&self.cmdk.failed_sources, true, cx);
 
+        let history_and_favs = (!has_query)
+            .then(|| self.render_cmdk_history_and_favorites(cx))
+            .flatten();
+
         if visible_hits.is_empty() {
-            let empty_msg = if has_query && total_src > 0 && done_src < total_src {
-                tr!("正在检索匹配的条目…", "正在檢索相符的項目…", "Searching…")
+            let empty_msg = if has_query
+                && (self.cmdk.stream_running || (total_src > 0 && done_src < total_src))
+            {
+                tr!(
+                    "正在并发检索跨源匹配条目…",
+                    "正在並行檢索跨源相符項目…",
+                    "Searching across sources…"
+                )
             } else if has_query {
                 tr!(
                     "未找到匹配的条目",
@@ -1682,9 +1777,9 @@ impl PlacesState {
                 )
             } else {
                 tr!(
-                    "粘贴仓库、网盘目录或文件链接直接预览，或输入关键词搜索",
-                    "貼上儲存庫、網碟目錄或檔案連結直接預覽，或輸入關鍵字搜尋",
-                    "Paste a repository, folder, or file URL, or type to search"
+                    "粘贴链接直接解析，或输入关键词跨源搜索影视、磁力种子与位置仓库",
+                    "貼上連結直接解析，或輸入關鍵字跨源搜尋影視、磁力種子與位置儲存庫",
+                    "Paste a URL to inspect, or search video, magnets, and places"
                 )
             };
             let body = div()
@@ -1693,6 +1788,7 @@ impl PlacesState {
                 .flex()
                 .flex_col()
                 .gap(px(10.))
+                .children(history_and_favs)
                 .children(failure_banners)
                 .child(
                     div()
@@ -1713,7 +1809,10 @@ impl PlacesState {
             .cmdk
             .focused_hit
             .min(visible_hits.len().saturating_sub(1));
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_hits.len() + 1);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_hits.len() + 2);
+        if let Some(hf) = history_and_favs {
+            rows.push(hf.mb(px(8.)).into_any_element());
+        }
         if let Some(banners) = failure_banners {
             rows.push(banners.mb(px(6.)).into_any_element());
         }
@@ -1935,6 +2034,167 @@ impl PlacesState {
                     },
                 )
             }
+            CmdKSearchHit::RemoteVideo(work) => {
+                let vis = if let Some(url) = work.poster.as_deref() {
+                    let decoded = self.images.get_or_queue(url);
+                    render_artwork(
+                        decoded,
+                        &work.merge_key,
+                        &work.title,
+                        ImageAspect::Poster,
+                        30.,
+                        42.,
+                        6.,
+                    )
+                    .into_any_element()
+                } else {
+                    render_glyph("VOD").into_any_element()
+                };
+                let src_n = work.sources.len().max(1);
+                let mut badges = vec![tr_format!(
+                    "{src_n} 源可用",
+                    "{src_n} 源可用",
+                    "{src_n} src"
+                )];
+                if work.is_fuzzy_match {
+                    badges.push(tr!("可能是同一部", "可能是同一部", "Fuzzy").to_owned());
+                }
+                let mut parts = Vec::new();
+                if let Some(y) = work.year {
+                    parts.push(y.to_string());
+                }
+                parts.push(work.kind.clone());
+                if let Some(r) = &work.region {
+                    parts.push(r.clone());
+                }
+                let src_names: String = work
+                    .sources
+                    .iter()
+                    .take(2)
+                    .map(|s| s.instance_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !src_names.is_empty() {
+                    parts.push(src_names);
+                }
+                (
+                    vis,
+                    work.title.clone(),
+                    badges,
+                    parts.join(" · "),
+                    tr!("在影视中打开", "在影視中開啟", "Open in Video"),
+                )
+            }
+            CmdKSearchHit::RemoteTorrent(item) => {
+                let short_hash: String = item.infohash.chars().take(10).collect();
+                let badges = vec![
+                    tr_format!("{} 源命中", "{} 源命中", "{} hits", item.hit_sources.len()),
+                    format!("S:{} / L:{}", item.seeders, item.leechers),
+                ];
+                let src_names: String = item
+                    .hit_sources
+                    .iter()
+                    .take(2)
+                    .map(|s| s.instance_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                let sub = format!(
+                    "{} · {} · infohash: {short_hash}…",
+                    format::bytes(item.size),
+                    src_names
+                );
+                (
+                    widgets::mono(div())
+                        .w(px(34.))
+                        .h(px(34.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme::alpha(theme::accent(), 0.36))
+                        .bg(theme::alpha(theme::accent(), 0.12))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent())
+                        .child("BT")
+                        .into_any_element(),
+                    item.name.clone(),
+                    badges,
+                    sub,
+                    tr!("↓ 下载磁力", "↓ 下載磁力", "↓ Magnet"),
+                )
+            }
+        };
+
+        let torrent_quick_actions: Option<AnyElement> = match hit {
+            CmdKSearchHit::RemoteTorrent(item) => {
+                let item_stream = (**item).clone();
+                let item_dl = (**item).clone();
+                Some(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cmdk-bt-stream-{idx}")))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(theme::rule())
+                                .bg(theme::wash())
+                                .hover(|s| {
+                                    s.border_color(theme::alpha(theme::accent(), 0.45))
+                                        .text_color(theme::ink())
+                                })
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.2))
+                                .text_color(theme::ink_2())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.record_current_cmdk_history(cx);
+                                    this.enqueue_cmdk_torrent(
+                                        item_stream.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(tr!("▶ 边下边播", "▶ 邊下邊播", "▶ Stream")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cmdk-bt-dl-{idx}")))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(theme::alpha(theme::accent(), 0.45))
+                                .bg(theme::alpha(theme::accent(), 0.14))
+                                .hover(|s| s.bg(theme::alpha(theme::accent(), 0.24)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::accent())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.record_current_cmdk_history(cx);
+                                    this.enqueue_cmdk_torrent(item_dl.clone(), false, window, cx);
+                                }))
+                                .child(tr!("↓ 下载", "↓ 下載", "↓ Download")),
+                        )
+                        .into_any_element(),
+                )
+            }
+            _ => None,
         };
 
         let hit_clone = hit.clone();
@@ -1983,7 +2243,9 @@ impl PlacesState {
                             .child(subtitle),
                     ),
             )
-            .child(
+            .child(if let Some(actions) = torrent_quick_actions {
+                actions
+            } else {
                 div()
                     .flex_none()
                     .flex()
@@ -1996,8 +2258,9 @@ impl PlacesState {
                         theme::ink_3()
                     })
                     .child(action_hint)
-                    .when(focused, |r| r.child(widgets::kbd("↵"))),
-            );
+                    .when(focused, |r| r.child(widgets::kbd("↵")))
+                    .into_any_element()
+            });
 
         let styled = if focused {
             widgets::lit(row, Toward::Right, theme::accent())
@@ -2206,6 +2469,190 @@ impl PlacesState {
                     }
                 }
             },
+            CmdKSearchHit::RemoteVideo(work) => {
+                self.record_current_cmdk_history(cx);
+                self.close_cmdk(window, cx);
+                cx.emit(PlacesEvent::OpenVideoWork(work));
+            }
+            CmdKSearchHit::RemoteTorrent(item) => {
+                self.record_current_cmdk_history(cx);
+                self.enqueue_cmdk_torrent(*item, false, window, cx);
+            }
         }
+    }
+
+    fn render_cmdk_history_and_favorites(&self, cx: &Context<Self>) -> Option<Div> {
+        let has_hist = !self.cmdk.search_history.is_empty();
+        let has_favs = !self.cmdk.isolated_favorites.is_empty();
+        if !has_hist && !has_favs && self.cmdk.search_history_enabled {
+            return None;
+        }
+        let hist_on = self.cmdk.search_history_enabled;
+        let mut container = div().flex().flex_col().gap(px(8.));
+
+        let mut hist_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::ink_3())
+                            .child(tr!("搜索历史：", "搜尋歷史：", "History:")),
+                    )
+                    .children(self.cmdk.search_history.iter().take(8).map(|item| {
+                        let q_fill = item.query.clone();
+                        let del_id = item.id;
+                        div()
+                            .h(px(24.))
+                            .pl(px(8.))
+                            .pr(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::rule())
+                            .bg(theme::wash())
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(11.5))
+                            .text_color(theme::ink_2())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("cmdk-hist-use-{}", item.id)))
+                                    .max_w(px(140.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme::ink()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_cmdk_input_text(&q_fill, window, cx);
+                                        this.on_cmdk_query_changed(q_fill.clone(), window, cx);
+                                    }))
+                                    .child(item.query.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("cmdk-hist-del-{}", item.id)))
+                                    .px(px(3.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_color(theme::ink_3())
+                                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_cmdk_history_item(del_id, cx);
+                                    }))
+                                    .child("×"),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Button::new(
+                            "cmdk-hist-toggle",
+                            if hist_on {
+                                tr!("记录中", "記錄中", "History On")
+                            } else {
+                                tr!("已停用历史", "已停用歷史", "History Off")
+                            },
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_cmdk_history_enabled(!hist_on, cx);
+                        })),
+                    )
+                    .when(has_hist, |r| {
+                        r.child(
+                            Button::new(
+                                "cmdk-hist-clear",
+                                tr!("清空", "清空", "Clear"),
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_cmdk_history(cx);
+                            })),
+                        )
+                    }),
+            );
+        if !has_hist && hist_on {
+            hist_bar = hist_bar.child(
+                div()
+                    .text_size(px(11.3))
+                    .text_color(theme::ink_3())
+                    .child(tr!("暂无记录", "暫無記錄", "Empty")),
+            );
+        }
+        container = container.child(hist_bar);
+
+        if has_favs {
+            container = container.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::ink_3())
+                            .child(tr!("隔离收藏：", "隔離收藏：", "Favorites:")),
+                    )
+                    .children(self.cmdk.isolated_favorites.iter().take(6).map(|fav| {
+                        let fav_click = fav.clone();
+                        let fav_del_id = fav.id;
+                        div()
+                            .h(px(24.))
+                            .pl(px(8.))
+                            .pr(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::alpha(theme::accent(), 0.34))
+                            .bg(theme::alpha(theme::accent(), 0.10))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(11.5))
+                            .text_color(theme::ink())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("cmdk-fav-open-{}", fav.id)))
+                                    .max_w(px(160.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_isolated_favorite(fav_click.clone(), window, cx);
+                                    }))
+                                    .child(fav.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("cmdk-fav-del-{}", fav.id)))
+                                    .px(px(3.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_color(theme::ink_3())
+                                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_isolated_favorite(fav_del_id, cx);
+                                    }))
+                                    .child("×"),
+                            )
+                    })),
+            );
+        }
+
+        Some(container)
     }
 }

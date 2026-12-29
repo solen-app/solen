@@ -36,6 +36,7 @@ mod toolbox;
 mod tray;
 mod ui;
 mod updates;
+mod video;
 mod vod_picker;
 mod wait;
 mod web_route;

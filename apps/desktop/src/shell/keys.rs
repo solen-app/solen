@@ -104,6 +104,7 @@ impl Shell {
         if self.question.is_some() || self.confirm_bulk.is_some() {
             LEAVING
         } else if self.places.read(cx).has_bulk_modal()
+            || self.video.read(cx).is_instances_modal_open()
             || self.overlay.is_some()
             || self.popover.is_some()
             || self.more.is_some()
@@ -287,6 +288,9 @@ impl Shell {
             self.cancel_leaving(window, cx);
         } else if self.confirm_bulk.take().is_some() {
             self.focus.focus(window, cx);
+        } else if self.video.read(cx).is_instances_modal_open() {
+            self.video
+                .update(cx, |video, cx| video.close_instances_modal(cx));
         } else if self.places.read(cx).has_bulk_modal() || self.places.read(cx).is_cmdk_open() {
             let sec = self.section;
             self.places

@@ -72,7 +72,15 @@ fn v3_manifest_parses_all_five_contracts_and_enforces_compat_bounds() {
             "storage.list",
             "storage.resolve",
             "generic.search",
-            "generic.list"
+            "generic.list",
+            "video.categories",
+            "video.browse",
+            "video.search",
+            "video.detail",
+            "video.resolve",
+            "video.validate_instance",
+            "torrent.search",
+            "torrent.files"
         ],
         "provides": {
             "claims": {
@@ -108,7 +116,7 @@ fn v3_manifest_parses_all_five_contracts_and_enforces_compat_bounds() {
     assert!(provides.contributes_video());
     assert!(provides.contributes_places());
     assert_eq!(provides.declared_versions().len(), 5);
-    assert_eq!(provides.runtime_declared_versions().len(), 3);
+    assert_eq!(provides.runtime_declared_versions().len(), 5);
 
     // 仅声明 generic.search 的插件也出现在「浏览」中，而纯 claims 网址解析插件不单独触发「浏览」
     let search_only_v3 = r#"{
@@ -301,7 +309,14 @@ fn v3_review_regressions_toggle_crlf_and_malformed_index_provides() {
         "name": "影视切换项",
         "version": "1.0.0",
         "entry": "main.py",
-        "ops": ["resolve"],
+        "ops": [
+            "video.categories",
+            "video.browse",
+            "video.search",
+            "video.detail",
+            "video.resolve",
+            "video.validate_instance"
+        ],
         "provides": {
             "video": {
                 "version": 1,
@@ -669,6 +684,342 @@ if __name__ == "__main__":
         .unwrap();
     assert_eq!(list_page.title, "org/repo:branches:macos:updated");
     assert_eq!(list_page.sections[0].items[0].title, "solen.dmg");
+
+    runner.stop_workers().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v3_video_and_torrent_runner_rpc_end_to_end() {
+    use solen_plugin::{
+        InstanceCallPayload, TorrentSearchQuery, ValidateInstanceOutput, VideoBrowseQuery,
+    };
+
+    let root = temp_dir("video-torrent-e2e");
+    let plugin_dir = root.join("plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    let manifest = r#"{
+        "protocol": 3,
+        "min_solen_version": "0.7.12",
+        "id": "demo-vt-v3",
+        "name": "影视磁力同构测试插件",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": [
+            "video.categories",
+            "video.browse",
+            "video.search",
+            "video.detail",
+            "video.resolve",
+            "video.validate_instance",
+            "torrent.search",
+            "torrent.files",
+            "torrent.validate_instance"
+        ],
+        "runtimes": ["python"],
+        "session": { "mode": "multiplex", "scope": "plugin" },
+        "provides": {
+            "video": {
+                "version": 1,
+                "search": true,
+                "browse": true,
+                "instances": {
+                    "import": "lines",
+                    "fields": [
+                        { "type": "text", "key": "api", "label": "接口地址", "value": "", "required": true }
+                    ]
+                }
+            },
+            "torrent": {
+                "version": 1,
+                "search": true,
+                "files": true,
+                "instances": {
+                    "import": "lines",
+                    "fields": [
+                        { "type": "text", "key": "url", "label": "索引地址", "value": "", "required": true }
+                    ]
+                }
+            }
+        }
+    }"#;
+    std::fs::write(plugin_dir.join("plugin.json"), manifest).unwrap();
+
+    let script = r#"from collections.abc import Mapping
+from pathlib import Path
+from solen_plugin import (
+    Context,
+    Plugin,
+    validate_instance_failed,
+    validate_instance_ok,
+    video_resolve_result,
+)
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+
+@plugin.on_video_validate_instance
+def v_val(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    fields = req.get("fields")
+    api = str(fields.get("api") or "") if isinstance(fields, Mapping) else ""
+    if "bad" in api:
+        return validate_instance_failed("endpoint unreachable")
+    return validate_instance_ok(f"VOD:{api.rsplit('/', 1)[-1]}")
+
+
+@plugin.on_video_categories
+def v_cats(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    inst = req.get("instance")
+    inst_id = str(inst.get("id") or "") if isinstance(inst, Mapping) else ""
+    return {"categories": [{"id": f"cat-{inst_id}", "label": "电影", "kind": "movie"}]}
+
+
+@plugin.on_video_browse
+def v_browse(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    inst = req.get("instance")
+    inst_id = str(inst.get("id") or "") if isinstance(inst, Mapping) else ""
+    return {
+        "works": [
+            {
+                "id": f"w-{inst_id}",
+                "title": "沙丘2",
+                "year": 2024,
+                "kind": "movie",
+                "rating": "8.6",
+                "identities": {"tmdb": "693134", "imdb": "tt15239678"},
+            }
+        ],
+        "next": "p2",
+    }
+
+
+@plugin.on_video_search
+def v_search(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    q = str(req.get("q") or "")
+    return {
+        "works": [
+            {
+                "id": "w-search",
+                "title": f"{q} 电影版",
+                "year": 2024,
+                "kind": "movie",
+                "identities": {"imdb": "tt15239678"},
+            }
+        ]
+    }
+
+
+@plugin.on_video_detail
+def v_detail(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    wid = str(req.get("work_id") or "")
+    return {
+        "work": {
+            "id": wid,
+            "title": "沙丘2",
+            "year": 2024,
+            "kind": "movie",
+            "summary": "史诗科幻",
+            "identities": {"tmdb": "693134", "imdb": "tt15239678"},
+        },
+        "lines": [
+            {
+                "id": "line-1",
+                "name": "极速主线",
+                "episodes": [{"id": "ep-1", "name": "正片"}],
+            }
+        ],
+    }
+
+
+@plugin.on_video_resolve
+def v_resolve(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    inst = req.get("instance")
+    inst_id = str(inst.get("id") or "") if isinstance(inst, Mapping) else ""
+    return video_resolve_result(
+        f"https://cdn.example.org/{inst_id}/ep1.m3u8",
+        "hls",
+        headers={"X-Line": "ok"},
+    )
+
+
+@plugin.on_torrent_validate_instance
+def t_val(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    fields = req.get("fields")
+    url = str(fields.get("url") or "") if isinstance(fields, Mapping) else ""
+    if "bad" in url:
+        return validate_instance_failed("forbidden")
+    return validate_instance_ok("BT-Indexer")
+
+
+@plugin.on_torrent_search
+def t_search(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    q = str(req.get("q") or "")
+    # 32 位 RFC 4648 base32（对应全 0x00..0x00 的 40 位 hex）验证规范化
+    return {
+        "torrents": [
+            {
+                "name": f"{q}.2160p.REMUX",
+                "size": 10_000_000_000,
+                "seeders": 120,
+                "leechers": 15,
+                "infohash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            }
+        ]
+    }
+
+
+@plugin.on_torrent_files
+def t_files(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    ih = str(req.get("infohash") or "")
+    return {"files": [{"path": f"{ih[:8]}/movie.mkv", "size": 9_900_000_000}]}
+
+
+if __name__ == "__main__":
+    plugin.run()
+"#;
+    std::fs::write(plugin_dir.join("main.py"), script).unwrap();
+
+    let mut runtimes = BTreeMap::new();
+    runtimes.insert(RuntimeKind::Python, find_python());
+
+    let loaded = LoadedPlugin::load_for_host(&plugin_dir, &HostCompat::current()).unwrap();
+    let runner = Runner::new(RunnerConfig {
+        plugin: loaded,
+        runtimes,
+        site_dir: None,
+        data_dir: root.join("data"),
+        cache_dir: root.join("cache"),
+        sdk_dir: root.join("sdk"),
+        settings: BTreeMap::new(),
+        timeout: Duration::from_secs(30),
+        slot_gates: Arc::new(SlotGateRegistry::new()),
+        initial_proxy: String::new(),
+        initial_speed_limit: None,
+    });
+    let cancel = CancellationToken::new();
+
+    let ok_val = runner
+        .video_validate_instance(
+            &BTreeMap::from([("api".to_owned(), serde_json::json!("https://vod.test/api"))]),
+            None,
+            Some(Duration::from_secs(5)),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_val,
+        ValidateInstanceOutput::Ok {
+            name: "VOD:api".to_owned()
+        }
+    );
+
+    let bad_val = runner
+        .video_validate_instance(
+            &BTreeMap::from([("api".to_owned(), serde_json::json!("https://bad.test/api"))]),
+            None,
+            Some(Duration::from_secs(5)),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(bad_val, ValidateInstanceOutput::Failed { .. }));
+
+    let inst_payload = InstanceCallPayload {
+        id: "inst-42".to_owned(),
+        fields: BTreeMap::from([("api".to_owned(), serde_json::json!("https://vod.test/api"))]),
+    };
+    let cats = runner
+        .video_categories(Some(&inst_payload), None, None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(cats[0].id, "cat-inst-42");
+
+    let page = runner
+        .video_browse(
+            Some(&inst_payload),
+            &VideoBrowseQuery::default(),
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.works[0].id, "w-inst-42");
+    assert_eq!(page.next.as_deref(), Some("p2"));
+
+    let search = runner
+        .video_search(Some(&inst_payload), "沙丘", None, None, None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(search.works[0].title, "沙丘 电影版");
+
+    let detail = runner
+        .video_detail(Some(&inst_payload), "w-inst-42", None, None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(detail.lines.len(), 1);
+    assert_eq!(detail.lines[0].episodes[0].id, "ep-1");
+
+    let resolved = runner
+        .video_resolve(Some(&inst_payload), "ep-1", None, None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(resolved.url, "https://cdn.example.org/inst-42/ep1.m3u8");
+
+    let t_ok = runner
+        .torrent_validate_instance(
+            &BTreeMap::from([("url".to_owned(), serde_json::json!("https://bt.test/idx"))]),
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        t_ok,
+        ValidateInstanceOutput::Ok {
+            name: "BT-Indexer".to_owned()
+        }
+    );
+
+    let t_inst = InstanceCallPayload {
+        id: "bt-1".to_owned(),
+        fields: BTreeMap::from([("url".to_owned(), serde_json::json!("https://bt.test/idx"))]),
+    };
+    let t_res = runner
+        .torrent_search(
+            Some(&t_inst),
+            &TorrentSearchQuery {
+                q: "Dune".to_owned(),
+                category: None,
+                sort: Some("seeders".to_owned()),
+                cursor: None,
+            },
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t_res.torrents.len(), 1);
+    assert_eq!(
+        t_res.torrents[0].infohash,
+        "0000000000000000000000000000000000000000"
+    );
+
+    let files = runner
+        .torrent_files(
+            Some(&t_inst),
+            "0000000000000000000000000000000000000000",
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(files[0].path, "00000000/movie.mkv");
 
     runner.stop_workers().await;
     let _ = std::fs::remove_dir_all(&root);
