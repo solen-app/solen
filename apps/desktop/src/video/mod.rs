@@ -188,6 +188,7 @@ impl VideoState {
                     "API Key / Token (optional)"
                 )
             })
+            .masked(true)
         });
 
         let sub = cx.subscribe_in(
@@ -397,9 +398,11 @@ impl VideoState {
         cx: &mut Context<Self>,
     ) {
         self.reload_local_state(cx);
+        self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
         self.modal.open = true;
         self.modal.tab = tab;
         self.modal.batch_open = open_batch;
+        self.modal.batch_probing = false;
         self.modal.batch_preview = None;
         self.modal.batch_error = None;
         self.modal.single_error = None;
@@ -411,16 +414,22 @@ impl VideoState {
 
     pub fn close_instances_modal(&mut self, cx: &mut Context<Self>) {
         if self.modal.open {
+            self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
             self.modal.open = false;
+            self.modal.batch_probing = false;
             cx.notify();
         }
     }
 
     pub fn select_category(&mut self, filter: VideoCategoryFilter, cx: &mut Context<Self>) {
         self.category_filter = filter;
+        self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
+        self.magnet_req_seq = self.magnet_req_seq.wrapping_add(1);
         self.active_work = None;
+        self.detail_loading = false;
         self.detail_data = None;
         self.detail_error = None;
+        self.magnet_state = WorkMagnetState::default();
         if self.has_configured_video_sources(cx)
             && !matches!(self.category_filter, VideoCategoryFilter::Follow)
         {
@@ -556,10 +565,14 @@ impl VideoState {
     }
 
     pub fn back_to_wall(&mut self, cx: &mut Context<Self>) {
+        self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
+        self.magnet_req_seq = self.magnet_req_seq.wrapping_add(1);
         self.active_work = None;
+        self.detail_loading = false;
         self.detail_data = None;
         self.detail_error = None;
         self.selected_episodes.clear();
+        self.magnet_state = WorkMagnetState::default();
         cx.notify();
     }
 
@@ -616,12 +629,16 @@ impl VideoState {
             cx.notify();
             return;
         }
+        let req_seq = self.magnet_req_seq;
         self.magnet_state.loading_files_hash = Some(hash.clone());
         let service = self.tasks.read(cx).service().clone();
         let handle = service.torrent_source_files(item);
         cx.spawn(async move |this, cx| {
             let res = handle.await;
             let _ = this.update(cx, move |this, cx| {
+                if this.magnet_req_seq != req_seq || this.active_work.is_none() {
+                    return;
+                }
                 if this.magnet_state.loading_files_hash.as_deref() == Some(hash.as_str()) {
                     this.magnet_state.loading_files_hash = None;
                 }
@@ -1019,7 +1036,7 @@ impl VideoState {
             .trim()
             .to_owned();
         let display_name = if name_text.is_empty() {
-            url_text.clone()
+            solen_app::default_display_name_from_url(&url_text)
         } else {
             name_text
         };

@@ -209,7 +209,9 @@ pub use video::{
     SearchHistoryItem, SourceQueryState, SourceQueryStatus, TorrentFilesResult,
     TorrentSearchAggregate, TorrentSourceHit, UpdatePluginInstance, VideoBrowseResult,
     VideoSourceLineGroup, WorkSourceRef, build_clean_magnet_uri, collect_episode_names_from_detail,
-    compute_work_merge_key, extract_primary_url_from_fields, is_sensitive_field_key,
-    merge_torrent_hits, merge_video_works, normalize_instance_url, normalize_work_title,
-    parse_batch_import_input, primary_text_field_key, redact_instance_fields,
+    compute_work_merge_key, default_display_name_from_url, extract_primary_url_from_fields,
+    is_sensitive_field_key, merge_torrent_hits, merge_video_works, normalize_instance_url,
+    normalize_work_title, parse_batch_import_input, primary_text_field_key, redact_instance_fields,
+    sanitize_url_for_display, sanitize_video_resolve_headers,
+    validate_instance_fields_against_spec,
 };

@@ -1123,6 +1123,7 @@ impl PlacesState {
         self.cmdk.query = url.clone();
         self.cmdk.inspect_seq = self.cmdk.inspect_seq.wrapping_add(1);
         self.cmdk.search_seq = self.cmdk.search_seq.wrapping_add(1);
+        self.cancel_cmdk_cross_source_stream();
         self.cmdk.remote_hits.clear();
         self.cmdk.search_total_sources = 0;
         self.cmdk.search_done_sources = 0;
@@ -1149,10 +1150,7 @@ impl PlacesState {
         ) {
             self.cancel_bulk_modal(cx);
         }
-        if let Some(cancel) = self.cmdk.stream_cancel.take() {
-            cancel.cancel();
-        }
-        self.cmdk.stream_running = false;
+        self.cancel_cmdk_cross_source_stream();
         self.cmdk.open = false;
         self.cmdk.paste = None;
         self.cmdk_dataset = None;
@@ -1193,6 +1191,7 @@ impl PlacesState {
         if let Some(url) = parse_single_http_url(&next_query) {
             let url_owned = url.to_owned();
             self.cmdk.search_seq = self.cmdk.search_seq.wrapping_add(1);
+            self.cancel_cmdk_cross_source_stream();
             self.cmdk.remote_hits.clear();
             self.cmdk.search_total_sources = 0;
             self.cmdk.search_done_sources = 0;
@@ -1838,6 +1837,18 @@ impl PlacesState {
         .detach();
     }
 
+    fn cancel_cmdk_cross_source_stream(&mut self) {
+        if let Some(cancel) = self.cmdk.stream_cancel.take() {
+            cancel.cancel();
+        }
+        self.cmdk.stream_running = false;
+        self.cmdk.stream_statuses.clear();
+        self.cmdk.video_raw_hits.clear();
+        self.cmdk.torrent_raw_hits.clear();
+        self.cmdk.merged_videos.clear();
+        self.cmdk.merged_torrents.clear();
+    }
+
     fn dispatch_cmdk_cross_source_stream(
         &mut self,
         seq: u64,
@@ -1849,26 +1860,25 @@ impl PlacesState {
         self.cmdk.stream_cancel = Some(cancel);
         cx.spawn(async move |this, cx| {
             while let Some(chunk) = rx.recv().await {
-                let alive = this.update(cx, move |this, cx| {
+                let keep_going = this.update(cx, move |this, cx| {
                     if !this.cmdk.open || this.cmdk.search_seq != seq || this.cmdk.paste.is_some() {
-                        return;
+                        return false;
                     }
                     match chunk {
                         solen_app::CrossSourceSearchChunk::VideoHits { status, works } => {
                             this.cmdk.stream_statuses.push(status);
                             this.cmdk.video_raw_hits.extend(works);
-                            let followed: BTreeSet<String> = this
-                                .tasks
-                                .read(cx)
-                                .service()
+                            let svc = this.tasks.read(cx).service();
+                            let followed: BTreeSet<String> = svc
                                 .list_followed_works()
                                 .unwrap_or_default()
                                 .into_iter()
                                 .map(|f| f.merge_key)
                                 .collect();
+                            let splits = svc.list_video_merge_splits().unwrap_or_default();
                             this.cmdk.merged_videos = solen_app::merge_video_works(
                                 this.cmdk.video_raw_hits.clone(),
-                                &BTreeSet::new(),
+                                &splits,
                                 &followed,
                             );
                         }
@@ -1883,8 +1893,9 @@ impl PlacesState {
                         }
                     }
                     cx.notify();
+                    true
                 });
-                if alive.is_err() {
+                if !matches!(keep_going, Ok(true)) {
                     break;
                 }
             }

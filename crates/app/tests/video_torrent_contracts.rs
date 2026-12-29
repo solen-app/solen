@@ -871,6 +871,39 @@ fn video_and_torrent_multi_source_end_to_end() {
             .is_empty()
     );
 
+    // 11. 审查回归断言：流式取消不误熔断、非法 infohash 被拦截
+    let before_failures: BTreeMap<String, u32> = service
+        .list_plugin_instances(Some(InstanceContractKind::Video))
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.id, i.consecutive_failures))
+        .collect();
+    let (_rx_cancel, cancel_tok) = service.start_cross_source_search("沙丘".to_owned(), true, true);
+    cancel_tok.cancel();
+    let (_rx_cancel2, cancel_tok2) =
+        service.start_cross_source_search("沙丘".to_owned(), true, true);
+    cancel_tok2.cancel();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    for inst in service
+        .list_plugin_instances(Some(InstanceContractKind::Video))
+        .unwrap()
+    {
+        assert_eq!(
+            inst.consecutive_failures,
+            before_failures.get(&inst.id).copied().unwrap_or(0),
+            "取消流式搜索绝不能误增加实例连续失败次数"
+        );
+    }
+
+    let mut bad_bt = top_bt.clone();
+    bad_bt.infohash = "not-a-valid-hash&tr=https://evil.test?passkey=leak".to_owned();
+    assert!(
+        rt.block_on(service.enqueue_merged_torrent(bad_bt, None, false))
+            .unwrap()
+            .is_err(),
+        "非法 infohash 必须被拒绝"
+    );
+
     assert_eq!(
         leaked_credential_headers.load(Ordering::Relaxed),
         0,

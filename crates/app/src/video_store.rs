@@ -82,8 +82,8 @@ pub(crate) fn migrate_v45(tx: &Transaction<'_>) -> Result<(), Error> {
         CREATE TABLE isolated_favorite (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             contract TEXT NOT NULL CHECK (contract IN ('video', 'torrent', 'storage', 'generic')),
-            plugin_id TEXT NOT NULL CHECK (plugin_id != ''),
-            instance_id TEXT,
+            plugin_id TEXT NOT NULL CHECK (plugin_id != '') REFERENCES plugin (id) ON DELETE CASCADE,
+            instance_id TEXT REFERENCES plugin_instance (id) ON DELETE CASCADE,
             account_id TEXT,
             item_key TEXT NOT NULL CHECK (item_key != ''),
             title TEXT NOT NULL CHECK (title != ''),
@@ -282,10 +282,64 @@ pub(crate) fn update_instance(
         .ok_or_else(|| Error::Corrupt(format!("更新后的 plugin_instance {} 未能读回", cur.id)))
 }
 
-/// 删除指定实例。
+/// 删除指定实例，并在同一事务内清理关联的拆开合并记忆与追更来源引用（隔离收藏由外键级联清理）。
 pub(crate) fn delete_instance(tx: &Transaction<'_>, id: &str) -> Result<bool, Error> {
+    let existing = get_instance(tx, id)?;
     let changed = tx.execute("DELETE FROM plugin_instance WHERE id = ?1", params![id])?;
+    if changed > 0
+        && let Some(inst) = existing
+    {
+        let split_prefix = format!("{}::{}::", inst.plugin_id, inst.id);
+        cleanup_splits_with_prefix(tx, &split_prefix)?;
+        prune_follow_sources(tx, |src| {
+            !(src.plugin_id == inst.plugin_id && src.instance_id == inst.id)
+        })?;
+    }
     Ok(changed > 0)
+}
+
+/// 卸载插件时清理不走表级外键级联的拆开记忆与追更来源引用（`plugin_instance` 与 `isolated_favorite` 已由外键级联清理）。
+pub(crate) fn cleanup_plugin_video_data(
+    tx: &Transaction<'_>,
+    plugin_id: &str,
+) -> Result<(), Error> {
+    let split_prefix = format!("{plugin_id}::");
+    cleanup_splits_with_prefix(tx, &split_prefix)?;
+    prune_follow_sources(tx, |src| src.plugin_id != plugin_id)?;
+    Ok(())
+}
+
+fn cleanup_splits_with_prefix(tx: &Transaction<'_>, prefix: &str) -> Result<(), Error> {
+    let keys: Vec<String> = list_merge_splits(tx)?
+        .into_iter()
+        .filter(|k| k.starts_with(prefix))
+        .collect();
+    for key in keys {
+        tx.execute(
+            "DELETE FROM video_merge_split WHERE work_ref_key = ?1",
+            params![key],
+        )?;
+    }
+    Ok(())
+}
+
+fn prune_follow_sources(
+    tx: &Transaction<'_>,
+    keep: impl Fn(&WorkSourceRef) -> bool,
+) -> Result<(), Error> {
+    let works = list_followed_works(tx)?;
+    for mut fw in works {
+        let before = fw.sources.len();
+        fw.sources.retain(&keep);
+        if fw.sources.len() != before {
+            if fw.sources.is_empty() {
+                delete_followed_work(tx, &fw.merge_key)?;
+            } else {
+                upsert_followed_work(tx, &fw)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 记录某次实例调用成功：刷新延迟并重置连续失败与熔断状态。
@@ -869,7 +923,27 @@ mod tests {
         assert_eq!(list_search_history(&tx, 10).unwrap().len(), 1);
         assert_eq!(clear_search_history(&tx).unwrap(), 1);
 
-        // 隔离收藏：同 item_key 不同 instance_id 互相独立
+        // 隔离收藏：同 item_key 不同 instance_id 互相独立，且受 plugin/plugin_instance 外键级联保护
+        seed_plugin(&tx, "vod");
+        for inst_id in ["i1", "i2"] {
+            insert_instance(
+                &tx,
+                inst_id,
+                &NewPluginInstance {
+                    plugin_id: "vod".to_owned(),
+                    contract: InstanceContractKind::Video,
+                    name: format!("节点 {inst_id}"),
+                    fields: BTreeMap::from([(
+                        "api".to_owned(),
+                        serde_json::json!(format!("https://{inst_id}.example.org/api")),
+                    )]),
+                    enabled: true,
+                    is_adult: false,
+                },
+                150,
+            )
+            .unwrap();
+        }
         let f1 = toggle_isolated_favorite(
             &tx,
             &NewIsolatedFavorite {
@@ -925,6 +999,49 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+
+        // 删除实例时级联清理 isolated_favorite、video_merge_split 与裁剪 video_follow
+        add_merge_split(&tx, "vod::i2::w1", 210).unwrap();
+        upsert_followed_work(
+            &tx,
+            &FollowedWork {
+                merge_key: "tmdb:999".to_owned(),
+                title: "级联清理验证".to_owned(),
+                year: Some(2026),
+                kind: "movie".to_owned(),
+                poster: None,
+                identities: VideoIdentities::default(),
+                sources: vec![WorkSourceRef {
+                    plugin_id: "vod".to_owned(),
+                    instance_id: "i2".to_owned(),
+                    instance_name: "节点 i2".to_owned(),
+                    work_id: "w1".to_owned(),
+                    latency_ms: Some(12),
+                    circuit_open: false,
+                }],
+                known_episodes: vec!["正片".to_owned()],
+                new_episodes_count: 0,
+                auto_enqueue: false,
+                last_checked_at: Some(210),
+                created_at: 210,
+            },
+        )
+        .unwrap();
+        assert!(delete_instance(&tx, "i2").unwrap());
+        assert!(
+            list_isolated_favorites(&tx, Some("video"), Some("vod"), Some("i2"), None)
+                .unwrap()
+                .is_empty(),
+            "删除实例应由外键级联清理该实例收藏"
+        );
+        assert!(
+            !list_merge_splits(&tx).unwrap().contains("vod::i2::w1"),
+            "删除实例应清理对应的拆开合并记忆"
+        );
+        assert!(
+            list_followed_works(&tx).unwrap().is_empty(),
+            "追更作品的全部来源被删除后应清理空追更记录"
         );
         tx.commit().unwrap();
     }

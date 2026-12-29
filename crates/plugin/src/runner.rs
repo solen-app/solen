@@ -1708,10 +1708,20 @@ impl Runner {
             };
         }
 
+        let deadline = tokio::time::Instant::now() + limit;
+        let timeout_secs = limit.as_secs().max(1);
         let _slot = tokio::select! {
-            slot = self.slots.acquire() => slot.map_err(|_| PluginError::Replacing)?,
+            waited = tokio::time::timeout_at(deadline, self.slots.acquire()) => match waited {
+                Ok(Ok(slot)) => slot,
+                Ok(Err(_)) => return Err(PluginError::Replacing),
+                Err(_) => return Err(PluginError::TimedOut(timeout_secs)),
+            },
             () = cancel.cancelled() => return Err(PluginError::Cancelled),
         };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(PluginError::TimedOut(timeout_secs));
+        }
         let idle = self
             .idle
             .lock()
@@ -1721,7 +1731,12 @@ impl Runner {
         let alive = idle.and_then(|mut w| w.alive().then_some(w));
         let mut worker = match alive {
             Some(w) => w,
-            None => self.spawn_and_greet(&[], cancel).await?.0,
+            None => {
+                match tokio::time::timeout(remaining, self.spawn_and_greet(&[], cancel)).await {
+                    Ok(res) => res?.0,
+                    Err(_) => return Err(PluginError::TimedOut(timeout_secs)),
+                }
+            }
         };
         if let Some(proxy_str) = payload.get("proxy").and_then(serde_json::Value::as_str) {
             proxy_str.clone_into(&mut worker.proxy);
@@ -1741,8 +1756,12 @@ impl Runner {
             worker.stop().await;
             return Err(PluginError::Crashed(detail));
         }
-        let timeout_secs = limit.as_secs();
-        let (env, worker) = recv_final_envelope(worker, id, limit, cancel, || {
+        let io_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if io_remaining.is_zero() {
+            worker.stop().await;
+            return Err(PluginError::TimedOut(timeout_secs));
+        }
+        let (env, worker) = recv_final_envelope(worker, id, io_remaining, cancel, || {
             PluginError::TimedOut(timeout_secs)
         })
         .await?;

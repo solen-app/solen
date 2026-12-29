@@ -149,7 +149,7 @@ impl VideoState {
                 } else {
                     tr!("未探测", "未探測", "Unprobed").to_owned()
                 };
-                let display_url = inst.primary_url().unwrap_or_default();
+                let display_url = inst.display_url().unwrap_or_default();
                 let id_toggle = inst.id.clone();
                 let next_enabled = !inst.enabled;
                 let id_reset = inst.id.clone();
@@ -437,21 +437,22 @@ impl VideoState {
                     .items
                     .iter()
                     .map(|item| {
+                        let safe_display = solen_app::sanitize_url_for_display(&item.raw_input);
                         let (title, msg, badge_text, badge_color) = match &item.status {
                             BatchImportItemStatus::Ok { name, latency_ms } => (
                                 name.clone(),
-                                item.raw_input.clone(),
+                                safe_display,
                                 tr_format!("可用 · {latency_ms} ms", "可用 · {latency_ms} ms", "OK · {latency_ms} ms"),
                                 theme::accent(),
                             ),
                             BatchImportItemStatus::Duplicate { existing_name } => (
-                                item.raw_input.clone(),
+                                safe_display,
                                 tr_format!("与已有实例「{existing_name}」地址重复", "與已有實例「{existing_name}」位址重複", "Duplicate of {existing_name}"),
                                 tr!("重复跳过", "重複略過", "Duplicate").to_owned(),
                                 theme::ink_3(),
                             ),
                             BatchImportItemStatus::Failed { reason } => (
-                                item.raw_input.clone(),
+                                safe_display,
                                 reason.clone(),
                                 tr!("失败剔除", "失敗剔除", "Failed").to_owned(),
                                 theme::warn(),

@@ -1592,11 +1592,15 @@ pub struct TorrentFileEntry {
 
 /// 规范化 BT `infohash`：支持 40 位十六进制（转小写）与 32 位 RFC 4648 Base32（解码为 40 位小写十六进制）。
 pub fn normalize_infohash(raw: &str) -> Option<String> {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("urn:btih:")
-        .or_else(|| raw.trim().strip_prefix("URN:BTIH:"))
-        .unwrap_or(raw.trim());
+    let raw_trimmed = raw.trim();
+    let trimmed = if raw_trimmed
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:btih:"))
+    {
+        &raw_trimmed[9..]
+    } else {
+        raw_trimmed
+    };
     if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Some(trimmed.to_ascii_lowercase());
     }
@@ -1710,6 +1714,9 @@ fn validate_video_work(work: &mut VideoWork, prefix: &str) -> Result<(), String>
 /// 解析并校验 `video.categories` 响应（支持 `{"categories": [...]}` 或直接数组 `[...]`）。
 pub fn parse_video_categories_ok(value: serde_json::Value) -> Result<Vec<VideoCategory>, String> {
     let raw_list = if let Some(obj) = value.as_object() {
+        if obj.len() != 1 || !obj.contains_key("categories") {
+            return Err("video.categories 对象响应仅允许包含 categories 字段".to_owned());
+        }
         obj.get("categories")
             .cloned()
             .ok_or_else(|| "video.categories 响应缺少 categories 字段".to_owned())?
@@ -1840,18 +1847,36 @@ pub fn parse_torrent_search_ok(value: serde_json::Value) -> Result<TorrentSearch
             ));
         };
         item.infohash = norm_hash;
-        if let Some(pub_at) = &item.published_at {
-            validate_single_line(pub_at, &format!("torrents[{idx}].published_at"), 64)?;
+        if let Some(pub_at) = item.published_at.as_deref() {
+            let t = pub_at.trim();
+            if t.is_empty() {
+                item.published_at = None;
+            } else {
+                validate_single_line(t, &format!("torrents[{idx}].published_at"), 64)?;
+                item.published_at = Some(t.to_owned());
+            }
         }
-        if let Some(cat) = &item.category {
-            validate_single_line(cat, &format!("torrents[{idx}].category"), 64)?;
+        if let Some(cat) = item.category.as_deref() {
+            let t = cat.trim();
+            if t.is_empty() {
+                item.category = None;
+            } else {
+                validate_single_line(t, &format!("torrents[{idx}].category"), 64)?;
+                item.category = Some(t.to_owned());
+            }
         }
-        if let Some(magnet) = &item.magnet
-            && (!magnet.starts_with("magnet:?")
-                || magnet.len() > 2048
-                || magnet.chars().any(char::is_control))
-        {
-            return Err(format!("torrents[{idx}].magnet 不是合法的磁力链接"));
+        if let Some(magnet) = item.magnet.as_deref() {
+            let t = magnet.trim();
+            if t.is_empty() {
+                item.magnet = None;
+            } else if !t.starts_with("magnet:?")
+                || t.len() > 2048
+                || t.chars().any(char::is_control)
+            {
+                return Err(format!("torrents[{idx}].magnet 不是合法的磁力链接"));
+            } else {
+                item.magnet = Some(t.to_owned());
+            }
         }
     }
     Ok(out)
@@ -1860,6 +1885,9 @@ pub fn parse_torrent_search_ok(value: serde_json::Value) -> Result<TorrentSearch
 /// 解析并校验 `torrent.files` 响应（支持 `{"files": [...]}` 或直接数组 `[...]`）。
 pub fn parse_torrent_files_ok(value: serde_json::Value) -> Result<Vec<TorrentFileEntry>, String> {
     let raw_list = if let Some(obj) = value.as_object() {
+        if obj.len() != 1 || !obj.contains_key("files") {
+            return Err("torrent.files 对象响应仅允许包含 files 字段".to_owned());
+        }
         obj.get("files")
             .cloned()
             .ok_or_else(|| "torrent.files 响应缺少 files 字段".to_owned())?

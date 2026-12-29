@@ -90,8 +90,17 @@ impl Handle {
 
     /// 手动添加单条同构多源实例。
     pub fn add_plugin_instance(&self, input: NewPluginInstance) -> Result<PluginInstance, Error> {
-        self.shared
+        let runner = self
+            .shared
             .ensure_contract_plugin(&input.plugin_id, input.contract)?;
+        let spec = Shared::instances_spec_for(&runner, input.contract);
+        crate::video::validate_instance_fields_against_spec(&input.fields, spec.as_ref())
+            .map_err(Error::InvalidInput)?;
+        if input.name.trim().is_empty() || input.name.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(
+                "实例名称不能为空且不可包含控制字符".to_owned(),
+            ));
+        }
         let id = next_instance_id(input.contract);
         let now = unix_now();
         let inst = self
@@ -165,7 +174,7 @@ impl Handle {
         })
     }
 
-    /// 批量导入阶段二：仅将预览中状态为 `Ok` 的条目落库，重复与失败项绝不写入。
+    /// 批量导入阶段二：在 SQLite 写事务内重新去重与校验字段，仅将有效且未重复的 `Ok` 条目落库。
     pub fn commit_batch_import_instances(
         &self,
         preview: BatchImportPreview,
@@ -173,13 +182,39 @@ impl Handle {
         let Some(contract) = preview.contract else {
             return Err(Error::InvalidInput("批量导入预览缺少契约类型".to_owned()));
         };
-        self.shared
+        let runner = self
+            .shared
             .ensure_contract_plugin(&preview.plugin_id, contract)?;
+        let spec = Shared::instances_spec_for(&runner, contract);
         let now = unix_now();
         let inserted = self.shared.write(|tx| {
+            let mut known_urls: BTreeSet<String> = video_store::list_instances(tx, Some(contract))?
+                .into_iter()
+                .filter(|inst| inst.plugin_id == preview.plugin_id)
+                .filter_map(|inst| inst.primary_url().and_then(|u| normalize_instance_url(&u)))
+                .collect();
             let mut out = Vec::new();
             for item in &preview.items {
                 if let BatchImportItemStatus::Ok { name, latency_ms } = &item.status {
+                    let clean_name = name.trim();
+                    if clean_name.is_empty() || clean_name.chars().any(char::is_control) {
+                        continue;
+                    }
+                    if crate::video::validate_instance_fields_against_spec(
+                        &item.fields,
+                        spec.as_ref(),
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    if let Some(norm) = item.normalized_url.clone().or_else(|| {
+                        crate::video::extract_primary_url_from_fields(&item.fields)
+                            .and_then(|u| normalize_instance_url(&u))
+                    }) && !known_urls.insert(norm)
+                    {
+                        continue;
+                    }
                     let id = next_instance_id(contract);
                     let inst = video_store::insert_instance(
                         tx,
@@ -187,7 +222,7 @@ impl Handle {
                         &NewPluginInstance {
                             plugin_id: preview.plugin_id.clone(),
                             contract,
-                            name: name.clone(),
+                            name: clean_name.to_owned(),
                             fields: item.fields.clone(),
                             enabled: true,
                             is_adult: item.is_adult,
@@ -288,12 +323,7 @@ impl Handle {
                 .await?;
             let title = format!("{} - {}", detail.work.title, resolved.episode_name);
             // 严格跨源隔离：剥离任何私有凭据头（Cookie / Authorization / API Key 等），仅保留必要防盗链头
-            let safe_headers: Vec<(String, String)> = resolved
-                .headers
-                .iter()
-                .filter(|(k, _)| !crate::video::is_sensitive_field_key(k))
-                .cloned()
-                .collect();
+            let safe_headers = crate::video::sanitize_video_resolve_headers(&resolved.headers);
             let item = PlaceDownloadItem::Direct {
                 title: Some(title),
                 url: resolved.url.clone(),
@@ -310,6 +340,11 @@ impl Handle {
                 .ok_or_else(|| Error::InvalidInput("未能创建分集下载任务".to_owned()))?;
             Ok((task_id, resolved))
         })
+    }
+
+    /// 读取已持久化的手动拆开合并键集合（供 `⌘K` 与海报墙共用）。
+    pub fn list_video_merge_splits(&self) -> Result<BTreeSet<String>, Error> {
+        self.shared.write(video_store::list_merge_splits)
     }
 
     /// 持久化手动拆开某部合并作品中的指定来源（或多个来源）。
@@ -453,7 +488,9 @@ impl Handle {
     ) -> JoinHandle<Result<TaskId, Error>> {
         let handle = self.clone();
         self.runtime().spawn(async move {
-            let magnet = build_clean_magnet_uri(&item.infohash, &item.name);
+            let norm_hash = solen_plugin::normalize_infohash(&item.infohash)
+                .ok_or_else(|| Error::InvalidInput("磁力 infohash 格式无效".to_owned()))?;
+            let magnet = build_clean_magnet_uri(&norm_hash, &item.name);
             let url = Url::parse(&magnet)
                 .map_err(|err| Error::InvalidInput(format!("构造磁力链接失败：{err}")))?;
             let base_folder = match folder {
@@ -630,6 +667,58 @@ impl Shared {
             )));
         }
         Ok(runner)
+    }
+
+    fn instances_spec_for(
+        runner: &Runner,
+        contract: InstanceContractKind,
+    ) -> Option<solen_plugin::InstancesSpec> {
+        let provides = runner.plugin().manifest.provides.as_ref()?;
+        match contract {
+            InstanceContractKind::Video => provides.video.as_ref()?.instances.clone(),
+            InstanceContractKind::Torrent => provides.torrent.as_ref()?.instances.clone(),
+        }
+    }
+
+    /// 严格解析并校验某来源当前是否允许被调用：
+    /// 若实例已删除、已停用、标为成人内容、处于熔断期，或所属多源插件缺失实例配置，一律拒绝（绝不回退为 `payload = None`）。
+    fn resolve_usable_instance(
+        runner: &Runner,
+        instances_map: &BTreeMap<String, PluginInstance>,
+        plugin_id: &str,
+        instance_id: Option<&str>,
+        contract: InstanceContractKind,
+        now_ms: i64,
+    ) -> Result<Option<PluginInstance>, String> {
+        let requires_instance = Self::instances_spec_for(runner, contract).is_some();
+        let clean_id = instance_id.map(str::trim).filter(|s| !s.is_empty());
+        match clean_id {
+            Some(id) => {
+                let Some(inst) = instances_map.get(id) else {
+                    return Err("对应实例已被删除，已自动跳过".to_owned());
+                };
+                if inst.plugin_id != plugin_id || inst.contract != contract {
+                    return Err("实例与所属插件或契约不匹配".to_owned());
+                }
+                if !inst.enabled {
+                    return Err("该实例已停用".to_owned());
+                }
+                if inst.is_adult {
+                    return Err("成人实例默认不参与自动请求".to_owned());
+                }
+                if inst.is_circuit_open(now_ms) {
+                    return Err("该节点处于熔断冷却期，已自动跳过".to_owned());
+                }
+                Ok(Some(inst.clone()))
+            }
+            None => {
+                if requires_instance {
+                    Err("多源插件调用缺少有效实例标识".to_owned())
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     fn proxy_for_video_plugin(&self, plugin_id: &str) -> Result<Option<Url>, Error> {
@@ -904,6 +993,28 @@ impl Shared {
         let mut seen_in_batch: BTreeMap<String, String> = BTreeMap::new();
 
         for (slot_idx, cand) in candidates.into_iter().enumerate() {
+            if let Err(reason) =
+                crate::video::validate_instance_fields_against_spec(&cand.fields, spec.as_ref())
+            {
+                let safe_raw = cand
+                    .normalized_url
+                    .as_deref()
+                    .map(crate::video::sanitize_url_for_display)
+                    .unwrap_or_else(|| {
+                        let redacted =
+                            crate::video::redact_instance_fields(&cand.fields, spec.as_ref());
+                        serde_json::to_string(&redacted).unwrap_or_else(|_| "<invalid>".to_owned())
+                    });
+                results[slot_idx] = Some(BatchImportPreviewItem {
+                    index: cand.index,
+                    raw_input: safe_raw,
+                    normalized_url: cand.normalized_url,
+                    fields: cand.fields,
+                    is_adult: cand.is_adult,
+                    status: BatchImportItemStatus::Failed { reason },
+                });
+                continue;
+            }
             if let Some(norm) = &cand.normalized_url {
                 if let Some(existing_name) = known_urls
                     .get(norm)
@@ -912,7 +1023,7 @@ impl Shared {
                 {
                     results[slot_idx] = Some(BatchImportPreviewItem {
                         index: cand.index,
-                        raw_input: cand.raw_input,
+                        raw_input: crate::video::sanitize_url_for_display(&cand.raw_input),
                         normalized_url: cand.normalized_url,
                         fields: cand.fields,
                         is_adult: cand.is_adult,
@@ -920,10 +1031,9 @@ impl Shared {
                     });
                     continue;
                 }
-                let batch_label = cand
-                    .explicit_name
-                    .clone()
-                    .unwrap_or_else(|| cand.raw_input.clone());
+                let batch_label = cand.explicit_name.clone().unwrap_or_else(|| {
+                    crate::video::default_display_name_from_url(&cand.raw_input)
+                });
                 seen_in_batch.insert(norm.clone(), batch_label);
             }
             to_probe.push((slot_idx, cand));
@@ -977,11 +1087,16 @@ impl Shared {
                         reason: err.to_string(),
                     },
                 };
+                let safe_raw = cand
+                    .normalized_url
+                    .as_deref()
+                    .map(crate::video::sanitize_url_for_display)
+                    .unwrap_or_else(|| crate::video::sanitize_url_for_display(&cand.raw_input));
                 (
                     slot_idx,
                     BatchImportPreviewItem {
                         index: cand.index,
-                        raw_input: cand.raw_input,
+                        raw_input: safe_raw,
                         normalized_url: cand.normalized_url,
                         fields: cand.fields,
                         is_adult: cand.is_adult,
@@ -1220,27 +1335,9 @@ impl Shared {
         let mut set = tokio::task::JoinSet::new();
         for (idx, mut src) in work.sources.clone().into_iter().enumerate() {
             let shared = Arc::clone(self);
-            let inst_opt = if src.instance_id.is_empty() {
-                None
-            } else {
-                instances_map.get(&src.instance_id).cloned()
-            };
+            let instances_snapshot = instances_map.clone();
             let cancel = cancel.clone();
             set.spawn(async move {
-                if let Some(inst) = &inst_opt
-                    && inst.is_circuit_open(now_ms)
-                {
-                    src.circuit_open = true;
-                    return (
-                        idx,
-                        None,
-                        VideoSourceLineGroup {
-                            source: src,
-                            lines: Vec::new(),
-                            error: Some("该节点处于熔断冷却期，已自动跳过".to_owned()),
-                        },
-                    );
-                }
                 let Ok(runner) =
                     shared.ensure_contract_plugin(&src.plugin_id, InstanceContractKind::Video)
                 else {
@@ -1253,6 +1350,30 @@ impl Shared {
                             error: Some("所属插件未启用或不可用".to_owned()),
                         },
                     );
+                };
+                let inst_opt = match Shared::resolve_usable_instance(
+                    &runner,
+                    &instances_snapshot,
+                    &src.plugin_id,
+                    Some(&src.instance_id),
+                    InstanceContractKind::Video,
+                    now_ms,
+                ) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        if reason.contains("熔断") {
+                            src.circuit_open = true;
+                        }
+                        return (
+                            idx,
+                            None,
+                            VideoSourceLineGroup {
+                                source: src,
+                                lines: Vec::new(),
+                                error: Some(reason),
+                            },
+                        );
+                    }
                 };
                 let proxy = shared.proxy_for_video_plugin(&src.plugin_id).ok().flatten();
                 let payload = inst_opt.as_ref().map(PluginInstance::to_call_payload);
@@ -1446,17 +1567,32 @@ impl Shared {
         let mut last_error = String::new();
 
         for (attempt_idx, cand) in plan.into_iter().enumerate() {
-            let inst_opt = if cand.group.source.instance_id.is_empty() {
-                None
-            } else {
-                instances_map.get(&cand.group.source.instance_id).cloned()
-            };
             let runner = match self
                 .ensure_contract_plugin(&cand.group.source.plugin_id, InstanceContractKind::Video)
             {
                 Ok(r) => r,
                 Err(e) => {
                     last_error = e.to_string();
+                    if attempt_idx == 0 {
+                        first_failure = Some(format!(
+                            "{} / {}",
+                            cand.group.source.instance_name, cand.line.name
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let inst_opt = match Shared::resolve_usable_instance(
+                &runner,
+                &instances_map,
+                &cand.group.source.plugin_id,
+                Some(&cand.group.source.instance_id),
+                InstanceContractKind::Video,
+                unix_now_ms(),
+            ) {
+                Ok(v) => v,
+                Err(reason) => {
+                    last_error = reason;
                     if attempt_idx == 0 {
                         first_failure = Some(format!(
                             "{} / {}",
@@ -1609,10 +1745,12 @@ impl Shared {
                         .video_resolve_with_failover(&detail, inst_id, line_id, ep_id, ep_name)
                         .await
                     {
+                        let safe_headers =
+                            crate::video::sanitize_video_resolve_headers(&resolved.headers);
                         let item = PlaceDownloadItem::Direct {
                             title: Some(format!("{} - {}", fw.title, resolved.episode_name)),
                             url: resolved.url,
-                            headers: resolved.headers,
+                            headers: safe_headers,
                             expected_checksum: None,
                         };
                         if self
@@ -1778,6 +1916,7 @@ impl Shared {
         let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS);
         let cancel = CancellationToken::new();
 
+        let now_ms = unix_now_ms();
         for hit in &item.hit_sources {
             let Ok(runner) =
                 self.ensure_contract_plugin(&hit.plugin_id, InstanceContractKind::Torrent)
@@ -1787,11 +1926,17 @@ impl Shared {
             if !runner.plugin().manifest.ops.contains(&Op::TorrentFiles) {
                 continue;
             }
-            let payload = hit
-                .instance_id
-                .as_deref()
-                .and_then(|id| instances_map.get(id))
-                .map(PluginInstance::to_call_payload);
+            let Ok(inst_opt) = Shared::resolve_usable_instance(
+                &runner,
+                &instances_map,
+                &hit.plugin_id,
+                hit.instance_id.as_deref(),
+                InstanceContractKind::Torrent,
+                now_ms,
+            ) else {
+                continue;
+            };
+            let payload = inst_opt.as_ref().map(PluginInstance::to_call_payload);
             let proxy = self.proxy_for_video_plugin(&hit.plugin_id).ok().flatten();
             if let Ok(files) = runner
                 .torrent_files(
@@ -1940,6 +2085,11 @@ impl Shared {
                                 });
                             }
                             Err(err) => {
+                                if matches!(err, PluginError::Cancelled)
+                                    || cancel_item.is_cancelled()
+                                {
+                                    return;
+                                }
                                 if let Some(inst) = &target.instance {
                                     let _ = shared.write(|db_tx| {
                                         video_store::record_instance_failure(
@@ -2024,6 +2174,11 @@ impl Shared {
                                 });
                             }
                             Err(err) => {
+                                if matches!(err, PluginError::Cancelled)
+                                    || cancel_item.is_cancelled()
+                                {
+                                    return;
+                                }
                                 if let Some(inst) = &target.instance {
                                     let _ = shared.write(|db_tx| {
                                         video_store::record_instance_failure(

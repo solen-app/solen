@@ -78,6 +78,11 @@ impl PluginInstance {
     pub fn primary_url(&self) -> Option<String> {
         extract_primary_url_from_fields(&self.fields)
     }
+
+    /// 返回脱敏后的主接口展示地址（剥离 userinfo 与 query/fragment 敏感参数）。
+    pub fn display_url(&self) -> Option<String> {
+        self.primary_url().map(|u| sanitize_url_for_display(&u))
+    }
 }
 
 /// 新增同构插件实例入参。
@@ -386,6 +391,92 @@ pub fn is_sensitive_field_key(key: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+/// 剥离跨源视频解析返回中的敏感凭据头（Cookie / Authorization / API Key 等），仅保留必要防盗链头。
+pub fn sanitize_video_resolve_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| !is_sensitive_field_key(k))
+        .cloned()
+        .collect()
+}
+
+/// 供界面与错误消息展示的安全 URL：剥离 userinfo（账号口令）、query 参数（如 `?apikey=...`）与 fragment。
+pub fn sanitize_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    "<redacted>".to_owned()
+}
+
+/// 从 URL 提取不含凭据与查询串的默认显示名（优先 host，回退脱敏地址）。
+pub fn default_display_name_from_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+        && !host.is_empty()
+    {
+        return host.to_owned();
+    }
+    let safe = sanitize_url_for_display(trimmed);
+    if safe.is_empty() || safe == "<redacted>" {
+        "未命名实例".to_owned()
+    } else {
+        safe
+    }
+}
+
+/// 按插件 `InstancesSpec` 校验实例字段：要求至少含 1 个非空值，且全部 `required` 字段非空。
+pub fn validate_instance_fields_against_spec(
+    fields: &BTreeMap<String, serde_json::Value>,
+    spec: Option<&InstancesSpec>,
+) -> Result<(), String> {
+    let has_any_non_empty = fields.values().any(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    });
+    if !has_any_non_empty {
+        return Err("实例配置字段不能为空".to_owned());
+    }
+    if let Some(s) = spec {
+        for field in &s.fields {
+            let (key, required, label) = match field {
+                UiField::Text {
+                    key,
+                    required,
+                    label,
+                    ..
+                }
+                | UiField::Password {
+                    key,
+                    required,
+                    label,
+                    ..
+                } => (key.as_str(), *required, label.as_str()),
+                _ => continue,
+            };
+            if required {
+                let present = fields
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| !v.trim().is_empty());
+                if !present {
+                    return Err(format!("缺少必填字段「{label}」({key})"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 生成供诊断日志使用的脱敏实例字段摘要（仅保留非敏感键，敏感键一律替换为 `<redacted>`）。

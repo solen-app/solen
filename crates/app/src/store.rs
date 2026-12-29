@@ -2176,8 +2176,9 @@ pub(crate) fn put_plugin(tx: &Transaction<'_>, row: &PluginRow) -> Result<(), Er
     Ok(())
 }
 
-/// 删掉插件 `id` 的记录（指向它的 `site_plugin` 记录随之删掉）。
+/// 删掉插件 `id` 的记录（指向它的 `site_plugin`、`plugin_instance`、`isolated_favorite` 级联删除，并同步清理追更与拆开记忆）。
 pub(crate) fn delete_plugin(tx: &Transaction<'_>, id: &str) -> Result<(), Error> {
+    crate::video_store::cleanup_plugin_video_data(tx, id)?;
     tx.execute("DELETE FROM plugin WHERE id = ?1", [id])?;
     Ok(())
 }
