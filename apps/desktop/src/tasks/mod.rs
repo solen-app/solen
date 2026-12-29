@@ -81,6 +81,8 @@ pub enum TasksEvent {
     PostprocessPresetsChanged,
     /// 直播预约状态发生了变化
     LiveReservationChanged,
+    /// 同构多源实例、影视追更、搜索历史或隔离收藏发生了变化
+    VideoStateChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
     BrowserUi(crate::native_messaging::BrowserUiAction),
     /// 新建了预览态批次；若由单任务解析返回 `Entries` 转化而来，附带被替换的原占位 `TaskId`
@@ -778,6 +780,9 @@ impl Tasks {
                     self.pipeline_presets = presets;
                 }
                 cx.emit(TasksEvent::PostprocessPresetsChanged);
+            }
+            Event::VideoStateChanged => {
+                cx.emit(TasksEvent::VideoStateChanged);
             }
             Event::LiveReservationChanged(reservation) => {
                 if !Self::is_sentinel_live_reservation(&reservation) {

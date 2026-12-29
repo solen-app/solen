@@ -510,73 +510,81 @@ impl Render for PasteBar {
                 tr!("直接开始 ↵", "直接開始 ↵", "Start ↵")
             };
 
-            let inline_pp_chip = div()
-                .id("standby-postprocess-trigger")
-                .relative()
-                .flex_none()
-                .h(px(34.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if pp.open {
-                    theme::alpha(theme::accent(), 0.48)
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .bg(if pp.open || pp.explicit {
-                    theme::alpha(theme::accent(), 0.12)
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .hover(|s| s.bg(theme::hover()))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .key_context(widgets::CONTROL_CONTEXT)
-                .tab_index(0)
-                .focus_visible(widgets::focus_ring_style)
-                .on_click(cx.listener(|_, _, _, cx| {
-                    cx.stop_propagation();
-                    cx.emit(PasteEvent::TogglePostprocess);
-                }))
-                .on_key_down(cx.listener(|_, event, _, cx| {
-                    if widgets::is_keyboard_activate(event) {
+            let inline_pp_chip =
+                div()
+                    .id("standby-postprocess-trigger")
+                    .relative()
+                    .flex_none()
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if pp.open {
+                        theme::alpha(theme::accent(), 0.48)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .bg(if pp.open || pp.explicit {
+                        theme::alpha(theme::accent(), 0.12)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.5))
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                         cx.emit(PasteEvent::TogglePostprocess);
-                    }
-                }))
-                .when(pp.show_prefix, |chip| {
-                    chip.child(div().text_color(theme::ink_3()).child(tr!(
-                        "后处理",
-                        "後處理",
-                        "Post"
-                    )))
-                })
-                .child(
-                    div()
-                        .max_w(px(116.))
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if pp.explicit {
-                            theme::accent()
-                        } else {
-                            theme::ink()
-                        })
-                        .child(pp.label),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(if pp.open {
+                    }))
+                    .on_key_down(cx.listener(|_, event, _, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            cx.emit(PasteEvent::TogglePostprocess);
+                        }
+                    }))
+                    .child(Icon::new(IconName::ListFilter).size(px(13.)).text_color(
+                        if pp.explicit {
                             theme::accent()
                         } else {
                             theme::ink_3()
-                        })
-                        .child(if pp.open { "▴" } else { "▾" }),
-                )
-                .child(widgets::anchor_probe(&self.anchors, "standby-postprocess"));
+                        },
+                    ))
+                    .when(pp.show_prefix, |chip| {
+                        chip.child(div().text_color(theme::ink_3()).child(tr!(
+                            "后处理",
+                            "後處理",
+                            "Post"
+                        )))
+                    })
+                    .child(
+                        div()
+                            .max_w(px(116.))
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if pp.explicit {
+                                theme::accent()
+                            } else {
+                                theme::ink()
+                            })
+                            .child(pp.label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(if pp.open {
+                                theme::accent()
+                            } else {
+                                theme::ink_3()
+                            })
+                            .child(if pp.open { "▴" } else { "▾" }),
+                    )
+                    .child(widgets::anchor_probe(&self.anchors, "standby-postprocess"));
 
             dock.child(lead_icon)
                 .child(

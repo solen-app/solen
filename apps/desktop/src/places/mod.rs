@@ -67,6 +67,10 @@ pub enum PlacesEvent {
     },
     /// 在下载功能区定位并选中刚由 `⌘K` 创建入队的任务。
     RevealTask(TaskId),
+    /// 从 `⌘K` 打开一部影视作品详情页。
+    OpenVideoWork(Box<solen_app::MergedVideoWork>),
+    /// 从 `⌘K` 为磁力条目开启边下边播。
+    StartStreamTask { task_id: TaskId, title: String },
     /// 向主窗口通知条发送反馈消息。
     Tell(String),
 }
@@ -249,8 +253,6 @@ pub struct PlacesState {
     pub(super) launcher_filter_input: Entity<InputState>,
     pub(super) launcher_filter_query: String,
     pub(super) pinned_rail_plugins: Vec<String>,
-    pub(super) rail_width: f32,
-    pub(super) rail_drag: Option<(f32, f32)>,
     pub(super) last_active_plugin: Option<String>,
     pub(super) storage_view_pref: Option<StorageViewMode>,
     pub(super) sidebar: PlacesSidebar,
@@ -359,8 +361,9 @@ impl PlacesState {
             &tasks,
             window,
             |this: &mut Self, _, event: &TasksEvent, window, cx| match event {
-                TasksEvent::PluginsChanged => {
+                TasksEvent::PluginsChanged | TasksEvent::VideoStateChanged => {
                     this.refresh_capabilities_and_sidebar(window, cx);
+                    this.refresh_cmdk_history_and_favorites(cx);
                 }
                 TasksEvent::PluginBrowserCookiesApplied { plugin_id } => {
                     this.refresh_capabilities_and_sidebar(window, cx);
@@ -653,8 +656,6 @@ impl PlacesState {
             launcher_filter_input,
             launcher_filter_query: String::new(),
             pinned_rail_plugins: Vec::new(),
-            rail_width: 56.,
-            rail_drag: None,
             last_active_plugin: None,
             storage_view_pref: None,
             sidebar,
@@ -680,6 +681,16 @@ impl PlacesState {
                 scope: CmdKScope::All,
                 paste: None,
                 remote_hits: Vec::new(),
+                video_raw_hits: Vec::new(),
+                torrent_raw_hits: Vec::new(),
+                merged_videos: Vec::new(),
+                merged_torrents: Vec::new(),
+                stream_statuses: Vec::new(),
+                stream_running: false,
+                stream_cancel: None,
+                search_history_enabled: true,
+                search_history: Vec::new(),
+                isolated_favorites: Vec::new(),
                 search_total_sources: 0,
                 search_done_sources: 0,
                 failed_sources: Vec::new(),
@@ -704,10 +715,6 @@ impl PlacesState {
                 sub_launcher_filter,
             ],
         }
-    }
-
-    pub fn capabilities(&self) -> WorkspaceCapabilities {
-        self.capabilities
     }
 
     /// 供主窗口下载舞台共享查询或入队受控 HTTPS 缩略图。
@@ -784,7 +791,6 @@ impl PlacesState {
             self.plugin_switcher_open = false;
             self.account_menu_open = false;
             self.launcher_open = false;
-            self.rail_drag = None;
             self.invalidate_overview_async();
             self.invalidate_plugin_search_async();
             self.abort_inline_login(keep_backend_for_plugin, window, cx);
@@ -1084,10 +1090,10 @@ impl PlacesState {
             self.cmdk_prev_focus = window.focused(cx);
         }
         self.cmdk.open = true;
-        self.cmdk.scope = if section == WorkspaceSection::Places && self.capabilities.has_places {
-            CmdKScope::Places
-        } else {
-            CmdKScope::All
+        self.refresh_cmdk_history_and_favorites(cx);
+        self.cmdk.scope = match section {
+            WorkspaceSection::Places if self.capabilities.has_places => CmdKScope::Places,
+            _ => CmdKScope::All,
         };
         self.cmdk.focused_hit = 0;
         let query = initial_text.unwrap_or_default();
@@ -1117,6 +1123,7 @@ impl PlacesState {
         self.cmdk.query = url.clone();
         self.cmdk.inspect_seq = self.cmdk.inspect_seq.wrapping_add(1);
         self.cmdk.search_seq = self.cmdk.search_seq.wrapping_add(1);
+        self.cancel_cmdk_cross_source_stream();
         self.cmdk.remote_hits.clear();
         self.cmdk.search_total_sources = 0;
         self.cmdk.search_done_sources = 0;
@@ -1143,6 +1150,7 @@ impl PlacesState {
         ) {
             self.cancel_bulk_modal(cx);
         }
+        self.cancel_cmdk_cross_source_stream();
         self.cmdk.open = false;
         self.cmdk.paste = None;
         self.cmdk_dataset = None;
@@ -1183,6 +1191,7 @@ impl PlacesState {
         if let Some(url) = parse_single_http_url(&next_query) {
             let url_owned = url.to_owned();
             self.cmdk.search_seq = self.cmdk.search_seq.wrapping_add(1);
+            self.cancel_cmdk_cross_source_stream();
             self.cmdk.remote_hits.clear();
             self.cmdk.search_total_sources = 0;
             self.cmdk.search_done_sources = 0;
@@ -1782,7 +1791,16 @@ impl PlacesState {
     fn trigger_cmdk_search(&mut self, raw_query: String, cx: &mut Context<Self>) {
         self.cmdk.search_seq = self.cmdk.search_seq.wrapping_add(1);
         let seq = self.cmdk.search_seq;
+        if let Some(cancel) = self.cmdk.stream_cancel.take() {
+            cancel.cancel();
+        }
         self.cmdk.remote_hits.clear();
+        self.cmdk.video_raw_hits.clear();
+        self.cmdk.torrent_raw_hits.clear();
+        self.cmdk.merged_videos.clear();
+        self.cmdk.merged_torrents.clear();
+        self.cmdk.stream_statuses.clear();
+        self.cmdk.stream_running = false;
         self.cmdk.search_total_sources = 0;
         self.cmdk.search_done_sources = 0;
         self.cmdk.failed_sources.clear();
@@ -1796,9 +1814,7 @@ impl PlacesState {
         let searchable_sources = collect_searchable_sources(&service, None);
 
         self.cmdk.search_total_sources = searchable_sources.len();
-        if searchable_sources.is_empty() {
-            return;
-        }
+        self.cmdk.stream_running = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
@@ -1807,7 +1823,190 @@ impl PlacesState {
                 if !this.cmdk.open || this.cmdk.search_seq != seq || this.cmdk.paste.is_some() {
                     return;
                 }
-                this.dispatch_debounced_cmdk_searches(seq, trimmed, searchable_sources, cx);
+                if !searchable_sources.is_empty() {
+                    this.dispatch_debounced_cmdk_searches(
+                        seq,
+                        trimmed.clone(),
+                        searchable_sources,
+                        cx,
+                    );
+                }
+                this.dispatch_cmdk_cross_source_stream(seq, trimmed, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_cmdk_cross_source_stream(&mut self) {
+        if let Some(cancel) = self.cmdk.stream_cancel.take() {
+            cancel.cancel();
+        }
+        self.cmdk.stream_running = false;
+        self.cmdk.stream_statuses.clear();
+        self.cmdk.video_raw_hits.clear();
+        self.cmdk.torrent_raw_hits.clear();
+        self.cmdk.merged_videos.clear();
+        self.cmdk.merged_torrents.clear();
+    }
+
+    fn dispatch_cmdk_cross_source_stream(
+        &mut self,
+        seq: u64,
+        trimmed: String,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.tasks.read(cx).service().clone();
+        let (mut rx, cancel) = service.start_cross_source_search(trimmed, true, true);
+        self.cmdk.stream_cancel = Some(cancel);
+        cx.spawn(async move |this, cx| {
+            while let Some(chunk) = rx.recv().await {
+                let keep_going = this.update(cx, move |this, cx| {
+                    if !this.cmdk.open || this.cmdk.search_seq != seq || this.cmdk.paste.is_some() {
+                        return false;
+                    }
+                    match chunk {
+                        solen_app::CrossSourceSearchChunk::VideoHits { status, works } => {
+                            this.cmdk.stream_statuses.push(status);
+                            this.cmdk.video_raw_hits.extend(works);
+                            let svc = this.tasks.read(cx).service();
+                            let followed: BTreeSet<String> = svc
+                                .list_followed_works()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|f| f.merge_key)
+                                .collect();
+                            let splits = svc.list_video_merge_splits().unwrap_or_default();
+                            this.cmdk.merged_videos = solen_app::merge_video_works(
+                                this.cmdk.video_raw_hits.clone(),
+                                &splits,
+                                &followed,
+                            );
+                        }
+                        solen_app::CrossSourceSearchChunk::TorrentHits { status, items } => {
+                            this.cmdk.stream_statuses.push(status);
+                            this.cmdk.torrent_raw_hits.extend(items);
+                            this.cmdk.merged_torrents =
+                                solen_app::merge_torrent_hits(this.cmdk.torrent_raw_hits.clone());
+                        }
+                        solen_app::CrossSourceSearchChunk::Done => {
+                            this.cmdk.stream_running = false;
+                        }
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+            let _ = this.update(cx, move |this, cx| {
+                if this.cmdk.search_seq == seq {
+                    this.cmdk.stream_running = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_cmdk_history_and_favorites(&mut self, cx: &mut Context<Self>) {
+        let service = self.tasks.read(cx).service();
+        self.cmdk.search_history_enabled = service.search_history_enabled().unwrap_or(true);
+        self.cmdk.search_history = service.list_search_history(12).unwrap_or_default();
+        self.cmdk.isolated_favorites = service
+            .list_isolated_favorites(None, None, None, None)
+            .unwrap_or_default();
+    }
+
+    pub(super) fn record_current_cmdk_history(&mut self, cx: &mut Context<Self>) {
+        let q = self.cmdk.query.trim().to_owned();
+        if q.is_empty() || parse_single_http_url(&q).is_some() {
+            return;
+        }
+        let scope = self.cmdk.scope.code();
+        let _ = self
+            .tasks
+            .read(cx)
+            .service()
+            .record_search_history(&q, scope);
+        self.refresh_cmdk_history_and_favorites(cx);
+    }
+
+    pub(super) fn delete_cmdk_history_item(&mut self, id: i64, cx: &mut Context<Self>) {
+        let _ = self.tasks.read(cx).service().delete_search_history_item(id);
+        self.refresh_cmdk_history_and_favorites(cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_cmdk_history(&mut self, cx: &mut Context<Self>) {
+        let _ = self.tasks.read(cx).service().clear_search_history();
+        self.refresh_cmdk_history_and_favorites(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_cmdk_history_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self
+            .tasks
+            .read(cx)
+            .service()
+            .set_search_history_enabled(enabled);
+        self.refresh_cmdk_history_and_favorites(cx);
+        cx.notify();
+    }
+
+    pub(super) fn delete_isolated_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
+        let _ = self.tasks.read(cx).service().delete_isolated_favorite(id);
+        self.refresh_cmdk_history_and_favorites(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_isolated_favorite(
+        &mut self,
+        fav: solen_app::IsolatedFavorite,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if fav.contract == "video"
+            && let Ok(work) = serde_json::from_str::<solen_app::MergedVideoWork>(&fav.payload_json)
+        {
+            self.close_cmdk(window, cx);
+            cx.emit(PlacesEvent::OpenVideoWork(Box::new(work)));
+            return;
+        }
+        // 其余收藏仅定位与检索，绝不自动触发下载
+        let q = fav.title;
+        self.set_cmdk_input_text(&q, window, cx);
+        self.on_cmdk_query_changed(q, window, cx);
+    }
+
+    pub(super) fn enqueue_cmdk_torrent(
+        &mut self,
+        item: solen_app::MergedTorrentItem,
+        sequential_for_stream: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = item.name.clone();
+        self.close_cmdk(window, cx);
+        let service = self.tasks.read(cx).service().clone();
+        let handle = service.enqueue_merged_torrent(item, None, sequential_for_stream);
+        cx.spawn(async move |this, cx| {
+            let res = handle.await;
+            let _ = this.update(cx, move |_, cx| match res {
+                Ok(Ok(task_id)) => {
+                    if sequential_for_stream {
+                        cx.emit(PlacesEvent::StartStreamTask { task_id, title });
+                    } else {
+                        cx.emit(PlacesEvent::Tell(tr_format!(
+                            "已将磁力任务加入下载队列：{title}",
+                            "已將磁力任務加入下載佇列：{title}",
+                            "Added magnet task: {title}"
+                        )));
+                        cx.emit(PlacesEvent::RevealTask(task_id));
+                    }
+                }
+                Ok(Err(err)) => cx.emit(PlacesEvent::Tell(i18n::error(&err))),
+                Err(err) => cx.emit(PlacesEvent::Tell(err.to_string())),
             });
         })
         .detach();
@@ -1873,14 +2072,13 @@ impl PlacesState {
     }
 
     pub(super) fn available_cmdk_scopes(&self) -> Vec<CmdKScope> {
-        let mut scopes = vec![CmdKScope::All];
-        if self.capabilities.has_places {
-            scopes.push(CmdKScope::Places);
-        }
-        if self.capabilities.has_search {
-            scopes.push(CmdKScope::Other);
-        }
-        scopes
+        vec![
+            CmdKScope::All,
+            CmdKScope::Video,
+            CmdKScope::Torrent,
+            CmdKScope::Places,
+            CmdKScope::Other,
+        ]
     }
 
     pub fn cycle_cmdk_scope(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -1986,6 +2184,16 @@ impl PlacesState {
             }
         }
 
+        if matches!(scope, CmdKScope::All | CmdKScope::Video) {
+            for work in &self.cmdk.merged_videos {
+                hits.push(CmdKSearchHit::RemoteVideo(Box::new(work.clone())));
+            }
+        }
+        if matches!(scope, CmdKScope::All | CmdKScope::Torrent) {
+            for item in &self.cmdk.merged_torrents {
+                hits.push(CmdKSearchHit::RemoteTorrent(Box::new(item.clone())));
+            }
+        }
         if matches!(scope, CmdKScope::All | CmdKScope::Other) {
             hits.extend(self.cmdk.remote_hits.iter().cloned());
         }
@@ -5482,6 +5690,8 @@ impl PlacesState {
     pub(super) fn overview_hit_source_key(hit: &CmdKSearchHit) -> &str {
         match hit {
             CmdKSearchHit::RemoteGeneric { plugin_id, .. } => plugin_id.as_str(),
+            CmdKSearchHit::RemoteVideo(_) => "__video__",
+            CmdKSearchHit::RemoteTorrent(_) => "__torrent__",
             CmdKSearchHit::Pinned(_)
             | CmdKSearchHit::Account(_)
             | CmdKSearchHit::Recent(_)

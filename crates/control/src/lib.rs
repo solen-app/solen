@@ -47,8 +47,15 @@ pub struct DiskAccessGuideStatus {
 /// `app.navigate` 的桌面主窗口视图切换动作（供外部控制客户端与隔离端到端验收使用）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WindowNavigateAction {
-    /// 顶层功能区分段：`"download"` 或 `"places"`
+    /// 顶层功能区分段：`"download"`、`"video"` 或 `"places"`/`"browse"`
     pub section: Option<String>,
+    /// 切换到 `"video"` 时是否打开同构多源实例管理弹窗及对应页签（`"video"` / `"torrent"`）
+    pub video_instances_modal: Option<bool>,
+    pub video_instances_tab: Option<String>,
+    /// 影视作品详情页签（`"online"` / `"magnet"`）
+    pub video_work_tab: Option<String>,
+    /// 运行时临时切换界面语言（`"zh-Hans"` / `"zh-Hant"` / `"en"`）
+    pub locale: Option<String>,
     /// 切换到 `"places"` 时定位到的插件编号与可选账户编号
     pub plugin_id: Option<String>,
     pub account_id: Option<String>,

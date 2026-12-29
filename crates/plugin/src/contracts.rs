@@ -1,7 +1,7 @@
-//! 插件协议第 3 版（`protocol: 3` + `provides`）五份契约的清单声明、版本协商与运行期类型校验。
+//! 插件协议第 3 版（`protocol: 3` + `provides`）全部契约的清单声明、版本协商与运行期类型校验。
 //!
-//! 全部五份契约（`claims`、`video`、`torrent`、`storage`、`generic`）的清单与数据结构在此统一定义；
-//! 本版完整开放 `claims`、`storage`、`generic` 的运行期 RPC 调度与校验，同时冻结 `video` 与 `torrent` 的清单及类型。
+//! 覆盖 `claims`、`video`、`torrent`、`storage`、`generic`、`postprocess` 全部契约的清单声明、
+//! 握手版本协商及运行期 RPC 强类型响应校验。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -84,6 +84,8 @@ impl ContractKind {
         matches!(
             self,
             ContractKind::Claims
+                | ContractKind::Video
+                | ContractKind::Torrent
                 | ContractKind::Storage
                 | ContractKind::Generic
                 | ContractKind::Postprocess
@@ -109,10 +111,12 @@ pub fn default_supported_contracts() -> BTreeMap<ContractKind, Vec<u32>> {
     ])
 }
 
-/// 宿主在 `hello` 握手中通告的已开放运行期契约版本表（`claims` / `storage` / `generic` / `postprocess`）。
+/// 宿主在 `hello` 握手中通告的已开放运行期契约版本表。
 pub fn runtime_hello_contracts() -> BTreeMap<&'static str, Vec<u32>> {
     BTreeMap::from([
         (ContractKind::Claims.as_str(), vec![CONTRACT_VERSION_1]),
+        (ContractKind::Video.as_str(), vec![CONTRACT_VERSION_1]),
+        (ContractKind::Torrent.as_str(), vec![CONTRACT_VERSION_1]),
         (ContractKind::Storage.as_str(), vec![CONTRACT_VERSION_1]),
         (ContractKind::Generic.as_str(), vec![CONTRACT_VERSION_1]),
         (ContractKind::Postprocess.as_str(), vec![CONTRACT_VERSION_1]),
@@ -121,6 +125,10 @@ pub fn runtime_hello_contracts() -> BTreeMap<&'static str, Vec<u32>> {
 
 fn default_contract_version() -> u32 {
     CONTRACT_VERSION_1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -206,6 +214,11 @@ impl ProvidesSpec {
         self.video.is_some()
     }
 
+    /// 该插件是否声明了磁力索引能力（`torrent`）。
+    pub fn contributes_torrent(&self) -> bool {
+        self.torrent.is_some()
+    }
+
     /// 该插件是否声明了后处理流水线能力（`postprocess`）。
     pub fn contributes_postprocess(&self) -> bool {
         self.postprocess
@@ -220,6 +233,11 @@ impl ProvidesSpec {
             .as_ref()
             .and_then(|v| v.instances.as_ref())
             .is_some_and(|inst| inst.fields.iter().any(ui_field_uses_i18n));
+        let torrent_i18n = self
+            .torrent
+            .as_ref()
+            .and_then(|t| t.instances.as_ref())
+            .is_some_and(|inst| inst.fields.iter().any(ui_field_uses_i18n));
         let generic_i18n = self.generic.as_ref().is_some_and(|g| {
             g.lists.iter().any(|entry| !entry.title_i18n.is_empty())
                 || g.search.as_ref().is_some_and(|s| {
@@ -233,7 +251,7 @@ impl ProvidesSpec {
             .postprocess
             .as_ref()
             .is_some_and(PostprocessContractSpec::uses_i18n);
-        video_i18n || generic_i18n || postprocess_i18n
+        video_i18n || torrent_i18n || generic_i18n || postprocess_i18n
     }
 
     /// 静态校验 `provides` 内部全部契约字段约束。
@@ -428,7 +446,25 @@ fn deserialize_instance_fields<'de, D: Deserializer<'de>>(
     Ok(out)
 }
 
-/// `provides.video`：影视契约声明（清单与类型于 `v0.7.12` 冻结，运行期功能区于 `v0.9.0` 开放）。
+fn validate_instances_spec(instances: &InstancesSpec, path: &str) -> Result<(), ManifestError> {
+    if instances.fields.is_empty() {
+        return Err(ManifestError(format!("{path}.fields 不能为空")));
+    }
+    let mut keys = BTreeSet::new();
+    for field in &instances.fields {
+        let key = field.key();
+        validate_identifier(key, &format!("{path}.fields[].key"))?;
+        if !keys.insert(key) {
+            return Err(ManifestError(format!("{path}.fields 中 key 重复：{key}")));
+        }
+        if matches!(field, UiField::Otp { .. }) {
+            return Err(ManifestError(format!("{path}.fields 不允许使用 otp 字段")));
+        }
+    }
+    Ok(())
+}
+
+/// `provides.video`：影视契约声明（支持同构多源实例管理与批量导入）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoContractSpec {
@@ -449,38 +485,23 @@ impl VideoContractSpec {
             ));
         }
         if let Some(instances) = &self.instances {
-            if instances.fields.is_empty() {
-                return Err(ManifestError(
-                    "provides.video.instances.fields 不能为空".to_owned(),
-                ));
-            }
-            let mut keys = BTreeSet::new();
-            for field in &instances.fields {
-                let key = field.key();
-                validate_identifier(key, "provides.video.instances.fields[].key")?;
-                if !keys.insert(key) {
-                    return Err(ManifestError(format!(
-                        "provides.video.instances.fields 中 key 重复：{key}"
-                    )));
-                }
-                if matches!(field, UiField::Otp { .. }) {
-                    return Err(ManifestError(
-                        "provides.video.instances.fields 不允许使用 otp 字段".to_owned(),
-                    ));
-                }
-            }
+            validate_instances_spec(instances, "provides.video.instances")?;
         }
         Ok(())
     }
 }
 
-/// `provides.torrent`：种子搜索契约声明（清单与类型于 `v0.7.12` 冻结，运行期跨源聚合于 `v0.9.x` 开放）。
+/// `provides.torrent`：磁力与种子搜索契约声明（与 `video` 100% 同构支持多源实例管理与批量导入）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TorrentContractSpec {
     pub version: u32,
+    #[serde(default = "default_true")]
+    pub search: bool,
     #[serde(default)]
     pub files: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<InstancesSpec>,
 }
 
 impl TorrentContractSpec {
@@ -489,6 +510,9 @@ impl TorrentContractSpec {
             return Err(ManifestError(
                 "provides.torrent.version 须为正整数".to_owned(),
             ));
+        }
+        if let Some(instances) = &self.instances {
+            validate_instances_spec(instances, "provides.torrent.instances")?;
         }
         Ok(())
     }
@@ -1373,8 +1397,44 @@ pub fn parse_postprocess_run_ok(
 }
 
 // ---------------------------------------------------------------------------
-// 冻结的 video / torrent 运行期数据结构（v0.7.12 冻结，v0.9.0 / v0.9.x 开放调度）
+// 运行期契约：video 与 torrent（同构多源实例载荷与响应校验）
 // ---------------------------------------------------------------------------
+
+/// 调用带 `instances` 声明插件的 `video.*` 或 `torrent.*` 操作时统一传入的实例载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceCallPayload {
+    pub id: String,
+    #[serde(default)]
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+
+/// `torrent.search` 请求查询参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentSearchQuery {
+    pub q: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// `video.browse` 请求筛选参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoBrowseQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1425,7 +1485,20 @@ pub struct VideoWork {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episodes_total: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identities: Option<VideoIdentities>,
+}
+
+/// `video.search` / `video.browse` 分页响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoWorkPage {
+    pub works: Vec<VideoWork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1477,11 +1550,11 @@ pub struct VideoResolveOutput {
     pub kind: VideoResolveKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+/// `video.validate_instance` 与 `torrent.validate_instance` 强类型校验响应。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidateInstanceOutput {
-    Ok { ok: bool, name: String },
-    Failed { ok: bool, reason: String },
+    Ok { name: String },
+    Failed { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1496,6 +1569,10 @@ pub struct TorrentSearchItem {
     pub files_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1511,6 +1588,321 @@ pub struct TorrentSearchOutput {
 pub struct TorrentFileEntry {
     pub path: String,
     pub size: u64,
+}
+
+/// 规范化 BT `infohash`：支持 40 位十六进制（转小写）与 32 位 RFC 4648 Base32（解码为 40 位小写十六进制）。
+pub fn normalize_infohash(raw: &str) -> Option<String> {
+    let raw_trimmed = raw.trim();
+    let trimmed = if raw_trimmed
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:btih:"))
+    {
+        &raw_trimmed[9..]
+    } else {
+        raw_trimmed
+    };
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.len() == 32 {
+        let mut out = [0u8; 20];
+        let mut buffer: u32 = 0;
+        let mut bits: u8 = 0;
+        let mut idx = 0usize;
+        for ch in trimmed.bytes() {
+            let val: u8 = match ch {
+                b'A'..=b'Z' => ch - b'A',
+                b'a'..=b'z' => ch - b'a',
+                b'2'..=b'7' => ch - b'2' + 26,
+                _ => return None,
+            };
+            buffer = (buffer << 5) | u32::from(val);
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                out[idx] = ((buffer >> bits) & 0xff) as u8;
+                idx += 1;
+            }
+        }
+        if idx != 20 || bits != 0 {
+            return None;
+        }
+        let mut hex = String::with_capacity(40);
+        for b in out {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        return Some(hex);
+    }
+    None
+}
+
+fn validate_video_work(work: &mut VideoWork, prefix: &str) -> Result<(), String> {
+    validate_single_line(&work.id, &format!("{prefix}.id"), 256)?;
+    validate_single_line(&work.title, &format!("{prefix}.title"), 256)?;
+    validate_single_line(&work.kind, &format!("{prefix}.kind"), 64)?;
+    if let Some(region) = &work.region
+        && !region.trim().is_empty()
+    {
+        validate_single_line(region, &format!("{prefix}.region"), 64)?;
+    } else {
+        work.region = None;
+    }
+    if let Some(lang) = &work.language
+        && !lang.trim().is_empty()
+    {
+        validate_single_line(lang, &format!("{prefix}.language"), 64)?;
+    } else {
+        work.language = None;
+    }
+    if let Some(poster) = work.poster.as_deref() {
+        let trimmed = poster.trim();
+        if trimmed.is_empty() {
+            work.poster = None;
+        } else {
+            validate_contract_image_ref(trimmed, &format!("{prefix}.poster"))?;
+            work.poster = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(summary) = &mut work.summary {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            work.summary = None;
+        } else {
+            let norm = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+            validate_multiline(&norm, &format!("{prefix}.summary"), 4096)?;
+            *summary = norm;
+        }
+    }
+    if let Some(rating) = &work.rating
+        && !rating.trim().is_empty()
+    {
+        validate_single_line(rating, &format!("{prefix}.rating"), 24)?;
+    } else {
+        work.rating = None;
+    }
+    if let Some(badge) = &work.update_badge
+        && !badge.trim().is_empty()
+    {
+        validate_single_line(badge, &format!("{prefix}.update_badge"), 48)?;
+    } else {
+        work.update_badge = None;
+    }
+    if let Some(ids) = &mut work.identities {
+        for (slot, name) in [
+            (&mut ids.tmdb, "tmdb"),
+            (&mut ids.douban, "douban"),
+            (&mut ids.imdb, "imdb"),
+        ] {
+            if let Some(raw) = slot.as_deref() {
+                let t = raw.trim();
+                if t.is_empty() {
+                    *slot = None;
+                } else {
+                    validate_single_line(t, &format!("{prefix}.identities.{name}"), 64)?;
+                    *slot = Some(t.to_owned());
+                }
+            }
+        }
+        if ids.tmdb.is_none() && ids.douban.is_none() && ids.imdb.is_none() {
+            work.identities = None;
+        }
+    }
+    Ok(())
+}
+
+/// 解析并校验 `video.categories` 响应（支持 `{"categories": [...]}` 或直接数组 `[...]`）。
+pub fn parse_video_categories_ok(value: serde_json::Value) -> Result<Vec<VideoCategory>, String> {
+    let raw_list = if let Some(obj) = value.as_object() {
+        if obj.len() != 1 || !obj.contains_key("categories") {
+            return Err("video.categories 对象响应仅允许包含 categories 字段".to_owned());
+        }
+        obj.get("categories")
+            .cloned()
+            .ok_or_else(|| "video.categories 响应缺少 categories 字段".to_owned())?
+    } else {
+        value
+    };
+    let categories: Vec<VideoCategory> = serde_json::from_value(raw_list)
+        .map_err(|err| format!("video.categories 响应格式错误：{err}"))?;
+    let mut seen = BTreeSet::new();
+    for (idx, cat) in categories.iter().enumerate() {
+        validate_single_line(&cat.id, &format!("categories[{idx}].id"), 128)?;
+        validate_single_line(&cat.label, &format!("categories[{idx}].label"), 64)?;
+        if !seen.insert(cat.id.as_str()) {
+            return Err(format!("video.categories 中存在重复 id：{}", cat.id));
+        }
+    }
+    Ok(categories)
+}
+
+/// 解析并校验 `video.search` / `video.browse` 响应。
+pub fn parse_video_works_ok(value: serde_json::Value) -> Result<VideoWorkPage, String> {
+    let mut page: VideoWorkPage = serde_json::from_value(value)
+        .map_err(|err| format!("video 作品列表响应格式错误：{err}"))?;
+    if let Some(next) = &page.next {
+        validate_cursor(next, "video.next")?;
+    }
+    for (idx, work) in page.works.iter_mut().enumerate() {
+        validate_video_work(work, &format!("works[{idx}]"))?;
+    }
+    Ok(page)
+}
+
+/// 解析并校验 `video.detail` 响应。
+pub fn parse_video_detail_ok(value: serde_json::Value) -> Result<VideoDetail, String> {
+    let mut detail: VideoDetail =
+        serde_json::from_value(value).map_err(|err| format!("video.detail 响应格式错误：{err}"))?;
+    validate_video_work(&mut detail.work, "detail.work")?;
+    let mut line_ids = BTreeSet::new();
+    for (l_idx, line) in detail.lines.iter().enumerate() {
+        validate_single_line(&line.id, &format!("lines[{l_idx}].id"), 128)?;
+        validate_single_line(&line.name, &format!("lines[{l_idx}].name"), 128)?;
+        if !line_ids.insert(line.id.as_str()) {
+            return Err(format!("video.detail 中存在重复线路 id：{}", line.id));
+        }
+        if let Some(q) = &line.quality {
+            validate_single_line(q, &format!("lines[{l_idx}].quality"), 64)?;
+        }
+        let mut ep_ids = BTreeSet::new();
+        for (e_idx, ep) in line.episodes.iter().enumerate() {
+            validate_single_line(&ep.id, &format!("lines[{l_idx}].episodes[{e_idx}].id"), 256)?;
+            validate_single_line(
+                &ep.name,
+                &format!("lines[{l_idx}].episodes[{e_idx}].name"),
+                128,
+            )?;
+            if !ep_ids.insert(ep.id.as_str()) {
+                return Err(format!(
+                    "video.detail 线路 {} 中存在重复分集 id：{}",
+                    line.id, ep.id
+                ));
+            }
+        }
+    }
+    Ok(detail)
+}
+
+/// 解析并校验 `video.resolve` 响应。
+pub fn parse_video_resolve_ok(value: serde_json::Value) -> Result<VideoResolveOutput, String> {
+    let out: VideoResolveOutput = serde_json::from_value(value)
+        .map_err(|err| format!("video.resolve 响应格式错误：{err}"))?;
+    validate_http_url(&out.url, "video.resolve.url")?;
+    let validated = validate_headers(out.headers, "video.resolve.headers")?;
+    Ok(VideoResolveOutput {
+        url: out.url,
+        headers: validated.into_iter().collect(),
+        kind: out.kind,
+    })
+}
+
+/// 解析并强类型校验 `video.validate_instance` / `torrent.validate_instance` 响应。
+pub fn parse_validate_instance_ok(
+    value: serde_json::Value,
+) -> Result<ValidateInstanceOutput, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawValidate {
+        ok: bool,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    }
+
+    let raw: RawValidate = serde_json::from_value(value)
+        .map_err(|err| format!("validate_instance 响应格式错误：{err}"))?;
+    if raw.ok {
+        let Some(name) = raw.name else {
+            return Err("validate_instance 返回 ok: true 时必须提供 name".to_owned());
+        };
+        validate_single_line(&name, "validate_instance.name", 128)?;
+        Ok(ValidateInstanceOutput::Ok {
+            name: name.trim().to_owned(),
+        })
+    } else {
+        let Some(reason) = raw.reason else {
+            return Err("validate_instance 返回 ok: false 时必须提供 reason".to_owned());
+        };
+        validate_single_line(&reason, "validate_instance.reason", 256)?;
+        Ok(ValidateInstanceOutput::Failed {
+            reason: reason.trim().to_owned(),
+        })
+    }
+}
+
+/// 解析并校验 `torrent.search` 响应（自动规范化 40 位 hex / 32 位 base32 `infohash`）。
+pub fn parse_torrent_search_ok(value: serde_json::Value) -> Result<TorrentSearchOutput, String> {
+    let mut out: TorrentSearchOutput = serde_json::from_value(value)
+        .map_err(|err| format!("torrent.search 响应格式错误：{err}"))?;
+    if let Some(next) = &out.next {
+        validate_cursor(next, "torrent.search.next")?;
+    }
+    for (idx, item) in out.torrents.iter_mut().enumerate() {
+        validate_single_line(&item.name, &format!("torrents[{idx}].name"), 512)?;
+        let Some(norm_hash) = normalize_infohash(&item.infohash) else {
+            return Err(format!(
+                "torrents[{idx}].infohash {:?} 不是合法的 40 位十六进制或 32 位 Base32 infohash",
+                item.infohash
+            ));
+        };
+        item.infohash = norm_hash;
+        if let Some(pub_at) = item.published_at.as_deref() {
+            let t = pub_at.trim();
+            if t.is_empty() {
+                item.published_at = None;
+            } else {
+                validate_single_line(t, &format!("torrents[{idx}].published_at"), 64)?;
+                item.published_at = Some(t.to_owned());
+            }
+        }
+        if let Some(cat) = item.category.as_deref() {
+            let t = cat.trim();
+            if t.is_empty() {
+                item.category = None;
+            } else {
+                validate_single_line(t, &format!("torrents[{idx}].category"), 64)?;
+                item.category = Some(t.to_owned());
+            }
+        }
+        if let Some(magnet) = item.magnet.as_deref() {
+            let t = magnet.trim();
+            if t.is_empty() {
+                item.magnet = None;
+            } else if !t.starts_with("magnet:?")
+                || t.len() > 2048
+                || t.chars().any(char::is_control)
+            {
+                return Err(format!("torrents[{idx}].magnet 不是合法的磁力链接"));
+            } else {
+                item.magnet = Some(t.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 解析并校验 `torrent.files` 响应（支持 `{"files": [...]}` 或直接数组 `[...]`）。
+pub fn parse_torrent_files_ok(value: serde_json::Value) -> Result<Vec<TorrentFileEntry>, String> {
+    let raw_list = if let Some(obj) = value.as_object() {
+        if obj.len() != 1 || !obj.contains_key("files") {
+            return Err("torrent.files 对象响应仅允许包含 files 字段".to_owned());
+        }
+        obj.get("files")
+            .cloned()
+            .ok_or_else(|| "torrent.files 响应缺少 files 字段".to_owned())?
+    } else {
+        value
+    };
+    let files: Vec<TorrentFileEntry> = serde_json::from_value(raw_list)
+        .map_err(|err| format!("torrent.files 响应格式错误：{err}"))?;
+    for (idx, entry) in files.iter().enumerate() {
+        validate_path_string(&entry.path, &format!("files[{idx}].path"))?;
+        if entry.path.trim().is_empty() {
+            return Err(format!("files[{idx}].path 不能为空"));
+        }
+    }
+    Ok(files)
 }
 
 // ---------------------------------------------------------------------------
@@ -2920,5 +3312,126 @@ mod tests {
         std::fs::write(&ok_mp4, b"ok-video").unwrap();
         assert!(parse_postprocess_run_ok(json!({ "output": "result.mp4" }), &tmp).is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn video_and_torrent_contracts_open_isomorphic_and_validated() {
+        assert!(ContractKind::Video.is_runtime_open());
+        assert!(ContractKind::Torrent.is_runtime_open());
+        let hello = runtime_hello_contracts();
+        assert_eq!(hello.get("video"), Some(&vec![CONTRACT_VERSION_1]));
+        assert_eq!(hello.get("torrent"), Some(&vec![CONTRACT_VERSION_1]));
+
+        // TorrentContractSpec 与 VideoContractSpec 同构：默认 search=true，支持 instances 与 i18n
+        let provides: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "files": true,
+                "instances": {
+                    "import": "lines",
+                    "fields": [
+                        { "type": "text", "key": "api", "label": "API", "label_i18n": { "en": "Endpoint" } },
+                        { "type": "password", "key": "api_key", "label": "Key" },
+                        { "type": "toggle", "key": "adult", "label": "成人内容" }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(provides.validate().is_ok());
+        assert!(provides.contributes_torrent());
+        assert!(provides.uses_i18n());
+        assert!(provides.torrent.as_ref().unwrap().search);
+
+        // validate_instance 强类型校验
+        assert_eq!(
+            parse_validate_instance_ok(json!({ "ok": true, "name": "Node A" })).unwrap(),
+            ValidateInstanceOutput::Ok {
+                name: "Node A".to_owned()
+            }
+        );
+        assert_eq!(
+            parse_validate_instance_ok(json!({ "ok": false, "reason": "超时" })).unwrap(),
+            ValidateInstanceOutput::Failed {
+                reason: "超时".to_owned()
+            }
+        );
+        assert!(parse_validate_instance_ok(json!({ "ok": true })).is_err());
+        assert!(parse_validate_instance_ok(json!({ "ok": false })).is_err());
+
+        // 40 位 hex 与 32 位 base32 infohash 规范化
+        assert_eq!(
+            normalize_infohash("ABCDEF0123456789ABCDEF0123456789ABCDEF01"),
+            Some("abcdef0123456789abcdef0123456789abcdef01".to_owned())
+        );
+        // 20 字节全 0x00 的 RFC 4648 base32 为 32 个 'A'
+        assert_eq!(
+            normalize_infohash("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            Some("0000000000000000000000000000000000000000".to_owned())
+        );
+        assert_eq!(normalize_infohash("not-a-hash"), None);
+
+        // torrent.search 解析校验
+        let bt = parse_torrent_search_ok(json!({
+            "torrents": [{
+                "name": "Sintel 4K",
+                "infohash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "size": 1024,
+                "seeders": 42,
+                "leechers": 3
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            bt.torrents[0].infohash,
+            "0000000000000000000000000000000000000000"
+        );
+
+        // video.categories / video.works / video.detail / video.resolve 校验
+        let cats = parse_video_categories_ok(json!({
+            "categories": [{ "id": "movie", "label": "电影", "kind": "movie" }]
+        }))
+        .unwrap();
+        assert_eq!(cats.len(), 1);
+
+        let works = parse_video_works_ok(json!({
+            "works": [{
+                "id": "w1",
+                "title": "星际信标",
+                "year": 2026,
+                "kind": "series",
+                "poster": "",
+                "identities": { "tmdb": "284910", "imdb": "tt3109482" }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(works.works[0].poster, None);
+
+        let detail = parse_video_detail_ok(json!({
+            "work": { "id": "w1", "title": "星际信标", "kind": "series" },
+            "lines": [{
+                "id": "l1",
+                "name": "主线",
+                "format": "m3u8",
+                "quality": "4K",
+                "episodes": [{ "id": "e1", "name": "E01" }]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(detail.lines[0].episodes.len(), 1);
+
+        let resolved = parse_video_resolve_ok(json!({
+            "url": "https://cdn.example.org/e1.m3u8",
+            "headers": { "Referer": "https://cdn.example.org/" },
+            "kind": "hls"
+        }))
+        .unwrap();
+        assert_eq!(resolved.kind, VideoResolveKind::Hls);
+
+        let files = parse_torrent_files_ok(json!({
+            "files": [{ "path": "Sintel/Sintel.mkv", "size": 2048 }]
+        }))
+        .unwrap();
+        assert_eq!(files.len(), 1);
     }
 }

@@ -16,10 +16,15 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::contracts::{
-    GenericPage, PostprocessProgress, PostprocessRunOutput, PostprocessRunRequest,
-    ResolveUrlOutput, StorageListOutput, StorageResolveOutput, StorageRoot, parse_generic_page_ok,
-    parse_postprocess_run_ok, parse_resolve_url_ok, parse_storage_list_ok,
-    parse_storage_resolve_ok, parse_storage_roots_ok, validate_cursor, validate_path_string,
+    GenericPage, InstanceCallPayload, PostprocessProgress, PostprocessRunOutput,
+    PostprocessRunRequest, ResolveUrlOutput, StorageListOutput, StorageResolveOutput, StorageRoot,
+    TorrentFileEntry, TorrentSearchOutput, TorrentSearchQuery, ValidateInstanceOutput,
+    VideoBrowseQuery, VideoCategory, VideoDetail, VideoResolveOutput, VideoWorkPage,
+    parse_generic_page_ok, parse_postprocess_run_ok, parse_resolve_url_ok, parse_storage_list_ok,
+    parse_storage_resolve_ok, parse_storage_roots_ok, parse_torrent_files_ok,
+    parse_torrent_search_ok, parse_validate_instance_ok, parse_video_categories_ok,
+    parse_video_detail_ok, parse_video_resolve_ok, parse_video_works_ok, validate_cursor,
+    validate_path_string,
 };
 use crate::manifest::{
     Isolation, LoadedPlugin, Op, PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, Permission,
@@ -47,6 +52,10 @@ pub const PYTHON_SDK: &str = include_str!("solen_plugin.py");
 
 /// 单个无状态插件同时运行的最大常驻 `resolve` 进程数。
 pub const WORKERS: usize = 2;
+/// 声明多源 `instances` 的无状态插件最大并发槽位数（防止 2 个慢源阻塞其余健康实例）。
+const MULTI_INSTANCE_WORKERS: usize = 8;
+/// 本地并发槽位排队超时的明确提示（调用方据此不计入远端节点熔断失败）。
+pub const LOCAL_SLOT_BUSY_REASON: &str = "本地并发槽位已满，本次等待超时";
 /// 无状态插件常驻子进程（`idle` 与 `quick`）空闲超过此时长后自动优雅退出，释放后台 Python 进程内存。
 const STATELESS_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// 标准错误输出保留的末尾字节数。
@@ -255,6 +264,7 @@ pub struct Runner {
     effective_settings: BTreeMap<String, serde_json::Value>,
     idle: Arc<Mutex<VecDeque<IdleWorker>>>,
     slots: Semaphore,
+    slot_capacity: usize,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// 无状态模式专供 `claim`、`options` 使用的快速槽。
     quick: Arc<tokio::sync::Mutex<Option<IdleWorker>>>,
@@ -317,11 +327,27 @@ impl Runner {
             slot_speed_limits: BTreeMap::new(),
             task_limits: BTreeMap::new(),
         };
+        let has_multi_instances = config.plugin.manifest.provides.as_ref().is_some_and(|p| {
+            p.video
+                .as_ref()
+                .and_then(|v| v.instances.as_ref())
+                .is_some()
+                || p.torrent
+                    .as_ref()
+                    .and_then(|t| t.instances.as_ref())
+                    .is_some()
+        });
+        let worker_slots = if has_multi_instances {
+            MULTI_INSTANCE_WORKERS
+        } else {
+            WORKERS
+        };
         Runner {
             config,
             effective_settings,
             idle: Arc::new(Mutex::new(VecDeque::new())),
-            slots: Semaphore::new(WORKERS),
+            slots: Semaphore::new(worker_slots),
+            slot_capacity: worker_slots,
             dying: Arc::new(Mutex::new(Vec::new())),
             quick: Arc::new(tokio::sync::Mutex::new(None)),
             idle_reaper: Arc::new(Mutex::new(None)),
@@ -777,7 +803,11 @@ impl Runner {
     pub async fn wait_idle(&self) {
         self.retired.store(true, Ordering::Release);
         self.closing.cancel();
-        if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
+        if let Ok(all) = self
+            .slots
+            .acquire_many(u32::try_from(self.slot_capacity).unwrap_or(WORKERS as u32))
+            .await
+        {
             self.slots.close();
             drop(all);
         }
@@ -1336,6 +1366,317 @@ impl Runner {
         parse_generic_page_ok(ok).map_err(PluginError::Crashed)
     }
 
+    /// 调用协议 3 `video.categories` 获取影视分类列表。
+    pub async fn video_categories(
+        &self,
+        instance: Option<&InstanceCallPayload>,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<VideoCategory>, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::VideoCategories.as_str(),
+            "proxy": proxy_url,
+        });
+        if let Some(inst) = instance {
+            req["instance"] = serde_json::json!(inst);
+        }
+        let limit = timeout.unwrap_or_else(|| self.config.timeout.min(FLOW_SUBMIT_TIMEOUT));
+        let ok = self
+            .call_contract_rpc(
+                Op::VideoCategories,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_video_categories_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `video.search` 按关键词搜索影视作品。
+    pub async fn video_search(
+        &self,
+        instance: Option<&InstanceCallPayload>,
+        q: &str,
+        cursor: Option<&str>,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<VideoWorkPage, PluginError> {
+        if let Some(c) = cursor {
+            validate_cursor(c, "video.search.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::VideoSearch.as_str(),
+            "q": q,
+            "cursor": cursor,
+            "proxy": proxy_url,
+        });
+        if let Some(inst) = instance {
+            req["instance"] = serde_json::json!(inst);
+        }
+        let limit = timeout.unwrap_or_else(|| self.config.timeout.min(FLOW_SUBMIT_TIMEOUT));
+        let ok = self
+            .call_contract_rpc(
+                Op::VideoSearch,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_video_works_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `video.browse` 按分类与筛选浏览影视作品。
+    pub async fn video_browse(
+        &self,
+        instance: Option<&InstanceCallPayload>,
+        query: &VideoBrowseQuery,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<VideoWorkPage, PluginError> {
+        if let Some(c) = query.cursor.as_deref() {
+            validate_cursor(c, "video.browse.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::VideoBrowse.as_str(),
+            "category": query.category,
+            "year": query.year,
+            "region": query.region,
+            "sort": query.sort,
+            "cursor": query.cursor,
+            "proxy": proxy_url,
+        });
+        if let Some(inst) = instance {
+            req["instance"] = serde_json::json!(inst);
+        }
+        let limit = timeout.unwrap_or_else(|| self.config.timeout.min(FLOW_SUBMIT_TIMEOUT));
+        let ok = self
+            .call_contract_rpc(
+                Op::VideoBrowse,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_video_works_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `video.detail` 获取作品详情、多线路与分集列表。
+    pub async fn video_detail(
+        &self,
+        instance: Option<&InstanceCallPayload>,
+        work_id: &str,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<VideoDetail, PluginError> {
+        if work_id.trim().is_empty() {
+            return Err(PluginError::Other(
+                "video.detail 的 work_id 不能为空".to_owned(),
+            ));
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::VideoDetail.as_str(),
+            "work_id": work_id,
+            "proxy": proxy_url,
+        });
+        if let Some(inst) = instance {
+            req["instance"] = serde_json::json!(inst);
+        }
+        let limit = timeout.unwrap_or_else(|| self.config.timeout.min(FLOW_SUBMIT_TIMEOUT));
+        let ok = self
+            .call_contract_rpc(
+                Op::VideoDetail,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_video_detail_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `video.resolve` 解析指定分集的播放/下载直链与临时请求头。
+    pub async fn video_resolve(
+        &self,
+        instance: Option<&InstanceCallPayload>,
+        episode_id: &str,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<VideoResolveOutput, PluginError> {
+        if episode_id.trim().is_empty() {
+            return Err(PluginError::Other(
+                "video.resolve 的 episode_id 不能为空".to_owned(),
+            ));
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::VideoResolve.as_str(),
+            "episode_id": episode_id,
+            "proxy": proxy_url,
+        });
+        if let Some(inst) = instance {
+            req["instance"] = serde_json::json!(inst);
+        }
+        let limit = timeout.unwrap_or(self.config.timeout);
+        let ok = self
+            .call_contract_rpc(
+                Op::VideoResolve,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_video_resolve_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `video.validate_instance` 校验影视实例配置并返回站点名称。
+    pub async fn video_validate_instance(
+        &self,
+        fields: &BTreeMap<String, serde_json::Value>,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<ValidateInstanceOutput, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::VideoValidateInstance.as_str(),
+            "fields": fields,
+            "proxy": proxy_url,
+        });
+        let limit = timeout.unwrap_or_else(|| self.config.timeout.min(FLOW_SUBMIT_TIMEOUT));
+        let ok = self
+            .call_contract_rpc(
+                Op::VideoValidateInstance,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_validate_instance_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `torrent.search` 在磁力索引源中检索种子。
+    pub async fn torrent_search(
+        &self,
+        instance: Option<&InstanceCallPayload>,
+        query: &TorrentSearchQuery,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<TorrentSearchOutput, PluginError> {
+        if let Some(c) = query.cursor.as_deref() {
+            validate_cursor(c, "torrent.search.cursor").map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::TorrentSearch.as_str(),
+            "q": query.q,
+            "category": query.category,
+            "sort": query.sort,
+            "cursor": query.cursor,
+            "proxy": proxy_url,
+        });
+        if let Some(inst) = instance {
+            req["instance"] = serde_json::json!(inst);
+        }
+        let limit = timeout.unwrap_or_else(|| self.config.timeout.min(FLOW_SUBMIT_TIMEOUT));
+        let ok = self
+            .call_contract_rpc(
+                Op::TorrentSearch,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_torrent_search_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `torrent.files` 获取种子文件清单。
+    pub async fn torrent_files(
+        &self,
+        instance: Option<&InstanceCallPayload>,
+        infohash: &str,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<TorrentFileEntry>, PluginError> {
+        let Some(norm_hash) = crate::contracts::normalize_infohash(infohash) else {
+            return Err(PluginError::Other(format!(
+                "torrent.files 的 infohash {infohash:?} 格式不合法"
+            )));
+        };
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let mut req = serde_json::json!({
+            "op": Op::TorrentFiles.as_str(),
+            "infohash": norm_hash,
+            "proxy": proxy_url,
+        });
+        if let Some(inst) = instance {
+            req["instance"] = serde_json::json!(inst);
+        }
+        let limit = timeout.unwrap_or_else(|| self.config.timeout.min(FLOW_SUBMIT_TIMEOUT));
+        let ok = self
+            .call_contract_rpc(
+                Op::TorrentFiles,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_torrent_files_ok(ok).map_err(PluginError::Crashed)
+    }
+
+    /// 调用协议 3 `torrent.validate_instance` 校验磁力实例配置并返回站点名称。
+    pub async fn torrent_validate_instance(
+        &self,
+        fields: &BTreeMap<String, serde_json::Value>,
+        proxy: Option<&Url>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<ValidateInstanceOutput, PluginError> {
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let req = serde_json::json!({
+            "op": Op::TorrentValidateInstance.as_str(),
+            "fields": fields,
+            "proxy": proxy_url,
+        });
+        let limit = timeout.unwrap_or_else(|| self.config.timeout.min(FLOW_SUBMIT_TIMEOUT));
+        let ok = self
+            .call_contract_rpc(
+                Op::TorrentValidateInstance,
+                None,
+                req,
+                proxy_url.is_empty(),
+                limit,
+                cancel,
+            )
+            .await?;
+        parse_validate_instance_ok(ok).map_err(PluginError::Crashed)
+    }
+
     /// 执行协议 3 契约 RPC（自动适配 `multiplex` 与 `stateless` 双模式）。
     async fn call_contract_rpc(
         &self,
@@ -1392,10 +1733,20 @@ impl Runner {
             };
         }
 
+        let deadline = tokio::time::Instant::now() + limit;
+        let timeout_secs = limit.as_secs().max(1);
         let _slot = tokio::select! {
-            slot = self.slots.acquire() => slot.map_err(|_| PluginError::Replacing)?,
+            waited = tokio::time::timeout_at(deadline, self.slots.acquire()) => match waited {
+                Ok(Ok(slot)) => slot,
+                Ok(Err(_)) => return Err(PluginError::Replacing),
+                Err(_) => return Err(PluginError::Other(LOCAL_SLOT_BUSY_REASON.to_owned())),
+            },
             () = cancel.cancelled() => return Err(PluginError::Cancelled),
         };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(PluginError::TimedOut(timeout_secs));
+        }
         let idle = self
             .idle
             .lock()
@@ -1405,7 +1756,12 @@ impl Runner {
         let alive = idle.and_then(|mut w| w.alive().then_some(w));
         let mut worker = match alive {
             Some(w) => w,
-            None => self.spawn_and_greet(&[], cancel).await?.0,
+            None => {
+                match tokio::time::timeout(remaining, self.spawn_and_greet(&[], cancel)).await {
+                    Ok(res) => res?.0,
+                    Err(_) => return Err(PluginError::TimedOut(timeout_secs)),
+                }
+            }
         };
         if let Some(proxy_str) = payload.get("proxy").and_then(serde_json::Value::as_str) {
             proxy_str.clone_into(&mut worker.proxy);
@@ -1425,8 +1781,12 @@ impl Runner {
             worker.stop().await;
             return Err(PluginError::Crashed(detail));
         }
-        let timeout_secs = limit.as_secs();
-        let (env, worker) = recv_final_envelope(worker, id, limit, cancel, || {
+        let io_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if io_remaining.is_zero() {
+            worker.stop().await;
+            return Err(PluginError::TimedOut(timeout_secs));
+        }
+        let (env, worker) = recv_final_envelope(worker, id, io_remaining, cancel, || {
             PluginError::TimedOut(timeout_secs)
         })
         .await?;

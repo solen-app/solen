@@ -73,6 +73,9 @@ MIN_BUCKET_BURST_BYTES = 4096
 
 # 协议第 3 版强类型契约辅助定义（供插件做 mypy / basedpyright 严格类型检查）
 StorageRootKind = Literal["folder", "chat", "group", "topic"]
+VideoCategoryKind = Literal["movie", "series", "anime", "doc", "variety", "other"]
+VideoLineFormat = Literal["m3u8", "mp4"]
+VideoResolveKind = Literal["hls", "file"]
 GenericViewKind = Literal["rows", "grid", "chips"]
 ImageAspectKind = Literal["poster", "wide", "square", "icon"]
 GenericSelectKind = Literal["none", "multi"]
@@ -207,6 +210,122 @@ class GenericPage(TypedDict):
     select: NotRequired[GenericSelectKind]
     next_cursor: NotRequired[str]
     subscribe: NotRequired[dict[str, str]]
+
+
+class VideoCategory(TypedDict):
+    """`video.categories` 返回的单个影视分类。"""
+
+    id: str
+    label: str
+    kind: VideoCategoryKind
+
+
+class VideoIdentities(TypedDict, total=False):
+    """影视作品的跨源强身份标识。"""
+
+    tmdb: str
+    douban: str
+    imdb: str
+
+
+class VideoWork(TypedDict):
+    """`video.search` / `video.browse` / `video.detail` 的影视作品摘要。"""
+
+    id: str
+    title: str
+    kind: str
+    year: NotRequired[int]
+    region: NotRequired[str]
+    language: NotRequired[str]
+    poster: NotRequired[str]
+    summary: NotRequired[str]
+    episodes_total: NotRequired[int]
+    rating: NotRequired[str]
+    update_badge: NotRequired[str]
+    identities: NotRequired[VideoIdentities]
+
+
+class VideoEpisode(TypedDict):
+    """影视单条播放线路中的一集。"""
+
+    id: str
+    name: str
+
+
+class VideoLine(TypedDict):
+    """`video.detail` 返回的一条播放线路及其分集列表。"""
+
+    id: str
+    name: str
+    episodes: list[VideoEpisode]
+    format: NotRequired[VideoLineFormat]
+    quality: NotRequired[str]
+
+
+class VideoDetail(TypedDict):
+    """`video.detail` 的作品详情响应。"""
+
+    work: VideoWork
+    lines: list[VideoLine]
+
+
+class VideoResolveResult(TypedDict):
+    """`video.resolve` 返回的播放/下载直链对象。"""
+
+    url: str
+    kind: VideoResolveKind
+    headers: NotRequired[dict[str, str]]
+
+
+class TorrentItem(TypedDict):
+    """`torrent.search` 返回的单条种子摘要。"""
+
+    name: str
+    infohash: str
+    size: int
+    seeders: int
+    leechers: int
+    files_count: NotRequired[int]
+    published_at: NotRequired[str]
+    category: NotRequired[str]
+    magnet: NotRequired[str]
+
+
+class TorrentSearchResult(TypedDict):
+    """`torrent.search` 的分页响应。"""
+
+    torrents: list[TorrentItem]
+    next: NotRequired[str]
+
+
+class TorrentFile(TypedDict):
+    """`torrent.files` 返回的单条文件信息。"""
+
+    path: str
+    size: int
+
+
+def validate_instance_ok(name: str) -> JsonObject:
+    """构造 `video.validate_instance` / `torrent.validate_instance` 成功校验结果。"""
+    return {"ok": True, "name": clean_str(name)}
+
+
+def validate_instance_failed(reason: str) -> JsonObject:
+    """构造 `video.validate_instance` / `torrent.validate_instance` 失败校验结果。"""
+    return {"ok": False, "reason": clean_str(reason)}
+
+
+def video_resolve_result(
+    url: str,
+    kind: VideoResolveKind,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> JsonObject:
+    """构造 `video.resolve` 的成功响应对象。"""
+    payload: JsonObject = {"url": url, "kind": kind}
+    if headers:
+        payload["headers"] = {str(k): str(v) for k, v in headers.items()}
+    return payload
 
 
 def download_items(items: Sequence[DownloadItem]) -> JsonObject:
@@ -1064,6 +1183,42 @@ class Plugin:
     def on_generic_list[H: Handler](self, handler: H) -> H:
         """装饰器：注册协议第 3 版 `generic.list` 通用列表处理函数。"""
         return self.register("generic.list", handler)
+
+    def on_video_categories[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `video.categories` 分类列表处理函数。"""
+        return self.register("video.categories", handler)
+
+    def on_video_search[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `video.search` 影视搜索处理函数。"""
+        return self.register("video.search", handler)
+
+    def on_video_browse[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `video.browse` 影视分类浏览处理函数。"""
+        return self.register("video.browse", handler)
+
+    def on_video_detail[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `video.detail` 影视作品详情处理函数。"""
+        return self.register("video.detail", handler)
+
+    def on_video_resolve[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `video.resolve` 影视分集解析处理函数。"""
+        return self.register("video.resolve", handler)
+
+    def on_video_validate_instance[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `video.validate_instance` 影视实例校验处理函数。"""
+        return self.register("video.validate_instance", handler)
+
+    def on_torrent_search[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `torrent.search` 磁力搜索处理函数。"""
+        return self.register("torrent.search", handler)
+
+    def on_torrent_files[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `torrent.files` 种子文件列表处理函数。"""
+        return self.register("torrent.files", handler)
+
+    def on_torrent_validate_instance[H: Handler](self, handler: H) -> H:
+        """装饰器：注册协议第 3 版 `torrent.validate_instance` 磁力实例校验处理函数。"""
+        return self.register("torrent.validate_instance", handler)
 
     def serve_streams(self, requests: TextIO, replies: TextIO, *, exit_on_abort: bool = True) -> None:
         """从 `requests` 逐行读取请求并将响应写往 `replies`，直到优雅退出或输入结束。"""

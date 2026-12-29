@@ -1049,6 +1049,7 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
             "schedule.afterQueueTriggered",
             json!({ "action": action }),
         ),
+        Event::VideoStateChanged => plain(None, "video.stateChanged", json!({})),
     }
 }
 

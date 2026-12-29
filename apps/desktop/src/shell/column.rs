@@ -4,19 +4,173 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Div, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, div,
-    px,
+    AnyElement, Context, Div, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, Window, div, px,
 };
 
 use super::list::KindFilter;
 use super::{COLUMN_LEFT, COLUMN_TOP, Clip, Popover, Shell};
+use crate::places::WorkspaceSection;
 use crate::theme;
 use crate::ui::PAD;
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size};
 
 impl Shell {
-    /// 列表一栏，宽 `width`。
+    /// 方向 A（已拍板）：共享左栏顶冠三等分凹槽胶囊轨（`下载 · 影视 · 浏览` 常驻呈现，高 `36px`，激活项底部 `2px` 单光源亮刃）。
+    pub(super) fn render_sidebar_crown(&self, cx: &Context<Self>) -> impl IntoElement {
+        let running = self.tasks.read(cx).activity().running;
+        let has_follow_updates = self.video.read(cx).has_follow_updates();
+        let active_sec = self.overlay.is_none().then_some(self.section);
+
+        let items: [(WorkspaceSection, &'static str); 3] = [
+            (WorkspaceSection::Download, tr!("下载", "下載", "Downloads")),
+            (WorkspaceSection::Video, tr!("影视", "影視", "Video")),
+            (WorkspaceSection::Places, tr!("浏览", "瀏覽", "Browse")),
+        ];
+
+        let tabs: Vec<AnyElement> = items
+            .into_iter()
+            .map(|(sec, label)| {
+                let on = active_sec == Some(sec);
+                let mut tab = div()
+                    .id(SharedString::from(format!("crown-tab-{sec:?}")))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .font_weight(if on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if on { theme::ink() } else { theme::ink_2() })
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_workspace_tab(sec, window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.activate_workspace_tab(sec, window, cx);
+                        }
+                    }))
+                    .child(label);
+
+                if sec == WorkspaceSection::Download && running > 0 {
+                    tab = tab.child(
+                        widgets::mono(div())
+                            .px(px(5.))
+                            .h(px(16.))
+                            .rounded_full()
+                            .bg(theme::alpha(theme::accent(), 0.16))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent())
+                            .child(running.to_string()),
+                    );
+                } else if sec == WorkspaceSection::Video && has_follow_updates {
+                    tab = tab.child(widgets::dot(theme::accent(), 5.5));
+                }
+
+                let styled = if on {
+                    tab.bg(gpui_kit::linear_gradient(
+                        180.,
+                        gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.12), 0.),
+                        gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.04), 1.),
+                    ))
+                    .border_b_2()
+                    .border_color(theme::alpha(theme::accent(), 0.92))
+                } else {
+                    tab.hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                };
+                styled.into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("sidebar-crown-nav")
+            .flex_none()
+            .h(px(36.))
+            .p(px(3.))
+            .rounded(px(11.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::sunken())
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .children(tabs)
+    }
+
+    /// 紧接左栏顶冠正下方的常驻 `⌘K` 统一搜索与粘贴触发框（三个功能区完全共享）。
+    pub(super) fn render_sidebar_cmdk_trigger(&self, cx: &Context<Self>) -> impl IntoElement {
+        let cmdk_shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
+        div()
+            .id("column-open-cmdk")
+            .flex_none()
+            .h(px(35.))
+            .px(px(11.))
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::sunken())
+            .hover(|s| {
+                s.border_color(theme::alpha(theme::accent(), 0.48))
+                    .bg(theme::wash())
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_cmdk_palette(None, window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.open_cmdk_palette(None, window, cx);
+                }
+            }))
+            .child(
+                Icon::new(IconName::Search)
+                    .size(px(14.))
+                    .text_color(theme::ink_3()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(theme::ink_3())
+                    .child(tr!(
+                        "粘贴链接，或跨来源搜索影视、磁力与位置…",
+                        "貼上連結，或跨來源搜尋影視、磁力與位置…",
+                        "Paste URL, or search video, magnets & places…"
+                    )),
+            )
+            .child(widgets::kbd(cmdk_shortcut))
+    }
+
+    /// 列表一栏，宽 `width`（下载区：顶冠 + `⌘K` 框 + 任务工具行与分组列表；0 任务时保持顶冠与静谧空提示）。
     pub(super) fn render_column(
         &self,
         width: f32,
@@ -26,11 +180,6 @@ impl Shell {
     ) -> Div {
         let tasks = self.tasks.read(cx);
         let has_items = tasks.has_workspace_items();
-        let cmdk_shortcut = if cfg!(target_os = "macos") {
-            "⌘K"
-        } else {
-            "Ctrl+K"
-        };
         div()
             .flex_1()
             .min_h_0()
@@ -41,67 +190,50 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .when(has_items, |col| {
-                col.child(
-                    div()
-                        .id("column-open-cmdk")
-                        .flex_none()
-                        .h(px(36.))
-                        .px(px(11.))
-                        .rounded(px(CONTROL_RADIUS))
-                        .border_1()
-                        .border_color(theme::outline())
-                        .bg(theme::sunken())
-                        .hover(|s| {
-                            s.border_color(theme::alpha(theme::accent(), 0.48))
-                                .bg(theme::wash())
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(9.))
-                        .cursor_pointer()
-                        .key_context(widgets::CONTROL_CONTEXT)
-                        .tab_index(0)
-                        .focus_visible(widgets::focus_ring_style)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_cmdk_palette(None, window, cx);
-                        }))
-                        .on_key_down(cx.listener(|this, event, window, cx| {
-                            if widgets::is_keyboard_activate(event) {
-                                cx.stop_propagation();
-                                this.open_cmdk_palette(None, window, cx);
-                            }
-                        }))
-                        .child(
-                            Icon::new(IconName::Search)
-                                .size(px(14.))
-                                .text_color(theme::ink_3()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .text_color(theme::ink_3())
-                                .child(tr!(
-                                    "粘贴链接，或搜索位置与来源",
-                                    "貼上連結，或搜尋位置與來源",
-                                    "Paste a URL, or search places & sources"
-                                )),
-                        )
-                        .child(widgets::kbd(cmdk_shortcut)),
-                )
-            })
+            .child(self.render_sidebar_crown(cx))
+            .child(self.render_sidebar_cmdk_trigger(cx))
             .when(has_items, |col| {
                 col.child(self.render_tools(single, window, cx))
             })
-            // 撑满一栏剩下的高
-            .child(
-                self.list
-                    .clone()
-                    .cached(StyleRefinement::default().flex_1().w_full().min_h_0()),
-            )
+            .when(has_items, |col| {
+                col.child(
+                    self.list
+                        .clone()
+                        .cached(StyleRefinement::default().flex_1().w_full().min_h_0()),
+                )
+            })
+            .when(!has_items, |col| {
+                col.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(12.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::ink_2())
+                                .child(tr!("下载队列为空", "下載佇列為空", "Queue is empty")),
+                        )
+                        .child(
+                            div()
+                                .text_center()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(theme::ink_3())
+                                .child(tr!(
+                                    "在右侧粘贴链接开始下载，或按 ⌘K 跨源搜索影视、磁力与位置。",
+                                    "在右側貼上連結開始下載，或按 ⌘K 跨源搜尋影視、磁力與位置。",
+                                    "Paste a link on the right, or press ⌘K to search across sources."
+                                )),
+                        ),
+                )
+            })
     }
 
     /// 粘贴栏下方的工具行（高 32）：搜索框 + 结果数/多选计数 + 类型筛选按钮（2.2、2.11）。

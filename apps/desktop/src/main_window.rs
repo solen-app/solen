@@ -167,7 +167,8 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
         | TasksEvent::PostprocessChanged
         | TasksEvent::PostprocessPresetsChanged
         | TasksEvent::LiveReservationChanged
-        | TasksEvent::BatchCreated { .. } => {}
+        | TasksEvent::BatchCreated { .. }
+        | TasksEvent::VideoStateChanged => {}
     })
     .detach();
     let (monitor, initial_proxy) = {
