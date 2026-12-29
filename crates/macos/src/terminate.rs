@@ -1,7 +1,7 @@
 //! 应用被要求退出（从程序坞或菜单退出、注销、关机，以及 GPUI 的 `App::quit`）时先问应用。
 //!
 //! 这些请求都经 `-[NSApplication terminate:]`，它先问应用代理的 `applicationShouldTerminate:`。GPUI 的应用代理
-//! （gpui-pre-macos 0.3.12 注册的 `GPUIApplicationDelegate` 类）没有实现这个方法，系统就直接退出、只在退出前通知
+//! （gpui-fast-macos 0.1.25 注册的 `GPUIApplicationDelegate` 类）没有实现这个方法，系统就直接退出、只在退出前通知
 //! 一次（`App::on_app_quit`），应用来不及问用户。这里给那个类补上这个方法：[`install`] 在 GPUI 设好应用代理之前加上
 //! （不依赖 AppKit 是否缓存代理能响应哪些方法），回调由 [`ask_before_terminate`] 之后再设。
 //!
@@ -15,7 +15,7 @@ use objc2::encode::Encode as _;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, class, ffi, msg_send, sel};
 
-/// GPUI 注册的应用代理类名，见 gpui-pre-macos 0.3.12 的 `platform.rs`（进程加载时注册）。
+/// GPUI 注册的应用代理类名，见 gpui-fast-macos 0.1.25 的 `platform.rs`（进程加载时注册）。
 const DELEGATE_CLASS: &CStr = c"GPUIApplicationDelegate";
 
 /// `NSApplicationTerminateReply` 的取值（取消为 0，不用：不退出经 Later 再答）。

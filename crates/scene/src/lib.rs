@@ -304,7 +304,9 @@ impl Gpu {
                 depth_or_array_layers: 1,
             },
         );
-        let submission = self.queue.submit([encoder.finish()]);
+        let Some(submission) = self.queue.submit([encoder.finish()]) else {
+            return Err(Error::Gpu("提交 GPU 渲染命令失败".to_owned()));
+        };
         let slice = surface.readback.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -355,6 +357,7 @@ impl Gpu {
             format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene readback"),

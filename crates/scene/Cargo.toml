@@ -12,11 +12,11 @@ publish = false
 # 在不是异步的线程上等 wgpu 取适配器与建设备（原生平台上立即完成）
 pollster = "1.0.1"
 thiserror.workspace = true
-# 屏幕外渲染背景的着色器；接口每个大版本都改，精确到小版本
-wgpu = "30.0.2"
+# 屏幕外渲染背景的着色器；与 gpui-fast-wgpu 0.1.25 对齐到同一 wgpu 31 主版本，避免 Linux 双份编译
+wgpu = "31.0.1"
 
 [dev-dependencies]
-# 示例把渲染出的一帧存成 PNG；与 gpui-pre 用的同一版
+# 示例把渲染出的一帧存成 PNG；与 gpui-fast 用的同一版
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [lints]

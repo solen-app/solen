@@ -140,14 +140,8 @@ pub(crate) fn outgoing_utp_for(has_proxy: bool, check: &ProxyCheck) -> bool {
 
 /// 判断本机端口绑定错误是否属于端口被占用或保留（Windows 下 `WSAEACCES` 对应 `PermissionDenied`）。
 fn is_port_in_use(error: &std::io::Error) -> bool {
-    if error.kind() == std::io::ErrorKind::AddrInUse {
-        return true;
-    }
-    #[cfg(windows)]
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    false
+    error.kind() == std::io::ErrorKind::AddrInUse
+        || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 /// 判断 IPv6 绑定失败是否仅因主机未启用 IPv6 协议栈或无可用 IPv6 接口。
