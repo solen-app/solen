@@ -176,20 +176,32 @@ fn build_profile(policy: &Policy) -> Result<String, Error> {
 
     let mut out = String::with_capacity(2048);
     out.push_str("(version 1)\n(deny default)\n(import \"system.sb\")\n");
-    out.push_str("(allow process-fork)\n");
+    if policy.allow_fork {
+        out.push_str("(allow process-fork)\n");
+    }
     out.push_str("(allow signal (target self))\n");
-    out.push_str("(allow signal (target children))\n");
+    if policy.allow_fork {
+        out.push_str("(allow signal (target children))\n");
+    }
     out.push_str("(allow process-info* (target self))\n");
 
     write_allow_block(&mut out, "file-read-metadata", &[], &metadata_literals);
 
-    let mut all_read_literals = BTreeSet::from([
-        "/private/etc/hosts".to_owned(),
-        "/private/etc/resolv.conf".to_owned(),
-        "/private/var/run/resolv.conf".to_owned(),
-    ]);
+    let mut all_read_literals = if policy.allow_network {
+        BTreeSet::from([
+            "/private/etc/hosts".to_owned(),
+            "/private/etc/resolv.conf".to_owned(),
+            "/private/var/run/resolv.conf".to_owned(),
+        ])
+    } else {
+        BTreeSet::new()
+    };
     all_read_literals.extend(read_literals);
-    let mut all_read_subpaths = BTreeSet::from(["/private/etc/ssl".to_owned()]);
+    let mut all_read_subpaths = if policy.allow_network {
+        BTreeSet::from(["/private/etc/ssl".to_owned()])
+    } else {
+        BTreeSet::new()
+    };
     all_read_subpaths.extend(read_subpaths);
     write_allow_block(
         &mut out,
@@ -207,9 +219,11 @@ fn build_profile(policy: &Policy) -> Result<String, Error> {
     write_allow_block(&mut out, "process-exec", &exec_subpaths, &exec_literals);
     write_allow_block(&mut out, "file-write*", &write_subpaths, &BTreeSet::new());
 
-    out.push_str(
-        "(allow network-outbound\n  (remote ip)\n  (literal \"/private/var/run/mDNSResponder\"))\n",
-    );
+    if policy.allow_network {
+        out.push_str(
+            "(allow network-outbound\n  (remote ip)\n  (literal \"/private/var/run/mDNSResponder\"))\n",
+        );
+    }
 
     Ok(out)
 }
@@ -659,6 +673,16 @@ mod tests {
         let profile = build_profile(&policy).unwrap();
         assert!(profile.contains("(literal \"/private/etc/hosts\")"));
         assert!(!profile.contains("(allow file-write*"));
+    }
+
+    #[test]
+    fn tightened_quickjs_policy_forbids_network_and_fork() {
+        let mut policy = Policy::new();
+        policy.forbid_network().forbid_fork();
+        let profile = build_profile(&policy).unwrap();
+        assert!(!profile.contains("(allow process-fork)"));
+        assert!(!profile.contains("(allow network-outbound"));
+        assert!(!profile.contains("(remote ip)"));
     }
 
     #[test]

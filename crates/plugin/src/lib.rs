@@ -5,6 +5,7 @@ pub mod claims;
 pub mod compat;
 pub mod conformance;
 pub mod contracts;
+pub mod host_ops;
 pub mod install;
 pub mod lock;
 pub mod manifest;
@@ -24,31 +25,35 @@ pub use crate::compat::{
     SolenVersion,
 };
 pub use crate::contracts::{
-    AttrKey, AttrValue, CONTRACT_VERSION_1, ClaimsContractSpec, ContainerRef, ContractDownloadItem,
-    ContractImage, ContractKind, FiniteF64, GenericAttrs, GenericContainerRef, GenericContractSpec,
-    GenericFilter, GenericFilterKind, GenericFilterOption, GenericHeader, GenericItem,
-    GenericItemOpen, GenericListEntry, GenericListQuery, GenericPage, GenericPathCrumb,
-    GenericSearchSpec, GenericSection, GenericSelectMode, GenericSort, GenericSortOption,
-    GenericSubscribe, GenericTabOption, GenericTabs, GenericView, IdentityKey, ImageAspect,
-    InstanceCallPayload, InstanceImportMode, InstancesSpec, MAX_CURSOR_BYTES,
-    MAX_GENERIC_BADGE_CHARS, MAX_GENERIC_BADGES, MAX_GENERIC_CHIPS_TITLE_CHARS,
-    MAX_GENERIC_COLUMNS, MAX_GENERIC_DESCRIPTION_CHARS, MAX_GENERIC_FILTERS, MAX_GENERIC_LISTS,
-    MAX_GENERIC_TABS, MAX_POSTPROCESS_ACTIONS, MAX_POSTPROCESS_PARAM_OPTIONS,
-    MAX_POSTPROCESS_PARAMS, PLUGIN_CACHE_IMAGE_PREFIX, PLUGIN_MANIFEST_ICON_URI,
-    PostprocessActionSpec, PostprocessContractSpec, PostprocessMediaKind, PostprocessParamOption,
-    PostprocessParamSpec, PostprocessProgress, PostprocessRunOutput, PostprocessRunRequest,
-    ProvidesSpec, ResolveUrlOutput, StorageContainerRef, StorageContractSpec, StorageEntry,
-    StorageListOutput, StorageResolveOutput, StorageRoot, StorageRootKind, TorrentContractSpec,
-    TorrentFileEntry, TorrentSearchItem, TorrentSearchOutput, TorrentSearchQuery,
-    ValidateInstanceOutput, VideoBrowseQuery, VideoCategory, VideoCategoryKind, VideoContainerRef,
-    VideoContractSpec, VideoDetail, VideoEpisode, VideoIdentities, VideoLine, VideoLineFormat,
-    VideoResolveKind, VideoResolveOutput, VideoWork, VideoWorkPage, default_supported_contracts,
-    normalize_infohash, parse_generic_page_ok, parse_postprocess_run_ok, parse_resolve_url_ok,
-    parse_storage_list_ok, parse_storage_resolve_ok, parse_storage_roots_ok,
-    parse_torrent_files_ok, parse_torrent_search_ok, parse_validate_instance_ok,
-    parse_video_categories_ok, parse_video_detail_ok, parse_video_resolve_ok, parse_video_works_ok,
-    runtime_hello_contracts, validate_and_normalize_generic_page, validate_contract_image_ref,
-    validate_cursor, validate_http_url, validate_https_image_url, validate_path_string,
+    AttrKey, AttrValue, CONTRACT_VERSION_1, ClaimsContractSpec, CloudChecksum, CloudChecksumAlgo,
+    CloudCleanupOutput, CloudContractSpec, CloudFileItem, CloudFilesOutput, CloudLinkOutput,
+    CloudOffloadOutput, CloudPollOutput, CloudPollPhase, CloudScheme, ContainerRef,
+    ContractDownloadItem, ContractImage, ContractKind, FiniteF64, GenericAttrs,
+    GenericContainerRef, GenericContractSpec, GenericFilter, GenericFilterKind,
+    GenericFilterOption, GenericHeader, GenericItem, GenericItemOpen, GenericListEntry,
+    GenericListQuery, GenericPage, GenericPathCrumb, GenericSearchSpec, GenericSection,
+    GenericSelectMode, GenericSort, GenericSortOption, GenericSubscribe, GenericTabOption,
+    GenericTabs, GenericView, IdentityKey, ImageAspect, InstanceCallPayload, InstanceImportMode,
+    InstancesSpec, MAX_CURSOR_BYTES, MAX_GENERIC_BADGE_CHARS, MAX_GENERIC_BADGES,
+    MAX_GENERIC_CHIPS_TITLE_CHARS, MAX_GENERIC_COLUMNS, MAX_GENERIC_DESCRIPTION_CHARS,
+    MAX_GENERIC_FILTERS, MAX_GENERIC_LISTS, MAX_GENERIC_TABS, MAX_POSTPROCESS_ACTIONS,
+    MAX_POSTPROCESS_PARAM_OPTIONS, MAX_POSTPROCESS_PARAMS, PLUGIN_CACHE_IMAGE_PREFIX,
+    PLUGIN_MANIFEST_ICON_URI, PostprocessActionSpec, PostprocessContractSpec, PostprocessMediaKind,
+    PostprocessParamOption, PostprocessParamSpec, PostprocessProgress, PostprocessRunOutput,
+    PostprocessRunRequest, ProvidesSpec, ResolveUrlOutput, StorageContainerRef,
+    StorageContractSpec, StorageEntry, StorageListOutput, StorageResolveOutput, StorageRoot,
+    StorageRootKind, TorrentContractSpec, TorrentFileEntry, TorrentSearchItem, TorrentSearchOutput,
+    TorrentSearchQuery, ValidateInstanceOutput, VideoBrowseQuery, VideoCategory, VideoCategoryKind,
+    VideoContainerRef, VideoContractSpec, VideoDetail, VideoEpisode, VideoIdentities, VideoLine,
+    VideoLineFormat, VideoResolveKind, VideoResolveOutput, VideoWork, VideoWorkPage,
+    default_supported_contracts, normalize_infohash, parse_cloud_cleanup_ok, parse_cloud_files_ok,
+    parse_cloud_link_ok, parse_cloud_offload_ok, parse_cloud_poll_ok, parse_generic_page_ok,
+    parse_postprocess_run_ok, parse_resolve_url_ok, parse_storage_list_ok,
+    parse_storage_resolve_ok, parse_storage_roots_ok, parse_torrent_files_ok,
+    parse_torrent_search_ok, parse_validate_instance_ok, parse_video_categories_ok,
+    parse_video_detail_ok, parse_video_resolve_ok, parse_video_works_ok, runtime_hello_contracts,
+    validate_and_normalize_generic_page, validate_contract_image_ref, validate_cursor,
+    validate_http_url, validate_https_image_url, validate_path_string,
 };
 pub use crate::install::{
     BoxFuture, Fetch, FetchError, FetchRequest, Home, InstallError, InstallProgress, InstallStage,
@@ -73,8 +78,9 @@ pub use crate::registry::{
     ChannelSelectionError, History, Index, Listing, Release, UpdateCandidate, Wheels,
 };
 pub use crate::runner::{
-    FlowSession, HookSession, LOCAL_SLOT_BUSY_REASON, PYTHON_SDK, PostprocessRunLease, Runner,
-    RunnerConfig, WORKERS, clean_spawn_spec, materialize_sdk, site_of,
+    CloudOffloadRequest, FlowSession, HookSession, LOCAL_SLOT_BUSY_REASON, PYTHON_SDK,
+    PostprocessRunLease, QUICKJS_SDK, Runner, RunnerConfig, WORKERS, clean_spawn_spec,
+    materialize_qjs_sdk, materialize_sdk, site_of,
 };
 pub use crate::runtime::{Bundle, Bundled};
 pub use crate::ui::{

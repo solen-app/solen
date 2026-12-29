@@ -127,11 +127,13 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 
     let plugin_dir = plugin_dir.ok_or_else(usage)?;
     let mut runtimes = BTreeMap::new();
-    runtimes.insert(
-        RuntimeKind::Python,
-        python.unwrap_or_else(|| find_executable(&["python3", "python"])),
-    );
-    if let Some(qjs) = quickjs.or_else(|| try_find_executable(&["qjs"])) {
+    if let Some(py) = python.or_else(|| try_find_executable(&["python3", "python"])) {
+        runtimes.insert(RuntimeKind::Python, py);
+    }
+    if let Some(qjs) = quickjs
+        .or_else(|| try_find_executable(&["qjs"]))
+        .or_else(try_find_bundled_quickjs)
+    {
         runtimes.insert(RuntimeKind::QuickJs, qjs);
     }
 
@@ -149,8 +151,23 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     })
 }
 
-fn find_executable(names: &[&str]) -> PathBuf {
-    try_find_executable(names).unwrap_or_else(|| PathBuf::from(names[0]))
+fn try_find_bundled_quickjs() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("third_party/runtime/dist"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            candidates.push(anc.join("third_party/runtime/dist"));
+        }
+    }
+    for dir in candidates {
+        let bin = candidate_in(&dir, "qjs");
+        if bin.is_file() {
+            return Some(bin);
+        }
+    }
+    None
 }
 
 fn try_find_executable(names: &[&str]) -> Option<PathBuf> {

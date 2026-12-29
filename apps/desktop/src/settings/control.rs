@@ -20,9 +20,15 @@ pub(super) struct ControlSettings {
     port: Entity<InputState>,
     /// 令牌明着写出来
     shown: bool,
+    /// 本机分权 MCP Server 设置
+    mcp_port: Entity<InputState>,
+    mcp_shown: bool,
+    mcp_allow_query: bool,
+    mcp_allow_search: bool,
+    mcp_allow_create: bool,
     /// 哪一行最近一次没做成与原因
     error: Option<(Line, ControlError)>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +37,9 @@ enum Line {
     Port,
     Token,
     Aria2,
+    Mcp,
+    McpPort,
+    LegacyPikPak,
 }
 
 enum ControlError {
@@ -48,13 +57,46 @@ impl ControlSettings {
                 this.save_control_port(cx);
             }
         });
+        let mcp_port =
+            cx.new(|cx| InputState::new(window, cx).default_value(settings.mcp_port.to_string()));
+        let mcp_typed = cx.subscribe(&mcp_port, |this: &mut SettingsView, _, event, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.save_mcp_port(cx);
+            }
+        });
         ControlSettings {
-            _subscriptions: [cx.observe(&control, |_, _, cx| cx.notify()), typed],
+            _subscriptions: [
+                cx.observe(&control, |_, _, cx| cx.notify()),
+                typed,
+                mcp_typed,
+            ],
             control,
             enabled: settings.control_enabled,
             port,
             shown: false,
+            mcp_port,
+            mcp_shown: false,
+            mcp_allow_query: settings.mcp_allow_query,
+            mcp_allow_search: settings.mcp_allow_search,
+            mcp_allow_create: settings.mcp_allow_create,
             error: None,
+        }
+    }
+
+    pub fn follow(
+        &mut self,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<SettingsView>,
+    ) {
+        self.enabled = settings.control_enabled;
+        self.mcp_allow_query = settings.mcp_allow_query;
+        self.mcp_allow_search = settings.mcp_allow_search;
+        self.mcp_allow_create = settings.mcp_allow_create;
+        let port_text = settings.mcp_port.to_string();
+        if self.mcp_port.read(cx).value().trim() != port_text {
+            self.mcp_port
+                .update(cx, |input, cx| input.set_value(port_text, window, cx));
         }
     }
 }
@@ -88,6 +130,26 @@ impl SettingsView {
             return;
         };
         self.change_control(Line::Port, |control, cx| control.set_port(port, cx), cx);
+    }
+
+    fn save_mcp_port(&mut self, cx: &mut Context<Self>) {
+        let Ok(port) = self
+            .control
+            .mcp_port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<NonZeroU16>()
+        else {
+            self.control.error = Some((Line::McpPort, ControlError::Port));
+            cx.notify();
+            return;
+        };
+        self.change_control(
+            Line::McpPort,
+            |control, cx| control.set_mcp_port(port, cx),
+            cx,
+        );
     }
 
     fn control_error(&self, line: Line) -> Option<Div> {
@@ -327,6 +389,237 @@ impl SettingsView {
                 }))
                 .children(self.control_error(Line::Aria2)),
         ));
+
+        // 默认关闭的分权本机 MCP Server（仅绑定 127.0.0.1 + 独立高熵 Bearer 令牌 + 三级分权开关）
+        let mcp_running = self
+            .control
+            .control
+            .read(cx)
+            .mcp_running()
+            .map(|(p, t)| (p, t.to_owned()));
+        let mcp_on = mcp_running.is_some();
+        let mcp_shown = self.control.mcp_shown;
+        let allow_query = self.control.mcp_allow_query;
+        let allow_search = self.control.mcp_allow_search;
+        let allow_create = self.control.mcp_allow_create;
+        rows.push(row(
+            tr!("本机 MCP Server", "本機 MCP Server", "Local MCP server"),
+            Some(tr!(
+                "默认关闭；开启后仅监听 127.0.0.1 并要求独立 Bearer 令牌，支持 HTTP POST /mcp 与 solen --mcp-stdio 桥接。删除文件、装卸插件与读写凭据等高危操作始终被拦截",
+                "預設關閉；開啟後僅監聽 127.0.0.1 並要求獨立 Bearer 權杖，支援 HTTP POST /mcp 與 solen --mcp-stdio 橋接。刪除檔案、安裝移除外掛與讀寫憑證等高風險操作始終會被攔截",
+                "Off by default. Binds 127.0.0.1 with an independent Bearer token for HTTP POST /mcp and solen --mcp-stdio. Destructive, plugin, security, and credential actions are always blocked."
+            )),
+            column()
+                .child(
+                    line()
+                        .child(widgets::chip(
+                            "mcp-off",
+                            tr!("关闭", "關閉", "Off"),
+                            !mcp_on,
+                            Toward::Right,
+                            cx.listener(|this, _, _, cx| {
+                                this.change_control(
+                                    Line::Mcp,
+                                    |c, cx| c.set_mcp_enabled(false, cx),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(widgets::chip(
+                            "mcp-on",
+                            tr!("开启", "開啟", "On"),
+                            mcp_on,
+                            Toward::Right,
+                            cx.listener(|this, _, _, cx| {
+                                this.change_control(
+                                    Line::Mcp,
+                                    |c, cx| c.set_mcp_enabled(true, cx),
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+                .child(
+                    line()
+                        .child(
+                            widgets::input_frame()
+                                .px(px(6.))
+                                .w(px(96.))
+                                .child(Input::new(&self.control.mcp_port).appearance(false)),
+                        )
+                        .child(
+                            Button::new(
+                                "mcp-port-save",
+                                tr!("保存端口", "儲存連接埠", "Save port"),
+                                Kind::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_mcp_port(cx);
+                            })),
+                        ),
+                )
+                .children(self.control_error(Line::McpPort))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(widgets::chip(
+                            "mcp-allow-query",
+                            tr!(
+                                "允许查询任务（脱敏）",
+                                "允許查詢任務（脫敏）",
+                                "Allow task queries (redacted)"
+                            ),
+                            allow_query,
+                            Toward::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                let next = !allow_query;
+                                this.change_control(
+                                    Line::Mcp,
+                                    |c, cx| c.set_mcp_allow_query(next, cx),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(widgets::chip(
+                            "mcp-allow-search",
+                            tr!(
+                                "允许插件搜索与解析（排除成人实例）",
+                                "允許外掛搜尋與解析（排除成人實例）",
+                                "Allow plugin search/resolve (excludes adult)"
+                            ),
+                            allow_search,
+                            Toward::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                let next = !allow_search;
+                                this.change_control(
+                                    Line::Mcp,
+                                    |c, cx| c.set_mcp_allow_search(next, cx),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(widgets::chip(
+                            "mcp-allow-create",
+                            tr!(
+                                "允许创建下载任务（幂等查重）",
+                                "允許建立下載任務（冪等查重）",
+                                "Allow creating downloads (idempotent)"
+                            ),
+                            allow_create,
+                            Toward::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                let next = !allow_create;
+                                this.change_control(
+                                    Line::Mcp,
+                                    |c, cx| c.set_mcp_allow_create(next, cx),
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+                .children(mcp_running.map(|(port, token)| {
+                    let display_token = if mcp_shown {
+                        token.clone()
+                    } else {
+                        "•".repeat(24)
+                    };
+                    column()
+                        .child(
+                            widgets::field(format!("http://127.0.0.1:{port}/mcp"))
+                                .text_size(px(11.)),
+                        )
+                        .child(widgets::field(display_token).text_size(px(11.)))
+                        .child(
+                            line()
+                                .child(
+                                    Button::new(
+                                        "mcp-show-token",
+                                        if mcp_shown {
+                                            tr!("隐藏令牌", "隱藏權杖", "Hide token")
+                                        } else {
+                                            tr!("显示令牌", "顯示權杖", "Show token")
+                                        },
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.control.mcp_shown = !this.control.mcp_shown;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Button::new(
+                                        "mcp-copy-token",
+                                        tr!("复制令牌", "複製權杖", "Copy token"),
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        crate::clipboard::write_text(token.clone(), cx);
+                                    }),
+                                )
+                                .child(
+                                    Button::new(
+                                        "mcp-reset-token",
+                                        tr!("轮换令牌", "輪換權杖", "Rotate token"),
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.change_control(
+                                            Line::Mcp,
+                                            Control::reset_mcp_token,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        )
+                }))
+                .children(self.control_error(Line::Mcp)),
+        ));
+
+        // 历史内置 PikPak 遗留凭据清理（绝不自动移交任何插件；仅当检测到旧表仍有记录时展示一次性清除入口）
+        let has_legacy_pikpak = self
+            .tasks
+            .read(cx)
+            .service()
+            .has_legacy_pikpak_credentials()
+            .unwrap_or(false);
+        if has_legacy_pikpak {
+            rows.push(row(
+                tr!(
+                    "历史 PikPak 凭据",
+                    "歷史 PikPak 憑證",
+                    "Legacy PikPak credentials"
+                ),
+                Some(tr!(
+                    "内置 PikPak 已迁出为独立云离线插件，旧版账号凭据不会自动移交给任何插件，可在此彻底清除",
+                    "內建 PikPak 已遷出為獨立雲離線外掛，舊版帳號憑證不會自動移交給任何外掛，可在此徹底清除",
+                    "Built-in PikPak has moved to an independent cloud-offload plugin. Legacy tokens are never handed to plugins and can be permanently removed here."
+                )),
+                column()
+                    .child(
+                        Button::new(
+                            "clear-legacy-pikpak",
+                            tr!("彻底清除旧凭据", "徹底清除舊憑證", "Clear legacy credentials"),
+                            Kind::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let res = this
+                                .tasks
+                                .read(cx)
+                                .service()
+                                .clear_legacy_pikpak_credentials()
+                                .map(|_| ())
+                                .map_err(|err| crate::i18n::error(&err));
+                            this.control.error = res
+                                .err()
+                                .map(|reason| (Line::LegacyPikPak, ControlError::Operation(reason)));
+                            cx.notify();
+                        })),
+                    )
+                    .children(self.control_error(Line::LegacyPikPak)),
+            ));
+        }
         rows
     }
 }

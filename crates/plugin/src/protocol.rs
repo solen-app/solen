@@ -408,7 +408,8 @@ pub struct Entry {
     pub expected_checksum: Option<String>,
 }
 
-/// 校验并规范化插件给出的期望哈希值：仅接受 64 位 SHA-256 或 32 位 MD5（允许带 `sha256:` / `md5:` 前缀），返回小写 `算法:十六进制`。
+/// 校验并规范化插件给出的期望哈希值：支持 `sha256:`（64 位）、`sha1:`（40 位）、`gcid:`（40 位）与 `md5:`（32 位），
+/// 无前缀时按 64 位 SHA-256 或 32 位 MD5 识别；返回小写 `算法:十六进制`。
 pub fn normalize_expected_checksum(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -421,6 +422,18 @@ pub fn normalize_expected_checksum(raw: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("SHA-256:"))
     {
         (Some("sha256"), rest.trim())
+    } else if let Some(rest) = trimmed
+        .strip_prefix("sha1:")
+        .or_else(|| trimmed.strip_prefix("SHA1:"))
+        .or_else(|| trimmed.strip_prefix("sha-1:"))
+        .or_else(|| trimmed.strip_prefix("SHA-1:"))
+    {
+        (Some("sha1"), rest.trim())
+    } else if let Some(rest) = trimmed
+        .strip_prefix("gcid:")
+        .or_else(|| trimmed.strip_prefix("GCID:"))
+    {
+        (Some("gcid"), rest.trim())
     } else if let Some(rest) = trimmed
         .strip_prefix("md5:")
         .or_else(|| trimmed.strip_prefix("MD5:"))
@@ -435,6 +448,8 @@ pub fn normalize_expected_checksum(raw: &str) -> Option<String> {
     let hex = body.to_ascii_lowercase();
     match (explicit_algo, hex.len()) {
         (Some("sha256") | None, 64) => Some(format!("sha256:{hex}")),
+        (Some("sha1"), 40) => Some(format!("sha1:{hex}")),
+        (Some("gcid"), 40) => Some(format!("gcid:{hex}")),
         (Some("md5") | None, 32) => Some(format!("md5:{hex}")),
         _ => None,
     }

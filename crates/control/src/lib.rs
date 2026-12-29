@@ -3,6 +3,7 @@
 
 pub mod aria2;
 mod call;
+pub mod mcp;
 mod queue;
 mod rpc;
 mod server;
@@ -10,6 +11,10 @@ mod session;
 mod wire;
 
 pub use aria2::{Aria2Options, Aria2Server};
+pub use mcp::{
+    ERR_PERMISSION_DENIED, ERR_UNAVAILABLE, MCP_PROTOCOL_VERSION, McpOptions, McpServer,
+    run_mcp_stdio_bridge, run_mcp_stdio_bridge_io,
+};
 pub use server::{Options, Server, StartError, forget, new_token};
 
 use tokio::sync::oneshot;

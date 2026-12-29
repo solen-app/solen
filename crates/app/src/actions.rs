@@ -892,6 +892,7 @@ mod tests {
         // 云离线还没定下内容的根时没有任务目录，照样能继续
         let cloud = Kind::Cloud(CloudSpec {
             provider: CloudProvider::PikPak,
+            plugin: None,
             user: "u".into(),
             job: None,
             before: None,
@@ -1168,6 +1169,7 @@ mod tests {
             id: id.into(),
             path: path.into(),
             size: 100,
+            checksum_algo: Some(crate::ChecksumAlgorithm::Gcid),
             gcid: "0".repeat(40),
             fetched: !skipped,
             done: !skipped,

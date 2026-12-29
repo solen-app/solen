@@ -239,7 +239,7 @@ async fn upgrade(
 }
 
 /// 把怎么连写进 `file`：先写到旁边的临时文件再改名，读的一方不会读到写了一半的。
-fn record(file: &Path, port: u16, token: &str) -> std::io::Result<()> {
+pub(crate) fn record(file: &Path, port: u16, token: &str) -> std::io::Result<()> {
     let text = json!({ "port": port, "token": token, "pid": std::process::id() }).to_string();
     let temporary = file.with_extension("json.new");
     // 上次写到一半留下的，权限可能不对

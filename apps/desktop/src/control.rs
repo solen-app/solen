@@ -8,8 +8,8 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
 use solen_app::Handle;
 use solen_control::{
-    Aria2Options, Aria2Server, DiskAccessGuideAction, DiskAccessGuideStatus, Host, Options,
-    Quitting, Server, WindowNavigateAction, WindowNavigateStatus,
+    Aria2Options, Aria2Server, DiskAccessGuideAction, DiskAccessGuideStatus, Host, McpOptions,
+    McpServer, Options, Quitting, Server, WindowNavigateAction, WindowNavigateStatus,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -83,13 +83,21 @@ struct RunningAria2 {
     token: String,
 }
 
+struct RunningMcp {
+    server: McpServer,
+    token: String,
+}
+
 pub struct Control {
     tasks: Entity<Tasks>,
     host: Arc<Exit>,
     /// 告诉外部程序怎么连的文件
     file: PathBuf,
+    /// 告诉本机 MCP 客户端与 `--mcp-stdio` 桥接器怎么连的文件
+    mcp_file: PathBuf,
     running: Option<Running>,
     aria2: Option<RunningAria2>,
+    mcp: Option<RunningMcp>,
     /// 由启动参数开的：改设置里的开关与端口要下次打开才生效
     by_argument: bool,
     /// 连着的程序数
@@ -99,7 +107,7 @@ pub struct Control {
     _guiding: Task<()>,
     _navigating: Task<()>,
     _closing: Subscription,
-    _sync_aria2: Subscription,
+    _sync_external: Subscription,
 }
 
 struct Installed(Entity<Control>);
@@ -112,6 +120,7 @@ impl Control {
     pub fn install(
         tasks: Entity<Tasks>,
         file: PathBuf,
+        mcp_file: PathBuf,
         port: Option<u16>,
         portable: bool,
         cx: &mut App,
@@ -157,10 +166,12 @@ impl Control {
             let closing = cx.on_app_quit(|this: &mut Control, _| {
                 this.running = None;
                 this.aria2 = None;
+                this.mcp = None;
                 async {}
             });
-            let sync_aria2 = cx.observe(&tasks, |this: &mut Control, _, cx| {
+            let sync_external = cx.observe(&tasks, |this: &mut Control, _, cx| {
                 this.sync_aria2_from_settings(cx);
+                this.sync_mcp_from_settings(cx);
             });
             Control {
                 tasks,
@@ -171,8 +182,10 @@ impl Control {
                     portable,
                 }),
                 file,
+                mcp_file,
                 running: None,
                 aria2: None,
+                mcp: None,
                 by_argument: port.is_some(),
                 connected: 0,
                 _connected: Task::ready(()),
@@ -180,7 +193,7 @@ impl Control {
                 _guiding: guiding,
                 _navigating: navigating,
                 _closing: closing,
-                _sync_aria2: sync_aria2,
+                _sync_external: sync_external,
             }
         });
         cx.set_global(Installed(control.clone()));
@@ -215,6 +228,7 @@ impl Control {
                 self.file.display()
             )
         })?;
+        let _ = solen_control::forget(&self.mcp_file);
         let settings = self
             .service(cx)
             .settings()
@@ -230,6 +244,23 @@ impl Control {
                             "aria2 兼容层未能开启：{error}",
                             "aria2 相容層未能開啟：{error}",
                             "Could not start aria2 compatibility layer. {error}"
+                        ),
+                        cx,
+                    );
+                });
+            }
+        }
+        if settings.mcp_enabled {
+            let mcp_res = self
+                .mcp_token(cx)
+                .and_then(|token| self.start_mcp(settings.mcp_port.get(), token, cx));
+            if let Err(error) = mcp_res {
+                self.tasks.update(cx, |tasks, cx| {
+                    tasks.tell(
+                        tr_format!(
+                            "本机 MCP Server 未能开启：{error}",
+                            "本機 MCP Server 未能開啟：{error}",
+                            "Could not start local MCP server. {error}"
                         ),
                         cx,
                     );
@@ -494,6 +525,178 @@ impl Control {
                 self.start_aria2(port, token, cx)
             }
             None => Ok(()),
+        }
+    }
+
+    fn mcp_token(&self, cx: &App) -> Result<String, String> {
+        let service = self.service(cx);
+        match service
+            .mcp_token()
+            .map_err(|error| crate::i18n::error(&error))?
+        {
+            Some(token) => Ok(token),
+            None => self.renew_mcp_token(cx),
+        }
+    }
+
+    fn renew_mcp_token(&self, cx: &App) -> Result<String, String> {
+        let token = solen_control::new_token()?;
+        self.service(cx)
+            .set_mcp_token(&token)
+            .map_err(|error| crate::i18n::error(&error))?;
+        Ok(token)
+    }
+
+    fn start_mcp(
+        &mut self,
+        port: u16,
+        token: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let options = McpOptions {
+            port,
+            token: token.clone(),
+            file: self.mcp_file.clone(),
+        };
+        let server =
+            McpServer::start(self.service(cx), options).map_err(|error| error.to_string())?;
+        self.mcp = Some(RunningMcp { server, token });
+        cx.notify();
+        Ok(())
+    }
+
+    /// 正在运行的本机分权 MCP Server 端口与独立高熵 Bearer 令牌；未开启时为 None。
+    pub fn mcp_running(&self) -> Option<(u16, &str)> {
+        let RunningMcp { server, token } = self.mcp.as_ref()?;
+        Some((server.port(), token))
+    }
+
+    /// 开启或关闭本机分权 MCP Server（默认关闭，开启后仅绑定 127.0.0.1 并要求独立 Bearer 令牌）。
+    pub fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let service = self.service(cx);
+        let settings = service
+            .settings()
+            .map_err(|error| crate::i18n::error(&error))?;
+        let (started_now, stopped_previous) = if !enabled {
+            let prev = self
+                .mcp
+                .take()
+                .map(|RunningMcp { server, token }| (server.port(), token));
+            (false, prev)
+        } else if self.mcp.is_none() {
+            let token = self.mcp_token(cx)?;
+            self.start_mcp(settings.mcp_port.get(), token, cx)?;
+            (true, None)
+        } else {
+            (false, None)
+        };
+        if let Err(error) = service.set_mcp_enabled(enabled) {
+            if started_now {
+                self.mcp = None;
+            } else if let Some((old_port, old_token)) = stopped_previous {
+                let _ = self.start_mcp(old_port, old_token, cx);
+            }
+            cx.notify();
+            return Err(crate::i18n::error(&error));
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// 修改本机 MCP Server 监听端口（运行中时无缝重启至新端口，失败则回退原端口）。
+    pub fn set_mcp_port(&mut self, port: NonZeroU16, cx: &mut Context<Self>) -> Result<(), String> {
+        if let Some((current, token)) = self.mcp_running()
+            && current != port.get()
+        {
+            let token = token.to_owned();
+            let before = self
+                .mcp
+                .take()
+                .map(|RunningMcp { server, token }| (server.port(), token));
+            if let Err(reason) = self.start_mcp(port.get(), token, cx) {
+                if let Some((old_port, old_token)) = before {
+                    let _ = self.start_mcp(old_port, old_token, cx);
+                }
+                return Err(reason);
+            }
+        }
+        self.service(cx)
+            .set_mcp_port(port)
+            .map_err(|error| crate::i18n::error(&error))
+    }
+
+    /// 一键轮换本机 MCP Server 独立高熵 Bearer 令牌（旧令牌立即失效）。
+    pub fn reset_mcp_token(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let token = self.renew_mcp_token(cx)?;
+        match self.mcp_running().map(|(port, _)| port) {
+            Some(port) => {
+                self.mcp = None;
+                cx.notify();
+                self.start_mcp(port, token, cx)
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub fn set_mcp_allow_query(
+        &mut self,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service(cx)
+            .set_mcp_allow_query(allow)
+            .map_err(|error| crate::i18n::error(&error))
+    }
+
+    pub fn set_mcp_allow_search(
+        &mut self,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service(cx)
+            .set_mcp_allow_search(allow)
+            .map_err(|error| crate::i18n::error(&error))
+    }
+
+    pub fn set_mcp_allow_create(
+        &mut self,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service(cx)
+            .set_mcp_allow_create(allow)
+            .map_err(|error| crate::i18n::error(&error))
+    }
+
+    fn sync_mcp_from_settings(&mut self, cx: &mut Context<Self>) {
+        let Ok(settings) = self.service(cx).settings() else {
+            return;
+        };
+        let desired_port = settings.mcp_port.get();
+        match (settings.mcp_enabled, self.mcp_running().map(|(p, _)| p)) {
+            (false, Some(_)) => {
+                self.mcp = None;
+                cx.notify();
+            }
+            (true, None) => {
+                if let Ok(token) = self.mcp_token(cx) {
+                    let _ = self.start_mcp(desired_port, token, cx);
+                }
+            }
+            (true, Some(current_port)) if current_port != desired_port => {
+                if let Ok(token) = self.mcp_token(cx) {
+                    let before = self
+                        .mcp
+                        .take()
+                        .map(|RunningMcp { server, token }| (server.port(), token));
+                    if self.start_mcp(desired_port, token, cx).is_err()
+                        && let Some((old_port, old_token)) = before
+                    {
+                        let _ = self.start_mcp(old_port, old_token, cx);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

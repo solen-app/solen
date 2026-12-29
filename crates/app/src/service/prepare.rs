@@ -2130,10 +2130,13 @@ impl Shared {
                 suggested_filename,
             });
         }
-        if !matches!(url.scheme(), "http" | "https") && !intake::torrent_source(&url) {
+        if !matches!(url.scheme(), "http" | "https" | "ed2k") && !intake::torrent_source(&url) {
             return Err(Error::InvalidInput(format!(
-                "要 http 或 https 的地址、磁力链接或种子文件的地址：{url}"
+                "要 http 或 https 的地址、磁力链接、eD2k 链接或种子文件的地址：{url}"
             )));
+        }
+        if url.scheme() == "ed2k" && !headers.is_empty() {
+            return Err(Error::InvalidInput("eD2k 链接没有请求头".to_owned()));
         }
         // 规整成与核心算任务目录时相同的写法（去掉 `.` 与重复的分隔符）
         let folder = std::path::absolute(&folder).map_err(|cause| Error::Io {
@@ -2569,53 +2572,162 @@ impl Shared {
         self.begin_flow(tx, applied, task, entry, false)
     }
 
-    /// 见 [`crate::Handle::offload`]；调用方须在运行时里。
+    /// 见 [`crate::Handle::offload`] 与 [`crate::Handle::offload_with_plugin`]；调用方须在运行时里。
     pub(super) fn offload(
         self: &Arc<Self>,
         id: TaskId,
-        provider: CloudProvider,
+        _provider: CloudProvider,
+        preferred_plugin: Option<&str>,
+        preferred_account: Option<&str>,
     ) -> Result<Task, Error> {
-        let mut store = lock(&self.store);
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(Error::Closed);
-        }
-        if lock(&self.discarding).contains(&id) {
-            return Err(Error::Discarding(id));
-        }
-        let tx = store.transaction()?;
-        let applied = self.apply_unsaved(&tx)?;
-        let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
-        let Some(pending) = task.spec.pending() else {
-            return Err(Error::InvalidInput(format!(
-                "{id}已定下是哪种任务，不能再交给网盘"
-            )));
+        // 先在短锁内探测是否为本地 .torrent 文件，将磁盘读写彻底移出 store 全局锁与 SQLite 事务。
+        let torrent_source: Option<PathBuf> = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if lock(&self.discarding).contains(&id) {
+                return Err(Error::Discarding(id));
+            }
+            let tx = store.transaction()?;
+            let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+            if task.spec.pending().is_none() {
+                return Err(Error::InvalidInput(format!(
+                    "{id}已定下是哪种任务，不能再交给云离线"
+                )));
+            }
+            if task.spec.url.scheme() == "file" && store::pending_torrent(&tx, id)?.is_some() {
+                let path = task.spec.url.to_file_path().map_err(|()| {
+                    Error::InvalidInput("无法解析本地 .torrent 文件路径".to_owned())
+                })?;
+                Some(path)
+            } else {
+                None
+            }
         };
-        if task.spec.url.scheme() != "magnet" {
-            return Err(Error::InvalidInput("云离线只收磁力链接".to_owned()));
-        }
-        // 没登录时任务照旧
-        self.pikpak_session_in(&tx)?;
-        let settings = store::settings(&tx)?;
-        let folder = categorized(
-            &task,
-            pending.folder.clone(),
-            &settings,
-            crate::Category::Torrent,
-        );
-        let draft = Draft {
-            url: task.spec.url.clone(),
-            headers: Vec::new(),
-            folder,
-            source_page: task.spec.source_page.clone(),
-            source_browser: task.spec.source_browser,
-            overwrite: false,
-            auto_number: false,
-            ask_duplicate: false,
-            custom_name: None,
-            plugin_account: None,
-            kind: DraftKind::Cloud { provider },
+
+        // 锁外写入本次调用独享的唯一临时文件，防止双并发 offload(id) 竞争时失败方误删成功方的共享缓存。
+        static TORRENT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let staged_torrent = if let Some(path) = torrent_source {
+            let meta = std::fs::metadata(&path).map_err(|cause| Error::Io {
+                action: crate::IoAction::Read,
+                path: path.clone(),
+                cause,
+            })?;
+            if meta.len() > super::cloud::MAX_CLOUD_TORRENT_BYTES {
+                return Err(Error::InvalidInput(format!(
+                    "种子文件超过 {} MiB 上限，无法转交云离线",
+                    super::cloud::MAX_CLOUD_TORRENT_BYTES / (1024 * 1024)
+                )));
+            }
+            let bytes = std::fs::read(&path).map_err(|cause| Error::Io {
+                action: crate::IoAction::Read,
+                path: path.clone(),
+                cause,
+            })?;
+            let final_path = super::cloud::cloud_torrent_cache_path(&self.data_dir, id);
+            if let Some(parent) = final_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|cause| Error::Io {
+                    action: crate::IoAction::Create,
+                    path: parent.to_path_buf(),
+                    cause,
+                })?;
+            }
+            let seq = TORRENT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path =
+                final_path.with_extension(format!("torrent.tmp.{}.{}", std::process::id(), seq));
+            std::fs::write(&tmp_path, bytes).map_err(|cause| Error::Io {
+                action: crate::IoAction::Create,
+                path: tmp_path.clone(),
+                cause,
+            })?;
+            Some((tmp_path, final_path))
+        } else {
+            None
         };
-        self.begin_flow(tx, applied, task, Entry::Settle(Box::new(draft)), false)
+
+        let mut promoted = false;
+        let result = (|| {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if lock(&self.discarding).contains(&id) {
+                return Err(Error::Discarding(id));
+            }
+            let tx = store.transaction()?;
+            let applied = self.apply_unsaved(&tx)?;
+            let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+            let Some(pending) = task.spec.pending() else {
+                return Err(Error::InvalidInput(format!(
+                    "{id}已定下是哪种任务，不能再交给云离线"
+                )));
+            };
+            let scheme = match task.spec.url.scheme() {
+                "magnet" => solen_plugin::CloudScheme::Magnet,
+                "ed2k" => solen_plugin::CloudScheme::Ed2k,
+                "file" if store::pending_torrent(&tx, id)?.is_some() => {
+                    solen_plugin::CloudScheme::Torrent
+                }
+                _ => {
+                    return Err(Error::InvalidInput(
+                        "云离线仅支持 magnet、ed2k 链接或 .torrent 种子".to_owned(),
+                    ));
+                }
+            };
+            let (plugin_id, account_id) = self.resolve_ready_cloud_plugin_in(
+                &tx,
+                preferred_plugin,
+                preferred_account,
+                scheme,
+            )?;
+            let user = account_id
+                .clone()
+                .unwrap_or_else(|| format!("plugin:{plugin_id}"));
+            let settings = store::settings(&tx)?;
+            let folder = categorized(
+                &task,
+                pending.folder.clone(),
+                &settings,
+                crate::Category::Torrent,
+            );
+            if let Some((ref tmp_path, ref final_path)) = staged_torrent {
+                std::fs::rename(tmp_path, final_path).map_err(|cause| Error::Io {
+                    action: crate::IoAction::Create,
+                    path: final_path.clone(),
+                    cause,
+                })?;
+                promoted = true;
+            }
+            let draft = Draft {
+                url: task.spec.url.clone(),
+                headers: Vec::new(),
+                folder,
+                source_page: task.spec.source_page.clone(),
+                source_browser: task.spec.source_browser,
+                overwrite: false,
+                auto_number: false,
+                ask_duplicate: false,
+                custom_name: None,
+                plugin_account: account_id,
+                kind: DraftKind::Cloud {
+                    provider: CloudProvider::Plugin,
+                    plugin: Some(plugin_id),
+                    user,
+                },
+            };
+            self.begin_flow(tx, applied, task, Entry::Settle(Box::new(draft)), false)
+        })();
+        if result.is_err()
+            && let Some((tmp_path, final_path)) = staged_torrent
+        {
+            if promoted {
+                let _ = std::fs::remove_file(final_path);
+            } else {
+                let _ = std::fs::remove_file(tmp_path);
+            }
+        }
+        result
     }
 
     /// 见 [`crate::Handle::stage`]。
@@ -2645,8 +2757,11 @@ impl Shared {
         let shared = self.clone();
         let _entered = self.runtime.enter();
         self.tracker.spawn(async move {
+            let has_cloud_plugin = shared
+                .cloud_plugins()
+                .iter()
+                .any(|p| p.ready && p.schemes.contains(&solen_plugin::CloudScheme::Magnet));
             let stored = shared.write(|tx| {
-                let pikpak = store::pikpak_account(tx)?.is_some();
                 let mut resumes = Vec::new();
                 for id in store::waiting_for(tx, Ask::Files)? {
                     if let Some(resume) = store::pending_torrent(tx, id)? {
@@ -2661,7 +2776,7 @@ impl Shared {
                         account_waits.push((id, wait));
                     }
                 }
-                Ok((pikpak, resumes, account_waits))
+                Ok((has_cloud_plugin, resumes, account_waits))
             });
             let Ok((pikpak, resumes, account_waits)) = stored else {
                 return;
@@ -3285,6 +3400,48 @@ impl Shared {
         let (task, folder, settings) = self.unsettled(flow)?;
         if intake::torrent_source(&task.spec.url) {
             return self.torrent(flow, &task, folder, &settings).await;
+        }
+        if task.spec.url.scheme() == "ed2k" {
+            let resolved = {
+                let mut store = lock(&self.store);
+                let tx = store
+                    .transaction()
+                    .map_err(|err| Stop::failed(FailureKind::Disk, err.to_string()))?;
+                self.resolve_ready_cloud_plugin_in(&tx, None, None, solen_plugin::CloudScheme::Ed2k)
+            };
+            let (plugin_id, account_id) = match resolved {
+                Ok(pair) => pair,
+                Err(Error::NotLoggedIn) => {
+                    return Err(Stop::failed(
+                        FailureKind::CloudLogin,
+                        "请先登录支持 eD2k 的云离线插件后再继续".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    return Err(Stop::failed(FailureKind::Unsupported, err.to_string()));
+                }
+            };
+            let user = account_id
+                .clone()
+                .unwrap_or_else(|| format!("plugin:{plugin_id}"));
+            let target_folder = categorized(&task, folder, &settings, crate::Category::Torrent);
+            return Ok(Next::Settle(Box::new(Draft {
+                url: task.spec.url.clone(),
+                headers: Vec::new(),
+                folder: target_folder,
+                source_page: task.spec.source_page.clone(),
+                source_browser: task.spec.source_browser,
+                overwrite: false,
+                auto_number: false,
+                ask_duplicate: false,
+                custom_name: None,
+                plugin_account: account_id,
+                kind: DraftKind::Cloud {
+                    provider: CloudProvider::Plugin,
+                    plugin: Some(plugin_id),
+                    user,
+                },
+            })));
         }
         let mut unasked: Option<String> = None;
         if !claiming && self.is_url_drm_refused(&task.spec.url, &flow.cancel).await {
@@ -4773,9 +4930,9 @@ impl Shared {
                 .is_some();
         if !in_batch && info.files.len() >= 2 {
             let pikpak = self
-                .write(store::pikpak_account)
-                .map_err(|error| Stop::of(&error))?
-                .is_some();
+                .cloud_plugins()
+                .iter()
+                .any(|p| p.ready && p.schemes.contains(&solen_plugin::CloudScheme::Magnet));
             return Ok(Next::ask(Asked::plain(Offer::Files {
                 info: Box::new(info),
                 pikpak,

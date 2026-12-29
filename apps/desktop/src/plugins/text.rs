@@ -116,6 +116,9 @@ pub fn capabilities_summary(provides: Option<&ProvidesSpec>, ops: &[Op]) -> Stri
         if p.postprocess.is_some() {
             push(tr!("媒体后处理", "媒體後處理", "Media post-processing"));
         }
+        if p.cloud.is_some() {
+            push(tr!("云离线", "雲離線", "Cloud offload"));
+        }
         if ops.contains(&Op::Login) {
             push(tr!("账号登录", "帳號登入", "Account sign-in"));
         }
@@ -150,6 +153,11 @@ pub fn capabilities_summary(provides: Option<&ProvidesSpec>, ops: &[Op]) -> Stri
                 Op::TorrentSearch | Op::TorrentFiles | Op::TorrentValidateInstance => {
                     push(tr!("种子搜索", "種子搜尋", "Torrent search"))
                 }
+                Op::CloudOffload
+                | Op::CloudPoll
+                | Op::CloudFiles
+                | Op::CloudLink
+                | Op::CloudCleanup => push(tr!("云离线", "雲離線", "Cloud offload")),
                 Op::Claim | Op::Options | Op::Logout | Op::Cleanup => {}
             }
         }

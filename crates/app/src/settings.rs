@@ -147,6 +147,16 @@ pub struct Settings {
     pub aria2_enabled: bool,
     /// 本机 aria2 JSON-RPC 2.0 监听端口（默认 6800）
     pub aria2_port: NonZeroU16,
+    /// 是否开启本机分权 MCP Server（默认关闭，开启时仅绑定 127.0.0.1 并强制独立高熵 Bearer Token 鉴权）
+    pub mcp_enabled: bool,
+    /// 本机 MCP Server 监听端口（默认 27681）
+    pub mcp_port: NonZeroU16,
+    /// MCP 分权开关 1：允许查询任务列表、单任务进度与汇总状态（返回数据全程脱敏；默认关闭）
+    pub mcp_allow_query: bool,
+    /// MCP 分权开关 2：允许调用已启用插件契约执行搜索、列表、详情与网址解析（强制排除 adult 实例；默认关闭）
+    pub mcp_allow_search: bool,
+    /// MCP 分权开关 3：允许创建下载任务（强制幂等键与归一化 URL 在途查重；默认关闭）
+    pub mcp_allow_create: bool,
     /// 同时下载任务数上限（1 到 10，默认 3）；超出上限的任务进入排队
     pub max_concurrent: u8,
     /// 全局下载限速，字节每秒；None 为不限（直播录制不受此限速约束，但计入总速度）
@@ -186,6 +196,8 @@ impl Settings {
     pub const CONTROL_PORT: NonZeroU16 = NonZeroU16::new(27680).unwrap();
     /// 没设过时的 [`Settings::aria2_port`]：标准 aria2 RPC 默认端口。
     pub const ARIA2_PORT: NonZeroU16 = NonZeroU16::new(6800).unwrap();
+    /// 没设过时的 [`Settings::mcp_port`]：本机分权 MCP Server 默认端口。
+    pub const MCP_PORT: NonZeroU16 = NonZeroU16::new(27681).unwrap();
 
     /// 按「按类型分目录」规则计算任务的实际保存目录；未开启或 `auto_categorize` 为 false 时返回 `base`。
     pub fn resolve_folder(
@@ -224,6 +236,11 @@ impl Default for Settings {
             control_port: Settings::CONTROL_PORT,
             aria2_enabled: false,
             aria2_port: Settings::ARIA2_PORT,
+            mcp_enabled: false,
+            mcp_port: Settings::MCP_PORT,
+            mcp_allow_query: false,
+            mcp_allow_search: false,
+            mcp_allow_create: false,
             max_concurrent: 3,
             download_limit: None,
             categorize: false,

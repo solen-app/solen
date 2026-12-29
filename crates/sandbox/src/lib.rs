@@ -212,9 +212,10 @@ pub enum Error {
 
 /// 单个插件子进程的文件系统访问白名单策略。
 ///
-/// 出站 IP 网络与系统 DNS 解析固定放行；未列入白名单的用户目录、应用数据库、其他插件数据目录、
-/// 本地 Unix 域套接字、端口监听及可写目录内的程序执行一律拒绝。
-#[derive(Debug, Clone, Default)]
+/// 默认放行出站 IP 网络、系统 DNS 解析与子进程派生；纯 QuickJS 等由宿主代发网络的插件可额外调用
+/// [`Policy::forbid_network`] 与 [`Policy::forbid_fork`] 进一步收紧沙盒边界。未列入白名单的用户目录、
+/// 应用数据库、其他插件数据目录、本地 Unix 域套接字、端口监听及可写目录内的程序执行一律拒绝。
+#[derive(Debug, Clone)]
 pub struct Policy {
     pub(crate) read_only_dirs: Vec<PathBuf>,
     pub(crate) read_only_files: Vec<PathBuf>,
@@ -222,8 +223,27 @@ pub struct Policy {
     pub(crate) read_exec_dirs: Vec<PathBuf>,
     pub(crate) read_exec_files: Vec<PathBuf>,
     pub(crate) read_write_dirs: Vec<PathBuf>,
+    pub(crate) allow_network: bool,
+    pub(crate) allow_fork: bool,
     #[cfg(target_os = "macos")]
     pub(crate) program_rewrites: std::collections::BTreeMap<PathBuf, PathBuf>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            read_only_dirs: Vec::new(),
+            read_only_files: Vec::new(),
+            read_map_dirs: Vec::new(),
+            read_exec_dirs: Vec::new(),
+            read_exec_files: Vec::new(),
+            read_write_dirs: Vec::new(),
+            allow_network: true,
+            allow_fork: true,
+            #[cfg(target_os = "macos")]
+            program_rewrites: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 impl Policy {
@@ -265,6 +285,18 @@ impl Policy {
     /// 放行可读写目录子树（允许创建、写入、截断、删除与目录内重命名，禁止执行其中的文件）。
     pub fn allow_read_write_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         self.read_write_dirs.push(dir.into());
+        self
+    }
+
+    /// 禁止子进程直接建立出站网络连接与访问系统 DNS（用于全部网络经宿主 `host.http` 审计代理的纯 QuickJS 插件）。
+    pub fn forbid_network(&mut self) -> &mut Self {
+        self.allow_network = false;
+        self
+    }
+
+    /// 禁止子进程再派生任何子进程（macOS 不放行 `process-fork`，Windows Job Object 限制活跃进程数为 1）。
+    pub fn forbid_fork(&mut self) -> &mut Self {
+        self.allow_fork = false;
         self
     }
 
