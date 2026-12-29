@@ -412,6 +412,19 @@ impl VideoState {
         cx.notify();
     }
 
+    pub(super) fn select_modal_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.modal.selected_plugin_id.as_deref() == Some(plugin_id.as_str()) {
+            return;
+        }
+        self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
+        self.modal.selected_plugin_id = Some(plugin_id);
+        self.modal.batch_probing = false;
+        self.modal.batch_preview = None;
+        self.modal.batch_error = None;
+        self.modal.single_error = None;
+        cx.notify();
+    }
+
     pub fn close_instances_modal(&mut self, cx: &mut Context<Self>) {
         if self.modal.open {
             self.batch_req_seq = self.batch_req_seq.wrapping_add(1);

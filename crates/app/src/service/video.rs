@@ -63,6 +63,16 @@ fn sanitize_timeout_reason(err: &PluginError, timeout_ms: u64) -> SourceQuerySta
     }
 }
 
+/// 区分远端节点真实故障与本地取消/本地槽位排队拥塞：
+/// 仅远端节点自身错误或超时计入熔断连续失败计数，绝不因本地取消或本地槽位满误熔断健康实例。
+fn should_record_instance_failure(err: &PluginError) -> bool {
+    match err {
+        PluginError::Cancelled | PluginError::Replacing => false,
+        PluginError::Other(msg) if msg == solen_plugin::LOCAL_SLOT_BUSY_REASON => false,
+        _ => true,
+    }
+}
+
 /// 解析目标来源（有显式实例或无实例直连的插件源）。
 #[derive(Clone)]
 struct ResolvedTarget {
@@ -913,10 +923,14 @@ impl Shared {
                         }
                     }
                     Err(err) => {
-                        let _ = shared.write(|tx| {
-                            video_store::record_instance_failure(tx, &inst.id, now_ms, now_secs)?;
-                            Ok(())
-                        });
+                        if should_record_instance_failure(&err) {
+                            let _ = shared.write(|tx| {
+                                video_store::record_instance_failure(
+                                    tx, &inst.id, now_ms, now_secs,
+                                )?;
+                                Ok(())
+                            });
+                        }
                         SourceQueryStatus {
                             plugin_id: inst.plugin_id,
                             instance_id: Some(inst.id),
@@ -1274,7 +1288,9 @@ impl Shared {
                         )
                     }
                     Err(err) => {
-                        if let Some(inst) = &target.instance {
+                        if let Some(inst) = &target.instance
+                            && should_record_instance_failure(&err)
+                        {
                             let _ = shared.write(|tx| {
                                 video_store::record_instance_failure(
                                     tx, &inst.id, now_ms, now_secs,
@@ -1412,7 +1428,9 @@ impl Shared {
                         )
                     }
                     Err(err) => {
-                        if let Some(inst) = &inst_opt {
+                        if let Some(inst) = &inst_opt
+                            && should_record_instance_failure(&err)
+                        {
                             let _ = shared.write(|tx| {
                                 video_store::record_instance_failure(
                                     tx, &inst.id, now_ms_end, now_secs,
@@ -1640,7 +1658,9 @@ impl Shared {
                     });
                 }
                 Err(err) => {
-                    if let Some(inst) = &inst_opt {
+                    if let Some(inst) = &inst_opt
+                        && should_record_instance_failure(&err)
+                    {
                         let _ = self.write(|tx| {
                             video_store::record_instance_failure(
                                 tx,
@@ -1866,7 +1886,9 @@ impl Shared {
                         )
                     }
                     Err(err) => {
-                        if let Some(inst) = &target.instance {
+                        if let Some(inst) = &target.instance
+                            && should_record_instance_failure(&err)
+                        {
                             let _ = shared.write(|tx| {
                                 video_store::record_instance_failure(
                                     tx, &inst.id, now_ms, now_secs,
@@ -2090,7 +2112,9 @@ impl Shared {
                                 {
                                     return;
                                 }
-                                if let Some(inst) = &target.instance {
+                                if let Some(inst) = &target.instance
+                                    && should_record_instance_failure(&err)
+                                {
                                     let _ = shared.write(|db_tx| {
                                         video_store::record_instance_failure(
                                             db_tx, &inst.id, now_ms, now_secs,
@@ -2179,7 +2203,9 @@ impl Shared {
                                 {
                                     return;
                                 }
-                                if let Some(inst) = &target.instance {
+                                if let Some(inst) = &target.instance
+                                    && should_record_instance_failure(&err)
+                                {
                                     let _ = shared.write(|db_tx| {
                                         video_store::record_instance_failure(
                                             db_tx, &inst.id, now_ms, now_secs,

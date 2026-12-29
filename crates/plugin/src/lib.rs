@@ -73,8 +73,8 @@ pub use crate::registry::{
     ChannelSelectionError, History, Index, Listing, Release, UpdateCandidate, Wheels,
 };
 pub use crate::runner::{
-    FlowSession, HookSession, PYTHON_SDK, PostprocessRunLease, Runner, RunnerConfig, WORKERS,
-    clean_spawn_spec, materialize_sdk, site_of,
+    FlowSession, HookSession, LOCAL_SLOT_BUSY_REASON, PYTHON_SDK, PostprocessRunLease, Runner,
+    RunnerConfig, WORKERS, clean_spawn_spec, materialize_sdk, site_of,
 };
 pub use crate::runtime::{Bundle, Bundled};
 pub use crate::ui::{

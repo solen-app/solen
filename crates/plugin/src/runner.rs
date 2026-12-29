@@ -52,6 +52,10 @@ pub const PYTHON_SDK: &str = include_str!("solen_plugin.py");
 
 /// 单个无状态插件同时运行的最大常驻 `resolve` 进程数。
 pub const WORKERS: usize = 2;
+/// 声明多源 `instances` 的无状态插件最大并发槽位数（防止 2 个慢源阻塞其余健康实例）。
+const MULTI_INSTANCE_WORKERS: usize = 8;
+/// 本地并发槽位排队超时的明确提示（调用方据此不计入远端节点熔断失败）。
+pub const LOCAL_SLOT_BUSY_REASON: &str = "本地并发槽位已满，本次等待超时";
 /// 无状态插件常驻子进程（`idle` 与 `quick`）空闲超过此时长后自动优雅退出，释放后台 Python 进程内存。
 const STATELESS_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// 标准错误输出保留的末尾字节数。
@@ -322,11 +326,26 @@ impl Runner {
             slot_speed_limits: BTreeMap::new(),
             task_limits: BTreeMap::new(),
         };
+        let has_multi_instances = config.plugin.manifest.provides.as_ref().is_some_and(|p| {
+            p.video
+                .as_ref()
+                .and_then(|v| v.instances.as_ref())
+                .is_some()
+                || p.torrent
+                    .as_ref()
+                    .and_then(|t| t.instances.as_ref())
+                    .is_some()
+        });
+        let worker_slots = if has_multi_instances {
+            MULTI_INSTANCE_WORKERS
+        } else {
+            WORKERS
+        };
         Runner {
             config,
             effective_settings,
             idle: Arc::new(Mutex::new(VecDeque::new())),
-            slots: Semaphore::new(WORKERS),
+            slots: Semaphore::new(worker_slots),
             dying: Arc::new(Mutex::new(Vec::new())),
             quick: Arc::new(tokio::sync::Mutex::new(None)),
             idle_reaper: Arc::new(Mutex::new(None)),
@@ -1714,7 +1733,7 @@ impl Runner {
             waited = tokio::time::timeout_at(deadline, self.slots.acquire()) => match waited {
                 Ok(Ok(slot)) => slot,
                 Ok(Err(_)) => return Err(PluginError::Replacing),
-                Err(_) => return Err(PluginError::TimedOut(timeout_secs)),
+                Err(_) => return Err(PluginError::Other(LOCAL_SLOT_BUSY_REASON.to_owned())),
             },
             () = cancel.cancelled() => return Err(PluginError::Cancelled),
         };

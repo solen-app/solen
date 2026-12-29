@@ -119,8 +119,7 @@ impl VideoState {
                         .text_color(if active { theme::ink() } else { theme::ink_2() })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.modal.selected_plugin_id = Some(pid.clone());
-                            cx.notify();
+                            this.select_modal_plugin(pid.clone(), cx);
                         }))
                         .child(label)
                 }))
@@ -437,7 +436,13 @@ impl VideoState {
                     .items
                     .iter()
                     .map(|item| {
-                        let safe_display = solen_app::sanitize_url_for_display(&item.raw_input);
+                        let safe_display = if item.raw_input.trim_start().starts_with("http://")
+                            || item.raw_input.trim_start().starts_with("https://")
+                        {
+                            solen_app::sanitize_url_for_display(&item.raw_input)
+                        } else {
+                            item.raw_input.clone()
+                        };
                         let (title, msg, badge_text, badge_color) = match &item.status {
                             BatchImportItemStatus::Ok { name, latency_ms } => (
                                 name.clone(),
