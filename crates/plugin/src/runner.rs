@@ -264,6 +264,7 @@ pub struct Runner {
     effective_settings: BTreeMap<String, serde_json::Value>,
     idle: Arc<Mutex<VecDeque<IdleWorker>>>,
     slots: Semaphore,
+    slot_capacity: usize,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// 无状态模式专供 `claim`、`options` 使用的快速槽。
     quick: Arc<tokio::sync::Mutex<Option<IdleWorker>>>,
@@ -346,6 +347,7 @@ impl Runner {
             effective_settings,
             idle: Arc::new(Mutex::new(VecDeque::new())),
             slots: Semaphore::new(worker_slots),
+            slot_capacity: worker_slots,
             dying: Arc::new(Mutex::new(Vec::new())),
             quick: Arc::new(tokio::sync::Mutex::new(None)),
             idle_reaper: Arc::new(Mutex::new(None)),
@@ -801,7 +803,11 @@ impl Runner {
     pub async fn wait_idle(&self) {
         self.retired.store(true, Ordering::Release);
         self.closing.cancel();
-        if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
+        if let Ok(all) = self
+            .slots
+            .acquire_many(u32::try_from(self.slot_capacity).unwrap_or(WORKERS as u32))
+            .await
+        {
             self.slots.close();
             drop(all);
         }
