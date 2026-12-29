@@ -31,6 +31,8 @@ type OpenWaiter = Box<dyn FnOnce(Result<(AnyWindowHandle, Entity<Shell>), String
 /// 正在异步打开主窗口的在途任务与等待队列（避免并发触发多次 `open_window`）。
 struct Opening {
     _task: gpui_kit::Task<()>,
+    /// 任一在途请求要求将应用与主窗口带到前台时置为真，建窗完成后统一激活
+    activate: bool,
     waiters: Vec<OpenWaiter>,
 }
 
@@ -553,11 +555,9 @@ fn ensure_open(
         return false;
     };
     let pages = cx.global::<MainWindow>().pages.clone();
-    if activate {
-        cx.activate(true);
-    }
     if let Some((handle, shell)) = find(cx) {
         if activate {
+            cx.activate(true);
             let result = handle
                 .update(cx, |_, window, _app| -> gpui_kit::Result<_> {
                     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -576,13 +576,46 @@ fn ensure_open(
         return true;
     }
     if let Some(opening) = cx.global_mut::<MainWindow>().opening.as_mut() {
-        opening.waiters.push(Box::new(on_ready));
+        opening.activate |= activate;
+        let waiter: OpenWaiter = match link {
+            Some(link) => Box::new(move |opened, cx| {
+                if let Ok((handle, shell)) = &opened {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            shell.handed_over(Handoff::Link(link), window, cx)
+                        });
+                    });
+                }
+                on_ready(opened, cx);
+            }),
+            None => Box::new(on_ready),
+        };
+        opening.waiters.push(waiter);
         return true;
     }
+    let updates_for_build = updates.clone();
     let open_task = gpui_kit::open_window(options(cx), cx, move |window, cx| {
         #[cfg(target_os = "linux")]
         solen_webview::apply_dark_window_theme(window);
-        cx.new(|cx| Shell::new(tasks, &pages, player, updates.clone(), link, window, cx))
+        let shell = cx.new(|cx| {
+            Shell::new(
+                tasks,
+                &pages,
+                player,
+                updates_for_build.clone(),
+                link,
+                window,
+                cx,
+            )
+        });
+        // 同步注册关闭拦截钩子与登记主窗口句柄，消除窗口已展示但异步回调尚未跑到的保护空窗期
+        let view = shell.downgrade();
+        window.on_window_should_close(cx, move |window, cx| should_close(&view, window, cx));
+        if cx.has_global::<MainWindow>() {
+            cx.global_mut::<MainWindow>().open = Some((window.window_handle(), shell.downgrade()));
+        }
+        updates_for_build.update(cx, |u, cx| u.set_window_visible(true, cx));
+        shell
     });
     let task = cx.spawn(async move |cx| {
         let opened = open_task.await;
@@ -590,39 +623,29 @@ fn ensure_open(
     });
     cx.global_mut::<MainWindow>().opening = Some(Opening {
         _task: task,
+        activate,
         waiters: vec![Box::new(on_ready)],
     });
     true
 }
 
 fn finish_open(opened: gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>, cx: &mut App) {
-    let waiters = if cx.has_global::<MainWindow>() {
+    let (activate, waiters) = if cx.has_global::<MainWindow>() {
         cx.global_mut::<MainWindow>()
             .opening
             .take()
-            .map(|opening| opening.waiters)
-            .unwrap_or_default()
+            .map(|opening| (opening.activate, opening.waiters))
+            .unwrap_or((false, Vec::new()))
     } else {
-        Vec::new()
+        (false, Vec::new())
     };
     let result: Result<(AnyWindowHandle, Entity<Shell>), String> = match opened {
         Ok((handle, shell)) => {
-            let view = shell.downgrade();
-            let watched = handle.update(cx, |_, window, cx| {
-                window.on_window_should_close(cx, move |window, cx| should_close(&view, window, cx))
-            });
-            match watched {
-                Ok(()) => {
-                    if cx.has_global::<MainWindow>() {
-                        cx.global_mut::<MainWindow>().open = Some((handle, shell.downgrade()));
-                    }
-                    if let Some(updates) = updates(cx) {
-                        updates.update(cx, |u, cx| u.set_window_visible(true, cx));
-                    }
-                    Ok((handle, shell))
-                }
-                Err(error) => Err(error.to_string()),
+            if activate {
+                cx.activate(true);
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
+            Ok((handle, shell))
         }
         Err(error) => Err(error.to_string()),
     };
@@ -861,6 +884,10 @@ pub fn may_quit(cx: &mut App) -> bool {
             .unwrap_or(true);
         return asked;
     }
+    // 窗口已关闭且退出流程已在后台进行（如等待任务停下）：不重开主窗口，待后台退出流程结束自动答复系统
+    if matches!(departure, Departure::Underway) {
+        return false;
+    }
     let installed = show(None, cx, move |opened, cx| {
         let should_leave = match opened {
             Ok((handle, shell)) => {
@@ -878,7 +905,7 @@ pub fn may_quit(cx: &mut App) -> bool {
             }
             Err(_) => true,
         };
-        if should_leave {
+        if should_leave && tasks.read(cx).quit() != Quit::Leaving {
             tasks.update(cx, |tasks, cx| tasks.leave(cx));
         }
     });

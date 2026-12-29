@@ -304,7 +304,9 @@ impl Gpu {
                 depth_or_array_layers: 1,
             },
         );
-        let submission = self.queue.submit([encoder.finish()]);
+        let Some(submission) = self.queue.submit([encoder.finish()]) else {
+            return Err(Error::Gpu("提交 GPU 渲染命令失败".to_owned()));
+        };
         let slice = surface.readback.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -313,7 +315,7 @@ impl Gpu {
         });
         self.device
             .poll(wgpu::PollType::Wait {
-                submission_index: submission,
+                submission_index: Some(submission),
                 timeout: Some(FRAME_TIMEOUT),
             })
             .map_err(|error| Error::Gpu(error.to_string()))?;
