@@ -956,6 +956,77 @@ pub fn merge_video_works(
         }
     }
 
+    // 确定性无年份归并：若同一规范化标题同时存在无年份组（`fuzzy:<norm>:0`）与带年份组，
+    // 将无年份组合并至来源最多（平票取最新年份）的带年份主组，消除跨 30 源因缺失年份导致的重复卡片。
+    let mut dated_by_norm: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for key in &order {
+        if let Some(rest) = key.strip_prefix("fuzzy:")
+            && let Some((norm, year_str)) = rest.rsplit_once(':')
+            && year_str != "0"
+            && map.contains_key(key)
+        {
+            dated_by_norm
+                .entry(norm.to_owned())
+                .or_default()
+                .push(key.clone());
+        }
+    }
+    for (norm, candidates) in dated_by_norm {
+        let zero_key = format!("fuzzy:{norm}:0");
+        let Some(zero_item) = map.remove(&zero_key) else {
+            continue;
+        };
+        let target_key = candidates.into_iter().max_by_key(|k| {
+            map.get(k)
+                .map(|w| (w.sources.len(), w.year.unwrap_or(0), k.clone()))
+        });
+        if let Some(tk) = target_key
+            && let Some(existing) = map.get_mut(&tk)
+        {
+            let incoming_better_poster =
+                match (existing.poster.as_deref(), zero_item.poster.as_deref()) {
+                    (None, Some(_)) => true,
+                    (Some(cur), Some(inc)) => {
+                        cur.starts_with("http://") && inc.starts_with("https://")
+                    }
+                    _ => false,
+                };
+            if incoming_better_poster {
+                existing.poster = zero_item.poster;
+            }
+            if is_generic_work_kind(&existing.kind) && !is_generic_work_kind(&zero_item.kind) {
+                existing.kind = zero_item.kind;
+            }
+            if existing.summary.is_none() && zero_item.summary.is_some() {
+                existing.summary = zero_item.summary;
+            }
+            if existing.region.is_none() && zero_item.region.is_some() {
+                existing.region = zero_item.region;
+            }
+            if existing.rating.is_none() && zero_item.rating.is_some() {
+                existing.rating = zero_item.rating;
+            }
+            if existing.update_badge.is_none() && zero_item.update_badge.is_some() {
+                existing.update_badge = zero_item.update_badge;
+            }
+            for src in zero_item.sources {
+                let dup = existing.sources.iter().any(|s| {
+                    s.plugin_id == src.plugin_id
+                        && s.instance_id == src.instance_id
+                        && s.work_id == src.work_id
+                });
+                if !dup {
+                    existing.sources.push(src);
+                }
+            }
+            if existing.sources.len() >= 2 {
+                existing.is_fuzzy_match = true;
+            }
+        } else {
+            map.insert(zero_key, zero_item);
+        }
+    }
+
     let mut out = Vec::with_capacity(order.len());
     for key in order {
         if let Some(mut item) = map.remove(&key) {

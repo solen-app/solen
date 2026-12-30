@@ -71,6 +71,8 @@ pub struct WindowNavigateAction {
     pub video_show_adult: Option<bool>,
     /// 影视页是否展开片源切换下拉面板
     pub video_source_dropdown: Option<bool>,
+    /// 影视页是否展开平铺大站全部分类矩阵浮层
+    pub video_flat_categories: Option<bool>,
     /// 影视海报墙纵向滚动位移（逻辑像素，用于端到端滚屏验收）
     pub video_scroll_y: Option<f32>,
     /// 运行时临时切换界面语言（`"zh-Hans"` / `"zh-Hant"` / `"en"`）

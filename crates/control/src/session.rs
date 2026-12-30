@@ -1351,6 +1351,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 video_batch_mode: req.video_batch_mode,
                 video_show_adult: req.video_show_adult,
                 video_source_dropdown: req.video_source_dropdown,
+                video_flat_categories: req.video_flat_categories,
                 video_scroll_y: req.video_scroll_y,
                 locale: req.locale,
                 plugin_id: req.plugin_id,

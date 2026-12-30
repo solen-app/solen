@@ -1206,6 +1206,7 @@ pub struct WindowNavigate {
     pub video_batch_mode: Option<bool>,
     pub video_show_adult: Option<bool>,
     pub video_source_dropdown: Option<bool>,
+    pub video_flat_categories: Option<bool>,
     pub video_scroll_y: Option<f32>,
     pub locale: Option<String>,
     pub plugin_id: Option<String>,

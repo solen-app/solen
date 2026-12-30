@@ -131,6 +131,7 @@ pub struct VideoState {
     /// 当前海报墙锚定的单片源实例 ID（仅当存在无实例直连插件且无实例时为 `None`）。
     pub(super) source_filter: Option<String>,
     pub(super) source_dropdown_open: bool,
+    pub(super) source_dd_scroll: ScrollHandle,
     pub(super) source_filter_input: Entity<InputState>,
     pub(super) source_filter_query: String,
     /// 平铺分类大站（`> 12` 项）的全部分类矩阵浮层展开态。
@@ -384,6 +385,7 @@ impl VideoState {
             catalog_tree: VideoCatalogTree::default(),
             source_filter: None,
             source_dropdown_open: false,
+            source_dd_scroll: ScrollHandle::new(),
             source_filter_input,
             source_filter_query: String::new(),
             flat_categories_open: false,
@@ -2436,6 +2438,7 @@ pub struct ControlVideoState<'a> {
     pub batch_mode: Option<bool>,
     pub show_adult: Option<bool>,
     pub source_dropdown: Option<bool>,
+    pub flat_categories: Option<bool>,
     pub scroll_y: Option<f32>,
 }
 
@@ -2457,6 +2460,7 @@ impl VideoState {
             batch_mode,
             show_adult,
             source_dropdown,
+            flat_categories,
             scroll_y,
         } = req;
         if let Some(sa) = show_adult {
@@ -2523,6 +2527,11 @@ impl VideoState {
                 self.source_filter_input
                     .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
             }
+        }
+        if let Some(open_fc) = flat_categories {
+            self.open_filter_menu = None;
+            self.source_dropdown_open = false;
+            self.flat_categories_open = open_fc;
         }
         if let Some(wt) = work_tab {
             if wt == "wall" {

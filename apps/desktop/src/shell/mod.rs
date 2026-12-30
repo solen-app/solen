@@ -2937,6 +2937,7 @@ impl Shell {
             || action.video_batch_mode.is_some()
             || action.video_show_adult.is_some()
             || action.video_source_dropdown.is_some()
+            || action.video_flat_categories.is_some()
             || action.video_scroll_y.is_some()
         {
             let m = action.video_instances_modal;
@@ -2948,6 +2949,7 @@ impl Shell {
             let vb = action.video_batch_mode;
             let va = action.video_show_adult;
             let vd = action.video_source_dropdown;
+            let vfc = action.video_flat_categories;
             let vsy = action.video_scroll_y;
             self.video.update(cx, |video, cx| {
                 video.apply_control_video_state(
@@ -2961,6 +2963,7 @@ impl Shell {
                         batch_mode: vb,
                         show_adult: va,
                         source_dropdown: vd,
+                        flat_categories: vfc,
                         scroll_y: vsy,
                     },
                     window,

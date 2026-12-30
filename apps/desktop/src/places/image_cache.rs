@@ -5,7 +5,8 @@
 //! 明确区分 `Loading`（加载中）、`Ready`（就绪）与 `Failed`（失败）三态，严禁在加载中误显「暂无封面」，
 //! 并以双帧在屏活跃键保护从数学上根绝封面淘汰闪烁死循环。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -72,24 +73,28 @@ impl ImageFetchKey {
     }
 }
 
-/// 受控契约图片的真 LRU 解码缓存（带双帧在屏活跃键驱逐保护与 LIFO 视口优先调度队列）。
+/// 受控契约图片的真 LRU 解码缓存（带双帧在屏活跃键驱逐保护与「帧间 LIFO / 帧内 FIFO」视口优先调度）。
 #[derive(Default)]
 pub struct ContractImageCache {
     slots: HashMap<ImageFetchKey, CachedSlot>,
     last_used: HashMap<ImageFetchKey, u64>,
     access_seq: u64,
+    frame_seq: u64,
+    frame_order: u64,
     active_frame: HashSet<ImageFetchKey>,
     prev_frame: HashSet<ImageFetchKey>,
-    queued_order: VecDeque<ImageFetchKey>,
-    queued_set: HashSet<ImageFetchKey>,
+    /// 待拉取队列：`key -> (最近在屏帧号, 帧内出现顺序)`，确保新滚入的屏幕优先于旧屏，且同屏从左上到右下顺序出图。
+    queued: HashMap<ImageFetchKey, (u64, u64)>,
     in_flight: usize,
     evicted: Vec<Arc<RenderImage>>,
 }
 
 impl ContractImageCache {
-    /// 每帧渲染前轮转双帧在屏保护集合（保护当前帧与上一帧所有可见图片永不被淘汰）。
+    /// 每帧渲染前轮转双帧在屏保护集合并递增帧号（保护当前帧与上一帧所有可见图片永不被淘汰）。
     pub fn begin_render_frame(&mut self) {
         self.prev_frame = std::mem::take(&mut self.active_frame);
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.frame_order = 0;
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -121,13 +126,17 @@ impl ContractImageCache {
             Some(CachedSlot::Loading) => ImageSlotState::Loading,
             Some(CachedSlot::Failed) => ImageSlotState::Failed,
             None => {
-                if self.queued_set.insert(key.clone()) {
-                    self.queued_order.push_back(key);
-                } else {
-                    // 已在待拉取队列中且再次出现在当前视口：提升到队尾（LIFO 最高优先级）
-                    self.queued_order.retain(|k| k != &key);
-                    self.queued_order.push_back(key);
-                }
+                let order = self.frame_order;
+                self.frame_order = self.frame_order.wrapping_add(1);
+                let frame = self.frame_seq;
+                self.queued
+                    .entry(key)
+                    .and_modify(|slot| {
+                        if slot.0 != frame {
+                            *slot = (frame, order);
+                        }
+                    })
+                    .or_insert((frame, order));
                 ImageSlotState::Loading
             }
         }
@@ -154,20 +163,25 @@ impl ContractImageCache {
         }
     }
 
-    /// 取出本帧待发起后台拉取的键批次（LIFO 视口优先：优先拉取最新滚入视口的封面，受并发上限约束）。
+    /// 取出本帧待发起后台拉取的键批次（帧间 LIFO 优先最新视口、帧内 FIFO 从左上角首排顺序出图）。
     pub fn take_pending_batch(&mut self) -> Vec<ImageFetchKey> {
         let available = MAX_IN_FLIGHT_FETCHES.saturating_sub(self.in_flight);
-        if available == 0 || self.queued_order.is_empty() {
+        if available == 0 || self.queued.is_empty() {
             return Vec::new();
         }
-        let mut batch = Vec::with_capacity(available.min(self.queued_order.len()));
-        while batch.len() < available {
-            let Some(key) = self.queued_order.pop_back() else {
+        let mut ranked: Vec<(u64, u64, ImageFetchKey)> = self
+            .queued
+            .iter()
+            .map(|(k, &(f, o))| (f, o, k.clone()))
+            .collect();
+        ranked.sort_by_key(|(f, o, _)| (Reverse(*f), *o));
+
+        let mut batch = Vec::with_capacity(available.min(ranked.len()));
+        for (_, _, key) in ranked {
+            if batch.len() >= available {
                 break;
-            };
-            if !self.queued_set.remove(&key) {
-                continue;
             }
+            self.queued.remove(&key);
             if matches!(
                 self.slots.get(&key),
                 Some(CachedSlot::Ready(_) | CachedSlot::Loading)
@@ -541,27 +555,36 @@ mod tests {
     #[test]
     fn image_cache_lifo_priority_and_viewport_protection_prevent_thrashing() {
         let mut cache = ContractImageCache::default();
-        // LIFO 视口优先：后入队的优先出队
+        // 帧 1 入队旧屏封面
+        cache.begin_render_frame();
         assert!(matches!(
-            cache.query_or_queue("https://cdn.example.org/old.jpg"),
+            cache.query_or_queue("https://cdn.example.org/old-frame.jpg"),
+            ImageSlotState::Loading
+        ));
+        // 帧 2（滚入新屏）先后入队首排第 1 张与第 2 张：新帧优先于旧帧，且同帧内按左上到右下 FIFO 顺序出队
+        cache.begin_render_frame();
+        assert!(matches!(
+            cache.query_or_queue("https://cdn.example.org/new-first.jpg"),
             ImageSlotState::Loading
         ));
         assert!(matches!(
-            cache.query_or_queue("https://cdn.example.org/new.jpg"),
+            cache.query_or_queue("https://cdn.example.org/new-second.jpg"),
             ImageSlotState::Loading
         ));
         let batch = cache.take_pending_batch();
-        assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].url, "https://cdn.example.org/new.jpg");
-        assert_eq!(batch[1].url, "https://cdn.example.org/old.jpg");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].url, "https://cdn.example.org/new-first.jpg");
+        assert_eq!(batch[1].url, "https://cdn.example.org/new-second.jpg");
+        assert_eq!(batch[2].url, "https://cdn.example.org/old-frame.jpg");
         cache.finish(batch[0].clone(), Some(dummy_image()));
-        cache.finish(batch[1].clone(), None);
+        cache.finish(batch[1].clone(), Some(dummy_image()));
+        cache.finish(batch[2].clone(), None);
         assert!(matches!(
-            cache.query_or_queue("https://cdn.example.org/new.jpg"),
+            cache.query_or_queue("https://cdn.example.org/new-first.jpg"),
             ImageSlotState::Ready(_)
         ));
         assert!(matches!(
-            cache.query_or_queue("https://cdn.example.org/old.jpg"),
+            cache.query_or_queue("https://cdn.example.org/old-frame.jpg"),
             ImageSlotState::Failed
         ));
 
