@@ -1,7 +1,7 @@
 //! 契约图片（`Image { url, aspect }` 与影视封面）的宿主受控代理加载、持久连接池与内存/磁盘缓存。
 //!
 //! 安全不变量：
-//! - 通用契约图片严格仅允许 `https://`，公网封面支持无凭据 `http://` / `https://`，均禁止 userinfo；
+//! - 仅允许无凭据公网 `http://` / `https://` 图片地址，均禁止 userinfo，且禁止 `https://` 首跳被重定向降级至明文 `http://`；
 //! - 绝不携带任何用户账号凭据、Cookie 或插件私有请求头；
 //! - 复用持久化连接池并挂载自定义 `PublicOnlyDnsResolver`，在真正 TCP 建连期校验所有解析 IP，手动校验每一跳重定向（最多 3 跳），封禁回环/私网/链路本地/CGNAT/保留地址防 SSRF 与 DNS Rebinding；
 //! - 限制单图最大体积（4 MiB）与超时（12 秒），仅放行安全光栅图片格式（拒绝 SVG/HTML）。
@@ -272,6 +272,7 @@ impl ImageProxy {
         mut current: Url,
         proxy: &Proxy,
     ) -> Result<(Vec<u8>, String), Error> {
+        let require_https_hops = current.scheme().eq_ignore_ascii_case("https");
         for hop in 0..=MAX_REDIRECTS {
             let proxy_url = effective_proxy_url(proxy, &current)?;
             if proxy_url.is_some()
@@ -316,7 +317,11 @@ impl ImageProxy {
                 let next = current
                     .join(location)
                     .map_err(|err| Error::InvalidInput(format!("图片重定向地址无效：{err}")))?;
-                current = parse_and_validate_image_url(next.as_str())?;
+                current = if require_https_hops {
+                    parse_and_validate_https_url(next.as_str())?
+                } else {
+                    parse_and_validate_image_url(next.as_str())?
+                };
                 continue;
             }
 
@@ -543,6 +548,8 @@ fn is_restricted_hostname(lower_host: &str) -> bool {
         || !lower_host.contains('.')
         || lower_host == "localhost"
         || lower_host.ends_with(".localhost")
+        || lower_host == "metadata.goog"
+        || lower_host.ends_with(".metadata.goog")
         || lower_host.ends_with(".local")
         || lower_host.ends_with(".internal")
         || lower_host.ends_with(".home.arpa")
@@ -850,6 +857,9 @@ mod tests {
         assert!(first.from_cache);
         assert_eq!(first.bytes, png);
         assert_eq!(first.content_type, "image/png");
+
+        assert!(parse_and_validate_image_url("https://metadata.goog/x.png").is_err());
+        assert!(parse_and_validate_https_url("https://metadata.goog/x.png").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

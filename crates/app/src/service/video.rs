@@ -1339,19 +1339,23 @@ impl Shared {
         force_refresh: bool,
     ) -> Result<Option<InstanceCatalogMeta>, Error> {
         let now_secs = unix_now();
-        let (inst_opt, db_row) = self.write(|tx| {
+        let (inst_opt, db_row, show_adult) = self.write(|tx| {
+            let prefs = video_store::get_video_ui_prefs(tx)?;
             let inst = video_store::get_instance(tx, instance_id)?;
             let row = if inst.is_some() {
                 video_store::list_catalog_cache(tx)?.remove(instance_id)
             } else {
                 None
             };
-            Ok((inst, row))
+            Ok((inst, row, prefs.show_adult))
         })?;
         let Some(inst) = inst_opt else {
             return Ok(None);
         };
-        if !inst.enabled {
+        if inst.contract != InstanceContractKind::Video
+            || !inst.enabled
+            || (inst.is_adult && !show_adult)
+        {
             return Ok(None);
         }
         if !force_refresh

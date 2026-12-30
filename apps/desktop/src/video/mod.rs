@@ -169,6 +169,7 @@ pub struct VideoState {
     pub(super) wall_loading_more: bool,
     wall_auto_filled_once: bool,
     wall_prefetch_scheduled: bool,
+    pub(super) wall_prefetch_paused: bool,
     pub(super) last_grid_cols: usize,
     pub(super) wall_works: Vec<MergedVideoWork>,
     pub(super) wall_statuses: Vec<SourceQueryStatus>,
@@ -414,6 +415,7 @@ impl VideoState {
             wall_loading_more: false,
             wall_auto_filled_once: false,
             wall_prefetch_scheduled: false,
+            wall_prefetch_paused: false,
             last_grid_cols: 6,
             wall_works: Vec::new(),
             wall_statuses: Vec::new(),
@@ -500,10 +502,15 @@ impl VideoState {
         if let Ok(list) = service.list_followed_works() {
             self.followed_works = list;
         }
-        if let Ok(cached) = service.cached_video_catalog_metas(self.show_adult)
-            && !cached.is_empty()
-        {
-            self.catalog_metas = cached;
+        if let Ok(cached) = service.cached_video_catalog_metas(self.show_adult) {
+            let mut next_metas: Vec<InstanceCatalogMeta> = self
+                .catalog_metas
+                .iter()
+                .filter(|m| m.instance_id.is_none())
+                .cloned()
+                .collect();
+            next_metas.extend(cached);
+            self.catalog_metas = next_metas;
         }
         let source_changed = self.ensure_active_browsing_source(cx);
         self.rebuild_catalog_tree();
@@ -1257,20 +1264,23 @@ impl VideoState {
         self.wall_scroll.set_offset(point(px(0.), px(0.)));
         self.wall_auto_filled_once = false;
         self.wall_prefetch_scheduled = false;
+        self.wall_prefetch_paused = false;
         self.fetch_wall_page(false, cx);
     }
 
-    /// 拉取海报墙下一页并增量合并去重。
+    /// 拉取海报墙下一页并增量合并去重（用户主动点击加载更多时解除自动预取熔断暂停）。
     pub(super) fn load_more_wall(&mut self, cx: &mut Context<Self>) {
         if self.wall_loading || self.wall_loading_more || !self.wall_has_more {
             return;
         }
+        self.wall_prefetch_paused = false;
         self.fetch_wall_page(true, cx);
     }
 
-    /// 供虚拟滚动画布在接近底部 2 行时调度无缝预取（每帧防抖）。
+    /// 供虚拟滚动画布在接近底部 2 行时调度无缝预取（每帧防抖；失败或空增量页后暂停自动预取防死循环）。
     pub(super) fn schedule_wall_prefetch(&mut self, cx: &mut Context<Self>) {
         if self.wall_prefetch_scheduled
+            || self.wall_prefetch_paused
             || !self.wall_has_more
             || self.wall_loading
             || self.wall_loading_more
@@ -1282,7 +1292,9 @@ impl VideoState {
         cx.defer(move |cx| {
             let _ = weak.update(cx, |this, cx| {
                 this.wall_prefetch_scheduled = false;
-                this.load_more_wall(cx);
+                if !this.wall_prefetch_paused {
+                    this.load_more_wall(cx);
+                }
             });
         });
     }
@@ -1340,6 +1352,7 @@ impl VideoState {
                             .any(|s| matches!(s.state, SourceQueryState::Ok { .. }));
                         if append {
                             if !any_ok && result.works.is_empty() {
+                                this.wall_prefetch_paused = true;
                                 cx.emit(VideoEvent::Tell(
                                     tr!(
                                         "加载下一页超时或片源暂不可用，请稍后重试",
@@ -1349,7 +1362,12 @@ impl VideoState {
                                     .to_owned(),
                                 ));
                             } else {
+                                let before_len = this.wall_works.len();
                                 merge_append_works(&mut this.wall_works, result.works);
+                                if this.wall_works.len() == before_len {
+                                    // 后续页无新增不重复作品时暂停自动预取，避免在底部无滚动连拉数百页
+                                    this.wall_prefetch_paused = true;
+                                }
                             }
                         } else {
                             this.wall_works = result.works;
@@ -1377,6 +1395,7 @@ impl VideoState {
                         if !append {
                             this.wall_error = Some(i18n::error(&err));
                         } else {
+                            this.wall_prefetch_paused = true;
                             cx.emit(VideoEvent::Tell(i18n::error(&err)));
                         }
                     }
@@ -1384,6 +1403,7 @@ impl VideoState {
                         if !append {
                             this.wall_error = Some(err.to_string());
                         } else {
+                            this.wall_prefetch_paused = true;
                             cx.emit(VideoEvent::Tell(err.to_string()));
                         }
                     }

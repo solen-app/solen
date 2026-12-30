@@ -2432,7 +2432,9 @@ impl VideoState {
         let last_row = (last_vis + VIRTUAL_BUFFER_ROWS).min(total_rows);
 
         if layout.enable_infinite_prefetch
-            && last_row + 2 >= total_rows
+            && scroll_y > 0.
+            && !self.wall_prefetch_paused
+            && last_vis + 2 >= total_rows
             && self.wall_has_more
             && !self.wall_loading
             && !self.wall_loading_more
