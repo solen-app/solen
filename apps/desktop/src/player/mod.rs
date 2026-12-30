@@ -46,10 +46,23 @@ pub struct PlayRequest {
     pub language: Language,
 }
 
+/// 发起一次影视远端直连流在线秒播请求所需的参数（绝不绑定本地下载任务）。
+pub struct RemotePlayRequest {
+    /// 用于详情页识别当前高亮分集的稳定键（如 `"{merge_key}::{inst_id}::{line_id}::{ep_id}"`）。
+    pub stream_key: String,
+    pub title: String,
+    pub stream_url: String,
+    pub headers: Vec<(String, String)>,
+    pub mode: StreamPlayerMode,
+    pub theme: Theme,
+    pub language: Language,
+}
+
 /// 供 Solen 右侧主舞台实时渲染的只读播放状态快照。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerSnapshot {
-    pub task_id: TaskId,
+    pub task_id: Option<TaskId>,
+    pub remote_stream_key: Option<String>,
     pub file_index: Option<i32>,
     pub title: String,
     pub is_dynamic_hls: bool,
@@ -80,10 +93,98 @@ struct ActiveSession {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerStartupFailure {
     pub seq: u64,
-    pub task_id: TaskId,
+    pub task_id: Option<TaskId>,
     pub failure: StartupFailure,
     /// 启动失败发生时探测缓存的首个可用外部播放器（避免 `render` 热路径每帧同步遍历 `PATH`）
     pub fallback_external: Option<ExternalPlayer>,
+}
+
+/// 严格校验远端在线播放流地址：仅允许无控制字符的 `http://` 或 `https://` 合法 URL。
+pub fn validate_remote_stream_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(tr!(
+            "在线播放地址为空或包含非法字符",
+            "線上播放位址為空或包含非法字元",
+            "Stream URL is empty or contains invalid characters"
+        )
+        .to_owned());
+    }
+    if solen_app::normalize_instance_url(trimmed).is_none() {
+        return Err(tr!(
+            "仅支持有效的 HTTP/HTTPS 地址进行在线播放",
+            "僅支援有效的 HTTP/HTTPS 位址進行線上播放",
+            "Only valid HTTP/HTTPS stream URLs are supported for online playback"
+        )
+        .to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SanitizedRemoteHeaders {
+    user_agent: Option<String>,
+    referrer: Option<String>,
+    extra_fields: Vec<String>,
+}
+
+/// 清洗传给 `mpv` IPC 属性的远端流请求头：
+/// 1. 经 `sanitize_video_resolve_headers` 剥离 Cookie / Authorization / API Key 等敏感凭据；
+/// 2. 严格拒绝含 CR/LF/NUL 或非法头名的脏头，防止 HTTP 头或 mpv 选项注入。
+fn sanitize_remote_headers(headers: &[(String, String)]) -> SanitizedRemoteHeaders {
+    let safe = solen_app::sanitize_video_resolve_headers(headers);
+    let mut out = SanitizedRemoteHeaders::default();
+    for (k, v) in safe {
+        let name = k.trim();
+        let val = v.trim();
+        if name.is_empty()
+            || val.is_empty()
+            || name.len() > 64
+            || val.len() > 1024
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || val.chars().any(char::is_control)
+        {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower == "user-agent" {
+            out.user_agent = Some(val.to_owned());
+        } else if lower == "referer" || lower == "referrer" {
+            out.referrer = Some(val.to_owned());
+        } else {
+            out.extra_fields.push(format!("{name}: {val}"));
+        }
+    }
+    out
+}
+
+fn mpv_header_property_commands(headers: Option<&SanitizedRemoteHeaders>) -> Vec<RawCommand> {
+    match headers {
+        Some(h) => vec![
+            encode_command(json!([
+                "set_property",
+                "http-header-fields",
+                h.extra_fields
+            ])),
+            encode_command(json!([
+                "set_property",
+                "referrer",
+                h.referrer.as_deref().unwrap_or("")
+            ])),
+            encode_command(json!([
+                "set_property",
+                "user-agent",
+                h.user_agent.as_deref().unwrap_or("libmpv")
+            ])),
+        ],
+        None => vec![
+            encode_command(json!(["set_property", "http-header-fields", []])),
+            encode_command(json!(["set_property", "referrer", ""])),
+            encode_command(json!(["set_property", "user-agent", "libmpv"])),
+        ],
+    }
 }
 
 /// 将内置播放器启动失败或播放期间异常退出格式化为面向用户的三语说明（保留退出码/信号与截断后的干净 stderr）。
@@ -179,7 +280,9 @@ impl Player {
 
     /// 指定任务最近一次尚未关闭的内置播放器启动失败记录。
     pub fn startup_failure_for(&self, task_id: TaskId) -> Option<&PlayerStartupFailure> {
-        self.last_failure.as_ref().filter(|f| f.task_id == task_id)
+        self.last_failure
+            .as_ref()
+            .filter(|f| f.task_id == Some(task_id))
     }
 
     /// 清除最近一次内置播放器启动失败提示。
@@ -193,7 +296,127 @@ impl Player {
     pub fn is_playing(&self, task_id: TaskId) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|s| s.snapshot.task_id == task_id)
+            .is_some_and(|s| s.snapshot.task_id == Some(task_id))
+    }
+
+    /// 返回当前正在内置播的远端影视分集键（供影视详情页实时高亮 `▶ 播放中`）。
+    pub fn playing_remote_key(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .and_then(|s| s.snapshot.remote_stream_key.as_deref())
+    }
+
+    /// 直接唤起内置无边框 `mpv`（或外部播放器）秒播远端影视直连流（`.m3u8` / `.mp4`）。
+    ///
+    /// 安全不变量：所有 URL 与脱敏请求头均通过私有本机 IPC 下发，绝不写入子进程 `argv`。
+    pub fn play_remote_stream(
+        &mut self,
+        req: RemotePlayRequest,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<String>, String> {
+        let RemotePlayRequest {
+            stream_key,
+            title,
+            stream_url,
+            headers,
+            mode,
+            theme,
+            language,
+        } = req;
+        let validated_url = validate_remote_stream_url(&stream_url)?;
+        let sanitized_headers = sanitize_remote_headers(&headers);
+        self.last_theme = theme;
+        self.last_language = language;
+        self.reap_exited(cx);
+        if self.last_failure.take().is_some() {
+            cx.notify();
+        }
+
+        if mode == StreamPlayerMode::External {
+            let Some(external) = detect_external_player() else {
+                return Err(tr!(
+                    "未检测到 IINA、PotPlayer、VLC 或 mpv，请在「设置 → 下载」切回内置播放器",
+                    "未偵測到 IINA、PotPlayer、VLC 或 mpv，請在「設定 → 下載」切回內建播放器",
+                    "No external player (IINA, PotPlayer, VLC or mpv) detected. Switch back to the built-in player in Settings → Download."
+                )
+                .to_owned());
+            };
+            launch_external(&external, &validated_url)?;
+            return Ok(Some(external.name.to_owned()));
+        }
+
+        if let Some(active) = &mut self.active {
+            let same_remote = active.snapshot.task_id.is_none()
+                && active.snapshot.remote_stream_key.as_deref() == Some(stream_key.as_str());
+            if same_remote {
+                if active
+                    .cmd_tx
+                    .send(encode_command(json!(["script-message", "solen-focus"])))
+                    .is_ok()
+                {
+                    return Ok(None);
+                }
+                if let Some(stale) = self.active.take() {
+                    self.retire_session(stale);
+                }
+            } else {
+                let mut cmds = vec![
+                    encode_command(json!(["script-message", "solen-theme", theme_key(theme)])),
+                    encode_command(json!(["script-message", "solen-lang", language.tag()])),
+                    encode_command(json!(["script-message", "solen-title", title])),
+                    encode_command(json!(["script-message", "solen-resume-at", "0"])),
+                ];
+                cmds.extend(mpv_header_property_commands(Some(&sanitized_headers)));
+                cmds.push(encode_command(json!([
+                    "loadfile",
+                    validated_url,
+                    "replace"
+                ])));
+                cmds.push(encode_command(json!(["set_property", "pause", false])));
+                cmds.push(encode_command(json!(["script-message", "solen-focus"])));
+                let mut sent_all = true;
+                for cmd in cmds {
+                    if active.cmd_tx.send(cmd).is_err() {
+                        sent_all = false;
+                        break;
+                    }
+                }
+                if sent_all {
+                    active.snapshot.task_id = None;
+                    active.snapshot.remote_stream_key = Some(stream_key);
+                    active.snapshot.file_index = None;
+                    active.snapshot.title = title;
+                    active.snapshot.is_dynamic_hls = false;
+                    active.snapshot.uses_stream_token = false;
+                    active.snapshot.position_secs = None;
+                    active.snapshot.duration_secs = None;
+                    active.snapshot.paused = false;
+                    active.snapshot.buffering = true;
+                    cx.notify();
+                    return Ok(None);
+                }
+                if let Some(stale) = self.active.take() {
+                    self.retire_session(stale);
+                }
+            }
+        }
+
+        self.spawn_builtin_internal(
+            BuiltinSpawnParams {
+                task_id: None,
+                remote_stream_key: Some(stream_key),
+                file_index: None,
+                title,
+                stream_url: validated_url,
+                remote_headers: Some(sanitized_headers),
+                is_dynamic_hls: false,
+                uses_stream_token: false,
+                theme,
+                language,
+            },
+            cx,
+        )?;
+        Ok(None)
     }
 
     /// 按用户设置的播放器模式开始或切换边下边播。
@@ -243,8 +466,8 @@ impl Player {
         }
 
         if let Some(active) = &mut self.active {
-            let same_stream =
-                active.snapshot.task_id == task_id && active.snapshot.file_index == file_index;
+            let same_stream = active.snapshot.task_id == Some(task_id)
+                && active.snapshot.file_index == file_index;
             if same_stream {
                 if active
                     .cmd_tx
@@ -258,16 +481,17 @@ impl Player {
                     self.retire_session(stale);
                 }
             } else {
-                // 无缝切流：复用已打开的窗口并通过私有 IPC 替换流地址与标题；通道已断时自动重建
-                let cmds = [
+                // 无缝切流：复用已打开的窗口并通过私有 IPC 替换流地址与标题，同时清空可能残留的远端流请求头
+                let mut cmds = vec![
                     encode_command(json!(["script-message", "solen-theme", theme_key(theme)])),
                     encode_command(json!(["script-message", "solen-lang", language.tag()])),
                     encode_command(json!(["script-message", "solen-title", title])),
                     encode_command(json!(["script-message", "solen-resume-at", "0"])),
-                    encode_command(json!(["loadfile", stream_url, "replace"])),
-                    encode_command(json!(["set_property", "pause", false])),
-                    encode_command(json!(["script-message", "solen-focus"])),
                 ];
+                cmds.extend(mpv_header_property_commands(None));
+                cmds.push(encode_command(json!(["loadfile", stream_url, "replace"])));
+                cmds.push(encode_command(json!(["set_property", "pause", false])));
+                cmds.push(encode_command(json!(["script-message", "solen-focus"])));
                 let mut sent_all = true;
                 for cmd in cmds {
                     if active.cmd_tx.send(cmd).is_err() {
@@ -276,7 +500,8 @@ impl Player {
                     }
                 }
                 if sent_all {
-                    active.snapshot.task_id = task_id;
+                    active.snapshot.task_id = Some(task_id);
+                    active.snapshot.remote_stream_key = None;
                     active.snapshot.file_index = file_index;
                     active.snapshot.title = title;
                     active.snapshot.is_dynamic_hls = is_dynamic_hls;
@@ -294,14 +519,14 @@ impl Player {
             }
         }
 
-        self.spawn_builtin(
-            PlayRequest {
-                task_id,
+        self.spawn_builtin_internal(
+            BuiltinSpawnParams {
+                task_id: Some(task_id),
+                remote_stream_key: None,
                 file_index,
                 title,
                 stream_url,
-                mode,
-                override_external: None,
+                remote_headers: None,
                 is_dynamic_hls,
                 uses_stream_token,
                 theme,
@@ -353,19 +578,23 @@ impl Player {
         }
     }
 
-    fn spawn_builtin(&mut self, req: PlayRequest, cx: &mut Context<Self>) -> Result<(), String> {
-        let PlayRequest {
+    fn spawn_builtin_internal(
+        &mut self,
+        params: BuiltinSpawnParams,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let BuiltinSpawnParams {
             task_id,
+            remote_stream_key,
             file_index,
             title,
             stream_url,
-            mode: _,
-            override_external: _,
+            remote_headers,
             is_dynamic_hls,
             uses_stream_token,
             theme,
             language,
-        } = req;
+        } = params;
         let builtin = locate_builtin()?;
         let files = SessionFiles::create(&self.runtime_base, SOLEN_OSC_LUA)?;
 
@@ -438,8 +667,8 @@ impl Player {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RawCommand>();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<MpvEvent>();
 
-        // 握手后首批次通过私有 IPC 推送属性订阅、标题与流地址（零命令行泄露）
-        let initial_commands = vec![
+        // 握手后首批次通过私有 IPC 推送属性订阅、标题、脱敏请求头与流地址（零命令行泄露）
+        let mut initial_commands = vec![
             encode_observe(1, "pause"),
             encode_observe(2, "time-pos"),
             encode_observe(3, "duration"),
@@ -448,8 +677,11 @@ impl Player {
             encode_observe(6, "speed"),
             encode_observe(7, "eof-reached"),
             encode_command(json!(["script-message", "solen-title", title])),
-            encode_command(json!(["loadfile", stream_url, "replace"])),
         ];
+        if let Some(headers) = &remote_headers {
+            initial_commands.extend(mpv_header_property_commands(Some(headers)));
+        }
+        initial_commands.push(encode_command(json!(["loadfile", stream_url, "replace"])));
 
         let child_arc = Arc::new(Mutex::new(child));
         let child_for_ipc = child_arc.clone();
@@ -518,6 +750,7 @@ impl Player {
             generation,
             snapshot: PlayerSnapshot {
                 task_id,
+                remote_stream_key,
                 file_index,
                 title,
                 is_dynamic_hls,
@@ -542,7 +775,7 @@ impl Player {
         Ok(())
     }
 
-    fn record_failure(&mut self, task_id: TaskId, failure: StartupFailure) {
+    fn record_failure(&mut self, task_id: Option<TaskId>, failure: StartupFailure) {
         let seq = self.next_failure_seq;
         self.next_failure_seq = self.next_failure_seq.wrapping_add(1);
         self.last_failure = Some(PlayerStartupFailure {
@@ -688,7 +921,7 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         let should_stop = self.active.as_ref().is_some_and(|s| {
-            s.snapshot.task_id == task_id
+            s.snapshot.task_id == Some(task_id)
                 && s.snapshot
                     .file_index
                     .is_some_and(|idx| !wanted.contains(&idx))
@@ -770,9 +1003,48 @@ fn terminate_and_clean(mut session: ActiveSession) {
     session.files.cleanup();
 }
 
+struct BuiltinSpawnParams {
+    task_id: Option<TaskId>,
+    remote_stream_key: Option<String>,
+    file_index: Option<i32>,
+    title: String,
+    stream_url: String,
+    remote_headers: Option<SanitizedRemoteHeaders>,
+    is_dynamic_hls: bool,
+    uses_stream_token: bool,
+    theme: Theme,
+    language: Language,
+}
+
 fn theme_key(theme: Theme) -> &'static str {
     match theme {
         Theme::Eclipse => "eclipse",
         Theme::BloodMoon => "blood_moon",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_stream_url_and_header_sanitization_block_injection() {
+        assert!(validate_remote_stream_url("https://cdn.example.org/a/index.m3u8").is_ok());
+        assert!(validate_remote_stream_url("http://127.0.0.1:8080/live.m3u8").is_ok());
+        assert!(validate_remote_stream_url("file:///etc/passwd").is_err());
+        assert!(validate_remote_stream_url("https://cdn.example.org/a.m3u8\n--script=x").is_err());
+
+        let sanitized = sanitize_remote_headers(&[
+            ("Referer".to_owned(), "https://site.example/".to_owned()),
+            ("User-Agent".to_owned(), "Solen/0.9".to_owned()),
+            ("Cookie".to_owned(), "session=secret".to_owned()),
+            ("Authorization".to_owned(), "Bearer top-secret".to_owned()),
+            ("X-Bad\r\nHeader".to_owned(), "val".to_owned()),
+            ("X-Good".to_owned(), "ok-value".to_owned()),
+            ("X-Inject".to_owned(), "a\r\nb".to_owned()),
+        ]);
+        assert_eq!(sanitized.referrer.as_deref(), Some("https://site.example/"));
+        assert_eq!(sanitized.user_agent.as_deref(), Some("Solen/0.9"));
+        assert_eq!(sanitized.extra_fields, vec!["X-Good: ok-value".to_owned()]);
     }
 }

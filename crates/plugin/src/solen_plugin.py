@@ -212,12 +212,43 @@ class GenericPage(TypedDict):
     subscribe: NotRequired[dict[str, str]]
 
 
+class VideoSubCategory(TypedDict):
+    """`video.categories` 中挂载在父分类下的二级子分类。"""
+
+    id: str
+    label: str
+
+
 class VideoCategory(TypedDict):
     """`video.categories` 返回的单个影视分类。"""
 
     id: str
     label: str
     kind: VideoCategoryKind
+    parent_id: NotRequired[str]
+    children: NotRequired[list[VideoSubCategory]]
+
+
+class VideoSortOption(TypedDict):
+    """`video.categories` 声明支持的单条排序选项。"""
+
+    id: str
+    label: str
+
+
+class VideoCatalogFilters(TypedDict, total=False):
+    """`video.categories` 可选声明的片源级筛选能力。"""
+
+    regions: list[str]
+    years: list[str]
+    sorts: list[VideoSortOption]
+
+
+class VideoCategoriesResult(TypedDict):
+    """`video.categories` 完整响应。"""
+
+    categories: list[VideoCategory]
+    filters: NotRequired[VideoCatalogFilters]
 
 
 class VideoIdentities(TypedDict, total=False):

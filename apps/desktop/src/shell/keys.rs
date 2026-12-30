@@ -230,6 +230,11 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.section == WorkspaceSection::Video {
+            self.video
+                .update(cx, |video, cx| video.focus_inpage_search(window, cx));
+            return;
+        }
         if self.section == WorkspaceSection::Places {
             let focused = self
                 .places
@@ -303,6 +308,12 @@ impl Shell {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);
+        } else if self.section == WorkspaceSection::Video
+            && self
+                .video
+                .update(cx, |video, cx| video.handle_escape(window, cx))
+        {
+            return;
         } else if self.section == WorkspaceSection::Places {
             self.places.update(cx, |places, cx| {
                 places.dismiss_top_layer(WorkspaceSection::Places, window, cx);

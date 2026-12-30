@@ -1145,15 +1145,17 @@ impl Shared {
             .collect()
     }
 
-    /// 插件 `id` 的记录或状态变了：发 [`Event::Plugin`] 并让等着的准备看一眼。
+    /// 插件 `id` 的记录或状态变了：发 [`Event::Plugin`] 并失效影视目录元数据缓存。
     pub(super) fn plugin_changed(&self, id: &str) {
         self.plugins.bump();
+        self.invalidate_video_catalog_cache();
         self.events.send(Event::Plugin { id: id.to_owned() });
     }
 
     /// 仓库列表发生了增删：发 [`Event::PluginReposChanged`]。
     fn plugin_repos_changed(&self) {
         self.plugins.bump();
+        self.invalidate_video_catalog_cache();
         self.events.send(Event::PluginReposChanged);
     }
 

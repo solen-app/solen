@@ -934,7 +934,7 @@ if __name__ == "__main__":
         .video_categories(Some(&inst_payload), None, None, &cancel)
         .await
         .unwrap();
-    assert_eq!(cats[0].id, "cat-inst-42");
+    assert_eq!(cats.categories[0].id, "cat-inst-42");
 
     let page = runner
         .video_browse(

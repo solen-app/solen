@@ -57,8 +57,16 @@ pub struct WindowNavigateAction {
     /// 切换到 `"video"` 时是否打开同构多源实例管理弹窗及对应页签（`"video"` / `"torrent"`）
     pub video_instances_modal: Option<bool>,
     pub video_instances_tab: Option<String>,
-    /// 影视作品详情页签（`"online"` / `"magnet"`）
+    /// 影视作品详情页签（`"online"` / `"magnet"` / `"wall"`）
     pub video_work_tab: Option<String>,
+    /// 影视页切换至指定片源实例（`"all"` 或实例 ID / 名称）
+    pub video_source: Option<String>,
+    /// 影视页选中指定一级分类（`"all"` / `"follow"` / 分类 ID 或名称）
+    pub video_category: Option<String>,
+    /// 影视页内即时搜索词（空串清空搜索）
+    pub video_search: Option<String>,
+    /// 影视作品详情页是否开启批量多选下载模式
+    pub video_batch_mode: Option<bool>,
     /// 运行时临时切换界面语言（`"zh-Hans"` / `"zh-Hant"` / `"en"`）
     pub locale: Option<String>,
     /// 切换到 `"places"` 时定位到的插件编号与可选账户编号

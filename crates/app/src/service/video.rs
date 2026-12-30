@@ -23,12 +23,13 @@ use crate::places::PlaceDownloadItem;
 use crate::video::{
     BatchImportFormat, BatchImportItemStatus, BatchImportPreview, BatchImportPreviewItem,
     CrossSourceSearchChunk, DEFAULT_INSTANCE_TIMEOUT_MS, FollowUpdateItem, FollowedWork,
-    InstanceContractKind, IsolatedFavorite, MergedTorrentItem, MergedVideoWork, MergedWorkDetail,
-    NewIsolatedFavorite, NewPluginInstance, PluginInstance, ResolvedEpisodePlayable,
-    SearchHistoryItem, SourceQueryState, SourceQueryStatus, TorrentFilesResult,
-    TorrentSearchAggregate, TorrentSourceHit, UpdatePluginInstance, VideoBrowseResult,
-    VideoSourceLineGroup, WorkSourceRef, build_clean_magnet_uri, collect_episode_names_from_detail,
-    merge_torrent_hits, merge_video_works, normalize_instance_url, parse_batch_import_input,
+    InstanceCatalogMeta, InstanceContractKind, IsolatedFavorite, MergedTorrentItem,
+    MergedVideoWork, MergedWorkDetail, NewIsolatedFavorite, NewPluginInstance, PluginInstance,
+    ResolvedEpisodePlayable, SearchHistoryItem, SourceQueryState, SourceQueryStatus,
+    TorrentFilesResult, TorrentSearchAggregate, TorrentSourceHit, UpdatePluginInstance,
+    VideoBrowseResult, VideoSearchPageResult, VideoSourceLineGroup, WorkSourceRef,
+    build_clean_magnet_uri, collect_episode_names_from_detail, merge_torrent_hits,
+    merge_video_works, normalize_instance_url, parse_batch_import_input, video_source_key,
 };
 use crate::{Error, TaskId, video_store};
 
@@ -116,6 +117,7 @@ impl Handle {
         let inst = self
             .shared
             .write(|tx| video_store::insert_instance(tx, &id, &input, now))?;
+        self.shared.invalidate_video_catalog_cache();
         self.shared.events.send(Event::VideoStateChanged);
         Ok(inst)
     }
@@ -129,6 +131,7 @@ impl Handle {
         let inst = self
             .shared
             .write(|tx| video_store::update_instance(tx, &input, now))?;
+        self.shared.invalidate_video_catalog_cache();
         self.shared.events.send(Event::VideoStateChanged);
         Ok(inst)
     }
@@ -139,6 +142,7 @@ impl Handle {
             .shared
             .write(|tx| video_store::delete_instance(tx, id))?;
         if deleted {
+            self.shared.invalidate_video_catalog_cache();
             self.shared.events.send(Event::VideoStateChanged);
         }
         Ok(deleted)
@@ -151,6 +155,7 @@ impl Handle {
             .shared
             .write(|tx| video_store::reset_instance_circuit(tx, id, now))?;
         if changed {
+            self.shared.invalidate_video_catalog_cache();
             self.shared.events.send(Event::VideoStateChanged);
         }
         Ok(changed)
@@ -247,6 +252,7 @@ impl Handle {
             Ok(out)
         })?;
         if !inserted.is_empty() {
+            self.shared.invalidate_video_catalog_cache();
             self.shared.events.send(Event::VideoStateChanged);
         }
         Ok(inserted)
@@ -256,23 +262,66 @@ impl Handle {
     // 影视聚合浏览、详情、自动切源、拆开合并与追更
     // -----------------------------------------------------------------------
 
-    /// 跨健康非成人影视源拉取分类列表。
+    /// 跨健康非成人影视源拉取分类列表（去重兼容接口）。
     pub fn video_categories(&self) -> JoinHandle<Result<Vec<VideoCategory>, Error>> {
         let shared = self.shared.clone();
         self.runtime()
             .spawn(async move { shared.video_categories().await })
     }
 
-    /// 跨健康非成人影视源并发聚合浏览（自动强/弱身份合并、尊重拆开记忆、跳过成人源与熔断源）。
+    /// 按 `(plugin_id, instance_id)` 独立拉取并缓存每个健康非成人影视源的原生分类树与筛选器能力。
+    pub fn video_catalog_metas(
+        &self,
+        force_refresh: bool,
+    ) -> JoinHandle<Result<Vec<InstanceCatalogMeta>, Error>> {
+        let shared = self.shared.clone();
+        self.runtime()
+            .spawn(async move { shared.video_catalog_metas(force_refresh).await })
+    }
+
+    /// 跨健康非成人影视源并发聚合浏览（兼容默认调用；支持多源续页游标返回）。
     pub fn video_browse(
         &self,
         query: VideoBrowseQuery,
         only_instance_id: Option<String>,
     ) -> JoinHandle<Result<VideoBrowseResult, Error>> {
+        self.video_browse_fanout(query, BTreeMap::new(), BTreeMap::new(), only_instance_id)
+    }
+
+    /// 按实例精准扇出分类 ID 与分页游标的跨源并发浏览：
+    /// - `per_source_categories` 非空时，每个源仅发送属于它自己的真实 `category_id`（不在此映射中的源自动跳过）；
+    /// - `per_source_cursors` 非空时进入续页模式，仅向仍有游标的源并发请求下一页。
+    pub fn video_browse_fanout(
+        &self,
+        query: VideoBrowseQuery,
+        per_source_categories: BTreeMap<String, String>,
+        per_source_cursors: BTreeMap<String, String>,
+        only_instance_id: Option<String>,
+    ) -> JoinHandle<Result<VideoBrowseResult, Error>> {
         let shared = self.shared.clone();
         self.runtime().spawn(async move {
             shared
-                .video_browse(query, only_instance_id.as_deref())
+                .video_browse_fanout(
+                    query,
+                    per_source_categories,
+                    per_source_cursors,
+                    only_instance_id.as_deref(),
+                )
+                .await
+        })
+    }
+
+    /// 影视页内即时搜索（支持全源或单片源及多源分页续页）。
+    pub fn video_search_page(
+        &self,
+        query: String,
+        per_source_cursors: BTreeMap<String, String>,
+        only_instance_id: Option<String>,
+    ) -> JoinHandle<Result<VideoSearchPageResult, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            shared
+                .video_search_page(&query, per_source_cursors, only_instance_id.as_deref())
                 .await
         })
     }
@@ -1150,54 +1199,131 @@ impl Shared {
         })
     }
 
-    async fn video_categories(self: &Arc<Self>) -> Result<Vec<VideoCategory>, Error> {
+    pub(super) fn invalidate_video_catalog_cache(&self) {
+        if let Ok(mut guard) = self.video_catalog_cache.lock() {
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1.clear();
+        }
+    }
+
+    async fn video_catalog_metas(
+        self: &Arc<Self>,
+        force_refresh: bool,
+    ) -> Result<Vec<InstanceCatalogMeta>, Error> {
         let (targets, _) =
             self.collect_active_targets(InstanceContractKind::Video, Op::VideoCategories, None)?;
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        self.plugins
-            .ensure_runtimes()
-            .await
-            .map_err(plugin_err_to_app)?;
-        let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS);
-        let cancel = CancellationToken::new();
-        let mut set = tokio::task::JoinSet::new();
-        for target in targets {
-            let cancel = cancel.clone();
-            set.spawn(async move {
-                let payload = target
-                    .instance
-                    .as_ref()
-                    .map(PluginInstance::to_call_payload);
-                target
-                    .runner
-                    .video_categories(
-                        payload.as_ref(),
-                        target.proxy.as_ref(),
-                        Some(timeout),
-                        &cancel,
-                    )
-                    .await
-            });
+
+        let mut cached_map = BTreeMap::new();
+        let start_epoch = if let Ok(guard) = self.video_catalog_cache.lock() {
+            if !force_refresh {
+                for target in &targets {
+                    let key = video_source_key(
+                        &target.plugin_id,
+                        target.instance.as_ref().map(|i| i.id.as_str()),
+                    );
+                    if let Some(meta) = guard.1.get(&key) {
+                        cached_map.insert(key, meta.clone());
+                    }
+                }
+            }
+            guard.0
+        } else {
+            0
+        };
+
+        let missing: Vec<ResolvedTarget> = targets
+            .iter()
+            .filter(|t| {
+                let key =
+                    video_source_key(&t.plugin_id, t.instance.as_ref().map(|i| i.id.as_str()));
+                !cached_map.contains_key(&key)
+            })
+            .cloned()
+            .collect();
+
+        if !missing.is_empty() {
+            self.plugins
+                .ensure_runtimes()
+                .await
+                .map_err(plugin_err_to_app)?;
+            let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS);
+            let cancel = CancellationToken::new();
+            let mut set = tokio::task::JoinSet::new();
+            for target in missing {
+                let cancel = cancel.clone();
+                set.spawn(async move {
+                    let payload = target
+                        .instance
+                        .as_ref()
+                        .map(PluginInstance::to_call_payload);
+                    let res = target
+                        .runner
+                        .video_categories(
+                            payload.as_ref(),
+                            target.proxy.as_ref(),
+                            Some(timeout),
+                            &cancel,
+                        )
+                        .await;
+                    (target, res)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok((target, Ok(output))) = joined {
+                    let inst_id = target.instance.as_ref().map(|i| i.id.clone());
+                    let key = video_source_key(&target.plugin_id, inst_id.as_deref());
+                    let meta = InstanceCatalogMeta {
+                        plugin_id: target.plugin_id,
+                        instance_id: inst_id,
+                        source_name: target.source_name,
+                        categories: output.categories,
+                        filters: output.filters,
+                    };
+                    if let Ok(mut guard) = self.video_catalog_cache.lock()
+                        && guard.0 == start_epoch
+                    {
+                        guard.1.insert(key.clone(), meta.clone());
+                    }
+                    cached_map.insert(key, meta);
+                }
+            }
         }
+
+        let mut ordered = Vec::new();
+        for target in targets {
+            let key = video_source_key(
+                &target.plugin_id,
+                target.instance.as_ref().map(|i| i.id.as_str()),
+            );
+            if let Some(meta) = cached_map.remove(&key) {
+                ordered.push(meta);
+            }
+        }
+        Ok(ordered)
+    }
+
+    async fn video_categories(self: &Arc<Self>) -> Result<Vec<VideoCategory>, Error> {
+        let metas = self.video_catalog_metas(false).await?;
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            if let Ok(Ok(cats)) = joined {
-                for cat in cats {
-                    if seen.insert(cat.id.clone()) {
-                        out.push(cat);
-                    }
+        for meta in metas {
+            for cat in meta.categories {
+                if seen.insert(cat.id.clone()) {
+                    out.push(cat);
                 }
             }
         }
         Ok(out)
     }
 
-    async fn video_browse(
+    async fn video_browse_fanout(
         self: &Arc<Self>,
         query: VideoBrowseQuery,
+        per_source_categories: BTreeMap<String, String>,
+        per_source_cursors: BTreeMap<String, String>,
         only_instance_id: Option<&str>,
     ) -> Result<VideoBrowseResult, Error> {
         let (targets, mut statuses) = self.collect_active_targets(
@@ -1209,8 +1335,42 @@ impl Shared {
             return Ok(VideoBrowseResult {
                 works: Vec::new(),
                 statuses,
+                next_cursors: BTreeMap::new(),
+                has_more: false,
             });
         }
+
+        let is_paginating = !per_source_cursors.is_empty();
+        let use_cat_map = !per_source_categories.is_empty();
+        let filtered_targets: Vec<(ResolvedTarget, VideoBrowseQuery)> = targets
+            .into_iter()
+            .filter_map(|target| {
+                let src_key = video_source_key(
+                    &target.plugin_id,
+                    target.instance.as_ref().map(|i| i.id.as_str()),
+                );
+                let mut q = query.clone();
+                if use_cat_map {
+                    let mapped_cat = per_source_categories.get(&src_key)?;
+                    q.category = Some(mapped_cat.clone());
+                }
+                if is_paginating {
+                    let cursor = per_source_cursors.get(&src_key)?;
+                    q.cursor = Some(cursor.clone());
+                }
+                Some((target, q))
+            })
+            .collect();
+
+        if filtered_targets.is_empty() {
+            return Ok(VideoBrowseResult {
+                works: Vec::new(),
+                statuses,
+                next_cursors: BTreeMap::new(),
+                has_more: false,
+            });
+        }
+
         self.plugins
             .ensure_runtimes()
             .await
@@ -1220,21 +1380,24 @@ impl Shared {
         let cancel = CancellationToken::new();
         let mut set = tokio::task::JoinSet::new();
 
-        for target in targets {
+        for (target, q) in filtered_targets {
             let shared = Arc::clone(self);
-            let query = query.clone();
             let cancel = cancel.clone();
             set.spawn(async move {
                 let payload = target
                     .instance
                     .as_ref()
                     .map(PluginInstance::to_call_payload);
+                let src_key = video_source_key(
+                    &target.plugin_id,
+                    target.instance.as_ref().map(|i| i.id.as_str()),
+                );
                 let started = Instant::now();
                 let res = target
                     .runner
                     .video_browse(
                         payload.as_ref(),
-                        &query,
+                        &q,
                         target.proxy.as_ref(),
                         Some(timeout),
                         &cancel,
@@ -1258,6 +1421,11 @@ impl Shared {
                             });
                         }
                         let count = page.works.len();
+                        // 过滤停滞游标（与本次请求 cursor 相同）避免末页死循环
+                        let next_cursor = page.next.filter(|c| {
+                            let t = c.trim();
+                            !t.is_empty() && q.cursor.as_deref() != Some(t)
+                        });
                         let works: Vec<(WorkSourceRef, solen_plugin::VideoWork)> = page
                             .works
                             .into_iter()
@@ -1285,6 +1453,7 @@ impl Shared {
                                 },
                             },
                             works,
+                            next_cursor.map(|c| (src_key, c)),
                         )
                     }
                     Err(err) => {
@@ -1298,6 +1467,8 @@ impl Shared {
                                 Ok(())
                             });
                         }
+                        // 续页模式下若该源临时超时/网络失败，保留原游标以允许用户重试，防止分页断链
+                        let retry_cursor = q.cursor.clone().map(|c| (src_key, c));
                         (
                             SourceQueryStatus {
                                 plugin_id: target.plugin_id,
@@ -1307,6 +1478,7 @@ impl Shared {
                                 state: sanitize_timeout_reason(&err, DEFAULT_INSTANCE_TIMEOUT_MS),
                             },
                             Vec::new(),
+                            retry_cursor,
                         )
                     }
                 }
@@ -1314,10 +1486,14 @@ impl Shared {
         }
 
         let mut all_entries = Vec::new();
+        let mut next_cursors = BTreeMap::new();
         while let Some(joined) = set.join_next().await {
-            if let Ok((st, entries)) = joined {
+            if let Ok((st, entries, next_pair)) = joined {
                 statuses.push(st);
                 all_entries.extend(entries);
+                if let Some((k, c)) = next_pair {
+                    next_cursors.insert(k, c);
+                }
             }
         }
 
@@ -1328,7 +1504,201 @@ impl Shared {
             ))
         })?;
         let works = merge_video_works(all_entries, &split_keys, &followed_keys);
-        Ok(VideoBrowseResult { works, statuses })
+        let has_more = !next_cursors.is_empty();
+        Ok(VideoBrowseResult {
+            works,
+            statuses,
+            next_cursors,
+            has_more,
+        })
+    }
+
+    async fn video_search_page(
+        self: &Arc<Self>,
+        query: &str,
+        per_source_cursors: BTreeMap<String, String>,
+        only_instance_id: Option<&str>,
+    ) -> Result<VideoSearchPageResult, Error> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(VideoSearchPageResult::default());
+        }
+        let (targets, mut statuses) = self.collect_active_targets(
+            InstanceContractKind::Video,
+            Op::VideoSearch,
+            only_instance_id,
+        )?;
+        if targets.is_empty() {
+            return Ok(VideoSearchPageResult {
+                works: Vec::new(),
+                statuses,
+                next_cursors: BTreeMap::new(),
+                has_more: false,
+            });
+        }
+        let is_paginating = !per_source_cursors.is_empty();
+        let filtered_targets: Vec<(ResolvedTarget, Option<String>)> = targets
+            .into_iter()
+            .filter_map(|target| {
+                let src_key = video_source_key(
+                    &target.plugin_id,
+                    target.instance.as_ref().map(|i| i.id.as_str()),
+                );
+                if is_paginating {
+                    let cursor = per_source_cursors.get(&src_key)?.clone();
+                    Some((target, Some(cursor)))
+                } else {
+                    Some((target, None))
+                }
+            })
+            .collect();
+        if filtered_targets.is_empty() {
+            return Ok(VideoSearchPageResult {
+                works: Vec::new(),
+                statuses,
+                next_cursors: BTreeMap::new(),
+                has_more: false,
+            });
+        }
+        self.plugins
+            .ensure_runtimes()
+            .await
+            .map_err(plugin_err_to_app)?;
+
+        let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS);
+        let cancel = CancellationToken::new();
+        let mut set = tokio::task::JoinSet::new();
+
+        for (target, cursor) in filtered_targets {
+            let shared = Arc::clone(self);
+            let q = trimmed.to_owned();
+            let cancel = cancel.clone();
+            set.spawn(async move {
+                let payload = target
+                    .instance
+                    .as_ref()
+                    .map(PluginInstance::to_call_payload);
+                let src_key = video_source_key(
+                    &target.plugin_id,
+                    target.instance.as_ref().map(|i| i.id.as_str()),
+                );
+                let started = Instant::now();
+                let res = target
+                    .runner
+                    .video_search(
+                        payload.as_ref(),
+                        &q,
+                        cursor.as_deref(),
+                        target.proxy.as_ref(),
+                        Some(timeout),
+                        &cancel,
+                    )
+                    .await;
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                let now_secs = unix_now();
+                let now_ms = unix_now_ms();
+                let inst_id = target
+                    .instance
+                    .as_ref()
+                    .map(|i| i.id.clone())
+                    .unwrap_or_default();
+                match res {
+                    Ok(page) => {
+                        if let Some(inst) = &target.instance {
+                            let _ = shared.write(|tx| {
+                                video_store::record_instance_success(
+                                    tx, &inst.id, elapsed, now_secs,
+                                )
+                            });
+                        }
+                        let count = page.works.len();
+                        let next_cursor = page.next.filter(|c| {
+                            let t = c.trim();
+                            !t.is_empty() && cursor.as_deref() != Some(t)
+                        });
+                        let works: Vec<(WorkSourceRef, solen_plugin::VideoWork)> = page
+                            .works
+                            .into_iter()
+                            .map(|w| {
+                                let src = WorkSourceRef {
+                                    plugin_id: target.plugin_id.clone(),
+                                    instance_id: inst_id.clone(),
+                                    instance_name: target.source_name.clone(),
+                                    work_id: w.id.clone(),
+                                    latency_ms: i64::try_from(elapsed).ok(),
+                                    circuit_open: false,
+                                };
+                                (src, w)
+                            })
+                            .collect();
+                        (
+                            SourceQueryStatus {
+                                plugin_id: target.plugin_id,
+                                instance_id: target.instance.map(|i| i.id),
+                                source_name: target.source_name,
+                                contract: InstanceContractKind::Video,
+                                state: SourceQueryState::Ok {
+                                    latency_ms: elapsed,
+                                    count,
+                                },
+                            },
+                            works,
+                            next_cursor.map(|c| (src_key, c)),
+                        )
+                    }
+                    Err(err) => {
+                        if let Some(inst) = &target.instance
+                            && should_record_instance_failure(&err)
+                        {
+                            let _ = shared.write(|tx| {
+                                video_store::record_instance_failure(
+                                    tx, &inst.id, now_ms, now_secs,
+                                )?;
+                                Ok(())
+                            });
+                        }
+                        let retry_cursor = cursor.clone().map(|c| (src_key, c));
+                        (
+                            SourceQueryStatus {
+                                plugin_id: target.plugin_id,
+                                instance_id: target.instance.map(|i| i.id),
+                                source_name: target.source_name,
+                                contract: InstanceContractKind::Video,
+                                state: sanitize_timeout_reason(&err, DEFAULT_INSTANCE_TIMEOUT_MS),
+                            },
+                            Vec::new(),
+                            retry_cursor,
+                        )
+                    }
+                }
+            });
+        }
+
+        let mut all_entries = Vec::new();
+        let mut next_cursors = BTreeMap::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((st, entries, next_pair)) = joined {
+                statuses.push(st);
+                all_entries.extend(entries);
+                if let Some((k, c)) = next_pair {
+                    next_cursors.insert(k, c);
+                }
+            }
+        }
+        let (split_keys, followed_keys) = self.write(|tx| {
+            Ok((
+                video_store::list_merge_splits(tx)?,
+                video_store::list_followed_keys(tx)?,
+            ))
+        })?;
+        let works = merge_video_works(all_entries, &split_keys, &followed_keys);
+        let has_more = !next_cursors.is_empty();
+        Ok(VideoSearchPageResult {
+            works,
+            statuses,
+            next_cursors,
+            has_more,
+        })
     }
 
     async fn video_work_detail(

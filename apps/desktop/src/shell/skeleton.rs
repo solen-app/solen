@@ -2237,7 +2237,7 @@ impl Shell {
             .player
             .read(cx)
             .snapshot()
-            .filter(|snap| snap.task_id == id)
+            .filter(|snap| snap.task_id == Some(id))
             .cloned();
         let startup_failure = self.player.read(cx).startup_failure_for(id).cloned();
         let feedback = self
@@ -3386,6 +3386,7 @@ impl Shell {
             theme: theme::current(),
             language: crate::i18n::current(),
         };
+        self.pending_stream_watch_seq = self.pending_stream_watch_seq.wrapping_add(1);
         match self.player.update(cx, |p, cx| p.play_stream(req, cx)) {
             Ok(_) => self.stream_feedback = None,
             Err(err) => self.stream_feedback = Some((id, Err(err))),
@@ -3485,6 +3486,7 @@ impl Shell {
                         theme: theme::current(),
                         language: crate::i18n::current(),
                     };
+                    self.pending_stream_watch_seq = self.pending_stream_watch_seq.wrapping_add(1);
                     match self.player.update(cx, |p, cx| p.play_stream(req, cx)) {
                         Ok(Some(external_name)) => {
                             self.stream_feedback = None;

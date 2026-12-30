@@ -203,6 +203,18 @@ def browse(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
             ]
         }}
     if "node-a" in api:
+        cur = str(req.get("cursor") or "")
+        if cur == "2":
+            return {{
+                "works": [
+                    {{
+                        "id": "a-page2",
+                        "title": "沙丘：第三部预告",
+                        "year": 2027,
+                        "kind": "movie",
+                    }},
+                ]
+            }}
         return {{
             "works": [
                 {{
@@ -219,7 +231,8 @@ def browse(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
                     "year": 2023,
                     "kind": "series",
                 }},
-            ]
+            ],
+            "next": "2",
         }}
     return {{
         "works": [
@@ -630,14 +643,59 @@ fn video_and_torrent_multi_source_end_to_end() {
         })
         .unwrap();
 
-    // 4. 分类 + 跨源聚合浏览（强身份合并 + 模糊归组 + 排除成人源 + 单源连续失败触发熔断）
+    // 4. 按实例缓存目录树 + 跨源精确扇出与完整多源分页续页 + 页内搜索分页
     let cats = rt.block_on(service.video_categories()).unwrap().unwrap();
     assert_eq!(cats.len(), 2);
+
+    let metas = rt
+        .block_on(service.video_catalog_metas(false))
+        .unwrap()
+        .unwrap();
+    assert!(
+        metas.len() >= 2,
+        "应按每个健康影视实例独立返回目录元数据并缓存"
+    );
+    let metas_cached = rt
+        .block_on(service.video_catalog_metas(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(metas.len(), metas_cached.len());
 
     let browse1 = rt
         .block_on(service.video_browse(VideoBrowseQuery::default(), None))
         .unwrap()
         .unwrap();
+    assert!(
+        browse1.has_more && !browse1.next_cursors.is_empty(),
+        "应完整保留带下一页游标的实例 next_cursors"
+    );
+
+    let fanout_p2 = rt
+        .block_on(service.video_browse_fanout(
+            VideoBrowseQuery::default(),
+            BTreeMap::new(),
+            browse1.next_cursors.clone(),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(
+        fanout_p2.works.iter().any(|w| w.title.contains("第三部")),
+        "按 next_cursors 续页应精确拉取第 2 页作品"
+    );
+    assert!(!fanout_p2.has_more);
+
+    let page_search = rt
+        .block_on(service.video_search_page("沙丘".to_owned(), BTreeMap::new(), None))
+        .unwrap()
+        .unwrap();
+    assert!(
+        page_search
+            .works
+            .iter()
+            .any(|w| w.identities.tmdb.as_deref() == Some("693134")),
+        "页内搜索分页接口应返回跨源合并作品"
+    );
     assert!(
         !browse1
             .works

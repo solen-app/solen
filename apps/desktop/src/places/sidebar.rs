@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, MouseButton,
     ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, div, img, px,
+    StyledImage as _, Window, div, img, px,
 };
 use solen_app::plugin::{Op, PLUGIN_MANIFEST_ICON_URI, StorageRootKind};
 use solen_app::{
@@ -55,232 +55,187 @@ pub enum BulkModalState {
 }
 
 impl PlacesState {
-    /// 方向 A 左栏内嵌体（挂载在共享左栏顶冠 + `⌘K` 框正下方）：
-    /// 呈现「全部已启用来源总览」、「独立磁力搜种」快捷入口与已连接存储/仓库列表。
-    pub fn render_browse_sidebar_inner(&mut self, cx: &mut Context<Self>) -> Div {
+    /// 方向 A（已拍板）全宽自适应浏览舞台：彻底移除 432px 大左栏，
+    /// 顶部一体化导轨左端锚定紧凑 `[下载 | 影视 | 浏览]` 主导航，同排展开位置范围切换、⌘K/直搜与连接入口，下方 100% 全宽视野。
+    pub fn render_browse_stage_adaptive(
+        &mut self,
+        mode_switcher: AnyElement,
+        viewport_width: f32,
+        single: bool,
+        done_names: &BTreeSet<String>,
+        open_cmdk: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let all_plugins = self.active_browse_plugins(cx);
-        let is_overview = matches!(self.route, BrowseRoute::Overview);
-        let active_pid = match &self.route {
-            BrowseRoute::Plugin { plugin_id } => Some(plugin_id.clone()),
+        let active_plugin_name = match &self.route {
             BrowseRoute::Overview => None,
+            BrowseRoute::Plugin { plugin_id } => all_plugins
+                .iter()
+                .find(|p| &p.id == plugin_id)
+                .map(|p| i18n::plugin(&p.name, &p.name_i18n).to_owned()),
         };
-        let bt_count = self
-            .tasks
-            .read(cx)
-            .service()
-            .list_plugin_instances(Some(solen_app::InstanceContractKind::Torrent))
-            .map(|list| {
-                list.into_iter()
-                    .filter(|i| i.enabled && !i.is_adult)
-                    .count()
-            })
-            .unwrap_or(0);
+        let scope_label = match active_plugin_name {
+            Some(name) => tr_format!("位置：{name}", "位置：{name}", "Place: {name}"),
+            None => tr_format!(
+                "全部位置 ({})",
+                "全部位置 ({})",
+                "All places ({})",
+                all_plugins.len()
+            ),
+        };
+        let cmdk_shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
 
-        let mut plugin_rows: Vec<AnyElement> = Vec::with_capacity(all_plugins.len());
-        for info in &all_plugins {
-            let pid = info.id.clone();
-            let pname = i18n::plugin(&info.name, &info.name_i18n).to_owned();
-            let active = active_pid.as_deref() == Some(pid.as_str());
-            let code = plugin_badge_code(info.badge.as_deref(), &pname);
-            plugin_rows.push(
+        let top_bar = div()
+            .flex_none()
+            .px(px(22.))
+            .pt(px(10.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(theme::rule())
+            .bg(theme::alpha(theme::bg(), 0.42))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(mode_switcher)
+            .child(div().flex_none().w(px(1.)).h(px(18.)).bg(theme::rule()))
+            // 位置范围快切 / 速切弹窗触发
+            .child(
                 div()
-                    .id(SharedString::from(format!("browse-side-plug-{pid}")))
+                    .id("browse-adaptive-scope-btn")
+                    .flex_none()
                     .h(px(34.))
-                    .px(px(10.))
-                    .rounded(px(9.))
+                    .px(px(12.))
+                    .rounded(px(10.))
                     .border_1()
-                    .border_color(if active {
-                        theme::alpha(theme::accent(), 0.36)
-                    } else {
-                        gpui_kit::transparent_black()
+                    .border_color(theme::outline())
+                    .bg(theme::wash())
+                    .hover(|s| {
+                        s.bg(theme::hover())
+                            .border_color(theme::alpha(theme::accent(), 0.45))
                     })
-                    .bg(if active {
-                        theme::alpha(theme::accent(), 0.13)
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(12.8))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active { theme::ink() } else { theme::ink_2() })
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink())
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.enter_plugin_page(pid.clone(), None, false, window, cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.active_browse_plugins(cx).is_empty() {
+                            this.open_plugin_launcher(window, cx);
+                        } else {
+                            cx.emit(PlacesEvent::OpenPluginsForPlaces { add_account: false });
+                        }
                     }))
+                    .child(widgets::dot(
+                        if all_plugins.is_empty() {
+                            theme::warn()
+                        } else {
+                            gpui_kit::rgb(0x4AE3A7).into()
+                        },
+                        7.,
+                    ))
+                    .child(div().max_w(px(180.)).truncate().child(scope_label))
                     .child(
-                        widgets::mono(div())
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(theme::outline())
-                            .text_size(px(10.5))
-                            .text_color(theme::accent())
-                            .child(code),
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::ink_3())
+                            .child("▾"),
+                    ),
+            )
+            // 跨位置搜索与粘贴分享链接触发框
+            .child(
+                div()
+                    .id("browse-adaptive-search-trigger")
+                    .flex_1()
+                    .min_w(px(180.))
+                    .max_w(px(460.))
+                    .h(px(34.))
+                    .px(px(11.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(theme::outline())
+                    .bg(theme::sunken())
+                    .hover(|s| {
+                        s.border_color(theme::alpha(theme::accent(), 0.48))
+                            .bg(theme::wash())
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        open_cmdk(window, cx);
+                    })
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(14.))
+                            .text_color(theme::ink_3()),
                     )
-                    .child(div().min_w_0().truncate().child(pname))
-                    .into_any_element(),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.8))
+                            .text_color(theme::ink_3())
+                            .child(tr!(
+                                "搜索已连接位置中的文件名，或直接粘贴分享链接…",
+                                "搜尋已連線位置中的檔案名稱，或直接貼上分享連結…",
+                                "Search connected places, or paste a share link…"
+                            )),
+                    )
+                    .child(widgets::kbd(cmdk_shortcut)),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(matches!(self.route, BrowseRoute::Plugin { .. }), |row| {
+                        row.child(
+                            Button::new(
+                                "browse-adaptive-back-overview",
+                                tr!("‹ 全部位置", "‹ 全部位置", "‹ All places"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.return_to_browse_overview(window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        Button::new(
+                            "browse-adaptive-connect",
+                            tr!("连接新位置", "連接新位置", "Connect place"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(PlacesEvent::OpenPluginsForPlaces { add_account: false });
+                        })),
+                    ),
             );
-        }
+
+        let content = self.render_browse_stage_for_crown(viewport_width, single, done_names, cx);
 
         div()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .px(px(6.))
-                            .pb(px(2.))
-                            .text_size(px(11.3))
-                            .text_color(theme::ink_3())
-                            .child(tr!("浏览视图", "瀏覽視圖", "Views")),
-                    )
-                    .child(
-                        div()
-                            .id("browse-side-overview")
-                            .h(px(34.))
-                            .px(px(10.))
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(if is_overview {
-                                theme::alpha(theme::accent(), 0.36)
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .bg(if is_overview {
-                                theme::alpha(theme::accent(), 0.13)
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(13.))
-                            .font_weight(if is_overview {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_overview {
-                                theme::ink()
-                            } else {
-                                theme::ink_2()
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.return_to_browse_overview(window, cx);
-                            }))
-                            .child(tr!(
-                                "全部已启用来源总览",
-                                "全部已啟用來源總覽",
-                                "All enabled sources"
-                            ))
-                            .child(
-                                widgets::mono(div())
-                                    .text_size(px(11.5))
-                                    .text_color(theme::ink_3())
-                                    .child(all_plugins.len().to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("browse-side-torrent-search")
-                            .h(px(34.))
-                            .px(px(10.))
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(gpui_kit::transparent_black())
-                            .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(12.8))
-                            .text_color(theme::ink_2())
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_cmdk(super::WorkspaceSection::Download, None, window, cx);
-                                this.cmdk.scope = super::cmdk::CmdKScope::Torrent;
-                                cx.notify();
-                            }))
-                            .child(tr!(
-                                "独立磁力搜种（infohash 去重）",
-                                "獨立磁力搜種（infohash 去重）",
-                                "Standalone magnet search"
-                            ))
-                            .child(
-                                widgets::mono(div())
-                                    .text_size(px(11.))
-                                    .text_color(theme::accent())
-                                    .child(format!("{bt_count} BT")),
-                            ),
-                    ),
-            )
-            .when(!plugin_rows.is_empty(), |col| {
-                col.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .px(px(6.))
-                                .pb(px(2.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_size(px(11.3)).text_color(theme::ink_3()).child(
-                                    tr!(
-                                        "已连接存储与仓库",
-                                        "已連線儲存與倉庫",
-                                        "Connected storage & repos"
-                                    ),
-                                ))
-                                .child(
-                                    div()
-                                        .id("browse-side-open-launcher")
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .text_size(px(11.))
-                                        .text_color(theme::ink_3())
-                                        .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_plugin_launcher(window, cx);
-                                        }))
-                                        .child(tr!("全部…", "全部…", "All…")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("browse-side-plugins-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scrollbar()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .children(plugin_rows),
-                        ),
-                )
-            })
+            .child(top_bar)
+            .child(content)
     }
 
     /// 方向 A 右侧舞台：直通顶栏，不再重复渲染左侧 56px 轨道。
