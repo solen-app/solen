@@ -176,13 +176,13 @@ fn mpv_header_property_commands(headers: Option<&SanitizedRemoteHeaders>) -> Vec
             encode_command(json!([
                 "set_property",
                 "user-agent",
-                h.user_agent.as_deref().unwrap_or("")
+                h.user_agent.as_deref().unwrap_or("libmpv")
             ])),
         ],
         None => vec![
             encode_command(json!(["set_property", "http-header-fields", []])),
             encode_command(json!(["set_property", "referrer", ""])),
-            encode_command(json!(["set_property", "user-agent", ""])),
+            encode_command(json!(["set_property", "user-agent", "libmpv"])),
         ],
     }
 }

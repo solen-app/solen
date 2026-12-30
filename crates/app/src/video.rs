@@ -1050,20 +1050,45 @@ pub fn normalize_instance_categories(raw: &[VideoCategory]) -> Vec<VideoCategory
     });
 
     if has_explicit_hierarchy {
+        let parent_lookup: BTreeMap<&str, &str> = raw
+            .iter()
+            .filter_map(|c| {
+                c.parent_id
+                    .as_deref()
+                    .filter(|pid| *pid != c.id && known_ids.contains(*pid))
+                    .map(|pid| (c.id.as_str(), pid))
+            })
+            .collect();
+
+        // 沿 parent_id 上溯至根顶层节点：
+        // - 深度 >= 3（如 1 <- 2 <- 3）归挂到根顶层分类，避免被静默丢弃；
+        // - 遇到环形引用（如 a <-> b）返回 None，将其安全降级为顶层分类，不清空整棵目录树。
+        let resolve_root_ancestor = |start_id: &str| -> Option<String> {
+            let mut cur = *parent_lookup.get(start_id)?;
+            let mut visited: BTreeSet<&str> = BTreeSet::from([start_id]);
+            loop {
+                if !visited.insert(cur) {
+                    return None;
+                }
+                match parent_lookup.get(cur) {
+                    Some(&next_pid) => cur = next_pid,
+                    None => return Some(cur.to_owned()),
+                }
+            }
+        };
+
         let mut child_map: BTreeMap<String, Vec<VideoSubCategory>> = BTreeMap::new();
         let mut tops: Vec<VideoCategory> = Vec::new();
         for cat in raw {
-            if let Some(pid) = cat.parent_id.as_deref()
-                && pid != cat.id
-                && known_ids.contains(pid)
-            {
-                child_map
-                    .entry(pid.to_owned())
-                    .or_default()
-                    .push(VideoSubCategory {
-                        id: cat.id.clone(),
-                        label: cat.label.clone(),
-                    });
+            if let Some(root_id) = resolve_root_ancestor(&cat.id) {
+                let entry = child_map.entry(root_id).or_default();
+                entry.push(VideoSubCategory {
+                    id: cat.id.clone(),
+                    label: cat.label.clone(),
+                });
+                for nested in &cat.children {
+                    entry.push(nested.clone());
+                }
             } else {
                 tops.push(cat.clone());
             }
@@ -1697,5 +1722,59 @@ mod tests {
         let action = movie.children.iter().find(|c| c.label == "动作").unwrap();
         assert_eq!(action.source_categories.len(), 1);
         assert!(all_tree.filters.is_some());
+    }
+
+    #[test]
+    fn normalize_instance_categories_handles_deep_and_cyclic_parent_ids() {
+        let deep = vec![
+            VideoCategory {
+                id: "1".to_owned(),
+                label: "电影".to_owned(),
+                kind: VideoCategoryKind::Movie,
+                parent_id: None,
+                children: Vec::new(),
+            },
+            VideoCategory {
+                id: "2".to_owned(),
+                label: "动作".to_owned(),
+                kind: VideoCategoryKind::Movie,
+                parent_id: Some("1".to_owned()),
+                children: Vec::new(),
+            },
+            VideoCategory {
+                id: "3".to_owned(),
+                label: "枪战".to_owned(),
+                kind: VideoCategoryKind::Movie,
+                parent_id: Some("2".to_owned()),
+                children: Vec::new(),
+            },
+        ];
+        let norm_deep = normalize_instance_categories(&deep);
+        assert_eq!(norm_deep.len(), 1);
+        let child_ids: Vec<&str> = norm_deep[0]
+            .children
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(child_ids, vec!["2", "3"]);
+
+        let cyclic = vec![
+            VideoCategory {
+                id: "a".to_owned(),
+                label: "分类 A".to_owned(),
+                kind: VideoCategoryKind::Movie,
+                parent_id: Some("b".to_owned()),
+                children: Vec::new(),
+            },
+            VideoCategory {
+                id: "b".to_owned(),
+                label: "分类 B".to_owned(),
+                kind: VideoCategoryKind::Series,
+                parent_id: Some("a".to_owned()),
+                children: Vec::new(),
+            },
+        ];
+        let norm_cyclic = normalize_instance_categories(&cyclic);
+        assert_eq!(norm_cyclic.len(), 2);
     }
 }

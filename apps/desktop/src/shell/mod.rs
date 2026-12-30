@@ -303,6 +303,8 @@ pub struct Shell {
     torrent_options_error: Option<(TaskId, String)>,
     /// 本地 HTTP Range 边下边播最近生成的流地址或报错
     stream_feedback: Option<(TaskId, Result<String, String>)>,
+    /// 磁力边下边播等待缓冲就绪的单调代次：任何新播放操作递增，彻底防止旧轮询抢播
+    pending_stream_watch_seq: u64,
     /// 已向全局提示区汇报过的最近一条内置播放器启动失败序号，防止重复推送
     reported_player_failure: u64,
     /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
@@ -431,6 +433,7 @@ impl Shell {
                     url,
                     headers,
                 } => {
+                    this.pending_stream_watch_seq = this.pending_stream_watch_seq.wrapping_add(1);
                     let mode = this.tasks.read(cx).settings().stream_player;
                     let req = crate::player::RemotePlayRequest {
                         stream_key: stream_key.clone(),
@@ -470,6 +473,8 @@ impl Shell {
                 VideoEvent::StartStreamTask { task_id, title } => {
                     let tid = *task_id;
                     let title_owned = title.clone();
+                    this.pending_stream_watch_seq = this.pending_stream_watch_seq.wrapping_add(1);
+                    let watch_seq = this.pending_stream_watch_seq;
                     this.tell(
                         tr_format!(
                             "已为「{title_owned}」开启顺序下载，数据就绪后将自动唤起内置播放器边下边播",
@@ -479,33 +484,65 @@ impl Shell {
                         cx,
                     );
                     cx.spawn(async move |this, cx| {
-                        for _ in 0..120 {
-                            let ready = this
+                        enum WatchStep {
+                            Ready(solen_app::StreamTarget),
+                            Cancelled,
+                            Aborted(String),
+                            Pending,
+                        }
+                        let mut finished = false;
+                        for attempt in 0..120u32 {
+                            let step = this
                                 .update(cx, |this, cx| {
+                                    if this.pending_stream_watch_seq != watch_seq {
+                                        return WatchStep::Cancelled;
+                                    }
                                     let tasks_ref = this.tasks.read(cx);
                                     let Some(row) = tasks_ref.row(tid) else {
-                                        return Some(Err(()));
+                                        // 刚提交的新任务可能落后事件泵几个 tick，前 5 轮允许等待同步
+                                        if attempt < 5 {
+                                            return WatchStep::Pending;
+                                        }
+                                        return WatchStep::Aborted(
+                                            tr_format!(
+                                                "「{title_owned}」已从队列移除，已取消自动播放",
+                                                "「{title_owned}」已從佇列移除，已取消自動播放",
+                                                "\"{title_owned}\" was removed; auto-play cancelled"
+                                            ),
+                                        );
                                     };
                                     if row.discarding
-                                        || matches!(
-                                            row.task.status,
-                                            Status::DiscardUnfinished
-                                                | Status::Failed(_)
-                                                | Status::Paused
-                                        )
+                                        || matches!(row.task.status, Status::DiscardUnfinished)
                                     {
-                                        return Some(Err(()));
+                                        return WatchStep::Aborted(
+                                            tr_format!(
+                                                "「{title_owned}」已放弃，已取消自动播放",
+                                                "「{title_owned}」已放棄，已取消自動播放",
+                                                "\"{title_owned}\" discarded; auto-play cancelled"
+                                            ),
+                                        );
+                                    }
+                                    if matches!(row.task.status, Status::Failed(_) | Status::Paused) {
+                                        return WatchStep::Aborted(
+                                            tr_format!(
+                                                "「{title_owned}」已暂停或失败，已停止等待边下边播",
+                                                "「{title_owned}」已暫停或失敗，已停止等待邊下邊播",
+                                                "\"{title_owned}\" paused or failed; auto-play stopped"
+                                            ),
+                                        );
                                     }
                                     if let Ok(target) = tasks_ref.service().stream_url(tid, None) {
-                                        return Some(Ok(target));
+                                        return WatchStep::Ready(target);
                                     }
-                                    None
+                                    WatchStep::Pending
                                 })
-                                .ok()
-                                .flatten();
-                            match ready {
-                                Some(Ok(target)) => {
+                                .unwrap_or(WatchStep::Cancelled);
+                            match step {
+                                WatchStep::Ready(target) => {
                                     let _ = this.update(cx, |this, cx| {
+                                        if this.pending_stream_watch_seq != watch_seq {
+                                            return;
+                                        }
                                         let mode = this.tasks.read(cx).settings().stream_player;
                                         let req = crate::player::PlayRequest {
                                             task_id: tid,
@@ -519,22 +556,63 @@ impl Shell {
                                             theme: crate::theme::current(),
                                             language: crate::i18n::current(),
                                         };
-                                        if let Err(err) =
-                                            this.player.update(cx, |p, cx| p.play_stream(req, cx))
+                                        match this
+                                            .player
+                                            .update(cx, |p, cx| p.play_stream(req, cx))
                                         {
-                                            this.tell(err, cx);
+                                            Ok(Some(ext_name)) => {
+                                                this.tell(
+                                                    tr_format!(
+                                                        "已在 {ext_name} 中打开播放：{title_owned}",
+                                                        "已在 {ext_name} 中開啟播放：{title_owned}",
+                                                        "Playing in {ext_name}: {title_owned}"
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                this.tell(err, cx);
+                                            }
                                         }
                                         cx.notify();
                                     });
+                                    finished = true;
                                     break;
                                 }
-                                Some(Err(())) => break,
-                                None => {
+                                WatchStep::Cancelled => {
+                                    finished = true;
+                                    break;
+                                }
+                                WatchStep::Aborted(msg) => {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.tell(msg, cx);
+                                        cx.notify();
+                                    });
+                                    finished = true;
+                                    break;
+                                }
+                                WatchStep::Pending => {
                                     cx.background_executor()
                                         .timer(std::time::Duration::from_secs(1))
                                         .await;
                                 }
                             }
+                        }
+                        if !finished {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.pending_stream_watch_seq == watch_seq {
+                                    this.tell(
+                                        tr_format!(
+                                            "「{title_owned}」仍在后台缓冲中，可稍后在下载队列点击边下边播",
+                                            "「{title_owned}」仍在背景緩衝中，可稍後在下載佇列點擊邊下邊播",
+                                            "\"{title_owned}\" is still buffering; launch playback from Downloads when ready"
+                                        ),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                            });
                         }
                     })
                     .detach();
@@ -787,6 +865,7 @@ impl Shell {
             pending_clip_prefill: HashMap::new(),
             torrent_options_error: None,
             stream_feedback: None,
+            pending_stream_watch_seq: 0,
             reported_player_failure: 0,
             reannounce_at: HashMap::new(),
             reannounce_error: None,

@@ -951,7 +951,7 @@ impl VideoState {
                 let is_playing = playing_remote_key == Some(skey.as_str());
                 let is_resolving = self.resolving_episode_key.as_deref() == Some(skey.as_str());
                 let is_selected = self.selected_episodes.contains(&ep.id);
-                let is_queued = self.queued_episodes.contains(&ep.id);
+                let is_queued = self.queued_episodes.contains(&skey);
 
                 let inst_play = group.source.instance_id.clone();
                 let line_play = line.id.clone();

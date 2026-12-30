@@ -1199,9 +1199,10 @@ impl Shared {
         })
     }
 
-    fn invalidate_video_catalog_cache(&self) {
+    pub(super) fn invalidate_video_catalog_cache(&self) {
         if let Ok(mut guard) = self.video_catalog_cache.lock() {
-            guard.clear();
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1.clear();
         }
     }
 
@@ -1216,17 +1217,22 @@ impl Shared {
         }
 
         let mut cached_map = BTreeMap::new();
-        if !force_refresh && let Ok(guard) = self.video_catalog_cache.lock() {
-            for target in &targets {
-                let key = video_source_key(
-                    &target.plugin_id,
-                    target.instance.as_ref().map(|i| i.id.as_str()),
-                );
-                if let Some(meta) = guard.get(&key) {
-                    cached_map.insert(key, meta.clone());
+        let start_epoch = if let Ok(guard) = self.video_catalog_cache.lock() {
+            if !force_refresh {
+                for target in &targets {
+                    let key = video_source_key(
+                        &target.plugin_id,
+                        target.instance.as_ref().map(|i| i.id.as_str()),
+                    );
+                    if let Some(meta) = guard.1.get(&key) {
+                        cached_map.insert(key, meta.clone());
+                    }
                 }
             }
-        }
+            guard.0
+        } else {
+            0
+        };
 
         let missing: Vec<ResolvedTarget> = targets
             .iter()
@@ -1276,8 +1282,10 @@ impl Shared {
                         categories: output.categories,
                         filters: output.filters,
                     };
-                    if let Ok(mut guard) = self.video_catalog_cache.lock() {
-                        guard.insert(key.clone(), meta.clone());
+                    if let Ok(mut guard) = self.video_catalog_cache.lock()
+                        && guard.0 == start_epoch
+                    {
+                        guard.1.insert(key.clone(), meta.clone());
                     }
                     cached_map.insert(key, meta);
                 }
@@ -1413,7 +1421,11 @@ impl Shared {
                             });
                         }
                         let count = page.works.len();
-                        let next_cursor = page.next.filter(|c| !c.trim().is_empty());
+                        // 过滤停滞游标（与本次请求 cursor 相同）避免末页死循环
+                        let next_cursor = page.next.filter(|c| {
+                            let t = c.trim();
+                            !t.is_empty() && q.cursor.as_deref() != Some(t)
+                        });
                         let works: Vec<(WorkSourceRef, solen_plugin::VideoWork)> = page
                             .works
                             .into_iter()
@@ -1455,6 +1467,8 @@ impl Shared {
                                 Ok(())
                             });
                         }
+                        // 续页模式下若该源临时超时/网络失败，保留原游标以允许用户重试，防止分页断链
+                        let retry_cursor = q.cursor.clone().map(|c| (src_key, c));
                         (
                             SourceQueryStatus {
                                 plugin_id: target.plugin_id,
@@ -1464,7 +1478,7 @@ impl Shared {
                                 state: sanitize_timeout_reason(&err, DEFAULT_INSTANCE_TIMEOUT_MS),
                             },
                             Vec::new(),
-                            None,
+                            retry_cursor,
                         )
                     }
                 }
@@ -1598,7 +1612,10 @@ impl Shared {
                             });
                         }
                         let count = page.works.len();
-                        let next_cursor = page.next.filter(|c| !c.trim().is_empty());
+                        let next_cursor = page.next.filter(|c| {
+                            let t = c.trim();
+                            !t.is_empty() && cursor.as_deref() != Some(t)
+                        });
                         let works: Vec<(WorkSourceRef, solen_plugin::VideoWork)> = page
                             .works
                             .into_iter()
@@ -1640,6 +1657,7 @@ impl Shared {
                                 Ok(())
                             });
                         }
+                        let retry_cursor = cursor.clone().map(|c| (src_key, c));
                         (
                             SourceQueryStatus {
                                 plugin_id: target.plugin_id,
@@ -1649,7 +1667,7 @@ impl Shared {
                                 state: sanitize_timeout_reason(&err, DEFAULT_INSTANCE_TIMEOUT_MS),
                             },
                             Vec::new(),
-                            None,
+                            retry_cursor,
                         )
                     }
                 }

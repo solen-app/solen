@@ -167,6 +167,7 @@ pub struct VideoState {
     search_req_seq: u64,
     detail_req_seq: u64,
     magnet_req_seq: u64,
+    play_req_seq: u64,
     batch_req_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -288,6 +289,14 @@ impl VideoState {
             |this: &mut Self, _, event: &TasksEvent, _window, cx| match event {
                 TasksEvent::PluginsChanged | TasksEvent::VideoStateChanged => {
                     this.reload_local_state(cx);
+                    if this.has_configured_video_sources(cx) {
+                        if !this.catalog_metas.is_empty() || !this.wall_works.is_empty() {
+                            this.refresh_catalog_metas(false, cx);
+                        }
+                    } else if !this.catalog_metas.is_empty() {
+                        this.catalog_metas.clear();
+                        this.rebuild_catalog_tree();
+                    }
                 }
                 _ => {}
             },
@@ -362,6 +371,7 @@ impl VideoState {
             search_req_seq: 0,
             detail_req_seq: 0,
             magnet_req_seq: 0,
+            play_req_seq: 0,
             batch_req_seq: 0,
             _subscriptions: vec![search_sub, tasks_sub],
         };
@@ -814,6 +824,22 @@ impl VideoState {
         }
     }
 
+    /// 统一清理详情页状态并递增详情/磁力/秒播序号，彻底阻止在途回调将用户拉回旧详情页或抢播。
+    fn clear_active_work_state(&mut self) {
+        self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
+        self.magnet_req_seq = self.magnet_req_seq.wrapping_add(1);
+        self.play_req_seq = self.play_req_seq.wrapping_add(1);
+        self.active_work = None;
+        self.detail_loading = false;
+        self.detail_data = None;
+        self.detail_error = None;
+        self.resolving_episode_key = None;
+        self.batch_mode = false;
+        self.selected_episodes.clear();
+        self.queued_episodes.clear();
+        self.magnet_state = WorkMagnetState::default();
+    }
+
     /// 切换片源（`None` = 全部片源聚合，`Some(inst_id)` = 指定单片源原生目录）。
     pub fn select_source(&mut self, instance_id: Option<String>, cx: &mut Context<Self>) {
         self.source_dropdown_open = false;
@@ -821,10 +847,7 @@ impl VideoState {
         self.source_filter = instance_id;
         self.active_primary_id = "all".to_owned();
         self.active_sub_id = None;
-        self.active_work = None;
-        self.detail_data = None;
-        self.batch_mode = false;
-        self.selected_episodes.clear();
+        self.clear_active_work_state();
         self.rebuild_catalog_tree();
         if !self.search_query.trim().is_empty() {
             self.run_inpage_search(false, cx);
@@ -839,10 +862,7 @@ impl VideoState {
         self.source_dropdown_open = false;
         self.active_primary_id = primary_id;
         self.active_sub_id = None;
-        self.active_work = None;
-        self.detail_data = None;
-        self.batch_mode = false;
-        self.selected_episodes.clear();
+        self.clear_active_work_state();
         if self.active_primary_id != "follow" && self.has_configured_video_sources(cx) {
             self.refresh_wall(cx);
         }
@@ -970,8 +990,23 @@ impl VideoState {
                 this.wall_loading_more = false;
                 match res {
                     Ok(Ok(result)) => {
+                        let any_ok = result
+                            .statuses
+                            .iter()
+                            .any(|s| matches!(s.state, solen_app::SourceQueryState::Ok { .. }));
                         if append {
-                            merge_append_works(&mut this.wall_works, result.works);
+                            if !any_ok && result.works.is_empty() {
+                                cx.emit(VideoEvent::Tell(
+                                    tr!(
+                                        "加载下一页超时或片源暂不可用，请稍后重试",
+                                        "載入下一頁逾時或片源暫不可用，請稍後重試",
+                                        "Loading next page timed out; please retry"
+                                    )
+                                    .to_owned(),
+                                ));
+                            } else {
+                                merge_append_works(&mut this.wall_works, result.works);
+                            }
                         } else {
                             this.wall_works = result.works;
                         }
@@ -1023,11 +1058,9 @@ impl VideoState {
             cx.notify();
             return;
         }
-        // 在详情页直接输入搜索时平滑退回搜索结果态
+        // 在详情页直接输入搜索时平滑退回搜索结果态并作废在途详情请求
         if self.active_work.is_some() {
-            self.active_work = None;
-            self.detail_data = None;
-            self.batch_mode = false;
+            self.clear_active_work_state();
         }
         self.search_debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1101,8 +1134,23 @@ impl VideoState {
                     this.search_loading_more = false;
                     match res {
                         Ok(Ok(page)) => {
+                            let any_ok = page
+                                .statuses
+                                .iter()
+                                .any(|s| matches!(s.state, solen_app::SourceQueryState::Ok { .. }));
                             if append {
-                                merge_append_works(&mut this.search_works, page.works);
+                                if !any_ok && page.works.is_empty() {
+                                    cx.emit(VideoEvent::Tell(
+                                        tr!(
+                                            "加载更多搜索结果超时，请稍后重试",
+                                            "載入更多搜尋結果逾時，請稍後重試",
+                                            "Loading more search results timed out; please retry"
+                                        )
+                                        .to_owned(),
+                                    ));
+                                } else {
+                                    merge_append_works(&mut this.search_works, page.works);
+                                }
                             } else {
                                 this.search_works = page.works;
                             }
@@ -1163,19 +1211,13 @@ impl VideoState {
     /// 打开指定影视作品的详情页，同时并发拉取跨源线路与自动关联高清磁力源。
     pub fn open_work(&mut self, work: MergedVideoWork, tab: WorkDetailTab, cx: &mut Context<Self>) {
         self.close_popups(cx);
+        self.clear_active_work_state();
         self.active_work = Some(work.clone());
         self.work_tab = tab;
         self.detail_loading = true;
-        self.detail_data = None;
-        self.detail_error = None;
-        self.batch_mode = false;
-        self.selected_episodes.clear();
-        self.queued_episodes.clear();
         self.active_source_instance_id = work.sources.first().map(|s| s.instance_id.clone());
         self.active_line_id = None;
-        self.magnet_state = WorkMagnetState::default();
 
-        self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
         let seq = self.detail_req_seq;
         let service = self.tasks.read(cx).service().clone();
         let handle = service.video_work_detail(work.clone());
@@ -1220,16 +1262,7 @@ impl VideoState {
     }
 
     pub fn back_to_wall(&mut self, cx: &mut Context<Self>) {
-        self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
-        self.magnet_req_seq = self.magnet_req_seq.wrapping_add(1);
-        self.active_work = None;
-        self.detail_loading = false;
-        self.detail_data = None;
-        self.detail_error = None;
-        self.batch_mode = false;
-        self.selected_episodes.clear();
-        self.queued_episodes.clear();
-        self.magnet_state = WorkMagnetState::default();
+        self.clear_active_work_state();
         cx.notify();
     }
 
@@ -1419,7 +1452,10 @@ impl VideoState {
         let Some(detail) = self.detail_data.clone() else {
             return;
         };
-        let stream_key = episode_stream_key(&detail.work.merge_key, &inst_id, &line_id, &ep_id);
+        self.play_req_seq = self.play_req_seq.wrapping_add(1);
+        let seq = self.play_req_seq;
+        let work_merge_key = detail.work.merge_key.clone();
+        let stream_key = episode_stream_key(&work_merge_key, &inst_id, &line_id, &ep_id);
         self.resolving_episode_key = Some(stream_key.clone());
         let work_title = detail.work.title.clone();
         let service = self.tasks.read(cx).service().clone();
@@ -1429,6 +1465,11 @@ impl VideoState {
             let _ = this.update(cx, move |this, cx| {
                 if this.resolving_episode_key.as_deref() == Some(stream_key.as_str()) {
                     this.resolving_episode_key = None;
+                }
+                // 若用户已连点其他分集、切换作品或退回海报墙，丢弃过期解析回调，严禁抢播
+                if this.play_req_seq != seq {
+                    cx.notify();
+                    return;
                 }
                 match res {
                     Ok(Ok(resolved)) => {
@@ -1442,9 +1483,7 @@ impl VideoState {
                             )));
                         }
                         let final_key = episode_stream_key(
-                            this.active_work
-                                .as_ref()
-                                .map_or("", |w| w.merge_key.as_str()),
+                            &work_merge_key,
                             &resolved.instance_id,
                             &resolved.line_id,
                             &resolved.episode_id,
@@ -1482,7 +1521,7 @@ impl VideoState {
             return;
         };
         let work_title = detail.work.title.clone();
-        let ep_id_mark = ep_id.clone();
+        let queued_key = episode_stream_key(&detail.work.merge_key, &inst_id, &line_id, &ep_id);
         let ep_name_msg = ep_name.clone();
         let folder = self.batch_folder.clone();
         let service = self.tasks.read(cx).service().clone();
@@ -1492,7 +1531,7 @@ impl VideoState {
             let res = handle.await;
             let _ = this.update(cx, move |this, cx| match res {
                 Ok(Ok((_task_id, _resolved))) => {
-                    this.queued_episodes.insert(ep_id_mark);
+                    this.queued_episodes.insert(queued_key);
                     cx.emit(VideoEvent::QueuedSilently(tr_format!(
                         "已将「{work_title} · {ep_name_msg}」加入下载队列",
                         "已將「{work_title} · {ep_name_msg}」加入下載佇列",
@@ -1540,6 +1579,7 @@ impl VideoState {
             return;
         }
         let total = chosen.len();
+        let work_merge_key = detail.work.merge_key.clone();
         let folder = self.batch_folder.clone();
         let service = self.tasks.read(cx).service().clone();
         self.batch_mode = false;
@@ -1547,7 +1587,7 @@ impl VideoState {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let mut ok_ids = Vec::new();
+            let mut ok_keys = Vec::new();
             let mut ok_tasks = Vec::new();
             let mut last_err: Option<String> = None;
             for (ep_id, ep_name) in chosen {
@@ -1561,7 +1601,12 @@ impl VideoState {
                 );
                 match handle.await {
                     Ok(Ok((task_id, _))) => {
-                        ok_ids.push(ep_id);
+                        ok_keys.push(episode_stream_key(
+                            &work_merge_key,
+                            &inst_id,
+                            &line_id,
+                            &ep_id,
+                        ));
                         ok_tasks.push(task_id);
                     }
                     Ok(Err(err)) => last_err = Some(i18n::error(&err)),
@@ -1569,8 +1614,8 @@ impl VideoState {
                 }
             }
             let _ = this.update(cx, move |this, cx| {
-                for id in &ok_ids {
-                    this.queued_episodes.insert(id.clone());
+                for key in &ok_keys {
+                    this.queued_episodes.insert(key.clone());
                 }
                 if cloud_offload {
                     for tid in &ok_tasks {
@@ -1578,7 +1623,8 @@ impl VideoState {
                     }
                 }
                 let ok_n = ok_tasks.len();
-                if ok_n > 0 {
+                let fail_n = total.saturating_sub(ok_n);
+                if ok_n > 0 && fail_n == 0 {
                     let msg = if cloud_offload {
                         tr_format!(
                             "已将 {ok_n} 集提交云离线转存",
@@ -1593,6 +1639,13 @@ impl VideoState {
                         )
                     };
                     cx.emit(VideoEvent::QueuedSilently(msg));
+                } else if ok_n > 0 {
+                    let reason = last_err.unwrap_or_default();
+                    cx.emit(VideoEvent::QueuedSilently(tr_format!(
+                        "已入队 {ok_n}/{total} 集，另有 {fail_n} 集失败：{reason}",
+                        "已入佇列 {ok_n}/{total} 集，另有 {fail_n} 集失敗：{reason}",
+                        "Queued {ok_n}/{total} episode(s); {fail_n} failed: {reason}"
+                    )));
                 } else if let Some(err) = last_err {
                     cx.emit(VideoEvent::Tell(tr_format!(
                         "批量入队失败（0/{total}）：{err}",
@@ -2084,7 +2137,7 @@ impl VideoState {
     }
 }
 
-/// 将新页作品按 `merge_key` 去重追加到已有列表（同 `merge_key` 补充新片源与缺失字段）。
+/// 将新页作品按 `merge_key` 去重追加到已有列表（同 `merge_key` 补充新片源、重排延迟并补全缺失字段）。
 fn merge_append_works(target: &mut Vec<MergedVideoWork>, incoming: Vec<MergedVideoWork>) {
     let mut index_by_key: BTreeMap<String, usize> = target
         .iter()
@@ -2100,6 +2153,31 @@ fn merge_append_works(target: &mut Vec<MergedVideoWork>, incoming: Vec<MergedVid
             if existing.rating.is_none() && work.rating.is_some() {
                 existing.rating = work.rating;
             }
+            if existing.summary.is_none() && work.summary.is_some() {
+                existing.summary = work.summary;
+            }
+            if existing.region.is_none() && work.region.is_some() {
+                existing.region = work.region;
+            }
+            if existing.language.is_none() && work.language.is_some() {
+                existing.language = work.language;
+            }
+            if existing.update_badge.is_none() && work.update_badge.is_some() {
+                existing.update_badge = work.update_badge;
+            }
+            if let Some(ep) = work.episodes_total {
+                existing.episodes_total =
+                    Some(existing.episodes_total.map_or(ep, |cur| cur.max(ep)));
+            }
+            if existing.identities.tmdb.is_none() {
+                existing.identities.tmdb = work.identities.tmdb;
+            }
+            if existing.identities.douban.is_none() {
+                existing.identities.douban = work.identities.douban;
+            }
+            if existing.identities.imdb.is_none() {
+                existing.identities.imdb = work.identities.imdb;
+            }
             for src in work.sources {
                 let dup = existing.sources.iter().any(|s| {
                     s.plugin_id == src.plugin_id
@@ -2109,6 +2187,16 @@ fn merge_append_works(target: &mut Vec<MergedVideoWork>, incoming: Vec<MergedVid
                 if !dup {
                     existing.sources.push(src);
                 }
+            }
+            existing.sources.sort_by_key(|s| {
+                (
+                    s.circuit_open,
+                    s.latency_ms.unwrap_or(i64::MAX),
+                    s.instance_name.clone(),
+                )
+            });
+            if existing.merge_key.starts_with("fuzzy:") && existing.sources.len() >= 2 {
+                existing.is_fuzzy_match = true;
             }
         } else {
             let pos = target.len();
