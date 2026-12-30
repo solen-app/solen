@@ -2935,6 +2935,9 @@ impl Shell {
             || action.video_category.is_some()
             || action.video_search.is_some()
             || action.video_batch_mode.is_some()
+            || action.video_show_adult.is_some()
+            || action.video_source_dropdown.is_some()
+            || action.video_scroll_y.is_some()
         {
             let m = action.video_instances_modal;
             let it = action.video_instances_tab.clone();
@@ -2943,6 +2946,9 @@ impl Shell {
             let vc = action.video_category.clone();
             let vq = action.video_search.clone();
             let vb = action.video_batch_mode;
+            let va = action.video_show_adult;
+            let vd = action.video_source_dropdown;
+            let vsy = action.video_scroll_y;
             self.video.update(cx, |video, cx| {
                 video.apply_control_video_state(
                     crate::video::ControlVideoState {
@@ -2953,6 +2959,9 @@ impl Shell {
                         category: vc.as_deref(),
                         search: vq.as_deref(),
                         batch_mode: vb,
+                        show_adult: va,
+                        source_dropdown: vd,
+                        scroll_y: vsy,
                     },
                     window,
                     cx,
@@ -3376,6 +3385,8 @@ impl Render for Shell {
             } else {
                 None
             };
+        self.places
+            .update(cx, |places, _| places.begin_image_frame());
         let stage_thumb = stage_thumb_url.and_then(|url| {
             self.places
                 .update(cx, |places, _| places.get_or_queue_image(&url))
@@ -3425,12 +3436,6 @@ impl Render for Shell {
             // 方向 A（已拍板）：彻底移除 432px 大左栏，主导航锚定在顶部剧场导轨最左端，下方享 100% 窗口全宽舞台
             let mode_switcher = self.render_compact_mode_switcher(cx);
             let playing_remote_key = self.player.read(cx).playing_remote_key().map(str::to_owned);
-            let shell_weak = cx.entity().downgrade();
-            let open_cmdk = move |window: &mut Window, cx: &mut gpui_kit::App| {
-                let _ = shell_weak.update(cx, |this, cx| {
-                    this.open_cmdk_palette(None, window, cx);
-                });
-            };
             let video_entity = self.video.clone();
             let stage_view = self.places.update(cx, |places, cx| {
                 video_entity.update(cx, |video, cx| {
@@ -3438,9 +3443,9 @@ impl Render for Shell {
                         crate::video::VideoStageProps {
                             mode_switcher,
                             viewport_width: width,
+                            viewport_height: height,
                             playing_remote_key: playing_remote_key.as_deref(),
                         },
-                        open_cmdk,
                         places,
                         window,
                         cx,

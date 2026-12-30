@@ -10,8 +10,9 @@ use crate::Error;
 use crate::video::{
     CIRCUIT_COOLDOWN_MS, CIRCUIT_FAILURE_THRESHOLD, FollowedWork, InstanceContractKind,
     IsolatedFavorite, NewIsolatedFavorite, NewPluginInstance, PluginInstance, SearchHistoryItem,
-    UpdatePluginInstance, WorkSourceRef,
+    UpdatePluginInstance, VideoUiPrefs, WorkSourceRef,
 };
+use solen_plugin::{VideoCatalogFilters, VideoCategory};
 
 /// 最多保留的搜索历史条数。
 const MAX_SEARCH_HISTORY_ITEMS: i64 = 100;
@@ -102,6 +103,143 @@ pub(crate) fn migrate_v45(tx: &Transaction<'_>) -> Result<(), Error> {
             );
         CREATE INDEX idx_isolated_favorite_created
             ON isolated_favorite (created_at DESC, id DESC);",
+    )?;
+    Ok(())
+}
+
+/// 第 47 版迁移：持久化片源分类目录缓存与影视区界面偏好（上次选中主片源与 18+ 显隐开关）。
+pub(crate) fn migrate_v47(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "CREATE TABLE video_catalog_cache (
+            instance_id TEXT PRIMARY KEY REFERENCES plugin_instance (id) ON DELETE CASCADE,
+            categories_json TEXT NOT NULL CHECK (json_valid(categories_json) AND json_type(categories_json) = 'array'),
+            filters_json TEXT CHECK (filters_json IS NULL OR (json_valid(filters_json) AND json_type(filters_json) = 'object')),
+            updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
+        ) STRICT;
+
+        CREATE TABLE video_ui_prefs (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            selected_instance_id TEXT REFERENCES plugin_instance (id) ON DELETE SET NULL,
+            show_adult INTEGER NOT NULL DEFAULT 0 CHECK (show_adult IN (0, 1))
+        ) STRICT;
+
+        INSERT INTO video_ui_prefs (singleton, selected_instance_id, show_adult) VALUES (1, NULL, 0);",
+    )?;
+    Ok(())
+}
+
+/// 已持久化的单实例分类目录缓存条目。
+#[derive(Debug, Clone)]
+pub(crate) struct CachedCatalogRow {
+    pub categories: Vec<VideoCategory>,
+    pub filters: Option<VideoCatalogFilters>,
+    pub updated_at: i64,
+}
+
+/// 读取 SQLite 中全部已持久化的片源分类目录缓存（毫秒级直读，无网络等待）。
+pub(crate) fn list_catalog_cache(
+    tx: &Transaction<'_>,
+) -> Result<BTreeMap<String, CachedCatalogRow>, Error> {
+    let mut stmt = tx.prepare(
+        "SELECT instance_id, categories_json, filters_json, updated_at FROM video_catalog_cache",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let (inst_id, cats_raw, flt_raw, updated_at) = r?;
+        let Ok(categories) = serde_json::from_str::<Vec<VideoCategory>>(&cats_raw) else {
+            continue;
+        };
+        let filters = flt_raw.and_then(|s| serde_json::from_str::<VideoCatalogFilters>(&s).ok());
+        out.insert(
+            inst_id,
+            CachedCatalogRow {
+                categories,
+                filters,
+                updated_at,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// 写入或刷新单个影视实例的持久化分类目录缓存。
+pub(crate) fn upsert_catalog_cache(
+    tx: &Transaction<'_>,
+    instance_id: &str,
+    categories: &[VideoCategory],
+    filters: Option<&VideoCatalogFilters>,
+    updated_at: i64,
+) -> Result<(), Error> {
+    if get_instance(tx, instance_id)?.is_none() {
+        return Ok(());
+    }
+    let cats_json = serde_json::to_string(categories)
+        .map_err(|err| Error::InvalidInput(format!("分类目录缓存序列化失败：{err}")))?;
+    let flt_json = filters
+        .filter(|f| !f.is_empty())
+        .map(|f| {
+            serde_json::to_string(f)
+                .map_err(|err| Error::InvalidInput(format!("筛选器缓存序列化失败：{err}")))
+        })
+        .transpose()?;
+    tx.execute(
+        "INSERT INTO video_catalog_cache (instance_id, categories_json, filters_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (instance_id) DO UPDATE SET
+            categories_json = excluded.categories_json,
+            filters_json = excluded.filters_json,
+            updated_at = excluded.updated_at",
+        params![instance_id, cats_json, flt_json, updated_at],
+    )?;
+    Ok(())
+}
+
+/// 读取持久化的影视功能区界面偏好（上次选中主片源与 18+ 显隐开关）。
+pub(crate) fn get_video_ui_prefs(tx: &Transaction<'_>) -> Result<VideoUiPrefs, Error> {
+    let row: Option<(Option<String>, i64)> = tx
+        .query_row(
+            "SELECT selected_instance_id, show_adult FROM video_ui_prefs WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((selected_instance_id, show_adult)) => VideoUiPrefs {
+            selected_instance_id,
+            show_adult: show_adult != 0,
+        },
+        None => VideoUiPrefs::default(),
+    })
+}
+
+/// 持久化更新影视功能区界面偏好（若传入的实例编号已不存在则自动落为 `NULL`）。
+pub(crate) fn set_video_ui_prefs(
+    tx: &Transaction<'_>,
+    selected_instance_id: Option<&str>,
+    show_adult: bool,
+) -> Result<(), Error> {
+    let valid_inst = match selected_instance_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) if get_instance(tx, id)?.is_some() => Some(id),
+        _ => None,
+    };
+    tx.execute(
+        "INSERT INTO video_ui_prefs (singleton, selected_instance_id, show_adult)
+         VALUES (1, ?1, ?2)
+         ON CONFLICT (singleton) DO UPDATE SET
+            selected_instance_id = excluded.selected_instance_id,
+            show_adult = excluded.show_adult",
+        params![valid_inst, i64::from(show_adult)],
     )?;
     Ok(())
 }
@@ -842,16 +980,39 @@ mod tests {
         assert_eq!(inst.name, "家庭媒体库");
         assert!(inst.enabled);
 
-        // 连续失败两次触发熔断冷却
-        assert!(
-            record_instance_failure(&tx, "inst-1", 10_000, 10)
-                .unwrap()
-                .is_none()
-        );
+        // 连续失败达到 CIRCUIT_FAILURE_THRESHOLD 次才触发熔断冷却
+        for attempt in 1..CIRCUIT_FAILURE_THRESHOLD {
+            assert!(
+                record_instance_failure(&tx, "inst-1", 10_000 + i64::from(attempt), 10)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         let until = record_instance_failure(&tx, "inst-1", 11_000, 11).unwrap();
         assert!(until.is_some());
         let reloaded = get_instance(&tx, "inst-1").unwrap().unwrap();
         assert!(reloaded.is_circuit_open(12_000));
+
+        // 分类缓存与影视 UI 偏好持久化及删除级联校验
+        upsert_catalog_cache(
+            &tx,
+            "inst-1",
+            &[VideoCategory {
+                id: "1".to_owned(),
+                label: "电影".to_owned(),
+                kind: solen_plugin::VideoCategoryKind::Movie,
+                parent_id: None,
+                children: Vec::new(),
+            }],
+            None,
+            1234,
+        )
+        .unwrap();
+        assert_eq!(list_catalog_cache(&tx).unwrap().len(), 1);
+        set_video_ui_prefs(&tx, Some("inst-1"), true).unwrap();
+        let prefs = get_video_ui_prefs(&tx).unwrap();
+        assert_eq!(prefs.selected_instance_id.as_deref(), Some("inst-1"));
+        assert!(prefs.show_adult);
 
         // 成功后清零失败与熔断
         record_instance_success(&tx, "inst-1", 42, 12).unwrap();
@@ -877,6 +1038,13 @@ mod tests {
         assert!(!updated.enabled);
         assert!(updated.is_adult);
         assert!(delete_instance(&tx, "inst-1").unwrap());
+        assert!(list_catalog_cache(&tx).unwrap().is_empty());
+        assert!(
+            get_video_ui_prefs(&tx)
+                .unwrap()
+                .selected_instance_id
+                .is_none()
+        );
         tx.commit().unwrap();
     }
 

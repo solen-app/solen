@@ -12,11 +12,20 @@ use solen_plugin::{
 };
 
 /// 跨源并发请求单实例默认超时时长（毫秒）。
-pub const DEFAULT_INSTANCE_TIMEOUT_MS: u64 = 3_500;
+pub const DEFAULT_INSTANCE_TIMEOUT_MS: u64 = 6_000;
 /// 连续失败达到此次数后进入短期熔断冷却。
-pub const CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
+pub const CIRCUIT_FAILURE_THRESHOLD: u32 = 4;
 /// 熔断冷却持续时长（毫秒，默认 60 秒）。
 pub const CIRCUIT_COOLDOWN_MS: i64 = 60_000;
+/// SQLite 持久化片源分类缓存的默认新鲜有效期（秒，6 小时）。
+pub const VIDEO_CATALOG_CACHE_TTL_SECS: i64 = 6 * 3600;
+
+/// 影视功能区持久化界面偏好（上次选中的主片源与 18+ 内容显隐开关）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoUiPrefs {
+    pub selected_instance_id: Option<String>,
+    pub show_adult: bool,
+}
 
 /// 同构多源实例所属的契约类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -390,6 +399,11 @@ pub struct TorrentFilesResult {
 /// 跨源并发流式聚合搜索的增量事件（每完成一个源即时推送一条）。
 #[derive(Debug, Clone)]
 pub enum CrossSourceSearchChunk {
+    /// 检索启动快照，告知参与本次流式并发的影视源与磁力源总数。
+    Started {
+        video_sources: usize,
+        torrent_sources: usize,
+    },
     VideoHits {
         status: SourceQueryStatus,
         works: Vec<(WorkSourceRef, VideoWork)>,
@@ -839,11 +853,15 @@ pub fn compute_work_merge_key(
     }
     let norm_title = normalize_work_title(&work.title);
     let year_part = work.year.map_or_else(|| "0".to_owned(), |y| y.to_string());
-    let kind_part = work.kind.trim().to_ascii_lowercase();
-    (
-        format!("fuzzy:{norm_title}:{year_part}:{kind_part}"),
-        true,
-        false,
+    // 异构采集站对同一部作品常标注不同分类名（如「科幻片」「4K专区」「other」），
+    // 弱身份仅按规范化片名与年份归组，保证流式乱序到达时归并结果 100% 确定且无重复卡片。
+    (format!("fuzzy:{norm_title}:{year_part}"), true, false)
+}
+
+fn is_generic_work_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "" | "other" | "video" | "vod" | "影视" | "影視" | "电影" | "電影" | "剧集" | "劇集"
     )
 }
 
@@ -860,8 +878,18 @@ pub fn merge_video_works(
     for (source, work) in entries {
         let (merge_key, is_fuzzy, is_split) = compute_work_merge_key(&source, &work, split_keys);
         if let Some(existing) = map.get_mut(&merge_key) {
-            if existing.poster.is_none() && work.poster.is_some() {
+            // 优先保留有封面（且同等条件下优先 https://）、更具体分类与更完整信息的元数据
+            let incoming_better_poster = match (existing.poster.as_deref(), work.poster.as_deref())
+            {
+                (None, Some(_)) => true,
+                (Some(cur), Some(inc)) => cur.starts_with("http://") && inc.starts_with("https://"),
+                _ => false,
+            };
+            if incoming_better_poster {
                 existing.poster = work.poster;
+            }
+            if is_generic_work_kind(&existing.kind) && !is_generic_work_kind(&work.kind) {
+                existing.kind = work.kind;
             }
             if existing.summary.is_none() && work.summary.is_some() {
                 existing.summary = work.summary;
@@ -946,6 +974,58 @@ pub fn merge_video_works(
         }
     }
     out
+}
+
+/// 计算单部作品标题与搜索词的相关性得分（按 Unicode 字符下标计算，精确匹配 > 前缀匹配 > 靠前包含 > 其他）。
+pub fn video_search_relevance_score(title: &str, keyword_lower: &str) -> i32 {
+    if keyword_lower.is_empty() {
+        return 0;
+    }
+    let name_lower = title.trim().to_lowercase();
+    if name_lower == keyword_lower {
+        return 100;
+    }
+    if name_lower.starts_with(keyword_lower) {
+        return 80;
+    }
+    if let Some(byte_idx) = name_lower.find(keyword_lower) {
+        let char_idx = name_lower[..byte_idx].chars().count();
+        return 60 - i32::try_from(char_idx.min(59)).unwrap_or(59);
+    }
+    let norm_name = normalize_work_title(title);
+    let norm_kw = normalize_work_title(keyword_lower);
+    if !norm_kw.is_empty() && norm_name == norm_kw {
+        return 95;
+    }
+    if !norm_kw.is_empty() && norm_name.starts_with(&norm_kw) {
+        return 75;
+    }
+    if !norm_kw.is_empty()
+        && let Some(byte_idx) = norm_name.find(&norm_kw)
+    {
+        let char_idx = norm_name[..byte_idx].chars().count();
+        return 55 - i32::try_from(char_idx.min(54)).unwrap_or(54);
+    }
+    0
+}
+
+/// 跨源流式搜索的四级确定性相关性排序：
+/// 1) 文本相关度降序（精确 > 前缀 > 靠前包含）；
+/// 2) 命中片源数量降序（多源验证优先）；
+/// 3) 标题字符长度升序（剔除冗长垃圾副标题干扰）；
+/// 4) 确定性键（`title`, `merge_key`）升序，彻底杜绝增量归并时的抖动换位。
+pub fn sort_video_works_by_relevance(works: &mut [MergedVideoWork], keyword: &str) {
+    let kw_lower = keyword.trim().to_lowercase();
+    works.sort_by(|a, b| {
+        let score_a = video_search_relevance_score(&a.title, &kw_lower);
+        let score_b = video_search_relevance_score(&b.title, &kw_lower);
+        score_b
+            .cmp(&score_a)
+            .then_with(|| b.sources.len().cmp(&a.sources.len()))
+            .then_with(|| a.title.chars().count().cmp(&b.title.chars().count()))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.merge_key.cmp(&b.merge_key))
+    });
 }
 
 /// 构造干净的标准磁力链接（严禁夹带源站账号、Cookie、Token 或私有查询参数）。
@@ -1776,5 +1856,75 @@ mod tests {
         ];
         let norm_cyclic = normalize_instance_categories(&cyclic);
         assert_eq!(norm_cyclic.len(), 2);
+    }
+
+    #[test]
+    fn search_relevance_sort_and_poster_upgrade_are_deterministic() {
+        let mk_src = |id: &str| WorkSourceRef {
+            plugin_id: "vod".to_owned(),
+            instance_id: id.to_owned(),
+            instance_name: format!("源 {id}"),
+            work_id: format!("w-{id}"),
+            latency_ms: Some(120),
+            circuit_open: false,
+        };
+        let mk_work = |id: &str, title: &str, kind: &str, poster: Option<&str>| VideoWork {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            year: Some(2025),
+            kind: kind.to_owned(),
+            region: None,
+            language: None,
+            poster: poster.map(str::to_owned),
+            summary: None,
+            episodes_total: None,
+            rating: None,
+            update_badge: None,
+            identities: None,
+        };
+
+        let entries = vec![
+            (
+                mk_src("s1"),
+                mk_work(
+                    "1",
+                    "超时空沙丘冒险",
+                    "other",
+                    Some("http://cdn.example.org/a.jpg"),
+                ),
+            ),
+            (
+                mk_src("s1"),
+                mk_work("2", "沙丘", "other", Some("http://cdn.example.org/b.jpg")),
+            ),
+            (
+                mk_src("s2"),
+                mk_work("2", "沙丘", "科幻片", Some("https://cdn.example.org/b.jpg")),
+            ),
+            (mk_src("s1"), mk_work("3", "沙丘：第二部", "科幻片", None)),
+            (
+                mk_src("s2"),
+                mk_work("4", "沙丘：第二部特别加长典藏版", "科幻片", None),
+            ),
+        ];
+        let mut merged = merge_video_works(entries, &BTreeSet::new(), &BTreeSet::new());
+        sort_video_works_by_relevance(&mut merged, "沙丘");
+        let ordered_titles: Vec<&str> = merged.iter().map(|w| w.title.as_str()).collect();
+        assert_eq!(
+            ordered_titles,
+            vec![
+                "沙丘",
+                "沙丘：第二部",
+                "沙丘：第二部特别加长典藏版",
+                "超时空沙丘冒险"
+            ]
+        );
+        // 合并时应优先保留 https:// 封面与更具体的源站分类名（而非退化为 other）
+        assert_eq!(
+            merged[0].poster.as_deref(),
+            Some("https://cdn.example.org/b.jpg")
+        );
+        assert_eq!(merged[0].kind, "科幻片");
+        assert_eq!(merged[0].sources.len(), 2);
     }
 }

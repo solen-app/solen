@@ -1,16 +1,16 @@
-//! 契约图片（`Image { url, aspect }`）的宿主受控 HTTPS 代理加载与内存/磁盘缓存。
+//! 契约图片（`Image { url, aspect }` 与影视封面）的宿主受控代理加载、持久连接池与内存/磁盘缓存。
 //!
 //! 安全不变量：
-//! - 严格仅允许 `https://`，禁止 userinfo；
+//! - 通用契约图片严格仅允许 `https://`，公网封面支持无凭据 `http://` / `https://`，均禁止 userinfo；
 //! - 绝不携带任何用户账号凭据、Cookie 或插件私有请求头；
-//! - 手动校验每一跳重定向（最多 3 跳）及 DNS 解析结果，封禁回环/私网/链路本地/CGNAT/保留地址并固定解析 IP 防 DNS Rebinding；
-//! - 限制单图最大体积（4 MiB）与超时（15 秒），仅放行安全光栅图片格式（拒绝 SVG/HTML）。
+//! - 复用持久化连接池并挂载自定义 `PublicOnlyDnsResolver`，在真正 TCP 建连期校验所有解析 IP，手动校验每一跳重定向（最多 3 跳），封禁回环/私网/链路本地/CGNAT/保留地址防 SSRF 与 DNS Rebinding；
+//! - 限制单图最大体积（4 MiB）与超时（12 秒），仅放行安全光栅图片格式（拒绝 SVG/HTML）。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hs_m3u8_core::{Proxy, Url};
@@ -21,18 +21,109 @@ use crate::places::ProxiedImage;
 
 /// 单张代理图片的最大字节数（4 MiB）。
 pub const MAX_IMAGE_BYTES: usize = 4 << 20;
+/// 代理拉取单张图片的建连超时时长。
+const IMAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 代理拉取单张图片的总超时时长。
-const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 /// 允许跟随的最大重定向跳数。
 const MAX_REDIRECTS: usize = 3;
 /// 内存缓存最大条目数。
-const MEMORY_CACHE_MAX_ENTRIES: usize = 64;
-/// 内存缓存最大总字节数（32 MiB）。
-const MEMORY_CACHE_MAX_BYTES: usize = 32 << 20;
+const MEMORY_CACHE_MAX_ENTRIES: usize = 256;
+/// 内存缓存最大总字节数（64 MiB）。
+const MEMORY_CACHE_MAX_BYTES: usize = 64 << 20;
 /// 磁盘缓存最多保留的图片条目数。
-const DISK_CACHE_MAX_ENTRIES: usize = 256;
+const DISK_CACHE_MAX_ENTRIES: usize = 1024;
+/// 代理模式下缓存复用的 HTTP 客户端上限。
+const MAX_CACHED_PROXY_CLIENTS: usize = 8;
+/// 常规无追踪桌面浏览器请求头，防止公网图片 CDN 拦截空 UA。
+const IMAGE_PROXY_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 建连期强制校验公网单播 IP 的自定义 DNS 解析器（兼顾持久连接池复用与防 DNS Rebinding）。
+struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+            if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+                if !is_public_ip(ip) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("图片代理禁止访问私网或本机地址：{host}"),
+                    )
+                    .into());
+                }
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            if is_restricted_hostname(&trimmed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("图片代理禁止访问本机或内网域名：{host}"),
+                )
+                .into());
+            }
+            let lookup_host = host.trim_matches(['[', ']']);
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((lookup_host, 0))
+                .await
+                .map_err(|err| {
+                    std::io::Error::new(err.kind(), format!("解析图片主机 {host} 失败：{err}"))
+                })?
+                .collect();
+            if resolved.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("图片主机 {host} 无可用 IP"),
+                )
+                .into());
+            }
+            for addr in &resolved {
+                if !is_public_ip(addr.ip()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("图片主机 {host} 解析到受限地址 {}，已阻止请求", addr.ip()),
+                    )
+                    .into());
+                }
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+fn build_direct_image_client() -> Result<reqwest::Client, Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(IMAGE_CONNECT_TIMEOUT)
+        .timeout(IMAGE_FETCH_TIMEOUT)
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .user_agent(IMAGE_PROXY_USER_AGENT)
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+        .build()
+        .map_err(|err| Error::InvalidInput(format!("初始化图片代理直连客户端失败：{err}")))
+}
+
+fn build_proxy_image_client(proxy_url: &str) -> Result<reqwest::Client, Error> {
+    let req_proxy = reqwest::Proxy::all(proxy_url)
+        .map_err(|err| Error::InvalidInput(format!("图片代理配置无效：{err}")))?;
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(IMAGE_CONNECT_TIMEOUT)
+        .timeout(IMAGE_FETCH_TIMEOUT)
+        .pool_max_idle_per_host(12)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .user_agent(IMAGE_PROXY_USER_AGENT)
+        .no_proxy()
+        .proxy(req_proxy)
+        .build()
+        .map_err(|err| Error::InvalidInput(format!("初始化图片代理客户端失败：{err}")))
+}
 
 #[derive(Clone)]
 struct CachedEntry {
@@ -83,10 +174,12 @@ impl MemoryCache {
     }
 }
 
-/// 宿主受控 HTTPS 图片代理（带内存 LRU 缓存与可选磁盘缓存目录）。
+/// 宿主受控图片代理（复用持久化连接池、建连期 SSRF 防护、内存 LRU 与磁盘缓存）。
 pub(crate) struct ImageProxy {
     cache_dir: Option<PathBuf>,
     memory: Mutex<MemoryCache>,
+    direct_client: Option<reqwest::Client>,
+    proxy_clients: Mutex<HashMap<String, reqwest::Client>>,
 }
 
 impl ImageProxy {
@@ -94,12 +187,37 @@ impl ImageProxy {
         Self {
             cache_dir,
             memory: Mutex::new(MemoryCache::default()),
+            direct_client: build_direct_image_client().ok(),
+            proxy_clients: Mutex::new(HashMap::new()),
         }
     }
 
-    /// 校验地址并按内存 -> 磁盘 -> 远端 HTTPS（无凭据、SSRF 防护）顺序获取图片。
+    fn client_for(&self, proxy_url: Option<&Url>) -> Result<reqwest::Client, Error> {
+        if let Some(p_url) = proxy_url {
+            let key = p_url.as_str().to_owned();
+            let mut guard = self
+                .proxy_clients
+                .lock()
+                .expect("image_proxy proxy_clients 锁不会中毒");
+            if let Some(client) = guard.get(&key) {
+                return Ok(client.clone());
+            }
+            let client = build_proxy_image_client(&key)?;
+            if guard.len() >= MAX_CACHED_PROXY_CLIENTS {
+                guard.clear();
+            }
+            guard.insert(key, client.clone());
+            return Ok(client);
+        }
+        if let Some(client) = &self.direct_client {
+            return Ok(client.clone());
+        }
+        build_direct_image_client()
+    }
+
+    /// 校验地址并按内存 -> 磁盘 -> 远端公网 HTTP/HTTPS（无凭据、SSRF 防护、持久连接池）顺序获取图片。
     pub(crate) async fn fetch(&self, raw_url: &str, proxy: &Proxy) -> Result<ProxiedImage, Error> {
-        let parsed = parse_and_validate_https_url(raw_url)?;
+        let parsed = parse_and_validate_image_url(raw_url)?;
         let cache_key = cache_key_of(parsed.as_str());
 
         // 1. 内存缓存命中
@@ -132,8 +250,8 @@ impl ImageProxy {
             });
         }
 
-        // 3. 远端无凭据 HTTPS 受控拉取
-        let (bytes, content_type) = fetch_remote_https(parsed, proxy).await?;
+        // 3. 远端无凭据受控拉取（复用连接池）
+        let (bytes, content_type) = self.fetch_remote(parsed, proxy).await?;
         if let Some(dir) = &self.cache_dir {
             write_disk_cache(dir, &cache_key, &bytes, &content_type).await;
         }
@@ -147,6 +265,101 @@ impl ImageProxy {
             content_type,
             from_cache: false,
         })
+    }
+
+    async fn fetch_remote(
+        &self,
+        mut current: Url,
+        proxy: &Proxy,
+    ) -> Result<(Vec<u8>, String), Error> {
+        for hop in 0..=MAX_REDIRECTS {
+            let proxy_url = effective_proxy_url(proxy, &current)?;
+            if proxy_url.is_some()
+                && let Some(host) = current.host_str()
+            {
+                // 代理模式下对目标主机执行本地 DNS 预检：一旦本机可解析且命中任意非公网 IP，立即拦截防 SSRF
+                let port = current.port_or_known_default().unwrap_or(443);
+                let lookup_host = host.trim_matches(['[', ']']);
+                if let Ok(addrs) = tokio::net::lookup_host((lookup_host, port)).await {
+                    for addr in addrs {
+                        if !is_public_ip(addr.ip()) {
+                            return Err(Error::InvalidInput(format!(
+                                "图片主机 {host} 解析到受限地址 {}，已阻止经代理请求",
+                                addr.ip()
+                            )));
+                        }
+                    }
+                }
+            }
+
+            let client = self.client_for(proxy_url.as_ref())?;
+            let mut response = client
+                .get(current.as_str())
+                .header(
+                    reqwest::header::ACCEPT,
+                    "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1",
+                )
+                .send()
+                .await
+                .map_err(|err| Error::InvalidInput(format!("拉取图片失败：{err}")))?;
+
+            let status = response.status();
+            if status.is_redirection() {
+                if hop == MAX_REDIRECTS {
+                    return Err(Error::InvalidInput("图片重定向次数超过上限".to_owned()));
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| Error::InvalidInput("图片重定向缺少 Location 头".to_owned()))?;
+                let next = current
+                    .join(location)
+                    .map_err(|err| Error::InvalidInput(format!("图片重定向地址无效：{err}")))?;
+                current = parse_and_validate_image_url(next.as_str())?;
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(Error::InvalidInput(format!(
+                    "拉取图片返回异常状态码：HTTP {}",
+                    status.as_u16()
+                )));
+            }
+
+            if let Some(len) = response.content_length()
+                && len > MAX_IMAGE_BYTES as u64
+            {
+                return Err(Error::InvalidInput(format!(
+                    "图片体积 {len} 字节超过上限 {MAX_IMAGE_BYTES} 字节"
+                )));
+            }
+
+            let header_ct = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+
+            let mut buf = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|err| Error::InvalidInput(format!("读取图片数据失败：{err}")))?
+            {
+                if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                    return Err(Error::InvalidInput(format!(
+                        "图片响应超过上限 {MAX_IMAGE_BYTES} 字节"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+
+            let ct = detect_safe_image_type(header_ct.as_deref(), &buf)?;
+            return Ok((buf, ct));
+        }
+
+        Err(Error::InvalidInput("图片拉取未完成".to_owned()))
     }
 
     /// 严格受限于指定插件自身 `cache/` 沙箱目录的本地光栅缩略图读取。
@@ -290,10 +503,7 @@ impl ImageProxy {
     }
 }
 
-/// 严格校验图片 URL 仅允许 `https://`、无 userinfo、有合法公网主机（拦截本机/内网域名与私网 IP 字面量）。
-pub fn parse_and_validate_https_url(raw: &str) -> Result<Url, Error> {
-    solen_plugin::validate_https_image_url(raw, "image.url").map_err(Error::InvalidInput)?;
-    let url = Url::parse(raw).map_err(|err| Error::InvalidInput(format!("图片地址无效：{err}")))?;
+fn validate_public_host_of(url: Url) -> Result<Url, Error> {
     let host = url
         .host_str()
         .ok_or_else(|| Error::InvalidInput("图片 URL 缺少主机名".to_owned()))?;
@@ -312,6 +522,20 @@ pub fn parse_and_validate_https_url(raw: &str) -> Result<Url, Error> {
         )));
     }
     Ok(url)
+}
+
+/// 严格校验图片 URL 仅允许 `https://`、无 userinfo、有合法公网主机（拦截本机/内网域名与私网 IP 字面量）。
+pub fn parse_and_validate_https_url(raw: &str) -> Result<Url, Error> {
+    solen_plugin::validate_https_image_url(raw, "image.url").map_err(Error::InvalidInput)?;
+    let url = Url::parse(raw).map_err(|err| Error::InvalidInput(format!("图片地址无效：{err}")))?;
+    validate_public_host_of(url)
+}
+
+/// 严格校验公网封面图片 URL：允许无凭据的 `http://` 与 `https://` 及合法公网主机（拦截本机/内网/私网/云元数据地址）。
+pub fn parse_and_validate_image_url(raw: &str) -> Result<Url, Error> {
+    solen_plugin::validate_public_image_url(raw, "image.url").map_err(Error::InvalidInput)?;
+    let url = Url::parse(raw).map_err(|err| Error::InvalidInput(format!("图片地址无效：{err}")))?;
+    validate_public_host_of(url)
 }
 
 fn is_restricted_hostname(lower_host: &str) -> bool {
@@ -483,31 +707,6 @@ async fn prune_disk_cache_if_needed(dir: &Path) {
     }
 }
 
-async fn resolve_public_addrs(url: &Url) -> Result<(String, Vec<SocketAddr>), Error> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| Error::InvalidInput("图片 URL 缺少主机名".to_owned()))?
-        .to_owned();
-    let port = url.port_or_known_default().unwrap_or(443);
-    let lookup_host = host.trim_matches(['[', ']']);
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((lookup_host, port))
-        .await
-        .map_err(|err| Error::InvalidInput(format!("解析图片主机 {host} 失败：{err}")))?
-        .collect();
-    if resolved.is_empty() {
-        return Err(Error::InvalidInput(format!("图片主机 {host} 无可用 IP")));
-    }
-    for addr in &resolved {
-        if !is_public_ip(addr.ip()) {
-            return Err(Error::InvalidInput(format!(
-                "图片主机 {host} 解析到受限地址 {}，已阻止请求",
-                addr.ip()
-            )));
-        }
-    }
-    Ok((host, resolved))
-}
-
 fn effective_proxy_url(proxy: &Proxy, url: &Url) -> Result<Option<Url>, Error> {
     match proxy {
         Proxy::Direct => Ok(None),
@@ -561,110 +760,6 @@ pub fn detect_safe_image_type(header_ct: Option<&str>, bytes: &[u8]) -> Result<S
     ))
 }
 
-async fn fetch_remote_https(mut current: Url, proxy: &Proxy) -> Result<(Vec<u8>, String), Error> {
-    for hop in 0..=MAX_REDIRECTS {
-        let proxy_url = effective_proxy_url(proxy, &current)?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(IMAGE_FETCH_TIMEOUT)
-            .no_proxy();
-
-        if let Some(p_url) = proxy_url {
-            // 代理模式下同样对目标主机执行本地 DNS 预检：一旦本机可解析且命中任意非公网 IP，立即拦截防 SSRF
-            if let Some(host) = current.host_str() {
-                let port = current.port_or_known_default().unwrap_or(443);
-                let lookup_host = host.trim_matches(['[', ']']);
-                if let Ok(addrs) = tokio::net::lookup_host((lookup_host, port)).await {
-                    for addr in addrs {
-                        if !is_public_ip(addr.ip()) {
-                            return Err(Error::InvalidInput(format!(
-                                "图片主机 {host} 解析到受限地址 {}，已阻止经代理请求",
-                                addr.ip()
-                            )));
-                        }
-                    }
-                }
-            }
-            let req_proxy = reqwest::Proxy::all(p_url.as_str())
-                .map_err(|err| Error::InvalidInput(format!("图片代理配置无效：{err}")))?;
-            builder = builder.proxy(req_proxy);
-        } else {
-            let (host, addrs) = resolve_public_addrs(&current).await?;
-            builder = builder.resolve_to_addrs(&host, &addrs);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|err| Error::InvalidInput(format!("创建图片代理客户端失败：{err}")))?;
-        let mut response = client
-            .get(current.as_str())
-            .header(
-                reqwest::header::ACCEPT,
-                "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1",
-            )
-            .send()
-            .await
-            .map_err(|err| Error::InvalidInput(format!("拉取图片失败：{err}")))?;
-
-        let status = response.status();
-        if status.is_redirection() {
-            if hop == MAX_REDIRECTS {
-                return Err(Error::InvalidInput("图片重定向次数超过上限".to_owned()));
-            }
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| Error::InvalidInput("图片重定向缺少 Location 头".to_owned()))?;
-            let next = current
-                .join(location)
-                .map_err(|err| Error::InvalidInput(format!("图片重定向地址无效：{err}")))?;
-            current = parse_and_validate_https_url(next.as_str())?;
-            continue;
-        }
-
-        if !status.is_success() {
-            return Err(Error::InvalidInput(format!(
-                "拉取图片返回异常状态码：HTTP {}",
-                status.as_u16()
-            )));
-        }
-
-        if let Some(len) = response.content_length()
-            && len > MAX_IMAGE_BYTES as u64
-        {
-            return Err(Error::InvalidInput(format!(
-                "图片体积 {len} 字节超过上限 {MAX_IMAGE_BYTES} 字节"
-            )));
-        }
-
-        let header_ct = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-
-        let mut buf = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| Error::InvalidInput(format!("读取图片数据失败：{err}")))?
-        {
-            if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                return Err(Error::InvalidInput(format!(
-                    "图片响应超过上限 {MAX_IMAGE_BYTES} 字节"
-                )));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-
-        let ct = detect_safe_image_type(header_ct.as_deref(), &buf)?;
-        return Ok((buf, ct));
-    }
-
-    Err(Error::InvalidInput("图片拉取未完成".to_owned()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,6 +809,16 @@ mod tests {
         assert!(parse_and_validate_https_url("https://nas.local/a.png").is_err());
         assert!(parse_and_validate_https_url("https://intranet/a.png").is_err());
         assert!(parse_and_validate_https_url("https://cdn.example.org/poster.jpg").is_ok());
+
+        // 公网封面图片放行无凭据 http:// 与 https://，仍严禁私网/回环/云元数据与 userinfo
+        assert!(parse_and_validate_image_url("http://cdn.example.org/poster.jpg").is_ok());
+        assert!(parse_and_validate_image_url("https://cdn.example.org/poster.jpg").is_ok());
+        assert!(parse_and_validate_image_url("http://user:pass@cdn.example.org/p.jpg").is_err());
+        assert!(parse_and_validate_image_url("http://127.0.0.1/p.jpg").is_err());
+        assert!(parse_and_validate_image_url("http://169.254.169.254/p.jpg").is_err());
+        assert!(parse_and_validate_image_url("http://192.168.1.1/p.jpg").is_err());
+        assert!(parse_and_validate_image_url("http://localhost/p.jpg").is_err());
+        assert!(parse_and_validate_image_url("http://nas.local/p.jpg").is_err());
 
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
         assert!(detect_safe_image_type(Some("image/svg+xml"), svg).is_err());

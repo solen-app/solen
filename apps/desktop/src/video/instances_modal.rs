@@ -534,6 +534,28 @@ impl VideoState {
                                             })
                                             .child(inst.name.clone()),
                                     )
+                                    .when(inst.is_adult, |row| {
+                                        row.child(
+                                            widgets::mono(div())
+                                                .flex_none()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(theme::alpha(
+                                                    gpui_kit::rgb(0xE87A8D).into(),
+                                                    0.38,
+                                                ))
+                                                .bg(theme::alpha(
+                                                    gpui_kit::rgb(0xE87A8D).into(),
+                                                    0.12,
+                                                ))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(gpui_kit::rgb(0xE87A8D))
+                                                .child("18+"),
+                                        )
+                                    })
                                     .child(
                                         widgets::mono(div())
                                             .text_size(px(11.5))
@@ -563,38 +585,35 @@ impl VideoState {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .when(
-                                tab == InstanceContractKind::Video && enabled && !inst.is_adult,
-                                |row| {
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "vid-inst-browse-{}",
-                                                inst.id
-                                            )))
-                                            .h(px(26.))
-                                            .px(px(9.))
-                                            .rounded(px(7.))
-                                            .border_1()
-                                            .border_color(theme::rule())
-                                            .bg(theme::wash())
-                                            .hover(|s| {
-                                                s.border_color(theme::alpha(theme::accent(), 0.45))
-                                                    .text_color(theme::ink())
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.8))
-                                            .text_color(theme::ink_2())
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.close_instances_modal(cx);
-                                                this.select_source(Some(id_browse.clone()), cx);
-                                            }))
-                                            .child(tr!("浏览此源", "瀏覽此源", "Browse")),
-                                    )
-                                },
-                            )
+                            .when(tab == InstanceContractKind::Video && enabled, |row| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "vid-inst-browse-{}",
+                                            inst.id
+                                        )))
+                                        .h(px(26.))
+                                        .px(px(9.))
+                                        .rounded(px(7.))
+                                        .border_1()
+                                        .border_color(theme::rule())
+                                        .bg(theme::wash())
+                                        .hover(|s| {
+                                            s.border_color(theme::alpha(theme::accent(), 0.45))
+                                                .text_color(theme::ink())
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.8))
+                                        .text_color(theme::ink_2())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.close_instances_modal(cx);
+                                            this.select_source(Some(id_browse.clone()), cx);
+                                        }))
+                                        .child(tr!("浏览此源", "瀏覽此源", "Browse")),
+                                )
+                            })
                             .when(circuit, |row| {
                                 row.child(
                                     div()

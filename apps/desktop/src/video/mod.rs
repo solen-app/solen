@@ -1,9 +1,14 @@
-//! 方向 A · 自适应剧场导轨影视功能区（`provides.video`）与同构片源管理（`video` / `torrent`）。
+//! 方向 A · 自适应全宽剧场影视功能区（`provides.video`）与同构片源管理（`video` / `torrent`）。
 //!
-//! 严格遵循零内置预设站点边界与 100% 片源动态驱动原则：
-//! - 一二级分类树与地区/年份/排序筛选框完全由已启用片源实例动态决定，绝不硬编码假分类或无效下拉框；
-//! - 点击主播放按钮或分集直接经故障转移解析并唤起内置无边框 `mpv` 在线秒播；
-//! - 单集缓存与多集批量下载经底部磨砂结算坞静默入队，绝不粗暴将用户踢离影视页。
+//! 产品与架构契约：
+//! - **浏览与搜索彻底分治**：海报墙默认锚定单一最优片源（记住上次选择或自动挑延迟最低健康源），
+//!   直连单源 `< 1s` 秒出画面并原汁原味展示该片源原生一二级分类或 40+ 平铺分类矩阵；
+//!   页内搜索默认跨全部已启用片源启动真流式并发检索（`CrossSourceSearchChunk`），最快片源 `< 1s`
+//!   即刻出首屏并按四级确定性相关性排序平滑增量归并；
+//! - **零阻塞缓存与健康容错**：各片源分类元数据经 SQLite 持久化缓存毫秒级读取，仅对当前选中片源
+//!   按需单源后台刷新；取消旧词或单源半开探测绝不误熔断健康源；
+//! - **18+ 显式控制**：永不静默吞掉用户自行导入的含成人标记片源，通过顶栏克制的 `18+` 开关显式掌控；
+//! - **内置秒播与静默入队**：点击任意分集经故障切流直起内置无边框 `mpv`，批量选集经沉底磨砂坞静默入队。
 
 mod detail;
 mod instances_modal;
@@ -13,23 +18,32 @@ pub use wall::VideoStageProps;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, PathPromptOptions,
-    Subscription, Task as GpuiTask, Window,
+    ScrollHandle, Subscription, Task as GpuiTask, Window, point, px,
 };
-use solen_app::plugin::{TorrentFileEntry, UiField, VideoBrowseQuery, VideoCategoryKind};
+use solen_app::plugin::{
+    TorrentFileEntry, TorrentSearchItem, UiField, VideoBrowseQuery, VideoCategoryKind, VideoWork,
+};
 use solen_app::{
-    BatchImportFormat, BatchImportPreview, FollowedWork, InstanceCatalogMeta, InstanceContractKind,
-    MergedTorrentItem, MergedVideoWork, MergedWorkDetail, NewPluginInstance, PluginInfo,
-    PluginInstance, PluginState, SourceQueryStatus, TaskId, UpdatePluginInstance, VideoCatalogTree,
-    build_catalog_tree, video_category_kind_code,
+    BatchImportFormat, BatchImportPreview, CancellationToken, CrossSourceSearchChunk, FollowedWork,
+    InstanceCatalogMeta, InstanceContractKind, MergedTorrentItem, MergedVideoWork,
+    MergedWorkDetail, NewPluginInstance, PluginInfo, PluginInstance, PluginState, SourceQueryState,
+    SourceQueryStatus, TaskId, TorrentSourceHit, UpdatePluginInstance, VideoCatalogTree,
+    WorkSourceRef, build_catalog_tree, merge_torrent_hits, merge_video_works,
+    sort_video_works_by_relevance, video_category_kind_code,
 };
 
 use crate::i18n;
 use crate::tasks::{Tasks, TasksEvent};
+
+/// 页内流式搜索防抖时长（毫秒）。
+const INPAGE_SEARCH_DEBOUNCE_MS: u64 = 300;
+/// 详情页分段选集每段包含的集数。
+pub(super) const DETAIL_EPISODE_PAGE_SIZE: usize = 50;
 
 /// `VideoState` 向主窗口 `Shell` 发出的协同事件。
 #[derive(Debug, Clone)]
@@ -107,14 +121,21 @@ pub struct VideoState {
     pub(super) video_instances: Vec<PluginInstance>,
     pub(super) torrent_instances: Vec<PluginInstance>,
     pub(super) followed_works: Vec<FollowedWork>,
-    /// 按 `(plugin_id, instance_id)` 缓存的各健康影视源目录元数据。
+    /// 是否显示已标记 `is_adult` 的片源（持久化至 SQLite `video_ui_prefs`）。
+    pub(super) show_adult: bool,
+    prefs_loaded: bool,
+    /// 按 `(plugin_id, instance_id)` 缓存的影视源目录元数据（启动即从 SQLite 毫秒级同步载入）。
     pub(super) catalog_metas: Vec<InstanceCatalogMeta>,
-    /// 100% 由 `catalog_metas` 与当前片源选择动态生成的目录树与筛选器能力。
+    /// 100% 由当前选中片源的元数据动态生成的目录树与筛选器能力。
     pub(super) catalog_tree: VideoCatalogTree,
-    /// 当前片源筛选：`None` = 全部片源聚合，`Some(inst_id)` = 指定单片源原生目录。
+    /// 当前海报墙锚定的单片源实例 ID（仅当存在无实例直连插件且无实例时为 `None`）。
     pub(super) source_filter: Option<String>,
     pub(super) source_dropdown_open: bool,
-    /// 当前选中的一级分类 ID（`"all"` / `"follow"` / 单源原生 id / `"kind:movie"` 等）。
+    pub(super) source_filter_input: Entity<InputState>,
+    pub(super) source_filter_query: String,
+    /// 平铺分类大站（`> 12` 项）的全部分类矩阵浮层展开态。
+    pub(super) flat_categories_open: bool,
+    /// 当前选中的一级分类 ID（`"all"` / `"follow"` / 当前源原生分类 id）。
     pub(super) active_primary_id: String,
     /// 当前选中的二级子分类 ID（`None` 表示该一级分类下的全部）。
     pub(super) active_sub_id: Option<String>,
@@ -123,30 +144,39 @@ pub struct VideoState {
     pub(super) active_sort: Option<String>,
     pub(super) open_filter_menu: Option<VideoFilterMenu>,
 
-    /// 顶部可直接打字不丢焦点的页内即时搜索框与流式结果状态。
+    /// 顶部页内即时流式搜索状态（默认跨全部已启用片源，支持切换为仅当前源）。
     pub(super) search_input: Entity<InputState>,
     pub(super) search_query: String,
+    pub(super) search_scope_all: bool,
     pub(super) search_loading: bool,
-    pub(super) search_loading_more: bool,
     pub(super) search_works: Vec<MergedVideoWork>,
     pub(super) search_statuses: Vec<SourceQueryStatus>,
-    pub(super) search_next_cursors: BTreeMap<String, String>,
-    pub(super) search_has_more: bool,
     pub(super) search_magnets: Vec<MergedTorrentItem>,
     pub(super) search_error: Option<String>,
     search_debounce: Option<GpuiTask<()>>,
+    search_cancel: Option<CancellationToken>,
+    pub(super) search_total_video_sources: usize,
+    pub(super) search_completed_video_sources: usize,
+    pub(super) search_fastest_ms: Option<u64>,
+    search_started_at: Option<Instant>,
+    pub(super) search_elapsed_ms: Option<u64>,
+    search_raw_video_hits: Vec<(WorkSourceRef, VideoWork)>,
+    search_raw_torrent_hits: Vec<(TorrentSourceHit, TorrentSearchItem)>,
 
-    /// 海报墙列表、多源状态与完整分页续页游标。
+    /// 视口虚拟化海报墙、分页游标与首屏满行自动补齐状态。
+    pub(super) wall_scroll: ScrollHandle,
     pub(super) wall_loading: bool,
     pub(super) wall_loading_more: bool,
+    wall_auto_filled_once: bool,
+    wall_prefetch_scheduled: bool,
+    pub(super) last_grid_cols: usize,
     pub(super) wall_works: Vec<MergedVideoWork>,
     pub(super) wall_statuses: Vec<SourceQueryStatus>,
     pub(super) wall_next_cursors: BTreeMap<String, String>,
     pub(super) wall_has_more: bool,
     pub(super) wall_error: Option<String>,
-    pub(super) circuit_dismissed: bool,
 
-    /// 作品详情页、在线秒播与批量静默下载状态。
+    /// 作品详情页、分段选集、内置 mpv 秒播与批量静默下载状态。
     pub(super) active_work: Option<MergedVideoWork>,
     pub(super) detail_loading: bool,
     pub(super) detail_data: Option<MergedWorkDetail>,
@@ -154,6 +184,8 @@ pub struct VideoState {
     pub(super) work_tab: WorkDetailTab,
     pub(super) active_source_instance_id: Option<String>,
     pub(super) active_line_id: Option<String>,
+    pub(super) detail_ep_range_idx: usize,
+    pub(super) detail_ep_ascending: bool,
     pub(super) batch_mode: bool,
     pub(super) selected_episodes: BTreeSet<String>,
     pub(super) queued_episodes: BTreeSet<String>,
@@ -180,30 +212,36 @@ pub(super) fn unix_now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// 将插件返回的作品类型（英文语义代码或片源原生分类名）规范本地化为面向用户的自然名称。
+/// 过滤采集站常见的无效默认低分（如 `0.0` / `2.0` / `3.0`），仅展示可信有效评分（`> 5.0`）。
+pub(super) fn display_rating(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: f32 = trimmed.parse().ok()?;
+    (val.is_finite() && val > 5.0 && val <= 10.0).then_some(trimmed)
+}
+
+/// 将插件返回的作品类型（英文语义代码或片源原生分类名）规范化：
+/// - 保留源站原生可读中文分类（如「科幻片」「国产剧」「日韩动漫」），绝不退化为笼统「影视」；
+/// - 仅将英文语义代码本地化；`"other"` 本地化为「其他」。
 pub(crate) fn localize_kind_code(kind: &str) -> String {
     let trimmed = kind.trim();
     if trimmed.is_empty() {
-        return tr!("影视", "影視", "Video").to_owned();
+        return tr!("其他", "其他", "Other").to_owned();
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "movie" | "film" | "电影" | "電影" => tr!("电影", "電影", "Movie").to_owned(),
-        "series" | "drama" | "tv" | "剧集" | "劇集" | "连续剧" | "連續劇" | "电视剧" | "電視劇" => {
-            tr!("剧集", "劇集", "Series").to_owned()
-        }
-        "anime" | "animation" | "动漫" | "動漫" | "动画" | "動畫" => {
-            tr!("动漫", "動漫", "Anime").to_owned()
-        }
-        "variety" | "综艺" | "綜藝" => tr!("综艺", "綜藝", "Variety").to_owned(),
-        "doc" | "documentary" | "纪录片" | "紀錄片" | "纪录" | "紀錄" => {
-            tr!("纪录片", "紀錄片", "Documentary").to_owned()
-        }
-        "other" | "video" | "vod" => tr!("影视", "影視", "Video").to_owned(),
+        "movie" | "film" => tr!("电影", "電影", "Movie").to_owned(),
+        "series" | "drama" | "tv" => tr!("剧集", "劇集", "Series").to_owned(),
+        "anime" | "animation" => tr!("动漫", "動漫", "Anime").to_owned(),
+        "variety" => tr!("综艺", "綜藝", "Variety").to_owned(),
+        "doc" | "documentary" => tr!("纪录片", "紀錄片", "Documentary").to_owned(),
+        "other" | "video" | "vod" => tr!("其他", "其他", "Other").to_owned(),
         _ => trimmed.to_owned(),
     }
 }
 
-/// 将 `VideoCategoryKind` 本地化为面向用户的一级分类标签。
+/// 将 `VideoCategoryKind` 本地化为面向用户的一级分类标签（`Other` 严格返回「其他」，绝不出现「影视 → 影视」）。
 pub(super) fn localize_category_kind(kind: VideoCategoryKind) -> &'static str {
     match video_category_kind_code(kind) {
         "movie" => tr!("电影", "電影", "Movies"),
@@ -211,7 +249,7 @@ pub(super) fn localize_category_kind(kind: VideoCategoryKind) -> &'static str {
         "anime" => tr!("动漫", "動漫", "Anime"),
         "variety" => tr!("综艺", "綜藝", "Variety"),
         "doc" => tr!("纪录片", "紀錄片", "Documentary"),
-        _ => tr!("影视", "影視", "Video"),
+        _ => tr!("其他", "其他", "Other"),
     }
 }
 
@@ -230,9 +268,19 @@ impl VideoState {
         let search_input = cx.new(|cx| {
             i18n::input(window, cx, || {
                 tr!(
-                    "搜索片名、演员或 IMDb 编号…",
-                    "搜尋片名、演員或 IMDb 編號…",
-                    "Search titles, cast, or IMDb ID…"
+                    "跨片源流式搜索片名、演员或编号…",
+                    "跨片源串流搜尋片名、演員或編號…",
+                    "Search across sources by title, cast, or ID…"
+                )
+            })
+        });
+
+        let source_filter_input = cx.new(|cx| {
+            i18n::input(window, cx, || {
+                tr!(
+                    "筛选片源名称或域名…",
+                    "篩選片源名稱或網域…",
+                    "Filter sources by name or host…"
                 )
             })
         });
@@ -273,11 +321,28 @@ impl VideoState {
                     let next = input.read(cx).value().to_string();
                     this.search_query = next.clone();
                     this.search_debounce = None;
-                    if !next.trim().is_empty() {
-                        this.run_inpage_search(false, cx);
+                    let trimmed = next.trim();
+                    if !trimmed.is_empty() {
+                        let _ = this
+                            .tasks
+                            .read(cx)
+                            .service()
+                            .record_search_history(trimmed, "video");
+                        this.run_inpage_search_stream(cx);
                     }
                 }
                 InputEvent::Focus | InputEvent::Blur => {
+                    cx.notify();
+                }
+            },
+        );
+
+        let source_filter_sub = cx.subscribe_in(
+            &source_filter_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.source_filter_query = input.read(cx).value().to_string();
                     cx.notify();
                 }
             },
@@ -288,12 +353,17 @@ impl VideoState {
             window,
             |this: &mut Self, _, event: &TasksEvent, _window, cx| match event {
                 TasksEvent::PluginsChanged | TasksEvent::VideoStateChanged => {
-                    this.reload_local_state(cx);
-                    if this.has_configured_video_sources(cx) {
-                        if !this.catalog_metas.is_empty() || !this.wall_works.is_empty() {
-                            this.refresh_catalog_metas(false, cx);
+                    let source_changed = this.reload_local_state(cx);
+                    if this.has_visible_video_sources(cx) {
+                        if source_changed {
+                            this.refresh_active_source_catalog(false, cx);
+                            this.refresh_wall(cx);
+                        } else if this.catalog_tree.primaries.is_empty()
+                            && this.source_filter.is_some()
+                        {
+                            this.refresh_active_source_catalog(false, cx);
                         }
-                    } else if !this.catalog_metas.is_empty() {
+                    } else {
                         this.catalog_metas.clear();
                         this.rebuild_catalog_tree();
                     }
@@ -307,10 +377,15 @@ impl VideoState {
             video_instances: Vec::new(),
             torrent_instances: Vec::new(),
             followed_works: Vec::new(),
+            show_adult: false,
+            prefs_loaded: false,
             catalog_metas: Vec::new(),
             catalog_tree: VideoCatalogTree::default(),
             source_filter: None,
             source_dropdown_open: false,
+            source_filter_input,
+            source_filter_query: String::new(),
+            flat_categories_open: false,
             active_primary_id: "all".to_owned(),
             active_sub_id: None,
             active_region: None,
@@ -319,23 +394,32 @@ impl VideoState {
             open_filter_menu: None,
             search_input,
             search_query: String::new(),
+            search_scope_all: true,
             search_loading: false,
-            search_loading_more: false,
             search_works: Vec::new(),
             search_statuses: Vec::new(),
-            search_next_cursors: BTreeMap::new(),
-            search_has_more: false,
             search_magnets: Vec::new(),
             search_error: None,
             search_debounce: None,
+            search_cancel: None,
+            search_total_video_sources: 0,
+            search_completed_video_sources: 0,
+            search_fastest_ms: None,
+            search_started_at: None,
+            search_elapsed_ms: None,
+            search_raw_video_hits: Vec::new(),
+            search_raw_torrent_hits: Vec::new(),
+            wall_scroll: ScrollHandle::new(),
             wall_loading: false,
             wall_loading_more: false,
+            wall_auto_filled_once: false,
+            wall_prefetch_scheduled: false,
+            last_grid_cols: 6,
             wall_works: Vec::new(),
             wall_statuses: Vec::new(),
             wall_next_cursors: BTreeMap::new(),
             wall_has_more: false,
             wall_error: None,
-            circuit_dismissed: false,
             active_work: None,
             detail_loading: false,
             detail_data: None,
@@ -343,6 +427,8 @@ impl VideoState {
             work_tab: WorkDetailTab::Online,
             active_source_instance_id: None,
             active_line_id: None,
+            detail_ep_range_idx: 0,
+            detail_ep_ascending: true,
             batch_mode: false,
             selected_episodes: BTreeSet::new(),
             queued_episodes: BTreeSet::new(),
@@ -373,15 +459,38 @@ impl VideoState {
             magnet_req_seq: 0,
             play_req_seq: 0,
             batch_req_seq: 0,
-            _subscriptions: vec![search_sub, tasks_sub],
+            _subscriptions: vec![search_sub, source_filter_sub, tasks_sub],
         };
-        state.reload_local_state(cx);
+        let _ = state.reload_local_state(cx);
         state
     }
 
-    /// 刷新本地存储中的片源列表与追更列表。
-    pub fn reload_local_state(&mut self, cx: &mut Context<Self>) {
-        let service = self.tasks.read(cx).service();
+    /// 返回当前 `show_adult` 开关下所有已启用且可见的影视片源实例。
+    pub(super) fn visible_video_instances(&self) -> Vec<&PluginInstance> {
+        self.video_instances
+            .iter()
+            .filter(|i| i.enabled && (self.show_adult || !i.is_adult))
+            .collect()
+    }
+
+    /// 本机是否配置过任何标记为 `is_adult` 的影视片源（决定顶栏是否展示克制的 `18+` 显隐开关）。
+    pub(super) fn has_any_adult_video_sources(&self) -> bool {
+        self.video_instances.iter().any(|i| i.is_adult)
+    }
+
+    /// 刷新本地存储中的片源列表、偏好设置、持久化分类缓存与追更列表。
+    /// 返回 `true` 表示当前浏览锚定片源发生了切换。
+    pub fn reload_local_state(&mut self, cx: &mut Context<Self>) -> bool {
+        let service = self.tasks.read(cx).service().clone();
+        if !self.prefs_loaded {
+            if let Ok(prefs) = service.get_video_ui_prefs() {
+                self.show_adult = prefs.show_adult;
+                if self.source_filter.is_none() {
+                    self.source_filter = prefs.selected_instance_id;
+                }
+            }
+            self.prefs_loaded = true;
+        }
         if let Ok(list) = service.list_plugin_instances(Some(InstanceContractKind::Video)) {
             self.video_instances = list;
         }
@@ -391,16 +500,19 @@ impl VideoState {
         if let Ok(list) = service.list_followed_works() {
             self.followed_works = list;
         }
-        // 若当前选中的单片源已被删除或停用，自动回退全部片源
-        if let Some(active_src) = self.source_filter.as_deref()
-            && !self
-                .video_instances
-                .iter()
-                .any(|i| i.id == active_src && i.enabled && !i.is_adult)
+        if let Ok(cached) = service.cached_video_catalog_metas(self.show_adult)
+            && !cached.is_empty()
         {
-            self.source_filter = None;
-            self.rebuild_catalog_tree();
+            self.catalog_metas = cached;
         }
+        let source_changed = self.ensure_active_browsing_source(cx);
+        self.rebuild_catalog_tree();
+        self.sync_followed_flags();
+        cx.notify();
+        source_changed
+    }
+
+    fn sync_followed_flags(&mut self) {
         let followed_keys: BTreeSet<&str> = self
             .followed_works
             .iter()
@@ -418,7 +530,46 @@ impl VideoState {
         if let Some(d) = &mut self.detail_data {
             d.work.is_following = followed_keys.contains(d.work.merge_key.as_str());
         }
-        cx.notify();
+    }
+
+    /// 确保海报墙始终锚定在单一健康片源（记忆上次选择，否则自动挑延迟最低的健康片源；绝不默认聚合全量 30 源）。
+    fn ensure_active_browsing_source(&mut self, cx: &Context<Self>) -> bool {
+        let prev = self.source_filter.clone();
+        let visible = self.visible_video_instances();
+        if let Some(cur_id) = self.source_filter.as_deref()
+            && visible.iter().any(|i| i.id == cur_id)
+        {
+            return false;
+        }
+        let now_ms = unix_now_ms();
+        let best_id = visible
+            .iter()
+            .min_by_key(|inst| {
+                let circuit = inst.is_circuit_open(now_ms);
+                let lat = inst
+                    .last_latency_ms
+                    .filter(|&m| m > 0)
+                    .unwrap_or(i64::MAX / 2);
+                (circuit, inst.is_adult, lat, inst.name.as_str())
+            })
+            .map(|inst| inst.id.clone());
+
+        self.source_filter = best_id;
+        let changed = self.source_filter != prev;
+        if changed {
+            self.active_primary_id = "all".to_owned();
+            self.active_sub_id = None;
+            self.persist_ui_prefs(cx);
+        }
+        changed
+    }
+
+    fn persist_ui_prefs(&self, cx: &Context<Self>) {
+        let _ = self
+            .tasks
+            .read(cx)
+            .service()
+            .set_video_ui_prefs(self.source_filter.clone(), self.show_adult);
     }
 
     /// 是否有追更新集提醒（供顶冠导航 `影视` 标签显示微点）。
@@ -437,6 +588,15 @@ impl VideoState {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window)
+        {
+            return true;
+        }
+        if self.source_dropdown_open
+            && self
+                .source_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -472,7 +632,8 @@ impl VideoState {
             self.close_instances_modal(cx);
             return true;
         }
-        if self.source_dropdown_open || self.open_filter_menu.is_some() {
+        if self.source_dropdown_open || self.flat_categories_open || self.open_filter_menu.is_some()
+        {
             self.close_popups(cx);
             return true;
         }
@@ -494,20 +655,20 @@ impl VideoState {
     }
 
     pub(super) fn close_popups(&mut self, cx: &mut Context<Self>) {
-        if self.source_dropdown_open || self.open_filter_menu.is_some() {
+        if self.source_dropdown_open || self.flat_categories_open || self.open_filter_menu.is_some()
+        {
             self.source_dropdown_open = false;
+            self.flat_categories_open = false;
             self.open_filter_menu = None;
             cx.notify();
         }
     }
 
-    /// 进入影视功能区时按需拉取实例级分类树与海报墙首页。
+    /// 进入影视功能区时：毫秒级同步载入 SQLite 分类缓存并仅对当前单片源刷新目录与首屏海报墙。
     pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
-        self.reload_local_state(cx);
-        if self.has_configured_video_sources(cx) {
-            if self.catalog_metas.is_empty() {
-                self.refresh_catalog_metas(false, cx);
-            }
+        let _ = self.reload_local_state(cx);
+        if self.has_visible_video_sources(cx) {
+            self.refresh_active_source_catalog(false, cx);
             if self.wall_works.is_empty() && !self.wall_loading {
                 self.refresh_wall(cx);
             }
@@ -550,7 +711,7 @@ impl VideoState {
             })
     }
 
-    /// 判断本机是否已配置至少一个可用的影视片源。
+    /// 判断本机是否已配置至少一个已启用的影视片源（含当前隐藏中的 `is_adult` 源）。
     pub(super) fn has_configured_video_sources(&self, cx: &gpui_kit::App) -> bool {
         let plugins = self.contract_plugins(InstanceContractKind::Video, cx);
         if plugins.is_empty() {
@@ -565,9 +726,25 @@ impl VideoState {
         if has_stateless_direct {
             return true;
         }
-        self.video_instances
-            .iter()
-            .any(|inst| inst.enabled && !inst.is_adult)
+        self.video_instances.iter().any(|inst| inst.enabled)
+    }
+
+    /// 判断在当前 `show_adult` 状态下是否有可浏览的影视片源。
+    pub(super) fn has_visible_video_sources(&self, cx: &gpui_kit::App) -> bool {
+        let plugins = self.contract_plugins(InstanceContractKind::Video, cx);
+        if plugins.is_empty() {
+            return false;
+        }
+        let has_stateless_direct = plugins.iter().any(|p| {
+            p.provides
+                .as_ref()
+                .and_then(|pr| pr.video.as_ref())
+                .is_some_and(|v| v.instances.is_none())
+        });
+        if has_stateless_direct {
+            return true;
+        }
+        !self.visible_video_instances().is_empty()
     }
 
     /// 判断本机是否已配置至少一个可用的磁力源。
@@ -587,7 +764,7 @@ impl VideoState {
         }
         self.torrent_instances
             .iter()
-            .any(|inst| inst.enabled && !inst.is_adult)
+            .any(|inst| inst.enabled && (self.show_adult || !inst.is_adult))
     }
 
     /// 返回当前所选插件的 `InstancesSpec`（用于单条添加动态字段渲染）。
@@ -626,7 +803,6 @@ impl VideoState {
             .unwrap_or_default();
 
         if fields.is_empty() {
-            // 兜底字段（当插件未提供字段清单时）
             let url_in = cx.new(|cx| {
                 i18n::input(window, cx, || {
                     tr!(
@@ -691,7 +867,7 @@ impl VideoState {
         open_batch: bool,
         cx: &mut Context<Self>,
     ) {
-        self.reload_local_state(cx);
+        let _ = self.reload_local_state(cx);
         self.close_popups(cx);
         self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
         self.modal.open = true;
@@ -748,13 +924,90 @@ impl VideoState {
     }
 
     // -----------------------------------------------------------------------
-    // 100% 片源动态目录树与精准扇出
+    // 18+ 内容显隐切换、单片源目录按需刷新与目录树构建
     // -----------------------------------------------------------------------
 
-    pub(super) fn refresh_catalog_metas(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+    /// 切换顶栏 `18+` 片源显隐开关并立即持久化、更新片源列表与当前检索/浏览内容。
+    pub(super) fn toggle_show_adult(&mut self, cx: &mut Context<Self>) {
+        self.set_show_adult(!self.show_adult, cx);
+    }
+
+    pub(super) fn set_show_adult(&mut self, next: bool, cx: &mut Context<Self>) {
+        if self.show_adult == next {
+            return;
+        }
+        self.show_adult = next;
+        self.close_popups(cx);
+        self.persist_ui_prefs(cx);
+
+        let service = self.tasks.read(cx).service().clone();
+        if let Ok(cached) = service.cached_video_catalog_metas(self.show_adult) {
+            self.catalog_metas = cached;
+        }
+        let source_changed = self.ensure_active_browsing_source(cx);
+        self.rebuild_catalog_tree();
+
+        // 若关闭 18+ 且当前停留在纯成人作品详情页，立即安全退回海报墙
+        if !self.show_adult
+            && let Some(work) = &self.active_work
+        {
+            let adult_ids: BTreeSet<&str> = self
+                .video_instances
+                .iter()
+                .filter(|i| i.is_adult)
+                .map(|i| i.id.as_str())
+                .collect();
+            if !work.sources.is_empty()
+                && work
+                    .sources
+                    .iter()
+                    .all(|s| adult_ids.contains(s.instance_id.as_str()))
+            {
+                self.clear_active_work_state();
+            }
+        }
+
+        if !self.search_query.trim().is_empty() {
+            self.run_inpage_search_stream(cx);
+        } else if !self.has_visible_video_sources(cx) {
+            self.wall_works.clear();
+            self.wall_has_more = false;
+        } else if source_changed || self.wall_works.is_empty() {
+            self.refresh_active_source_catalog(false, cx);
+            self.refresh_wall(cx);
+        }
+        cx.notify();
+    }
+
+    /// 仅对当前选中的单个片源按需拉取并持久化原生分类（SQLite 缓存未过期时不发网络请求；绝不广播 30 源）。
+    pub(super) fn refresh_active_source_catalog(
+        &mut self,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.catalog_req_seq = self.catalog_req_seq.wrapping_add(1);
         let seq = self.catalog_req_seq;
         let service = self.tasks.read(cx).service().clone();
+        if let Some(inst_id) = self.source_filter.clone() {
+            let handle = service.refresh_video_catalog_meta_for_instance(inst_id, force_refresh);
+            cx.spawn(async move |this, cx| {
+                let res = handle.await;
+                let _ = this.update(cx, move |this, cx| {
+                    if this.catalog_req_seq != seq {
+                        return;
+                    }
+                    if let Ok(Ok(Some(meta))) = res {
+                        this.upsert_catalog_meta(meta);
+                        this.rebuild_catalog_tree();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // 无实例直连插件兜底路径
         let handle = service.video_catalog_metas(force_refresh);
         cx.spawn(async move |this, cx| {
             let res = handle.await;
@@ -772,9 +1025,20 @@ impl VideoState {
         .detach();
     }
 
+    fn upsert_catalog_meta(&mut self, meta: InstanceCatalogMeta) {
+        if let Some(slot) = self
+            .catalog_metas
+            .iter_mut()
+            .find(|m| m.plugin_id == meta.plugin_id && m.instance_id == meta.instance_id)
+        {
+            *slot = meta;
+        } else {
+            self.catalog_metas.push(meta);
+        }
+    }
+
     fn rebuild_catalog_tree(&mut self) {
         self.catalog_tree = build_catalog_tree(&self.catalog_metas, self.source_filter.as_deref());
-        // 校验当前选中的一级与二级分类在新目录树中仍有效
         if self.active_primary_id != "all"
             && self.active_primary_id != "follow"
             && !self
@@ -797,7 +1061,6 @@ impl VideoState {
                 self.active_sub_id = None;
             }
         }
-        // 校验已选地区/年份/排序在新目录树的 filters 中是否受支持；不支持则自动清零
         match &self.catalog_tree.filters {
             None => {
                 self.active_region = None;
@@ -834,45 +1097,97 @@ impl VideoState {
         self.detail_data = None;
         self.detail_error = None;
         self.resolving_episode_key = None;
+        self.detail_ep_range_idx = 0;
+        self.detail_ep_ascending = true;
         self.batch_mode = false;
         self.selected_episodes.clear();
         self.queued_episodes.clear();
         self.magnet_state = WorkMagnetState::default();
     }
 
-    /// 切换片源（`None` = 全部片源聚合，`Some(inst_id)` = 指定单片源原生目录）。
+    /// 切换浏览主片源（单片源直连，自动记住选择，并按需单源拉取原生目录 + 立即清空旧海报展示骨架）。
     pub fn select_source(&mut self, instance_id: Option<String>, cx: &mut Context<Self>) {
-        self.source_dropdown_open = false;
-        self.open_filter_menu = None;
+        self.close_popups(cx);
+        if let Some(ref target_id) = instance_id
+            && self
+                .video_instances
+                .iter()
+                .any(|i| i.id == *target_id && i.is_adult)
+            && !self.show_adult
+        {
+            self.show_adult = true;
+            if let Ok(cached) = self
+                .tasks
+                .read(cx)
+                .service()
+                .cached_video_catalog_metas(true)
+            {
+                self.catalog_metas = cached;
+            }
+        }
         self.source_filter = instance_id;
         self.active_primary_id = "all".to_owned();
         self.active_sub_id = None;
+        self.active_region = None;
+        self.active_year = None;
+        self.active_sort = None;
         self.clear_active_work_state();
+        self.persist_ui_prefs(cx);
         self.rebuild_catalog_tree();
-        if !self.search_query.trim().is_empty() {
-            self.run_inpage_search(false, cx);
+        self.refresh_active_source_catalog(false, cx);
+        if !self.search_query.trim().is_empty() && !self.search_scope_all {
+            self.run_inpage_search_stream(cx);
         } else {
             self.refresh_wall(cx);
         }
         cx.notify();
     }
 
-    pub(super) fn select_primary_category(&mut self, primary_id: String, cx: &mut Context<Self>) {
+    pub(super) fn toggle_source_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_filter_menu = None;
-        self.source_dropdown_open = false;
+        self.flat_categories_open = false;
+        self.source_dropdown_open = !self.source_dropdown_open;
+        if self.source_dropdown_open {
+            self.source_filter_query.clear();
+            self.source_filter_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+                inp.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_primary_category(&mut self, primary_id: String, cx: &mut Context<Self>) {
+        self.close_popups(cx);
         self.active_primary_id = primary_id;
         self.active_sub_id = None;
         self.clear_active_work_state();
-        if self.active_primary_id != "follow" && self.has_configured_video_sources(cx) {
+        if self.active_primary_id != "follow" && self.has_visible_video_sources(cx) {
             self.refresh_wall(cx);
         }
         cx.notify();
     }
 
+    pub(super) fn toggle_follow_view(&mut self, cx: &mut Context<Self>) {
+        self.close_popups(cx);
+        self.clear_active_work_state();
+        if self.active_primary_id == "follow" {
+            self.active_primary_id = "all".to_owned();
+            if self.has_visible_video_sources(cx) {
+                self.refresh_wall(cx);
+            }
+        } else {
+            self.active_primary_id = "follow".to_owned();
+            self.active_sub_id = None;
+            self.wall_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
     pub(super) fn select_sub_category(&mut self, sub_id: Option<String>, cx: &mut Context<Self>) {
-        self.open_filter_menu = None;
+        self.close_popups(cx);
         self.active_sub_id = sub_id;
-        if self.active_primary_id != "follow" && self.has_configured_video_sources(cx) {
+        if self.active_primary_id != "follow" && self.has_visible_video_sources(cx) {
             self.refresh_wall(cx);
         }
         cx.notify();
@@ -902,7 +1217,7 @@ impl VideoState {
         self.active_region = None;
         self.active_year = None;
         self.active_sort = None;
-        self.open_filter_menu = None;
+        self.close_popups(cx);
         if !self.search_query.trim().is_empty() {
             self.clear_inpage_search(window, cx);
         } else {
@@ -937,8 +1252,11 @@ impl VideoState {
         (fallback_cat, BTreeMap::new())
     }
 
-    /// 拉取海报墙第一页（重置分页游标）。
+    /// 拉取当前单片源海报墙第一页（清空旧海报以立即展示暗场骨架网格，并重置滚动位置与满行补齐标记）。
     pub fn refresh_wall(&mut self, cx: &mut Context<Self>) {
+        self.wall_scroll.set_offset(point(px(0.), px(0.)));
+        self.wall_auto_filled_once = false;
+        self.wall_prefetch_scheduled = false;
         self.fetch_wall_page(false, cx);
     }
 
@@ -950,6 +1268,25 @@ impl VideoState {
         self.fetch_wall_page(true, cx);
     }
 
+    /// 供虚拟滚动画布在接近底部 2 行时调度无缝预取（每帧防抖）。
+    pub(super) fn schedule_wall_prefetch(&mut self, cx: &mut Context<Self>) {
+        if self.wall_prefetch_scheduled
+            || !self.wall_has_more
+            || self.wall_loading
+            || self.wall_loading_more
+        {
+            return;
+        }
+        self.wall_prefetch_scheduled = true;
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.wall_prefetch_scheduled = false;
+                this.load_more_wall(cx);
+            });
+        });
+    }
+
     fn fetch_wall_page(&mut self, append: bool, cx: &mut Context<Self>) {
         self.wall_req_seq = self.wall_req_seq.wrapping_add(1);
         let seq = self.wall_req_seq;
@@ -958,8 +1295,8 @@ impl VideoState {
         } else {
             self.wall_loading = true;
             self.wall_loading_more = false;
+            self.wall_works.clear();
             self.wall_error = None;
-            self.circuit_dismissed = false;
             self.wall_next_cursors.clear();
             self.wall_has_more = false;
         }
@@ -979,7 +1316,14 @@ impl VideoState {
         };
         let service = self.tasks.read(cx).service().clone();
         let only_inst = self.source_filter.clone();
-        let handle = service.video_browse_fanout(query, per_source_cats, cursors, only_inst);
+        let include_adult = self.show_adult;
+        let handle = service.video_browse_fanout_with_options(
+            query,
+            per_source_cats,
+            cursors,
+            only_inst,
+            include_adult,
+        );
         cx.spawn(async move |this, cx| {
             let res = handle.await;
             let _ = this.update(cx, move |this, cx| {
@@ -993,7 +1337,7 @@ impl VideoState {
                         let any_ok = result
                             .statuses
                             .iter()
-                            .any(|s| matches!(s.state, solen_app::SourceQueryState::Ok { .. }));
+                            .any(|s| matches!(s.state, SourceQueryState::Ok { .. }));
                         if append {
                             if !any_ok && result.works.is_empty() {
                                 cx.emit(VideoEvent::Tell(
@@ -1013,7 +1357,21 @@ impl VideoState {
                         this.wall_statuses = result.statuses;
                         this.wall_next_cursors = result.next_cursors;
                         this.wall_has_more = result.has_more;
-                        this.reload_local_state(cx);
+                        let _ = this.reload_local_state(cx);
+
+                        // 首屏满行自动补齐：若第 1 页条数在当前列数下出现右下角残行黑洞（如 20 条 @ 6 列）
+                        // 且存在下一页游标，静默连拉第 2 页一次补齐满行。
+                        let cols = this.last_grid_cols.max(1);
+                        let needs_autofill = !append
+                            && !this.wall_auto_filled_once
+                            && this.wall_has_more
+                            && !this.wall_works.is_empty()
+                            && (!this.wall_works.len().is_multiple_of(cols)
+                                || this.wall_works.len() < cols * 3);
+                        if needs_autofill {
+                            this.wall_auto_filled_once = true;
+                            this.fetch_wall_page(true, cx);
+                        }
                     }
                     Ok(Err(err)) => {
                         if !append {
@@ -1038,169 +1396,192 @@ impl VideoState {
     }
 
     // -----------------------------------------------------------------------
-    // 影视页内即时流式搜索（350ms 防抖、不丢输入焦点、支持分页与磁力关联）
+    // 影视页内真流式跨源搜索（300ms 防抖、取消旧词立停、随到随显、四级相关性排序）
     // -----------------------------------------------------------------------
+
+    pub(super) fn toggle_search_scope(&mut self, cx: &mut Context<Self>) {
+        self.search_scope_all = !self.search_scope_all;
+        if !self.search_query.trim().is_empty() {
+            self.run_inpage_search_stream(cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_active_search_stream(&mut self) {
+        self.search_debounce = None;
+        if let Some(tok) = self.search_cancel.take() {
+            tok.cancel();
+        }
+        self.search_req_seq = self.search_req_seq.wrapping_add(1);
+    }
 
     fn on_inpage_search_changed(&mut self, next_text: String, cx: &mut Context<Self>) {
         self.search_query = next_text;
         let trimmed = self.search_query.trim().to_owned();
         if trimmed.is_empty() {
-            self.search_debounce = None;
-            self.search_req_seq = self.search_req_seq.wrapping_add(1);
-            self.search_loading = false;
-            self.search_loading_more = false;
-            self.search_works.clear();
-            self.search_statuses.clear();
-            self.search_next_cursors.clear();
-            self.search_has_more = false;
-            self.search_magnets.clear();
-            self.search_error = None;
+            self.cancel_active_search_stream();
+            self.clear_search_results_state();
             cx.notify();
             return;
         }
-        // 在详情页直接输入搜索时平滑退回搜索结果态并作废在途详情请求
         if self.active_work.is_some() {
             self.clear_active_work_state();
         }
         self.search_debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(350))
+                .timer(Duration::from_millis(INPAGE_SEARCH_DEBOUNCE_MS))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.search_query.trim().is_empty() {
-                    this.run_inpage_search(false, cx);
+                    this.run_inpage_search_stream(cx);
                 }
             });
         }));
         cx.notify();
     }
 
-    pub(super) fn clear_inpage_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_debounce = None;
-        self.search_req_seq = self.search_req_seq.wrapping_add(1);
-        self.search_query.clear();
+    fn clear_search_results_state(&mut self) {
         self.search_loading = false;
-        self.search_loading_more = false;
         self.search_works.clear();
         self.search_statuses.clear();
-        self.search_next_cursors.clear();
-        self.search_has_more = false;
         self.search_magnets.clear();
         self.search_error = None;
+        self.search_total_video_sources = 0;
+        self.search_completed_video_sources = 0;
+        self.search_fastest_ms = None;
+        self.search_started_at = None;
+        self.search_elapsed_ms = None;
+        self.search_raw_video_hits.clear();
+        self.search_raw_torrent_hits.clear();
+    }
+
+    pub(super) fn clear_inpage_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_active_search_stream();
+        self.search_query.clear();
+        self.clear_search_results_state();
         self.search_input
             .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+        self.wall_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
 
-    pub(super) fn run_inpage_search(&mut self, append: bool, cx: &mut Context<Self>) {
+    /// 启动真流式跨源并发检索：最快片源 `< 1s` 首屏直出，其余源随到随按相关性归并更新。
+    pub(super) fn run_inpage_search_stream(&mut self, cx: &mut Context<Self>) {
         let q = self.search_query.trim().to_owned();
         if q.is_empty() {
             return;
         }
-        if append && (self.search_loading || self.search_loading_more || !self.search_has_more) {
+        self.cancel_active_search_stream();
+        self.clear_search_results_state();
+        self.wall_scroll.set_offset(point(px(0.), px(0.)));
+
+        let seq = self.search_req_seq;
+        let has_video = self.has_visible_video_sources(cx);
+        let has_torrent = self.has_configured_torrent_sources(cx);
+        if !has_video && !has_torrent {
+            cx.notify();
             return;
         }
-        self.search_req_seq = self.search_req_seq.wrapping_add(1);
-        let seq = self.search_req_seq;
-        if append {
-            self.search_loading_more = true;
+
+        self.search_loading = true;
+        self.search_started_at = Some(Instant::now());
+
+        let only_inst = if self.search_scope_all {
+            None
         } else {
-            self.search_loading = true;
-            self.search_loading_more = false;
-            self.search_error = None;
-            self.search_next_cursors.clear();
-            self.search_has_more = false;
-            self.search_magnets.clear();
-        }
-        let cursors = if append {
-            self.search_next_cursors.clone()
-        } else {
-            BTreeMap::new()
+            self.source_filter.clone()
         };
-        let only_inst = self.source_filter.clone();
+        let include_adult = self.show_adult;
         let service = self.tasks.read(cx).service().clone();
-        let has_video = self.has_configured_video_sources(cx);
-        let has_torrent = !append && self.has_configured_torrent_sources(cx);
+        let (mut rx, cancel) = service.start_cross_source_search_scoped(
+            q.clone(),
+            has_video,
+            has_torrent,
+            include_adult,
+            only_inst,
+        );
+        self.search_cancel = Some(cancel);
 
-        if has_video {
-            let handle = service.video_search_page(q.clone(), cursors, only_inst);
-            cx.spawn(async move |this, cx| {
-                let res = handle.await;
-                let _ = this.update(cx, move |this, cx| {
+        cx.spawn(async move |this, cx| {
+            while let Some(chunk) = rx.recv().await {
+                let q_chunk = q.clone();
+                let keep_going = this.update(cx, move |this, cx| {
                     if this.search_req_seq != seq {
-                        return;
+                        return false;
                     }
-                    this.search_loading = false;
-                    this.search_loading_more = false;
-                    match res {
-                        Ok(Ok(page)) => {
-                            let any_ok = page
-                                .statuses
-                                .iter()
-                                .any(|s| matches!(s.state, solen_app::SourceQueryState::Ok { .. }));
-                            if append {
-                                if !any_ok && page.works.is_empty() {
-                                    cx.emit(VideoEvent::Tell(
-                                        tr!(
-                                            "加载更多搜索结果超时，请稍后重试",
-                                            "載入更多搜尋結果逾時，請稍後重試",
-                                            "Loading more search results timed out; please retry"
-                                        )
-                                        .to_owned(),
-                                    ));
-                                } else {
-                                    merge_append_works(&mut this.search_works, page.works);
-                                }
-                            } else {
-                                this.search_works = page.works;
+                    match chunk {
+                        CrossSourceSearchChunk::Started { video_sources, .. } => {
+                            this.search_total_video_sources = video_sources;
+                        }
+                        CrossSourceSearchChunk::VideoHits { status, works } => {
+                            this.search_completed_video_sources =
+                                this.search_completed_video_sources.saturating_add(1);
+                            if this.search_total_video_sources < this.search_completed_video_sources
+                            {
+                                this.search_total_video_sources =
+                                    this.search_completed_video_sources;
                             }
-                            this.search_statuses = page.statuses;
-                            this.search_next_cursors = page.next_cursors;
-                            this.search_has_more = page.has_more;
-                            this.reload_local_state(cx);
+                            if !works.is_empty() && this.search_fastest_ms.is_none() {
+                                this.search_fastest_ms = this.search_started_at.map(|t| {
+                                    u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+                                });
+                            }
+                            this.search_statuses.push(status);
+                            if !works.is_empty() {
+                                this.search_raw_video_hits.extend(works);
+                                let svc = this.tasks.read(cx).service();
+                                let followed: BTreeSet<String> = this
+                                    .followed_works
+                                    .iter()
+                                    .map(|f| f.merge_key.clone())
+                                    .collect();
+                                let splits = svc.list_video_merge_splits().unwrap_or_default();
+                                let mut merged = merge_video_works(
+                                    this.search_raw_video_hits.clone(),
+                                    &splits,
+                                    &followed,
+                                );
+                                sort_video_works_by_relevance(&mut merged, &q_chunk);
+                                this.search_works = merged;
+                            }
                         }
-                        Ok(Err(err)) => {
-                            this.search_error = Some(i18n::error(&err));
+                        CrossSourceSearchChunk::TorrentHits { status, items } => {
+                            this.search_statuses.push(status);
+                            if !items.is_empty() {
+                                this.search_raw_torrent_hits.extend(items);
+                                this.search_magnets =
+                                    merge_torrent_hits(this.search_raw_torrent_hits.clone());
+                            }
                         }
-                        Err(err) => {
-                            this.search_error = Some(err.to_string());
+                        CrossSourceSearchChunk::Done => {
+                            this.search_loading = false;
+                            this.search_elapsed_ms = this.search_started_at.map(|t| {
+                                u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+                            });
+                            this.search_cancel = None;
                         }
                     }
                     cx.notify();
+                    true
                 });
-            })
-            .detach();
-        } else if !has_torrent {
-            self.search_loading = false;
-            self.search_loading_more = false;
-        }
-
-        // 若本机已配置磁力源（包括 0 影视源但有磁力源的场景），同步检索磁力结果
-        if has_torrent {
-            let bt_handle =
-                service.torrent_search_aggregate(solen_app::plugin::TorrentSearchQuery {
-                    q,
-                    category: None,
-                    sort: Some("seeders".to_owned()),
-                    cursor: None,
-                });
-            cx.spawn(async move |this, cx| {
-                let res = bt_handle.await;
-                let _ = this.update(cx, move |this, cx| {
-                    if this.search_req_seq != seq {
-                        return;
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+            let _ = this.update(cx, move |this, cx| {
+                if this.search_req_seq == seq {
+                    this.search_loading = false;
+                    if this.search_elapsed_ms.is_none() {
+                        this.search_elapsed_ms = this
+                            .search_started_at
+                            .map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
                     }
-                    if !has_video {
-                        this.search_loading = false;
-                    }
-                    if let Ok(Ok(agg)) = res {
-                        this.search_magnets = agg.torrents;
-                    }
+                    this.search_cancel = None;
                     cx.notify();
-                });
-            })
-            .detach();
-        }
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1240,6 +1621,7 @@ impl VideoState {
                                 Some(first_ok.source.instance_id.clone());
                             this.active_line_id = first_ok.lines.first().map(|l| l.id.clone());
                         }
+                        this.detail_ep_range_idx = 0;
                         this.active_work = Some(detail.work.clone());
                         this.detail_data = Some(detail);
                     }
@@ -1364,7 +1746,7 @@ impl VideoState {
         let service = self.tasks.read(cx).service();
         match service.toggle_follow_work(&work, known_eps, false) {
             Ok(on) => {
-                self.reload_local_state(cx);
+                let _ = self.reload_local_state(cx);
                 let msg = if on {
                     tr!(
                         "已加入追更：后续发现新集将自动提醒",
@@ -1400,7 +1782,11 @@ impl VideoState {
                     .to_owned(),
                 ));
                 self.back_to_wall(cx);
-                self.refresh_wall(cx);
+                if !self.search_query.trim().is_empty() {
+                    self.run_inpage_search_stream(cx);
+                } else {
+                    self.refresh_wall(cx);
+                }
             }
             Err(err) => cx.emit(VideoEvent::Tell(i18n::error(&err))),
         }
@@ -1412,7 +1798,7 @@ impl VideoState {
         cx.spawn(async move |this, cx| {
             let res = handle.await;
             let _ = this.update(cx, move |this, cx| {
-                this.reload_local_state(cx);
+                let _ = this.reload_local_state(cx);
                 match res {
                     Ok(Ok(updates)) => {
                         let total_new: usize = updates.iter().map(|u| u.new_episodes.len()).sum();
@@ -1466,7 +1852,6 @@ impl VideoState {
                 if this.resolving_episode_key.as_deref() == Some(stream_key.as_str()) {
                     this.resolving_episode_key = None;
                 }
-                // 若用户已连点其他分集、切换作品或退回海报墙，丢弃过期解析回调，严禁抢播
                 if this.play_req_seq != seq {
                     cx.notify();
                     return;
@@ -1821,9 +2206,11 @@ impl VideoState {
                 self.modal
                     .batch_input
                     .update(cx, |st, cx| st.set_value(String::new(), window, cx));
-                self.reload_local_state(cx);
-                if self.modal.tab == InstanceContractKind::Video {
-                    self.refresh_catalog_metas(true, cx);
+                let _ = self.reload_local_state(cx);
+                if self.modal.tab == InstanceContractKind::Video
+                    && self.has_visible_video_sources(cx)
+                {
+                    self.refresh_active_source_catalog(false, cx);
                     self.refresh_wall(cx);
                 }
                 cx.emit(VideoEvent::Tell(tr_format!(
@@ -1901,9 +2288,11 @@ impl VideoState {
                 }
                 self.modal.single_open = false;
                 self.modal.single_error = None;
-                self.reload_local_state(cx);
-                if self.modal.tab == InstanceContractKind::Video {
-                    self.refresh_catalog_metas(true, cx);
+                let _ = self.reload_local_state(cx);
+                if self.modal.tab == InstanceContractKind::Video
+                    && self.has_visible_video_sources(cx)
+                {
+                    self.refresh_active_source_catalog(false, cx);
                     self.refresh_wall(cx);
                 }
             }
@@ -1930,10 +2319,12 @@ impl VideoState {
         }) {
             cx.emit(VideoEvent::Tell(i18n::error(&err)));
         } else {
-            self.reload_local_state(cx);
-            self.refresh_catalog_metas(true, cx);
-            if self.has_configured_video_sources(cx) {
+            let source_changed = self.reload_local_state(cx);
+            if self.has_visible_video_sources(cx) && source_changed {
+                self.refresh_active_source_catalog(false, cx);
                 self.refresh_wall(cx);
+            } else if !self.has_visible_video_sources(cx) {
+                self.wall_works.clear();
             }
         }
     }
@@ -1943,8 +2334,10 @@ impl VideoState {
         if let Err(err) = service.reset_plugin_instance_circuit(&id) {
             cx.emit(VideoEvent::Tell(i18n::error(&err)));
         } else {
-            self.reload_local_state(cx);
-            self.refresh_catalog_metas(true, cx);
+            let _ = self.reload_local_state(cx);
+            if self.source_filter.as_deref() == Some(id.as_str()) {
+                self.refresh_active_source_catalog(true, cx);
+            }
             cx.emit(VideoEvent::Tell(
                 tr!(
                     "已恢复该片源连接状态",
@@ -1961,10 +2354,12 @@ impl VideoState {
         if let Err(err) = service.delete_plugin_instance(&id) {
             cx.emit(VideoEvent::Tell(i18n::error(&err)));
         } else {
-            self.reload_local_state(cx);
-            self.refresh_catalog_metas(true, cx);
-            if self.has_configured_video_sources(cx) {
-                self.refresh_wall(cx);
+            let source_changed = self.reload_local_state(cx);
+            if self.has_visible_video_sources(cx) {
+                if source_changed {
+                    self.refresh_active_source_catalog(false, cx);
+                    self.refresh_wall(cx);
+                }
             } else {
                 self.wall_works.clear();
             }
@@ -1980,12 +2375,12 @@ impl VideoState {
             let res = handle.await;
             let _ = this.update(cx, move |this, cx| {
                 this.modal.probing_all = false;
-                this.reload_local_state(cx);
+                let _ = this.reload_local_state(cx);
                 match res {
                     Ok(Ok(statuses)) => {
                         let ok_cnt = statuses
                             .iter()
-                            .filter(|s| matches!(s.state, solen_app::SourceQueryState::Ok { .. }))
+                            .filter(|s| matches!(s.state, SourceQueryState::Ok { .. }))
                             .count();
                         let fail_cnt = statuses.len().saturating_sub(ok_cnt);
                         this.modal.probe_feedback = Some(tr_format!(
@@ -2019,10 +2414,13 @@ pub struct ControlVideoState<'a> {
     pub category: Option<&'a str>,
     pub search: Option<&'a str>,
     pub batch_mode: Option<bool>,
+    pub show_adult: Option<bool>,
+    pub source_dropdown: Option<bool>,
+    pub scroll_y: Option<f32>,
 }
 
 impl VideoState {
-    /// 供控制协议自动化切换片源、分类、页内搜索、批量模式、弹窗或详情页状态。
+    /// 供控制协议自动化切换片源、分类、页内搜索、18+ 开关、滚屏、批量模式、弹窗或详情页状态。
     pub fn apply_control_video_state(
         &mut self,
         req: ControlVideoState<'_>,
@@ -2037,7 +2435,13 @@ impl VideoState {
             category,
             search,
             batch_mode,
+            show_adult,
+            source_dropdown,
+            scroll_y,
         } = req;
+        if let Some(sa) = show_adult {
+            self.set_show_adult(sa, cx);
+        }
         if let Some(tab) = instances_tab {
             self.modal.tab = if tab == "torrent" {
                 InstanceContractKind::Torrent
@@ -2087,7 +2491,17 @@ impl VideoState {
             if text.trim().is_empty() {
                 self.clear_inpage_search(window, cx);
             } else {
-                self.run_inpage_search(false, cx);
+                self.run_inpage_search_stream(cx);
+            }
+        }
+        if let Some(open_dd) = source_dropdown {
+            self.open_filter_menu = None;
+            self.flat_categories_open = false;
+            self.source_dropdown_open = open_dd;
+            if open_dd {
+                self.source_filter_query.clear();
+                self.source_filter_input
+                    .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
             }
         }
         if let Some(wt) = work_tab {
@@ -2101,9 +2515,9 @@ impl VideoState {
                 };
                 if self.active_work.is_none() {
                     let candidate = self
-                        .wall_works
+                        .search_works
                         .first()
-                        .or_else(|| self.search_works.first())
+                        .or_else(|| self.wall_works.first())
                         .cloned();
                     if let Some(first) = candidate {
                         self.open_work(first, target_tab, cx);
@@ -2133,6 +2547,10 @@ impl VideoState {
                 }
             }
         }
+        if let Some(y) = scroll_y {
+            let clamped = y.max(0.);
+            self.wall_scroll.set_offset(point(px(0.), px(-clamped)));
+        }
         cx.notify();
     }
 }
@@ -2147,7 +2565,13 @@ fn merge_append_works(target: &mut Vec<MergedVideoWork>, incoming: Vec<MergedVid
     for work in incoming {
         if let Some(&idx) = index_by_key.get(&work.merge_key) {
             let existing = &mut target[idx];
-            if existing.poster.is_none() && work.poster.is_some() {
+            let incoming_better_poster = match (existing.poster.as_deref(), work.poster.as_deref())
+            {
+                (None, Some(_)) => true,
+                (Some(cur), Some(inc)) => cur.starts_with("http://") && inc.starts_with("https://"),
+                _ => false,
+            };
+            if incoming_better_poster {
                 existing.poster = work.poster;
             }
             if existing.rating.is_none() && work.rating.is_some() {

@@ -717,6 +717,16 @@ impl PlacesState {
         }
     }
 
+    /// 每帧渲染前轮转双帧在屏图片保护集合，杜绝视口封面被驱逐闪烁。
+    pub fn begin_image_frame(&mut self) {
+        self.images.begin_render_frame();
+    }
+
+    /// 查询受控图片的完整三态（`Ready` / `Loading` / `Failed`）并自动登记到当前帧活跃保护集合。
+    pub fn query_or_queue_image(&mut self, url: &str) -> self::image_cache::ImageSlotState {
+        self.images.query_or_queue(url)
+    }
+
     /// 供主窗口下载舞台共享查询或入队受控 HTTPS 缩略图。
     pub fn get_or_queue_image(
         &mut self,
@@ -1865,6 +1875,7 @@ impl PlacesState {
                         return false;
                     }
                     match chunk {
+                        solen_app::CrossSourceSearchChunk::Started { .. } => {}
                         solen_app::CrossSourceSearchChunk::VideoHits { status, works } => {
                             this.cmdk.stream_statuses.push(status);
                             this.cmdk.video_raw_hits.extend(works);

@@ -32,7 +32,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 46] = [
+const MIGRATIONS: [Migration; 47] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -79,6 +79,7 @@ const MIGRATIONS: [Migration; 46] = [
     crate::postprocess_store::migrate_v44,
     crate::video_store::migrate_v45,
     migrate_v46_cloud_and_mcp,
+    crate::video_store::migrate_v47,
 ];
 
 /// 第 46 版：开放通用云离线协议（`provides.cloud`）任务列与多算法文件摘要、以及默认关闭的分权本机 MCP 设置与幂等表。
