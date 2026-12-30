@@ -17,6 +17,105 @@ use crate::ui::PAD;
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size};
 
 impl Shell {
+    /// 方向 A（已拍板）：影视与浏览顶控条最左端锚定的紧凑分段主导航（宽 `206px`、高 `34px`，与下载左栏顶冠同坐标）。
+    pub(super) fn render_compact_mode_switcher(&self, cx: &Context<Self>) -> AnyElement {
+        let running = self.tasks.read(cx).activity().running;
+        let has_follow_updates = self.video.read(cx).has_follow_updates();
+        let active_sec = self.overlay.is_none().then_some(self.section);
+
+        let items: [(WorkspaceSection, &'static str); 3] = [
+            (WorkspaceSection::Download, tr!("下载", "下載", "Downloads")),
+            (WorkspaceSection::Video, tr!("影视", "影視", "Video")),
+            (WorkspaceSection::Places, tr!("浏览", "瀏覽", "Browse")),
+        ];
+
+        let tabs: Vec<AnyElement> = items
+            .into_iter()
+            .map(|(sec, label)| {
+                let on = active_sec == Some(sec);
+                let mut tab = div()
+                    .id(SharedString::from(format!("compact-nav-{sec:?}")))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(7.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.))
+                    .text_size(px(13.))
+                    .font_weight(if on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if on { theme::ink() } else { theme::ink_2() })
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_workspace_tab(sec, window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.activate_workspace_tab(sec, window, cx);
+                        }
+                    }))
+                    .child(label);
+
+                if sec == WorkspaceSection::Download && running > 0 {
+                    tab = tab.child(
+                        widgets::mono(div())
+                            .px(px(4.5))
+                            .h(px(15.))
+                            .rounded_full()
+                            .bg(theme::alpha(theme::accent(), 0.18))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent())
+                            .child(running.to_string()),
+                    );
+                } else if sec == WorkspaceSection::Video && has_follow_updates {
+                    tab = tab.child(widgets::dot(theme::accent(), 5.));
+                }
+
+                let styled = if on {
+                    tab.bg(gpui_kit::linear_gradient(
+                        180.,
+                        gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.05), 0.),
+                        gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.16), 1.),
+                    ))
+                    .border_b_2()
+                    .border_color(theme::accent())
+                } else {
+                    tab.hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                };
+                styled.into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("compact-mode-switcher")
+            .flex_none()
+            .min_w(px(206.))
+            .h(px(34.))
+            .p(px(3.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::rule())
+            .bg(theme::sunken())
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .children(tabs)
+            .into_any_element()
+    }
+
     /// 方向 A（已拍板）：共享左栏顶冠三等分凹槽胶囊轨（`下载 · 影视 · 浏览` 常驻呈现，高 `36px`，激活项底部 `2px` 单光源亮刃）。
     pub(super) fn render_sidebar_crown(&self, cx: &Context<Self>) -> impl IntoElement {
         let running = self.tasks.read(cx).activity().running;

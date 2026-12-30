@@ -436,14 +436,14 @@ impl Render for PasteBar {
             .items_center()
             .gap(px(8.));
         let dock = if focused {
-            dock_base.border_2().border_color(if is_live {
-                theme::live()
+            dock_base.border_1().border_color(if is_live {
+                theme::alpha(theme::live(), 0.62)
             } else {
-                theme::focus_ring()
+                theme::alpha(theme::accent(), 0.56)
             })
         } else {
             dock_base.border_1().border_color(if is_live {
-                theme::alpha(theme::live(), 0.46)
+                theme::alpha(theme::live(), 0.36)
             } else {
                 theme::outline()
             })

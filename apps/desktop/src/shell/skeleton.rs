@@ -2237,7 +2237,7 @@ impl Shell {
             .player
             .read(cx)
             .snapshot()
-            .filter(|snap| snap.task_id == id)
+            .filter(|snap| snap.task_id == Some(id))
             .cloned();
         let startup_failure = self.player.read(cx).startup_failure_for(id).cloned();
         let feedback = self

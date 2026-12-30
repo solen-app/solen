@@ -20,7 +20,7 @@ use crate::contracts::{
     CloudScheme, GenericPage, InstanceCallPayload, PostprocessProgress, PostprocessRunOutput,
     PostprocessRunRequest, ResolveUrlOutput, StorageListOutput, StorageResolveOutput, StorageRoot,
     TorrentFileEntry, TorrentSearchOutput, TorrentSearchQuery, ValidateInstanceOutput,
-    VideoBrowseQuery, VideoCategory, VideoDetail, VideoResolveOutput, VideoWorkPage,
+    VideoBrowseQuery, VideoCategoriesOutput, VideoDetail, VideoResolveOutput, VideoWorkPage,
     parse_cloud_cleanup_ok, parse_cloud_files_ok, parse_cloud_link_ok, parse_cloud_offload_ok,
     parse_cloud_poll_ok, parse_generic_page_ok, parse_postprocess_run_ok, parse_resolve_url_ok,
     parse_storage_list_ok, parse_storage_resolve_ok, parse_storage_roots_ok,
@@ -1391,14 +1391,14 @@ impl Runner {
         parse_generic_page_ok(ok).map_err(PluginError::Crashed)
     }
 
-    /// 调用协议 3 `video.categories` 获取影视分类列表。
+    /// 调用协议 3 `video.categories` 获取影视分类树与可选筛选能力。
     pub async fn video_categories(
         &self,
         instance: Option<&InstanceCallPayload>,
         proxy: Option<&Url>,
         timeout: Option<Duration>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<VideoCategory>, PluginError> {
+    ) -> Result<VideoCategoriesOutput, PluginError> {
         let proxy_url = proxy.map_or_else(String::new, Url::to_string);
         let mut req = serde_json::json!({
             "op": Op::VideoCategories.as_str(),

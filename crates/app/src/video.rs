@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use hs_m3u8_core::Url;
 use serde::{Deserialize, Serialize};
 use solen_plugin::{
-    InstanceCallPayload, InstancesSpec, TorrentFileEntry, TorrentSearchItem, UiField, VideoDetail,
-    VideoIdentities, VideoLine, VideoResolveKind, VideoWork, normalize_infohash,
+    InstanceCallPayload, InstancesSpec, TorrentFileEntry, TorrentSearchItem, UiField,
+    VideoCatalogFilters, VideoCategory, VideoCategoryKind, VideoDetail, VideoIdentities, VideoLine,
+    VideoResolveKind, VideoSortOption, VideoSubCategory, VideoWork, normalize_infohash,
 };
 
 /// 跨源并发请求单实例默认超时时长（毫秒）。
@@ -307,11 +308,69 @@ pub struct MergedTorrentItem {
     pub hit_sources: Vec<TorrentSourceHit>,
 }
 
-/// `video.browse` 跨源并发聚合结果。
+/// 构造用于实例级分类映射与多源分页游标的稳定来源键。
+pub fn video_source_key(plugin_id: &str, instance_id: Option<&str>) -> String {
+    format!("{plugin_id}::{}", instance_id.unwrap_or(""))
+}
+
+/// 单个片源实例缓存的目录分类与服务端筛选能力元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceCatalogMeta {
+    pub plugin_id: String,
+    pub instance_id: Option<String>,
+    pub source_name: String,
+    pub categories: Vec<VideoCategory>,
+    pub filters: Option<VideoCatalogFilters>,
+}
+
+impl InstanceCatalogMeta {
+    pub fn source_key(&self) -> String {
+        video_source_key(&self.plugin_id, self.instance_id.as_deref())
+    }
+}
+
+/// 归并后的二级子分类节点及其按片源精确映射的真实 `category_id` 表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSubNode {
+    pub id: String,
+    pub label: String,
+    pub source_categories: BTreeMap<String, String>,
+}
+
+/// 动态驱动的一级分类节点（单源模式下为原生分类，全源模式下为各源实际存在的语义大类并集）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogPrimaryNode {
+    pub id: String,
+    pub label: String,
+    pub kind: Option<VideoCategoryKind>,
+    pub source_categories: BTreeMap<String, String>,
+    pub children: Vec<CatalogSubNode>,
+}
+
+/// 100% 由已启用片源动态生成的影视目录树与筛选能力快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoCatalogTree {
+    pub single_source_name: Option<String>,
+    pub primaries: Vec<CatalogPrimaryNode>,
+    pub filters: Option<VideoCatalogFilters>,
+}
+
+/// `video.browse` 跨源并发聚合结果（完整保留各源分页续页游标）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VideoBrowseResult {
     pub works: Vec<MergedVideoWork>,
     pub statuses: Vec<SourceQueryStatus>,
+    pub next_cursors: BTreeMap<String, String>,
+    pub has_more: bool,
+}
+
+/// 页内即时搜索的分页聚合结果（支持单源/全源并保留多源续页游标）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoSearchPageResult {
+    pub works: Vec<MergedVideoWork>,
+    pub statuses: Vec<SourceQueryStatus>,
+    pub next_cursors: BTreeMap<String, String>,
+    pub has_more: bool,
 }
 
 /// `torrent.search` 跨源并发去重聚合结果。
@@ -697,6 +756,14 @@ pub fn parse_batch_import_input(
                         (!name.is_empty()).then(|| name.to_owned()),
                         right.trim().to_owned(),
                     )
+                } else if !s.starts_with("http://")
+                    && !s.starts_with("https://")
+                    && let Some(pos) = s.find("https://").or_else(|| s.find("http://"))
+                    && s[..pos].ends_with(char::is_whitespace)
+                {
+                    let name = s[..pos].trim();
+                    let url = s[pos..].trim();
+                    ((!name.is_empty()).then(|| name.to_owned()), url.to_owned())
                 } else {
                     (None, s.to_owned())
                 };
@@ -969,6 +1036,373 @@ pub fn merge_torrent_hits(
     out
 }
 
+/// 将单个实例返回的分类（可能带 `children`、`parent_id` 或扁平列表）规范化为两级父子树。
+pub fn normalize_instance_categories(raw: &[VideoCategory]) -> Vec<VideoCategory> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let known_ids: BTreeSet<&str> = raw.iter().map(|c| c.id.as_str()).collect();
+    let has_explicit_hierarchy = raw.iter().any(|c| {
+        !c.children.is_empty()
+            || c.parent_id
+                .as_deref()
+                .is_some_and(|pid| pid != c.id && known_ids.contains(pid))
+    });
+
+    if has_explicit_hierarchy {
+        let mut child_map: BTreeMap<String, Vec<VideoSubCategory>> = BTreeMap::new();
+        let mut tops: Vec<VideoCategory> = Vec::new();
+        for cat in raw {
+            if let Some(pid) = cat.parent_id.as_deref()
+                && pid != cat.id
+                && known_ids.contains(pid)
+            {
+                child_map
+                    .entry(pid.to_owned())
+                    .or_default()
+                    .push(VideoSubCategory {
+                        id: cat.id.clone(),
+                        label: cat.label.clone(),
+                    });
+            } else {
+                tops.push(cat.clone());
+            }
+        }
+        for top in &mut tops {
+            let mut seen: BTreeSet<String> = top.children.iter().map(|c| c.id.clone()).collect();
+            if let Some(attached) = child_map.remove(&top.id) {
+                for ch in attached {
+                    if seen.insert(ch.id.clone()) {
+                        top.children.push(ch);
+                    }
+                }
+            }
+        }
+        return tops;
+    }
+
+    // 向后兼容旧版仅返回扁平列表的插件（如 vod-api 0.1.0）：
+    // 若同一 kind 下既有通用父大类名（如“电影”“连续剧”）又有子分类（如“动作片”“国产剧”），自动组织为父子两级。
+    let mut by_kind_count: BTreeMap<VideoCategoryKind, usize> = BTreeMap::new();
+    for cat in raw {
+        *by_kind_count.entry(cat.kind).or_insert(0) += 1;
+    }
+    let mut parent_id_by_kind: BTreeMap<VideoCategoryKind, String> = BTreeMap::new();
+    for cat in raw {
+        if by_kind_count.get(&cat.kind).copied().unwrap_or(0) >= 2
+            && !parent_id_by_kind.contains_key(&cat.kind)
+            && is_generic_kind_parent_label(cat.kind, &cat.label)
+        {
+            parent_id_by_kind.insert(cat.kind, cat.id.clone());
+        }
+    }
+    if parent_id_by_kind.is_empty() {
+        return raw.to_vec();
+    }
+
+    let mut tops: Vec<VideoCategory> = Vec::new();
+    let mut children_for_parent: BTreeMap<String, Vec<VideoSubCategory>> = BTreeMap::new();
+    for cat in raw {
+        if let Some(parent_id) = parent_id_by_kind.get(&cat.kind) {
+            if parent_id == &cat.id {
+                tops.push(cat.clone());
+            } else {
+                children_for_parent
+                    .entry(parent_id.clone())
+                    .or_default()
+                    .push(VideoSubCategory {
+                        id: cat.id.clone(),
+                        label: cat.label.clone(),
+                    });
+            }
+        } else {
+            tops.push(cat.clone());
+        }
+    }
+    for top in &mut tops {
+        if let Some(kids) = children_for_parent.remove(&top.id) {
+            top.children = kids;
+        }
+    }
+    tops
+}
+
+fn is_generic_kind_parent_label(kind: VideoCategoryKind, label: &str) -> bool {
+    let clean = label.trim().to_ascii_lowercase();
+    match kind {
+        VideoCategoryKind::Movie => matches!(
+            clean.as_str(),
+            "电影" | "電影" | "电影片" | "影片" | "movie" | "movies" | "film" | "films"
+        ),
+        VideoCategoryKind::Series => matches!(
+            clean.as_str(),
+            "连续剧"
+                | "連續劇"
+                | "剧集"
+                | "劇集"
+                | "电视剧"
+                | "電視劇"
+                | "series"
+                | "drama"
+                | "tv"
+                | "tv shows"
+        ),
+        VideoCategoryKind::Anime => matches!(
+            clean.as_str(),
+            "动漫" | "動漫" | "动画" | "動畫" | "番剧" | "番劇" | "anime" | "animation"
+        ),
+        VideoCategoryKind::Variety => matches!(clean.as_str(), "综艺" | "綜藝" | "variety"),
+        VideoCategoryKind::Doc => matches!(
+            clean.as_str(),
+            "纪录片" | "紀錄片" | "纪录" | "紀錄" | "doc" | "documentary" | "documentaries"
+        ),
+        VideoCategoryKind::Other => false,
+    }
+}
+
+/// 规范化子分类名以便跨源合并同义子类（如“科幻片”与“科幻”归并，保留更简洁名展示）。
+fn normalize_sub_category_key(label: &str) -> (String, String) {
+    let trimmed = label.trim();
+    let stripped = if trimmed.chars().count() >= 3 {
+        trimmed
+            .strip_suffix('片')
+            .or_else(|| trimmed.strip_suffix('剧'))
+            .or_else(|| trimmed.strip_suffix('劇'))
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let key: String = stripped
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    (key, stripped.to_owned())
+}
+
+/// 将 `VideoCategoryKind` 转为标准语义代码。
+pub fn video_category_kind_code(kind: VideoCategoryKind) -> &'static str {
+    match kind {
+        VideoCategoryKind::Movie => "movie",
+        VideoCategoryKind::Series => "series",
+        VideoCategoryKind::Anime => "anime",
+        VideoCategoryKind::Variety => "variety",
+        VideoCategoryKind::Doc => "doc",
+        VideoCategoryKind::Other => "other",
+    }
+}
+
+/// 按已启用健康片源元数据 100% 动态构建一二级分类树与筛选能力（严禁写死静态假分类/假筛选框）。
+pub fn build_catalog_tree(
+    metas: &[InstanceCatalogMeta],
+    only_instance_id: Option<&str>,
+) -> VideoCatalogTree {
+    if let Some(target_inst) = only_instance_id {
+        let Some(meta) = metas
+            .iter()
+            .find(|m| m.instance_id.as_deref() == Some(target_inst))
+        else {
+            return VideoCatalogTree::default();
+        };
+        let src_key = meta.source_key();
+        let normalized = normalize_instance_categories(&meta.categories);
+        let mut primaries = Vec::with_capacity(normalized.len() + 1);
+        primaries.push(CatalogPrimaryNode {
+            id: "all".to_owned(),
+            label: "全部".to_owned(),
+            kind: None,
+            source_categories: BTreeMap::new(),
+            children: Vec::new(),
+        });
+        for cat in normalized {
+            let mut src_map = BTreeMap::new();
+            src_map.insert(src_key.clone(), cat.id.clone());
+            let children = cat
+                .children
+                .into_iter()
+                .map(|ch| {
+                    let mut ch_map = BTreeMap::new();
+                    ch_map.insert(src_key.clone(), ch.id.clone());
+                    CatalogSubNode {
+                        id: ch.id,
+                        label: ch.label,
+                        source_categories: ch_map,
+                    }
+                })
+                .collect();
+            primaries.push(CatalogPrimaryNode {
+                id: cat.id,
+                label: cat.label,
+                kind: Some(cat.kind),
+                source_categories: src_map,
+                children,
+            });
+        }
+        let filters = meta.filters.clone().filter(|f| !f.is_empty());
+        return VideoCatalogTree {
+            single_source_name: Some(meta.source_name.clone()),
+            primaries,
+            filters,
+        };
+    }
+
+    // 全部片源聚合模式：
+    // 1. 首项固定为「全部」（无二级假专题词）；
+    // 2. 中间一级大类按各健康源实际返回的 kind 动态取并集；
+    // 3. 每个具体大类下的二级子类按规范化名称跨源归并并记录各源真实 category_id；
+    // 4. 右侧筛选器仅在至少一个健康源声明支持时才出现。
+    let mut primaries = vec![CatalogPrimaryNode {
+        id: "all".to_owned(),
+        label: "全部".to_owned(),
+        kind: None,
+        source_categories: BTreeMap::new(),
+        children: Vec::new(),
+    }];
+
+    let kind_order = [
+        VideoCategoryKind::Movie,
+        VideoCategoryKind::Series,
+        VideoCategoryKind::Anime,
+        VideoCategoryKind::Variety,
+        VideoCategoryKind::Doc,
+        VideoCategoryKind::Other,
+    ];
+
+    let normalized_by_source: Vec<(String, Vec<VideoCategory>)> = metas
+        .iter()
+        .map(|m| (m.source_key(), normalize_instance_categories(&m.categories)))
+        .collect();
+
+    for kind in kind_order {
+        let mut primary_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut sub_order: Vec<String> = Vec::new();
+        let mut sub_buckets: BTreeMap<String, (String, BTreeMap<String, String>)> = BTreeMap::new();
+
+        for (src_key, cats) in &normalized_by_source {
+            let matching: Vec<&VideoCategory> = cats.iter().filter(|c| c.kind == kind).collect();
+            if matching.is_empty() {
+                continue;
+            }
+            // 选择该源在该 kind 下的代表性一级分类 id（优先带子类的父节点或通用大类名）
+            let primary_cat = matching
+                .iter()
+                .find(|c| !c.children.is_empty())
+                .or_else(|| {
+                    matching
+                        .iter()
+                        .find(|c| is_generic_kind_parent_label(kind, &c.label))
+                })
+                .copied()
+                .unwrap_or(matching[0]);
+            primary_map.insert(src_key.clone(), primary_cat.id.clone());
+
+            // 收集二级子分类
+            for cat in matching {
+                if !cat.children.is_empty() {
+                    for ch in &cat.children {
+                        let (norm_key, display) = normalize_sub_category_key(&ch.label);
+                        if norm_key.is_empty() {
+                            continue;
+                        }
+                        if let Some((existing_label, map)) = sub_buckets.get_mut(&norm_key) {
+                            if display.chars().count() < existing_label.chars().count() {
+                                *existing_label = display;
+                            }
+                            map.entry(src_key.clone()).or_insert_with(|| ch.id.clone());
+                        } else {
+                            let mut map = BTreeMap::new();
+                            map.insert(src_key.clone(), ch.id.clone());
+                            sub_order.push(norm_key.clone());
+                            sub_buckets.insert(norm_key, (display, map));
+                        }
+                    }
+                } else if !is_generic_kind_parent_label(kind, &cat.label) {
+                    // 无父节点的扁平子类（如只有“动作片/科幻片”）：作为该大类的二级子类收录
+                    let (norm_key, display) = normalize_sub_category_key(&cat.label);
+                    if norm_key.is_empty() {
+                        continue;
+                    }
+                    if let Some((existing_label, map)) = sub_buckets.get_mut(&norm_key) {
+                        if display.chars().count() < existing_label.chars().count() {
+                            *existing_label = display;
+                        }
+                        map.entry(src_key.clone()).or_insert_with(|| cat.id.clone());
+                    } else {
+                        let mut map = BTreeMap::new();
+                        map.insert(src_key.clone(), cat.id.clone());
+                        sub_order.push(norm_key.clone());
+                        sub_buckets.insert(norm_key, (display, map));
+                    }
+                }
+            }
+        }
+
+        if primary_map.is_empty() {
+            continue;
+        }
+
+        let children: Vec<CatalogSubNode> = sub_order
+            .into_iter()
+            .filter_map(|key| {
+                sub_buckets
+                    .remove(&key)
+                    .map(|(label, source_categories)| CatalogSubNode {
+                        id: format!("sub:{}:{key}", video_category_kind_code(kind)),
+                        label,
+                        source_categories,
+                    })
+            })
+            .collect();
+
+        primaries.push(CatalogPrimaryNode {
+            id: format!("kind:{}", video_category_kind_code(kind)),
+            label: video_category_kind_code(kind).to_owned(),
+            kind: Some(kind),
+            source_categories: primary_map,
+            children,
+        });
+    }
+
+    // 合并各源声明支持的服务端筛选器能力
+    let mut regions = Vec::new();
+    let mut region_seen = BTreeSet::new();
+    let mut years = Vec::new();
+    let mut year_seen = BTreeSet::new();
+    let mut sorts: Vec<VideoSortOption> = Vec::new();
+    let mut sort_seen = BTreeSet::new();
+
+    for meta in metas {
+        let Some(f) = &meta.filters else { continue };
+        for r in &f.regions {
+            if region_seen.insert(r.clone()) {
+                regions.push(r.clone());
+            }
+        }
+        for y in &f.years {
+            if year_seen.insert(y.clone()) {
+                years.push(y.clone());
+            }
+        }
+        for s in &f.sorts {
+            if sort_seen.insert(s.id.clone()) {
+                sorts.push(s.clone());
+            }
+        }
+    }
+
+    let merged_filters = VideoCatalogFilters {
+        regions,
+        years,
+        sorts,
+    };
+
+    VideoCatalogTree {
+        single_source_name: None,
+        primaries,
+        filters: (!merged_filters.is_empty()).then_some(merged_filters),
+    }
+}
+
 /// 从 `VideoDetail` 集合中提取去重后的全部分集标识（用于追更增量比对）。
 pub fn collect_episode_names_from_detail(detail: &VideoDetail) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -1153,5 +1587,115 @@ mod tests {
         let api = redacted.get("api").unwrap();
         assert!(!api.contains("pass"));
         assert!(!api.contains("apikey"));
+    }
+
+    #[test]
+    fn batch_import_supports_space_delimited_name_and_url() {
+        let lines = "极光二号镜像 https://mirror2.example.org/api.php/provide/vod/\n北极星动漫源\thttps://polaris.example.org/v1/vod";
+        let parsed = parse_batch_import_input(lines, BatchImportFormat::Auto, None).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].explicit_name.as_deref(), Some("极光二号镜像"));
+        assert_eq!(
+            parsed[0].normalized_url.as_deref(),
+            Some("https://mirror2.example.org/api.php/provide/vod")
+        );
+        assert_eq!(parsed[1].explicit_name.as_deref(), Some("北极星动漫源"));
+    }
+
+    #[test]
+    fn catalog_tree_dynamically_unions_kinds_merges_subs_and_hides_unsupported_filters() {
+        let maccms_meta = InstanceCatalogMeta {
+            plugin_id: "vod-api".to_owned(),
+            instance_id: Some("inst-cms".to_owned()),
+            source_name: "星河采集源".to_owned(),
+            categories: vec![
+                VideoCategory {
+                    id: "1".to_owned(),
+                    label: "电影".to_owned(),
+                    kind: VideoCategoryKind::Movie,
+                    parent_id: None,
+                    children: Vec::new(),
+                },
+                VideoCategory {
+                    id: "6".to_owned(),
+                    label: "科幻片".to_owned(),
+                    kind: VideoCategoryKind::Movie,
+                    parent_id: None,
+                    children: Vec::new(),
+                },
+                VideoCategory {
+                    id: "4".to_owned(),
+                    label: "动漫".to_owned(),
+                    kind: VideoCategoryKind::Anime,
+                    parent_id: None,
+                    children: Vec::new(),
+                },
+            ],
+            filters: None,
+        };
+        let rich_meta = InstanceCatalogMeta {
+            plugin_id: "vod-api".to_owned(),
+            instance_id: Some("inst-rich".to_owned()),
+            source_name: "极光 4K 片源".to_owned(),
+            categories: vec![VideoCategory {
+                id: "m".to_owned(),
+                label: "电影".to_owned(),
+                kind: VideoCategoryKind::Movie,
+                parent_id: None,
+                children: vec![
+                    VideoSubCategory {
+                        id: "m-sf".to_owned(),
+                        label: "科幻".to_owned(),
+                    },
+                    VideoSubCategory {
+                        id: "m-act".to_owned(),
+                        label: "动作".to_owned(),
+                    },
+                ],
+            }],
+            filters: Some(VideoCatalogFilters {
+                regions: vec!["美国".to_owned(), "日本".to_owned()],
+                years: vec!["2026".to_owned(), "2025".to_owned()],
+                sorts: vec![VideoSortOption {
+                    id: "latest".to_owned(),
+                    label: "最新更新".to_owned(),
+                }],
+            }),
+        };
+
+        // 1. 切到标准 MacCMS 单源：扁平的“电影+科幻片”自动组为两级，“动漫”无子类自动单级，且无 filters -> None
+        let cms_tree =
+            build_catalog_tree(&[maccms_meta.clone(), rich_meta.clone()], Some("inst-cms"));
+        assert_eq!(cms_tree.single_source_name.as_deref(), Some("星河采集源"));
+        assert!(cms_tree.filters.is_none());
+        assert_eq!(cms_tree.primaries.len(), 3); // 全部, 电影, 动漫
+        assert_eq!(cms_tree.primaries[1].children.len(), 1);
+        assert_eq!(cms_tree.primaries[1].children[0].label, "科幻片");
+        assert!(cms_tree.primaries[2].children.is_empty());
+
+        // 2. 全部片源聚合模式：只出现真实存在的 movie + anime；“科幻片”与“科幻”按规范化名归并为“科幻”并精确扇出两源各自 ID
+        let all_tree = build_catalog_tree(&[maccms_meta, rich_meta], None);
+        assert!(all_tree.single_source_name.is_none());
+        assert!(all_tree.primaries[0].children.is_empty()); // 「全部」下无静态假专题词
+        assert_eq!(all_tree.primaries.len(), 3); // 全部, movie, anime
+        let movie = &all_tree.primaries[1];
+        let scifi = movie.children.iter().find(|c| c.label == "科幻").unwrap();
+        assert_eq!(
+            scifi
+                .source_categories
+                .get("vod-api::inst-cms")
+                .map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            scifi
+                .source_categories
+                .get("vod-api::inst-rich")
+                .map(String::as_str),
+            Some("m-sf")
+        );
+        let action = movie.children.iter().find(|c| c.label == "动作").unwrap();
+        assert_eq!(action.source_categories.len(), 1);
+        assert!(all_tree.filters.is_some());
     }
 }

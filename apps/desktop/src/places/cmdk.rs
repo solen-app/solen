@@ -367,7 +367,7 @@ impl PlacesState {
                 .pt(px(CMDK_TOP_OFFSET))
                 .px(px(14.))
                 .pb(px(18.))
-                .bg(theme::alpha(gpui_kit::black(), 0.54))
+                .bg(theme::alpha(gpui_kit::black(), 0.72))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1809,15 +1809,99 @@ impl PlacesState {
             .cmdk
             .focused_hit
             .min(visible_hits.len().saturating_sub(1));
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_hits.len() + 2);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible_hits.len() + 6);
         if let Some(hf) = history_and_favs {
             rows.push(hf.mb(px(8.)).into_any_element());
         }
         if let Some(banners) = failure_banners {
             rows.push(banners.mb(px(6.)).into_any_element());
         }
-        for (idx, hit) in visible_hits.iter().enumerate() {
-            rows.push(self.render_cmdk_hit_row(idx, hit, idx == clamped_focus, cx));
+
+        // 按语义分区（影视作品双列海报卡 / 磁力资源 / 位置与仓库）清晰呈现，彻底消除混排大杂烩
+        let video_hits: Vec<(usize, &CmdKSearchHit)> = visible_hits
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.is_video_hit())
+            .collect();
+        let torrent_hits: Vec<(usize, &CmdKSearchHit)> = visible_hits
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.is_torrent_hit())
+            .collect();
+        let place_hits: Vec<(usize, &CmdKSearchHit)> = visible_hits
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| !h.is_video_hit() && !h.is_torrent_hit())
+            .collect();
+
+        let render_section_heading = |title: &'static str, count: usize| -> AnyElement {
+            div()
+                .px(px(6.))
+                .pt(px(8.))
+                .pb(px(4.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ink_3())
+                        .child(title),
+                )
+                .child(
+                    widgets::mono(div())
+                        .text_size(px(11.))
+                        .text_color(theme::ink_3())
+                        .child(count.to_string()),
+                )
+                .into_any_element()
+        };
+
+        if !video_hits.is_empty() {
+            rows.push(render_section_heading(
+                tr!("影视作品", "影視作品", "Video Works"),
+                video_hits.len(),
+            ));
+            for chunk in video_hits.chunks(2) {
+                let mut pair: Vec<AnyElement> = Vec::with_capacity(2);
+                for &(idx, hit) in chunk {
+                    pair.push(self.render_cmdk_video_card(idx, hit, idx == clamped_focus, cx));
+                }
+                if pair.len() == 1 {
+                    pair.push(div().flex_1().min_w_0().into_any_element());
+                }
+                rows.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_stretch()
+                        .gap(px(8.))
+                        .mb(px(6.))
+                        .children(pair)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if !torrent_hits.is_empty() {
+            rows.push(render_section_heading(
+                tr!("磁力资源", "磁力資源", "Magnet Releases"),
+                torrent_hits.len(),
+            ));
+            for &(idx, hit) in &torrent_hits {
+                rows.push(self.render_cmdk_hit_row(idx, hit, idx == clamped_focus, cx));
+            }
+        }
+
+        if !place_hits.is_empty() {
+            rows.push(render_section_heading(
+                tr!("位置与仓库", "位置與倉庫", "Places & Repositories"),
+                place_hits.len(),
+            ));
+            for &(idx, hit) in &place_hits {
+                rows.push(self.render_cmdk_hit_row(idx, hit, idx == clamped_focus, cx));
+            }
         }
 
         let body = div()
@@ -1862,6 +1946,156 @@ impl PlacesState {
             );
 
         (meta_bar, body, Some(footer))
+    }
+
+    /// `⌘K` 影视作品双列横向海报卡片（`2:3` 缩略海报或艺术占位，彻底消灭截断的 `VO` 方块与英文枚举裸奔）。
+    fn render_cmdk_video_card(
+        &mut self,
+        idx: usize,
+        hit: &CmdKSearchHit,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let CmdKSearchHit::RemoteVideo(work) = hit else {
+            return self.render_cmdk_hit_row(idx, hit, focused, cx);
+        };
+        let poster_vis: AnyElement = if let Some(url) = work.poster.as_deref() {
+            let decoded = self.images.get_or_queue(url);
+            render_artwork(
+                decoded,
+                &work.merge_key,
+                &work.title,
+                ImageAspect::Poster,
+                44.,
+                66.,
+                7.,
+            )
+            .into_any_element()
+        } else {
+            let ch = work
+                .title
+                .trim()
+                .chars()
+                .find(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "影".to_owned());
+            div()
+                .w(px(44.))
+                .h(px(66.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme::alpha(theme::accent(), 0.28))
+                .bg(theme::sunken())
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::accent())
+                .child(ch)
+                .into_any_element()
+        };
+
+        let kind_label = crate::video::localize_kind_code(&work.kind);
+        let src_n = work.sources.len().max(1);
+        let mut meta_parts = Vec::new();
+        if let Some(y) = work.year {
+            meta_parts.push(y.to_string());
+        }
+        meta_parts.push(kind_label);
+        meta_parts.push(tr_format!(
+            "{src_n} 个片源",
+            "{src_n} 個片源",
+            "{src_n} src"
+        ));
+
+        let hit_clone = hit.clone();
+        div()
+            .id(SharedString::from(format!("cmdk-vid-card-{idx}")))
+            .flex_1()
+            .min_w_0()
+            .p(px(9.))
+            .rounded(px(CONTROL_RADIUS + 2.))
+            .border_1()
+            .border_color(if focused {
+                theme::alpha(theme::accent(), 0.6)
+            } else {
+                theme::rule()
+            })
+            .bg(if focused {
+                theme::alpha(theme::accent(), 0.12)
+            } else {
+                theme::wash()
+            })
+            .hover(|s| {
+                s.bg(theme::hover())
+                    .border_color(theme::alpha(theme::accent(), 0.45))
+            })
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.cmdk.focused_hit = idx;
+                this.activate_cmdk_hit(hit_clone.clone(), window, cx);
+            }))
+            .child(poster_vis)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink())
+                                    .child(work.title.clone()),
+                            )
+                            .when_some(work.rating.clone(), |row, r| {
+                                row.child(
+                                    widgets::mono(div())
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(theme::alpha(theme::accent(), 0.14))
+                                        .text_size(px(10.8))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent())
+                                        .child(r),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.6))
+                            .text_color(theme::ink_3())
+                            .child(meta_parts.join(" · ")),
+                    )
+                    .when_some(work.update_badge.clone(), |col, badge| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(theme::ink_2())
+                                .child(badge),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     fn render_cmdk_hit_row(
@@ -2086,21 +2320,23 @@ impl PlacesState {
                 )
             }
             CmdKSearchHit::RemoteTorrent(item) => {
-                let short_hash: String = item.infohash.chars().take(10).collect();
-                let badges = vec![
-                    tr_format!("{} 源命中", "{} 源命中", "{} hits", item.hit_sources.len()),
-                    format!("S:{} / L:{}", item.seeders, item.leechers),
-                ];
+                let badges = vec![tr_format!(
+                    "{} 个磁力源",
+                    "{} 個磁力源",
+                    "{} src",
+                    item.hit_sources.len()
+                )];
                 let src_names: String = item
                     .hit_sources
                     .iter()
                     .take(2)
                     .map(|s| s.instance_name.as_str())
                     .collect::<Vec<_>>()
-                    .join(" + ");
+                    .join(" · ");
                 let sub = format!(
-                    "{} · {} · infohash: {short_hash}…",
+                    "{} · S: {} · {}",
                     format::bytes(item.size),
+                    item.seeders,
                     src_names
                 );
                 (
@@ -2109,21 +2345,21 @@ impl PlacesState {
                         .h(px(34.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(theme::alpha(theme::accent(), 0.36))
-                        .bg(theme::alpha(theme::accent(), 0.12))
+                        .border_color(theme::alpha(gpui_kit::rgb(0x4AE3A7).into(), 0.36))
+                        .bg(theme::alpha(gpui_kit::rgb(0x4AE3A7).into(), 0.10))
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::accent())
+                        .text_color(gpui_kit::rgb(0x4AE3A7))
                         .child("BT")
                         .into_any_element(),
                     item.name.clone(),
                     badges,
                     sub,
-                    tr!("↓ 下载磁力", "↓ 下載磁力", "↓ Magnet"),
+                    tr!("↓ 下载", "↓ 下載", "↓ Download"),
                 )
             }
         };
@@ -2138,6 +2374,29 @@ impl PlacesState {
                         .flex()
                         .items_center()
                         .gap(px(5.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cmdk-bt-dl-{idx}")))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(theme::alpha(theme::accent(), 0.45))
+                                .bg(theme::alpha(theme::accent(), 0.14))
+                                .hover(|s| s.bg(theme::alpha(theme::accent(), 0.24)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::accent())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.record_current_cmdk_history(cx);
+                                    this.enqueue_cmdk_torrent(item_dl.clone(), false, window, cx);
+                                }))
+                                .child(tr!("↓ 下载", "↓ 下載", "↓ Download")),
+                        )
                         .child(
                             div()
                                 .id(SharedString::from(format!("cmdk-bt-stream-{idx}")))
@@ -2167,29 +2426,6 @@ impl PlacesState {
                                     );
                                 }))
                                 .child(tr!("▶ 边下边播", "▶ 邊下邊播", "▶ Stream")),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("cmdk-bt-dl-{idx}")))
-                                .h(px(24.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(theme::alpha(theme::accent(), 0.45))
-                                .bg(theme::alpha(theme::accent(), 0.14))
-                                .hover(|s| s.bg(theme::alpha(theme::accent(), 0.24)))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::accent())
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.record_current_cmdk_history(cx);
-                                    this.enqueue_cmdk_torrent(item_dl.clone(), false, window, cx);
-                                }))
-                                .child(tr!("↓ 下载", "↓ 下載", "↓ Download")),
                         )
                         .into_any_element(),
                 )
@@ -2235,13 +2471,49 @@ impl PlacesState {
                             )
                             .children(badges.into_iter().take(2).map(|b| render_badge(b, false))),
                     )
-                    .child(
-                        div()
+                    .child(match hit {
+                        CmdKSearchHit::RemoteTorrent(item) => {
+                            let src_names: String = item
+                                .hit_sources
+                                .iter()
+                                .take(2)
+                                .map(|s| s.instance_name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .text_size(px(11.8))
+                                .text_color(theme::ink_3())
+                                .child(
+                                    widgets::mono(div())
+                                        .flex_none()
+                                        .text_color(theme::ink_2())
+                                        .child(format::bytes(item.size)),
+                                )
+                                .child("·")
+                                .child(
+                                    widgets::mono(div())
+                                        .flex_none()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(gpui_kit::rgb(0x4AE3A7))
+                                        .child(format!("S: {}", item.seeders)),
+                                )
+                                .when(!src_names.is_empty(), |r| {
+                                    r.child("·")
+                                        .child(div().min_w_0().truncate().child(src_names))
+                                })
+                                .into_any_element()
+                        }
+                        _ => div()
                             .truncate()
                             .text_size(px(11.8))
                             .text_color(theme::ink_3())
-                            .child(subtitle),
-                    ),
+                            .child(subtitle)
+                            .into_any_element(),
+                    }),
             )
             .child(if let Some(actions) = torrent_quick_actions {
                 actions

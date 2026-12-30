@@ -268,13 +268,17 @@ fn sync_player_with_tasks(tasks_entity: &Entity<Tasks>, player: &Entity<Player>,
     let Some(snap) = player.read(cx).snapshot().cloned() else {
         return;
     };
+    let Some(task_id) = snap.task_id else {
+        // 远端影视在线秒播不绑定本地下载任务，绝不随任务队列变动误关播放窗
+        return;
+    };
     let upgrade = {
         let tasks_read = tasks_entity.read(cx);
         if snap.is_dynamic_hls
-            && let Some(row) = tasks_read.row(snap.task_id)
+            && let Some(row) = tasks_read.row(task_id)
             && !row.discarding
             && row.task.status == solen_app::Status::Done
-            && let Ok(target) = tasks_read.service().stream_url(snap.task_id, None)
+            && let Ok(target) = tasks_read.service().stream_url(task_id, None)
         {
             let title = if !row.task.spec.title.trim().is_empty() {
                 row.task.spec.title.clone()
@@ -292,7 +296,7 @@ fn sync_player_with_tasks(tasks_entity: &Entity<Tasks>, player: &Entity<Player>,
     }
     let invalid = {
         let tasks_read = tasks_entity.read(cx);
-        match tasks_read.row(snap.task_id) {
+        match tasks_read.row(task_id) {
             None => true,
             Some(row) => {
                 row.discarding
@@ -300,12 +304,12 @@ fn sync_player_with_tasks(tasks_entity: &Entity<Tasks>, player: &Entity<Player>,
                     || (snap.uses_stream_token
                         && !tasks_read
                             .service()
-                            .is_stream_active(snap.task_id, snap.file_index))
+                            .is_stream_active(task_id, snap.file_index))
             }
         }
     };
     if invalid {
-        player.update(cx, |p, cx| p.stop_if_task(snap.task_id, cx));
+        player.update(cx, |p, cx| p.stop_if_task(task_id, cx));
     }
 }
 

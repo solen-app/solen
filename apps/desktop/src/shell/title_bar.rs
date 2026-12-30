@@ -264,13 +264,13 @@ impl Shell {
             })
         };
 
-        // 可用空间：不足或读不出时标警告色，只标这一段
+        // 可用空间：不足或读不出时标警告色，渲染期实时按当前语言本地化
         let space = tasks.free_space().map(|free| match free {
             Ok(bytes) => (
                 tr_format!("可用 {}", "可用 {}", "{} free", format::bytes(*bytes)),
                 *bytes < LOW_SPACE,
             ),
-            Err(reason) => (reason.clone(), true),
+            Err(reason) => (reason.display_text(), true),
         });
         let space = space.filter(|(_, warn)| *warn || !single);
         // TitleBar 把放子元素的整条标成拖动区。Windows 上鼠标下的命中列表里有拖动区时，系统把按下当成拖标题栏，点击

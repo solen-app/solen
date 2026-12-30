@@ -1427,6 +1427,8 @@ struct Shared {
     plugin_flows: plugin_accounts::PluginFlows,
     /// 协议 3 整文件夹 / 筛选结果游标分批下载协调器
     bulk_downloads: places::BulkDownloadRegistry,
+    /// 按 `(plugin_id, instance_id)` 独立缓存的影视分类树与筛选能力元数据
+    video_catalog_cache: Mutex<BTreeMap<String, crate::video::InstanceCatalogMeta>>,
     /// 契约 HTTPS 图片受控代理加载器（无用户凭据、SSRF 防护、内存与磁盘缓存）
     image_proxy: Arc<crate::image_proxy::ImageProxy>,
     /// 跨引擎速度统计与插件限速中转
@@ -1738,6 +1740,7 @@ impl Service {
             plugins,
             plugin_flows: plugin_accounts::PluginFlows::new(),
             bulk_downloads: places::BulkDownloadRegistry::new(),
+            video_catalog_cache: Mutex::new(BTreeMap::new()),
             image_proxy: Arc::new(crate::image_proxy::ImageProxy::new(image_cache_dir)),
             speed: Arc::new(speed::SpeedManager::new()),
             speed_task: Mutex::new(None),

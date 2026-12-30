@@ -36,23 +36,47 @@ const FREE_SPACE_INTERVAL: Duration = Duration::from_secs(10);
 /// 读一次可用空间最多等多久：网络盘掉线时读会卡住。
 const FREE_SPACE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 保存目录 `folder` 所在盘对本用户可用的字节数；目录不在（被删、所在的盘没接上）或读不出时为原因（顶栏照原样显示）。
-pub(crate) fn free_space(folder: &std::path::Path) -> Result<u64, String> {
-    match folder.try_exists() {
-        Ok(true) => fs4::available_space(folder).map_err(|error| {
-            tr_format!(
+/// 保存目录所在盘可用空间检查失败的结构化原因（渲染期实时按当前语言本地化，杜绝切语缓存串味）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreeSpaceError {
+    MissingFolder,
+    TimedOut(u64),
+    Io(String),
+}
+
+impl FreeSpaceError {
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::MissingFolder => {
+                tr!("保存目录不存在", "儲存目錄不存在", "Save folder missing").to_owned()
+            }
+            Self::TimedOut(secs) => tr_format!(
+                "读取可用空间超过 {secs} 秒",
+                "讀取可用空間超過 {secs} 秒",
+                "Free space check timed out after {secs} s"
+            ),
+            Self::Io(error) => tr_format!(
                 "无法读取可用空间：{error}",
                 "無法讀取可用空間：{error}",
                 "Could not check free space. {error}"
-            )
-        }),
-        Ok(false) => Err(tr!("保存目录不存在", "儲存目錄不存在", "Save folder missing").to_owned()),
-        Err(error) => Err(tr_format!(
-            "无法读取可用空间：{error}",
-            "無法讀取可用空間：{error}",
-            "Could not check free space. {error}"
-        )),
+            ),
+        }
     }
+}
+
+pub(crate) fn free_space_checked(folder: &std::path::Path) -> Result<u64, FreeSpaceError> {
+    match folder.try_exists() {
+        Ok(true) => {
+            fs4::available_space(folder).map_err(|error| FreeSpaceError::Io(error.to_string()))
+        }
+        Ok(false) => Err(FreeSpaceError::MissingFolder),
+        Err(error) => Err(FreeSpaceError::Io(error.to_string())),
+    }
+}
+
+/// 保存目录 `folder` 所在盘对本用户可用的字节数；目录不在（被删、所在的盘没接上）或读不出时返回本地化原因。
+pub(crate) fn free_space(folder: &std::path::Path) -> Result<u64, String> {
+    free_space_checked(folder).map_err(|err| err.display_text())
 }
 
 /// 要窗口处理的事。
@@ -261,8 +285,8 @@ pub struct Tasks {
     quit: Quit,
     /// 撤回过几次退出（见 [`Tasks::stays`]）
     stays: u64,
-    /// 保存目录所在盘的可用空间（字节）：还没读到时为 None，读不出、目录不在或读超时时为原因
-    free_space: Option<Result<u64, String>>,
+    /// 保存目录所在盘的可用空间（字节）：还没读到时为 None，读不出、目录不在或读超时时为结构化原因
+    free_space: Option<Result<u64, FreeSpaceError>>,
     /// 已装插件中有新版本的数量（供顶栏插件按钮显示角标）
     plugin_updates: usize,
     /// 本机已安装浏览器的 Native Messaging 注册与扩展连接状态缓存
@@ -1232,7 +1256,7 @@ impl Tasks {
                 let target = folder.clone();
                 let mut read = std::pin::pin!(
                     cx.background_executor()
-                        .spawn(async move { free_space(&target) })
+                        .spawn(async move { free_space_checked(&target) })
                 );
                 let early = within(
                     read.as_mut(),
@@ -1242,12 +1266,7 @@ impl Tasks {
                 let value = match early {
                     Some(value) => value,
                     None => {
-                        let late = Err(tr_format!(
-                            "读取可用空间超过 {} 秒",
-                            "讀取可用空間超過 {} 秒",
-                            "Free space check timed out after {} s",
-                            FREE_SPACE_TIMEOUT.as_secs()
-                        ));
+                        let late = Err(FreeSpaceError::TimedOut(FREE_SPACE_TIMEOUT.as_secs()));
                         let alive = this.update(cx, |this, cx| {
                             this.free_space = Some(late);
                             cx.notify();
@@ -1812,7 +1831,7 @@ impl Tasks {
         Ok(())
     }
 
-    pub fn free_space(&self) -> Option<&Result<u64, String>> {
+    pub fn free_space(&self) -> Option<&Result<u64, FreeSpaceError>> {
         self.free_space.as_ref()
     }
 

@@ -1456,7 +1456,7 @@ pub struct VideoBrowseQuery {
     pub cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCategoryKind {
     Movie,
@@ -1467,12 +1467,60 @@ pub enum VideoCategoryKind {
     Other,
 }
 
+/// `video.categories` 中挂载在顶层分类下的二级子分类节点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoSubCategory {
+    pub id: String,
+    pub label: String,
+}
+
+/// `video.categories` 返回的单个影视分类（向后兼容单层扁平分类、基于 `parent_id` 的树与内嵌 `children`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoCategory {
     pub id: String,
     pub label: String,
     pub kind: VideoCategoryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<VideoSubCategory>,
+}
+
+/// `video.categories` 声明支持的单条排序选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoSortOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// `video.categories` 可选声明的片源级服务端筛选能力（未返回或全空时前端自动隐藏对应下拉框）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoCatalogFilters {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub years: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorts: Vec<VideoSortOption>,
+}
+
+impl VideoCatalogFilters {
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty() && self.years.is_empty() && self.sorts.is_empty()
+    }
+}
+
+/// `video.categories` 完整响应（向后兼容直接数组与仅含 `categories` 的对象）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoCategoriesOutput {
+    pub categories: Vec<VideoCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<VideoCatalogFilters>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1731,29 +1779,107 @@ fn validate_video_work(work: &mut VideoWork, prefix: &str) -> Result<(), String>
     Ok(())
 }
 
-/// 解析并校验 `video.categories` 响应（支持 `{"categories": [...]}` 或直接数组 `[...]`）。
-pub fn parse_video_categories_ok(value: serde_json::Value) -> Result<Vec<VideoCategory>, String> {
-    let raw_list = if let Some(obj) = value.as_object() {
-        if obj.len() != 1 || !obj.contains_key("categories") {
-            return Err("video.categories 对象响应仅允许包含 categories 字段".to_owned());
+/// 解析并校验 `video.categories` 响应（支持 `{"categories": [...], "filters"?: {...}}` 或直接数组 `[...]`）。
+pub fn parse_video_categories_ok(
+    value: serde_json::Value,
+) -> Result<VideoCategoriesOutput, String> {
+    let mut out: VideoCategoriesOutput = if value.is_array() {
+        let categories: Vec<VideoCategory> = serde_json::from_value(value)
+            .map_err(|err| format!("video.categories 响应格式错误：{err}"))?;
+        VideoCategoriesOutput {
+            categories,
+            filters: None,
         }
-        obj.get("categories")
-            .cloned()
-            .ok_or_else(|| "video.categories 响应缺少 categories 字段".to_owned())?
+    } else if value.is_object() {
+        serde_json::from_value(value)
+            .map_err(|err| format!("video.categories 响应格式错误：{err}"))?
     } else {
-        value
+        return Err("video.categories 响应须为数组或包含 categories 的对象".to_owned());
     };
-    let categories: Vec<VideoCategory> = serde_json::from_value(raw_list)
-        .map_err(|err| format!("video.categories 响应格式错误：{err}"))?;
+
     let mut seen = BTreeSet::new();
-    for (idx, cat) in categories.iter().enumerate() {
+    for (idx, cat) in out.categories.iter_mut().enumerate() {
         validate_single_line(&cat.id, &format!("categories[{idx}].id"), 128)?;
         validate_single_line(&cat.label, &format!("categories[{idx}].label"), 64)?;
-        if !seen.insert(cat.id.as_str()) {
+        if !seen.insert(cat.id.clone()) {
             return Err(format!("video.categories 中存在重复 id：{}", cat.id));
         }
+        if let Some(pid) = cat.parent_id.as_deref() {
+            let trimmed = pid.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                cat.parent_id = None;
+            } else {
+                validate_single_line(trimmed, &format!("categories[{idx}].parent_id"), 128)?;
+                cat.parent_id = Some(trimmed.to_owned());
+            }
+        }
+        let mut child_seen = BTreeSet::new();
+        for (c_idx, child) in cat.children.iter().enumerate() {
+            validate_single_line(
+                &child.id,
+                &format!("categories[{idx}].children[{c_idx}].id"),
+                128,
+            )?;
+            validate_single_line(
+                &child.label,
+                &format!("categories[{idx}].children[{c_idx}].label"),
+                64,
+            )?;
+            if !child_seen.insert(child.id.as_str()) {
+                return Err(format!(
+                    "video.categories 分类 {} 中存在重复子分类 id：{}",
+                    cat.id, child.id
+                ));
+            }
+        }
     }
-    Ok(categories)
+
+    if let Some(mut filters) = out.filters.take() {
+        let mut clean_regions = Vec::new();
+        let mut region_seen = BTreeSet::new();
+        for (idx, r) in filters.regions.drain(..).enumerate() {
+            let trimmed = r.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            validate_single_line(trimmed, &format!("filters.regions[{idx}]"), 48)?;
+            if region_seen.insert(trimmed.to_owned()) {
+                clean_regions.push(trimmed.to_owned());
+            }
+        }
+        filters.regions = clean_regions;
+
+        let mut clean_years = Vec::new();
+        let mut year_seen = BTreeSet::new();
+        for (idx, y) in filters.years.drain(..).enumerate() {
+            let trimmed = y.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            validate_single_line(trimmed, &format!("filters.years[{idx}]"), 24)?;
+            if year_seen.insert(trimmed.to_owned()) {
+                clean_years.push(trimmed.to_owned());
+            }
+        }
+        filters.years = clean_years;
+
+        let mut clean_sorts = Vec::new();
+        let mut sort_seen = BTreeSet::new();
+        for (idx, s) in filters.sorts.drain(..).enumerate() {
+            validate_single_line(&s.id, &format!("filters.sorts[{idx}].id"), 48)?;
+            validate_single_line(&s.label, &format!("filters.sorts[{idx}].label"), 48)?;
+            if sort_seen.insert(s.id.clone()) {
+                clean_sorts.push(s);
+            }
+        }
+        filters.sorts = clean_sorts;
+
+        if !filters.is_empty() {
+            out.filters = Some(filters);
+        }
+    }
+
+    Ok(out)
 }
 
 /// 解析并校验 `video.search` / `video.browse` 响应。
@@ -3762,10 +3888,32 @@ mod tests {
 
         // video.categories / video.works / video.detail / video.resolve 校验
         let cats = parse_video_categories_ok(json!({
-            "categories": [{ "id": "movie", "label": "电影", "kind": "movie" }]
+            "categories": [{
+                "id": "movie",
+                "label": "电影",
+                "kind": "movie",
+                "children": [{ "id": "scifi", "label": "科幻" }]
+            }],
+            "filters": {
+                "regions": ["中国大陆", "美国"],
+                "years": ["2026", "2025"],
+                "sorts": [{ "id": "latest", "label": "最新更新" }]
+            }
         }))
         .unwrap();
-        assert_eq!(cats.len(), 1);
+        assert_eq!(cats.categories.len(), 1);
+        assert_eq!(cats.categories[0].children.len(), 1);
+        assert_eq!(cats.filters.as_ref().unwrap().regions.len(), 2);
+
+        // 兼容旧版直接数组且不含 filters 的返回
+        let legacy_cats = parse_video_categories_ok(json!([
+            { "id": "1", "label": "电影", "kind": "movie" },
+            { "id": "6", "label": "动作片", "kind": "movie", "parent_id": "1" }
+        ]))
+        .unwrap();
+        assert_eq!(legacy_cats.categories.len(), 2);
+        assert_eq!(legacy_cats.categories[1].parent_id.as_deref(), Some("1"));
+        assert!(legacy_cats.filters.is_none());
 
         let works = parse_video_works_ok(json!({
             "works": [{
