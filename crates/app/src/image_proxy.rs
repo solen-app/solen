@@ -95,8 +95,8 @@ impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
     }
 }
 
-fn build_direct_image_client() -> Result<reqwest::Client, Error> {
-    reqwest::Client::builder()
+fn build_direct_image_client(http1_only: bool) -> Result<reqwest::Client, Error> {
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(IMAGE_CONNECT_TIMEOUT)
         .timeout(IMAGE_FETCH_TIMEOUT)
@@ -104,15 +104,21 @@ fn build_direct_image_client() -> Result<reqwest::Client, Error> {
         .pool_idle_timeout(Duration::from_secs(60))
         .user_agent(IMAGE_PROXY_USER_AGENT)
         .no_proxy()
-        .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+        .dns_resolver(Arc::new(PublicOnlyDnsResolver));
+    let builder = if http1_only {
+        builder.http1_only()
+    } else {
+        builder
+    };
+    builder
         .build()
         .map_err(|err| Error::InvalidInput(format!("初始化图片代理直连客户端失败：{err}")))
 }
 
-fn build_proxy_image_client(proxy_url: &str) -> Result<reqwest::Client, Error> {
+fn build_proxy_image_client(proxy_url: &str, http1_only: bool) -> Result<reqwest::Client, Error> {
     let req_proxy = reqwest::Proxy::all(proxy_url)
         .map_err(|err| Error::InvalidInput(format!("图片代理配置无效：{err}")))?;
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(IMAGE_CONNECT_TIMEOUT)
         .timeout(IMAGE_FETCH_TIMEOUT)
@@ -120,9 +126,38 @@ fn build_proxy_image_client(proxy_url: &str) -> Result<reqwest::Client, Error> {
         .pool_idle_timeout(Duration::from_secs(60))
         .user_agent(IMAGE_PROXY_USER_AGENT)
         .no_proxy()
-        .proxy(req_proxy)
+        .proxy(req_proxy);
+    let builder = if http1_only {
+        builder.http1_only()
+    } else {
+        builder
+    };
+    builder
         .build()
         .map_err(|err| Error::InvalidInput(format!("初始化图片代理客户端失败：{err}")))
+}
+
+/// 原因链是否包含 HTTP/2 协议错误（例如反代在 HTTP/2 响应中违规发送 `keep-alive` 头）。
+fn is_http2_protocol_error(error: &reqwest::Error) -> bool {
+    let mut saw_h2 = false;
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(layer) = next {
+        let lower = layer.to_string().to_ascii_lowercase();
+        if lower.contains("http2 error") {
+            saw_h2 = true;
+        }
+        if saw_h2
+            && (lower.contains("protocol error")
+                || lower.contains("compression error")
+                || lower.contains("frame size error")
+                || lower.contains("malformed")
+                || lower.contains("invalid header"))
+        {
+            return true;
+        }
+        next = layer.source();
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -179,7 +214,8 @@ pub(crate) struct ImageProxy {
     cache_dir: Option<PathBuf>,
     memory: Mutex<MemoryCache>,
     direct_client: Option<reqwest::Client>,
-    proxy_clients: Mutex<HashMap<String, reqwest::Client>>,
+    direct_http1_client: Option<reqwest::Client>,
+    proxy_clients: Mutex<HashMap<(String, bool), reqwest::Client>>,
 }
 
 impl ImageProxy {
@@ -187,14 +223,19 @@ impl ImageProxy {
         Self {
             cache_dir,
             memory: Mutex::new(MemoryCache::default()),
-            direct_client: build_direct_image_client().ok(),
+            direct_client: build_direct_image_client(false).ok(),
+            direct_http1_client: build_direct_image_client(true).ok(),
             proxy_clients: Mutex::new(HashMap::new()),
         }
     }
 
-    fn client_for(&self, proxy_url: Option<&Url>) -> Result<reqwest::Client, Error> {
+    fn client_for(
+        &self,
+        proxy_url: Option<&Url>,
+        http1_only: bool,
+    ) -> Result<reqwest::Client, Error> {
         if let Some(p_url) = proxy_url {
-            let key = p_url.as_str().to_owned();
+            let key = (p_url.as_str().to_owned(), http1_only);
             let mut guard = self
                 .proxy_clients
                 .lock()
@@ -202,17 +243,23 @@ impl ImageProxy {
             if let Some(client) = guard.get(&key) {
                 return Ok(client.clone());
             }
-            let client = build_proxy_image_client(&key)?;
+            let client = build_proxy_image_client(&key.0, http1_only)?;
             if guard.len() >= MAX_CACHED_PROXY_CLIENTS {
                 guard.clear();
             }
             guard.insert(key, client.clone());
             return Ok(client);
         }
+        if http1_only {
+            if let Some(client) = &self.direct_http1_client {
+                return Ok(client.clone());
+            }
+            return build_direct_image_client(true);
+        }
         if let Some(client) = &self.direct_client {
             return Ok(client.clone());
         }
-        build_direct_image_client()
+        build_direct_image_client(false)
     }
 
     /// 校验地址并按内存 -> 磁盘 -> 远端公网 HTTP/HTTPS（无凭据、SSRF 防护、持久连接池）顺序获取图片。
@@ -293,16 +340,25 @@ impl ImageProxy {
                 }
             }
 
-            let client = self.client_for(proxy_url.as_ref())?;
-            let mut response = client
-                .get(current.as_str())
-                .header(
-                    reqwest::header::ACCEPT,
-                    "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1",
-                )
-                .send()
-                .await
-                .map_err(|err| Error::InvalidInput(format!("拉取图片失败：{err}")))?;
+            let client = self.client_for(proxy_url.as_ref(), false)?;
+            let send_with = |c: &reqwest::Client| {
+                c.get(current.as_str())
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1",
+                    )
+                    .send()
+            };
+            let mut response = match send_with(&client).await {
+                Ok(resp) => resp,
+                Err(err) if is_http2_protocol_error(&err) => {
+                    let h1 = self.client_for(proxy_url.as_ref(), true)?;
+                    send_with(&h1)
+                        .await
+                        .map_err(|e2| Error::InvalidInput(format!("拉取图片失败：{e2}")))?
+                }
+                Err(err) => return Err(Error::InvalidInput(format!("拉取图片失败：{err}"))),
+            };
 
             let status = response.status();
             if status.is_redirection() {
