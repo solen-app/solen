@@ -82,7 +82,7 @@ jobs:
       fail-fast: false
       matrix:
         # 固定 GA 镜像版本，升级时显式修改并同步 main 分支保护 required_status_checks
-        os: [macos-15, windows-2025, ubuntu-24.04]
+        os: [macos-26, windows-2025, ubuntu-24.04]
     runs-on: ${{ needs.changes.outputs.docs_only == 'true' && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 60
     steps:

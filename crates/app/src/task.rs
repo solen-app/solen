@@ -1161,6 +1161,8 @@ pub enum UnpreservedItem {
         missing_segments: usize,
         unrecorded_subtitle_tails: usize,
     },
+    /// 点播跳过的异构不可合并片段（如贴片广告）或来源声明的空白缺口
+    SkippedSegments { count: usize, unmergeable: bool },
 }
 
 /// 裁切输出的实际起止时间（毫秒，源自 `MediaReport::clip`：起点对齐至不晚于目标的最近关键帧）。

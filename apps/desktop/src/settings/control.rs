@@ -26,6 +26,10 @@ pub(super) struct ControlSettings {
     mcp_allow_query: bool,
     mcp_allow_search: bool,
     mcp_allow_create: bool,
+    mcp_allow_lan: bool,
+    mcp_storage_grants: Vec<String>,
+    /// 缓存是否仍存在未清除的历史内置 PikPak 凭据（避免每帧在 render 中开启 SQLite 事务）
+    has_legacy_pikpak: bool,
     /// 哪一行最近一次没做成与原因
     error: Option<(Line, ControlError)>,
     _subscriptions: [Subscription; 3],
@@ -48,7 +52,12 @@ enum ControlError {
 }
 
 impl ControlSettings {
-    pub fn new(settings: &Settings, window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
+    pub fn new(
+        settings: &Settings,
+        has_legacy_pikpak: bool,
+        window: &mut Window,
+        cx: &mut Context<SettingsView>,
+    ) -> Self {
         let control = Control::get(cx);
         let port = cx
             .new(|cx| InputState::new(window, cx).default_value(settings.control_port.to_string()));
@@ -79,6 +88,9 @@ impl ControlSettings {
             mcp_allow_query: settings.mcp_allow_query,
             mcp_allow_search: settings.mcp_allow_search,
             mcp_allow_create: settings.mcp_allow_create,
+            mcp_allow_lan: settings.mcp_allow_lan,
+            mcp_storage_grants: settings.mcp_storage_grants.clone(),
+            has_legacy_pikpak,
             error: None,
         }
     }
@@ -93,6 +105,8 @@ impl ControlSettings {
         self.mcp_allow_query = settings.mcp_allow_query;
         self.mcp_allow_search = settings.mcp_allow_search;
         self.mcp_allow_create = settings.mcp_allow_create;
+        self.mcp_allow_lan = settings.mcp_allow_lan;
+        self.mcp_storage_grants = settings.mcp_storage_grants.clone();
         let port_text = settings.mcp_port.to_string();
         if self.mcp_port.read(cx).value().trim() != port_text {
             self.mcp_port
@@ -397,11 +411,63 @@ impl SettingsView {
             .read(cx)
             .mcp_running()
             .map(|(p, t)| (p, t.to_owned()));
+        let sync_mcp_err = self
+            .control
+            .control
+            .read(cx)
+            .last_mcp_error()
+            .map(str::to_owned);
         let mcp_on = mcp_running.is_some();
         let mcp_shown = self.control.mcp_shown;
         let allow_query = self.control.mcp_allow_query;
         let allow_search = self.control.mcp_allow_search;
         let allow_create = self.control.mcp_allow_create;
+        let allow_lan = self.control.mcp_allow_lan;
+        let grants = self.control.mcp_storage_grants.clone();
+
+        // 收集需要显式授权才能供 MCP 访问的私有网盘或已登录插件账号候选
+        let grant_candidates: Vec<(String, String)> = if allow_search {
+            self.tasks
+                .read(cx)
+                .service()
+                .plugins()
+                .into_iter()
+                .filter(|p| p.enabled)
+                .flat_map(|p| {
+                    let pname = crate::i18n::plugin(&p.name, &p.name_i18n).to_owned();
+                    if !p.accounts.is_empty() {
+                        p.accounts
+                            .into_iter()
+                            .map(move |acc| {
+                                let key = format!("{}:{}", p.id, acc.account_id);
+                                let display = Some(acc.name.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| {
+                                        acc.handle.as_deref().filter(|s| !s.trim().is_empty())
+                                    })
+                                    .unwrap_or(&acc.account_id);
+                                (key, format!("{pname} · {display}"))
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        let is_private_storage = p
+                            .provides
+                            .as_ref()
+                            .is_some_and(|prov| prov.storage.is_some())
+                            || p.settings.iter().any(|s| {
+                                matches!(s.def.kind, solen_app::plugin::SettingKind::Secret)
+                            });
+                        if is_private_storage {
+                            vec![(p.id, pname)]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         rows.push(row(
             tr!("本机 MCP Server", "本機 MCP Server", "Local MCP server"),
             Some(tr!(
@@ -517,8 +583,69 @@ impl SettingsView {
                                     cx,
                                 );
                             }),
-                        )),
+                        ))
+                        .children(allow_create.then(|| {
+                            widgets::chip(
+                                "mcp-allow-lan",
+                                tr!(
+                                    "允许下载局域网地址",
+                                    "允許下載區域網路位址",
+                                    "Allow LAN addresses"
+                                ),
+                                allow_lan,
+                                Toward::Right,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = !allow_lan;
+                                    this.change_control(
+                                        Line::Mcp,
+                                        |c, cx| c.set_mcp_allow_lan(next, cx),
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })),
                 )
+                .children((!grant_candidates.is_empty()).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(crate::theme::ink_2())
+                                .child(tr!(
+                                    "授权 MCP 访问私有网盘与账号（默认全部禁止）",
+                                    "授權 MCP 存取私有雲端硬碟與帳號（預設全部禁止）",
+                                    "Authorize MCP access to private storage & accounts (all denied by default)"
+                                )),
+                        )
+                        .child(
+                            div().flex().flex_wrap().gap(px(8.)).children(
+                                grant_candidates.into_iter().enumerate().map(
+                                    |(idx, (grant_key, label))| {
+                                        let active = grants.iter().any(|g| g == &grant_key);
+                                        widgets::chip(
+                                            gpui_kit::SharedString::from(format!(
+                                                "mcp-grant-{idx}"
+                                            )),
+                                            gpui_kit::SharedString::from(label),
+                                            active,
+                                            Toward::Right,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let k = grant_key.clone();
+                                                this.change_control(
+                                                    Line::Mcp,
+                                                    |c, cx| c.toggle_mcp_storage_grant(k, cx),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    },
+                                ),
+                            ),
+                        )
+                }))
                 .children(mcp_running.map(|(port, token)| {
                     let display_token = if mcp_shown {
                         token.clone()
@@ -574,17 +701,14 @@ impl SettingsView {
                                 ),
                         )
                 }))
-                .children(self.control_error(Line::Mcp)),
+                .children(
+                    self.control_error(Line::Mcp)
+                        .or_else(|| sync_mcp_err.map(widgets::error_text)),
+                ),
         ));
 
-        // 历史内置 PikPak 遗留凭据清理（绝不自动移交任何插件；仅当检测到旧表仍有记录时展示一次性清除入口）
-        let has_legacy_pikpak = self
-            .tasks
-            .read(cx)
-            .service()
-            .has_legacy_pikpak_credentials()
-            .unwrap_or(false);
-        if has_legacy_pikpak {
+        // 历史内置 PikPak 遗留凭据清理（绝不自动移交任何插件；仅当缓存检测到旧表仍有记录时展示一次性清除入口）
+        if self.control.has_legacy_pikpak {
             rows.push(row(
                 tr!(
                     "历史 PikPak 凭据",
@@ -611,6 +735,9 @@ impl SettingsView {
                                 .clear_legacy_pikpak_credentials()
                                 .map(|_| ())
                                 .map_err(|err| crate::i18n::error(&err));
+                            if res.is_ok() {
+                                this.control.has_legacy_pikpak = false;
+                            }
                             this.control.error = res
                                 .err()
                                 .map(|reason| (Line::LegacyPikPak, ControlError::Operation(reason)));

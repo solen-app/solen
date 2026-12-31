@@ -5,10 +5,10 @@ use gpui_kit::{Context, IntoElement, ParentElement as _, SharedString, Styled as
 
 use super::{COLUMN_LEFT, Shell};
 use crate::settings::Section;
-use crate::tasks::{NoticeAction, Quit, Tasks};
+use crate::tasks::{NoticeAction, NoticeContent, Quit, Tasks};
 use crate::theme;
 use crate::ui::{self, PAD};
-use crate::widgets::{Button, Kind};
+use crate::widgets::{self, Button, Kind};
 
 /// 同时显示几条。
 const SHOWN: usize = 4;
@@ -71,14 +71,12 @@ impl Shell {
             .rev()
             .map(|notice| {
                 let id = notice.id;
-                let border = if matches!(
-                    notice.content,
-                    crate::tasks::NoticeContent::FirstAutoStartFolder(_)
-                        | crate::tasks::NoticeContent::SoftwareRendering { .. }
-                ) {
-                    theme::outline()
-                } else {
-                    theme::alpha(theme::warn(), 0.35)
+                let is_toast = matches!(notice.content, NoticeContent::Toast(_));
+                let border = match notice.content {
+                    NoticeContent::Toast(_) => theme::alpha(theme::accent(), 0.42),
+                    NoticeContent::FirstAutoStartFolder(_)
+                    | NoticeContent::SoftwareRendering { .. } => theme::outline(),
+                    _ => theme::alpha(theme::warn(), 0.35),
                 };
                 let text = notice.display_text(self.home.as_deref());
                 match notice.action {
@@ -203,6 +201,19 @@ impl Shell {
                                     )),
                                 ),
                         ),
+                    None if is_toast => ui::card(border)
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(widgets::dot(gpui_kit::rgb(0x4AE3A7).into(), 7.))
+                        .child(div().flex_1().min_w_0().child(SharedString::from(text)))
+                        .child(
+                            Button::new(("dismiss", id), tr!("关闭", "關閉", "Close"), Kind::Text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.tasks
+                                        .update(cx, |tasks, cx| tasks.dismiss_notice(id, cx));
+                                })),
+                        ),
                     None => ui::card(border)
                         .flex()
                         .items_start()
@@ -218,7 +229,7 @@ impl Shell {
                 }
             })
             .collect();
-        let bottom_offset = if standby { 62. } else { PAD };
+        let bottom_offset = if standby { 84. } else { PAD };
         div()
             .absolute()
             .bottom(px(bottom_offset))

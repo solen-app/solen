@@ -27,9 +27,9 @@ use crate::video::{
     MergedVideoWork, MergedWorkDetail, NewIsolatedFavorite, NewPluginInstance, PluginInstance,
     ResolvedEpisodePlayable, SearchHistoryItem, SourceQueryState, SourceQueryStatus,
     TorrentFilesResult, TorrentSearchAggregate, TorrentSourceHit, UpdatePluginInstance,
-    VideoBrowseResult, VideoSearchPageResult, VideoSourceLineGroup, WorkSourceRef,
-    build_clean_magnet_uri, collect_episode_names_from_detail, merge_torrent_hits,
-    merge_video_works, normalize_instance_url, parse_batch_import_input, video_source_key,
+    VIDEO_CATALOG_CACHE_TTL_SECS, VideoBrowseResult, VideoSearchPageResult, VideoSourceLineGroup,
+    VideoUiPrefs, WorkSourceRef, build_clean_magnet_uri, merge_torrent_hits, merge_video_works,
+    normalize_instance_url, parse_batch_import_input, video_source_key,
 };
 use crate::{Error, TaskId, video_store};
 
@@ -64,14 +64,29 @@ fn sanitize_timeout_reason(err: &PluginError, timeout_ms: u64) -> SourceQuerySta
     }
 }
 
-/// 区分远端节点真实故障与本地取消/本地槽位排队拥塞：
-/// 仅远端节点自身错误或超时计入熔断连续失败计数，绝不因本地取消或本地槽位满误熔断健康实例。
+/// 区分远端节点真实故障与本地取消/本地槽位排队拥塞/同进程连带复位：
+/// 仅远端节点自身错误或超时计入熔断连续失败计数，绝不因本地取消、排队或连带重启误熔断健康实例。
 fn should_record_instance_failure(err: &PluginError) -> bool {
     match err {
-        PluginError::Cancelled | PluginError::Replacing => false,
+        PluginError::Cancelled | PluginError::Replacing | PluginError::CollateralReset(_) => false,
         PluginError::Other(msg) if msg == solen_plugin::LOCAL_SLOT_BUSY_REASON => false,
         _ => true,
     }
+}
+
+#[derive(Clone, Copy)]
+struct InstanceAccessPolicy {
+    now_ms: i64,
+    allow_adult: bool,
+    allow_half_open: bool,
+}
+
+struct CrossSourceSearchRequest {
+    query: String,
+    include_video: bool,
+    include_torrent: bool,
+    include_adult: bool,
+    only_instance_id: Option<String>,
 }
 
 /// 解析目标来源（有显式实例或无实例直连的插件源）。
@@ -122,11 +137,25 @@ impl Handle {
         Ok(inst)
     }
 
-    /// 更新指定实例的名称、字段、启停或成人标记。
+    /// 更新指定实例的名称、字段、启停或成人标记（同步校验字段契约并清除该实例的持久化分类缓存）。
     pub fn update_plugin_instance(
         &self,
         input: UpdatePluginInstance,
     ) -> Result<PluginInstance, Error> {
+        if let Some(ref new_fields) = input.fields {
+            let existing = self
+                .shared
+                .write(|tx| video_store::get_instance(tx, &input.id))?
+                .ok_or_else(|| Error::InvalidInput(format!("实例 {} 不存在", input.id)))?;
+            if let Ok(runner) = self
+                .shared
+                .ensure_contract_plugin(&existing.plugin_id, existing.contract)
+            {
+                let spec = Shared::instances_spec_for(&runner, existing.contract);
+                crate::video::validate_instance_fields_against_spec(new_fields, spec.as_ref())
+                    .map_err(Error::InvalidInput)?;
+            }
+        }
         let now = unix_now();
         let inst = self
             .shared
@@ -262,6 +291,44 @@ impl Handle {
     // 影视聚合浏览、详情、自动切源、拆开合并与追更
     // -----------------------------------------------------------------------
 
+    /// 读取持久化的影视功能区界面偏好（上次选中主片源与 18+ 内容显隐开关）。
+    pub fn get_video_ui_prefs(&self) -> Result<VideoUiPrefs, Error> {
+        self.shared.write(video_store::get_video_ui_prefs)
+    }
+
+    /// 更新并持久化影视功能区界面偏好。
+    pub fn set_video_ui_prefs(
+        &self,
+        selected_instance_id: Option<String>,
+        show_adult: bool,
+    ) -> Result<(), Error> {
+        self.shared.write(|tx| {
+            video_store::set_video_ui_prefs(tx, selected_instance_id.as_deref(), show_adult)
+        })
+    }
+
+    /// 同步读取 SQLite 中已持久化的各片源分类目录元数据（毫秒级，不发任何网络请求）。
+    pub fn cached_video_catalog_metas(
+        &self,
+        include_adult: bool,
+    ) -> Result<Vec<InstanceCatalogMeta>, Error> {
+        self.shared.cached_video_catalog_metas(include_adult)
+    }
+
+    /// 仅针对单个片源实例按需拉取并持久化其原生分类目录（不向其余未选中片源发请求）。
+    pub fn refresh_video_catalog_meta_for_instance(
+        &self,
+        instance_id: String,
+        force_refresh: bool,
+    ) -> JoinHandle<Result<Option<InstanceCatalogMeta>, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            shared
+                .refresh_video_catalog_meta_for_instance(&instance_id, force_refresh)
+                .await
+        })
+    }
+
     /// 跨健康非成人影视源拉取分类列表（去重兼容接口）。
     pub fn video_categories(&self) -> JoinHandle<Result<Vec<VideoCategory>, Error>> {
         let shared = self.shared.clone();
@@ -288,15 +355,31 @@ impl Handle {
         self.video_browse_fanout(query, BTreeMap::new(), BTreeMap::new(), only_instance_id)
     }
 
-    /// 按实例精准扇出分类 ID 与分页游标的跨源并发浏览：
-    /// - `per_source_categories` 非空时，每个源仅发送属于它自己的真实 `category_id`（不在此映射中的源自动跳过）；
-    /// - `per_source_cursors` 非空时进入续页模式，仅向仍有游标的源并发请求下一页。
+    /// 按实例精准扇出分类 ID 与分页游标的跨源并发浏览（默认隐藏成人源）。
     pub fn video_browse_fanout(
         &self,
         query: VideoBrowseQuery,
         per_source_categories: BTreeMap<String, String>,
         per_source_cursors: BTreeMap<String, String>,
         only_instance_id: Option<String>,
+    ) -> JoinHandle<Result<VideoBrowseResult, Error>> {
+        self.video_browse_fanout_with_options(
+            query,
+            per_source_categories,
+            per_source_cursors,
+            only_instance_id,
+            false,
+        )
+    }
+
+    /// 按实例精准扇出分类 ID、分页游标与 `include_adult` 开关的影视浏览（单片源切入自动支持半开恢复）。
+    pub fn video_browse_fanout_with_options(
+        &self,
+        query: VideoBrowseQuery,
+        per_source_categories: BTreeMap<String, String>,
+        per_source_cursors: BTreeMap<String, String>,
+        only_instance_id: Option<String>,
+        include_adult: bool,
     ) -> JoinHandle<Result<VideoBrowseResult, Error>> {
         let shared = self.shared.clone();
         self.runtime().spawn(async move {
@@ -306,6 +389,7 @@ impl Handle {
                     per_source_categories,
                     per_source_cursors,
                     only_instance_id.as_deref(),
+                    include_adult,
                 )
                 .await
         })
@@ -473,6 +557,17 @@ impl Handle {
         Ok(following)
     }
 
+    /// 将指定追更作品的新集提醒计数清零（用户打开详情页查看后调用）。
+    pub fn mark_followed_work_seen(&self, merge_key: &str) -> Result<bool, Error> {
+        let changed = self
+            .shared
+            .write(|tx| video_store::mark_followed_work_seen(tx, merge_key))?;
+        if changed {
+            self.shared.events.send(Event::VideoStateChanged);
+        }
+        Ok(changed)
+    }
+
     /// 巡检全部追更作品的最新剧集，增量比对新集并可选自动入队。
     pub fn check_followed_works_updates(
         &self,
@@ -581,7 +676,7 @@ impl Handle {
     // `⌘K` 跨源并发流式聚合搜索（影视 + 磁力）
     // -----------------------------------------------------------------------
 
-    /// 启动跨源流式并发搜索（`video` 与 `torrent` 实例逐源返回即时推入接收通道，超时/熔断互不阻塞）。
+    /// 启动跨源流式并发搜索（`18+` 过滤与持久化影视界面偏好 `video_ui_prefs.show_adult` 严格对齐）。
     pub fn start_cross_source_search(
         &self,
         query: String,
@@ -591,14 +686,45 @@ impl Handle {
         mpsc::UnboundedReceiver<CrossSourceSearchChunk>,
         CancellationToken,
     ) {
+        let show_adult = self
+            .shared
+            .write(video_store::get_video_ui_prefs)
+            .map(|p| p.show_adult)
+            .unwrap_or(false);
+        self.start_cross_source_search_scoped(
+            query,
+            include_video,
+            include_torrent,
+            show_adult,
+            None,
+        )
+    }
+
+    /// 启动带 `include_adult` 与可选单片源限定范围的跨源流式并发搜索（随到随显，取消旧词立停）。
+    pub fn start_cross_source_search_scoped(
+        &self,
+        query: String,
+        include_video: bool,
+        include_torrent: bool,
+        include_adult: bool,
+        only_instance_id: Option<String>,
+    ) -> (
+        mpsc::UnboundedReceiver<CrossSourceSearchChunk>,
+        CancellationToken,
+    ) {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let shared = self.shared.clone();
         let cancel_bg = cancel.clone();
+        let request = CrossSourceSearchRequest {
+            query,
+            include_video,
+            include_torrent,
+            include_adult,
+            only_instance_id,
+        };
         self.runtime().spawn(async move {
-            shared
-                .run_cross_source_search(query, include_video, include_torrent, tx, cancel_bg)
-                .await;
+            shared.run_cross_source_search(request, tx, cancel_bg).await;
         });
         (rx, cancel)
     }
@@ -740,14 +866,14 @@ impl Shared {
     }
 
     /// 严格解析并校验某来源当前是否允许被调用：
-    /// 若实例已删除、已停用、标为成人内容、处于熔断期，或所属多源插件缺失实例配置，一律拒绝（绝不回退为 `payload = None`）。
+    /// 若实例已删除、已停用、未开启成人模式时的成人源，或所属多源插件缺失实例配置，一律拒绝（绝不回退为 `payload = None`）。
     fn resolve_usable_instance(
         runner: &Runner,
         instances_map: &BTreeMap<String, PluginInstance>,
         plugin_id: &str,
         instance_id: Option<&str>,
         contract: InstanceContractKind,
-        now_ms: i64,
+        policy: InstanceAccessPolicy,
     ) -> Result<Option<PluginInstance>, String> {
         let requires_instance = Self::instances_spec_for(runner, contract).is_some();
         let clean_id = instance_id.map(str::trim).filter(|s| !s.is_empty());
@@ -762,10 +888,10 @@ impl Shared {
                 if !inst.enabled {
                     return Err("该实例已停用".to_owned());
                 }
-                if inst.is_adult {
+                if inst.is_adult && !policy.allow_adult {
                     return Err("成人实例默认不参与自动请求".to_owned());
                 }
-                if inst.is_circuit_open(now_ms) {
+                if inst.is_circuit_open(policy.now_ms) && !policy.allow_half_open {
                     return Err("该节点处于熔断冷却期，已自动跳过".to_owned());
                 }
                 Ok(Some(inst.clone()))
@@ -786,12 +912,15 @@ impl Shared {
         proxy_url_for(&proxy, &probe).map_err(plugin_err_to_app)
     }
 
-    /// 收集指定契约类型的全部启用非成人目标（含带 `instances` 插件的已启用实例，及不带 `instances` 的直连插件）。
+    /// 收集指定契约类型的活跃目标：
+    /// - `include_adult`: 是否包含标记为 `is_adult` 的实例；
+    /// - 当显式指定 `only_instance_id` 时，允许对冷却中节点执行半开探测恢复（成功后自动清零熔断）。
     fn collect_active_targets(
         &self,
         contract: InstanceContractKind,
         require_op: Op,
         only_instance_id: Option<&str>,
+        include_adult: bool,
     ) -> Result<(Vec<ResolvedTarget>, Vec<SourceQueryStatus>), Error> {
         let now_ms = unix_now_ms();
         let all_instances = self.write(|tx| video_store::list_instances(tx, Some(contract)))?;
@@ -805,6 +934,7 @@ impl Shared {
 
         let mut targets = Vec::new();
         let mut skipped_statuses = Vec::new();
+        let single_half_open = only_instance_id.is_some();
 
         for info in self.plugins_list() {
             if !info.enabled || matches!(info.state, crate::PluginState::Broken(_)) {
@@ -834,7 +964,7 @@ impl Shared {
             if has_instances_spec {
                 let list = by_plugin.remove(&info.id).unwrap_or_default();
                 for inst in list {
-                    if !inst.enabled || inst.is_adult {
+                    if !inst.enabled || (inst.is_adult && !include_adult) {
                         continue;
                     }
                     if let Some(only_id) = only_instance_id
@@ -842,7 +972,7 @@ impl Shared {
                     {
                         continue;
                     }
-                    if inst.is_circuit_open(now_ms) {
+                    if inst.is_circuit_open(now_ms) && !single_half_open {
                         skipped_statuses.push(SourceQueryStatus {
                             plugin_id: info.id.clone(),
                             instance_id: Some(inst.id.clone()),
@@ -912,10 +1042,20 @@ impl Shared {
                         },
                     };
                 };
-                let proxy = shared
-                    .proxy_for_video_plugin(&inst.plugin_id)
-                    .ok()
-                    .flatten();
+                let proxy = match shared.proxy_for_video_plugin(&inst.plugin_id) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return SourceQueryStatus {
+                            plugin_id: inst.plugin_id,
+                            instance_id: Some(inst.id),
+                            source_name: inst.name,
+                            contract: inst.contract,
+                            state: SourceQueryState::Failed {
+                                message: format!("代理配置无效：{err}"),
+                            },
+                        };
+                    }
+                };
                 let started = Instant::now();
                 let res = match inst.contract {
                     InstanceContractKind::Video => {
@@ -1206,18 +1346,171 @@ impl Shared {
         }
     }
 
+    fn cached_video_catalog_metas(
+        &self,
+        include_adult: bool,
+    ) -> Result<Vec<InstanceCatalogMeta>, Error> {
+        let (instances, db_cache) = self.write(|tx| {
+            Ok((
+                video_store::list_instances(tx, Some(InstanceContractKind::Video))?,
+                video_store::list_catalog_cache(tx)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for inst in instances {
+            if !inst.enabled || (inst.is_adult && !include_adult) {
+                continue;
+            }
+            if let Some(row) = db_cache.get(&inst.id) {
+                let meta = InstanceCatalogMeta {
+                    plugin_id: inst.plugin_id.clone(),
+                    instance_id: Some(inst.id.clone()),
+                    source_name: inst.name.clone(),
+                    categories: row.categories.clone(),
+                    filters: row.filters.clone(),
+                };
+                if let Ok(mut guard) = self.video_catalog_cache.lock() {
+                    guard.1.insert(meta.source_key(), meta.clone());
+                }
+                out.push(meta);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn refresh_video_catalog_meta_for_instance(
+        self: &Arc<Self>,
+        instance_id: &str,
+        force_refresh: bool,
+    ) -> Result<Option<InstanceCatalogMeta>, Error> {
+        let now_secs = unix_now();
+        let (inst_opt, db_row, show_adult) = self.write(|tx| {
+            let prefs = video_store::get_video_ui_prefs(tx)?;
+            let inst = video_store::get_instance(tx, instance_id)?;
+            let row = if inst.is_some() {
+                video_store::list_catalog_cache(tx)?.remove(instance_id)
+            } else {
+                None
+            };
+            Ok((inst, row, prefs.show_adult))
+        })?;
+        let Some(inst) = inst_opt else {
+            return Ok(None);
+        };
+        if inst.contract != InstanceContractKind::Video
+            || !inst.enabled
+            || (inst.is_adult && !show_adult)
+        {
+            return Ok(None);
+        }
+        if !force_refresh
+            && let Some(row) = &db_row
+            && now_secs.saturating_sub(row.updated_at) <= VIDEO_CATALOG_CACHE_TTL_SECS
+        {
+            let meta = InstanceCatalogMeta {
+                plugin_id: inst.plugin_id.clone(),
+                instance_id: Some(inst.id.clone()),
+                source_name: inst.name.clone(),
+                categories: row.categories.clone(),
+                filters: row.filters.clone(),
+            };
+            if let Ok(mut guard) = self.video_catalog_cache.lock() {
+                guard.1.insert(meta.source_key(), meta.clone());
+            }
+            return Ok(Some(meta));
+        }
+
+        let runner = self.ensure_contract_plugin(&inst.plugin_id, InstanceContractKind::Video)?;
+        if !runner.plugin().manifest.ops.contains(&Op::VideoCategories) {
+            return Ok(None);
+        }
+        self.plugins
+            .ensure_runtimes()
+            .await
+            .map_err(plugin_err_to_app)?;
+        let epoch_before = self.video_catalog_cache.lock().map_or(0, |guard| guard.0);
+        let proxy = self.proxy_for_video_plugin(&inst.plugin_id)?;
+        let payload = inst.to_call_payload();
+        let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS);
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        match runner
+            .video_categories(Some(&payload), proxy.as_ref(), Some(timeout), &cancel)
+            .await
+        {
+            Ok(output) => {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                let updated_at = unix_now();
+                let epoch_unchanged = self
+                    .video_catalog_cache
+                    .lock()
+                    .is_ok_and(|guard| guard.0 == epoch_before);
+                if epoch_unchanged {
+                    let _ = self.write(|tx| {
+                        video_store::record_instance_success(tx, &inst.id, elapsed, updated_at)?;
+                        video_store::upsert_catalog_cache(
+                            tx,
+                            &inst.id,
+                            &output.categories,
+                            output.filters.as_ref(),
+                            updated_at,
+                        )
+                    });
+                }
+                let meta = InstanceCatalogMeta {
+                    plugin_id: inst.plugin_id.clone(),
+                    instance_id: Some(inst.id.clone()),
+                    source_name: inst.name.clone(),
+                    categories: output.categories,
+                    filters: output.filters,
+                };
+                if let Ok(mut guard) = self.video_catalog_cache.lock()
+                    && guard.0 == epoch_before
+                {
+                    guard.1.insert(meta.source_key(), meta.clone());
+                }
+                Ok(Some(meta))
+            }
+            Err(err) => {
+                if should_record_instance_failure(&err) {
+                    let _ = self.write(|tx| {
+                        video_store::record_instance_failure(
+                            tx,
+                            &inst.id,
+                            unix_now_ms(),
+                            unix_now(),
+                        )?;
+                        Ok(())
+                    });
+                }
+                Err(plugin_err_to_app(err))
+            }
+        }
+    }
+
     async fn video_catalog_metas(
         self: &Arc<Self>,
         force_refresh: bool,
     ) -> Result<Vec<InstanceCatalogMeta>, Error> {
-        let (targets, _) =
-            self.collect_active_targets(InstanceContractKind::Video, Op::VideoCategories, None)?;
+        let (targets, _) = self.collect_active_targets(
+            InstanceContractKind::Video,
+            Op::VideoCategories,
+            None,
+            false,
+        )?;
         if targets.is_empty() {
             return Ok(Vec::new());
         }
 
+        let now_secs = unix_now();
+        let db_cache = if !force_refresh {
+            self.write(video_store::list_catalog_cache)?
+        } else {
+            BTreeMap::new()
+        };
+
         let mut cached_map = BTreeMap::new();
-        let start_epoch = if let Ok(guard) = self.video_catalog_cache.lock() {
+        let start_epoch = if let Ok(mut guard) = self.video_catalog_cache.lock() {
             if !force_refresh {
                 for target in &targets {
                     let key = video_source_key(
@@ -1226,6 +1519,19 @@ impl Shared {
                     );
                     if let Some(meta) = guard.1.get(&key) {
                         cached_map.insert(key, meta.clone());
+                    } else if let Some(inst) = &target.instance
+                        && let Some(row) = db_cache.get(&inst.id)
+                        && now_secs.saturating_sub(row.updated_at) <= VIDEO_CATALOG_CACHE_TTL_SECS
+                    {
+                        let meta = InstanceCatalogMeta {
+                            plugin_id: target.plugin_id.clone(),
+                            instance_id: Some(inst.id.clone()),
+                            source_name: target.source_name.clone(),
+                            categories: row.categories.clone(),
+                            filters: row.filters.clone(),
+                        };
+                        guard.1.insert(key.clone(), meta.clone());
+                        cached_map.insert(key, meta);
                     }
                 }
             }
@@ -1275,6 +1581,17 @@ impl Shared {
                 if let Ok((target, Ok(output))) = joined {
                     let inst_id = target.instance.as_ref().map(|i| i.id.clone());
                     let key = video_source_key(&target.plugin_id, inst_id.as_deref());
+                    if let Some(id) = inst_id.as_deref() {
+                        let _ = self.write(|tx| {
+                            video_store::upsert_catalog_cache(
+                                tx,
+                                id,
+                                &output.categories,
+                                output.filters.as_ref(),
+                                unix_now(),
+                            )
+                        });
+                    }
                     let meta = InstanceCatalogMeta {
                         plugin_id: target.plugin_id,
                         instance_id: inst_id,
@@ -1325,11 +1642,13 @@ impl Shared {
         per_source_categories: BTreeMap<String, String>,
         per_source_cursors: BTreeMap<String, String>,
         only_instance_id: Option<&str>,
+        include_adult: bool,
     ) -> Result<VideoBrowseResult, Error> {
         let (targets, mut statuses) = self.collect_active_targets(
             InstanceContractKind::Video,
             Op::VideoBrowse,
             only_instance_id,
+            include_adult,
         )?;
         if targets.is_empty() {
             return Ok(VideoBrowseResult {
@@ -1527,6 +1846,7 @@ impl Shared {
             InstanceContractKind::Video,
             Op::VideoSearch,
             only_instance_id,
+            false,
         )?;
         if targets.is_empty() {
             return Ok(VideoSearchPageResult {
@@ -1712,11 +2032,17 @@ impl Shared {
         let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS);
         let cancel = CancellationToken::new();
         let now_ms = unix_now_ms();
-        let instances_map: BTreeMap<String, PluginInstance> = self
-            .write(|tx| video_store::list_instances(tx, Some(InstanceContractKind::Video)))?
-            .into_iter()
-            .map(|i| (i.id.clone(), i))
-            .collect();
+        let (instances_map, allow_adult) = self.write(|tx| {
+            let list = video_store::list_instances(tx, Some(InstanceContractKind::Video))?;
+            let prefs = video_store::get_video_ui_prefs(tx)?;
+            Ok((
+                list.into_iter()
+                    .map(|i| (i.id.clone(), i))
+                    .collect::<BTreeMap<_, _>>(),
+                prefs.show_adult,
+            ))
+        })?;
+        let single_source_detail = work.sources.len() == 1;
 
         let mut set = tokio::task::JoinSet::new();
         for (idx, mut src) in work.sources.clone().into_iter().enumerate() {
@@ -1743,7 +2069,11 @@ impl Shared {
                     &src.plugin_id,
                     Some(&src.instance_id),
                     InstanceContractKind::Video,
-                    now_ms,
+                    InstanceAccessPolicy {
+                        now_ms,
+                        allow_adult,
+                        allow_half_open: single_source_detail,
+                    },
                 ) {
                     Ok(v) => v,
                     Err(reason) => {
@@ -1761,7 +2091,20 @@ impl Shared {
                         );
                     }
                 };
-                let proxy = shared.proxy_for_video_plugin(&src.plugin_id).ok().flatten();
+                let proxy = match shared.proxy_for_video_plugin(&src.plugin_id) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return (
+                            idx,
+                            None,
+                            VideoSourceLineGroup {
+                                source: src,
+                                lines: Vec::new(),
+                                error: Some(format!("代理配置无效：{err}")),
+                            },
+                        );
+                    }
+                };
                 let payload = inst_opt.as_ref().map(PluginInstance::to_call_payload);
                 let started = Instant::now();
                 let res = runner
@@ -1822,38 +2165,53 @@ impl Shared {
             });
         }
 
-        let mut ordered: Vec<Option<VideoSourceLineGroup>> = vec![None; work.sources.len()];
+        let mut ordered: Vec<Option<(Option<solen_plugin::VideoWork>, VideoSourceLineGroup)>> =
+            vec![None; work.sources.len()];
         while let Some(joined) = set.join_next().await {
             if let Ok((idx, enriched_work, group)) = joined {
-                if let Some(ew) = enriched_work {
-                    if work.summary.is_none() && ew.summary.is_some() {
-                        work.summary = ew.summary;
-                    }
-                    if work.poster.is_none() && ew.poster.is_some() {
-                        work.poster = ew.poster;
-                    }
-                    if work.region.is_none() && ew.region.is_some() {
-                        work.region = ew.region;
-                    }
-                    if work.rating.is_none() && ew.rating.is_some() {
-                        work.rating = ew.rating;
-                    }
-                    if let Some(ids) = ew.identities {
-                        if work.identities.tmdb.is_none() {
-                            work.identities.tmdb = ids.tmdb;
-                        }
-                        if work.identities.douban.is_none() {
-                            work.identities.douban = ids.douban;
-                        }
-                        if work.identities.imdb.is_none() {
-                            work.identities.imdb = ids.imdb;
-                        }
-                    }
-                }
-                ordered[idx] = Some(group);
+                ordered[idx] = Some((enriched_work, group));
             }
         }
-        let source_groups: Vec<VideoSourceLineGroup> = ordered.into_iter().flatten().collect();
+        let mut source_groups: Vec<VideoSourceLineGroup> = Vec::with_capacity(work.sources.len());
+        for (enriched_work, group) in ordered.into_iter().flatten() {
+            if let Some(ew) = enriched_work {
+                if let Some(ew_sum) = ew.summary.filter(|s| !s.trim().is_empty()) {
+                    let replace_summary = match work.summary.as_deref() {
+                        None => true,
+                        Some(cur) => {
+                            let cur_trunc = cur.ends_with("...") || cur.ends_with('…');
+                            let new_trunc = ew_sum.ends_with("...") || ew_sum.ends_with('…');
+                            (cur_trunc && !new_trunc)
+                                || ew_sum.chars().count() > cur.chars().count() + 12
+                        }
+                    };
+                    if replace_summary {
+                        work.summary = Some(ew_sum);
+                    }
+                }
+                if work.poster.is_none() && ew.poster.is_some() {
+                    work.poster = ew.poster;
+                }
+                if work.region.is_none() && ew.region.is_some() {
+                    work.region = ew.region;
+                }
+                if work.rating.is_none() && ew.rating.is_some() {
+                    work.rating = ew.rating;
+                }
+                if let Some(ids) = ew.identities {
+                    if work.identities.tmdb.is_none() {
+                        work.identities.tmdb = ids.tmdb;
+                    }
+                    if work.identities.douban.is_none() {
+                        work.identities.douban = ids.douban;
+                    }
+                    if work.identities.imdb.is_none() {
+                        work.identities.imdb = ids.imdb;
+                    }
+                }
+            }
+            source_groups.push(group);
+        }
         Ok(MergedWorkDetail {
             work,
             source_groups,
@@ -1874,11 +2232,16 @@ impl Shared {
             .await
             .map_err(plugin_err_to_app)?;
 
-        let instances_map: BTreeMap<String, PluginInstance> = self
-            .write(|tx| video_store::list_instances(tx, Some(InstanceContractKind::Video)))?
-            .into_iter()
-            .map(|i| (i.id.clone(), i))
-            .collect();
+        let (instances_map, allow_adult) = self.write(|tx| {
+            let list = video_store::list_instances(tx, Some(InstanceContractKind::Video))?;
+            let prefs = video_store::get_video_ui_prefs(tx)?;
+            Ok((
+                list.into_iter()
+                    .map(|i| (i.id.clone(), i))
+                    .collect::<BTreeMap<_, _>>(),
+                prefs.show_adult,
+            ))
+        })?;
 
         // 构造候选尝试序列：1) 首选实例首选线路；2) 同实例其他线路同集名；3) 其他实例同集名
         struct Candidate<'a> {
@@ -1890,12 +2253,17 @@ impl Shared {
         let mut plan: Vec<Candidate<'_>> = Vec::new();
         let target_norm = normalize_ep_match(episode_name);
 
-        // 1. 首选实例首选线路
+        // 1. 首选实例首选线路（按 (plugin_id, instance_id) 配对排除，防止无实例插件 instance_id == "" 误伤其他无实例插件）
+        let mut preferred_pair: Option<(&str, &str)> = None;
         if let Some(pref_group) = detail
             .source_groups
             .iter()
             .find(|g| g.source.instance_id == preferred_instance_id)
         {
+            preferred_pair = Some((
+                pref_group.source.plugin_id.as_str(),
+                pref_group.source.instance_id.as_str(),
+            ));
             if let Some(pref_line) = pref_group.lines.iter().find(|l| l.id == preferred_line_id) {
                 plan.push(Candidate {
                     group: pref_group,
@@ -1926,7 +2294,10 @@ impl Shared {
 
         // 3. 其他已合并实例按延迟排序匹配同一集
         for group in &detail.source_groups {
-            if group.source.instance_id == preferred_instance_id || group.source.circuit_open {
+            let is_preferred = preferred_pair.is_some_and(|(pid, iid)| {
+                group.source.plugin_id == pid && group.source.instance_id == iid
+            });
+            if is_preferred || group.source.circuit_open {
                 continue;
             }
             for line in &group.lines {
@@ -1976,7 +2347,11 @@ impl Shared {
                 &cand.group.source.plugin_id,
                 Some(&cand.group.source.instance_id),
                 InstanceContractKind::Video,
-                unix_now_ms(),
+                InstanceAccessPolicy {
+                    now_ms: unix_now_ms(),
+                    allow_adult,
+                    allow_half_open: attempt_idx == 0,
+                },
             ) {
                 Ok(v) => v,
                 Err(reason) => {
@@ -1990,10 +2365,19 @@ impl Shared {
                     continue;
                 }
             };
-            let proxy = self
-                .proxy_for_video_plugin(&cand.group.source.plugin_id)
-                .ok()
-                .flatten();
+            let proxy = match self.proxy_for_video_plugin(&cand.group.source.plugin_id) {
+                Ok(p) => p,
+                Err(err) => {
+                    last_error = format!("代理配置无效：{err}");
+                    if attempt_idx == 0 {
+                        first_failure = Some(format!(
+                            "{} / {}",
+                            cand.group.source.instance_name, cand.line.name
+                        ));
+                    }
+                    continue;
+                }
+            };
             let payload = inst_opt.as_ref().map(PluginInstance::to_call_payload);
             let started = Instant::now();
             match runner
@@ -2057,16 +2441,20 @@ impl Shared {
         )))
     }
 
-    async fn check_followed_works_updates(
+    pub(super) async fn check_followed_works_updates(
         self: &Arc<Self>,
         folder: Option<PathBuf>,
     ) -> Result<Vec<FollowUpdateItem>, Error> {
+        let _guard = self.follow_check_gate.lock().await;
         let followed = self.write(video_store::list_followed_works)?;
         if followed.is_empty() {
             return Ok(Vec::new());
         }
         let mut updates = Vec::new();
         for mut fw in followed {
+            if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             let synthetic_work = MergedVideoWork {
                 merge_key: fw.merge_key.clone(),
                 title: fw.title.clone(),
@@ -2088,36 +2476,21 @@ impl Shared {
             let Ok(detail) = self.video_work_detail(synthetic_work).await else {
                 continue;
             };
-            let known_set: BTreeSet<String> = fw.known_episodes.iter().cloned().collect();
-            let mut new_eps: Vec<(String, String, String, String)> = Vec::new();
-            let mut all_names: Vec<String> = fw.known_episodes.clone();
-            let mut seen_names: BTreeSet<String> = known_set.clone();
+            let mut seen_norm: BTreeSet<String> = fw
+                .known_episodes
+                .iter()
+                .map(|s| normalize_ep_match(s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut candidate_new_eps: Vec<(String, String, String, String)> = Vec::new();
 
             for group in &detail.source_groups {
                 if let Some(first_line) = group.lines.first() {
-                    let fake_detail = solen_plugin::VideoDetail {
-                        work: solen_plugin::VideoWork {
-                            id: group.source.work_id.clone(),
-                            title: fw.title.clone(),
-                            year: fw.year,
-                            kind: fw.kind.clone(),
-                            region: None,
-                            language: None,
-                            poster: None,
-                            summary: None,
-                            episodes_total: None,
-                            rating: None,
-                            update_badge: None,
-                            identities: None,
-                        },
-                        lines: group.lines.clone(),
-                    };
-                    let _ = collect_episode_names_from_detail(&fake_detail);
                     for ep in &first_line.episodes {
                         let clean = ep.name.trim().to_owned();
-                        if !clean.is_empty() && seen_names.insert(clean.clone()) {
-                            all_names.push(clean.clone());
-                            new_eps.push((
+                        let norm = normalize_ep_match(&clean);
+                        if !clean.is_empty() && !norm.is_empty() && seen_norm.insert(norm) {
+                            candidate_new_eps.push((
                                 group.source.instance_id.clone(),
                                 first_line.id.clone(),
                                 ep.id.clone(),
@@ -2129,10 +2502,13 @@ impl Shared {
             }
 
             let mut enqueued_count = 0usize;
+            let mut recorded_new_eps: Vec<(String, String)> = Vec::new();
+            let mut all_names: Vec<String> = fw.known_episodes.clone();
             if fw.auto_enqueue {
-                for (inst_id, line_id, ep_id, ep_name) in &new_eps {
+                for (inst_id, line_id, ep_id, ep_name) in candidate_new_eps {
+                    // 仅当解析与入队均成功时才记入 known_episodes，防止临时网络波动或磁盘未就绪导致静默永久漏集
                     if let Ok(resolved) = self
-                        .video_resolve_with_failover(&detail, inst_id, line_id, ep_id, ep_name)
+                        .video_resolve_with_failover(&detail, &inst_id, &line_id, &ep_id, &ep_name)
                         .await
                     {
                         let safe_headers =
@@ -2149,21 +2525,38 @@ impl Shared {
                             .is_ok()
                         {
                             enqueued_count += 1;
+                            all_names.push(ep_name.clone());
+                            recorded_new_eps.push((ep_id, ep_name));
                         }
                     }
                 }
+            } else {
+                for (_, _, ep_id, ep_name) in candidate_new_eps {
+                    all_names.push(ep_name.clone());
+                    recorded_new_eps.push((ep_id, ep_name));
+                }
             }
 
-            let added_count = u32::try_from(new_eps.len()).unwrap_or(u32::MAX);
+            let added_count = u32::try_from(recorded_new_eps.len()).unwrap_or(u32::MAX);
             fw.known_episodes = all_names;
             fw.new_episodes_count = fw.new_episodes_count.saturating_add(added_count);
             fw.last_checked_at = Some(unix_now());
-            let _ = self.write(|tx| video_store::upsert_followed_work(tx, &fw));
-            if !new_eps.is_empty() {
+            // 写回前核对该作品仍处于追更表（防止巡检中途用户取消追更却被末尾写回意外复活）
+            let saved = self
+                .write(|tx| {
+                    if video_store::list_followed_keys(tx)?.contains(&fw.merge_key) {
+                        video_store::upsert_followed_work(tx, &fw)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })
+                .unwrap_or(false);
+            if saved && !recorded_new_eps.is_empty() {
                 updates.push(FollowUpdateItem {
                     merge_key: fw.merge_key,
                     title: fw.title,
-                    new_episodes: new_eps.into_iter().map(|(_, _, id, n)| (id, n)).collect(),
+                    new_episodes: recorded_new_eps,
                     enqueued_count,
                 });
             }
@@ -2176,8 +2569,12 @@ impl Shared {
         self: &Arc<Self>,
         query: TorrentSearchQuery,
     ) -> Result<TorrentSearchAggregate, Error> {
-        let (targets, mut statuses) =
-            self.collect_active_targets(InstanceContractKind::Torrent, Op::TorrentSearch, None)?;
+        let (targets, mut statuses) = self.collect_active_targets(
+            InstanceContractKind::Torrent,
+            Op::TorrentSearch,
+            None,
+            false,
+        )?;
         if targets.is_empty() {
             return Ok(TorrentSearchAggregate {
                 torrents: Vec::new(),
@@ -2324,12 +2721,16 @@ impl Shared {
                 &hit.plugin_id,
                 hit.instance_id.as_deref(),
                 InstanceContractKind::Torrent,
-                now_ms,
+                InstanceAccessPolicy {
+                    now_ms,
+                    allow_adult: false,
+                    allow_half_open: false,
+                },
             ) else {
                 continue;
             };
             let payload = inst_opt.as_ref().map(PluginInstance::to_call_payload);
-            let proxy = self.proxy_for_video_plugin(&hit.plugin_id).ok().flatten();
+            let proxy = self.proxy_for_video_plugin(&hit.plugin_id)?;
             if let Ok(files) = runner
                 .torrent_files(
                     payload.as_ref(),
@@ -2354,41 +2755,59 @@ impl Shared {
 
     async fn run_cross_source_search(
         self: &Arc<Self>,
-        query: String,
-        include_video: bool,
-        include_torrent: bool,
+        req: CrossSourceSearchRequest,
         tx: mpsc::UnboundedSender<CrossSourceSearchChunk>,
         cancel: CancellationToken,
     ) {
-        let trimmed = query.trim().to_owned();
+        let trimmed = req.query.trim().to_owned();
         if trimmed.is_empty() {
             let _ = tx.send(CrossSourceSearchChunk::Done);
             return;
         }
         let mut targets = Vec::new();
-        if include_video
-            && let Ok((v_targets, v_skipped)) =
-                self.collect_active_targets(InstanceContractKind::Video, Op::VideoSearch, None)
+        let mut video_total = 0usize;
+        let mut torrent_total = 0usize;
+        let mut pre_video_skipped = Vec::new();
+        let mut pre_torrent_skipped = Vec::new();
+        if req.include_video
+            && let Ok((v_targets, v_skipped)) = self.collect_active_targets(
+                InstanceContractKind::Video,
+                Op::VideoSearch,
+                req.only_instance_id.as_deref(),
+                req.include_adult,
+            )
         {
-            for st in v_skipped {
-                let _ = tx.send(CrossSourceSearchChunk::VideoHits {
-                    status: st,
-                    works: Vec::new(),
-                });
-            }
+            video_total = v_targets.len() + v_skipped.len();
+            pre_video_skipped = v_skipped;
             targets.extend(v_targets);
         }
-        if include_torrent
-            && let Ok((t_targets, t_skipped)) =
-                self.collect_active_targets(InstanceContractKind::Torrent, Op::TorrentSearch, None)
+        if req.include_torrent
+            && let Ok((t_targets, t_skipped)) = self.collect_active_targets(
+                InstanceContractKind::Torrent,
+                Op::TorrentSearch,
+                None,
+                req.include_adult,
+            )
         {
-            for st in t_skipped {
-                let _ = tx.send(CrossSourceSearchChunk::TorrentHits {
-                    status: st,
-                    items: Vec::new(),
-                });
-            }
+            torrent_total = t_targets.len() + t_skipped.len();
+            pre_torrent_skipped = t_skipped;
             targets.extend(t_targets);
+        }
+        let _ = tx.send(CrossSourceSearchChunk::Started {
+            video_sources: video_total,
+            torrent_sources: torrent_total,
+        });
+        for st in pre_video_skipped {
+            let _ = tx.send(CrossSourceSearchChunk::VideoHits {
+                status: st,
+                works: Vec::new(),
+            });
+        }
+        for st in pre_torrent_skipped {
+            let _ = tx.send(CrossSourceSearchChunk::TorrentHits {
+                status: st,
+                items: Vec::new(),
+            });
         }
         if targets.is_empty() {
             let _ = tx.send(CrossSourceSearchChunk::Done);

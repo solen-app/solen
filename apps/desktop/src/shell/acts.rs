@@ -164,9 +164,43 @@ impl Shell {
             .size(Size::Large),
             Act::Offload => Button::new(
                 "offload",
-                tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak"),
+                tr!("交给云离线", "交給雲離線", "Send to cloud offload"),
                 Kind::Secondary,
             ),
+            Act::BindCloudPlugin {
+                plugin_id,
+                name,
+                primary,
+                ..
+            } => Button::new(
+                SharedString::from(format!("bind-cloud-{plugin_id}")),
+                tr_format!(
+                    "绑定至 {name} 并继续",
+                    "綁定至 {name} 並繼續",
+                    "Bind to {name} & resume"
+                ),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .max_w(px(320.))
+            .when(*primary, |button| button.size(Size::Large)),
+            Act::OpenCloudPlugins { primary } => Button::new(
+                "open-cloud-plugins",
+                tr!(
+                    "前往插件页安装云离线插件",
+                    "前往外掛頁安裝雲離線外掛",
+                    "Install cloud plugin"
+                ),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .when(*primary, |button| button.size(Size::Large)),
             Act::Start {
                 label,
                 detail,
@@ -397,6 +431,16 @@ impl Shell {
                 self.reconfigure_clip_task(id, adjust_clip, window, cx)
             }
             Act::Offload => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
+            Act::BindCloudPlugin {
+                plugin_id,
+                account_id,
+                ..
+            } => {
+                self.tasks.update(cx, |tasks, cx| {
+                    tasks.bind_cloud_plugin_and_resume(id, &plugin_id, account_id.as_deref(), cx);
+                });
+            }
+            Act::OpenCloudPlugins { .. } => self.open_plugins(None, window, cx),
             Act::Start { .. } => self.request_start(id, window, cx),
             Act::SkipInstall => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示
@@ -812,9 +856,9 @@ impl Shell {
             Action::LogIn => (
                 "log-in",
                 tr!(
-                    "重新登录 PikPak",
-                    "重新登入 PikPak",
-                    "Sign in to PikPak again"
+                    "登录云离线插件",
+                    "登入雲離線外掛",
+                    "Sign in to cloud plugin"
                 )
                 .into(),
             ),
@@ -943,7 +987,7 @@ impl Shell {
             Action::InstallPlugin => self.install_task_plugin(id, cx),
             Action::Resume => self.resume(id, cx),
             Action::OpenFolder => cx.open_with_system(&folder(spec)),
-            Action::LogIn => self.log_in_pikpak(window, cx),
+            Action::LogIn => self.log_in_cloud_plugin(id, window, cx),
             Action::OpenPage => self.tasks.update(cx, |tasks, cx| tasks.open_page(id, cx)),
             Action::LocalTorrent => self.submit(spec.url.to_string(), window, cx),
             Action::Pause => self.pause_group(vec![id], window, cx),

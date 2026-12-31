@@ -41,6 +41,8 @@ pub enum Setting {
     McpAllowQuery(bool),
     McpAllowSearch(bool),
     McpAllowCreate(bool),
+    McpAllowLan(bool),
+    McpStorageGrants(Vec<String>),
     MaxConcurrent(u8),
     DownloadLimit(Option<NonZeroU64>),
     Categorize(bool),
@@ -91,6 +93,11 @@ impl Setting {
                 crate::settings::normalize_track_languages(langs)?;
                 Ok(())
             }
+            Setting::McpStorageGrants(grants) => {
+                crate::settings::normalize_mcp_storage_grants(grants)
+                    .map_err(Error::InvalidInput)?;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -124,6 +131,8 @@ impl Setting {
             Setting::McpAllowQuery(allow) => store::set_mcp_allow_query(tx, *allow),
             Setting::McpAllowSearch(allow) => store::set_mcp_allow_search(tx, *allow),
             Setting::McpAllowCreate(allow) => store::set_mcp_allow_create(tx, *allow),
+            Setting::McpAllowLan(allow) => store::set_mcp_allow_lan(tx, *allow),
+            Setting::McpStorageGrants(grants) => store::set_mcp_storage_grants(tx, grants),
             Setting::MaxConcurrent(count) => store::set_max_concurrent(tx, *count),
             Setting::DownloadLimit(limit) => store::set_download_limit(tx, *limit),
             Setting::Categorize(enabled) => store::set_categorize(tx, *enabled),
@@ -278,6 +287,8 @@ impl Shared {
                 | Setting::McpAllowQuery(_)
                 | Setting::McpAllowSearch(_)
                 | Setting::McpAllowCreate(_)
+                | Setting::McpAllowLan(_)
+                | Setting::McpStorageGrants(_)
                 | Setting::MaxConcurrent(_)
                 | Setting::DownloadLimit(_)
                 | Setting::Categorize(_)
@@ -456,6 +467,16 @@ impl Handle {
     /// 开关 MCP 分权：创建下载任务（默认关闭）。
     pub fn set_mcp_allow_create(&self, allow: bool) -> Result<(), Error> {
         self.configure(vec![Setting::McpAllowCreate(allow)])
+    }
+
+    /// 开关 MCP 创建下载时是否允许访问私有局域网地址（默认关闭；回环与云元数据始终禁止）。
+    pub fn set_mcp_allow_lan(&self, allow: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::McpAllowLan(allow)])
+    }
+
+    /// 更新 MCP 显式授权可访问的私有存储/账号白名单（默认空，仅由桌面端界面用户主动点击确认）。
+    pub fn set_mcp_storage_grants(&self, grants: Vec<String>) -> Result<(), Error> {
+        self.configure(vec![Setting::McpStorageGrants(grants)])
     }
 
     /// 读取本机 MCP Server 独立高熵 Bearer 令牌；尚未生成时为 None。

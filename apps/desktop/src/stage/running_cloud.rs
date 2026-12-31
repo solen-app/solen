@@ -53,7 +53,12 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 tr!("下载中", "下載中", "Downloading"),
                 tone(),
                 Big::none(),
-                tr!("连接 PikPak", "連接 PikPak", "Connecting to PikPak").to_owned(),
+                tr!(
+                    "连接云离线服务",
+                    "連接雲離線服務",
+                    "Connecting to cloud service"
+                )
+                .to_owned(),
                 0.,
                 0,
                 Vec::new(),
@@ -65,33 +70,33 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                         tr!("网盘排队", "雲端硬碟排隊", "Queued in cloud"),
                         dim(),
                         tr!(
-                            "PikPak 已接受，正在排队",
-                            "PikPak 已接受，正在排隊",
-                            "Queued on PikPak"
+                            "云端已接受，正在排队",
+                            "雲端已接受，正在排隊",
+                            "Queued in cloud"
                         ),
                     ),
                     CloudPhase::Running => (
                         tr!("网盘下载中", "雲端硬碟下載中", "Cloud download"),
                         dim(),
                         tr!(
-                            "PikPak 正在下载，完成后取回本机",
-                            "PikPak 正在下載，完成後取回本機",
-                            "Downloading on PikPak before transfer"
+                            "云端正在离线下载，完成后取回本机",
+                            "雲端正在離線下載，完成後取回本機",
+                            "Downloading in cloud before transfer"
                         ),
                     ),
                     CloudPhase::Paused => {
                         notes.push(Note::warn(tr!(
-                            "已在 PikPak 中暂停，恢复后继续",
-                            "已在 PikPak 中暫停，恢復後繼續",
-                            "Paused in PikPak. Resume there to continue."
+                            "已在云端暂停，恢复后继续",
+                            "已在雲端暫停，恢復後繼續",
+                            "Paused in cloud. Resume there to continue."
                         )));
                         (
                             tr!("网盘已暂停", "雲端硬碟已暫停", "Cloud paused"),
                             theme::warn(),
                             tr!(
-                                "请在 PikPak 中恢复",
-                                "請在 PikPak 中恢復",
-                                "Resume in PikPak"
+                                "请在云端网盘中恢复",
+                                "請在雲端硬碟中恢復",
+                                "Resume in cloud storage"
                             ),
                         )
                     }
@@ -111,9 +116,9 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 tone(),
                 Big::none(),
                 tr!(
-                    "PikPak 下载完成，读取文件列表",
-                    "PikPak 下載完成，讀取檔案清單",
-                    "PikPak download complete. Listing files…"
+                    "云端离线完成，读取文件列表",
+                    "雲端離線完成，讀取檔案清單",
+                    "Cloud download complete. Listing files…"
                 )
                 .to_owned(),
                 0.,

@@ -95,10 +95,24 @@ impl Shell {
             .update(cx, |tasks, cx| tasks.delete_files(id, cx));
     }
 
-    /// 重新登录 PikPak：打开设置页的「网盘」一组（登录的进展在那里），在系统浏览器里打开确认页。
-    pub(super) fn log_in_pikpak(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_at(crate::settings::Section::Cloud, window, cx);
-        self.tasks.update(cx, |tasks, cx| tasks.login_pikpak(cx));
+    /// 登录云离线插件：若任务已绑定云离线插件则打开舞台插件登录，否则打开插件页安装或选择云离线插件。
+    pub(super) fn log_in_cloud_plugin(
+        &mut self,
+        id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bound_plugin = self
+            .tasks
+            .read(cx)
+            .row(id)
+            .and_then(|row| row.task.spec.cloud())
+            .and_then(|cloud| cloud.plugin.clone());
+        if let Some(plugin_id) = bound_plugin {
+            self.open_stage_plugin_login(plugin_id, window, cx);
+        } else {
+            self.open_plugins(None, window, cx);
+        }
     }
 
     /// 打开停着的任务 `id` 的请求头编辑框，填上它现在的请求头。

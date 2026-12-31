@@ -376,6 +376,16 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             handle.set_task_proxy(TaskId(id), task_proxy(&proxy)?)?;
             Done::Now(json!({}))
         }
+        Call::BindCloudPlugin(call::BindCloudPlugin {
+            id,
+            plugin_id,
+            account_id,
+        }) => {
+            let lang = effective_language(handle);
+            let updated =
+                handle.bind_cloud_plugin(TaskId(id), &plugin_id, account_id.as_deref())?;
+            Done::Now(json!({ "task": wire::task(&updated, lang) }))
+        }
         Call::Choose(call::Choose { id, mut answer }) => {
             let id = TaskId(id);
             let name = match &mut answer {
@@ -1349,6 +1359,10 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 video_category: req.video_category,
                 video_search: req.video_search,
                 video_batch_mode: req.video_batch_mode,
+                video_show_adult: req.video_show_adult,
+                video_source_dropdown: req.video_source_dropdown,
+                video_flat_categories: req.video_flat_categories,
+                video_scroll_y: req.video_scroll_y,
                 locale: req.locale,
                 plugin_id: req.plugin_id,
                 account_id: req.account_id,
@@ -2009,6 +2023,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         mcp_allow_query,
         mcp_allow_search,
         mcp_allow_create,
+        mcp_allow_lan,
         stream_player,
         required_audio_languages,
         required_subtitle_languages,
@@ -2145,6 +2160,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         mcp_allow_query.map(Setting::McpAllowQuery),
         mcp_allow_search.map(Setting::McpAllowSearch),
         mcp_allow_create.map(Setting::McpAllowCreate),
+        mcp_allow_lan.map(Setting::McpAllowLan),
         stream_player.map(Setting::StreamPlayer),
         required_audio_languages.map(Setting::RequiredAudioLanguages),
         required_subtitle_languages.map(Setting::RequiredSubtitleLanguages),

@@ -26,7 +26,7 @@ jobs:
       matrix:
         # 固定 GA 镜像版本，升级时显式修改；与 check.yml 相同。各平台的格式与 Makefile 的打包方式一致（Windows 在 MSVC 环境里直接运行打包脚本）
         include:
-          - os: macos-15
+          - os: macos-26
             formats: app,dmg
           - os: windows-2025
             formats: inno

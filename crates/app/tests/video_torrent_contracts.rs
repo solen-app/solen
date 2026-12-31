@@ -718,22 +718,67 @@ fn video_and_torrent_multi_source_end_to_end() {
         .expect("无强身份作品应按规范化片名+年份+类型归组并标注 is_fuzzy_match");
     assert_eq!(fuzzy.sources.len(), 2);
 
-    // 第二次浏览触发 fail_inst 达到阈值进入熔断冷却；第三次浏览直接报告 CircuitOpen
-    let _ = rt
-        .block_on(service.video_browse(VideoBrowseQuery::default(), None))
-        .unwrap()
-        .unwrap();
-    let browse3 = rt
+    // 连续失败达到 CIRCUIT_FAILURE_THRESHOLD (4) 次才进入熔断冷却（2-3 次不应误熔断）
+    for attempt in 2..=4 {
+        let b = rt
+            .block_on(service.video_browse(VideoBrowseQuery::default(), None))
+            .unwrap()
+            .unwrap();
+        if attempt < 4 {
+            assert!(
+                !b.statuses.iter().any(|s| {
+                    s.instance_id.as_deref() == Some(fail_inst.id.as_str())
+                        && matches!(s.state, SourceQueryState::CircuitOpen { .. })
+                }),
+                "未达连续失败阈值前（第 {attempt} 次）不应提前熔断"
+            );
+        }
+    }
+    let browse5 = rt
         .block_on(service.video_browse(VideoBrowseQuery::default(), None))
         .unwrap()
         .unwrap();
     assert!(
-        browse3.statuses.iter().any(|s| {
+        browse5.statuses.iter().any(|s| {
             s.instance_id.as_deref() == Some(fail_inst.id.as_str())
                 && matches!(s.state, SourceQueryState::CircuitOpen { .. })
         }),
-        "连续失败的实例应进入熔断冷却状态"
+        "连续失败达到阈值后的实例应进入熔断冷却状态"
     );
+
+    // 验证 SQLite v47 持久化分类缓存、偏好设置与 include_adult 显隐控制
+    let cached_no_adult = service.cached_video_catalog_metas(false).unwrap();
+    assert!(
+        !cached_no_adult.is_empty(),
+        "拉取过的分类目录应已持久化到 SQLite"
+    );
+    service
+        .set_video_ui_prefs(Some(created_vods[0].id.clone()), true)
+        .unwrap();
+    let prefs = service.get_video_ui_prefs().unwrap();
+    assert_eq!(
+        prefs.selected_instance_id.as_deref(),
+        Some(created_vods[0].id.as_str())
+    );
+    assert!(prefs.show_adult);
+    let adult_browse = rt
+        .block_on(service.video_browse_fanout_with_options(
+            VideoBrowseQuery::default(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+            true,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(
+        adult_browse
+            .works
+            .iter()
+            .any(|w| w.title.contains("不应默认出现")),
+        "显式开启 include_adult 后应能浏览已配置的成人源"
+    );
+    service.set_video_ui_prefs(None, false).unwrap();
 
     // 5. 手动拆开合并并持久化，随后再浏览确认不再合并
     service.split_merged_video_work(&fuzzy.sources).unwrap();
@@ -852,14 +897,18 @@ fn video_and_torrent_multi_source_end_to_end() {
             .any(|s| s.task.id == bt_task_id)
     );
 
-    // 9. ⌘K 跨源并发流式聚合搜索
+    // 9. ⌘K 跨源并发流式聚合搜索（含 Started 源数快照）
     let (mut rx, _cancel) = service.start_cross_source_search("沙丘".to_owned(), true, true);
+    let mut started_video_sources = 0usize;
     let mut got_video_chunks = 0usize;
     let mut got_torrent_chunks = 0usize;
     let mut got_done = false;
     rt.block_on(async {
         while let Some(chunk) = rx.recv().await {
             match chunk {
+                CrossSourceSearchChunk::Started { video_sources, .. } => {
+                    started_video_sources = video_sources;
+                }
                 CrossSourceSearchChunk::VideoHits { works, .. } => {
                     if !works.is_empty() {
                         got_video_chunks += 1;
@@ -878,6 +927,7 @@ fn video_and_torrent_multi_source_end_to_end() {
         }
     });
     assert!(got_done);
+    assert!(started_video_sources >= 2);
     assert!(got_video_chunks >= 1);
     assert!(got_torrent_chunks >= 1);
 

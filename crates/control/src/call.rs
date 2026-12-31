@@ -39,6 +39,7 @@ pub enum Call {
     TorrentFiles(Id),
     SetTorrentFiles(SetTorrentFiles),
     SetTorrentOptions(SetTorrentOptions),
+    BindCloudPlugin(BindCloudPlugin),
     StreamUrl(StreamUrl),
     CheckNetwork,
     Settings,
@@ -169,6 +170,7 @@ impl Call {
             "tasks.torrentFiles" => Call::TorrentFiles(read(params)?),
             "tasks.setTorrentFiles" => Call::SetTorrentFiles(read(params)?),
             "tasks.setTorrentOptions" => Call::SetTorrentOptions(read(params)?),
+            "tasks.bindCloudPlugin" => Call::BindCloudPlugin(read(params)?),
             "tasks.streamUrl" => Call::StreamUrl(read(params)?),
             "bt.checkNetwork" => read::<Nothing>(params).map(|_| Call::CheckNetwork)?,
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
@@ -700,6 +702,15 @@ pub struct SetExpectedChecksum {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BindCloudPlugin {
+    pub id: i64,
+    pub plugin_id: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceSource {
     pub id: i64,
@@ -765,6 +776,7 @@ pub struct Patch {
     pub mcp_allow_query: Option<bool>,
     pub mcp_allow_search: Option<bool>,
     pub mcp_allow_create: Option<bool>,
+    pub mcp_allow_lan: Option<bool>,
     pub stream_player: Option<StreamPlayerMode>,
     pub required_audio_languages: Option<Vec<String>>,
     pub required_subtitle_languages: Option<Vec<String>>,
@@ -1204,6 +1216,10 @@ pub struct WindowNavigate {
     pub video_category: Option<String>,
     pub video_search: Option<String>,
     pub video_batch_mode: Option<bool>,
+    pub video_show_adult: Option<bool>,
+    pub video_source_dropdown: Option<bool>,
+    pub video_flat_categories: Option<bool>,
+    pub video_scroll_y: Option<f32>,
     pub locale: Option<String>,
     pub plugin_id: Option<String>,
     pub account_id: Option<String>,

@@ -35,11 +35,10 @@ impl Shell {
                 let on = active_sec == Some(sec);
                 let mut tab = div()
                     .id(SharedString::from(format!("compact-nav-{sec:?}")))
-                    .flex_1()
-                    .min_w_0()
+                    .flex_auto()
                     .h_full()
                     .rounded(px(7.))
-                    .px(px(8.))
+                    .px(px(12.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -102,12 +101,12 @@ impl Shell {
         div()
             .id("compact-mode-switcher")
             .flex_none()
-            .min_w(px(206.))
+            .min_w(px(216.))
             .h(px(34.))
             .p(px(3.))
             .rounded(px(10.))
             .border_1()
-            .border_color(theme::rule())
+            .border_color(theme::outline())
             .bg(theme::sunken())
             .flex()
             .items_center()
@@ -116,7 +115,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// 方向 A（已拍板）：共享左栏顶冠三等分凹槽胶囊轨（`下载 · 影视 · 浏览` 常驻呈现，高 `36px`，激活项底部 `2px` 单光源亮刃）。
+    /// 方向 A（已拍板）：共享左栏顶冠分段主导航（与影视/浏览顶栏统一 `34px` 高度、圆角与单光源亮刃材质）。
     pub(super) fn render_sidebar_crown(&self, cx: &Context<Self>) -> impl IntoElement {
         let running = self.tasks.read(cx).activity().running;
         let has_follow_updates = self.video.read(cx).has_follow_updates();
@@ -134,14 +133,14 @@ impl Shell {
                 let on = active_sec == Some(sec);
                 let mut tab = div()
                     .id(SharedString::from(format!("crown-tab-{sec:?}")))
-                    .flex_1()
-                    .min_w_0()
+                    .flex_auto()
                     .h_full()
-                    .rounded(px(8.))
+                    .rounded(px(7.))
+                    .px(px(9.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .text_size(px(13.))
                     .font_weight(if on {
                         FontWeight::SEMIBOLD
@@ -167,29 +166,29 @@ impl Shell {
                 if sec == WorkspaceSection::Download && running > 0 {
                     tab = tab.child(
                         widgets::mono(div())
-                            .px(px(5.))
-                            .h(px(16.))
+                            .px(px(4.5))
+                            .h(px(15.))
                             .rounded_full()
-                            .bg(theme::alpha(theme::accent(), 0.16))
+                            .bg(theme::alpha(theme::accent(), 0.18))
                             .flex()
                             .items_center()
-                            .text_size(px(10.5))
+                            .text_size(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::accent())
                             .child(running.to_string()),
                     );
                 } else if sec == WorkspaceSection::Video && has_follow_updates {
-                    tab = tab.child(widgets::dot(theme::accent(), 5.5));
+                    tab = tab.child(widgets::dot(theme::accent(), 5.));
                 }
 
                 let styled = if on {
                     tab.bg(gpui_kit::linear_gradient(
                         180.,
-                        gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.12), 0.),
-                        gpui_kit::linear_color_stop(theme::alpha(theme::ink(), 0.04), 1.),
+                        gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.05), 0.),
+                        gpui_kit::linear_color_stop(theme::alpha(theme::accent(), 0.16), 1.),
                     ))
                     .border_b_2()
-                    .border_color(theme::alpha(theme::accent(), 0.92))
+                    .border_color(theme::accent())
                 } else {
                     tab.hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
                 };
@@ -200,15 +199,15 @@ impl Shell {
         div()
             .id("sidebar-crown-nav")
             .flex_none()
-            .h(px(36.))
+            .h(px(34.))
             .p(px(3.))
-            .rounded(px(11.))
+            .rounded(px(10.))
             .border_1()
             .border_color(theme::outline())
             .bg(theme::sunken())
             .flex()
             .items_center()
-            .gap(px(3.))
+            .gap(px(2.))
             .children(tabs)
     }
 
@@ -261,8 +260,8 @@ impl Shell {
                     .text_size(px(12.5))
                     .text_color(theme::ink_3())
                     .child(tr!(
-                        "粘贴链接，或跨来源搜索影视、磁力与位置…",
-                        "貼上連結，或跨來源搜尋影視、磁力與位置…",
+                        "粘贴链接，或跨源搜索影视、磁力与位置…",
+                        "貼上連結，或跨源搜尋影視、磁力與位置…",
                         "Paste URL, or search video, magnets & places…"
                     )),
             )

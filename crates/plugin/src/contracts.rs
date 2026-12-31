@@ -1728,7 +1728,7 @@ fn validate_video_work(work: &mut VideoWork, prefix: &str) -> Result<(), String>
         if trimmed.is_empty() {
             work.poster = None;
         } else {
-            validate_contract_image_ref(trimmed, &format!("{prefix}.poster"))?;
+            validate_video_poster_ref(trimmed, &format!("{prefix}.poster"))?;
             work.poster = Some(trimmed.to_owned());
         }
     }
@@ -3351,6 +3351,29 @@ pub fn validate_https_image_url(raw: &str, field: &str) -> Result<(), String> {
         return Err(format!("{field} 禁止在图片 URL 中携带凭据"));
     }
     Ok(())
+}
+
+/// 校验公网封面图片 URL：允许无凭据的 `http://` 与 `https://`、有效主机且禁止控制字符（宿主代理仍强制执行完整 SSRF 与光栅魔数校验）。
+pub fn validate_public_image_url(raw: &str, field: &str) -> Result<(), String> {
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{field} 不能包含控制字符"));
+    }
+    let parsed = Url::parse(raw).map_err(|err| format!("{field} 不是合法 URL：{err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("{field} 仅允许 http:// 或 https:// 图片地址"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{field} 禁止在图片 URL 中携带凭据"));
+    }
+    Ok(())
+}
+
+/// 校验影视封面图片引用：允许无凭据公网 `http://` / `https://` 或插件沙箱 `cache://` 相对路径。
+pub fn validate_video_poster_ref(raw: &str, field: &str) -> Result<(), String> {
+    if raw.starts_with(PLUGIN_CACHE_IMAGE_PREFIX) {
+        return validate_contract_image_ref(raw, field);
+    }
+    validate_public_image_url(raw, field)
 }
 
 /// 校验契约图片引用：允许无凭据 `https://` URL，或指向插件自身 `cache/` 沙箱内的 `cache://<相对路径>`。

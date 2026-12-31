@@ -4,7 +4,6 @@
 
 mod breaks;
 mod operations;
-mod pikpak;
 mod quit;
 mod row;
 
@@ -19,7 +18,6 @@ use solen_instance::{Handoff, Handoffs, Received};
 
 pub use self::breaks::{hour_share, this_hour};
 pub use self::operations::{Pasted, Refusal, Submitted, resume_label};
-pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
 pub(crate) use self::row::hls_summary;
 pub use self::row::{
@@ -147,6 +145,8 @@ pub enum NoticeAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeContent {
     Plain(String),
+    /// 轻量操作成功反馈（如静默入队、停用/恢复片源），数秒后自动消失。
+    Toast(String),
     /// 检测到软件渲染自动切换为静态背景；关闭后按渲染器标识持久化抑制同环境重弹
     SoftwareRendering {
         renderer: String,
@@ -184,7 +184,7 @@ impl Notice {
     ) -> String {
         use solen_app::Language;
         match &self.content {
-            NoticeContent::Plain(text) => text.clone(),
+            NoticeContent::Plain(text) | NoticeContent::Toast(text) => text.clone(),
             NoticeContent::SoftwareRendering { .. } => match language {
                 Language::Hans => "当前环境未启用硬件加速，已自动切换为静态背景。",
                 Language::Hant => "目前環境未啟用硬體加速，已自動切換為靜態背景。",
@@ -305,7 +305,6 @@ pub struct Tasks {
     probing_live_reservations: std::collections::HashSet<solen_app::LiveReservationId>,
     /// 已在本次会话触发过离线媒体摘要回填探测的已完成直链任务集合
     probed_file_summaries: std::collections::HashSet<TaskId>,
-    pikpak: PikPak,
     /// 收得了后打开的实例转交来的（再次打开应用会回到窗口）；macOS 上总能点程序坞回到窗口，用不到
     #[cfg(not(target_os = "macos"))]
     receives_handoffs: bool,
@@ -471,7 +470,6 @@ impl Tasks {
             live_reservations,
             probing_live_reservations,
             probed_file_summaries: std::collections::HashSet::new(),
-            pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
             receives_handoffs,
             _events: receiving,
@@ -483,7 +481,6 @@ impl Tasks {
         for problem in problems {
             tasks.add_notice(problem);
         }
-        tasks.reload_pikpak();
         let ids: Vec<TaskId> = tasks.rows.iter().map(|r| r.task.id).collect();
         for id in ids {
             tasks.after_stop(id, cx);
@@ -1844,10 +1841,27 @@ impl Tasks {
         &self.notices
     }
 
-    /// 加一条提示并通知窗口重画。
+    /// 加一条提示并通知窗口重画（错误与告警类，需用户关闭才消失）。
     pub fn tell(&mut self, text: String, cx: &mut Context<Self>) {
         self.add_notice(text);
         cx.notify();
+    }
+
+    /// 发出一条轻量成功提示，3.5 秒后自动消失（用户也可提前点击关闭）。
+    pub fn toast(&mut self, text: String, cx: &mut Context<Self>) {
+        let id = self.add_notice_content(NoticeContent::Toast(text), None);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(3_500))
+                .await;
+            let _ = this.update(cx, |tasks, cx| {
+                if tasks.notices.iter().any(|n| n.id == id) {
+                    tasks.dismiss_notice(id, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 报告软件渲染静态背景回退：若用户此前在同一软件渲染环境下已关闭过该提示，或当前列表已有同类型通知，则不重复弹出。
@@ -1950,10 +1964,11 @@ impl Tasks {
         self.add_notice_content(NoticeContent::Plain(text), None);
     }
 
-    fn add_notice_content(&mut self, content: NoticeContent, action: Option<NoticeAction>) {
+    fn add_notice_content(&mut self, content: NoticeContent, action: Option<NoticeAction>) -> u64 {
         const MAX_NOTICES: usize = 100;
+        let id = self.next_notice;
         self.notices.push(Notice {
-            id: self.next_notice,
+            id,
             content,
             action,
         });
@@ -1962,6 +1977,7 @@ impl Tasks {
             self.notices.drain(..excess);
         }
         self.next_notice += 1;
+        id
     }
 
     /// 全库首单无歧义自动开始时发出一条非阻塞保存目录提示（仅触发一次）。

@@ -1,4 +1,5 @@
-//! 方向 A · 自适应剧场导轨 + 100% 片源动态分类筛选带 + 严格 `2:3` 响应海报墙 + 页内即时搜索。
+//! 方向 A · 自适应全宽剧场导轨 + 单片源原生分类导轨（层级树 & 40+ 平铺矩阵）+
+//! 按行视口虚拟化严格 `2:3` 海报墙（三态封面）+ 跨源流式搜索结果舞台。
 
 use std::sync::Arc;
 
@@ -9,27 +10,36 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ObjectFit, ParentElement as _, RenderImage, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, rgb,
+    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, rgb,
 };
-use solen_app::{FollowedWork, InstanceContractKind, MergedVideoWork, SourceQueryState};
+use solen_app::{
+    FollowedWork, InstanceContractKind, MergedVideoWork, PluginInstance, SourceQueryState,
+};
 
 use super::{
-    VideoEvent, VideoFilterMenu, VideoState, WorkDetailTab, localize_category_kind,
+    VideoEvent, VideoFilterMenu, VideoState, WorkDetailTab, display_rating, localize_category_kind,
     localize_kind_code, unix_now_ms,
 };
 use crate::format;
 use crate::places::PlacesState;
+use crate::places::image_cache::ImageSlotState;
 use crate::theme;
 use crate::widgets::{self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, Kind, Size};
 
 const STAGE_PAD_X: f32 = 22.;
 const GRID_GAP: f32 = 16.;
+const ROW_GAP: f32 = 20.;
+/// 视口上下预渲染缓冲行数，保障快速滚动时零白屏并提前触发近屏封面解码。
+const VIRTUAL_BUFFER_ROWS: usize = 3;
+/// 平铺大站阈值：无父子层级且一级分类超过该数时启用「单行紧凑轨 + 8 列全部分类矩阵浮层」。
+const FLAT_CATEGORY_MATRIX_THRESHOLD: usize = 12;
 
 /// 传给影视全宽舞台的布局与导航锚点属性。
 pub struct VideoStageProps<'a> {
     pub mode_switcher: AnyElement,
     pub viewport_width: f32,
+    pub viewport_height: f32,
     pub playing_remote_key: Option<&'a str>,
 }
 
@@ -39,12 +49,42 @@ struct FilterDropdownModel {
     active_val: Option<String>,
 }
 
+struct VirtualGridLayout {
+    cols: usize,
+    poster_h: f32,
+    meta_h: f32,
+    is_search_mode: bool,
+    viewport_height: f32,
+    header_offset_px: f32,
+    enable_infinite_prefetch: bool,
+}
+
+fn grid_cols_for_width(viewport_width: f32) -> usize {
+    let stage_w = (viewport_width - STAGE_PAD_X * 2.).max(520.);
+    if stage_w >= 1260. {
+        6
+    } else if stage_w >= 1000. {
+        5
+    } else if stage_w >= 720. {
+        4
+    } else {
+        3
+    }
+}
+
+fn poster_height_for(viewport_width: f32, cols: usize) -> f32 {
+    let stage_w = (viewport_width - STAGE_PAD_X * 2.).max(520.);
+    let card_w = ((stage_w - GRID_GAP * (cols.saturating_sub(1) as f32)) / cols as f32)
+        .floor()
+        .max(132.);
+    (card_w * 1.5).round()
+}
+
 impl VideoState {
-    /// 方向 A 全宽影视舞台：顶部自适应剧场导轨（最左锚定与下载区同坐标的主导航胶囊）+ 动态分类与 100% 全宽内容。
+    /// 方向 A 全宽影视舞台：洗练单排顶控条 + 单片源原生分类导轨 + 按行虚拟化全宽剧场。
     pub fn render_stage(
         &mut self,
         props: VideoStageProps<'_>,
-        open_cmdk: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
         places: &mut PlacesState,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -52,13 +92,22 @@ impl VideoState {
         let VideoStageProps {
             mode_switcher,
             viewport_width,
+            viewport_height,
             playing_remote_key,
         } = props;
-        let has_dropdown = self.source_dropdown_open || self.open_filter_menu.is_some();
-        let top_bar = self.render_theater_bar(mode_switcher, open_cmdk, cx);
+        self.last_grid_cols = grid_cols_for_width(viewport_width);
+
+        let has_popup = self.source_dropdown_open
+            || self.flat_categories_open
+            || self.open_filter_menu.is_some();
+        let top_bar = self.render_theater_bar(mode_switcher, viewport_width, cx);
         let source_dropdown = self
             .source_dropdown_open
-            .then(|| self.render_source_dropdown(cx));
+            .then(|| self.render_source_dropdown(viewport_width, cx));
+        let flat_cat_popover = self
+            .flat_categories_open
+            .then(|| self.render_flat_categories_popover(cx))
+            .flatten();
         let filter_dropdown = self
             .open_filter_menu
             .and_then(|menu| self.render_filter_dropdown(menu, cx));
@@ -67,9 +116,12 @@ impl VideoState {
             self.render_work_detail_stage(viewport_width, playing_remote_key, places, window, cx)
                 .into_any_element()
         } else {
-            self.render_catalog_or_empty(viewport_width, places, cx)
+            self.render_catalog_or_empty(viewport_width, viewport_height, places, cx)
                 .into_any_element()
         };
+
+        // 弹出 30 源选择器或 40+ 分类矩阵时叠一层克制暗场遮罩，避免与底层海报字幕打架
+        let dim_backdrop = self.source_dropdown_open || self.flat_categories_open;
 
         div()
             .relative()
@@ -80,7 +132,7 @@ impl VideoState {
             .flex_col()
             .child(top_bar)
             .child(body)
-            .when(has_dropdown, |root| {
+            .when(has_popup, |root| {
                 root.child(
                     div()
                         .id("vid-popup-dismiss-backdrop")
@@ -89,6 +141,7 @@ impl VideoState {
                         .top_0()
                         .left_0()
                         .size_full()
+                        .when(dim_backdrop, |bg| bg.bg(theme::alpha(theme::moon(), 0.42)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -98,56 +151,118 @@ impl VideoState {
                 )
             })
             .children(source_dropdown)
+            .children(flat_cat_popover)
             .children(filter_dropdown)
     }
 
-    /// 方向 A 自适应剧场导轨：左上与下载左栏顶冠精确同坐标，右侧展开片源下拉 + 页内直搜框 + ⌘K + 片源管理。
+    /// 洗练剧场顶控条：
+    /// 左 `[下载 | 影视 | 浏览] | 单片源胶囊 | 纯净流式搜索框` · 右 `[18+] [★ 追更] [片源管理]`。
+    /// 窄屏下自动收缩左侧胶囊与搜索框，确保右侧功能按钮绝不裁切；宽屏下居中舒展无冗余死白。
     fn render_theater_bar(
         &self,
         mode_switcher: AnyElement,
-        open_cmdk: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
+        viewport_width: f32,
         cx: &Context<Self>,
     ) -> Div {
         let now_ms = unix_now_ms();
-        let healthy_count = self
-            .video_instances
-            .iter()
-            .filter(|i| i.enabled && !i.is_adult && !i.is_circuit_open(now_ms))
-            .count();
-        let has_video_sources = self.has_configured_video_sources(cx);
-        let active_source_name = self.source_filter.as_deref().and_then(|id| {
-            self.video_instances
-                .iter()
-                .find(|i| i.id == id)
-                .map(|i| i.name.clone())
-        });
-        let source_btn_label = if !has_video_sources {
-            tr!("未配置片源", "未設定片源", "No sources").to_owned()
-        } else if let Some(name) = active_source_name {
-            name
-        } else if healthy_count > 0 {
-            tr_format!(
-                "全部片源 ({healthy_count})",
-                "全部片源 ({healthy_count})",
-                "All sources ({healthy_count})"
+        let compact = viewport_width < 1140.;
+        let visible_sources = self.visible_video_instances();
+        let visible_count = visible_sources.len();
+        let has_configured = self.has_configured_video_sources(cx);
+        let has_visible = self.has_visible_video_sources(cx);
+        let active_inst = self
+            .source_filter
+            .as_deref()
+            .and_then(|id| self.video_instances.iter().find(|i| i.id == id));
+
+        let (source_label, source_latency, source_dot_color) = if !has_configured {
+            (
+                tr!("未配置片源", "未設定片源", "No sources").to_owned(),
+                None,
+                theme::warn(),
             )
+        } else if !has_visible {
+            (
+                tr!(
+                    "仅 18+ 片源（已隐藏）",
+                    "僅 18+ 片源（已隱藏）",
+                    "18+ hidden"
+                )
+                .to_owned(),
+                None,
+                theme::ink_3(),
+            )
+        } else if let Some(inst) = active_inst {
+            let circuit = inst.is_circuit_open(now_ms);
+            let unhealthy = circuit || inst.consecutive_failures > 0;
+            let lat = (!unhealthy && !compact)
+                .then_some(inst.last_latency_ms)
+                .flatten()
+                .filter(|&m| m > 0)
+                .map(|m| format!("{m}ms"));
+            let dot = if unhealthy {
+                theme::warn()
+            } else if inst.last_latency_ms.is_some_and(|m| m > 0) {
+                rgb(0x4AE3A7).into()
+            } else {
+                theme::ink_3()
+            };
+            (inst.name.clone(), lat, dot)
         } else {
-            tr!("全部片源", "全部片源", "All sources").to_owned()
+            (
+                tr!("默认片源", "預設片源", "Default source").to_owned(),
+                None,
+                rgb(0x4AE3A7).into(),
+            )
         };
-        let source_dot_color = if healthy_count > 0 || has_video_sources {
-            rgb(0x4AE3A7).into()
-        } else {
-            theme::warn()
-        };
+
         let has_query = !self.search_query.is_empty();
-        let cmdk_shortcut = if cfg!(target_os = "macos") {
-            "⌘K"
+        let scope_label = if self.search_scope_all {
+            if visible_count > 0 {
+                if compact {
+                    tr_format!(
+                        "全部 ({visible_count})",
+                        "全部 ({visible_count})",
+                        "All ({visible_count})"
+                    )
+                } else {
+                    tr_format!(
+                        "全部片源 ({visible_count})",
+                        "全部片源 ({visible_count})",
+                        "All ({visible_count})"
+                    )
+                }
+            } else {
+                tr!("全部片源", "全部片源", "All sources").to_owned()
+            }
+        } else if compact {
+            tr!("当前源", "目前源", "Current").to_owned()
         } else {
-            "Ctrl+K"
+            tr!("仅当前源", "僅目前源", "Current").to_owned()
+        };
+
+        let show_adult_toggle = self.has_any_adult_video_sources();
+        let rose: gpui_kit::Hsla = rgb(0xE87A8D).into();
+        let follow_active =
+            self.active_primary_id == "follow" && self.search_query.trim().is_empty();
+        let follow_updates: u32 = self
+            .followed_works
+            .iter()
+            .map(|w| w.new_episodes_count)
+            .sum();
+        let follow_total = self.followed_works.len();
+        let follow_badge = if follow_updates > 0 {
+            Some((follow_updates.to_string(), true))
+        } else if follow_total > 0 {
+            Some((follow_total.to_string(), false))
+        } else {
+            None
         };
 
         div()
             .flex_none()
+            .w_full()
+            .min_w_0()
             .px(px(STAGE_PAD_X))
             .pt(px(10.))
             .pb(px(10.))
@@ -156,154 +271,330 @@ impl VideoState {
             .bg(theme::alpha(theme::bg(), 0.42))
             .flex()
             .items_center()
-            .gap(px(12.))
-            .child(mode_switcher)
-            .child(div().flex_none().w(px(1.)).h(px(18.)).bg(theme::rule()))
-            // 片源切换器
-            .child(
-                div()
-                    .id("vid-source-picker-btn")
-                    .flex_none()
-                    .h(px(34.))
-                    .px(px(12.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(if self.source_dropdown_open {
-                        theme::alpha(theme::accent(), 0.52)
-                    } else {
-                        theme::outline()
-                    })
-                    .bg(if self.source_dropdown_open {
-                        theme::alpha(theme::accent(), 0.12)
-                    } else {
-                        theme::wash()
-                    })
-                    .hover(|s| s.bg(theme::hover()).border_color(theme::outline()))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::ink())
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_filter_menu = None;
-                        this.source_dropdown_open = !this.source_dropdown_open;
-                        cx.notify();
-                    }))
-                    .child(widgets::dot(source_dot_color, 7.))
-                    .child(div().max_w(px(164.)).truncate().child(source_btn_label))
-                    .child(div().text_size(px(11.)).text_color(theme::ink_3()).child(
-                        if self.source_dropdown_open {
-                            "▴"
-                        } else {
-                            "▾"
-                        },
-                    )),
-            )
-            // 页内直接可打字、不丢焦点的即时搜索框
+            .justify_between()
+            .gap(px(10.))
+            // 左侧主区（模式切换 + 片源胶囊 + 弹性搜索框）自动压缩，永不把右侧按钮挤出视口
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(180.))
-                    .max_w(px(440.))
-                    .h(px(34.))
-                    .px(px(11.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(if has_query {
-                        theme::alpha(theme::accent(), 0.5)
-                    } else {
-                        theme::outline()
-                    })
-                    .bg(theme::sunken())
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size(px(14.))
-                            .text_color(if has_query {
-                                theme::accent()
-                            } else {
-                                theme::ink_3()
-                            }),
-                    )
+                    .gap(px(10.))
+                    .child(mode_switcher)
+                    .child(div().flex_none().w(px(1.)).h(px(18.)).bg(theme::rule()))
+                    // 单片源切换胶囊
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13.))
-                            .child(Input::new(&self.search_input).appearance(false)),
-                    )
-                    .when(has_query, |box_el| {
-                        box_el.child(
-                            div()
-                                .id("vid-inpage-search-clear")
-                                .w(px(19.))
-                                .h(px(19.))
-                                .rounded_full()
-                                .bg(theme::wash())
-                                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.))
-                                .text_color(theme::ink_2())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_inpage_search(window, cx);
-                                }))
-                                .child("✕"),
-                        )
-                    })
-                    .when(!has_query, |box_el| {
-                        box_el.child(
-                            div()
-                                .px(px(6.))
-                                .py(px(1.5))
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(theme::rule())
-                                .text_size(px(10.5))
-                                .text_color(theme::ink_3())
-                                .child(tr!("直搜", "直搜", "Search")),
-                        )
-                    }),
-            )
-            .child(div().flex_1())
-            // 右侧 ⌘K 全局命令面板触发与片源管理入口
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("vid-open-cmdk-btn")
+                            .id("vid-source-picker-btn")
+                            .flex_shrink(1.)
+                            .min_w(px(88.))
                             .h(px(34.))
-                            .px(px(10.))
+                            .px(px(11.))
                             .rounded(px(10.))
                             .border_1()
-                            .border_color(theme::rule())
-                            .bg(theme::wash())
+                            .border_color(if self.source_dropdown_open {
+                                theme::alpha(theme::accent(), 0.52)
+                            } else {
+                                theme::outline()
+                            })
+                            .bg(if self.source_dropdown_open {
+                                theme::alpha(theme::accent(), 0.12)
+                            } else {
+                                theme::wash()
+                            })
                             .hover(|s| s.bg(theme::hover()).border_color(theme::outline()))
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::ink())
                             .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                open_cmdk(window, cx);
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_key_down(cx.listener(|this, event, window, cx| {
+                                if widgets::is_keyboard_activate(event) {
+                                    cx.stop_propagation();
+                                    this.toggle_source_dropdown(window, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_source_dropdown(window, cx);
+                            }))
+                            .child(widgets::dot(source_dot_color, 7.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .max_w(px(if compact { 108. } else { 140. }))
+                                    .truncate()
+                                    .child(source_label),
+                            )
+                            .when_some(source_latency, |pill, lat| {
+                                pill.child(
+                                    widgets::mono(div())
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(theme::ink_3())
+                                        .child(lat),
+                                )
                             })
-                            .child(widgets::kbd(cmdk_shortcut)),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::ink_3())
+                                    .child(if self.source_dropdown_open {
+                                        "▴"
+                                    } else {
+                                        "▾"
+                                    }),
+                            ),
+                    )
+                    // 纯净页内流式搜索框（输入框 → ✕ 清空 → 范围切换胶囊）
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.))
+                            .max_w(px(580.))
+                            .h(px(34.))
+                            .pl(px(10.))
+                            .pr(px(5.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(if has_query {
+                                theme::alpha(theme::accent(), 0.52)
+                            } else {
+                                theme::outline()
+                            })
+                            .bg(theme::sunken())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(Icon::new(IconName::Search).size(px(14.)).text_color(
+                                if has_query {
+                                    theme::accent()
+                                } else {
+                                    theme::ink_3()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .child(Input::new(&self.search_input).appearance(false)),
+                            )
+                            .when(has_query, |box_el| {
+                                box_el.child(
+                                    div()
+                                        .id("vid-inpage-search-clear")
+                                        .flex_none()
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .rounded_full()
+                                        .bg(theme::wash())
+                                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .text_color(theme::ink_2())
+                                        .cursor_pointer()
+                                        .key_context(widgets::CONTROL_CONTEXT)
+                                        .tab_index(0)
+                                        .focus_visible(widgets::focus_ring_style)
+                                        .on_key_down(cx.listener(|this, event, window, cx| {
+                                            if widgets::is_keyboard_activate(event) {
+                                                cx.stop_propagation();
+                                                this.clear_inpage_search(window, cx);
+                                            }
+                                        }))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_inpage_search(window, cx);
+                                        }))
+                                        .child("✕"),
+                                )
+                            })
+                            .when(has_visible, |box_el| {
+                                box_el.child(
+                                    div()
+                                        .id("vid-search-scope-pill")
+                                        .flex_none()
+                                        .h(px(24.))
+                                        .px(px(7.5))
+                                        .rounded(px(7.))
+                                        .border_1()
+                                        .border_color(if self.search_scope_all {
+                                            theme::alpha(theme::accent(), 0.34)
+                                        } else {
+                                            theme::rule()
+                                        })
+                                        .bg(if self.search_scope_all {
+                                            theme::alpha(theme::accent(), 0.10)
+                                        } else {
+                                            theme::wash()
+                                        })
+                                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if self.search_scope_all {
+                                            theme::accent()
+                                        } else {
+                                            theme::ink_2()
+                                        })
+                                        .cursor_pointer()
+                                        .key_context(widgets::CONTROL_CONTEXT)
+                                        .tab_index(0)
+                                        .focus_visible(widgets::focus_ring_style)
+                                        .on_key_down(cx.listener(|this, event, _, cx| {
+                                            if widgets::is_keyboard_activate(event) {
+                                                cx.stop_propagation();
+                                                this.toggle_search_scope(cx);
+                                            }
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_search_scope(cx);
+                                        }))
+                                        .child(scope_label),
+                                )
+                            }),
+                    ),
+            )
+            // 右侧：[18+] 开关 + [★ 追更] + [片源管理]（固定完整展示，永不裁切）
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .when(show_adult_toggle, |row| {
+                        row.child(
+                            div()
+                                .id("vid-toggle-adult-btn")
+                                .h(px(34.))
+                                .px(px(10.))
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(if self.show_adult {
+                                    theme::alpha(rose, 0.55)
+                                } else {
+                                    theme::rule()
+                                })
+                                .bg(if self.show_adult {
+                                    theme::alpha(rose, 0.14)
+                                } else {
+                                    theme::wash()
+                                })
+                                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if self.show_adult {
+                                    rose
+                                } else {
+                                    theme::ink_3()
+                                })
+                                .cursor_pointer()
+                                .key_context(widgets::CONTROL_CONTEXT)
+                                .tab_index(0)
+                                .focus_visible(widgets::focus_ring_style)
+                                .on_key_down(cx.listener(|this, event, _, cx| {
+                                    if widgets::is_keyboard_activate(event) {
+                                        cx.stop_propagation();
+                                        this.toggle_show_adult(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_show_adult(cx);
+                                }))
+                                .child(widgets::dot(
+                                    if self.show_adult {
+                                        rose
+                                    } else {
+                                        theme::alpha(theme::ink(), 0.25)
+                                    },
+                                    5.5,
+                                ))
+                                .child("18+"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("vid-open-follow-btn")
+                            .h(px(34.))
+                            .px(px(12.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(if follow_active {
+                                theme::alpha(theme::accent(), 0.5)
+                            } else {
+                                theme::rule()
+                            })
+                            .bg(if follow_active {
+                                theme::alpha(theme::accent(), 0.14)
+                            } else {
+                                theme::wash()
+                            })
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.8))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if follow_active {
+                                theme::accent()
+                            } else {
+                                theme::ink_2()
+                            })
+                            .cursor_pointer()
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
+                            .on_key_down(cx.listener(|this, event, _, cx| {
+                                if widgets::is_keyboard_activate(event) {
+                                    cx.stop_propagation();
+                                    this.toggle_follow_view(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_follow_view(cx);
+                            }))
+                            .child(tr!("★ 追更", "★ 追更", "★ Follow"))
+                            .when_some(follow_badge, |btn, (badge, has_new)| {
+                                btn.child(
+                                    widgets::mono(div())
+                                        .px(px(5.5))
+                                        .h(px(17.))
+                                        .rounded_full()
+                                        .bg(if has_new {
+                                            theme::alpha(theme::accent(), 0.22)
+                                        } else {
+                                            theme::sunken()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.8))
+                                        .text_color(if has_new {
+                                            theme::accent()
+                                        } else {
+                                            theme::ink_3()
+                                        })
+                                        .child(badge),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .id("vid-open-source-mgr-btn")
                             .h(px(34.))
-                            .px(px(13.))
+                            .px(px(12.))
                             .rounded(px(10.))
                             .border_1()
                             .border_color(theme::outline())
@@ -315,81 +606,145 @@ impl VideoState {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .text_size(px(13.))
+                            .text_size(px(12.8))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::ink())
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_instances_modal(InstanceContractKind::Video, true, cx);
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
+                            .on_key_down(cx.listener(|this, event, _, cx| {
+                                if widgets::is_keyboard_activate(event) {
+                                    cx.stop_propagation();
+                                    this.open_instances_modal(
+                                        InstanceContractKind::Video,
+                                        false,
+                                        cx,
+                                    );
+                                }
                             }))
-                            .child(widgets::dot(source_dot_color, 6.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_instances_modal(InstanceContractKind::Video, false, cx);
+                            }))
                             .child(tr!("片源管理", "片源管理", "Sources")),
                     ),
             )
     }
 
-    fn render_source_dropdown(&self, cx: &Context<Self>) -> AnyElement {
+    /// 30–100 片源工业级切换浮层：顶部实时快筛 + 固定最大高度独立滚动列表 + 吸底「管理与批量导入片源」。
+    fn render_source_dropdown(&self, viewport_width: f32, cx: &Context<Self>) -> AnyElement {
         let now_ms = unix_now_ms();
-        let enabled_sources: Vec<_> = self
-            .video_instances
-            .iter()
-            .filter(|i| i.enabled && !i.is_adult)
-            .collect();
-        let healthy_count = enabled_sources
-            .iter()
-            .filter(|i| !i.is_circuit_open(now_ms))
-            .count();
-        let all_on = self.source_filter.is_none();
+        let needle = self.source_filter_query.trim().to_lowercase();
+        let visible = self.visible_video_instances();
+        let hidden_adult_count = if self.show_adult {
+            0
+        } else {
+            self.video_instances
+                .iter()
+                .filter(|i| i.enabled && i.is_adult)
+                .count()
+        };
 
-        let source_items: Vec<AnyElement> = enabled_sources
+        let mut sorted: Vec<&PluginInstance> = visible
+            .into_iter()
+            .filter(|inst| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let name_hit = inst.name.to_lowercase().contains(&needle);
+                let url_hit = inst
+                    .display_url()
+                    .is_some_and(|u| u.to_lowercase().contains(&needle));
+                name_hit || url_hit
+            })
+            .collect();
+
+        sorted.sort_by_key(|inst| {
+            let circuit = inst.is_circuit_open(now_ms);
+            let unhealthy = circuit || inst.consecutive_failures > 0;
+            let unprobed = !unhealthy && inst.last_latency_ms.is_none();
+            let lat = inst
+                .last_latency_ms
+                .filter(|&m| m > 0)
+                .unwrap_or(i64::MAX / 2);
+            (unhealthy, unprobed, inst.is_adult, lat, inst.name.as_str())
+        });
+
+        let unhealthy_cnt = sorted
+            .iter()
+            .filter(|i| i.is_circuit_open(now_ms) || i.consecutive_failures > 0)
+            .count();
+        let online_cnt = sorted
+            .iter()
+            .filter(|i| {
+                !i.is_circuit_open(now_ms)
+                    && i.consecutive_failures == 0
+                    && i.last_latency_ms.is_some_and(|m| m > 0)
+            })
+            .count();
+        let unprobed_cnt = sorted
+            .len()
+            .saturating_sub(online_cnt)
+            .saturating_sub(unhealthy_cnt);
+        let rose: gpui_kit::Hsla = rgb(0xE87A8D).into();
+
+        let source_items: Vec<AnyElement> = sorted
             .iter()
             .map(|inst| {
                 let active = self.source_filter.as_deref() == Some(inst.id.as_str());
                 let circuit = inst.is_circuit_open(now_ms);
+                let unhealthy = circuit || inst.consecutive_failures > 0;
                 let id_click = inst.id.clone();
                 let meta = if circuit {
-                    tr!("超时已跳过", "逾時已略過", "Timed out").to_owned()
+                    tr!("冷却 · 点此重连", "冷卻 · 點此重連", "Cooldown · Retry").to_owned()
+                } else if inst.consecutive_failures > 0 {
+                    tr_format!(
+                        "连接异常 ({}) · 重试",
+                        "連線異常 ({}) · 重試",
+                        "Failed ({}) · Retry",
+                        inst.consecutive_failures
+                    )
                 } else if let Some(ms) = inst.last_latency_ms.filter(|&m| m > 0) {
                     format!("{ms} ms")
                 } else {
-                    tr!("就绪", "就緒", "Ready").to_owned()
+                    tr!("未探测", "未探測", "Untested").to_owned()
+                };
+                let dot_color = if unhealthy {
+                    theme::warn()
+                } else if inst.last_latency_ms.is_some_and(|m| m > 0) {
+                    rgb(0x4AE3A7).into()
+                } else {
+                    theme::ink_3()
                 };
                 div()
                     .id(SharedString::from(format!("vid-src-opt-{}", inst.id)))
+                    .flex_none()
+                    .h(px(36.))
                     .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(9.))
+                    .rounded(px(8.))
                     .bg(if active {
                         theme::alpha(theme::accent(), 0.14)
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .when(!circuit, |el| {
-                        el.hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_source(Some(id_click.clone()), cx);
-                            }))
-                    })
-                    .when(circuit, |el| el.opacity(0.55))
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_source(Some(id_click.clone()), cx);
+                    }))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(widgets::dot(
-                                if circuit {
-                                    theme::warn()
-                                } else {
-                                    rgb(0x4AE3A7).into()
-                                },
-                                7.,
-                            ))
+                            // 左侧圆点严格表达真实三态（翠绿在线 / 中性灰未探测 / 琥珀异常）
+                            .child(widgets::dot(dot_color, 6.5))
                             .child(
                                 div()
                                     .truncate()
@@ -399,16 +754,40 @@ impl VideoState {
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(if active { theme::ink() } else { theme::ink_2() })
+                                    .text_color(if active {
+                                        theme::ink()
+                                    } else if unhealthy {
+                                        theme::ink_3()
+                                    } else {
+                                        theme::ink_2()
+                                    })
                                     .child(inst.name.clone()),
-                            ),
+                            )
+                            .when(inst.is_adult, |row| {
+                                row.child(
+                                    widgets::mono(div())
+                                        .flex_none()
+                                        .px(px(4.5))
+                                        .py(px(0.5))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(theme::alpha(rose, 0.36))
+                                        .bg(theme::alpha(rose, 0.10))
+                                        .text_size(px(9.8))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rose)
+                                        .child("18+"),
+                                )
+                            }),
                     )
                     .child(
                         widgets::mono(div())
                             .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(if circuit {
+                            .text_size(px(11.2))
+                            .text_color(if unhealthy {
                                 theme::warn()
+                            } else if active {
+                                theme::accent()
                             } else {
                                 theme::ink_3()
                             })
@@ -418,120 +797,359 @@ impl VideoState {
             })
             .collect();
 
+        let total_configured = self.video_instances.len();
+        let summary_text = {
+            let mut segs: Vec<String> = Vec::new();
+            if online_cnt > 0 {
+                segs.push(tr_format!(
+                    "{online_cnt} 在线",
+                    "{online_cnt} 線上",
+                    "{online_cnt} online"
+                ));
+            }
+            if unprobed_cnt > 0 {
+                segs.push(tr_format!(
+                    "{unprobed_cnt} 未探测",
+                    "{unprobed_cnt} 未探測",
+                    "{unprobed_cnt} untested"
+                ));
+            }
+            if unhealthy_cnt > 0 {
+                segs.push(tr_format!(
+                    "{unhealthy_cnt} 异常",
+                    "{unhealthy_cnt} 異常",
+                    "{unhealthy_cnt} failing"
+                ));
+            }
+            if segs.is_empty() {
+                tr!("0 个可见片源", "0 個可見片源", "0 visible sources").to_owned()
+            } else {
+                segs.join(" · ")
+            }
+        };
+
+        let switcher_w = if matches!(crate::i18n::current(), solen_app::Language::English) {
+            236.
+        } else {
+            216.
+        };
+        let dd_left = (STAGE_PAD_X + switcher_w + 21.)
+            .min((viewport_width - 348. - STAGE_PAD_X).max(STAGE_PAD_X));
+
         div()
             .id("vid-source-dropdown-panel")
             .occlude()
             .absolute()
             .top(px(50.))
-            .left(px(STAGE_PAD_X + 228.))
-            .w(px(286.))
-            .p(px(6.))
-            .rounded(px(CONTAINER_RADIUS))
+            .left(px(dd_left))
+            .w(px(348.))
+            .rounded(px(CONTAINER_RADIUS + 2.))
             .border_1()
             .border_color(theme::outline())
-            .bg(theme::alpha(theme::bg(), 0.98))
+            .bg(theme::bg())
             .shadow_lg()
             .flex()
             .flex_col()
-            .gap(px(3.))
+            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // 顶部实时筛选框
             .child(
                 div()
-                    .id("vid-src-opt-all")
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(9.))
-                    .bg(if all_on {
-                        theme::alpha(theme::accent(), 0.14)
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .flex_none()
+                    .p(px(10.))
+                    .border_b_1()
+                    .border_color(theme::rule())
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_source(None, cx);
-                    }))
+                    .flex_col()
+                    .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(if all_on {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if all_on { theme::ink() } else { theme::ink_2() })
-                            .child(tr!(
-                                "全部片源（跨源聚合）",
-                                "全部片源（跨源聚合）",
-                                "All sources"
-                            )),
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme::outline())
+                            .bg(theme::sunken())
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(13.))
+                                    .text_color(theme::ink_3()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .child(Input::new(&self.source_filter_input).appearance(false)),
+                            ),
                     )
                     .child(
-                        widgets::mono(div())
-                            .text_size(px(11.5))
+                        div()
+                            .px(px(2.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.2))
                             .text_color(theme::ink_3())
-                            .child(tr_format!(
-                                "{healthy_count} 个可用",
-                                "{healthy_count} 個可用",
-                                "{healthy_count} online"
-                            )),
+                            .child(summary_text)
+                            .when(hidden_adult_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("vid-src-dd-unlock-adult")
+                                        .text_color(rose)
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_show_adult(true, cx);
+                                        }))
+                                        .child(tr_format!(
+                                            "+ 显示 {hidden_adult_count} 个 18+ 源",
+                                            "+ 顯示 {hidden_adult_count} 個 18+ 源",
+                                            "+ Show {hidden_adult_count} 18+"
+                                        )),
+                                )
+                            }),
                     ),
             )
-            .when(!source_items.is_empty(), |panel| {
-                panel
-                    .child(div().my(px(4.)).h(px(1.)).bg(theme::rule()))
+            // 固定整行高度独立滚动列表（9 行完整呈现 352px，右侧清晰原生细滚动条，绝不硬腰斩）
+            .child({
+                let has_overflow = source_items.len() > 9;
+                div()
+                    .relative()
+                    .when(has_overflow, |box_el| box_el.h(px(352.)))
+                    .max_h(px(352.))
+                    .overflow_hidden()
+                    .flex()
                     .child(
                         div()
-                            .px(px(10.))
-                            .py(px(2.))
-                            .text_size(px(11.))
-                            .text_color(theme::ink_3())
-                            .child(tr!(
-                                "切换至单片源浏览其原生分类目录",
-                                "切換至單片源瀏覽其原生分類目錄",
-                                "Switch to a single source for its native catalog"
-                            )),
+                            .id("vid-src-dropdown-list")
+                            .size_full()
+                            .max_h(px(352.))
+                            .p(px(6.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.source_dd_scroll)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .when(source_items.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .py(px(28.))
+                                        .text_center()
+                                        .text_size(px(12.5))
+                                        .text_color(theme::ink_3())
+                                        .child(if needle.is_empty() {
+                                            tr!(
+                                                "当前无可见片源",
+                                                "目前無可見片源",
+                                                "No visible sources"
+                                            )
+                                        } else {
+                                            tr!(
+                                                "未匹配到该片源名称",
+                                                "未符合該片源名稱",
+                                                "No matching source"
+                                            )
+                                        }),
+                                )
+                            })
+                            .children(source_items),
                     )
-                    .children(source_items)
+                    .vertical_scrollbar(&self.source_dd_scroll)
             })
-            .child(div().my(px(4.)).h(px(1.)).bg(theme::rule()))
+            // 吸底固定入口（永不滚出视口）
             .child(
                 div()
-                    .id("vid-src-opt-manage")
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(9.))
-                    .hover(|s| s.bg(theme::hover()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_instances_modal(InstanceContractKind::Video, true, cx);
-                    }))
+                    .flex_none()
+                    .p(px(6.))
+                    .border_t_1()
+                    .border_color(theme::rule())
+                    .bg(theme::alpha(theme::sunken(), 0.5))
                     .child(
                         div()
-                            .text_size(px(12.8))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::accent())
-                            .child(tr!(
-                                "管理与批量导入片源…",
-                                "管理與批次匯入片源…",
-                                "Manage & batch import sources…"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::ink_3())
-                            .child(tr!("测速 / 启停", "測速 / 啟停", "Test / toggle")),
+                            .id("vid-src-opt-manage")
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(8.))
+                            .hover(|s| s.bg(theme::hover()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_instances_modal(InstanceContractKind::Video, false, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.8))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent())
+                                    .child(tr!(
+                                        "管理与批量导入片源…",
+                                        "管理與批次匯入片源…",
+                                        "Manage & batch import sources…"
+                                    )),
+                            )
+                            .child(
+                                widgets::mono(div())
+                                    .text_size(px(11.2))
+                                    .text_color(theme::ink_3())
+                                    .child(tr_format!(
+                                        "共 {total_configured} 源",
+                                        "共 {total_configured} 源",
+                                        "{total_configured} total"
+                                    )),
+                            ),
                     ),
             )
             .into_any_element()
+    }
+
+    /// 40+ 平铺分类大站的 8 列无边框矩阵展开浮层（左右与海报墙精确对齐）。
+    fn render_flat_categories_popover(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let primaries = &self.catalog_tree.primaries;
+        if primaries.len() <= 1 {
+            return None;
+        }
+        let cols: usize = 8;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for chunk in primaries.chunks(cols) {
+            let mut cells: Vec<AnyElement> = Vec::with_capacity(cols);
+            for node in chunk {
+                let active = self.active_primary_id == node.id;
+                let click_id = node.id.clone();
+                let label = if node.id == "all" {
+                    tr!("全部", "全部", "All").to_owned()
+                } else {
+                    node.label.clone()
+                };
+                cells.push(
+                    div()
+                        .id(SharedString::from(format!("vid-flatcat-{}", node.id)))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(34.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(if active {
+                            theme::alpha(theme::accent(), 0.16)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.8))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            theme::accent()
+                        } else {
+                            theme::ink_2()
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_primary_category(click_id.clone(), cx);
+                        }))
+                        .child(div().truncate().child(label))
+                        .into_any_element(),
+                );
+            }
+            while cells.len() < cols {
+                cells.push(div().flex_1().min_w_0().into_any_element());
+            }
+            rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(cells)
+                    .into_any_element(),
+            );
+        }
+
+        let source_name = self
+            .catalog_tree
+            .single_source_name
+            .clone()
+            .unwrap_or_default();
+        let total = primaries.len().saturating_sub(1);
+
+        Some(
+            div()
+                .id("vid-flat-categories-popover")
+                .occlude()
+                .absolute()
+                .top(px(100.))
+                .left(px(STAGE_PAD_X))
+                .right(px(STAGE_PAD_X))
+                .max_h(px(420.))
+                .rounded(px(CONTAINER_RADIUS + 2.))
+                .border_1()
+                .border_color(theme::outline())
+                .bg(theme::alpha(theme::bg(), 0.98))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(16.))
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(theme::rule())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::ink_2())
+                                .child(tr_format!(
+                                    "{source_name} · 全部 {total} 个原生分类",
+                                    "{source_name} · 全部 {total} 個原生分類",
+                                    "{source_name} · All {total} categories"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("vid-flatcat-close")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                .text_size(px(12.))
+                                .text_color(theme::ink_3())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.flat_categories_open = false;
+                                    cx.notify();
+                                }))
+                                .child(tr!("收起 ▴", "收起 ▴", "Collapse ▴")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("vid-flatcat-matrix-scroll")
+                        .p(px(12.))
+                        .overflow_y_scrollbar()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_filter_dropdown(
@@ -651,7 +1269,7 @@ impl VideoState {
                 .id("vid-filter-dropdown-panel")
                 .occlude()
                 .absolute()
-                .top(px(104.))
+                .top(px(100.))
                 .right(px(right_offset))
                 .w(px(164.))
                 .max_h(px(300.))
@@ -674,27 +1292,60 @@ impl VideoState {
     fn render_catalog_or_empty(
         &mut self,
         viewport_width: f32,
+        viewport_height: f32,
         places: &mut PlacesState,
         cx: &mut Context<Self>,
     ) -> Div {
         let has_query = !self.search_query.trim().is_empty();
-        let has_video = self.has_configured_video_sources(cx);
+        let has_configured = self.has_configured_video_sources(cx);
+        let has_visible = self.has_visible_video_sources(cx);
         let has_torrent = self.has_configured_torrent_sources(cx);
 
-        // 即使暂未配置在线影视源，只要已配置磁力源并在顶部输入搜索词，照常展示磁力检索结果（绝不死锁！）
-        if !has_video && !(has_query && has_torrent) {
+        // 0 个已启用影视源且未在搜磁力时展示引导空态
+        if !has_configured && !(has_query && has_torrent) {
             return self.render_pure_empty_stage(cx);
         }
 
-        let filter_deck = (has_video && !has_query).then(|| self.render_filter_deck(cx));
+        // 已配置影视源但全部被 18+ 开关隐藏时，给出简洁清晰的一键显示入口
+        if has_configured && !has_visible && !has_query && self.active_primary_id != "follow" {
+            return self.render_adult_hidden_stage(cx);
+        }
+
+        // 仅当片源已具备真实分类（`> 1`，排除孤零零的「全部」占位）或动态筛选器时渲染分类导轨，
+        // 彻底根绝未探测/断流源加载期闪现单「全部」标签与 48px 纵向跳动。
+        let has_catalog_controls =
+            self.catalog_tree.primaries.len() > 1 || self.catalog_tree.filters.is_some();
+
+        let filter_deck = (has_visible
+            && !has_query
+            && self.active_primary_id != "follow"
+            && has_catalog_controls)
+            .then(|| self.render_filter_deck(viewport_width, cx));
+
+        let follow_header =
+            (!has_query && self.active_primary_id == "follow").then(|| self.render_follow_deck(cx));
 
         let main_body = if has_query {
-            self.render_inpage_search_results(viewport_width, places, cx)
+            self.render_inpage_search_results(viewport_width, viewport_height, places, cx)
         } else if self.active_primary_id == "follow" {
-            self.render_followed_works_stage(viewport_width, places, cx)
+            self.render_followed_works_stage(viewport_width, viewport_height, places, cx)
         } else {
-            self.render_poster_wall_body(viewport_width, places, cx)
+            self.render_poster_wall_body(viewport_width, viewport_height, places, cx)
         };
+
+        // 使用显式 `ScrollHandle` + `.track_scroll` + `.vertical_scrollbar` 驱动按行虚拟化与无缝续页
+        let scroll_content = div()
+            .id("vid-catalog-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.wall_scroll)
+            .px(px(STAGE_PAD_X))
+            .pt(px(16.))
+            .pb(px(32.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(main_body);
 
         div()
             .flex_1()
@@ -703,37 +1354,128 @@ impl VideoState {
             .flex()
             .flex_col()
             .children(filter_deck)
+            .children(follow_header)
             .child(
                 div()
-                    .id("vid-catalog-scroll")
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px(px(STAGE_PAD_X))
-                    .pt(px(16.))
-                    .pb(px(28.))
+                    .overflow_hidden()
                     .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(main_body),
+                    .child(scroll_content)
+                    .vertical_scrollbar(&self.wall_scroll),
             )
     }
 
-    /// 100% 片源动态驱动的一二级分类条与服务端筛选器行（无子类自动 0 高度收起；源不支持筛选时右侧下拉完全隐藏）。
-    fn render_filter_deck(&self, cx: &Context<Self>) -> Div {
+    /// 追更视图顶部栏（带一键返回目录与手动检查新集更新）。
+    fn render_follow_deck(&self, cx: &Context<Self>) -> Div {
+        let count = self.followed_works.len();
+        div()
+            .flex_none()
+            .px(px(STAGE_PAD_X))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(theme::rule())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        Button::new(
+                            "vid-follow-back-catalog",
+                            tr!("‹ 返回目录", "‹ 返回目錄", "‹ Back to catalog"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_follow_view(cx);
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child(tr_format!(
+                                "追更清单 ({count})",
+                                "追更清單 ({count})",
+                                "Following ({count})"
+                            )),
+                    ),
+            )
+            .child(
+                Button::new(
+                    "vid-check-follow-now",
+                    tr!("检查新集更新", "檢查新集更新", "Check updates"),
+                    Kind::Secondary,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.check_follow_updates_now(cx);
+                })),
+            )
+    }
+
+    /// 单片源原生分类导轨：
+    /// - Mode A（层级树或 `<= 12` 项）：一级原生大类 + 轻盈二级子分类行 + 按需右侧筛选器；
+    /// - Mode B（`> 12` 项平铺大站）：单行紧凑精选轨 + 右侧 `全部分类 (N) ▾` 展开 8 列矩阵。
+    fn render_filter_deck(&self, viewport_width: f32, cx: &Context<Self>) -> Div {
         let primaries = &self.catalog_tree.primaries;
         let is_single_source = self.catalog_tree.single_source_name.is_some();
+        let has_children = primaries.iter().any(|p| !p.children.is_empty());
+        let real_count = primaries.len().saturating_sub(1);
+        let is_large_flat = !has_children && real_count > FLAT_CATEGORY_MATRIX_THRESHOLD;
 
-        let mut primary_tabs: Vec<AnyElement> = Vec::with_capacity(primaries.len() + 2);
+        let mut primary_tabs: Vec<AnyElement> = Vec::new();
         if primaries.is_empty() {
-            // 尚未返回分类元数据时仅展示「全部」占位，绝不编造静态假分类
             primary_tabs.push(self.render_primary_tab(
                 "all".to_owned(),
                 tr!("全部", "全部", "All").to_owned(),
                 self.active_primary_id == "all",
+                false,
                 cx,
             ));
+        } else if is_large_flat {
+            // Mode B：单行紧凑轨（根据视口宽度自动决定可见槽位数，若当前选中项在折叠区则自动前置展示）
+            let inline_cap = ((viewport_width - 280.) / 88.).floor().clamp(6., 11.) as usize;
+            let mut shown: Vec<usize> = Vec::with_capacity(inline_cap + 1);
+            shown.push(0); // "all"
+            for idx in 1..primaries.len() {
+                if shown.len() > inline_cap {
+                    break;
+                }
+                shown.push(idx);
+            }
+            if let Some(active_idx) = primaries
+                .iter()
+                .position(|p| p.id == self.active_primary_id)
+                && !shown.contains(&active_idx)
+                && shown.len() > 1
+            {
+                let last_slot = shown.len() - 1;
+                shown[last_slot] = active_idx;
+            }
+            for idx in shown {
+                let node = &primaries[idx];
+                let label = if node.id == "all" {
+                    tr!("全部", "全部", "All").to_owned()
+                } else {
+                    node.label.clone()
+                };
+                primary_tabs.push(self.render_primary_tab(
+                    node.id.clone(),
+                    label,
+                    self.active_primary_id == node.id,
+                    false,
+                    cx,
+                ));
+            }
         } else {
             for node in primaries {
                 let label = if node.id == "all" {
@@ -747,301 +1489,273 @@ impl VideoState {
                     node.id.clone(),
                     label,
                     self.active_primary_id == node.id,
+                    !node.children.is_empty(),
                     cx,
                 ));
             }
         }
 
-        // 末尾附本机持久化的「★ 追更」
-        let follow_active = self.active_primary_id == "follow";
-        let follow_count = self.followed_works.len();
-        primary_tabs.push(
+        let flat_expand_btn = is_large_flat.then(|| {
             div()
-                .id("vid-pcat-follow")
-                .h(px(32.))
-                .px(px(13.))
-                .rounded(px(9.))
+                .id("vid-flat-cat-expand-btn")
+                .flex_none()
+                .h(px(30.))
+                .px(px(11.))
+                .rounded(px(8.))
                 .border_1()
-                .border_color(if follow_active {
-                    theme::alpha(theme::accent(), 0.45)
+                .border_color(if self.flat_categories_open {
+                    theme::alpha(theme::accent(), 0.5)
                 } else {
-                    gpui_kit::transparent_black()
+                    theme::rule()
                 })
-                .bg(if follow_active {
+                .bg(if self.flat_categories_open {
                     theme::alpha(theme::accent(), 0.14)
                 } else {
-                    gpui_kit::transparent_black()
+                    theme::wash()
                 })
-                .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .text_size(px(13.5))
-                .font_weight(if follow_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if follow_active {
-                    theme::ink()
+                .gap(px(5.))
+                .text_size(px(12.2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if self.flat_categories_open {
+                    theme::accent()
                 } else {
                     theme::ink_2()
                 })
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_primary_category("follow".to_owned(), cx);
+                .key_context(widgets::CONTROL_CONTEXT)
+                .tab_index(0)
+                .focus_visible(widgets::focus_ring_style)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, event, _, cx| {
+                    if widgets::is_keyboard_activate(event) {
+                        cx.stop_propagation();
+                        this.source_dropdown_open = false;
+                        this.open_filter_menu = None;
+                        this.flat_categories_open = !this.flat_categories_open;
+                        cx.notify();
+                    }
                 }))
-                .child(tr!("★ 追更", "★ 追更", "★ Following"))
-                .when(follow_count > 0, |btn| {
-                    btn.child(
-                        widgets::mono(div())
-                            .px(px(5.5))
-                            .h(px(17.))
-                            .rounded_full()
-                            .bg(theme::alpha(theme::accent(), 0.16))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.))
-                            .text_color(theme::accent())
-                            .child(follow_count.to_string()),
-                    )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.source_dropdown_open = false;
+                    this.open_filter_menu = None;
+                    this.flat_categories_open = !this.flat_categories_open;
+                    cx.notify();
+                }))
+                .child(tr_format!(
+                    "全部分类 ({real_count})",
+                    "全部分類 ({real_count})",
+                    "All ({real_count})"
+                ))
+                .child(div().text_size(px(10.)).text_color(theme::ink_3()).child(
+                    if self.flat_categories_open {
+                        "▴"
+                    } else {
+                        "▾"
+                    },
+                ))
+                .into_any_element()
+        });
+
+        let right_filters = self.catalog_tree.filters.as_ref().map(|f| {
+            let region_label = self
+                .active_region
+                .clone()
+                .unwrap_or_else(|| tr!("全部地区", "全部地區", "All regions").to_owned());
+            let year_label = self
+                .active_year
+                .clone()
+                .unwrap_or_else(|| tr!("全部年份", "全部年份", "All years").to_owned());
+            let sort_label = self
+                .active_sort
+                .as_deref()
+                .and_then(|sid| {
+                    f.sorts
+                        .iter()
+                        .find(|o| o.id == sid)
+                        .map(|o| o.label.clone())
                 })
-                .into_any_element(),
-        );
+                .or_else(|| f.sorts.first().map(|o| o.label.clone()))
+                .unwrap_or_else(|| tr!("最新更新", "最新更新", "Latest").to_owned());
 
-        // 右侧地区 / 年份 / 排序下拉触发器：严格由 `catalog_tree.filters` 动态控制显隐！
-        let right_filters = if self.active_primary_id == "follow" {
-            Some(
-                Button::new(
-                    "vid-check-follow-now",
-                    tr!("检查追更新集", "檢查追更新集", "Check updates"),
-                    Kind::Secondary,
-                )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.check_follow_updates_now(cx);
-                }))
-                .into_any_element(),
-            )
-        } else {
-            self.catalog_tree.filters.as_ref().map(|f| {
-                let region_label = self
-                    .active_region
-                    .clone()
-                    .unwrap_or_else(|| tr!("全部地区", "全部地區", "All regions").to_owned());
-                let year_label = self
-                    .active_year
-                    .clone()
-                    .unwrap_or_else(|| tr!("全部年份", "全部年份", "All years").to_owned());
-                let sort_label = self
-                    .active_sort
-                    .as_deref()
-                    .and_then(|sid| {
-                        f.sorts
-                            .iter()
-                            .find(|o| o.id == sid)
-                            .map(|o| o.label.clone())
-                    })
-                    .or_else(|| f.sorts.first().map(|o| o.label.clone()))
-                    .unwrap_or_else(|| tr!("最新更新", "最新更新", "Latest").to_owned());
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .when(!f.regions.is_empty(), |row| {
+                    row.child(self.render_filter_trigger(
+                        "vid-flt-btn-region",
+                        region_label,
+                        self.open_filter_menu == Some(VideoFilterMenu::Region),
+                        self.active_region.is_some(),
+                        VideoFilterMenu::Region,
+                        cx,
+                    ))
+                })
+                .when(!f.years.is_empty(), |row| {
+                    row.child(self.render_filter_trigger(
+                        "vid-flt-btn-year",
+                        year_label,
+                        self.open_filter_menu == Some(VideoFilterMenu::Year),
+                        self.active_year.is_some(),
+                        VideoFilterMenu::Year,
+                        cx,
+                    ))
+                })
+                .when(!f.sorts.is_empty(), |row| {
+                    row.child(self.render_filter_trigger(
+                        "vid-flt-btn-sort",
+                        sort_label,
+                        self.open_filter_menu == Some(VideoFilterMenu::Sort),
+                        self.active_sort.is_some(),
+                        VideoFilterMenu::Sort,
+                        cx,
+                    ))
+                })
+                .into_any_element()
+        });
 
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(!f.regions.is_empty(), |row| {
-                        row.child(self.render_filter_trigger(
-                            "vid-flt-btn-region",
-                            region_label,
-                            self.open_filter_menu == Some(VideoFilterMenu::Region),
-                            self.active_region.is_some(),
-                            VideoFilterMenu::Region,
-                            cx,
-                        ))
-                    })
-                    .when(!f.years.is_empty(), |row| {
-                        row.child(self.render_filter_trigger(
-                            "vid-flt-btn-year",
-                            year_label,
-                            self.open_filter_menu == Some(VideoFilterMenu::Year),
-                            self.active_year.is_some(),
-                            VideoFilterMenu::Year,
-                            cx,
-                        ))
-                    })
-                    .when(!f.sorts.is_empty(), |row| {
-                        row.child(self.render_filter_trigger(
-                            "vid-flt-btn-sort",
-                            sort_label,
-                            self.open_filter_menu == Some(VideoFilterMenu::Sort),
-                            self.active_sort.is_some(),
-                            VideoFilterMenu::Sort,
-                            cx,
-                        ))
-                    })
-                    .into_any_element()
-            })
-        };
-
-        // 第二排二级子分类：仅在选中具体一级分类且存在真实子类，或单片源模式下需标识原生目录时显示；
-        // 「全部」下恒为 None（0 高度收起，绝不硬塞假专题词）！
-        let active_primary = self
+        // 第二行轻盈无重边框二级子分类（仅在选中大类含子类时展开）
+        let sub_children = self
             .catalog_tree
             .primaries
             .iter()
-            .find(|p| p.id == self.active_primary_id);
-        let sub_children = active_primary.map(|p| p.children.as_slice()).unwrap_or(&[]);
-        let single_source_badge = self.catalog_tree.single_source_name.as_ref().map(|name| {
-            let suffix = if self.catalog_tree.filters.is_none() {
-                tr!(
-                    "原生分类（仅支持按分类浏览）",
-                    "原生分類（僅支援按分類瀏覽）",
-                    "Native catalog (category browse)"
-                )
-            } else {
-                tr!("原生分类目录", "原生分類目錄", "Native catalog")
-            };
-            format!("{name} · {suffix}")
-        });
+            .find(|p| p.id == self.active_primary_id)
+            .map(|p| p.children.as_slice())
+            .unwrap_or(&[]);
 
-        let show_sub_row = !sub_children.is_empty()
-            || (single_source_badge.is_some() && self.active_primary_id != "follow");
+        let sub_row = (!sub_children.is_empty()).then(|| {
+            let all_sub_on = self.active_sub_id.is_none();
+            let mut pills: Vec<AnyElement> = Vec::with_capacity(sub_children.len() + 1);
+            pills.push(
+                div()
+                    .id("vid-sub-all")
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .bg(if all_sub_on {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(if all_sub_on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if all_sub_on {
+                        theme::accent()
+                    } else {
+                        theme::ink_3()
+                    })
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_key_down(cx.listener(|this, event, _, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.select_sub_category(None, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_sub_category(None, cx);
+                    }))
+                    .child(tr!("全部类型", "全部類型", "All types"))
+                    .into_any_element(),
+            );
 
-        let sub_row = show_sub_row.then(|| {
-            let mut pills: Vec<AnyElement> = Vec::new();
-            if let Some(badge) = single_source_badge {
+            for (idx, sub) in sub_children.iter().enumerate() {
+                let on = self.active_sub_id.as_deref() == Some(sub.id.as_str());
+                let sid = sub.id.clone();
+                let sid_key = sub.id.clone();
                 pills.push(
                     div()
+                        .id(SharedString::from(format!("vid-sub-{idx}")))
                         .h(px(26.))
                         .px(px(10.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme::alpha(theme::accent(), 0.32))
-                        .bg(theme::alpha(theme::accent(), 0.08))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(11.8))
-                        .text_color(theme::accent())
-                        .child(widgets::dot(theme::accent(), 6.))
-                        .child(badge)
-                        .into_any_element(),
-                );
-            }
-            if !sub_children.is_empty() {
-                let all_sub_on = self.active_sub_id.is_none();
-                pills.push(
-                    div()
-                        .id("vid-sub-all")
-                        .h(px(26.))
-                        .px(px(11.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(if all_sub_on {
-                            theme::alpha(theme::accent(), 0.48)
-                        } else {
-                            theme::rule()
-                        })
-                        .bg(if all_sub_on {
+                        .rounded(px(7.))
+                        .bg(if on {
                             theme::alpha(theme::accent(), 0.14)
                         } else {
-                            theme::wash()
+                            gpui_kit::transparent_black()
                         })
-                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                        .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
                         .flex()
                         .items_center()
                         .text_size(px(12.))
-                        .font_weight(if all_sub_on {
+                        .font_weight(if on {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(if all_sub_on {
-                            theme::accent()
-                        } else {
-                            theme::ink_2()
-                        })
+                        .text_color(if on { theme::accent() } else { theme::ink_3() })
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.select_sub_category(None, cx);
+                        .key_context(widgets::CONTROL_CONTEXT)
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
+                        .on_key_down(cx.listener(move |this, event, _, cx| {
+                            if widgets::is_keyboard_activate(event) {
+                                cx.stop_propagation();
+                                this.select_sub_category(Some(sid_key.clone()), cx);
+                            }
                         }))
-                        .child(tr!("全部类型", "全部類型", "All types"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_sub_category(Some(sid.clone()), cx);
+                        }))
+                        .child(sub.label.clone())
                         .into_any_element(),
                 );
-
-                for (idx, sub) in sub_children.iter().enumerate() {
-                    let on = self.active_sub_id.as_deref() == Some(sub.id.as_str());
-                    let sid = sub.id.clone();
-                    pills.push(
-                        div()
-                            .id(SharedString::from(format!("vid-sub-{idx}")))
-                            .h(px(26.))
-                            .px(px(11.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if on {
-                                theme::alpha(theme::accent(), 0.48)
-                            } else {
-                                theme::rule()
-                            })
-                            .bg(if on {
-                                theme::alpha(theme::accent(), 0.14)
-                            } else {
-                                theme::wash()
-                            })
-                            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .font_weight(if on {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if on { theme::accent() } else { theme::ink_2() })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_sub_category(Some(sid.clone()), cx);
-                            }))
-                            .child(sub.label.clone())
-                            .into_any_element(),
-                    );
-                }
             }
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(7.))
+                .gap(px(4.))
                 .children(pills)
         });
 
         div()
             .flex_none()
             .px(px(STAGE_PAD_X))
-            .py(px(10.))
+            .py(px(9.))
             .border_b_1()
             .border_color(theme::rule())
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .gap(px(7.))
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap(px(4.))
                             .children(primary_tabs),
                     )
-                    .children(right_filters),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .children(flat_expand_btn)
+                            .children(right_filters),
+                    ),
             )
             .children(sub_row)
     }
@@ -1051,14 +1765,16 @@ impl VideoState {
         id: String,
         label: String,
         active: bool,
+        has_children: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let click_id = id.clone();
+        let key_id = id.clone();
         div()
             .id(SharedString::from(format!("vid-pcat-{id}")))
-            .h(px(32.))
-            .px(px(13.))
-            .rounded(px(9.))
+            .h(px(30.))
+            .px(px(12.))
+            .rounded(px(8.))
             .border_1()
             .border_color(if active {
                 theme::outline()
@@ -1073,7 +1789,8 @@ impl VideoState {
             .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
             .flex()
             .items_center()
-            .text_size(px(13.5))
+            .gap(px(4.))
+            .text_size(px(13.))
             .font_weight(if active {
                 FontWeight::SEMIBOLD
             } else {
@@ -1081,10 +1798,31 @@ impl VideoState {
             })
             .text_color(if active { theme::ink() } else { theme::ink_2() })
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.select_primary_category(key_id.clone(), cx);
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_primary_category(click_id.clone(), cx);
             }))
             .child(label)
+            .when(has_children, |tab| {
+                tab.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(if active {
+                            theme::accent()
+                        } else {
+                            theme::ink_3()
+                        })
+                        .child(if active { "▴" } else { "▾" }),
+                )
+            })
             .into_any_element()
     }
 
@@ -1127,6 +1865,7 @@ impl VideoState {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.source_dropdown_open = false;
+                this.flat_categories_open = false;
                 this.open_filter_menu = if this.open_filter_menu == Some(menu) {
                     None
                 } else {
@@ -1144,7 +1883,76 @@ impl VideoState {
             .into_any_element()
     }
 
-    /// 0 片源或未装连接器时的纯净引导空态（彻底零工程黑话）。
+    /// 仅配置了 18+ 片源且当前处于隐藏状态时的清晰提示与一键开启入口。
+    fn render_adult_hidden_stage(&self, cx: &Context<Self>) -> Div {
+        let count = self
+            .video_instances
+            .iter()
+            .filter(|i| i.enabled && i.is_adult)
+            .count();
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .px(px(28.))
+            .py(px(48.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.))
+            .child(
+                div()
+                    .text_size(px(16.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .child(tr_format!(
+                        "当前有 {count} 个 18+ 片源处于隐藏状态",
+                        "目前有 {count} 個 18+ 片源處於隱藏狀態",
+                        "{count} adult source(s) are currently hidden"
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::ink_3())
+                    .child(tr!(
+                        "开启顶栏 18+ 开关即可浏览与检索这些片源，或在片源管理中添加常规片源",
+                        "開啟頂欄 18+ 開關即可瀏覽與檢索這些片源，或在片源管理中新增一般片源",
+                        "Enable the 18+ switch above to browse them, or add standard sources in Sources."
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        Button::new(
+                            "vid-stage-enable-adult",
+                            tr!("开启 18+ 内容显示", "開啟 18+ 內容顯示", "Show 18+ sources"),
+                            Kind::Primary,
+                        )
+                        .size(Size::Regular)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_show_adult(true, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            "vid-stage-open-mgr",
+                            tr!("管理片源", "管理片源", "Manage sources"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Regular)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_instances_modal(InstanceContractKind::Video, false, cx);
+                        })),
+                    ),
+            )
+    }
+
+    /// 0 片源或未装连接器时的纯净引导空态。
     fn render_pure_empty_stage(&self, cx: &Context<Self>) -> Div {
         let video_plugins = self.contract_plugins(InstanceContractKind::Video, cx);
         let has_plugin = !video_plugins.is_empty();
@@ -1158,9 +1966,9 @@ impl VideoState {
                     "Add your sources to start"
                 ),
                 tr!(
-                    "Solen 不预设固定站点。粘贴你常用的片源地址即可开启跨源聚合、在线秒播与离线下载。",
-                    "Solen 不預設固定站點。貼上你常用的片源位址即可開啟跨源聚合、線上秒播與離線下載。",
-                    "Solen ships with zero built-in sites. Paste your preferred catalog URLs to unlock cross-source browsing, instant playback, and downloads."
+                    "Solen 不预设固定站点。粘贴你常用的片源地址即可开启极速目录浏览、跨源流式搜索与离线下载。",
+                    "Solen 不預設固定站點。貼上你常用的片源位址即可開啟極速目錄瀏覽、跨源串流搜尋與離線下載。",
+                    "Solen ships with zero built-in sites. Paste your catalog URLs to unlock fast browsing, streaming search, and downloads."
                 ),
             )
         } else {
@@ -1280,152 +2088,189 @@ impl VideoState {
                                 .text_size(px(12.))
                                 .text_color(theme::ink_3())
                                 .child(tr!(
-                                    "提示：你已配置磁力源，可直接在上方的搜索框或 ⌘K 中检索磁力资源",
-                                    "提示：你已設定磁力源，可直接在上方搜尋框或 ⌘K 中檢索磁力資源",
-                                    "Tip: Magnet sources are already configured — search directly in the bar above or via ⌘K."
+                                    "提示：你已配置磁力源，可直接在上方的搜索框检索磁力资源",
+                                    "提示：你已設定磁力源，可直接在上方搜尋框檢索磁力資源",
+                                    "Tip: Magnet sources are configured — search directly in the bar above."
                                 )),
                         )
                     }),
             )
     }
 
+    /// 跨源真流式搜索结果舞台：实时进度条 + 已响应源数 + 随到随排海报墙 + 关联磁力结果。
     fn render_inpage_search_results(
         &mut self,
         viewport_width: f32,
+        viewport_height: f32,
         places: &mut PlacesState,
         cx: &mut Context<Self>,
     ) -> Div {
         let q = self.search_query.trim().to_owned();
-        let works = self.search_works.clone();
+        let works = Arc::clone(&self.search_works_arc);
         let magnets = self.search_magnets.clone();
-        let statuses = self.search_statuses.clone();
-        let ok_latencies: Vec<u64> = statuses
-            .iter()
-            .filter_map(|s| match s.state {
-                SourceQueryState::Ok { latency_ms, .. } => Some(latency_ms),
-                _ => None,
-            })
-            .collect();
-        let timeout_count = statuses
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.state,
-                    SourceQueryState::TimedOut { .. } | SourceQueryState::CircuitOpen { .. }
-                )
-            })
-            .count();
-        let status_summary = if self.search_loading {
-            tr!(
-                "正在跨片源并发检索…",
-                "正在跨片源並行檢索…",
-                "Searching across sources…"
-            )
-            .to_owned()
-        } else if !ok_latencies.is_empty() {
-            let min_ms = ok_latencies.iter().copied().min().unwrap_or(0);
-            let max_ms = ok_latencies.iter().copied().max().unwrap_or(0);
-            let n = ok_latencies.len();
-            let base = if max_ms > 0 && min_ms == max_ms {
-                tr_format!(
-                    "已并发查询 {n} 个可用片源（{min_ms} ms）",
-                    "已並行查詢 {n} 個可用片源（{min_ms} ms）",
-                    "Queried {n} source(s) ({min_ms} ms)"
-                )
-            } else if max_ms > 0 {
-                tr_format!(
-                    "已并发查询 {n} 个可用片源（{min_ms}–{max_ms} ms）",
-                    "已並行查詢 {n} 個可用片源（{min_ms}–{max_ms} ms）",
-                    "Queried {n} source(s) ({min_ms}–{max_ms} ms)"
-                )
-            } else {
-                tr_format!(
-                    "已并发查询 {n} 个可用片源",
-                    "已並行查詢 {n} 個可用片源",
-                    "Queried {n} source(s)"
-                )
-            };
-            if timeout_count > 0 {
-                format!(
-                    "{base} · {}",
-                    tr_format!(
-                        "{timeout_count} 个慢速源已跳过",
-                        "{timeout_count} 個慢速源已略過",
-                        "{timeout_count} slow source(s) skipped"
-                    )
-                )
-            } else {
-                base
-            }
+        let total = self.search_total_video_sources;
+        let done = self.search_completed_video_sources;
+        let ratio = if !self.search_loading {
+            1.0_f32
+        } else if total > 0 {
+            (done as f32 / total as f32).clamp(0.06, 0.96)
         } else {
-            String::new()
+            0.15
         };
 
+        let headline = if self.search_loading {
+            if total > 0 {
+                tr_format!(
+                    "正在搜索「{q}」· 已检查 {done}/{total} 个片源",
+                    "正在搜尋「{q}」· 已檢查 {done}/{total} 個片源",
+                    "Searching \"{q}\" · checked {done}/{total} sources"
+                )
+            } else {
+                tr_format!("正在搜索「{q}」…", "正在搜尋「{q}」…", "Searching \"{q}\"…")
+            }
+        } else {
+            tr_format!(
+                "「{q}」共找到 {} 部作品",
+                "「{q}」共找到 {} 部作品",
+                "{} result(s) for \"{q}\"",
+                works.len()
+            )
+        };
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        if self.search_loading {
+            if !works.is_empty() {
+                meta_parts.push(tr_format!(
+                    "已找到 {} 部",
+                    "已找到 {} 部",
+                    "{} found",
+                    works.len()
+                ));
+            }
+        } else {
+            let ok_cnt = self
+                .search_statuses
+                .iter()
+                .filter(|s| matches!(s.state, SourceQueryState::Ok { .. }))
+                .count();
+            let timed_out_cnt = self
+                .search_statuses
+                .iter()
+                .filter(|s| matches!(s.state, SourceQueryState::TimedOut { .. }))
+                .count();
+            let unavailable_cnt = self
+                .search_statuses
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        SourceQueryState::CircuitOpen { .. } | SourceQueryState::Failed { .. }
+                    )
+                })
+                .count();
+            if total > 0 {
+                meta_parts.push(tr_format!(
+                    "已检查 {total} 个片源（{ok_cnt} 个可用）",
+                    "已檢查 {total} 個片源（{ok_cnt} 個可用）",
+                    "Checked {total} source(s) ({ok_cnt} available)"
+                ));
+            }
+            if let Some(elapsed) = self.search_elapsed_ms {
+                let sec = elapsed as f64 / 1000.0;
+                meta_parts.push(if elapsed >= 1000 {
+                    format!("{sec:.1}s")
+                } else {
+                    format!("{elapsed} ms")
+                });
+            }
+            if timed_out_cnt > 0 {
+                meta_parts.push(tr_format!(
+                    "{timed_out_cnt} 个超时跳过",
+                    "{timed_out_cnt} 個逾時略過",
+                    "{timed_out_cnt} timed out"
+                ));
+            }
+            if unavailable_cnt > 0 {
+                meta_parts.push(tr_format!(
+                    "{unavailable_cnt} 个不可用",
+                    "{unavailable_cnt} 個無法使用",
+                    "{unavailable_cnt} unavailable"
+                ));
+            }
+        }
+        let meta_summary = meta_parts.join(" · ");
+
+        let bar_w = ((viewport_width - STAGE_PAD_X * 2. - 28.).max(240.) * ratio).round();
         let banner = div()
-            .px(px(14.))
-            .py(px(10.))
             .rounded(px(CONTROL_RADIUS + 2.))
             .border_1()
             .border_color(theme::rule())
             .bg(theme::wash())
+            .overflow_hidden()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(10.))
+            .flex_col()
             .child(
                 div()
+                    .px(px(14.))
+                    .py(px(10.))
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::ink())
-                            .child(tr_format!(
-                                "「{q}」检索到 {} 部作品",
-                                "「{q}」檢索到 {} 部作品",
-                                "{} result(s) for \"{q}\"",
-                                works.len()
-                            )),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.))
+                            .when(self.search_loading, |row| {
+                                row.child(widgets::dot(theme::accent(), 7.))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink())
+                                    .child(headline),
+                            )
+                            .when(!meta_summary.is_empty(), |row| {
+                                row.child(
+                                    widgets::mono(div())
+                                        .text_size(px(12.))
+                                        .text_color(theme::ink_3())
+                                        .child(meta_summary),
+                                )
+                            }),
                     )
-                    .when(!status_summary.is_empty(), |row| {
-                        row.child(
-                            widgets::mono(div())
-                                .text_size(px(12.))
-                                .text_color(theme::ink_3())
-                                .child(status_summary),
+                    .child(
+                        Button::new(
+                            "vid-search-back-wall",
+                            tr!("返回目录", "返回目錄", "Back to catalog"),
+                            Kind::Secondary,
                         )
-                    }),
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_inpage_search(window, cx);
+                        })),
+                    ),
             )
-            .child(
-                Button::new(
-                    "vid-search-back-wall",
-                    tr!("返回海报墙", "返回海報牆", "Back to catalog"),
-                    Kind::Secondary,
+            // 流式检索实时进度细轨
+            .when(self.search_loading, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .h(px(2.))
+                        .bg(theme::sunken())
+                        .child(div().h_full().w(px(bar_w)).bg(theme::accent())),
                 )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.clear_inpage_search(window, cx);
-                })),
-            );
+            });
+
+        let cols = grid_cols_for_width(viewport_width);
+        let poster_h = poster_height_for(viewport_width, cols);
 
         let grid_el = if self.search_loading && works.is_empty() && magnets.is_empty() {
-            div()
-                .py(px(64.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(theme::ink_3())
-                .child(tr!(
-                    "正在并发汇总各片源搜索结果…",
-                    "正在並行彙整各片源搜尋結果…",
-                    "Searching across sources…"
-                ))
-                .into_any_element()
+            render_skeleton_poster_grid(cols, poster_h, 2).into_any_element()
         } else if works.is_empty() && magnets.is_empty() {
             div()
                 .py(px(56.))
@@ -1449,18 +2294,30 @@ impl VideoState {
                         .text_size(px(12.5))
                         .text_color(theme::ink_3())
                         .child(tr!(
-                            "可尝试简化片名关键词，或切换到「全部片源」重试",
-                            "可嘗試簡化片名關鍵字，或切換至「全部片源」重試",
-                            "Try a shorter keyword or switch to All Sources."
+                            "可尝试简化关键词，或在搜索框右侧切换为「全部片源」范围重试",
+                            "可嘗試簡化關鍵字，或在搜尋框右側切換為「全部片源」範圍重試",
+                            "Try a shorter keyword or switch search scope to All Sources."
                         )),
                 )
                 .into_any_element()
         } else {
-            self.render_responsive_poster_grid(&works, viewport_width, true, places, cx)
-                .into_any_element()
+            self.render_virtualized_poster_grid(
+                &works,
+                VirtualGridLayout {
+                    cols,
+                    poster_h,
+                    meta_h: 90.,
+                    is_search_mode: true,
+                    viewport_height,
+                    header_offset_px: 64.,
+                    enable_infinite_prefetch: false,
+                },
+                places,
+                cx,
+            )
+            .into_any_element()
         };
 
-        // 若搜索也命中了磁力资源，底部清爽附带磁力结果快达区（解决 0 影视源但有磁力源时不死锁）
         let magnet_block = (!magnets.is_empty()).then(|| {
             let rows: Vec<AnyElement> = magnets
                 .iter()
@@ -1503,7 +2360,7 @@ impl VideoState {
                                         .text_size(px(11.8))
                                         .text_color(theme::ink_3())
                                         .child(format::bytes(item.size))
-                                        .child(div().text_color(rgb(0x4AE3A7)).child(tr_format!(
+                                        .child(div().text_color(theme::ink_2()).child(tr_format!(
                                             "{} 做种",
                                             "{} 做種",
                                             "{} seeds",
@@ -1574,43 +2431,6 @@ impl VideoState {
                 .children(rows)
         });
 
-        let load_more_bar = self.search_has_more.then(|| {
-            div()
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(theme::rule())
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    widgets::mono(div())
-                        .text_size(px(12.))
-                        .text_color(theme::ink_3())
-                        .child(tr_format!(
-                            "已加载 {} 部搜索结果",
-                            "已載入 {} 部搜尋結果",
-                            "Loaded {} results",
-                            works.len()
-                        )),
-                )
-                .child(
-                    Button::new(
-                        "vid-search-load-more",
-                        if self.search_loading_more {
-                            tr!("正在加载更多…", "正在載入更多…", "Loading more…")
-                        } else {
-                            tr!("加载更多结果", "載入更多結果", "Load more results")
-                        },
-                        Kind::Secondary,
-                    )
-                    .size(Size::Small)
-                    .disabled(self.search_loading_more)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.run_inpage_search(true, cx);
-                    })),
-                )
-        });
-
         div()
             .flex()
             .flex_col()
@@ -1622,13 +2442,13 @@ impl VideoState {
             .when(!works.is_empty() || magnets.is_empty(), |col| {
                 col.child(grid_el)
             })
-            .children(load_more_bar)
             .children(magnet_block)
     }
 
     fn render_followed_works_stage(
         &mut self,
         viewport_width: f32,
+        viewport_height: f32,
         places: &mut PlacesState,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1667,41 +2487,38 @@ impl VideoState {
             .iter()
             .map(followed_to_merged_work)
             .collect();
-        self.render_responsive_poster_grid(&synthetic, viewport_width, false, places, cx)
+        let cols = grid_cols_for_width(viewport_width);
+        let poster_h = poster_height_for(viewport_width, cols);
+        self.render_virtualized_poster_grid(
+            &synthetic,
+            VirtualGridLayout {
+                cols,
+                poster_h,
+                meta_h: 62.,
+                is_search_mode: false,
+                viewport_height,
+                header_offset_px: 0.,
+                enable_infinite_prefetch: false,
+            },
+            places,
+            cx,
+        )
     }
 
     fn render_poster_wall_body(
         &mut self,
         viewport_width: f32,
+        viewport_height: f32,
         places: &mut PlacesState,
         cx: &mut Context<Self>,
     ) -> Div {
-        let works = self.wall_works.clone();
-        let statuses = self.wall_statuses.clone();
-        let slow_names: Vec<String> = statuses
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.state,
-                    SourceQueryState::TimedOut { .. } | SourceQueryState::CircuitOpen { .. }
-                )
-            })
-            .map(|s| s.source_name.clone())
-            .collect();
+        let works = Arc::clone(&self.wall_works_arc);
+        let cols = grid_cols_for_width(viewport_width);
+        let poster_h = poster_height_for(viewport_width, cols);
 
+        // 切源/切分类或首屏加载中：展示 2 满行 2:3 暗场骨架网格，彻底消除白字空屏闪烁
         if self.wall_loading && works.is_empty() {
-            return div()
-                .py(px(72.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(theme::ink_3())
-                .child(tr!(
-                    "正在并发加载片源海报墙…",
-                    "正在並行載入片源海報牆…",
-                    "Loading poster wall…"
-                ));
+            return render_skeleton_poster_grid(cols, poster_h, 2);
         }
 
         if let Some(err) = self.wall_error.clone()
@@ -1713,7 +2530,7 @@ impl VideoState {
                 .flex_col()
                 .items_center()
                 .gap(px(12.))
-                .child(widgets::error_text(err).text_size(px(13.)))
+                .child(widgets::error_text(localize_source_failure_reason(&err)).text_size(px(13.)))
                 .child(
                     Button::new(
                         "vid-wall-retry",
@@ -1728,37 +2545,267 @@ impl VideoState {
         }
 
         if works.is_empty() {
+            // 严禁吞掉片源故障错误：优先检视 wall_statuses，如实向用户披露连接失败、超时或停服原因
+            let any_ok = self
+                .wall_statuses
+                .iter()
+                .any(|s| matches!(s.state, SourceQueryState::Ok { .. }));
+            let first_failure = (!any_ok).then(|| {
+                self.wall_statuses.iter().find_map(|s| match &s.state {
+                    SourceQueryState::Failed { message } => Some((
+                        s.source_name.clone(),
+                        localize_source_failure_reason(message),
+                    )),
+                    SourceQueryState::TimedOut { timeout_ms } => Some((
+                        s.source_name.clone(),
+                        tr_format!(
+                            "请求超时（>{timeout_ms} ms），片源服务器响应过慢或暂时不可达",
+                            "請求逾時（>{timeout_ms} ms），片源伺服器回應過慢或暫時無法連線",
+                            "Timed out (>{timeout_ms} ms); source is unreachable or too slow"
+                        ),
+                    )),
+                    SourceQueryState::CircuitOpen { .. } => Some((
+                        s.source_name.clone(),
+                        tr!(
+                            "该片源连续请求失败，已自动暂停连接以保护浏览速度",
+                            "該片源連續請求失敗，已自動暫停連線以保護瀏覽速度",
+                            "Source failed repeatedly and is temporarily paused"
+                        )
+                        .to_owned(),
+                    )),
+                    SourceQueryState::Pending | SourceQueryState::Ok { .. } => None,
+                })
+            });
+
+            if let Some(Some((src_name, reason))) = first_failure {
+                let has_selected_inst = self.source_filter.is_some();
+                return div()
+                    .py(px(64.))
+                    .px(px(24.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(widgets::dot(theme::warn(), 8.))
+                            .child(
+                                div()
+                                    .text_size(px(15.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink())
+                                    .child(tr_format!(
+                                        "片源「{src_name}」当前不可用",
+                                        "片源「{src_name}」目前無法使用",
+                                        "Source \"{src_name}\" is unavailable"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(520.))
+                            .text_center()
+                            .text_size(px(12.8))
+                            .line_height(px(19.5))
+                            .text_color(theme::ink_3())
+                            .child(reason),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new(
+                                    "vid-wall-retry-source",
+                                    tr!("重试连接", "重試連線", "Retry"),
+                                    Kind::Primary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.retry_current_source(cx);
+                                    },
+                                )),
+                            )
+                            .when(has_selected_inst, |row| {
+                                row.child(
+                                    Button::new(
+                                        "vid-wall-disable-source",
+                                        tr!("停用此片源", "停用此片源", "Disable source"),
+                                        Kind::Secondary,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.disable_current_source(cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                Button::new(
+                                    "vid-wall-switch-source",
+                                    tr!("切换其他片源", "切換其他片源", "Switch source"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_source_dropdown(window, cx);
+                                    },
+                                )),
+                            ),
+                    );
+            }
+
+            let active_filter_label = self.active_category_display_label();
+            let has_selected_inst = self.source_filter.is_some();
+            let (title, hint) = match &active_filter_label {
+                Some(label) => (
+                    tr_format!(
+                        "该片源的「{label}」下暂无收录作品",
+                        "該片源的「{label}」下暫無收錄作品",
+                        "No titles listed under \"{label}\""
+                    ),
+                    tr!(
+                        "上游片源此分类当前返回 0 条记录，可切换同组其他分类或查看全部作品",
+                        "上游片源此分類目前回傳 0 筆記錄，可切換同組其他分類或檢視全部作品",
+                        "This source currently returns 0 items for this category."
+                    )
+                    .to_owned(),
+                ),
+                None => (
+                    tr!(
+                        "该片源接口在线，但当前片库为空（0 部作品）",
+                        "該片源介面線上，但目前片庫為空（0 部作品）",
+                        "Source is online but returned 0 titles"
+                    )
+                    .to_owned(),
+                    tr!(
+                        "该片源可能已清空内容或仅支持特定分类，可切换其他片源或停用此源",
+                        "該片源可能已清空內容或僅支援特定分類，可切換其他片源或停用此源",
+                        "This source may be empty; try switching or disabling it."
+                    )
+                    .to_owned(),
+                ),
+            };
             return div()
                 .py(px(64.))
+                .px(px(24.))
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(10.))
                 .child(
                     div()
                         .text_size(px(15.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::ink_2())
-                        .child(tr!(
-                            "当前筛选条件下暂无作品",
-                            "目前篩選條件下暫無作品",
-                            "No works match the current filters"
-                        )),
+                        .child(title),
                 )
                 .child(
-                    Button::new(
-                        "vid-wall-reset-filters",
-                        tr!("重置筛选", "重設篩選", "Reset filters"),
-                        Kind::Secondary,
-                    )
-                    .size(Size::Small)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.reset_all_filters(window, cx);
-                    })),
+                    div()
+                        .max_w(px(480.))
+                        .text_center()
+                        .text_size(px(12.5))
+                        .text_color(theme::ink_3())
+                        .child(hint),
+                )
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .when(active_filter_label.is_some(), |row| {
+                            row.child(
+                                Button::new(
+                                    "vid-wall-reset-filters",
+                                    tr!(
+                                        "查看该片源全部",
+                                        "檢視該片源全部",
+                                        "Show all in this source"
+                                    ),
+                                    Kind::Primary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.reset_all_filters(window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when(active_filter_label.is_none(), |row| {
+                            row.child(
+                                Button::new(
+                                    "vid-wall-reload-empty",
+                                    tr!("重新加载", "重新載入", "Reload"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.refresh_wall(cx);
+                                    },
+                                )),
+                            )
+                            .when(has_selected_inst, |row| {
+                                row.child(
+                                    Button::new(
+                                        "vid-wall-disable-empty-source",
+                                        tr!("停用此片源", "停用此片源", "Disable source"),
+                                        Kind::Secondary,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.disable_current_source(cx);
+                                        },
+                                    )),
+                                )
+                            })
+                        })
+                        .child(
+                            Button::new(
+                                "vid-wall-empty-switch-source",
+                                tr!("切换其他片源", "切換其他片源", "Switch source"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_source_dropdown(window, cx);
+                                },
+                            )),
+                        ),
                 );
         }
 
-        let grid = self.render_responsive_poster_grid(&works, viewport_width, false, places, cx);
+        let grid = self.render_virtualized_poster_grid(
+            &works,
+            VirtualGridLayout {
+                cols,
+                poster_h,
+                meta_h: 62.,
+                is_search_mode: false,
+                viewport_height,
+                header_offset_px: 0.,
+                enable_infinite_prefetch: true,
+            },
+            places,
+            cx,
+        );
+
         let footer = div()
             .pt(px(14.))
             .border_t_1()
@@ -1768,38 +2815,22 @@ impl VideoState {
             .justify_between()
             .gap(px(12.))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        widgets::mono(div())
-                            .text_size(px(12.2))
-                            .text_color(theme::ink_3())
-                            .child(tr_format!(
-                                "已加载 {} 部作品",
-                                "已載入 {} 部作品",
-                                "Loaded {} titles",
-                                works.len()
-                            )),
-                    )
-                    .when(!slow_names.is_empty(), |row| {
-                        row.child(div().text_size(px(12.)).text_color(theme::ink_3()).child(
-                            tr_format!(
-                                "· {} 个慢速源已静默跳过",
-                                "· {} 個慢速源已靜默略過",
-                                "· {} slow source(s) skipped",
-                                slow_names.len()
-                            ),
-                        ))
-                    }),
+                widgets::mono(div())
+                    .text_size(px(12.))
+                    .text_color(theme::ink_3())
+                    .child(tr_format!(
+                        "已加载 {} 部作品",
+                        "已載入 {} 部作品",
+                        "Loaded {} titles",
+                        works.len()
+                    )),
             )
             .when(self.wall_has_more, |bar| {
                 bar.child(
                     Button::new(
                         "vid-wall-load-more",
                         if self.wall_loading_more {
-                            tr!("正在加载更多…", "正在載入更多…", "Loading more…")
+                            tr!("正在加载下一页…", "正在載入下一頁…", "Loading next page…")
                         } else {
                             tr!("加载更多作品", "載入更多作品", "Load more")
                         },
@@ -1817,7 +2848,7 @@ impl VideoState {
                     div()
                         .text_size(px(12.))
                         .text_color(theme::ink_3())
-                        .child(tr!("已加载全部内容", "已載入全部內容", "End of catalog")),
+                        .child(tr!("已浏览至末尾", "已瀏覽至末尾", "End of catalog")),
                 )
             });
 
@@ -1829,43 +2860,56 @@ impl VideoState {
             .child(footer)
     }
 
-    /// 响应式 6/5/4/3 列严格 `2:3` 电影海报网格（彻底告别矮胖固定 `h(270.)` 与死写 4 列！）。
-    fn render_responsive_poster_grid(
-        &self,
+    /// 按行视口虚拟化海报网格：
+    /// 每帧仅构建并向图片缓存请求可见视口 ± 3 行缓冲区内的海报，彻底根绝百图/千图内存与网络风暴，
+    /// 并在滚动距底 2 行时自动静默预取下一页。
+    fn render_virtualized_poster_grid(
+        &mut self,
         works: &[MergedVideoWork],
-        viewport_width: f32,
-        is_search_mode: bool,
+        layout: VirtualGridLayout,
         places: &mut PlacesState,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Div {
-        let stage_w = (viewport_width - STAGE_PAD_X * 2.).max(520.);
-        let cols: usize = if stage_w >= 1260. {
-            6
-        } else if stage_w >= 1000. {
-            5
-        } else if stage_w >= 720. {
-            4
-        } else {
-            3
-        };
-        let card_w = ((stage_w - GRID_GAP * (cols.saturating_sub(1) as f32)) / cols as f32)
-            .floor()
-            .max(132.);
-        let poster_h = (card_w * 1.5).round();
+        let cols = layout.cols.max(1);
+        let total_rows = works.len().div_ceil(cols);
+        if total_rows == 0 {
+            return div();
+        }
+        let row_stride = layout.poster_h + 8. + layout.meta_h + ROW_GAP;
+        let scroll_y = (-f32::from(self.wall_scroll.offset().y)).max(0.);
+        let visible_h = (layout.viewport_height - 150.).max(420.);
 
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for (row_idx, chunk) in works.chunks(cols).enumerate() {
+        let rel_top = (scroll_y - layout.header_offset_px).max(0.);
+        let rel_bot = (scroll_y + visible_h - layout.header_offset_px).max(0.);
+        let first_vis = (rel_top / row_stride).floor() as usize;
+        let last_vis = (rel_bot / row_stride).ceil() as usize;
+
+        let first_row = first_vis
+            .saturating_sub(VIRTUAL_BUFFER_ROWS)
+            .min(total_rows);
+        let last_row = (last_vis + VIRTUAL_BUFFER_ROWS).min(total_rows);
+
+        if layout.enable_infinite_prefetch
+            && scroll_y > 0.
+            && !self.wall_prefetch_paused
+            && last_vis + 2 >= total_rows
+            && self.wall_has_more
+            && !self.wall_loading
+            && !self.wall_loading_more
+        {
+            self.schedule_wall_prefetch(cx);
+        }
+
+        let top_spacer_h = (first_row as f32) * row_stride;
+        let bottom_spacer_h = (total_rows.saturating_sub(last_row) as f32) * row_stride;
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(last_row.saturating_sub(first_row));
+        for row_idx in first_row..last_row {
+            let start = row_idx * cols;
+            let end = (start + cols).min(works.len());
             let mut cells: Vec<AnyElement> = Vec::with_capacity(cols);
-            for (col_idx, work) in chunk.iter().enumerate() {
-                let idx = row_idx * cols + col_idx;
-                cells.push(self.render_poster_card(
-                    idx,
-                    work,
-                    poster_h,
-                    is_search_mode,
-                    places,
-                    cx,
-                ));
+            for (offset, work) in works[start..end].iter().enumerate() {
+                cells.push(self.render_poster_card(start + offset, work, &layout, places, cx));
             }
             while cells.len() < cols {
                 cells.push(div().flex_1().min_w_0().into_any_element());
@@ -1873,6 +2917,7 @@ impl VideoState {
             rows.push(
                 div()
                     .w_full()
+                    .pb(px(ROW_GAP))
                     .flex()
                     .items_start()
                     .gap(px(GRID_GAP))
@@ -1881,41 +2926,77 @@ impl VideoState {
             );
         }
 
-        div().w_full().flex().flex_col().gap(px(20.)).children(rows)
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when(top_spacer_h > 0.5, |col| {
+                col.child(div().w_full().h(px(top_spacer_h)))
+            })
+            .children(rows)
+            .when(bottom_spacer_h > 0.5, |col| {
+                col.child(div().w_full().h(px(bottom_spacer_h)))
+            })
     }
 
     fn render_poster_card(
         &self,
         idx: usize,
         work: &MergedVideoWork,
-        poster_h: f32,
-        is_search_mode: bool,
+        layout: &VirtualGridLayout,
         places: &mut PlacesState,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let decoded: Option<Arc<RenderImage>> = work
-            .poster
-            .as_deref()
-            .and_then(|url| places.get_or_queue_image(url));
+        let poster_h = layout.poster_h;
+        let meta_h = layout.meta_h;
+        let is_search_mode = layout.is_search_mode;
         let kind_label = localize_kind_code(&work.kind);
-        let src_count = work.sources.len().max(1);
-        let mut sub_parts = Vec::new();
-        if let Some(year) = work.year {
-            sub_parts.push(year.to_string());
-        }
-        sub_parts.push(kind_label.to_owned());
-        if self.source_filter.is_none() {
-            sub_parts.push(tr_format!(
-                "{src_count} 个片源",
-                "{src_count} 個片源",
-                "{src_count} source(s)"
-            ));
-        } else if let Some(region) = &work.region {
-            sub_parts.push(region.clone());
-        }
-        let sub_text = sub_parts.join(" · ");
+        let poster_el: AnyElement = match work.poster.as_deref() {
+            Some(url) => match places.query_or_queue_image(url) {
+                ImageSlotState::Ready(image) => img(image)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                ImageSlotState::Loading => render_poster_loading_skeleton(),
+                ImageSlotState::Failed => render_film_poster_placeholder(
+                    &work.title,
+                    work.year,
+                    &kind_label,
+                    &work.merge_key,
+                ),
+            },
+            None => {
+                render_film_poster_placeholder(&work.title, work.year, &kind_label, &work.merge_key)
+            }
+        };
 
-        let rating_pill = work.rating.as_deref().filter(|r| !r.is_empty()).map(|r| {
+        let src_count = work.sources.len().max(1);
+        let mut left_sub_parts = Vec::new();
+        left_sub_parts.push(kind_label.clone());
+        if let Some(year) = work.year {
+            left_sub_parts.push(year.to_string());
+        }
+        let left_sub = left_sub_parts.join(" · ");
+
+        // 浏览态右侧仅以中性色展示地区；搜索态多源命中以柔和琥珀强调色标出 `N 个片源`
+        let right_sub: Option<(String, bool)> = if is_search_mode && src_count > 1 {
+            Some((
+                tr_format!(
+                    "{src_count} 个片源",
+                    "{src_count} 個片源",
+                    "{src_count} sources"
+                ),
+                true,
+            ))
+        } else {
+            work.region
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| (r.to_owned(), false))
+        };
+
+        let rating_pill = display_rating(work.rating.as_deref()).map(|r| {
             widgets::mono(div())
                 .absolute()
                 .top(px(8.))
@@ -1925,7 +3006,7 @@ impl VideoState {
                 .rounded(px(6.))
                 .border_1()
                 .border_color(theme::alpha(theme::ink(), 0.14))
-                .bg(theme::alpha(theme::moon(), 0.78))
+                .bg(theme::alpha(theme::moon(), 0.80))
                 .text_size(px(11.2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::ink())
@@ -1941,7 +3022,7 @@ impl VideoState {
                     .px(px(7.))
                     .py(px(2.))
                     .rounded(px(6.))
-                    .bg(theme::alpha(theme::moon(), 0.80))
+                    .bg(theme::alpha(theme::moon(), 0.82))
                     .border_1()
                     .border_color(theme::alpha(theme::accent(), 0.42))
                     .flex()
@@ -1964,35 +3045,82 @@ impl VideoState {
                     .map(|n| tr_format!("全 {n} 集", "全 {n} 集", "{n} eps"))
             });
 
+        let is_adult_only_work = self.show_adult
+            && is_search_mode
+            && !work.sources.is_empty()
+            && work.sources.iter().all(|s| {
+                self.video_instances
+                    .iter()
+                    .any(|i| i.id == s.instance_id && i.is_adult)
+            });
+
         let search_chips = is_search_mode.then(|| {
-            let chips: Vec<AnyElement> = work
-                .sources
-                .iter()
-                .take(3)
-                .map(|src| {
+            let max_visible = if is_adult_only_work { 2 } else { 3 };
+            let mut chips: Vec<AnyElement> = Vec::with_capacity(max_visible + 2);
+            if is_adult_only_work {
+                let rose: gpui_kit::Hsla = rgb(0xE87A8D).into();
+                chips.push(
+                    widgets::mono(div())
+                        .flex_none()
+                        .px(px(4.5))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme::alpha(rose, 0.38))
+                        .bg(theme::alpha(rose, 0.12))
+                        .text_size(px(9.8))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rose)
+                        .child("18+")
+                        .into_any_element(),
+                );
+            }
+            for src in work.sources.iter().take(max_visible) {
+                chips.push(
                     div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(5.))
+                        .max_w(px(76.))
+                        .px(px(5.5))
+                        .py(px(1.5))
+                        .rounded(px(4.5))
                         .border_1()
                         .border_color(theme::rule())
                         .bg(theme::wash())
-                        .text_size(px(10.5))
+                        .text_size(px(10.2))
                         .text_color(theme::ink_3())
                         .truncate()
                         .child(src.instance_name.clone())
-                        .into_any_element()
-                })
-                .collect();
+                        .into_any_element(),
+                );
+            }
+            let extra = work.sources.len().saturating_sub(max_visible);
+            if extra > 0 {
+                chips.push(
+                    widgets::mono(div())
+                        .flex_none()
+                        .px(px(5.))
+                        .py(px(1.5))
+                        .rounded(px(4.5))
+                        .border_1()
+                        .border_color(theme::alpha(theme::accent(), 0.34))
+                        .bg(theme::alpha(theme::accent(), 0.10))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent())
+                        .child(format!("+{extra}"))
+                        .into_any_element(),
+                );
+            }
             div()
-                .mt(px(4.))
+                .mt(px(3.))
                 .flex()
-                .flex_wrap()
+                .items_center()
                 .gap(px(4.))
+                .overflow_hidden()
                 .children(chips)
         });
 
         let work_click = work.clone();
+        let work_key = work.clone();
         div()
             .id(SharedString::from(format!("vid-poster-card-{idx}")))
             .flex_1()
@@ -2001,10 +3129,19 @@ impl VideoState {
             .flex_col()
             .gap(px(8.))
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.open_work(work_key.clone(), WorkDetailTab::Online, cx);
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_work(work_click.clone(), WorkDetailTab::Online, cx);
             }))
-            // 严格 2:3 电影海报画框（极简表面微标，彻底告别四角黑膏药与虚假 +BT 角标）
+            // 严格 2:3 电影海报画框
             .child(
                 div()
                     .relative()
@@ -2016,19 +3153,7 @@ impl VideoState {
                     .bg(theme::sunken())
                     .overflow_hidden()
                     .hover(|s| s.border_color(theme::alpha(theme::accent(), 0.56)))
-                    .child(if let Some(image) = decoded {
-                        img(image)
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .into_any_element()
-                    } else {
-                        render_film_poster_placeholder(
-                            &work.title,
-                            work.year,
-                            &kind_label,
-                            &work.merge_key,
-                        )
-                    })
+                    .child(poster_el)
                     .children(follow_new_pill)
                     .children(rating_pill)
                     .when_some(bottom_caption, |frame, cap| {
@@ -2044,12 +3169,12 @@ impl VideoState {
                                 .bg(linear_gradient(
                                     180.,
                                     linear_color_stop(gpui_kit::transparent_black(), 0.),
-                                    linear_color_stop(theme::alpha(theme::moon(), 0.88), 1.),
+                                    linear_color_stop(theme::alpha(theme::moon(), 0.90), 1.),
                                 ))
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(11.5))
+                                        .text_size(px(11.4))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::alpha(theme::ink(), 0.92))
                                         .child(cap),
@@ -2057,26 +3182,55 @@ impl VideoState {
                         )
                     }),
             )
+            // 固定总高容器（保障虚拟滚动行高 100% 精确），内部标题自然高度紧贴副标题
             .child(
                 div()
+                    .h(px(meta_h))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(4.))
                     .px(px(2.))
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(13.5))
+                            .flex_none()
+                            .h(px(37.))
+                            .overflow_hidden()
+                            .line_clamp(2)
+                            .text_size(px(13.2))
+                            .line_height(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::ink())
                             .child(work.title.clone()),
                     )
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(11.8))
-                            .text_color(theme::ink_3())
-                            .child(sub_text),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .text_size(px(11.4))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme::ink_3())
+                                    .child(left_sub),
+                            )
+                            .when_some(right_sub, |row, (txt, is_accent)| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(72.))
+                                        .truncate()
+                                        .text_color(if is_accent {
+                                            theme::accent()
+                                        } else {
+                                            theme::ink_3()
+                                        })
+                                        .child(txt),
+                                )
+                            }),
                     )
                     .children(search_chips),
             )
@@ -2084,8 +3238,86 @@ impl VideoState {
     }
 }
 
-/// 高级 35mm 胶片齿孔 + 双环光学星盘无封面艺术占位卡：
-/// 彻底废弃神似 Loading 转圈的单缺口弧与纯中文退化成 `SOL·58` 乱码的缺陷。
+/// 海报封面下载解码中（`ImageSlotState::Loading`）的黑曜石暗场骨架卡：
+/// 纯粹微光暗场材质，绝不叠杂物横杠与底部集数字幕冲突，也严禁误显「暂无封面」。
+pub(super) fn render_poster_loading_skeleton() -> AnyElement {
+    div()
+        .size_full()
+        .bg(linear_gradient(
+            150.,
+            linear_color_stop(rgb(0x161920), 0.),
+            linear_color_stop(rgb(0x1E232D), 1.),
+        ))
+        .into_any_element()
+}
+
+/// 切源 / 切分类 / 流式检索首屏等待时的 2 满行 `2:3` 暗场骨架海报网格。
+fn render_skeleton_poster_grid(cols: usize, poster_h: f32, rows_count: usize) -> Div {
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(rows_count);
+    for _ in 0..rows_count {
+        let mut cells: Vec<AnyElement> = Vec::with_capacity(cols);
+        for _ in 0..cols {
+            cells.push(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(poster_h))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(theme::rule())
+                            .overflow_hidden()
+                            .child(render_poster_loading_skeleton()),
+                    )
+                    .child(
+                        div()
+                            .h(px(58.))
+                            .px(px(2.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .w(px(120.))
+                                    .h(px(12.))
+                                    .rounded(px(4.))
+                                    .bg(theme::alpha(theme::ink(), 0.08)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(76.))
+                                    .h(px(10.))
+                                    .rounded(px(4.))
+                                    .bg(theme::alpha(theme::ink(), 0.05)),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(GRID_GAP))
+                .children(cells)
+                .into_any_element(),
+        );
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(ROW_GAP))
+        .children(rows)
+}
+
+/// 高级 35mm 胶片齿孔 + 双环光学星盘无封面艺术占位卡（仅在确实无封面或拉取失败时渲染）。
 pub(super) fn render_film_poster_placeholder(
     title: &str,
     year: Option<u32>,
@@ -2098,29 +3330,24 @@ pub(super) fn render_film_poster_placeholder(
         hash = hash.wrapping_mul(16_777_619);
     }
     const PALETTES: [(u32, u32); 6] = [
-        (0x101827, 0x1E2F45),
-        (0x1B1426, 0x2F1F3E),
-        (0x0E1F21, 0x1A3538),
-        (0x211712, 0x38251A),
-        (0x13192B, 0x222D4A),
-        (0x1E151B, 0x33202A),
+        (0x131720, 0x1D2432),
+        (0x17151C, 0x24202C),
+        (0x12191C, 0x1B262B),
+        (0x1B1714, 0x2A231E),
+        (0x141722, 0x202636),
+        (0x191518, 0x272025),
     ];
     let (top_hex, bot_hex) = PALETTES[(hash as usize) % PALETTES.len()];
-    let emblem_char = title
-        .trim()
+    let trimmed_title = title.trim();
+    let emblem_char = trimmed_title
         .chars()
-        .find(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .find(|c| c.is_alphabetic())
+        .or_else(|| trimmed_title.chars().find(|c| c.is_alphanumeric()))
         .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "影".to_owned());
+        .unwrap_or_else(|| tr!("影", "影", "V").to_owned());
     let meta = match year {
-        Some(y) => format!(
-            "{y} · {kind_label} · {}",
-            tr!("暂无封面", "暫無封面", "No poster")
-        ),
-        None => format!(
-            "{kind_label} · {}",
-            tr!("暂无封面", "暫無封面", "No poster")
-        ),
+        Some(y) => format!("{y} · {kind_label}"),
+        None => kind_label.to_owned(),
     };
 
     let make_sprocket_rail = || {
@@ -2211,6 +3438,105 @@ pub(super) fn render_film_poster_placeholder(
         )
         .child(make_sprocket_rail())
         .into_any_element()
+}
+
+fn localize_source_failure_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return tr!(
+            "片源服务器暂时无法连接，请稍后重试或切换其他片源",
+            "片源伺服器暫時無法連線，請稍後重試或切換其他片源",
+            "Source server is currently unreachable; retry later or switch sources"
+        )
+        .to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("被对端断开")
+        || trimmed.contains("被重置")
+        || lower.contains("eof occurred")
+        || lower.contains("ssleoferror")
+        || lower.contains("connection reset")
+    {
+        return tr!(
+            "片源连接被远端服务器断开（站点可能已停服或拒绝访问）",
+            "片源連線被遠端伺服器中斷（站點可能已停服或拒絕存取）",
+            "Connection closed by remote server (the source may be offline or blocking requests)"
+        )
+        .to_owned();
+    }
+    if trimmed.contains("超时") || lower.contains("timed out") || lower.contains("timeout") {
+        return tr!(
+            "连接片源服务器超时，请稍后重试或切换其他片源",
+            "連線片源伺服器逾時，請稍後重試或切換其他片源",
+            "Connection to source server timed out; retry later or switch sources"
+        )
+        .to_owned();
+    }
+    if trimmed.contains("无法解析")
+        || lower.contains("nodename nor servname")
+        || lower.contains("name or service not known")
+        || lower.contains("getaddrinfo")
+    {
+        return tr!(
+            "无法解析该片源域名（域名可能已失效或当前网络不可达）",
+            "無法解析該片源網域（網域可能已失效或目前網路無法連線）",
+            "Could not resolve source domain (domain may have expired or network is offline)"
+        )
+        .to_owned();
+    }
+    if lower.contains("certificate_verify_failed")
+        || lower.contains("_ssl.c")
+        || lower.contains("ssl:")
+        || lower.contains("tls")
+    {
+        return tr!(
+            "片源 HTTPS 证书校验失败或加密连接异常",
+            "片源 HTTPS 憑證校驗失敗或加密連線異常",
+            "HTTPS certificate verification or TLS handshake failed for this source"
+        )
+        .to_owned();
+    }
+    if lower.contains("http 403") || lower.contains("status 403") || lower.contains(" 403") {
+        return tr!(
+            "片源服务器拒绝访问（HTTP 403）",
+            "片源伺服器拒絕存取（HTTP 403）",
+            "Access denied by source server (HTTP 403)"
+        )
+        .to_owned();
+    }
+    if lower.contains("http 404") || lower.contains("status 404") || lower.contains(" 404") {
+        return tr!(
+            "片源接口地址不存在（HTTP 404）",
+            "片源介面位址不存在（HTTP 404）",
+            "Source endpoint not found (HTTP 404)"
+        )
+        .to_owned();
+    }
+    if lower.contains("http 5")
+        || lower.contains(" 500")
+        || lower.contains(" 502")
+        || lower.contains(" 503")
+        || lower.contains(" 504")
+    {
+        return tr!(
+            "片源服务器暂时故障（HTTP 5xx）",
+            "片源伺服器暫時故障（HTTP 5xx）",
+            "Source server error (HTTP 5xx)"
+        )
+        .to_owned();
+    }
+    if trimmed.contains("不是有效 JSON")
+        || trimmed.contains("不是合法 XML")
+        || trimmed.contains("解析失败")
+    {
+        return tr!(
+            "片源返回内容格式异常（接口可能已失效或被网页验证拦截）",
+            "片源回傳內容格式異常（介面可能已失效或被網頁驗證攔截）",
+            "Invalid response format from source (endpoint may be defunct or behind a challenge page)"
+        )
+        .to_owned();
+    }
+    trimmed.to_owned()
 }
 
 fn followed_to_merged_work(fw: &FollowedWork) -> MergedVideoWork {

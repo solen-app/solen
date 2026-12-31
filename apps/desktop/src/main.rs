@@ -475,8 +475,10 @@ fn main() {
                             tasks.tell(problem, cx);
                         }
                     });
+                    let activate_initial = !std::env::var_os("SOLEN_NO_ACTIVATE")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                     assert!(
-                        main_window::show(link, cx, move |result, cx| {
+                        main_window::open_initial(link, activate_initial, cx, move |result, cx| {
                             if let Err(error) = result {
                                 report_fatal_startup(
                                     tr!("启动失败", "啟動失敗", "Startup failed"),

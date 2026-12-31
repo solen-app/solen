@@ -54,7 +54,7 @@ pub(super) fn scene(
                     Pick::Cloud(false),
                 ),
                 Chip::new(
-                    tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download").to_owned(),
+                    tr!("云离线", "雲離線", "Cloud offload").to_owned(),
                     cloud,
                     Pick::Cloud(true),
                 ),
@@ -64,7 +64,7 @@ pub(super) fn scene(
     groups.push(choose::folder(picks, around));
     let start = if cloud {
         Act::Start {
-            label: tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak").to_owned(),
+            label: tr!("交给云离线", "交給雲離線", "Send to cloud offload").to_owned(),
             detail: None,
             ready: true,
         }

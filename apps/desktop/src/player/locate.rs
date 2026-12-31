@@ -243,9 +243,51 @@ pub fn detect_external_player() -> Option<ExternalPlayer> {
 
 /// 启动检测到的外部播放器打开本机流地址或本地媒体文件。
 pub fn launch_external(player: &ExternalPlayer, target: &str) -> Result<(), String> {
+    launch_external_with_headers(player, target, &[])
+}
+
+/// 启动检测到的外部播放器打开远端流或本地媒体文件（对支持 CLI 头注入的 `mpv` / `IINA` 传递防盗链 `Referer` / `User-Agent`）。
+pub fn launch_external_with_headers(
+    player: &ExternalPlayer,
+    target: &str,
+    headers: &[(String, String)],
+) -> Result<(), String> {
     let mut cmd = match &player.launch {
         ExternalLaunch::Executable(path) => {
             let mut c = Command::new(path);
+            let bin_lower = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !headers.is_empty() && (bin_lower.contains("mpv") || bin_lower.contains("iina")) {
+                let is_iina = bin_lower.contains("iina");
+                let mut fields = Vec::new();
+                for (k, v) in headers {
+                    if k.eq_ignore_ascii_case("user-agent") {
+                        if is_iina {
+                            c.arg(format!("--mpv-user-agent={v}"));
+                        } else {
+                            c.arg(format!("--user-agent={v}"));
+                        }
+                    } else if k.eq_ignore_ascii_case("referer") {
+                        if is_iina {
+                            c.arg(format!("--mpv-referrer={v}"));
+                        } else {
+                            c.arg(format!("--referrer={v}"));
+                        }
+                    } else if !v.contains(',') {
+                        fields.push(format!("{k}: {v}"));
+                    }
+                }
+                if !fields.is_empty() {
+                    if is_iina {
+                        c.arg(format!("--mpv-http-header-fields={}", fields.join(",")));
+                    } else {
+                        c.arg(format!("--http-header-fields={}", fields.join(",")));
+                    }
+                }
+            }
             c.arg(target);
             c
         }

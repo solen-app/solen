@@ -1,10 +1,12 @@
-//! 契约图片的受控代理内存图集与程序化几何封面占位。
+//! 契约图片的受控代理内存图集、真 LRU + 视口活跃键保护与程序化几何封面占位。
 //!
 //! 界面层绝不直接请求任何远端图片 URL 或直接读盘，统一调用服务层 `fetch_contract_image`
-//! （`https://` 走无凭据 SSRF 防护代理；`cache://` 严格限定在所属插件自身 `cache/` 沙箱内）；
-//! 加载中、无图或解码失败时渲染与双主题协调的克制程序化色板封面，消除白块闪烁与破损图标。
+//! （公网 `http://` / `https://` 走无凭据 SSRF 防护持久连接池代理；`cache://` 严格限定在所属插件自身 `cache/` 沙箱内）；
+//! 明确区分 `Loading`（加载中）、`Ready`（就绪）与 `Failed`（失败）三态，严禁在加载中误显「暂无封面」，
+//! 并以双帧在屏活跃键保护从数学上根绝封面淘汰闪烁死循环。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -15,12 +17,12 @@ use solen_app::plugin::ImageAspect;
 
 use crate::{theme, widgets};
 
-/// 内存图集最多保留的已解码缩略图张数（超出时按 FIFO/LRU 淘汰并从窗口纹理集释放）。
-const MAX_DECODED_IMAGES: usize = 96;
+/// 内存图集最多保留的已解码缩略图张数（真 LRU + 在屏活跃键保护，超出时按最久未用淘汰并从窗口纹理集释放）。
+const MAX_DECODED_IMAGES: usize = 512;
 /// 缩略图解码后的最大单边像素上限，避免多图列表占用过多显存。
 const MAX_THUMB_DIMENSION: u32 = 420;
-/// 同时在途的图片代理请求上限。
-const MAX_IN_FLIGHT_FETCHES: usize = 6;
+/// 同时在途的图片代理请求上限（支持高速滚动与多列海报墙并行加载）。
+const MAX_IN_FLIGHT_FETCHES: usize = 16;
 
 /// 与设计稿 `native-scenes.js` 一致的 8 组低饱和克制双色板 `(深底色, 点缀高光色)`。
 const ART_PALETTES: [(u32, u32); 8] = [
@@ -34,14 +36,25 @@ const ART_PALETTES: [(u32, u32); 8] = [
     (0x2B2236, 0xB9A0E2),
 ];
 
+/// 对外暴露的受控图片加载槽位三态（严格区分加载中骨架与失败艺术占位）。
 #[derive(Clone)]
-enum CachedSlot {
+pub enum ImageSlotState {
     Loading,
     Ready(Arc<RenderImage>),
     Failed,
 }
 
-/// 受控契约图片的缓存与拉取键（`https://` 全局共享，`cache://` 按 `(plugin_id, account_id)` 隔离，`icon://manifest` 按 `plugin_id` 隔离）。
+/// 临时网络抖动导致图片拉取失败后的冷却重试间隔。
+const FAILED_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Clone)]
+enum CachedSlot {
+    Loading,
+    Ready(Arc<RenderImage>),
+    Failed(std::time::Instant),
+}
+
+/// 受控契约图片的缓存与拉取键（公网 URL 全局共享，`cache://` 按 `(plugin_id, account_id)` 隔离，`icon://manifest` 按 `plugin_id` 隔离）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImageFetchKey {
     pub plugin_id: Option<String>,
@@ -63,73 +76,176 @@ impl ImageFetchKey {
     }
 }
 
-/// 受控契约图片的内存解码缓存。
+/// 受控契约图片的真 LRU 解码缓存（带双帧在屏活跃键驱逐保护与「帧间 LIFO / 帧内 FIFO」视口优先调度）。
 #[derive(Default)]
 pub struct ContractImageCache {
     slots: HashMap<ImageFetchKey, CachedSlot>,
-    order: VecDeque<ImageFetchKey>,
-    queued: HashSet<ImageFetchKey>,
+    last_used: HashMap<ImageFetchKey, u64>,
+    access_seq: u64,
+    frame_seq: u64,
+    frame_order: u64,
+    active_frame: HashSet<ImageFetchKey>,
+    prev_frame: HashSet<ImageFetchKey>,
+    /// 待拉取队列：`key -> (最近在屏帧号, 帧内出现顺序)`，确保新滚入的屏幕优先于旧屏，且同屏从左上到右下顺序出图。
+    queued: HashMap<ImageFetchKey, (u64, u64)>,
     in_flight: usize,
     evicted: Vec<Arc<RenderImage>>,
 }
 
 impl ContractImageCache {
-    /// 查询指定 HTTPS 图片；若尚未加载则登记到待拉取队列并返回 `None`。
-    pub fn get_or_queue(&mut self, url: &str) -> Option<Arc<RenderImage>> {
-        self.get_or_queue_for_plugin(None, None, url)
+    /// 每帧渲染前轮转双帧在屏保护集合并递增帧号（保护当前帧与上一帧所有可见图片永不被淘汰）。
+    pub fn begin_render_frame(&mut self) {
+        self.prev_frame = std::mem::take(&mut self.active_frame);
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.frame_order = 0;
     }
 
-    /// 查询指定契约图片（支持 `https://`、`icon://manifest` 与按账号隔离的插件沙箱 `cache://` 相对路径）。
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    /// 查询指定公网图片的完整三态（`Ready` / `Loading` / `Failed`）；尚未缓存时入队并返回 `Loading`。
+    pub fn query_or_queue(&mut self, url: &str) -> ImageSlotState {
+        self.query_or_queue_for_plugin(None, None, url)
+    }
+
+    /// 查询指定契约图片的完整三态并标记为本帧视口活跃键（命中 `Ready` 时刷新 LRU 序，待拉取项提升至视口优先端）。
+    pub fn query_or_queue_for_plugin(
+        &mut self,
+        plugin_id: Option<&str>,
+        account_id: Option<&str>,
+        url: &str,
+    ) -> ImageSlotState {
+        let key = ImageFetchKey::new(plugin_id, account_id, url);
+        self.active_frame.insert(key.clone());
+        match self.slots.get(&key) {
+            Some(CachedSlot::Ready(image)) => {
+                let image = image.clone();
+                let seq = self.next_seq();
+                self.last_used.insert(key, seq);
+                ImageSlotState::Ready(image)
+            }
+            Some(CachedSlot::Loading) => ImageSlotState::Loading,
+            Some(CachedSlot::Failed(failed_at)) if failed_at.elapsed() < FAILED_RETRY_COOLDOWN => {
+                ImageSlotState::Failed
+            }
+            Some(CachedSlot::Failed(_)) | None => {
+                self.slots.remove(&key);
+                let order = self.frame_order;
+                self.frame_order = self.frame_order.wrapping_add(1);
+                let frame = self.frame_seq;
+                self.queued
+                    .entry(key)
+                    .and_modify(|slot| {
+                        if slot.0 != frame {
+                            *slot = (frame, order);
+                        }
+                    })
+                    .or_insert((frame, order));
+                ImageSlotState::Loading
+            }
+        }
+    }
+
+    /// 查询指定公网图片（兼容旧调用方：仅在 `Ready` 时返回 `Some`）。
+    pub fn get_or_queue(&mut self, url: &str) -> Option<Arc<RenderImage>> {
+        match self.query_or_queue(url) {
+            ImageSlotState::Ready(img) => Some(img),
+            ImageSlotState::Loading | ImageSlotState::Failed => None,
+        }
+    }
+
+    /// 查询指定契约图片（兼容旧调用方：仅在 `Ready` 时返回 `Some`）。
     pub fn get_or_queue_for_plugin(
         &mut self,
         plugin_id: Option<&str>,
         account_id: Option<&str>,
         url: &str,
     ) -> Option<Arc<RenderImage>> {
-        let key = ImageFetchKey::new(plugin_id, account_id, url);
-        match self.slots.get(&key) {
-            Some(CachedSlot::Ready(image)) => Some(image.clone()),
-            Some(CachedSlot::Loading | CachedSlot::Failed) => None,
-            None => {
-                self.queued.insert(key);
-                None
-            }
+        match self.query_or_queue_for_plugin(plugin_id, account_id, url) {
+            ImageSlotState::Ready(img) => Some(img),
+            ImageSlotState::Loading | ImageSlotState::Failed => None,
         }
     }
 
-    /// 取出本帧待发起后台拉取的键批次（受并发上限约束），并将其状态标为 `Loading`。
+    /// 取出本帧待发起后台拉取的键批次（帧间 LIFO 优先最新视口、帧内 FIFO 从左上角首排顺序出图）。
     pub fn take_pending_batch(&mut self) -> Vec<ImageFetchKey> {
         let available = MAX_IN_FLIGHT_FETCHES.saturating_sub(self.in_flight);
         if available == 0 || self.queued.is_empty() {
             return Vec::new();
         }
-        let batch: Vec<ImageFetchKey> = self.queued.iter().take(available).cloned().collect();
-        for key in &batch {
-            self.queued.remove(key);
+        let mut ranked: Vec<(u64, u64, ImageFetchKey)> = self
+            .queued
+            .iter()
+            .map(|(k, &(f, o))| (f, o, k.clone()))
+            .collect();
+        ranked.sort_by_key(|(f, o, _)| (Reverse(*f), *o));
+
+        let mut batch = Vec::with_capacity(available.min(ranked.len()));
+        for (_, _, key) in ranked {
+            if batch.len() >= available {
+                break;
+            }
+            self.queued.remove(&key);
+            if matches!(
+                self.slots.get(&key),
+                Some(CachedSlot::Ready(_) | CachedSlot::Loading)
+            ) {
+                continue;
+            }
             self.slots.insert(key.clone(), CachedSlot::Loading);
             self.in_flight += 1;
+            batch.push(key);
         }
         batch
     }
 
-    /// 写入一张后台拉取并解码完成的结果。
+    /// 写入一张后台拉取并解码完成的结果，按真 LRU 淘汰非在屏旧纹理。
     pub fn finish(&mut self, key: ImageFetchKey, decoded: Option<Arc<RenderImage>>) {
         self.in_flight = self.in_flight.saturating_sub(1);
         match decoded {
             Some(image) => {
-                if self.order.len() >= MAX_DECODED_IMAGES
-                    && let Some(oldest) = self.order.pop_front()
-                    && let Some(CachedSlot::Ready(old_img)) = self.slots.remove(&oldest)
-                {
-                    self.evicted.push(old_img);
-                }
-                self.order.retain(|k| k != &key);
-                self.order.push_back(key.clone());
+                let seq = self.next_seq();
+                self.last_used.insert(key.clone(), seq);
                 self.slots.insert(key, CachedSlot::Ready(image));
+                self.evict_lru_if_needed();
             }
             None => {
-                self.slots.insert(key, CachedSlot::Failed);
+                self.last_used.remove(&key);
+                self.slots
+                    .insert(key, CachedSlot::Failed(std::time::Instant::now()));
             }
+        }
+    }
+
+    fn evict_lru_if_needed(&mut self) {
+        let mut ready_count = self
+            .slots
+            .values()
+            .filter(|s| matches!(s, CachedSlot::Ready(_)))
+            .count();
+        while ready_count > MAX_DECODED_IMAGES {
+            // 从最久未使用的 Ready 键中挑选一个不在双帧在屏保护集合里的条目淘汰
+            let victim = self
+                .slots
+                .iter()
+                .filter(|(k, v)| {
+                    matches!(v, CachedSlot::Ready(_))
+                        && !self.active_frame.contains(*k)
+                        && !self.prev_frame.contains(*k)
+                })
+                .min_by_key(|(k, _)| self.last_used.get(*k).copied().unwrap_or(0))
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = victim else {
+                // 若全部已解码图片都在当前视口保护范围内，暂时保留弹性容量，绝不触发在屏驱逐闪烁
+                break;
+            };
+            self.last_used.remove(&oldest);
+            if let Some(CachedSlot::Ready(old_img)) = self.slots.remove(&oldest) {
+                self.evicted.push(old_img);
+            }
+            ready_count = ready_count.saturating_sub(1);
         }
     }
 
@@ -428,6 +544,11 @@ pub fn render_artwork(
 mod tests {
     use super::*;
 
+    fn dummy_image() -> Arc<RenderImage> {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+        Arc::new(RenderImage::new([image::Frame::new(img)]))
+    }
+
     #[test]
     fn place_glyph_code_extracts_generic_initials_without_plugin_special_cases() {
         assert_eq!(place_glyph_code("GitHub"), "GH");
@@ -436,5 +557,65 @@ mod tests {
         assert_eq!(place_glyph_code("S3 Bucket"), "S3");
         assert_eq!(place_glyph_code("telegram"), "TE");
         assert_eq!(place_glyph_code("家里的存储"), "家");
+    }
+
+    #[test]
+    fn image_cache_lifo_priority_and_viewport_protection_prevent_thrashing() {
+        let mut cache = ContractImageCache::default();
+        // 帧 1 入队旧屏封面
+        cache.begin_render_frame();
+        assert!(matches!(
+            cache.query_or_queue("https://cdn.example.org/old-frame.jpg"),
+            ImageSlotState::Loading
+        ));
+        // 帧 2（滚入新屏）先后入队首排第 1 张与第 2 张：新帧优先于旧帧，且同帧内按左上到右下 FIFO 顺序出队
+        cache.begin_render_frame();
+        assert!(matches!(
+            cache.query_or_queue("https://cdn.example.org/new-first.jpg"),
+            ImageSlotState::Loading
+        ));
+        assert!(matches!(
+            cache.query_or_queue("https://cdn.example.org/new-second.jpg"),
+            ImageSlotState::Loading
+        ));
+        let batch = cache.take_pending_batch();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].url, "https://cdn.example.org/new-first.jpg");
+        assert_eq!(batch[1].url, "https://cdn.example.org/new-second.jpg");
+        assert_eq!(batch[2].url, "https://cdn.example.org/old-frame.jpg");
+        cache.finish(batch[0].clone(), Some(dummy_image()));
+        cache.finish(batch[1].clone(), Some(dummy_image()));
+        cache.finish(batch[2].clone(), None);
+        assert!(matches!(
+            cache.query_or_queue("https://cdn.example.org/new-first.jpg"),
+            ImageSlotState::Ready(_)
+        ));
+        assert!(matches!(
+            cache.query_or_queue("https://cdn.example.org/old-frame.jpg"),
+            ImageSlotState::Failed
+        ));
+
+        // 超过 MAX_DECODED_IMAGES 时，双帧在屏活跃键永不被淘汰
+        cache.begin_render_frame();
+        let protected_url = "https://cdn.example.org/protected-on-screen.jpg";
+        let _ = cache.query_or_queue(protected_url);
+        let p_batch = cache.take_pending_batch();
+        cache.finish(p_batch[0].clone(), Some(dummy_image()));
+        cache.begin_render_frame();
+        assert!(matches!(
+            cache.query_or_queue(protected_url),
+            ImageSlotState::Ready(_)
+        ));
+
+        for idx in 0..(MAX_DECODED_IMAGES + 32) {
+            let url = format!("https://cdn.example.org/bulk-{idx}.jpg");
+            let key = ImageFetchKey::new(None, None, &url);
+            cache.in_flight += 1;
+            cache.finish(key, Some(dummy_image()));
+        }
+        assert!(matches!(
+            cache.query_or_queue(protected_url),
+            ImageSlotState::Ready(_)
+        ));
     }
 }

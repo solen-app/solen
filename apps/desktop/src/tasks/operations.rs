@@ -1388,18 +1388,40 @@ impl Tasks {
         cx.notify();
     }
 
-    /// 把还没定下的磁力任务交给 PikPak 云离线（整包离线，存到建任务时给的保存目录）；没成时提示原因（任务照旧准备）。
+    /// 把还没定下的磁力 / eD2k / 种子任务交给已就绪的云离线插件（整包离线，存到建任务时给的保存目录）；没成时提示原因（任务照旧准备）。
     pub fn offload(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        if let Err(error) = self.service.offload(id, solen_app::CloudProvider::PikPak) {
+        if let Err(error) = self.service.offload(id, solen_app::CloudProvider::Plugin) {
             let title = self.title(id);
             self.add_notice(tr_format!(
-                "「{title}」无法交给 PikPak 云离线：{}",
-                "「{title}」無法交給 PikPak 雲離線：{}",
-                "Could not send “{title}” to PikPak. {}",
+                "「{title}」无法交给云离线：{}",
+                "「{title}」無法交給雲離線：{}",
+                "Could not send “{title}” to cloud offload. {}",
                 crate::i18n::error(&error)
             ));
         }
         cx.notify();
+    }
+
+    /// 将云离线任务（含历史内置 PikPak 迁出后遗留的未完成任务）显式绑定至指定云离线插件与可选账号，并立即恢复下载。
+    pub fn bind_cloud_plugin_and_resume(
+        &mut self,
+        id: TaskId,
+        plugin_id: &str,
+        account_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(error) = self.service.bind_cloud_plugin(id, plugin_id, account_id) {
+            let title = self.title(id);
+            self.add_notice(tr_format!(
+                "「{title}」绑定云离线插件失败：{}",
+                "「{title}」綁定雲離線外掛失敗：{}",
+                "Could not bind cloud plugin for “{title}”. {}",
+                crate::i18n::error(&error)
+            ));
+            cx.notify();
+            return false;
+        }
+        self.resume(id, cx)
     }
 
     /// 交上用户对停下等用户的任务 `id` 的选择（见 [`solen_app::Handle::choose`]）：任务回到准备中接着走。没成时提示

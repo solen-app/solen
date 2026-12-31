@@ -217,7 +217,12 @@ impl SettingsView {
                 }
             },
         );
-        let control = control::ControlSettings::new(&settings, window, cx);
+        let has_legacy_pikpak = tasks
+            .read(cx)
+            .service()
+            .has_legacy_pikpak_credentials()
+            .unwrap_or(false);
+        let control = control::ControlSettings::new(&settings, has_legacy_pikpak, window, cx);
         let files = files::FileSettings::new(&settings);
         let queue = queue::QueueSettings::new(&settings, window, cx);
         let browser = browser::BrowserExtensionSettings::new(&settings, window, cx);

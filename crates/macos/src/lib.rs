@@ -9,8 +9,9 @@ mod terminate;
 
 #[cfg(target_os = "macos")]
 pub use disk_access::{
-    GuideContent, GuideEvent, GuidePalette, Rect, compute_panel_origin, guide_window_number,
-    hide_guide, is_guide_visible, quartz_to_appkit, reposition_guide_beside_settings,
+    GuideContent, GuideEvent, GuidePalette, Rect, compute_panel_origin,
+    flush_background_frame_then, guide_window_number, hide_guide, is_guide_visible,
+    park_background_test_window, quartz_to_appkit, reposition_guide_beside_settings,
     set_guide_handler, show_guide, update_guide,
 };
 #[cfg(target_os = "macos")]

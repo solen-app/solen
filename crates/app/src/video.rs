@@ -12,11 +12,20 @@ use solen_plugin::{
 };
 
 /// 跨源并发请求单实例默认超时时长（毫秒）。
-pub const DEFAULT_INSTANCE_TIMEOUT_MS: u64 = 3_500;
+pub const DEFAULT_INSTANCE_TIMEOUT_MS: u64 = 6_000;
 /// 连续失败达到此次数后进入短期熔断冷却。
-pub const CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
+pub const CIRCUIT_FAILURE_THRESHOLD: u32 = 4;
 /// 熔断冷却持续时长（毫秒，默认 60 秒）。
 pub const CIRCUIT_COOLDOWN_MS: i64 = 60_000;
+/// SQLite 持久化片源分类缓存的默认新鲜有效期（秒，6 小时）。
+pub const VIDEO_CATALOG_CACHE_TTL_SECS: i64 = 6 * 3600;
+
+/// 影视功能区持久化界面偏好（上次选中的主片源与 18+ 内容显隐开关）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoUiPrefs {
+    pub selected_instance_id: Option<String>,
+    pub show_adult: bool,
+}
 
 /// 同构多源实例所属的契约类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -390,6 +399,11 @@ pub struct TorrentFilesResult {
 /// 跨源并发流式聚合搜索的增量事件（每完成一个源即时推送一条）。
 #[derive(Debug, Clone)]
 pub enum CrossSourceSearchChunk {
+    /// 检索启动快照，告知参与本次流式并发的影视源与磁力源总数。
+    Started {
+        video_sources: usize,
+        torrent_sources: usize,
+    },
     VideoHits {
         status: SourceQueryStatus,
         works: Vec<(WorkSourceRef, VideoWork)>,
@@ -452,13 +466,70 @@ pub fn is_sensitive_field_key(key: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
-/// 剥离跨源视频解析返回中的敏感凭据头（Cookie / Authorization / API Key 等），仅保留必要防盗链头。
+/// 剥离跨源视频解析返回中的受控逐跳头、Host 伪造头、控制字符与私有凭据头（Cookie / Authorization / API Key），
+/// 保留合法防盗链头（Referer / User-Agent / Origin / Accept 等），避免对普通自定义头产生误杀。
 pub fn sanitize_video_resolve_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
-        .filter(|(k, _)| !is_sensitive_field_key(k))
-        .cloned()
+        .filter(|(k, v)| {
+            let name = k.trim();
+            if name.is_empty()
+                || name.chars().any(char::is_control)
+                || v.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+            {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            !matches!(
+                lower.as_str(),
+                "host"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "content-length"
+                    | "cookie"
+                    | "cookie2"
+                    | "set-cookie"
+                    | "authorization"
+                    | "api-key"
+                    | "x-api-key"
+                    | "x-auth-token"
+            )
+        })
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         .collect()
+}
+
+/// 统一从显式 `is_adult` 参数与 `fields` 中的 `adult` / `is_adult` / `nsfw` 字段推导并同步成人标记，消除双写漂移。
+pub fn sync_instance_adult_state(
+    explicit_is_adult: Option<bool>,
+    fallback_is_adult: bool,
+    fields: &mut BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let field_truthy = ["adult", "is_adult", "nsfw"].iter().find_map(|key| {
+        fields.get(*key).and_then(|v| match v {
+            serde_json::Value::Bool(b) => Some(*b),
+            serde_json::Value::Number(n) => Some(n.as_i64() == Some(1)),
+            serde_json::Value::String(s) => Some(matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "adult" | "nsfw" | "18+"
+            )),
+            _ => None,
+        })
+    });
+    let effective = match explicit_is_adult {
+        Some(flag) => flag || (field_truthy.unwrap_or(false) && fallback_is_adult == flag),
+        None => field_truthy.unwrap_or(fallback_is_adult),
+    };
+    if fields.contains_key("adult") {
+        fields.insert("adult".to_owned(), serde_json::Value::Bool(effective));
+    }
+    effective
 }
 
 /// 供界面与错误消息展示的安全 URL：剥离 userinfo（账号口令）、query 参数（如 `?apikey=...`）与 fragment。
@@ -839,113 +910,420 @@ pub fn compute_work_merge_key(
     }
     let norm_title = normalize_work_title(&work.title);
     let year_part = work.year.map_or_else(|| "0".to_owned(), |y| y.to_string());
-    let kind_part = work.kind.trim().to_ascii_lowercase();
-    (
-        format!("fuzzy:{norm_title}:{year_part}:{kind_part}"),
-        true,
-        false,
+    // 异构采集站对同一部作品常标注不同分类名（如「科幻片」「4K专区」「other」），
+    // 弱身份仅按规范化片名与年份归组，保证流式乱序到达时归并结果 100% 确定且无重复卡片。
+    (format!("fuzzy:{norm_title}:{year_part}"), true, false)
+}
+
+fn is_generic_work_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "" | "other" | "video" | "vod" | "影视" | "影視" | "电影" | "電影" | "剧集" | "劇集"
     )
 }
 
-/// 将来自多个影视实例的作品按强身份（TMDB/IMDb/豆瓣）或弱身份（名称+年份+类型）跨源合并，
-/// 并尊重用户已持久化的拆开集合 `split_keys` 与追更集合 `followed_keys`。
+fn coarse_media_bucket(kind: &str, episodes_total: Option<u32>) -> Option<&'static str> {
+    if episodes_total.is_some_and(|n| n > 1) {
+        return Some("series");
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "movie" | "film" | "电影" | "電影" => Some("movie"),
+        "series" | "tv" | "anime" | "variety" | "剧集" | "劇集" | "电视剧" | "連續劇" | "动漫"
+        | "動漫" | "番剧" | "综艺" | "綜藝" => Some("series"),
+        _ => None,
+    }
+}
+
+fn clean_identity_val(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// 将来自多个影视实例的作品按强身份（TMDB/IMDb/豆瓣并查集传递归组，区分电影/剧集编号空间）
+/// 或弱身份（规范化名称 + 年份 + 非冲突类型）确定性跨源合并，结果与网络返回先后顺序无关。
 pub fn merge_video_works(
     entries: Vec<(WorkSourceRef, VideoWork)>,
     split_keys: &BTreeSet<String>,
     followed_keys: &BTreeSet<String>,
 ) -> Vec<MergedVideoWork> {
-    let mut order: Vec<String> = Vec::new();
-    let mut map: BTreeMap<String, MergedVideoWork> = BTreeMap::new();
+    struct Item {
+        source: WorkSourceRef,
+        work: VideoWork,
+        is_split: bool,
+        split_key: String,
+        tmdb: Option<String>,
+        imdb: Option<String>,
+        douban: Option<String>,
+        norm_title: String,
+        bucket: Option<&'static str>,
+    }
 
-    for (source, work) in entries {
-        let (merge_key, is_fuzzy, is_split) = compute_work_merge_key(&source, &work, split_keys);
-        if let Some(existing) = map.get_mut(&merge_key) {
-            if existing.poster.is_none() && work.poster.is_some() {
-                existing.poster = work.poster;
+    let items: Vec<Item> = entries
+        .into_iter()
+        .map(|(source, work)| {
+            let sk = source.split_key();
+            let is_split = split_keys.contains(&sk);
+            let (tmdb, imdb, douban) = match &work.identities {
+                Some(ids) => (
+                    clean_identity_val(ids.tmdb.as_deref()),
+                    clean_identity_val(ids.imdb.as_deref()),
+                    clean_identity_val(ids.douban.as_deref()),
+                ),
+                None => (None, None, None),
+            };
+            let norm_title = normalize_work_title(&work.title);
+            let bucket = coarse_media_bucket(&work.kind, work.episodes_total);
+            Item {
+                source,
+                work,
+                is_split,
+                split_key: sk,
+                tmdb,
+                imdb,
+                douban,
+                norm_title,
+                bucket,
             }
-            if existing.summary.is_none() && work.summary.is_some() {
-                existing.summary = work.summary;
+        })
+        .collect();
+
+    let n = items.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut cluster_has_strong: Vec<bool> = items
+        .iter()
+        .map(|it| !it.is_split && (it.tmdb.is_some() || it.imdb.is_some() || it.douban.is_some()))
+        .collect();
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    let buckets_conflict = |a: Option<&str>, b: Option<&str>| {
+        matches!(
+            (a, b),
+            (Some("movie"), Some("series")) | (Some("series"), Some("movie"))
+        )
+    };
+    let ids_conflict = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(va), Some(vb)) => va != vb,
+        _ => false,
+    };
+
+    // 第一轮：强身份并查集传递合并（电影 #100 与剧集 #100 不误合）
+    for i in 0..n {
+        if items[i].is_split {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if items[j].is_split || buckets_conflict(items[i].bucket, items[j].bucket) {
+                continue;
             }
-            if existing.region.is_none() && work.region.is_some() {
-                existing.region = work.region;
-            }
-            if existing.language.is_none() && work.language.is_some() {
-                existing.language = work.language;
-            }
-            if existing.rating.is_none() && work.rating.is_some() {
-                existing.rating = work.rating;
-            }
-            if existing.update_badge.is_none() && work.update_badge.is_some() {
-                existing.update_badge = work.update_badge;
-            }
-            if let Some(ep) = work.episodes_total {
-                existing.episodes_total =
-                    Some(existing.episodes_total.map_or(ep, |cur| cur.max(ep)));
-            }
-            if let Some(ids) = work.identities {
-                if existing.identities.tmdb.is_none() {
-                    existing.identities.tmdb = ids.tmdb;
+            let same_tmdb = items[i].tmdb.is_some() && items[i].tmdb == items[j].tmdb;
+            let same_imdb = items[i].imdb.is_some() && items[i].imdb == items[j].imdb;
+            let same_douban = items[i].douban.is_some() && items[i].douban == items[j].douban;
+            if same_tmdb || same_imdb || same_douban {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    let root = ri.min(rj);
+                    let child = ri.max(rj);
+                    parent[child] = root;
+                    cluster_has_strong[root] |= cluster_has_strong[child];
                 }
-                if existing.identities.douban.is_none() {
-                    existing.identities.douban = ids.douban;
-                }
-                if existing.identities.imdb.is_none() {
-                    existing.identities.imdb = ids.imdb;
-                }
             }
-            let dup_source = existing.sources.iter().any(|s| {
-                s.plugin_id == source.plugin_id
-                    && s.instance_id == source.instance_id
-                    && s.work_id == source.work_id
+        }
+    }
+
+    // 第二轮：弱身份合并（规范化片名 + 年份一致，或无歧义唯一年份补齐，无具体类型冲突且同命名空间强身份不冲突）
+    let mut dated_years_by_norm: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for it in &items {
+        if !it.is_split
+            && !it.norm_title.is_empty()
+            && let Some(y) = it.work.year.filter(|&y| y > 0)
+        {
+            dated_years_by_norm
+                .entry(it.norm_title.as_str())
+                .or_default()
+                .insert(y);
+        }
+    }
+
+    let mut fuzzy_joined: Vec<bool> = vec![false; n];
+    for i in 0..n {
+        if items[i].is_split || items[i].norm_title.is_empty() {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if items[j].is_split
+                || items[i].norm_title != items[j].norm_title
+                || buckets_conflict(items[i].bucket, items[j].bucket)
+                || ids_conflict(&items[i].tmdb, &items[j].tmdb)
+                || ids_conflict(&items[i].imdb, &items[j].imdb)
+                || ids_conflict(&items[i].douban, &items[j].douban)
+            {
+                continue;
+            }
+            let yi = items[i].work.year.filter(|&y| y > 0);
+            let yj = items[j].work.year.filter(|&y| y > 0);
+            let years_compatible = match (yi, yj) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => dated_years_by_norm
+                    .get(items[i].norm_title.as_str())
+                    .is_some_and(|ys| ys.len() == 1),
+            };
+            if !years_compatible {
+                continue;
+            }
+            let ri = find(&mut parent, i);
+            let rj = find(&mut parent, j);
+            if ri != rj {
+                let root = ri.min(rj);
+                let child = ri.max(rj);
+                parent[child] = root;
+                if !cluster_has_strong[ri] || !cluster_has_strong[rj] {
+                    fuzzy_joined[root] = true;
+                }
+                cluster_has_strong[root] |= cluster_has_strong[child];
+            }
+        }
+    }
+
+    let mut groups_order: Vec<usize> = Vec::new();
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..n {
+        let r = find(&mut parent, idx);
+        if !groups.contains_key(&r) {
+            groups_order.push(r);
+        }
+        groups.entry(r).or_default().push(idx);
+    }
+
+    let mut used_keys: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(groups_order.len());
+    for root in groups_order {
+        let member_indices = groups.remove(&root).unwrap_or_default();
+        let first = &items[member_indices[0]];
+        if first.is_split {
+            let merge_key = format!("split:{}", first.split_key);
+            let is_following = followed_keys.contains(&merge_key);
+            used_keys.insert(merge_key.clone());
+            out.push(MergedVideoWork {
+                merge_key,
+                title: first.work.title.clone(),
+                year: first.work.year,
+                kind: first.work.kind.clone(),
+                region: first.work.region.clone(),
+                language: first.work.language.clone(),
+                poster: first.work.poster.clone(),
+                summary: first.work.summary.clone(),
+                episodes_total: first.work.episodes_total,
+                rating: first.work.rating.clone(),
+                update_badge: first.work.update_badge.clone(),
+                identities: first.work.identities.clone().unwrap_or_default(),
+                is_fuzzy_match: false,
+                is_split: true,
+                is_following,
+                sources: vec![first.source.clone()],
             });
-            if !dup_source {
-                existing.sources.push(source);
+            continue;
+        }
+
+        let best_tmdb = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].tmdb.clone())
+            .min();
+        let best_imdb = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].imdb.clone())
+            .min();
+        let best_douban = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].douban.clone())
+            .min();
+        let best_year = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.year.filter(|&y| y > 0))
+            .max();
+        let concrete_bucket = member_indices.iter().find_map(|&idx| items[idx].bucket);
+        let base_key = if let Some(ref t) = best_tmdb {
+            format!("tmdb:{t}")
+        } else if let Some(ref im) = best_imdb {
+            format!("imdb:{im}")
+        } else if let Some(ref db) = best_douban {
+            format!("douban:{db}")
+        } else {
+            let yp = best_year.map_or_else(|| "0".to_owned(), |y| y.to_string());
+            format!("fuzzy:{}:{yp}", first.norm_title)
+        };
+        let merge_key = if used_keys.contains(&base_key) {
+            if let Some(b) = concrete_bucket {
+                format!("{base_key}:{b}")
+            } else {
+                format!("{base_key}:{root}")
             }
         } else {
-            let is_following = followed_keys.contains(&merge_key);
-            order.push(merge_key.clone());
-            map.insert(
-                merge_key.clone(),
-                MergedVideoWork {
-                    merge_key,
-                    title: work.title,
-                    year: work.year,
-                    kind: work.kind,
-                    region: work.region,
-                    language: work.language,
-                    poster: work.poster,
-                    summary: work.summary,
-                    episodes_total: work.episodes_total,
-                    rating: work.rating,
-                    update_badge: work.update_badge,
-                    identities: work.identities.unwrap_or_default(),
-                    is_fuzzy_match: is_fuzzy,
-                    is_split,
-                    is_following,
-                    sources: vec![source],
-                },
-            );
-        }
-    }
+            base_key
+        };
+        used_keys.insert(merge_key.clone());
 
-    let mut out = Vec::with_capacity(order.len());
-    for key in order {
-        if let Some(mut item) = map.remove(&key) {
-            item.sources.sort_by_key(|s| {
-                (
-                    s.circuit_open,
-                    s.latency_ms.unwrap_or(i64::MAX),
-                    s.instance_name.clone(),
-                )
+        let poster = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.poster.as_deref())
+            .max_by(|a, b| {
+                let a_https = a.starts_with("https://");
+                let b_https = b.starts_with("https://");
+                a_https.cmp(&b_https).then_with(|| b.cmp(a))
+            })
+            .map(str::to_owned);
+        let kind = member_indices
+            .iter()
+            .map(|&idx| items[idx].work.kind.as_str())
+            .find(|k| !is_generic_work_kind(k))
+            .unwrap_or(first.work.kind.as_str())
+            .to_owned();
+        let summary = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.summary.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| b.cmp(a)))
+            .map(str::to_owned);
+        let region = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.region.as_deref())
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let language = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.language.as_deref())
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let rating = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.rating.as_deref())
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let update_badge = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.update_badge.as_deref())
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let episodes_total = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.episodes_total)
+            .max();
+
+        let mut sources: Vec<WorkSourceRef> = Vec::new();
+        for &idx in &member_indices {
+            let src = &items[idx].source;
+            let dup = sources.iter().any(|s| {
+                s.plugin_id == src.plugin_id
+                    && s.instance_id == src.instance_id
+                    && s.work_id == src.work_id
             });
-            // 仅当存在 >= 2 个来源时弱身份才需要标注「可能是同一部」
-            if item.sources.len() < 2 {
-                item.is_fuzzy_match = false;
+            if !dup {
+                sources.push(src.clone());
             }
-            out.push(item);
         }
+        sources.sort_by(|a, b| {
+            a.circuit_open
+                .cmp(&b.circuit_open)
+                .then_with(|| {
+                    a.latency_ms
+                        .unwrap_or(i64::MAX)
+                        .cmp(&b.latency_ms.unwrap_or(i64::MAX))
+                })
+                .then_with(|| a.instance_name.cmp(&b.instance_name))
+                .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+                .then_with(|| a.instance_id.cmp(&b.instance_id))
+                .then_with(|| a.work_id.cmp(&b.work_id))
+        });
+
+        let is_fuzzy_match = sources.len() >= 2
+            && (fuzzy_joined[root]
+                || (best_tmdb.is_none() && best_imdb.is_none() && best_douban.is_none()));
+        let is_following = followed_keys.contains(&merge_key);
+        out.push(MergedVideoWork {
+            merge_key,
+            title: first.work.title.clone(),
+            year: best_year.or(first.work.year),
+            kind,
+            region,
+            language,
+            poster,
+            summary,
+            episodes_total,
+            rating,
+            update_badge,
+            identities: VideoIdentities {
+                tmdb: best_tmdb,
+                douban: best_douban,
+                imdb: best_imdb,
+            },
+            is_fuzzy_match,
+            is_split: false,
+            is_following,
+            sources,
+        });
     }
     out
+}
+
+/// 计算单部作品标题与搜索词的相关性得分（按 Unicode 字符下标计算，精确匹配 > 前缀匹配 > 靠前包含 > 其他）。
+pub fn video_search_relevance_score(title: &str, keyword_lower: &str) -> i32 {
+    if keyword_lower.is_empty() {
+        return 0;
+    }
+    let name_lower = title.trim().to_lowercase();
+    if name_lower == keyword_lower {
+        return 100;
+    }
+    if name_lower.starts_with(keyword_lower) {
+        return 80;
+    }
+    if let Some(byte_idx) = name_lower.find(keyword_lower) {
+        let char_idx = name_lower[..byte_idx].chars().count();
+        return 60 - i32::try_from(char_idx.min(59)).unwrap_or(59);
+    }
+    let norm_name = normalize_work_title(title);
+    let norm_kw = normalize_work_title(keyword_lower);
+    if !norm_kw.is_empty() && norm_name == norm_kw {
+        return 95;
+    }
+    if !norm_kw.is_empty() && norm_name.starts_with(&norm_kw) {
+        return 75;
+    }
+    if !norm_kw.is_empty()
+        && let Some(byte_idx) = norm_name.find(&norm_kw)
+    {
+        let char_idx = norm_name[..byte_idx].chars().count();
+        return 55 - i32::try_from(char_idx.min(54)).unwrap_or(54);
+    }
+    0
+}
+
+/// 跨源流式搜索的四级确定性相关性排序：
+/// 1) 文本相关度降序（精确 > 前缀 > 靠前包含）；
+/// 2) 命中片源数量降序（多源验证优先）；
+/// 3) 标题字符长度升序（剔除冗长垃圾副标题干扰）；
+/// 4) 确定性键（`title`, `merge_key`）升序，彻底杜绝增量归并时的抖动换位。
+pub fn sort_video_works_by_relevance(works: &mut [MergedVideoWork], keyword: &str) {
+    let kw_lower = keyword.trim().to_lowercase();
+    works.sort_by(|a, b| {
+        let score_a = video_search_relevance_score(&a.title, &kw_lower);
+        let score_b = video_search_relevance_score(&b.title, &kw_lower);
+        score_b
+            .cmp(&score_a)
+            .then_with(|| b.sources.len().cmp(&a.sources.len()))
+            .then_with(|| a.title.chars().count().cmp(&b.title.chars().count()))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.merge_key.cmp(&b.merge_key))
+    });
 }
 
 /// 构造干净的标准磁力链接（严禁夹带源站账号、Cookie、Token 或私有查询参数）。
@@ -1776,5 +2154,75 @@ mod tests {
         ];
         let norm_cyclic = normalize_instance_categories(&cyclic);
         assert_eq!(norm_cyclic.len(), 2);
+    }
+
+    #[test]
+    fn search_relevance_sort_and_poster_upgrade_are_deterministic() {
+        let mk_src = |id: &str| WorkSourceRef {
+            plugin_id: "vod".to_owned(),
+            instance_id: id.to_owned(),
+            instance_name: format!("源 {id}"),
+            work_id: format!("w-{id}"),
+            latency_ms: Some(120),
+            circuit_open: false,
+        };
+        let mk_work = |id: &str, title: &str, kind: &str, poster: Option<&str>| VideoWork {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            year: Some(2025),
+            kind: kind.to_owned(),
+            region: None,
+            language: None,
+            poster: poster.map(str::to_owned),
+            summary: None,
+            episodes_total: None,
+            rating: None,
+            update_badge: None,
+            identities: None,
+        };
+
+        let entries = vec![
+            (
+                mk_src("s1"),
+                mk_work(
+                    "1",
+                    "超时空沙丘冒险",
+                    "other",
+                    Some("http://cdn.example.org/a.jpg"),
+                ),
+            ),
+            (
+                mk_src("s1"),
+                mk_work("2", "沙丘", "other", Some("http://cdn.example.org/b.jpg")),
+            ),
+            (
+                mk_src("s2"),
+                mk_work("2", "沙丘", "科幻片", Some("https://cdn.example.org/b.jpg")),
+            ),
+            (mk_src("s1"), mk_work("3", "沙丘：第二部", "科幻片", None)),
+            (
+                mk_src("s2"),
+                mk_work("4", "沙丘：第二部特别加长典藏版", "科幻片", None),
+            ),
+        ];
+        let mut merged = merge_video_works(entries, &BTreeSet::new(), &BTreeSet::new());
+        sort_video_works_by_relevance(&mut merged, "沙丘");
+        let ordered_titles: Vec<&str> = merged.iter().map(|w| w.title.as_str()).collect();
+        assert_eq!(
+            ordered_titles,
+            vec![
+                "沙丘",
+                "沙丘：第二部",
+                "沙丘：第二部特别加长典藏版",
+                "超时空沙丘冒险"
+            ]
+        );
+        // 合并时应优先保留 https:// 封面与更具体的源站分类名（而非退化为 other）
+        assert_eq!(
+            merged[0].poster.as_deref(),
+            Some("https://cdn.example.org/b.jpg")
+        );
+        assert_eq!(merged[0].kind, "科幻片");
+        assert_eq!(merged[0].sources.len(), 2);
     }
 }

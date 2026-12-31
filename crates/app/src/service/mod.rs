@@ -112,8 +112,86 @@ pub fn normalize_mcp_url(url: &Url) -> String {
     cloned.as_str().to_owned()
 }
 
-/// 校验 MCP 创建下载的 HTTP/HTTPS 目标地址：阻断云元数据、内网重绑定域、未指定及本机回环地址。
-async fn validate_mcp_download_url(url: &Url) -> Result<(), Error> {
+fn json_value_marked_adult(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Bool(true) => true,
+        serde_json::Value::Number(n) => n.as_i64() == Some(1),
+        serde_json::Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "adult" | "nsfw" | "18+" | "r18"
+        ),
+        serde_json::Value::Object(obj) => obj.iter().any(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "adult" | "is_adult" | "adult_only" | "nsfw" | "r18" | "content_rating"
+            ) || kl.contains("adult")
+            {
+                json_value_marked_adult(v)
+            } else {
+                false
+            }
+        }),
+        serde_json::Value::Array(arr) => arr.iter().any(json_value_marked_adult),
+        _ => false,
+    }
+}
+
+fn sha256_hex_str(input: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn unwrap_mcp_embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let segs = v6.segments();
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        return Some(std::net::Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    if segs[0] == 0x2002 {
+        return Some(std::net::Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        ));
+    }
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return Some(std::net::Ipv4Addr::new(
+            ((segs[6] >> 8) as u8) ^ 0xff,
+            (segs[6] as u8) ^ 0xff,
+            ((segs[7] >> 8) as u8) ^ 0xff,
+            (segs[7] as u8) ^ 0xff,
+        ));
+    }
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+        return Some(std::net::Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    None
+}
+
+/// 校验 MCP 创建下载的 HTTP/HTTPS 目标地址：
+/// - 始终阻断云元数据、本机回环、链路本地、未指定与重绑定域名；
+/// - 默认阻断私有局域网（RFC1918 / CGNAT / ULA / `.local` / `.internal`），仅当用户在设置显式开启 `mcp_allow_lan` 时放行局域网下载。
+async fn validate_mcp_download_url(url: &Url, allow_lan: bool) -> Result<(), Error> {
     let Some(raw_host) = url.host_str() else {
         return Err(Error::InvalidInput("下载链接缺少主机名".to_owned()));
     };
@@ -121,89 +199,204 @@ async fn validate_mcp_download_url(url: &Url) -> Result<(), Error> {
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
-        || host.ends_with(".internal")
-        || host.ends_with(".local")
         || host.ends_with(".nip.io")
         || host.ends_with(".sslip.io")
         || host.ends_with(".xip.io")
+        || host.ends_with(".lvh.me")
+        || host == "localtest.me"
+        || host.ends_with(".localtest.me")
         || matches!(
             host.as_str(),
             "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
         )
+        || host.ends_with(".metadata.goog")
     {
         return Err(Error::InvalidInput(format!(
-            "MCP 不允许创建指向本机、内网或云元数据主机的下载：{host}"
+            "MCP 不允许创建指向本机、重绑定域或云元数据主机的下载：{host}"
         )));
     }
-    let check_ip = |ip: std::net::IpAddr| -> Result<(), Error> {
+    let is_lan_hostname = host.ends_with(".internal")
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".localdomain");
+    if is_lan_hostname && !allow_lan {
+        return Err(Error::InvalidInput(format!(
+            "MCP 默认禁止访问内网主机 {host}（如需下载局域网 NAS 资源，请在设置 → 外部控制中开启「允许下载局域网地址」）"
+        )));
+    }
+    let check_ip = |ip: std::net::IpAddr, is_literal: bool| -> Result<(), Error> {
         let canonical = match ip {
-            std::net::IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
+            std::net::IpAddr::V6(v6) => unwrap_mcp_embedded_ipv4(v6)
                 .map(std::net::IpAddr::V4)
                 .unwrap_or(std::net::IpAddr::V6(v6)),
             v4 => v4,
         };
-        let blocked = match canonical {
+        let always_blocked = match canonical {
             std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+                let oct = v4.octets();
+                v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || oct == [100, 100, 100, 200]
+                    || (is_literal && oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
             }
             std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg0 & 0xffc0) == 0xfe80
             }
         };
-        if blocked {
+        if always_blocked {
             return Err(Error::InvalidInput(format!(
-                "MCP 不允许创建指向本机回环或链路本地地址的下载：{canonical}"
+                "MCP 不允许创建指向本机回环、链路本地或云元数据地址的下载：{canonical}"
             )));
+        }
+        if !allow_lan {
+            let private_or_lan = match canonical {
+                std::net::IpAddr::V4(v4) => {
+                    let [a, b, ..] = v4.octets();
+                    v4.is_private() || (a == 100 && (64..=127).contains(&b))
+                }
+                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+            };
+            if private_or_lan {
+                return Err(Error::InvalidInput(format!(
+                    "MCP 默认禁止创建指向私有局域网地址的下载：{canonical}（可在设置 → 外部控制中开启「允许下载局域网地址」）"
+                )));
+            }
         }
         Ok(())
     };
     let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
-        return check_ip(ip);
+        return check_ip(ip, true);
     }
-    let is_rfc2606_reserved = host == "test"
-        || host.ends_with(".test")
-        || host == "example"
+    let is_rfc2606_reserved = matches!(
+        host.as_str(),
+        "test" | "example" | "invalid" | "example.com" | "example.org" | "example.net"
+    ) || host.ends_with(".test")
         || host.ends_with(".example")
-        || host == "invalid"
-        || host.ends_with(".invalid");
+        || host.ends_with(".invalid")
+        || host.ends_with(".example.com")
+        || host.ends_with(".example.org")
+        || host.ends_with(".example.net");
     if !is_rfc2606_reserved {
+        if !host.contains('.') && !allow_lan {
+            return Err(Error::InvalidInput(format!(
+                "MCP 默认禁止访问无后缀内网主机名：{host}"
+            )));
+        }
         let port = url.port_or_known_default().unwrap_or(80);
-        if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
-            for addr in addrs {
-                check_ip(addr.ip())?;
-            }
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|err| {
+                Error::InvalidInput(format!("无法解析下载主机 {host}，已拒绝创建任务：{err}"))
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "下载主机 {host} 未解析到任何有效地址，已拒绝创建任务"
+            )));
+        }
+        for addr in addrs {
+            check_ip(addr.ip(), false)?;
         }
     }
     Ok(())
 }
 
-/// 校验 MCP 指定的保存目录严格落在用户默认下载目录 `base_folder` 之内（防止经 MCP 写任意系统或插件目录，含悬空符号链接逃逸）。
-fn validate_mcp_target_folder(base_folder: &Path, requested: &Path) -> Result<PathBuf, Error> {
-    if !requested.is_absolute() {
-        return Err(Error::RelativeFolder(requested.to_path_buf()));
+async fn run_followed_works_poller(weak: std::sync::Weak<Shared>) {
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(60 * 60),
+        Duration::from_secs(60 * 60),
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Some(shared) = weak.upgrade() else {
+            break;
+        };
+        if shared.closed.load(Ordering::Relaxed) {
+            break;
+        }
+        let folder = shared.settings().ok().and_then(|s| s.folder);
+        let _ = shared.check_followed_works_updates(folder).await;
     }
-    if requested.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::CurDir
-        )
-    }) {
-        return Err(Error::InvalidInput(
-            "MCP 保存目录不允许包含 '..' 或 '.' 路径段".to_owned(),
-        ));
+}
+
+/// 判断 URL 是否命中任何已启用的成人认领插件或已保存的成人多源实例主机（供 MCP 创建下载强制排除）。
+fn is_url_claimed_by_adult_plugin(shared: &Shared, url: &Url) -> bool {
+    if let Ok(solen_plugin::ClaimDecision::Plugin(plugin_id)) =
+        shared.plugins.claims().lookup_sync(url)
+        && let Some(runner) = shared.plugins.runner(&plugin_id)
+    {
+        for (key, val) in runner.user_settings() {
+            let kl = key.to_ascii_lowercase();
+            let is_adult_key = matches!(
+                kl.as_str(),
+                "adult" | "is_adult" | "adult_only" | "nsfw" | "r18" | "content_rating" | "rating"
+            ) || kl.contains("adult");
+            if (is_adult_key && json_value_marked_adult(val))
+                || (matches!(
+                    val,
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                ) && json_value_marked_adult(val))
+            {
+                return true;
+            }
+        }
     }
-    let canonical_base = std::fs::canonicalize(base_folder)
-        .or_else(|_| std::path::absolute(base_folder))
-        .map_err(|cause| Error::Io {
-            action: crate::IoAction::Normalize,
-            path: base_folder.to_path_buf(),
-            cause,
-        })?;
+    if let Some(target_host) = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    {
+        let adult_hosts: HashSet<String> = {
+            let mut store = lock(&shared.store);
+            if let Ok(tx) = store.transaction()
+                && let Ok(instances) = crate::video_store::list_instances(&tx, None)
+            {
+                instances
+                    .into_iter()
+                    .filter(|inst| {
+                        inst.is_adult
+                            || json_value_marked_adult(&serde_json::Value::Object(
+                                inst.fields
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect(),
+                            ))
+                    })
+                    .flat_map(|inst| {
+                        inst.fields
+                            .values()
+                            .filter_map(|v| v.as_str())
+                            .filter_map(|s| Url::parse(s.trim()).ok())
+                            .filter_map(|u| {
+                                u.host_str()
+                                    .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            } else {
+                HashSet::new()
+            }
+        };
+        if adult_hosts.contains(&target_host) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_mcp_folder_via_existing_ancestor(target: &Path) -> Result<PathBuf, Error> {
     // 先将路径重组为无尾斜杠的标准 PathBuf，防止 POSIX 尾斜杠触发悬空符号链接返回 NotFound
-    let normalized_req: PathBuf = requested.components().collect();
-    let mut existing = normalized_req.clone();
+    let mut existing: PathBuf = target.components().collect();
     let mut suffix = Vec::new();
     loop {
         match std::fs::symlink_metadata(&existing) {
@@ -244,6 +437,26 @@ fn validate_mcp_target_folder(base_folder: &Path, requested: &Path) -> Result<Pa
     for seg in suffix.into_iter().rev() {
         resolved.push(seg);
     }
+    Ok(resolved)
+}
+
+/// 校验 MCP 指定的保存目录严格落在用户默认下载目录 `base_folder` 之内（防止经 MCP 写任意系统或插件目录，含悬空符号链接逃逸）。
+fn validate_mcp_target_folder(base_folder: &Path, requested: &Path) -> Result<PathBuf, Error> {
+    if !requested.is_absolute() {
+        return Err(Error::RelativeFolder(requested.to_path_buf()));
+    }
+    if requested.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(Error::InvalidInput(
+            "MCP 保存目录不允许包含 '..' 或 '.' 路径段".to_owned(),
+        ));
+    }
+    let canonical_base = resolve_mcp_folder_via_existing_ancestor(base_folder)?;
+    let resolved = resolve_mcp_folder_via_existing_ancestor(requested)?;
     if !resolved.starts_with(&canonical_base) {
         return Err(Error::InvalidInput(format!(
             "MCP 保存目录必须位于默认下载目录（{}）或其子目录内",
@@ -1421,6 +1634,9 @@ struct Shared {
     seeders: Mutex<HashMap<TaskId, SeedControl>>,
     /// MCP 创建下载任务时的幂等查重串行门（防超时并发重试造成 TOCTOU 重复建单）
     mcp_create_gate: tokio::sync::Mutex<()>,
+    /// 影视追更巡检互斥锁与后台定期巡检任务句柄
+    follow_check_gate: tokio::sync::Mutex<()>,
+    follow_poll_task: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 插件的状态、安装与认领
     plugins: plugins::Plugins,
     /// 插件原生 `login` / `browse` 活跃交互会话表
@@ -1773,6 +1989,8 @@ impl Service {
             language: watch::Sender::new(settings.language),
             seeders: Mutex::new(HashMap::new()),
             mcp_create_gate: tokio::sync::Mutex::new(()),
+            follow_check_gate: tokio::sync::Mutex::new(()),
+            follow_poll_task: Mutex::new(None),
             plugins,
             plugin_flows: plugin_accounts::PluginFlows::new(),
             bulk_downloads: places::BulkDownloadRegistry::new(),
@@ -1849,6 +2067,12 @@ impl Service {
                 service
                     .runtime()
                     .spawn(postprocess::run_pipeline_queue(weak_postprocess)),
+            ));
+            let weak_follow = Arc::downgrade(&service.shared);
+            *lock(&service.shared.follow_poll_task) = Some(AbortOnDropHandle::new(
+                service
+                    .runtime()
+                    .spawn(run_followed_works_poller(weak_follow)),
             ));
             service.shared.speed.notify();
             let shared = service.shared.clone();
@@ -2999,15 +3223,20 @@ impl Handle {
         store::has_legacy_pikpak_account(&tx)
     }
 
-    /// 应用户主动请求彻底清除旧 `cloud_account` 表中的历史 PikPak 凭据。
+    /// 应用户主动请求彻底清除旧 `cloud_account` 表中的历史 PikPak 凭据（含同目录升级备份 `.bak-v*` 中的残留记录）。
     pub fn clear_legacy_pikpak_credentials(&self) -> Result<bool, Error> {
-        self.shared.write(store::clear_legacy_pikpak_account)
+        let db_path = lock(&self.shared.store).path().map(Path::to_path_buf);
+        let cleared_main = self.shared.write(store::clear_legacy_pikpak_account)?;
+        let cleared_backups = db_path
+            .as_deref()
+            .is_some_and(store::scrub_legacy_pikpak_in_migration_backups);
+        Ok(cleared_main || cleared_backups)
     }
 
     /// 本机分权 MCP 幂等创建下载任务：
-    /// 1. 优先按 `idempotency_key` 命中既有现存任务直接返回；
+    /// 1. 优先按 `idempotency_key` 核对归一化 URL SHA-256 摘要，相同则返回既有任务，冲突则报错拦截；
     /// 2. 否则按归一化 URL 匹配在途/非终态任务（防止客户端超时重试引发重复建单重下）；
-    /// 3. 均未命中时新建任务并落库幂等键映射。
+    /// 3. 均未命中时新建任务并落库幂等键摘要映射。
     pub fn mcp_create_download(
         &self,
         raw_url: String,
@@ -3026,9 +3255,20 @@ impl Handle {
                 Url::parse(trimmed)
                     .map_err(|err| Error::InvalidInput(format!("链接格式无效：{err}")))?
             };
+            let allow_lan = {
+                let mut store = lock(&shared.store);
+                let tx = store.transaction()?;
+                store::settings(&tx)?.mcp_allow_lan
+            };
             match parsed.scheme() {
                 "http" | "https" => {
-                    validate_mcp_download_url(&parsed).await?;
+                    validate_mcp_download_url(&parsed, allow_lan).await?;
+                    // 强制排除已标记为成人的认领插件或成人源实例域名
+                    if is_url_claimed_by_adult_plugin(&shared, &parsed) {
+                        return Err(Error::InvalidInput(
+                            "该链接归属于成人标记插件或成人实例，MCP 已按安全策略排除".to_owned(),
+                        ));
+                    }
                 }
                 "magnet" | "ed2k" => {}
                 other => {
@@ -3038,6 +3278,7 @@ impl Handle {
                 }
             }
             let normalized = normalize_mcp_url(&parsed);
+            let url_sha256 = sha256_hex_str(&normalized);
             let clean_key = idempotency_key
                 .as_deref()
                 .map(str::trim)
@@ -3051,20 +3292,28 @@ impl Handle {
                 ));
             }
             let now = unix_now();
-            // 1. 检查幂等键与在途同归一化 URL
+            // 1. 检查幂等键（强制比对归一化 URL SHA-256 防跨链接串单）与在途同归一化 URL
             let (existing, default_folder) = {
                 let mut store = lock(&shared.store);
                 let tx = store.transaction()?;
                 let settings = store::settings(&tx)?;
                 if let Some(ref key) = clean_key
-                    && let Some(existing_id) = store::mcp_idempotency_lookup(&tx, key)?
-                    && let Some(task) = store::get(&tx, existing_id)?
+                    && let Some((existing_id, saved_sha256, present)) =
+                        store::mcp_idempotency_lookup(&tx, key)?
                 {
-                    return Ok(McpCreateOutcome {
-                        task,
-                        deduplicated: true,
-                        deduplication_reason: Some("idempotency_key"),
-                    });
+                    if saved_sha256 != url_sha256 {
+                        return Err(Error::InvalidInput(
+                            "idempotency_key 已被另一条不同下载链接占用，请为新下载生成新的幂等键"
+                                .to_owned(),
+                        ));
+                    }
+                    if present && let Some(task) = store::get(&tx, existing_id)? {
+                        return Ok(McpCreateOutcome {
+                            task,
+                            deduplicated: true,
+                            deduplication_reason: Some("idempotency_key"),
+                        });
+                    }
                 }
                 let tasks = store::list(&tx)?;
                 let in_flight = tasks.into_iter().find(|t| {
@@ -3082,7 +3331,7 @@ impl Handle {
             if let Some(task) = existing {
                 if let Some(ref key) = clean_key {
                     shared.write(|tx| {
-                        store::mcp_idempotency_record(tx, key, &normalized, task.id, now)
+                        store::mcp_idempotency_record(tx, key, &url_sha256, task.id, now)
                     })?;
                 }
                 return Ok(McpCreateOutcome {
@@ -3113,7 +3362,7 @@ impl Handle {
             let task = shared.add_with_options(intake, options, now).await?;
             if let Some(ref key) = clean_key {
                 shared.write(|tx| {
-                    store::mcp_idempotency_record(tx, key, &normalized, task.id, now)
+                    store::mcp_idempotency_record(tx, key, &url_sha256, task.id, now)
                 })?;
             }
             Ok(McpCreateOutcome {
@@ -10659,11 +10908,33 @@ async fn finished_result(
         })
         .unwrap_or_default();
     let unrecorded_subtitle_tails = live_tails.len();
-    if missing_segments > 0 || unrecorded_subtitle_tails > 0 {
-        unpreserved.push(crate::UnpreservedItem::LiveGap {
-            missing_segments,
-            unrecorded_subtitle_tails,
-        });
+    if output.live.is_some() {
+        if missing_segments > 0 || unrecorded_subtitle_tails > 0 {
+            unpreserved.push(crate::UnpreservedItem::LiveGap {
+                missing_segments,
+                unrecorded_subtitle_tails,
+            });
+        }
+    } else if missing_segments > 0 {
+        let unmergeable_count: usize = output
+            .missed
+            .iter()
+            .filter(|m| matches!(m.reason, hs_m3u8_core::MissReason::Unmergeable))
+            .map(|m| m.count())
+            .sum();
+        let other_missing = missing_segments.saturating_sub(unmergeable_count);
+        if unmergeable_count > 0 {
+            unpreserved.push(crate::UnpreservedItem::SkippedSegments {
+                count: unmergeable_count,
+                unmergeable: true,
+            });
+        }
+        if other_missing > 0 {
+            unpreserved.push(crate::UnpreservedItem::SkippedSegments {
+                count: other_missing,
+                unmergeable: false,
+            });
+        }
     }
 
     let media = crate::MediaSummary {

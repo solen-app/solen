@@ -3856,11 +3856,7 @@ fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
         solen_app::Kind::FlvLive(_) => Some("HTTP-FLV"),
         solen_app::Kind::File(_) => Some(tr!("文件", "檔案", "File")),
         solen_app::Kind::Torrent(_) => Some("BT"),
-        solen_app::Kind::Cloud(_) => Some(tr!(
-            "PikPak 云离线",
-            "PikPak 雲離線",
-            "PikPak cloud download"
-        )),
+        solen_app::Kind::Cloud(_) => Some(tr!("云离线", "雲離線", "Cloud offload")),
         solen_app::Kind::Web(_) => Some(tr!("网页视频", "網頁影片", "Web video")),
     };
     let source = format::task_source(spec);

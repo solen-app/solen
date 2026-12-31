@@ -117,8 +117,8 @@ TARGETS = {
         python_executable="python/bin/python3",
         stdlib=f"python/lib/python{PYTHON_MINOR}",
         trimmed=UNIX_TRIMMED,
-        quickjs_asset="qjs-darwin-arm64",
-        quickjs_sha256="91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
+        quickjs_asset=None,
+        quickjs_sha256=QUICKJS_SOURCE_SHA256,
         quickjs_file="qjs",
     ),
     "x86_64-unknown-linux-gnu": Target(
@@ -126,8 +126,8 @@ TARGETS = {
         python_executable="python/bin/python3",
         stdlib=f"python/lib/python{PYTHON_MINOR}",
         trimmed=UNIX_TRIMMED,
-        quickjs_asset="qjs-linux-x86_64",
-        quickjs_sha256="85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d",
+        quickjs_asset=None,
+        quickjs_sha256=QUICKJS_SOURCE_SHA256,
         quickjs_file="qjs",
     ),
     "aarch64-unknown-linux-gnu": Target(
@@ -135,8 +135,8 @@ TARGETS = {
         python_executable="python/bin/python3",
         stdlib=f"python/lib/python{PYTHON_MINOR}",
         trimmed=UNIX_TRIMMED,
-        quickjs_asset="qjs-linux-aarch64",
-        quickjs_sha256="2c005c7171424a598d31c53c8dc4a0ae2e4958eb6fbb37908c885a307c78187c",
+        quickjs_asset=None,
+        quickjs_sha256=QUICKJS_SOURCE_SHA256,
         quickjs_file="qjs",
     ),
     # python.exe 要 python313.dll；python3.dll 给按稳定 ABI 编译的扩展模块（curl_cffi 等）用，都留着
@@ -145,11 +145,11 @@ TARGETS = {
         python_executable="python/python.exe",
         stdlib="python/Lib",
         trimmed=WINDOWS_TRIMMED,
-        quickjs_asset="qjs-windows-x86_64.exe",
-        quickjs_sha256="ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7",
+        quickjs_asset=None,
+        quickjs_sha256=QUICKJS_SOURCE_SHA256,
         quickjs_file="qjs.exe",
     ),
-    # QuickJS-NG v0.18.0 尚未发布 Windows ARM64 预编译包，从官方锁定源码在 MSVC ARM64 环境下原生编译
+    # 全平台统一从锁定 SHA-256 的 QuickJS-NG 官方源码编译受控宿主二进制（物理裁除原生动态库加载与特权模块逃逸）
     "aarch64-pc-windows-msvc": Target(
         python_sha256="0a8840071810ddb8565256cd406b466d4e9dc6dc523395a5477880dbc4f67eb3",
         python_executable="python/python.exe",
@@ -270,8 +270,416 @@ def present(triple: str) -> bool:
     )
 
 
+SOLEN_QJS_UTF8_MANIFEST = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <application>
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>
+"""
+
+SOLEN_QJS_SECURITY_HEADER = """
+/* === Solen Controlled QuickJS-NG Host Lockdown === */
+#if defined(_WIN32)
+#include <windows.h>
+#include <shellapi.h>
+#else
+#include <limits.h>
+#include <time.h>
+#endif
+
+#if defined(_WIN32)
+static void solen_qjs_init_utf8_argv(int *pargc, char ***pargv) {
+    int w_argc = 0;
+    LPWSTR *w_argv = CommandLineToArgvW(GetCommandLineW(), &w_argc);
+    if (!w_argv || w_argc <= 0) {
+        fprintf(stderr, "qjs: failed to read UTF-16 command line\\n");
+        exit(1);
+    }
+    char **u8_argv = (char **)calloc((size_t)w_argc + 1, sizeof(char *));
+    if (!u8_argv) {
+        LocalFree(w_argv);
+        fprintf(stderr, "qjs: out of memory allocating UTF-8 argv\\n");
+        exit(1);
+    }
+    for (int i = 0; i < w_argc; i++) {
+        int need = WideCharToMultiByte(CP_UTF8, 0, w_argv[i], -1, NULL, 0, NULL, NULL);
+        if (need <= 0) {
+            LocalFree(w_argv);
+            fprintf(stderr, "qjs: failed to convert argument %d to UTF-8\\n", i);
+            exit(1);
+        }
+        u8_argv[i] = (char *)malloc((size_t)need);
+        if (!u8_argv[i]) {
+            LocalFree(w_argv);
+            fprintf(stderr, "qjs: out of memory allocating UTF-8 argument %d\\n", i);
+            exit(1);
+        }
+        if (WideCharToMultiByte(CP_UTF8, 0, w_argv[i], -1, u8_argv[i], need, NULL, NULL) <= 0) {
+            LocalFree(w_argv);
+            fprintf(stderr, "qjs: failed to encode argument %d as UTF-8\\n", i);
+            exit(1);
+        }
+    }
+    u8_argv[w_argc] = NULL;
+    LocalFree(w_argv);
+    *pargc = w_argc;
+    *pargv = u8_argv;
+}
+#endif
+
+int solen_qjs_locked = 0;
+char solen_qjs_plugin_root[4096] = {0};
+static int64_t solen_qjs_turn_deadline_ms = 0;
+#define SOLEN_QJS_TURN_TIMEOUT_MS 15000
+
+static int64_t solen_qjs_now_ms(void) {
+#if defined(_WIN32)
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+#endif
+}
+
+void solen_qjs_refresh_turn_deadline(void) {
+    if (solen_qjs_locked) {
+        solen_qjs_turn_deadline_ms = solen_qjs_now_ms() + SOLEN_QJS_TURN_TIMEOUT_MS;
+    }
+}
+
+static int solen_qjs_interrupt_handler(JSContext *ctx, void *opaque) {
+    (void)ctx;
+    (void)opaque;
+    if (solen_qjs_locked && solen_qjs_turn_deadline_ms > 0) {
+        if (solen_qjs_now_ms() > solen_qjs_turn_deadline_ms) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int solen_qjs_canonicalize_path(const char *in_path, char *out_buf, size_t out_size) {
+#if defined(_WIN32)
+    wchar_t w_in[4096];
+    wchar_t w_out[4096];
+    if (!in_path || MultiByteToWideChar(CP_UTF8, 0, in_path, -1, w_in, 4096) <= 0)
+        return -1;
+    HANDLE h = CreateFileW(
+        w_in,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return -1;
+    DWORD n = GetFinalPathNameByHandleW(h, w_out, 4096, VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0 || n >= 4096)
+        return -1;
+    int utf8_len = WideCharToMultiByte(CP_UTF8, 0, w_out, -1, out_buf, (int)out_size, NULL, NULL);
+    if (utf8_len <= 0)
+        return -1;
+    size_t slen = strlen(out_buf);
+    while (slen > 1 && (out_buf[slen - 1] == '\\\\' || out_buf[slen - 1] == '/') && out_buf[slen - 2] != ':') {
+        out_buf[--slen] = '\\0';
+    }
+    return 0;
+#else
+    char resolved[PATH_MAX];
+    if (!realpath(in_path, resolved))
+        return -1;
+    size_t len = strlen(resolved);
+    if (len + 1 > out_size)
+        return -1;
+    memcpy(out_buf, resolved, len + 1);
+    return 0;
+#endif
+}
+
+static int solen_qjs_is_forbidden_specifier(const char *spec) {
+    if (!spec)
+        return 1;
+    if (!strncmp(spec, "qjs:", 4) || !strncmp(spec, "node:", 5))
+        return 1;
+    if (!strcmp(spec, "os") || !strcmp(spec, "std") || !strcmp(spec, "bjson"))
+        return 1;
+    return 0;
+}
+
+static int solen_qjs_has_allowed_js_ext(const char *path) {
+    size_t len = strlen(path);
+#if defined(_WIN32)
+    if (len >= 3 && !_stricmp(path + len - 3, ".js"))
+        return 1;
+    if (len >= 4 && !_stricmp(path + len - 4, ".mjs"))
+        return 1;
+#else
+    if (len >= 3 && !strcmp(path + len - 3, ".js"))
+        return 1;
+    if (len >= 4 && !strcmp(path + len - 4, ".mjs"))
+        return 1;
+#endif
+    return 0;
+}
+"""
+
+
+def _replace_exact(path: Path, target: str, replacement: str) -> None:
+    content = path.read_text(encoding="utf-8")
+    if target not in content:
+        message = f"QuickJS-NG 源码安全加固锚点未命中：{path.name}"
+        raise RuntimeError(message)
+    path.write_text(content.replace(target, replacement, 1), encoding="utf-8")
+
+
+def apply_solen_quickjs_hardening(extracted: Path) -> None:
+    """对锁定版本 QuickJS-NG 源码实施沙盒加固：封死动态库与内置模块、限制目录越界、启用中断并统一 Windows UTF-8。"""
+    libc_path = extracted / "quickjs-libc.c"
+    qjs_path = extracted / "qjs.c"
+    cmake_path = extracted / "CMakeLists.txt"
+
+    _replace_exact(
+        libc_path,
+        '    f = fopen(filename, "rb");',
+        "#if defined(_WIN32)\n"
+        "    {\n"
+        "        int wlen = filename ? MultiByteToWideChar(CP_UTF8, 0, filename, -1, NULL, 0) : 0;\n"
+        "        if (wlen <= 0)\n"
+        "            return NULL;\n"
+        "        wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));\n"
+        "        if (!wpath)\n"
+        "            return NULL;\n"
+        "        if (MultiByteToWideChar(CP_UTF8, 0, filename, -1, wpath, wlen) <= 0) {\n"
+        "            free(wpath);\n"
+        "            return NULL;\n"
+        "        }\n"
+        '        f = _wfopen(wpath, L"rb");\n'
+        "        free(wpath);\n"
+        "    }\n"
+        "#else\n"
+        '    f = fopen(filename, "rb");\n'
+        "#endif",
+    )
+
+    _replace_exact(
+        libc_path,
+        "JSModuleDef *js_module_loader(JSContext *ctx, const char *module_name,\n"
+        "                              void *opaque, JSValueConst attributes)\n"
+        "{\n"
+        "    if (js__has_suffix(module_name, QJS_NATIVE_MODULE_SUFFIX))\n"
+        "        return js_module_loader_so(ctx, module_name);\n"
+        "    return js_module_load(ctx, module_name, opaque, attributes, js_load_file);\n"
+        "}",
+        "extern int solen_qjs_locked;\n"
+        "extern char solen_qjs_plugin_root[4096];\n"
+        "extern void solen_qjs_refresh_turn_deadline(void);\n"
+        "JSModuleDef *js_module_loader(JSContext *ctx, const char *module_name,\n"
+        "                              void *opaque, JSValueConst attributes)\n"
+        "{\n"
+        "    (void)js_module_loader_so;\n"
+        "    if (js__has_suffix(module_name, QJS_NATIVE_MODULE_SUFFIX) ||\n"
+        '        js__has_suffix(module_name, ".so") ||\n'
+        '        js__has_suffix(module_name, ".dylib") ||\n'
+        '        js__has_suffix(module_name, ".dll")) {\n'
+        '        JS_ThrowReferenceError(ctx, "native shared library modules are disabled in Solen runtime");\n'
+        "        return NULL;\n"
+        "    }\n"
+        "    return js_module_load(ctx, module_name, opaque, attributes, js_load_file);\n"
+        "}",
+    )
+
+    _replace_exact(
+        libc_path,
+        "        /* execute the pending jobs */\n        for(;;) {",
+        "        solen_qjs_refresh_turn_deadline();\n        /* execute the pending jobs */\n        for(;;) {",
+    )
+
+    _replace_exact(
+        qjs_path,
+        '#define PROG_NAME "qjs"',
+        SOLEN_QJS_SECURITY_HEADER
+        + """
+static char *solen_qjs_module_normalize(JSContext *ctx, const char *base_name,
+                                        const char *name, void *opaque)
+{
+    (void)opaque;
+    if (solen_qjs_locked && solen_qjs_is_forbidden_specifier(name)) {
+        JS_ThrowReferenceError(ctx, "privileged built-in module '%s' is disabled in Solen sandbox", name);
+        return NULL;
+    }
+    if (js__has_suffix(name, ".so") || js__has_suffix(name, ".dylib") || js__has_suffix(name, ".dll")) {
+        JS_ThrowReferenceError(ctx, "native shared library modules are disabled in Solen runtime");
+        return NULL;
+    }
+    /* Compute relative normalization matching QuickJS default rules */
+    char *filename;
+    const char *r;
+    int len;
+    if (name[0] != '.') {
+        if (solen_qjs_locked) {
+            JS_ThrowReferenceError(ctx, "bare or built-in module '%s' is disabled in Solen sandbox", name);
+            return NULL;
+        }
+        return js_strdup(ctx, name);
+    }
+    r = strrchr(base_name, '/');
+#if defined(_WIN32)
+    {
+        const char *r2 = strrchr(base_name, '\\\\');
+        if (!r || (r2 && r2 > r))
+            r = r2;
+    }
+#endif
+    if (r)
+        len = (int)(r - base_name);
+    else
+        len = 0;
+    filename = js_malloc(ctx, len + strlen(name) + 2);
+    if (!filename)
+        return NULL;
+    if (len == 0) {
+        filename[0] = '\\0';
+    } else {
+        memcpy(filename, base_name, len);
+        filename[len] = '\\0';
+    }
+    r = name;
+    for (;;) {
+        if (r[0] == '.' && (r[1] == '/' || r[1] == '\\\\')) {
+            r += 2;
+        } else if (r[0] == '.' && r[1] == '.' && (r[2] == '/' || r[2] == '\\\\')) {
+            if (filename[0] == '\\0')
+                break;
+            char *p = strrchr(filename, '/');
+#if defined(_WIN32)
+            char *p2 = strrchr(filename, '\\\\');
+            if (!p || (p2 && p2 > p))
+                p = p2;
+#endif
+            if (!p)
+                p = filename;
+            if (!strcmp(p, "/.") || !strcmp(p, "/..") || !strcmp(p, ".") || !strcmp(p, ".."))
+                break;
+            *p = '\\0';
+            r += 3;
+        } else {
+            break;
+        }
+    }
+    if (filename[0] != '\\0')
+        strcat(filename, "/");
+    strcat(filename, r);
+
+    if (solen_qjs_locked && solen_qjs_plugin_root[0] != '\\0') {
+        char real_mod[4096];
+        if (solen_qjs_canonicalize_path(filename, real_mod, sizeof(real_mod)) != 0) {
+            JS_ThrowReferenceError(ctx, "could not resolve module '%s' inside plugin package", name);
+            js_free(ctx, filename);
+            return NULL;
+        }
+        size_t root_len = strlen(solen_qjs_plugin_root);
+#if defined(_WIN32)
+        int prefix_eq = !_strnicmp(real_mod, solen_qjs_plugin_root, root_len);
+#else
+        int prefix_eq = !strncmp(real_mod, solen_qjs_plugin_root, root_len);
+#endif
+        int inside = prefix_eq && (real_mod[root_len] == '/' || real_mod[root_len] == '\\\\');
+        if (!inside || !solen_qjs_has_allowed_js_ext(real_mod)) {
+            JS_ThrowReferenceError(ctx, "module '%s' escapes plugin sandbox or is not a JS module", name);
+            js_free(ctx, filename);
+            return NULL;
+        }
+    }
+    return filename;
+}
+
+#define PROG_NAME "qjs"
+""",
+    )
+
+    _replace_exact(
+        qjs_path,
+        "    /* save for later */\n    qjs__argc = argc;\n    qjs__argv = argv;",
+        "#if defined(_WIN32)\n"
+        "    solen_qjs_init_utf8_argv(&argc, &argv);\n"
+        "#endif\n"
+        "    /* save for later */\n"
+        "    qjs__argc = argc;\n"
+        "    qjs__argv = argv;",
+    )
+
+    _replace_exact(
+        qjs_path,
+        '            if (!strcmp(longopt, "stack-size")) {',
+        '            if (!strcmp(longopt, "plugin-root")) {\n'
+        "                if (!optarg) {\n"
+        "                    if (optind >= argc) {\n"
+        '                        fprintf(stderr, "expecting plugin-root directory");\n'
+        "                        exit(1);\n"
+        "                    }\n"
+        "                    optarg = argv[optind++];\n"
+        "                }\n"
+        "                if (solen_qjs_canonicalize_path(\n"
+        "                        optarg, solen_qjs_plugin_root, sizeof(solen_qjs_plugin_root)) != 0) {\n"
+        '                    fprintf(stderr, "invalid --plugin-root directory: %s\\n", optarg);\n'
+        "                    exit(1);\n"
+        "                }\n"
+        "                break;\n"
+        "            }\n"
+        '            if (!strcmp(longopt, "stack-size")) {',
+    )
+
+    _replace_exact(
+        qjs_path,
+        "    js_std_set_worker_new_context_func(JS_NewCustomContext);",
+        "    js_std_set_worker_new_context_func(NULL);\n"
+        "    JS_SetInterruptHandler(rt, solen_qjs_interrupt_handler, NULL);",
+    )
+
+    _replace_exact(
+        qjs_path,
+        "    JS_SetModuleLoaderFunc2(rt, NULL, js_module_loader, js_module_check_attributes, NULL);",
+        "    JS_SetModuleLoaderFunc2(\n"
+        "        rt, solen_qjs_module_normalize, js_module_loader, js_module_check_attributes, NULL);",
+    )
+
+    _replace_exact(
+        qjs_path,
+        "        for(i = 0; i < include_count; i++) {\n"
+        "            if (eval_file(ctx, include_list[i], 0))\n"
+        "                goto fail;\n"
+        "        }",
+        "        for(i = 0; i < include_count; i++) {\n"
+        "            if (eval_file(ctx, include_list[i], 0))\n"
+        "                goto fail;\n"
+        "        }\n"
+        "        if (include_count > 0 || solen_qjs_plugin_root[0] != '\\0') {\n"
+        "            solen_qjs_locked = 1;\n"
+        "            solen_qjs_refresh_turn_deadline();\n"
+        "        }",
+    )
+
+    (extracted / "solen-utf8.manifest").write_text(SOLEN_QJS_UTF8_MANIFEST, encoding="utf-8")
+    _replace_exact(
+        cmake_path,
+        "if (NOT WIN32)\n    set_target_properties(qjs_exe PROPERTIES ENABLE_EXPORTS TRUE)\nendif()",
+        "if (NOT WIN32)\n"
+        "    set_target_properties(qjs_exe PROPERTIES ENABLE_EXPORTS TRUE)\n"
+        "else()\n"
+        "    target_sources(qjs_exe PRIVATE solen-utf8.manifest)\n"
+        "    target_link_libraries(qjs_exe PRIVATE shell32)\n"
+        "endif()",
+    )
+
+
 def build_quickjs_from_source(source_tarball: bytes, target: Target) -> bytes:
-    """从官方锁定版本的 QuickJS-NG 源码包使用 CMake 原生编译出 `qjs` 可执行文件。"""
+    """从官方锁定版本的 QuickJS-NG 源码包实施安全加固并使用 CMake 原生编译出受控 `qjs` 可执行文件。"""
     src_root = BUILD / f"quickjs-{QUICKJS_VERSION}-src"
     build_dir = BUILD / f"quickjs-{QUICKJS_VERSION}-cmake"
     shutil.rmtree(src_root, ignore_errors=True)
@@ -283,14 +691,14 @@ def build_quickjs_from_source(source_tarball: bytes, target: Target) -> bytes:
     if not (extracted / "CMakeLists.txt").is_file():
         message = f"QuickJS-NG 源码包目录结构异常：{extracted}"
         raise RuntimeError(message)
+    apply_solen_quickjs_hardening(extracted)
     cmake_args = [
         "cmake",
         "-S",
         str(extracted),
         "-B",
         str(build_dir),
-        "-G",
-        "Ninja",
+        *(["-G", "Ninja"] if shutil.which("ninja") is not None else []),
         "-DCMAKE_BUILD_TYPE=Release",
         # 静态链接 MSVC CRT（/MT），确保解包到独立插件运行时目录的 qjs.exe 在纯净 Windows 上零运行库依赖
         "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW",
@@ -344,8 +752,10 @@ def main() -> None:
     # -B：不写 .pyc，包里不带构建机的路径，产物与在哪个目录构建无关
     smoke([str(unpacked / target.python_executable), "-I", "-B", "-c", SMOKE], "ok")
 
+    if DIST.is_symlink():
+        DIST.unlink()
     shutil.rmtree(DIST, ignore_errors=True)
-    DIST.mkdir(parents=True)
+    DIST.mkdir(parents=True, exist_ok=True)
     quickjs_path = DIST / target.quickjs_file
     quickjs_path.write_bytes(quickjs)
     quickjs_path.chmod(0o755)

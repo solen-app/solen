@@ -54,7 +54,8 @@ pub use crate::contracts::{
     parse_torrent_search_ok, parse_validate_instance_ok, parse_video_categories_ok,
     parse_video_detail_ok, parse_video_resolve_ok, parse_video_works_ok, runtime_hello_contracts,
     validate_and_normalize_generic_page, validate_contract_image_ref, validate_cursor,
-    validate_http_url, validate_https_image_url, validate_path_string,
+    validate_http_url, validate_https_image_url, validate_path_string, validate_public_image_url,
+    validate_video_poster_ref,
 };
 pub use crate::install::{
     BoxFuture, Fetch, FetchError, FetchRequest, Home, InstallError, InstallProgress, InstallStage,

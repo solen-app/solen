@@ -1,25 +1,27 @@
 //! 电影感影视作品详情页：
-//! - 严格 `2:3` 海报与柔和氛围头图，彻底清除大绿框、说教小字与孤立收藏黑洞按钮；
-//! - 主按钮与任意分集单击直接经自动切流唤起内置无边框 `mpv` 在线秒播（高亮 `▶ 播放中`）；
-//! - 单集悬停/快捷 `↓` 与多选批量模式经底部单行磨砂黑曜石结算坞静默入队（绝不踢离当前影视页）；
-//! - 底边高亮线 Underline Tab 同框切换「在线选集」与「磁力资源」，支持规格快筛、四格做种信号条、边下边播与云离线。
-
-use std::sync::Arc;
+//! - 点进即显已有封面（严格三态，加载中为暗场骨架）、标题与元信息，线路与分集骨架过渡；
+//! - 主按钮与任意分集单击经自动切流直起内置无边框 `mpv` 在线秒播（左侧 3px 强调条 + `▶` 明确区分播放态）；
+//! - 50–200+ 集长剧自动提供每 50 集分段选集范围条（`1–50`、`51–100`…）与正倒序切换；
+//! - 批量多选模式下 Hero 主播放钮退居 Secondary，底部单行磨砂结算坞「加入下载队列」成为唯一 Primary CTA。
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ObjectFit, ParentElement as _, RenderImage, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, rgb,
+    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, rgb,
 };
 use solen_app::plugin::{VideoLine, VideoLineFormat};
 use solen_app::{InstanceContractKind, MergedTorrentItem, MergedVideoWork, MergedWorkDetail};
 
-use super::wall::render_film_poster_placeholder;
-use super::{VideoState, WorkDetailTab, episode_stream_key, localize_kind_code};
+use super::wall::{render_film_poster_placeholder, render_poster_loading_skeleton};
+use super::{
+    DETAIL_EPISODE_PAGE_SIZE, VideoState, WorkDetailTab, display_rating, episode_stream_key,
+    localize_kind_code,
+};
 use crate::format;
 use crate::places::PlacesState;
+use crate::places::image_cache::ImageSlotState;
 use crate::theme;
 use crate::widgets::{self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, Kind, Size};
 
@@ -78,7 +80,7 @@ impl VideoState {
         let tabs_bar = self.render_detail_tabs_bar(total_episodes, magnet_count, cx);
         let tab_body = match self.work_tab {
             WorkDetailTab::Online => self.render_online_episodes_section(
-                detail.as_ref(),
+                detail.as_deref(),
                 viewport_width,
                 playing_remote_key,
                 cx,
@@ -122,11 +124,25 @@ impl VideoState {
         places: &mut PlacesState,
         cx: &Context<Self>,
     ) -> Div {
-        let decoded: Option<Arc<RenderImage>> = work
-            .poster
-            .as_deref()
-            .and_then(|url| places.get_or_queue_image(url));
         let kind_label = localize_kind_code(&work.kind);
+        let poster_el: AnyElement = match work.poster.as_deref() {
+            Some(url) => match places.query_or_queue_image(url) {
+                ImageSlotState::Ready(image) => img(image)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                ImageSlotState::Loading => render_poster_loading_skeleton(),
+                ImageSlotState::Failed => render_film_poster_placeholder(
+                    &work.title,
+                    work.year,
+                    &kind_label,
+                    &work.merge_key,
+                ),
+            },
+            None => {
+                render_film_poster_placeholder(&work.title, work.year, &kind_label, &work.merge_key)
+            }
+        };
         let src_count = work.sources.len();
 
         let top_bar = div()
@@ -137,7 +153,7 @@ impl VideoState {
             .child(
                 Button::new(
                     "vid-detail-back-wall",
-                    tr!("‹ 返回影视库", "‹ 返回影視庫", "‹ Back to library"),
+                    tr!("‹ 返回目录", "‹ 返回目錄", "‹ Back"),
                     Kind::Secondary,
                 )
                 .size(Size::Small)
@@ -145,23 +161,14 @@ impl VideoState {
                     this.back_to_wall(cx);
                 })),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .text_size(px(12.))
-                    .text_color(theme::ink_3())
-                    .when_some(work.identities.imdb.clone(), |row, imdb| {
-                        row.child(widgets::mono(div()).child(format!("IMDb {imdb}")))
-                            .child("·")
-                    })
-                    .child(tr!(
-                        "遇到单线卡顿自动切换备用线路",
-                        "遇到單線卡頓自動切換備用線路",
-                        "Auto-failover across lines & sources"
-                    )),
-            );
+            .when_some(work.identities.imdb.clone(), |bar, imdb| {
+                bar.child(
+                    widgets::mono(div())
+                        .text_size(px(12.))
+                        .text_color(theme::ink_3())
+                        .child(format!("IMDb {imdb}")),
+                )
+            });
 
         let play_label = match first_ep {
             Some((_, _, _, ep_name)) => tr_format!(
@@ -174,7 +181,7 @@ impl VideoState {
         let play_target = first_ep.cloned();
 
         let mut meta_items: Vec<AnyElement> = Vec::new();
-        if let Some(rating) = work.rating.as_deref().filter(|r| !r.is_empty()) {
+        if let Some(rating) = display_rating(work.rating.as_deref()) {
             meta_items.push(
                 widgets::mono(div())
                     .px(px(8.))
@@ -247,11 +254,18 @@ impl VideoState {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.split_active_work_merge(cx);
                             }))
-                            .child(tr!("非同一部？拆开", "非同一部？拆開", "Split")),
+                            .child(tr!("拆开", "拆開", "Split")),
                     )
                     .into_any_element(),
             );
         }
+
+        // 批量多选模式下把 Hero 播放按钮降级为 Secondary，让沉底结算坞成为唯一主焦点
+        let hero_play_kind = if self.batch_mode {
+            Kind::Secondary
+        } else {
+            Kind::Primary
+        };
 
         div()
             .p(px(22.))
@@ -265,7 +279,7 @@ impl VideoState {
             ))
             .flex()
             .flex_col()
-            .gap(px(18.))
+            .gap(px(16.))
             .child(top_bar)
             .child(
                 div()
@@ -284,19 +298,7 @@ impl VideoState {
                             .bg(theme::sunken())
                             .overflow_hidden()
                             .shadow_md()
-                            .child(if let Some(image) = decoded {
-                                img(image)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
-                            } else {
-                                render_film_poster_placeholder(
-                                    &work.title,
-                                    work.year,
-                                    &kind_label,
-                                    &work.merge_key,
-                                )
-                            }),
+                            .child(poster_el),
                     )
                     .child(
                         div()
@@ -321,14 +323,15 @@ impl VideoState {
                                     .children(meta_items),
                             )
                             .when_some(work.summary.clone(), |col, summary| {
+                                let display_summary = truncate_summary_cleanly(&summary, 280);
                                 col.child(
                                     div()
-                                        .max_w(px(760.))
+                                        .max_w(px(960.))
                                         .line_clamp(3)
                                         .text_size(px(13.2))
                                         .line_height(px(21.))
                                         .text_color(theme::ink_2())
-                                        .child(summary),
+                                        .child(display_summary),
                                 )
                             })
                             .child(
@@ -342,7 +345,7 @@ impl VideoState {
                                         Button::new(
                                             "vid-detail-play-hero",
                                             play_label,
-                                            Kind::Primary,
+                                            hero_play_kind,
                                         )
                                         .size(Size::Regular)
                                         .disabled(
@@ -441,7 +444,7 @@ impl VideoState {
                                                     cx.notify();
                                                 }))
                                                 .child(if self.batch_mode {
-                                                    tr!("↓ 退出多选", "↓ 退出多選", "↓ Exit select")
+                                                    tr!("✕ 退出多选", "✕ 退出多選", "✕ Exit select")
                                                 } else {
                                                     tr!(
                                                         "↓ 批量下载",
@@ -456,35 +459,22 @@ impl VideoState {
             )
     }
 
-    /// 利落的底边高亮线 Underline Tab（在线选集 / 磁力资源）+ 右侧同行提示或规格快筛。
+    /// 利落的底边高亮线 Underline Tab（在线选集 / 磁力资源）+ 右侧磁力规格快筛。
     fn render_detail_tabs_bar(
         &self,
         episodes_count: usize,
         magnet_count: usize,
         cx: &Context<Self>,
     ) -> Div {
-        let right_slot = if self.work_tab == WorkDetailTab::Online {
-            div()
-                .text_size(px(12.))
-                .text_color(theme::ink_3())
-                .child(tr!(
-                    "点击剧集直接调用内置播放器秒播；点 ↓ 静默加入下载队列不跳走",
-                    "點擊劇集直接呼叫內建播放器秒播；點 ↓ 靜默加入下載佇列不跳離",
-                    "Click any episode for instant playback, or ↓ to queue silently"
-                ))
-                .into_any_element()
-        } else {
+        let right_slot = (self.work_tab == WorkDetailTab::Magnet).then(|| {
             let specs: [(Option<&'static str>, &'static str); 4] = [
                 (None, tr!("全部规格", "全部規格", "All")),
                 (Some("4K"), "4K UHD"),
                 (Some("1080P"), "1080P"),
                 (Some("REMUX"), tr!("原盘 REMUX", "原盤 REMUX", "REMUX")),
             ];
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .children(specs.into_iter().enumerate().map(|(idx, (code, label))| {
+            div().pb(px(8.)).flex().items_center().gap(px(6.)).children(
+                specs.into_iter().enumerate().map(|(idx, (code, label))| {
                     let on = self.magnet_state.spec_filter.as_deref() == code;
                     let code_owned = code.map(str::to_owned);
                     div()
@@ -514,9 +504,9 @@ impl VideoState {
                             cx.notify();
                         }))
                         .child(label)
-                }))
-                .into_any_element()
-        };
+                }),
+            )
+        });
 
         div()
             .border_b_1()
@@ -548,7 +538,7 @@ impl VideoState {
                         cx,
                     )),
             )
-            .child(div().pb(px(8.)).child(right_slot))
+            .children(right_slot)
     }
 
     fn render_underline_tab(
@@ -618,18 +608,7 @@ impl VideoState {
         cx: &Context<Self>,
     ) -> Div {
         if self.detail_loading {
-            return div()
-                .py(px(48.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(theme::ink_3())
-                .child(tr!(
-                    "正在并发获取各片源线路与剧集…",
-                    "正在並行取得各片源線路與劇集…",
-                    "Loading sources and episodes…"
-                ));
+            return render_detail_episodes_skeleton(viewport_width);
         }
 
         if let Some(err) = self.detail_error.clone() {
@@ -664,7 +643,6 @@ impl VideoState {
                 .or_else(|| g.lines.first())
         });
 
-        // 紧凑横向片源 + 线路胶囊栏
         let source_capsules: Vec<AnyElement> = detail
             .source_groups
             .iter()
@@ -704,6 +682,7 @@ impl VideoState {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.active_source_instance_id = Some(inst_id.clone());
                                 this.active_line_id = first_line_id.clone();
+                                this.detail_ep_range_idx = 0;
                                 this.selected_episodes.clear();
                                 cx.notify();
                             }))
@@ -748,7 +727,8 @@ impl VideoState {
                         let on = active_line.is_some_and(|al| al.id == line.id);
                         let lid = line.id.clone();
                         let fmt_badge = line.format.map(format_line_protocol);
-                        let name_lower = line.name.to_ascii_lowercase();
+                        let clean_name = prettify_line_name(&line.name, idx, line.format);
+                        let name_lower = clean_name.to_ascii_lowercase();
                         let mut suffix_parts: Vec<&str> = Vec::new();
                         if let Some(q) = line.quality.as_deref()
                             && !q.is_empty()
@@ -762,9 +742,9 @@ impl VideoState {
                             suffix_parts.push(f);
                         }
                         let label = if suffix_parts.is_empty() {
-                            line.name.clone()
+                            clean_name
                         } else {
-                            format!("{} · {}", line.name, suffix_parts.join(" "))
+                            format!("{clean_name} · {}", suffix_parts.join(" "))
                         };
                         div()
                             .id(SharedString::from(format!("vid-dline-{idx}")))
@@ -790,6 +770,7 @@ impl VideoState {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.active_line_id = Some(lid.clone());
+                                this.detail_ep_range_idx = 0;
                                 this.selected_episodes.clear();
                                 cx.notify();
                             }))
@@ -862,86 +843,221 @@ impl VideoState {
             );
         };
 
-        let batch_toolbar = self.batch_mode.then(|| {
+        // 支持正倒序与 50 集一段的范围切片（轻松承载 50–200+ 集长剧/番剧）
+        let total_eps = line.episodes.len();
+        let ordered_eps: Vec<&solen_app::plugin::VideoEpisode> = if self.detail_ep_ascending {
+            line.episodes.iter().collect()
+        } else {
+            line.episodes.iter().rev().collect()
+        };
+        let page_count = total_eps.div_ceil(DETAIL_EPISODE_PAGE_SIZE).max(1);
+        let cur_page = self.detail_ep_range_idx.min(page_count.saturating_sub(1));
+        let slice_start = cur_page * DETAIL_EPISODE_PAGE_SIZE;
+        let slice_end = (slice_start + DETAIL_EPISODE_PAGE_SIZE).min(total_eps);
+        let visible_eps = &ordered_eps[slice_start..slice_end];
+
+        let show_controls_row = total_eps > 1 || self.batch_mode;
+        let ascending = self.detail_ep_ascending;
+        let controls_row = show_controls_row.then(|| {
+            let range_pills: Vec<AnyElement> = if page_count > 1 {
+                (0..page_count)
+                    .map(|p_idx| {
+                        let range_label = if ascending {
+                            let s = p_idx * DETAIL_EPISODE_PAGE_SIZE + 1;
+                            let e = ((p_idx + 1) * DETAIL_EPISODE_PAGE_SIZE).min(total_eps);
+                            format!("{s}–{e}")
+                        } else {
+                            let high = total_eps.saturating_sub(p_idx * DETAIL_EPISODE_PAGE_SIZE);
+                            let low = total_eps
+                                .saturating_sub((p_idx + 1) * DETAIL_EPISODE_PAGE_SIZE)
+                                .saturating_add(1);
+                            format!("{high}–{low}")
+                        };
+                        let on = p_idx == cur_page;
+                        div()
+                            .id(SharedString::from(format!("vid-ep-range-{p_idx}")))
+                            .h(px(26.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(if on {
+                                theme::alpha(theme::accent(), 0.48)
+                            } else {
+                                theme::rule()
+                            })
+                            .bg(if on {
+                                theme::alpha(theme::accent(), 0.14)
+                            } else {
+                                theme::wash()
+                            })
+                            .hover(|st| st.bg(theme::hover()).text_color(theme::ink()))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.8))
+                            .font_weight(if on {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if on { theme::accent() } else { theme::ink_2() })
+                            .cursor_pointer()
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.detail_ep_range_idx = p_idx;
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(move |this, event, _, cx| {
+                                if widgets::is_keyboard_activate(event) {
+                                    cx.stop_propagation();
+                                    this.detail_ep_range_idx = p_idx;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(range_label)
+                            .into_any_element()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let slice_ids: Vec<String> = visible_eps.iter().map(|e| e.id.clone()).collect();
             let all_ep_ids: Vec<String> = line.episodes.iter().map(|e| e.id.clone()).collect();
-            let ep_total = all_ep_ids.len();
+
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.))
                 .child(
                     div()
-                        .text_size(px(12.2))
-                        .text_color(theme::ink_2())
-                        .child(tr!(
-                            "点选需要缓存到本地的集数（下载将在后台静默推进，不会离开当前页）",
-                            "點選需要快取至本機的集數（下載將在背景靜默推進，不會離開目前頁）",
-                            "Select episodes to download silently in the background"
-                        )),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(range_pills)
+                        .when(page_count <= 1 && self.batch_mode, |row| {
+                            row.child(div().text_size(px(12.)).text_color(theme::ink_3()).child(
+                                tr!(
+                                    "点选要下载的集数",
+                                    "點選要下載的集數",
+                                    "Select episodes to download"
+                                ),
+                            ))
+                        }),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(
-                            Button::new(
-                                "vid-batch-select-all",
-                                tr_format!(
-                                    "全选本季 ({ep_total})",
-                                    "全選本季 ({ep_total})",
-                                    "Select all ({ep_total})"
-                                ),
-                                Kind::Secondary,
+                        .when(self.batch_mode && page_count > 1, |row| {
+                            row.child(
+                                Button::new(
+                                    "vid-batch-select-range",
+                                    tr!("全选本段", "全選本段", "Select range"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm_batch_enqueue = false;
+                                        for id in &slice_ids {
+                                            this.selected_episodes.insert(id.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .size(Size::Small)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    for id in &all_ep_ids {
-                                        this.selected_episodes.insert(id.clone());
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            Button::new(
-                                "vid-batch-clear-sel",
-                                tr!("清空选择", "清空選擇", "Clear"),
-                                Kind::Secondary,
+                        })
+                        .when(self.batch_mode, |row| {
+                            row.child(
+                                Button::new(
+                                    "vid-batch-select-all",
+                                    tr_format!(
+                                        "全选 ({total_eps})",
+                                        "全選 ({total_eps})",
+                                        "Select all ({total_eps})"
+                                    ),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm_batch_enqueue = false;
+                                        for id in &all_ep_ids {
+                                            this.selected_episodes.insert(id.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .size(Size::Small)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_episodes.clear();
-                                cx.notify();
-                            })),
-                        ),
+                            .child(
+                                Button::new(
+                                    "vid-batch-clear-sel",
+                                    tr!("清空", "清空", "Clear"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.confirm_batch_enqueue = false;
+                                        this.selected_episodes.clear();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .when(total_eps > 1, |row| {
+                            row.child(
+                                div()
+                                    .id("vid-ep-order-toggle")
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(theme::rule())
+                                    .bg(theme::wash())
+                                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.8))
+                                    .text_color(theme::ink_2())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.detail_ep_ascending = !this.detail_ep_ascending;
+                                        this.detail_ep_range_idx = 0;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.detail_ep_ascending {
+                                        tr!("正序 ⇅", "正序 ⇅", "Asc ⇅")
+                                    } else {
+                                        tr!("倒序 ⇅", "倒序 ⇅", "Desc ⇅")
+                                    }),
+                            )
+                        }),
                 )
         });
 
         let stage_w = (viewport_width - DETAIL_PAD_X * 2.).max(520.);
-        let cols: usize = if stage_w >= 1220. {
-            6
-        } else if stage_w >= 960. {
+        let cols: usize = if stage_w >= 1260. {
+            8
+        } else if stage_w >= 1020. {
+            7
+        } else if stage_w >= 780. {
             5
-        } else if stage_w >= 680. {
-            4
         } else {
-            3
+            4
         };
 
-        let quality_label = line
-            .quality
-            .clone()
-            .or_else(|| line.format.map(|f| format_line_protocol(f).to_owned()))
-            .unwrap_or_else(|| "HLS".to_owned());
-
         let mut ep_rows: Vec<AnyElement> = Vec::new();
-        for (row_idx, chunk) in line.episodes.chunks(cols).enumerate() {
+        for (row_idx, chunk) in visible_eps.chunks(cols).enumerate() {
             let mut cells: Vec<AnyElement> = Vec::with_capacity(cols);
             for (col_idx, ep) in chunk.iter().enumerate() {
-                let idx = row_idx * cols + col_idx;
+                let idx = slice_start + row_idx * cols + col_idx;
                 let skey = episode_stream_key(
                     &detail.work.merge_key,
                     &group.source.instance_id,
@@ -951,6 +1067,7 @@ impl VideoState {
                 let is_playing = playing_remote_key == Some(skey.as_str());
                 let is_resolving = self.resolving_episode_key.as_deref() == Some(skey.as_str());
                 let is_selected = self.selected_episodes.contains(&ep.id);
+                let is_queueing = self.queueing_episodes.contains(&skey);
                 let is_queued = self.queued_episodes.contains(&skey);
 
                 let inst_play = group.source.instance_id.clone();
@@ -965,24 +1082,29 @@ impl VideoState {
                 let ep_id_sel = ep.id.clone();
                 let batch_mode = self.batch_mode;
 
+                // 紧凑单行分集瓦片：播放态以左侧 3px 强调竖条 + ▶ 识别；批量多选以 ☑ + 淡底识别
                 cells.push(
                     div()
                         .id(SharedString::from(format!("vid-ep-card-{idx}")))
+                        .relative()
                         .flex_1()
                         .min_w_0()
-                        .px(px(13.))
-                        .py(px(11.))
-                        .rounded(px(11.))
+                        .h(px(40.))
+                        .pl(px(if is_playing { 12. } else { 11. }))
+                        .pr(px(8.))
+                        .rounded(px(9.))
                         .border_1()
-                        .border_color(if is_playing || is_selected {
-                            theme::alpha(theme::accent(), 0.62)
+                        .border_color(if is_playing {
+                            theme::alpha(theme::accent(), 0.58)
+                        } else if batch_mode && is_selected {
+                            theme::alpha(theme::accent(), 0.54)
                         } else {
                             theme::rule()
                         })
                         .bg(if is_playing {
                             theme::alpha(theme::accent(), 0.14)
-                        } else if is_selected {
-                            theme::alpha(theme::accent(), 0.10)
+                        } else if batch_mode && is_selected {
+                            theme::alpha(theme::accent(), 0.12)
                         } else {
                             theme::wash()
                         })
@@ -990,12 +1112,18 @@ impl VideoState {
                             s.bg(theme::hover())
                                 .border_color(theme::alpha(theme::accent(), 0.45))
                         })
+                        .overflow_hidden()
                         .flex()
-                        .flex_col()
-                        .gap(px(8.))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
                         .cursor_pointer()
+                        .key_context(widgets::CONTROL_CONTEXT)
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if batch_mode {
+                                this.confirm_batch_enqueue = false;
                                 if !this.selected_episodes.remove(&ep_id_sel) {
                                     this.selected_episodes.insert(ep_id_sel.clone());
                                 }
@@ -1010,80 +1138,105 @@ impl VideoState {
                                 );
                             }
                         }))
+                        .when(is_playing, |tile| {
+                            tile.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(6.))
+                                    .bottom(px(6.))
+                                    .w(px(3.))
+                                    .rounded_r(px(2.))
+                                    .bg(theme::accent()),
+                            )
+                        })
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
-                                .justify_between()
                                 .gap(px(6.))
+                                .when(batch_mode, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(12.5))
+                                            .text_color(if is_selected {
+                                                theme::accent()
+                                            } else {
+                                                theme::ink_3()
+                                            })
+                                            .child(if is_selected { "☑" } else { "☐" }),
+                                    )
+                                })
+                                .when(!batch_mode && is_playing, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(11.))
+                                            .text_color(theme::accent())
+                                            .child("▶"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(12.8))
+                                        .font_weight(if is_playing || (batch_mode && is_selected) {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
                                         .text_color(if is_playing {
                                             theme::accent()
                                         } else {
                                             theme::ink()
                                         })
-                                        .child(if batch_mode {
-                                            format!(
-                                                "{} {}",
-                                                if is_selected { "☑" } else { "☐" },
-                                                ep.name
-                                            )
-                                        } else if is_playing {
-                                            tr_format!(
-                                                "▶ 播放中 · {}",
-                                                "▶ 播放中 · {}",
-                                                "▶ Playing · {}",
-                                                ep.name
-                                            )
-                                        } else if is_resolving {
-                                            tr_format!(
-                                                "连接中… {}",
-                                                "連線中… {}",
-                                                "Opening… {}",
-                                                ep.name
-                                            )
+                                        .child(if is_resolving {
+                                            tr_format!("连接… {}", "連線… {}", "… {}", ep.name)
                                         } else {
                                             ep.name.clone()
                                         }),
-                                )
-                                .when(!batch_mode, |row| {
-                                    row.child(
+                                ),
+                        )
+                        .when(!batch_mode, |tile| {
+                            tile.child(
+                                div()
+                                    .flex_none()
+                                    .pl(px(5.))
+                                    .border_l_1()
+                                    .border_color(theme::rule())
+                                    .child(
                                         div()
                                             .id(SharedString::from(format!("vid-ep-dl-{idx}")))
-                                            .w(px(24.))
-                                            .h(px(24.))
+                                            .w(px(22.))
+                                            .h(px(22.))
                                             .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(if is_queued {
-                                                theme::alpha(rgb(0x4AE3A7).into(), 0.45)
-                                            } else {
-                                                theme::rule()
-                                            })
                                             .bg(if is_queued {
-                                                theme::alpha(rgb(0x4AE3A7).into(), 0.12)
+                                                theme::alpha(rgb(0x4AE3A7).into(), 0.14)
                                             } else {
-                                                theme::sunken()
+                                                gpui_kit::transparent_black()
                                             })
-                                            .hover(|s| {
-                                                s.border_color(theme::alpha(theme::accent(), 0.5))
-                                                    .text_color(theme::accent())
+                                            .when(!is_queueing && !is_queued, |btn| {
+                                                btn.hover(|s| {
+                                                    s.bg(theme::sunken())
+                                                        .text_color(theme::accent())
+                                                })
+                                                .cursor_pointer()
                                             })
-                                            .flex_none()
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .text_size(px(11.5))
                                             .text_color(if is_queued {
                                                 rgb(0x4AE3A7).into()
+                                            } else if is_queueing {
+                                                theme::accent()
                                             } else {
-                                                theme::ink_2()
+                                                theme::ink_3()
                                             })
-                                            .cursor_pointer()
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })
@@ -1097,24 +1250,16 @@ impl VideoState {
                                                     cx,
                                                 );
                                             }))
-                                            .child(if is_queued { "✓" } else { "↓" }),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_size(px(11.))
-                                .text_color(theme::ink_3())
-                                .child(if is_queued {
-                                    tr!("已加入下载队列", "已加入下載佇列", "Queued")
-                                } else {
-                                    tr!("在线秒播", "線上秒播", "Instant play")
-                                })
-                                .child(widgets::mono(div()).child(quality_label.clone())),
-                        )
+                                            .child(if is_queued {
+                                                "✓"
+                                            } else if is_queueing {
+                                                "…"
+                                            } else {
+                                                "↓"
+                                            }),
+                                    ),
+                            )
+                        })
                         .into_any_element(),
                 );
             }
@@ -1126,7 +1271,7 @@ impl VideoState {
                     .w_full()
                     .flex()
                     .items_stretch()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .children(cells)
                     .into_any_element(),
             );
@@ -1135,13 +1280,13 @@ impl VideoState {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(12.))
             .child(route_bar)
-            .children(batch_toolbar)
-            .child(div().flex().flex_col().gap(px(10.)).children(ep_rows))
+            .children(controls_row)
+            .child(div().flex().flex_col().gap(px(8.)).children(ep_rows))
     }
 
-    /// 沉底单行磨砂黑曜石批量下载结算坞（对齐 `shots/08`）。
+    /// 沉底单行磨砂黑曜石批量下载结算坞。
     fn render_batch_download_dock(&self, _window: &Window, cx: &Context<Self>) -> AnyElement {
         let count = self.selected_episodes.len();
         let folder_label = self.effective_batch_folder_label(cx);
@@ -1227,6 +1372,7 @@ impl VideoState {
                         .size(Size::Small)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.batch_mode = false;
+                            this.confirm_batch_enqueue = false;
                             this.selected_episodes.clear();
                             cx.notify();
                         })),
@@ -1248,12 +1394,24 @@ impl VideoState {
                     .child(
                         Button::new(
                             "vid-batch-enqueue-btn",
-                            tr_format!(
-                                "↓ 加入下载队列 ({count})",
-                                "↓ 加入下載佇列 ({count})",
-                                "↓ Queue ({count})"
-                            ),
-                            Kind::Primary,
+                            if self.confirm_batch_enqueue {
+                                tr_format!(
+                                    "确认加入队列（共 {count} 集）",
+                                    "確認加入佇列（共 {count} 集）",
+                                    "Confirm queue ({count} eps)"
+                                )
+                            } else {
+                                tr_format!(
+                                    "↓ 加入下载队列 ({count})",
+                                    "↓ 加入下載佇列 ({count})",
+                                    "↓ Queue ({count})"
+                                )
+                            },
+                            if self.confirm_batch_enqueue {
+                                Kind::Warn
+                            } else {
+                                Kind::Primary
+                            },
                         )
                         .size(Size::Regular)
                         .disabled(count == 0)
@@ -1265,7 +1423,7 @@ impl VideoState {
             .into_any_element()
     }
 
-    /// 磁力资源页签（对齐 `shots/09`：清爽分割线列表、翠绿做种四格信号条、规格提炼徽章、主下载按钮置前）。
+    /// 磁力资源页签（清爽分割线列表、翠绿做种四格信号条、规格提炼徽章、主下载按钮置前）。
     fn render_magnet_resources_section(&self, cx: &Context<Self>) -> Div {
         if !self.has_configured_torrent_sources(cx) {
             return div()
@@ -1279,7 +1437,11 @@ impl VideoState {
                         .text_size(px(14.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::ink())
-                        .child(tr!("尚未配置磁力源", "尚未設定磁力源", "No magnet sources configured")),
+                        .child(tr!(
+                            "尚未配置磁力源",
+                            "尚未設定磁力源",
+                            "No magnet sources configured"
+                        )),
                 )
                 .child(
                     div()
@@ -1597,7 +1759,64 @@ impl VideoState {
     }
 }
 
-/// 规范化线路流格式展示（彻底修复 `{fmt:?}` 裸奔打印 `M3u8` / `Mp4` 的问题）。
+/// 详情页线路与分集加载时的紧凑黑曜石骨架条（点进详情即显 Hero，绝不整屏白字空等）。
+fn render_detail_episodes_skeleton(viewport_width: f32) -> Div {
+    let stage_w = (viewport_width - DETAIL_PAD_X * 2.).max(520.);
+    let cols: usize = if stage_w >= 1260. {
+        8
+    } else if stage_w >= 1020. {
+        7
+    } else if stage_w >= 780. {
+        5
+    } else {
+        4
+    };
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(2);
+    for _ in 0..2 {
+        rows.push(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(8.))
+                .children((0..cols).map(|_| {
+                    div()
+                        .flex_1()
+                        .h(px(40.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(theme::rule())
+                        .bg(theme::alpha(theme::ink(), 0.04))
+                }))
+                .into_any_element(),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(104.))
+                        .h(px(28.))
+                        .rounded(px(8.))
+                        .bg(theme::alpha(theme::ink(), 0.06)),
+                )
+                .child(
+                    div()
+                        .w(px(88.))
+                        .h(px(28.))
+                        .rounded(px(8.))
+                        .bg(theme::alpha(theme::ink(), 0.05)),
+                ),
+        )
+        .child(div().flex().flex_col().gap(px(8.)).children(rows))
+}
+
+/// 规范化线路流格式展示。
 fn format_line_protocol(fmt: VideoLineFormat) -> &'static str {
     match fmt {
         VideoLineFormat::M3u8 => "HLS",
@@ -1605,7 +1824,88 @@ fn format_line_protocol(fmt: VideoLineFormat) -> &'static str {
     }
 }
 
-/// 从磁力种子名称提炼最多 3 个可读规格徽章（对齐 `shots/09`）。
+/// 将采集站内部裸英文线路代号（如 `gsm3u8`、`lzm3u8`、`ffm3u8`）美化为清晰的三语线路名称；已有可读名称保持不变。
+fn prettify_line_name(raw: &str, idx: usize, fmt: Option<VideoLineFormat>) -> String {
+    let trimmed = raw.trim();
+    let is_ascii_slug = !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && !trimmed.chars().any(char::is_uppercase);
+    if is_ascii_slug {
+        let lower = trimmed.to_ascii_lowercase();
+        let n = idx + 1;
+        if lower.contains("m3u8") || fmt == Some(VideoLineFormat::M3u8) {
+            return tr_format!("HLS 线路 {n}", "HLS 線路 {n}", "HLS Line {n}");
+        }
+        if lower.contains("mp4") || fmt == Some(VideoLineFormat::Mp4) {
+            return tr_format!("MP4 线路 {n}", "MP4 線路 {n}", "MP4 Line {n}");
+        }
+        return tr_format!("线路 {n}", "線路 {n}", "Line {n}");
+    }
+    trimmed.to_owned()
+}
+
+/// 按字符上限与自然分句边界整理简介：
+/// 1. 拉丁语系自动回退至最近词边界，杜绝在英文/西语单词中间截断；
+/// 2. 中文及上游预截断简介（如结尾带 `，重新...` 残词）自动回退至最近标点分句处并补规范省略号 `…`。
+fn truncate_summary_cleanly(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    fn strip_dangling_cjk_fragment(s: &str) -> &str {
+        if let Some((idx, _)) = s
+            .char_indices()
+            .rev()
+            .find(|(_, c)| matches!(c, '，' | '、' | '；' | '。' | '！' | '？'))
+        {
+            let tail = &s[idx + s[idx..].chars().next().map_or(0, char::len_utf8)..];
+            let tail_chars = tail.chars().count();
+            if (1..=4).contains(&tail_chars) {
+                return &s[..idx];
+            }
+        }
+        s
+    }
+
+    if let Some(stem) = trimmed
+        .strip_suffix("...")
+        .or_else(|| trimmed.strip_suffix('…'))
+    {
+        let clean_stem =
+            strip_dangling_cjk_fragment(stem.trim_end()).trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '，' | '、' | '；' | ';')
+            });
+        return format!("{clean_stem}…");
+    }
+
+    let mut iter = trimmed.char_indices();
+    let Some((cut_byte, _)) = iter.nth(max_chars) else {
+        return trimmed.to_owned();
+    };
+    let head = &trimmed[..cut_byte];
+    let next_char = trimmed[cut_byte..].chars().next();
+    let snapped = if next_char.is_some_and(|c| c.is_ascii_alphabetic())
+        && head.chars().last().is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        match head.rfind(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '—'))
+        {
+            Some(pos) if pos > cut_byte / 2 => &head[..pos],
+            _ => head,
+        }
+    } else {
+        strip_dangling_cjk_fragment(head)
+    };
+    format!(
+        "{}…",
+        snapped.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | '，' | '、' | '；' | ';')
+        })
+    )
+}
+
+/// 从磁力种子名称提炼最多 3 个可读规格徽章。
 fn extract_release_tags(name: &str) -> Vec<&'static str> {
     let up = name.to_ascii_uppercase();
     let mut tags = Vec::new();

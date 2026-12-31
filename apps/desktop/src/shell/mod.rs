@@ -427,6 +427,9 @@ impl Shell {
                 VideoEvent::Tell(msg) => {
                     this.tell(msg.clone(), cx);
                 }
+                VideoEvent::Toast(msg) => {
+                    this.toast(msg.clone(), cx);
+                }
                 VideoEvent::PlayRemoteEpisode {
                     stream_key,
                     title,
@@ -449,7 +452,7 @@ impl Shell {
                         .update(cx, |p, cx| p.play_remote_stream(req, cx))
                     {
                         Ok(Some(ext_name)) => {
-                            this.tell(
+                            this.toast(
                                 tr_format!(
                                     "已在 {ext_name} 中打开播放：{title}",
                                     "已在 {ext_name} 中開啟播放：{title}",
@@ -466,8 +469,8 @@ impl Shell {
                     cx.notify();
                 }
                 VideoEvent::QueuedSilently(msg) => {
-                    // 静默加入下载队列：绝不踢离当前影视页，导航徽章实时更新
-                    this.tell(msg.clone(), cx);
+                    // 静默加入下载队列：绝不踢离当前影视页，导航徽章实时更新，轻提示 3.5 秒后自动消失
+                    this.toast(msg.clone(), cx);
                     cx.notify();
                 }
                 VideoEvent::StartStreamTask { task_id, title } => {
@@ -475,7 +478,7 @@ impl Shell {
                     let title_owned = title.clone();
                     this.pending_stream_watch_seq = this.pending_stream_watch_seq.wrapping_add(1);
                     let watch_seq = this.pending_stream_watch_seq;
-                    this.tell(
+                    this.toast(
                         tr_format!(
                             "已为「{title_owned}」开启顺序下载，数据就绪后将自动唤起内置播放器边下边播",
                             "已為「{title_owned}」開啟順序下載，資料就緒後將自動喚起內建播放器邊下邊播",
@@ -561,7 +564,7 @@ impl Shell {
                                             .update(cx, |p, cx| p.play_stream(req, cx))
                                         {
                                             Ok(Some(ext_name)) => {
-                                                this.tell(
+                                                this.toast(
                                                     tr_format!(
                                                         "已在 {ext_name} 中打开播放：{title_owned}",
                                                         "已在 {ext_name} 中開啟播放：{title_owned}",
@@ -1619,11 +1622,14 @@ impl Shell {
         let site_cookie_extension = tasks.has_site_cookie_extension()
             && !tasks.service().is_ephemeral_task(row.task.id)
             && matches!(row.task.spec.url.scheme(), "http" | "https");
+        let cloud_plugins = tasks.service().cloud_plugins();
+        let has_ready_cloud_plugin = cloud_plugins.iter().any(|p| p.ready);
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
             home: self.home.as_deref(),
-            pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
+            pikpak: has_ready_cloud_plugin,
+            cloud_plugins,
             plugin_installable,
             plugin_cookie_settings,
             seeding: settings_ref.map(|settings| settings.seeding),
@@ -2121,9 +2127,14 @@ impl Shell {
         cx.notify();
     }
 
-    /// 加一条要用户关掉的提示。
+    /// 加一条要用户关掉的提示（错误与重要告警）。
     fn tell(&mut self, text: String, cx: &mut Context<Self>) {
         self.tasks.update(cx, |tasks, cx| tasks.tell(text, cx));
+    }
+
+    /// 发出一条 3.5 秒自动消失的轻量成功反馈。
+    fn toast(&mut self, text: String, cx: &mut Context<Self>) {
+        self.tasks.update(cx, |tasks, cx| tasks.toast(text, cx));
     }
 
     /// 开启时已有的下载地址只提供入口，绝不自动提交。
@@ -2914,7 +2925,9 @@ impl Shell {
                 "browse" | "places" => WorkspaceSection::Places,
                 other => return Err(format!("未知的 section: {other}")),
             };
-            self.switch_workspace_section(target, window, cx);
+            if self.section != target || self.overlay.is_some() {
+                self.switch_workspace_section(target, window, cx);
+            }
             if target == WorkspaceSection::Places {
                 if let Some(pid) = action.plugin_id.clone() {
                     let aid = action.account_id.clone();
@@ -2935,6 +2948,10 @@ impl Shell {
             || action.video_category.is_some()
             || action.video_search.is_some()
             || action.video_batch_mode.is_some()
+            || action.video_show_adult.is_some()
+            || action.video_source_dropdown.is_some()
+            || action.video_flat_categories.is_some()
+            || action.video_scroll_y.is_some()
         {
             let m = action.video_instances_modal;
             let it = action.video_instances_tab.clone();
@@ -2943,6 +2960,10 @@ impl Shell {
             let vc = action.video_category.clone();
             let vq = action.video_search.clone();
             let vb = action.video_batch_mode;
+            let va = action.video_show_adult;
+            let vd = action.video_source_dropdown;
+            let vfc = action.video_flat_categories;
+            let vsy = action.video_scroll_y;
             self.video.update(cx, |video, cx| {
                 video.apply_control_video_state(
                     crate::video::ControlVideoState {
@@ -2953,6 +2974,10 @@ impl Shell {
                         category: vc.as_deref(),
                         search: vq.as_deref(),
                         batch_mode: vb,
+                        show_adult: va,
+                        source_dropdown: vd,
+                        flat_categories: vfc,
+                        scroll_y: vsy,
                     },
                     window,
                     cx,
@@ -3183,6 +3208,10 @@ impl Shell {
         {
             self.set_subtitle_append_panel_open(id, sub_open, cx);
         }
+        #[cfg(target_os = "macos")]
+        if crate::main_window::is_background_no_activate() {
+            solen_macos::park_background_test_window();
+        }
         cx.notify();
 
         let section_name = match self.section {
@@ -3376,6 +3405,8 @@ impl Render for Shell {
             } else {
                 None
             };
+        self.places
+            .update(cx, |places, _| places.begin_image_frame());
         let stage_thumb = stage_thumb_url.and_then(|url| {
             self.places
                 .update(cx, |places, _| places.get_or_queue_image(&url))
@@ -3425,12 +3456,6 @@ impl Render for Shell {
             // 方向 A（已拍板）：彻底移除 432px 大左栏，主导航锚定在顶部剧场导轨最左端，下方享 100% 窗口全宽舞台
             let mode_switcher = self.render_compact_mode_switcher(cx);
             let playing_remote_key = self.player.read(cx).playing_remote_key().map(str::to_owned);
-            let shell_weak = cx.entity().downgrade();
-            let open_cmdk = move |window: &mut Window, cx: &mut gpui_kit::App| {
-                let _ = shell_weak.update(cx, |this, cx| {
-                    this.open_cmdk_palette(None, window, cx);
-                });
-            };
             let video_entity = self.video.clone();
             let stage_view = self.places.update(cx, |places, cx| {
                 video_entity.update(cx, |video, cx| {
@@ -3438,9 +3463,9 @@ impl Render for Shell {
                         crate::video::VideoStageProps {
                             mode_switcher,
                             viewport_width: width,
+                            viewport_height: height,
                             playing_remote_key: playing_remote_key.as_deref(),
                         },
-                        open_cmdk,
                         places,
                         window,
                         cx,
@@ -3597,7 +3622,12 @@ impl Render for Shell {
             .children(single_multi_bar)
             .children(stage_menu)
             .children(popover)
-            .child(self.render_notices(tasks, column, standby_empty, cx))
+            .child(self.render_notices(
+                tasks,
+                column,
+                standby_empty || self.section == WorkspaceSection::Video,
+                cx,
+            ))
             .children(undo_toast)
             .children(video_instances_modal)
             .children(cmdk_overlay)

@@ -67,6 +67,14 @@ pub struct WindowNavigateAction {
     pub video_search: Option<String>,
     /// 影视作品详情页是否开启批量多选下载模式
     pub video_batch_mode: Option<bool>,
+    /// 影视页是否显示已标记成人片源
+    pub video_show_adult: Option<bool>,
+    /// 影视页是否展开片源切换下拉面板
+    pub video_source_dropdown: Option<bool>,
+    /// 影视页是否展开平铺大站全部分类矩阵浮层
+    pub video_flat_categories: Option<bool>,
+    /// 影视海报墙纵向滚动位移（逻辑像素，用于端到端滚屏验收）
+    pub video_scroll_y: Option<f32>,
     /// 运行时临时切换界面语言（`"zh-Hans"` / `"zh-Hant"` / `"en"`）
     pub locale: Option<String>,
     /// 切换到 `"places"` 时定位到的插件编号与可选账户编号

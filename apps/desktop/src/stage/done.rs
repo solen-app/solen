@@ -399,7 +399,7 @@ fn append_media_details(
         }
     }
     for item in &media.unpreserved {
-        let text = match item {
+        let (is_plain, text) = match item {
             UnpreservedItem::UnusedStream {
                 stream_kind,
                 codec,
@@ -411,37 +411,75 @@ fn append_media_details(
                     .as_deref()
                     .map(|l| format!(" ({l})"))
                     .unwrap_or_default();
-                tr_format!(
-                    "未保留额外{kind_label}轨：{codec_label}{lang}",
-                    "未保留額外{kind_label}軌：{codec_label}{lang}",
-                    "Unpreserved extra {kind_label} track: {codec_label}{lang}"
+                (
+                    false,
+                    tr_format!(
+                        "未保留额外{kind_label}轨：{codec_label}{lang}",
+                        "未保留額外{kind_label}軌：{codec_label}{lang}",
+                        "Unpreserved extra {kind_label} track: {codec_label}{lang}"
+                    ),
                 )
             }
             UnpreservedItem::SkippedSubtitle { language, reason } => {
                 let lang = language.as_deref().unwrap_or(unknown);
                 let localized_reason =
                     solen_app::translate_stream_probe_reason(reason, crate::i18n::current());
-                tr_format!(
-                    "未保留字幕（{lang}）：{localized_reason}",
-                    "未保留字幕（{lang}）：{localized_reason}",
-                    "Skipped subtitle ({lang}): {localized_reason}"
+                (
+                    false,
+                    tr_format!(
+                        "未保留字幕（{lang}）：{localized_reason}",
+                        "未保留字幕（{lang}）：{localized_reason}",
+                        "Skipped subtitle ({lang}): {localized_reason}"
+                    ),
                 )
             }
-            UnpreservedItem::DiscardedCues { count } => tr_format!(
-                "字幕对齐时丢弃 {count} 条无效条目",
-                "字幕對齊時丟棄 {count} 條無效條目",
-                "Discarded {count} invalid subtitle cues"
+            UnpreservedItem::DiscardedCues { count } => (
+                false,
+                tr_format!(
+                    "字幕对齐时丢弃 {count} 条无效条目",
+                    "字幕對齊時丟棄 {count} 條無效條目",
+                    "Discarded {count} invalid subtitle cues"
+                ),
             ),
             UnpreservedItem::LiveGap {
                 missing_segments,
                 unrecorded_subtitle_tails,
-            } => tr_format!(
-                "直播未完整保留：缺片 {missing_segments} 个，字幕尾部缺失 {unrecorded_subtitle_tails} 处",
-                "直播未完整保留：缺片 {missing_segments} 個，字幕尾部缺失 {unrecorded_subtitle_tails} 處",
-                "Incomplete live capture: {missing_segments} missing segments, {unrecorded_subtitle_tails} subtitle gaps"
+            } => (
+                false,
+                tr_format!(
+                    "直播未完整保留：缺片 {missing_segments} 个，字幕尾部缺失 {unrecorded_subtitle_tails} 处",
+                    "直播未完整保留：缺片 {missing_segments} 個，字幕尾部缺失 {unrecorded_subtitle_tails} 處",
+                    "Incomplete live capture: {missing_segments} missing segments, {unrecorded_subtitle_tails} subtitle gaps"
+                ),
+            ),
+            UnpreservedItem::SkippedSegments {
+                count,
+                unmergeable: true,
+            } => (
+                true,
+                tr_format!(
+                    "已自动跳过 {count} 个不兼容插播片段（如贴片广告）",
+                    "已自動跳過 {count} 個不相容插播片段（如貼片廣告）",
+                    "Automatically skipped {count} incompatible inserted segments (e.g. ads)"
+                ),
+            ),
+            UnpreservedItem::SkippedSegments {
+                count,
+                unmergeable: false,
+            } => (
+                false,
+                tr_format!(
+                    "来源声明跳过了 {count} 个空白分片",
+                    "來源宣告跳過了 {count} 個空白分片",
+                    "Skipped {count} gap segments declared by source"
+                ),
             ),
         };
-        notes.push(Note::warn(text));
+        if is_plain {
+            notes.push(Note::plain(text));
+        } else {
+            notes.push(Note::warn(text));
+        }
     }
     for tail in &media.live_tails {
         let track_num = tail.track + 1;

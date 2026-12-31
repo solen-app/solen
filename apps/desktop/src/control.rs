@@ -98,6 +98,7 @@ pub struct Control {
     running: Option<Running>,
     aria2: Option<RunningAria2>,
     mcp: Option<RunningMcp>,
+    last_mcp_error: Option<String>,
     /// 由启动参数开的：改设置里的开关与端口要下次打开才生效
     by_argument: bool,
     /// 连着的程序数
@@ -186,6 +187,7 @@ impl Control {
                 running: None,
                 aria2: None,
                 mcp: None,
+                last_mcp_error: None,
                 by_argument: port.is_some(),
                 connected: 0,
                 _connected: Task::ready(()),
@@ -561,6 +563,7 @@ impl Control {
         let server =
             McpServer::start(self.service(cx), options).map_err(|error| error.to_string())?;
         self.mcp = Some(RunningMcp { server, token });
+        self.last_mcp_error = None;
         cx.notify();
         Ok(())
     }
@@ -571,6 +574,11 @@ impl Control {
         Some((server.port(), token))
     }
 
+    /// 最近一次自动同步或启动 MCP Server 失败的原因（供设置界面直接呈现）。
+    pub fn last_mcp_error(&self) -> Option<&str> {
+        self.last_mcp_error.as_deref()
+    }
+
     /// 开启或关闭本机分权 MCP Server（默认关闭，开启后仅绑定 127.0.0.1 并要求独立 Bearer 令牌）。
     pub fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let service = self.service(cx);
@@ -578,6 +586,7 @@ impl Control {
             .settings()
             .map_err(|error| crate::i18n::error(&error))?;
         let (started_now, stopped_previous) = if !enabled {
+            self.last_mcp_error = None;
             let prev = self
                 .mcp
                 .take()
@@ -668,6 +677,32 @@ impl Control {
             .map_err(|error| crate::i18n::error(&error))
     }
 
+    pub fn set_mcp_allow_lan(&mut self, allow: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        self.service(cx)
+            .set_mcp_allow_lan(allow)
+            .map_err(|error| crate::i18n::error(&error))
+    }
+
+    pub fn toggle_mcp_storage_grant(
+        &mut self,
+        grant: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let service = self.service(cx);
+        let mut grants = service
+            .settings()
+            .map_err(|error| crate::i18n::error(&error))?
+            .mcp_storage_grants;
+        if let Some(pos) = grants.iter().position(|g| g == &grant) {
+            grants.remove(pos);
+        } else {
+            grants.push(grant);
+        }
+        service
+            .set_mcp_storage_grants(grants)
+            .map_err(|error| crate::i18n::error(&error))
+    }
+
     fn sync_mcp_from_settings(&mut self, cx: &mut Context<Self>) {
         let Ok(settings) = self.service(cx).settings() else {
             return;
@@ -678,11 +713,27 @@ impl Control {
                 self.mcp = None;
                 cx.notify();
             }
-            (true, None) => {
-                if let Ok(token) = self.mcp_token(cx) {
-                    let _ = self.start_mcp(desired_port, token, cx);
+            (true, None) => match self
+                .mcp_token(cx)
+                .and_then(|token| self.start_mcp(desired_port, token, cx))
+            {
+                Ok(()) => {}
+                Err(reason) => {
+                    let _ = self.service(cx).set_mcp_enabled(false);
+                    self.last_mcp_error = Some(reason.clone());
+                    self.tasks.update(cx, |tasks, cx| {
+                        tasks.tell(
+                            tr_format!(
+                                "本机 MCP Server 未能开启：{reason}",
+                                "本機 MCP Server 未能開啟：{reason}",
+                                "Could not start local MCP server. {reason}"
+                            ),
+                            cx,
+                        );
+                    });
+                    cx.notify();
                 }
-            }
+            },
             (true, Some(current_port)) if current_port != desired_port => {
                 if let Ok(token) = self.mcp_token(cx) {
                     let before = self

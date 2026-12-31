@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
           - os: windows-2025
             win_arch: x64
           - os: windows-11-arm

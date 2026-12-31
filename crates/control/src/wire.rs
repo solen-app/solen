@@ -678,6 +678,8 @@ pub fn settings(settings: &Settings) -> Value {
         "mcpAllowQuery": settings.mcp_allow_query,
         "mcpAllowSearch": settings.mcp_allow_search,
         "mcpAllowCreate": settings.mcp_allow_create,
+        "mcpAllowLan": settings.mcp_allow_lan,
+        "mcpStorageGrants": settings.mcp_storage_grants,
         "streamPlayer": settings.stream_player.code(),
         "requiredAudioLanguages": settings.required_audio_languages,
         "requiredSubtitleLanguages": settings.required_subtitle_languages,

@@ -308,11 +308,10 @@ impl Shell {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);
-        } else if self.section == WorkspaceSection::Video
-            && self
+        } else if self.section == WorkspaceSection::Video {
+            let _ = self
                 .video
-                .update(cx, |video, cx| video.handle_escape(window, cx))
-        {
+                .update(cx, |video, cx| video.handle_escape(window, cx));
             return;
         } else if self.section == WorkspaceSection::Places {
             self.places.update(cx, |places, cx| {

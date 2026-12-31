@@ -107,11 +107,6 @@ impl Shell {
                 "Could not read network settings. {reason}"
             ),
         };
-        let pikpak = match &tasks.pikpak().user {
-            Some(Ok(_)) => tr!("PikPak 已登录", "PikPak 已登入", "PikPak signed in").to_owned(),
-            Some(Err(reason)) => reason.clone(),
-            None => tr!("PikPak 未登录", "PikPak 未登入", "PikPak signed out").to_owned(),
-        };
 
         let (disc_mode, disc_readout) = if is_live {
             (
@@ -538,14 +533,6 @@ impl Shell {
                     "· Not connected"
                 ))
             });
-        let pikpak_item = div()
-            .id("standby-pikpak-status")
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme::ink()))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_settings_at(Section::Cloud, window, cx);
-            }))
-            .child(pikpak);
         let foot = div()
             .absolute()
             .left(px(area_left))
@@ -562,8 +549,7 @@ impl Shell {
             .text_color(theme::ink_3())
             .child(folder_item)
             .child(network_item)
-            .child(browser_item)
-            .child(pikpak_item);
+            .child(browser_item);
         div()
             .absolute()
             .top_0()

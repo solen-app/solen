@@ -71,7 +71,7 @@
     }
   }
 
-  // 纯 ASCII 安全 JSON 序列化（转义全部非 ASCII 字符与非法浮点，符合 Solen 协议第 3 节）。
+  // 纯 ASCII 安全 JSON 序列化（转义全部非 ASCII 字符、替换值与键名中的孤立 UTF-16 代理项为 U+FFFD 并过滤非法浮点，防止宿主 serde_json 拒收）。
   function encodeProtocolJson(obj) {
     const raw = JSON.stringify(obj, (_key, value) => {
       if (typeof value === "number" && !Number.isFinite(value)) {
@@ -79,16 +79,77 @@
       }
       return value;
     });
-    let out = "";
-    for (let i = 0; i < raw.length; i++) {
+    const parts = [];
+    let chunk = "";
+    const len = raw.length;
+    for (let i = 0; i < len; i++) {
       const code = raw.charCodeAt(i);
-      if (code < 0x80) {
-        out += raw[i];
+      if (code === 0x5c && i + 1 < len) {
+        const next = raw.charCodeAt(i + 1);
+        if (next === 0x75 && i + 5 < len) {
+          const hexHi = raw.slice(i + 2, i + 6);
+          const hi = parseInt(hexHi, 16);
+          if (hi >= 0xd800 && hi <= 0xdbff) {
+            if (
+              i + 11 < len &&
+              raw.charCodeAt(i + 6) === 0x5c &&
+              raw.charCodeAt(i + 7) === 0x75
+            ) {
+              const lo = parseInt(raw.slice(i + 8, i + 12), 16);
+              if (lo >= 0xdc00 && lo <= 0xdfff) {
+                chunk += raw.slice(i, i + 12);
+                i += 11;
+              } else {
+                chunk += "\\ufffd";
+                i += 5;
+              }
+            } else {
+              chunk += "\\ufffd";
+              i += 5;
+            }
+          } else if (hi >= 0xdc00 && hi <= 0xdfff) {
+            chunk += "\\ufffd";
+            i += 5;
+          } else {
+            chunk += raw.slice(i, i + 6);
+            i += 5;
+          }
+        } else {
+          chunk += raw.slice(i, i + 2);
+          i += 1;
+        }
+      } else if (code < 0x80) {
+        chunk += raw[i];
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 < len) {
+          const low = raw.charCodeAt(i + 1);
+          if (low >= 0xdc00 && low <= 0xdfff) {
+            chunk +=
+              "\\u" +
+              code.toString(16).padStart(4, "0") +
+              "\\u" +
+              low.toString(16).padStart(4, "0");
+            i += 1;
+          } else {
+            chunk += "\\ufffd";
+          }
+        } else {
+          chunk += "\\ufffd";
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        chunk += "\\ufffd";
       } else {
-        out += "\\u" + code.toString(16).padStart(4, "0");
+        chunk += "\\u" + code.toString(16).padStart(4, "0");
+      }
+      if (chunk.length >= 8192) {
+        parts.push(chunk);
+        chunk = "";
       }
     }
-    return out;
+    if (chunk.length > 0) {
+      parts.push(chunk);
+    }
+    return parts.length === 1 ? parts[0] : parts.join("");
   }
 
   function sendFrame(obj) {
@@ -96,51 +157,67 @@
     _out.flush();
   }
 
-  // Base64 编码（无外部依赖，供 Uint8Array -> host.* 二进制传输）。
+  // Base64 编码（分块拼接避免大二进制载荷下字符串 O(N^2) 拷贝）。
   const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   function bytesToBase64(bytes) {
-    let out = "";
+    const parts = [];
+    let chunk = "";
     const len = bytes.length;
     for (let i = 0; i < len; i += 3) {
       const a = bytes[i];
       const b = i + 1 < len ? bytes[i + 1] : 0;
       const c = i + 2 < len ? bytes[i + 2] : 0;
       const triple = (a << 16) | (b << 8) | c;
-      out += B64_CHARS[(triple >> 18) & 63];
-      out += B64_CHARS[(triple >> 12) & 63];
-      out += i + 1 < len ? B64_CHARS[(triple >> 6) & 63] : "=";
-      out += i + 2 < len ? B64_CHARS[triple & 63] : "=";
+      chunk += B64_CHARS[(triple >> 18) & 63];
+      chunk += B64_CHARS[(triple >> 12) & 63];
+      chunk += i + 1 < len ? B64_CHARS[(triple >> 6) & 63] : "=";
+      chunk += i + 2 < len ? B64_CHARS[triple & 63] : "=";
+      if (chunk.length >= 8192) {
+        parts.push(chunk);
+        chunk = "";
+      }
     }
-    return out;
+    if (chunk.length > 0) {
+      parts.push(chunk);
+    }
+    return parts.length === 1 ? parts[0] : parts.join("");
   }
 
-  // UTF-8 流式解码器（正确处理跨块多字节 UTF-8 字符）。
+  // UTF-8 线性分块解码器（避免数兆字节单行逐字符 += 退化为平方级耗时）。
   function decodeUtf8(bytes) {
-    let out = "";
+    const parts = [];
+    const codes = [];
     let i = 0;
     const len = bytes.length;
     while (i < len) {
       const b0 = bytes[i++];
       if (b0 < 0x80) {
-        out += String.fromCharCode(b0);
+        codes.push(b0);
       } else if ((b0 & 0xe0) === 0xc0 && i < len) {
         const b1 = bytes[i++];
-        out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+        codes.push(((b0 & 0x1f) << 6) | (b1 & 0x3f));
       } else if ((b0 & 0xf0) === 0xe0 && i + 1 < len) {
         const b1 = bytes[i++];
         const b2 = bytes[i++];
-        out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+        codes.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
       } else if ((b0 & 0xf8) === 0xf0 && i + 2 < len) {
         const b1 = bytes[i++];
         const b2 = bytes[i++];
         const b3 = bytes[i++];
         const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
-        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+        codes.push(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
       } else {
-        out += "\ufffd";
+        codes.push(0xfffd);
+      }
+      if (codes.length >= 2048) {
+        parts.push(String.fromCharCode.apply(null, codes));
+        codes.length = 0;
       }
     }
-    return out;
+    if (codes.length > 0) {
+      parts.push(String.fromCharCode.apply(null, codes));
+    }
+    return parts.length === 1 ? parts[0] : parts.join("");
   }
 
   function normalizeBinaryInput(data) {
@@ -417,9 +494,10 @@
     }
   }
 
-  // 指数扩容接收缓冲，避免大响应下每 16 KiB 整块拷贝导致 O(N^2) 内存放大
+  // 指数扩容接收缓冲 + 增量扫描游标，确保数兆字节单行帧扫描复杂度严格 O(N)
   let pendingBuf = new Uint8Array(16384);
   let pendingLen = 0;
+  let scanOffset = 0;
   const readChunkBuf = new ArrayBuffer(16384);
   const readChunkView = new Uint8Array(readChunkBuf);
 
@@ -711,6 +789,7 @@
           }
           const lastLine = decodeUtf8(pendingBuf.subarray(0, end));
           pendingLen = 0;
+          scanOffset = 0;
           processRawLine(lastLine);
         }
         // 清理未决 host 调用
@@ -738,9 +817,10 @@
       }
       appendPending(readChunkView, n);
       let start = 0;
-      for (let i = 0; i < pendingLen; i++) {
+      for (let i = scanOffset; i < pendingLen; i++) {
         if (readerClosed) {
           pendingLen = 0;
+          scanOffset = 0;
           return;
         }
         if (pendingBuf[i] === 0x0a) {
@@ -753,6 +833,7 @@
           processRawLine(line);
           if (readerClosed) {
             pendingLen = 0;
+            scanOffset = 0;
             return;
           }
         }
@@ -763,6 +844,9 @@
           pendingBuf.copyWithin(0, start, pendingLen);
         }
         pendingLen = remain;
+        scanOffset = remain;
+      } else {
+        scanOffset = pendingLen;
       }
     });
   }
