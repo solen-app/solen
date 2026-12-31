@@ -317,6 +317,7 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
                             "Bearer CANARY_INCOGNITO_BEARER_19".to_owned(),
                         ),
                     ],
+                    cookies: Vec::new(),
                     folder: downloads.clone(),
                     source_page: Some(
                         Url::parse(

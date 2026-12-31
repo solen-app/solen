@@ -311,6 +311,7 @@ for line in sys.stdin:
                 browser: BrowserKind::Chrome,
                 url: Url::parse("https://video.example.test/vip/watch?v=priv").unwrap(),
                 headers: Vec::new(),
+                cookies: Vec::new(),
                 folder: downloads.clone(),
                 source_page: None,
                 filename: None,

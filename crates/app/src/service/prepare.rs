@@ -1559,6 +1559,7 @@ pub(super) struct AddMeta {
     pub start_paused: bool,
     pub redownload_preset: Option<super::replace::RedownloadPreset>,
     pub postprocess: Option<crate::TaskPostprocessBinding>,
+    pub scoped_cookies: Vec<solen_plugin::Cookie>,
 }
 
 fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
@@ -1777,6 +1778,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: None,
                 postprocess: options.postprocess,
+                scoped_cookies: Vec::new(),
             },
         )
         .await
@@ -1818,6 +1820,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: None,
                 postprocess,
+                scoped_cookies: Vec::new(),
             },
         )
         .await
@@ -1851,6 +1854,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: None,
                 postprocess: None,
+                scoped_cookies: Vec::new(),
             },
             entry,
         )
@@ -1893,6 +1897,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: None,
                 postprocess: None,
+                scoped_cookies: submission.cookies,
             },
         )
         .await
@@ -2109,6 +2114,7 @@ impl Shared {
             speed_limit,
             start_paused,
             postprocess,
+            scoped_cookies,
         } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
@@ -2271,6 +2277,9 @@ impl Shared {
         }
         if let Some(secret) = ephemeral_secret {
             lock(&self.ephemeral_headers).insert(id, secret);
+        }
+        if !scoped_cookies.is_empty() {
+            lock(&self.scoped_cookies).insert(id, scoped_cookies);
         }
         if let Some(name) = suggested_filename {
             lock(&self.ephemeral_filenames).insert(id, name);
@@ -3484,6 +3493,18 @@ impl Shared {
                                 )));
                             }
                             Suggest::Plugin(offer) => {
+                                if task.spec.source_browser.is_some()
+                                    && let Some(direct_next) = self
+                                        .try_direct_browser_auth_fallback(
+                                            flow,
+                                            &task,
+                                            folder.clone(),
+                                            &settings,
+                                        )
+                                        .await?
+                                {
+                                    return Ok(direct_next);
+                                }
                                 if self.plugins.state(&offer.id).is_some_and(|s| s.busy()) {
                                     self.wait_plugin(flow, &offer.id).await;
                                     if self.plugins.runner(&offer.id).is_some() {
@@ -3528,6 +3549,7 @@ impl Shared {
         let mut source = Source::new(task.spec.url.clone());
         source.preference = crate::preference::probe_preference(&settings);
         source.http.headers = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
+        self.apply_task_cookies(task.id, &mut source);
         source.http.proxy = settings.proxy.clone();
         let identified = {
             let Some(Ok(_permit)) = flow
@@ -3646,6 +3668,7 @@ impl Shared {
             Some(o) => self.effective_headers(task.id, &source.url, &o.headers),
             None => self.effective_headers(task.id, &source.url, &task.spec.headers),
         };
+        self.apply_task_cookies(task.id, &mut source);
         source.http.proxy = settings.proxy.clone();
         let fetched = match self.engine.fetch(&source, TORRENT_LIMIT).await {
             Ok(fetched) => fetched,
@@ -3843,6 +3866,55 @@ impl Shared {
         })
     }
 
+    /// 当浏览器交接且自带鉴权凭据（Cookie / Authorization）的直接下载被 v3 插件匿名认领失败或建议装插件时，
+    /// 尝试使用浏览器自带凭据直接识别并下载文件/流；识别不到具体文件或流时返回 `Ok(None)` 交回原插件流程。
+    async fn try_direct_browser_auth_fallback(
+        self: &Arc<Self>,
+        flow: &Flow,
+        task: &Task,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Option<Next>, Stop> {
+        if task.spec.source_browser.is_none() || self.saved_videos(flow.id).is_some() {
+            return Ok(None);
+        }
+        let headers = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
+        let has_auth = headers.iter().any(|(name, value)| {
+            (name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization"))
+                && !value.trim().is_empty()
+        });
+        if !has_auth {
+            return Ok(None);
+        }
+        let mut source = Source::new(task.spec.url.clone());
+        source.preference = crate::preference::probe_preference(settings);
+        source.http.headers = headers;
+        self.apply_task_cookies(task.id, &mut source);
+        source.http.proxy = settings.proxy.clone();
+        let identified = {
+            let Some(Ok(_permit)) = flow
+                .cancel
+                .run_until_cancelled(self.prepare_permits.acquire())
+                .await
+            else {
+                return Err(Stop::Cancelled);
+            };
+            self.engine.identify(&source).await
+        };
+        match identified {
+            Ok(Resource::File(info)) => self
+                .file_or_torrent(flow, task, info, None, folder, settings)
+                .await
+                .map(Some),
+            Ok(Resource::Playlist(probe)) => {
+                Ok(Some(self.hls_next(task, probe, None, folder, settings)))
+            }
+            Ok(Resource::Page { .. }) => Ok(None),
+            Err(_) if flow.cancel.is_cancelled() => Err(Stop::Cancelled),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// 交给插件 `plugin` 解析网页（各分支见模块说明）：插件在装或更新的等它完成，已损坏的停下等用户同意重装；给出
     /// 重定向的按 3.2 第 3 步处理；解析出格式后选画质（只有一档、又不要先确认时直接定下），是直播的见
     /// [`Shared::live_stream`]；要登录的开登录用的网页，登录好了带着新的 Cookie 再解析（见 [`Shared::login`]）；
@@ -3993,6 +4065,7 @@ impl Shared {
             // 绝不将容器链接误塞入下载队列或跌入内置网页变成「网页中未找到视频」假任务；
             // AccountRequired / Broken 等错误统一汇入下方原分支，保留多账号轮转与登录/损坏引导。
             let mut v3_outcome_override: Option<Result<PluginResolved, PluginError>> = None;
+            let mut used_v3_resolve_url = false;
             if runner.plugin().manifest.protocol >= solen_plugin::PROTOCOL_V3
                 && runner
                     .plugin()
@@ -4000,6 +4073,7 @@ impl Shared {
                     .ops
                     .contains(&solen_plugin::Op::ClaimsResolveUrl)
             {
+                used_v3_resolve_url = true;
                 let route_proxy = task.proxy.effective(settings.proxy.clone());
                 let proxy_url = super::resolve::proxy_url_for(&route_proxy, &task.spec.url)
                     .map_err(|error| Stop::Failed(Failure::of_plugin(&error)))?;
@@ -4125,7 +4199,8 @@ impl Shared {
                 }) => {
                     // 严格以宿主本轮实际传入的 attempt_account 为准，禁止不可信插件返回的 account_id 破坏轮转收敛性
                     let used = attempt_account;
-                    if used.is_none() {
+                    let used_was_anonymous = used.is_none();
+                    if used_was_anonymous {
                         tried_anonymous = true;
                     }
                     if let Some(ref acc) = used {
@@ -4208,6 +4283,14 @@ impl Shared {
                             crate::AccountWaitPrompt::SignInRequired
                         }
                     });
+                    if used_v3_resolve_url
+                        && used_was_anonymous
+                        && let Some(direct_next) = self
+                            .try_direct_browser_auth_fallback(flow, &task, folder.clone(), settings)
+                            .await?
+                    {
+                        return Ok(direct_next);
+                    }
                     let wait = AccountWait {
                         plugin: plugin.clone(),
                         reason,
@@ -4219,10 +4302,26 @@ impl Shared {
                     return Ok(Next::ask(Asked::account_required(offer, wait)));
                 }
                 Err(error @ PluginError::Login(_)) => {
+                    if used_v3_resolve_url
+                        && attempt_account.is_none()
+                        && let Some(direct_next) = self
+                            .try_direct_browser_auth_fallback(flow, &task, folder.clone(), settings)
+                            .await?
+                    {
+                        return Ok(direct_next);
+                    }
                     let failure = Failure::of_plugin(&error);
                     (task, effective) = self.login(flow, &task, settings, failure, &plugin).await?;
                 }
                 Err(error) => {
+                    if used_v3_resolve_url
+                        && attempt_account.is_none()
+                        && let Some(direct_next) = self
+                            .try_direct_browser_auth_fallback(flow, &task, folder.clone(), settings)
+                            .await?
+                    {
+                        return Ok(direct_next);
+                    }
                     return Err(Stop::Failed(Failure::of_plugin(&error)));
                 }
             }
@@ -5936,6 +6035,7 @@ impl Shared {
                 expected_checksum,
                 redownload_preset: None,
                 postprocess: None,
+                scoped_cookies: Vec::new(),
             },
             Entry::Settle(Box::new(draft)),
         )

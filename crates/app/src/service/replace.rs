@@ -583,6 +583,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: Some(preset),
                 postprocess: None,
+                scoped_cookies: Vec::new(),
             },
         )
         .await
@@ -785,6 +786,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: Some(preset),
                 postprocess: None,
+                scoped_cookies: Vec::new(),
             },
         )
         .await
@@ -1482,7 +1484,8 @@ impl Shared {
                 let disguised_html = expect_non_html
                     && (info.content_type.as_deref().is_some_and(file::is_html_mime)
                         || (file::is_ambiguous_mime(info.content_type.as_deref())
-                            && file::sniff_ambiguous_html(&source, &info, &flow.cancel).await?));
+                            && file::sniff_ambiguous_html(&source, None, &info, &flow.cancel)
+                                .await?));
                 if disguised_html {
                     reasons.push(MismatchItem::HtmlPage {
                         for_playlist: false,
@@ -1562,6 +1565,7 @@ impl Shared {
                     work_dir: &work_dir,
                     local: &local,
                     source: &source,
+                    scoped_cookies: None,
                     info,
                     ctx: verify_ctx,
                     chunk_size,
@@ -1891,7 +1895,7 @@ impl Shared {
             Ok(Resource::File(info)) => {
                 info.content_type.as_deref().is_some_and(file::is_html_mime)
                     || (file::is_ambiguous_mime(info.content_type.as_deref())
-                        && file::sniff_ambiguous_html(&check_src, &info, cancel)
+                        && file::sniff_ambiguous_html(&check_src, None, &info, cancel)
                             .await
                             .unwrap_or(false))
             }
@@ -2073,8 +2077,13 @@ impl Shared {
                             Resource::File(info) => {
                                 if info.content_type.as_deref().is_some_and(file::is_html_mime)
                                     || (file::is_ambiguous_mime(info.content_type.as_deref())
-                                        && file::sniff_ambiguous_html(&src, &info, &flow.cancel)
-                                            .await?)
+                                        && file::sniff_ambiguous_html(
+                                            &src,
+                                            None,
+                                            &info,
+                                            &flow.cancel,
+                                        )
+                                        .await?)
                                 {
                                     reasons.push(MismatchItem::HtmlPage {
                                         for_playlist: false,
@@ -2098,6 +2107,7 @@ impl Shared {
                                     work_dir: &part_dir,
                                     local: &local,
                                     source: &src,
+                                    scoped_cookies: None,
                                     info: &info,
                                     ctx: file::VerifyContext {
                                         expected_etag: None,
@@ -2748,7 +2758,7 @@ impl Shared {
                 if expect_non_html
                     && (info.content_type.as_deref().is_some_and(file::is_html_mime)
                         || (file::is_ambiguous_mime(info.content_type.as_deref())
-                            && file::sniff_ambiguous_html(&src, &info, cancel)
+                            && file::sniff_ambiguous_html(&src, None, &info, cancel)
                                 .await
                                 .unwrap_or(true)))
                 {
@@ -2814,7 +2824,7 @@ pub(super) async fn reclassify_expired_file_change(
             }
             if expect_non_html
                 && file::is_ambiguous_mime(info.content_type.as_deref())
-                && file::sniff_ambiguous_html(&source, &info, cancel)
+                && file::sniff_ambiguous_html(&source, None, &info, cancel)
                     .await
                     .unwrap_or(false)
             {

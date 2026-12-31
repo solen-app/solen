@@ -1677,6 +1677,7 @@ if __name__ == "__main__":
                 browser: solen_app::BrowserKind::Chrome,
                 url: page.clone(),
                 headers: Vec::new(),
+                cookies: Vec::new(),
                 folder: out_dir.clone(),
                 source_page: None,
                 filename: None,
