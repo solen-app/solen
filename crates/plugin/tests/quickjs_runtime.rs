@@ -92,7 +92,7 @@ async fn quickjs_sandbox_host_http_crypto_kv_cancel_and_conformance() {
     });
     let base_url = format!("http://127.0.0.1:{}", addr.port());
 
-    let root = temp_dir("core");
+    let root = temp_dir("中文路径-한글-core");
     let plugin_dir = root.join("plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
 
@@ -1090,7 +1090,7 @@ async fn quickjs_hardened_sandbox_stateless_concurrency_large_payload_and_surrog
         .await;
     });
 
-    let root = temp_dir("qjs-hardened");
+    let root = temp_dir("中文沙盒-한글-qjs-hardened");
     std::fs::write(root.join("outside.mjs"), "export const secret = 42;\n").unwrap();
     let plugin_dir = root.join("plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();

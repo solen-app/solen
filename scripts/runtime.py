@@ -270,13 +270,64 @@ def present(triple: str) -> bool:
     )
 
 
+SOLEN_QJS_UTF8_MANIFEST = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <application>
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>
+"""
+
 SOLEN_QJS_SECURITY_HEADER = """
 /* === Solen Controlled QuickJS-NG Host Lockdown === */
 #if defined(_WIN32)
 #include <windows.h>
+#include <shellapi.h>
 #else
 #include <limits.h>
 #include <time.h>
+#endif
+
+#if defined(_WIN32)
+static void solen_qjs_init_utf8_argv(int *pargc, char ***pargv) {
+    int w_argc = 0;
+    LPWSTR *w_argv = CommandLineToArgvW(GetCommandLineW(), &w_argc);
+    if (!w_argv || w_argc <= 0) {
+        fprintf(stderr, "qjs: failed to read UTF-16 command line\\n");
+        exit(1);
+    }
+    char **u8_argv = (char **)calloc((size_t)w_argc + 1, sizeof(char *));
+    if (!u8_argv) {
+        LocalFree(w_argv);
+        fprintf(stderr, "qjs: out of memory allocating UTF-8 argv\\n");
+        exit(1);
+    }
+    for (int i = 0; i < w_argc; i++) {
+        int need = WideCharToMultiByte(CP_UTF8, 0, w_argv[i], -1, NULL, 0, NULL, NULL);
+        if (need <= 0) {
+            LocalFree(w_argv);
+            fprintf(stderr, "qjs: failed to convert argument %d to UTF-8\\n", i);
+            exit(1);
+        }
+        u8_argv[i] = (char *)malloc((size_t)need);
+        if (!u8_argv[i]) {
+            LocalFree(w_argv);
+            fprintf(stderr, "qjs: out of memory allocating UTF-8 argument %d\\n", i);
+            exit(1);
+        }
+        if (WideCharToMultiByte(CP_UTF8, 0, w_argv[i], -1, u8_argv[i], need, NULL, NULL) <= 0) {
+            LocalFree(w_argv);
+            fprintf(stderr, "qjs: failed to encode argument %d as UTF-8\\n", i);
+            exit(1);
+        }
+    }
+    u8_argv[w_argc] = NULL;
+    LocalFree(w_argv);
+    *pargc = w_argc;
+    *pargv = u8_argv;
+}
 #endif
 
 int solen_qjs_locked = 0;
@@ -388,9 +439,33 @@ def _replace_exact(path: Path, target: str, replacement: str) -> None:
 
 
 def apply_solen_quickjs_hardening(extracted: Path) -> None:
-    """对锁定版本 QuickJS-NG 源码实施引擎级沙盒加固：移除动态库加载、封死内置模块与目录越界并启用 CPU 中断。"""
+    """对锁定版本 QuickJS-NG 源码实施沙盒加固：封死动态库与内置模块、限制目录越界、启用中断并统一 Windows UTF-8。"""
     libc_path = extracted / "quickjs-libc.c"
     qjs_path = extracted / "qjs.c"
+    cmake_path = extracted / "CMakeLists.txt"
+
+    _replace_exact(
+        libc_path,
+        '    f = fopen(filename, "rb");',
+        "#if defined(_WIN32)\n"
+        "    {\n"
+        "        int wlen = filename ? MultiByteToWideChar(CP_UTF8, 0, filename, -1, NULL, 0) : 0;\n"
+        "        if (wlen <= 0)\n"
+        "            return NULL;\n"
+        "        wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));\n"
+        "        if (!wpath)\n"
+        "            return NULL;\n"
+        "        if (MultiByteToWideChar(CP_UTF8, 0, filename, -1, wpath, wlen) <= 0) {\n"
+        "            free(wpath);\n"
+        "            return NULL;\n"
+        "        }\n"
+        '        f = _wfopen(wpath, L"rb");\n'
+        "        free(wpath);\n"
+        "    }\n"
+        "#else\n"
+        '    f = fopen(filename, "rb");\n'
+        "#endif",
+    )
 
     _replace_exact(
         libc_path,
@@ -530,6 +605,17 @@ static char *solen_qjs_module_normalize(JSContext *ctx, const char *base_name,
 
     _replace_exact(
         qjs_path,
+        "    /* save for later */\n    qjs__argc = argc;\n    qjs__argv = argv;",
+        "#if defined(_WIN32)\n"
+        "    solen_qjs_init_utf8_argv(&argc, &argv);\n"
+        "#endif\n"
+        "    /* save for later */\n"
+        "    qjs__argc = argc;\n"
+        "    qjs__argv = argv;",
+    )
+
+    _replace_exact(
+        qjs_path,
         '            if (!strcmp(longopt, "stack-size")) {',
         '            if (!strcmp(longopt, "plugin-root")) {\n'
         "                if (!optarg) {\n"
@@ -577,6 +663,18 @@ static char *solen_qjs_module_normalize(JSContext *ctx, const char *base_name,
         "            solen_qjs_locked = 1;\n"
         "            solen_qjs_refresh_turn_deadline();\n"
         "        }",
+    )
+
+    (extracted / "solen-utf8.manifest").write_text(SOLEN_QJS_UTF8_MANIFEST, encoding="utf-8")
+    _replace_exact(
+        cmake_path,
+        "if (NOT WIN32)\n    set_target_properties(qjs_exe PROPERTIES ENABLE_EXPORTS TRUE)\nendif()",
+        "if (NOT WIN32)\n"
+        "    set_target_properties(qjs_exe PROPERTIES ENABLE_EXPORTS TRUE)\n"
+        "else()\n"
+        "    target_sources(qjs_exe PRIVATE solen-utf8.manifest)\n"
+        "    target_link_libraries(qjs_exe PRIVATE shell32)\n"
+        "endif()",
     )
 
 
