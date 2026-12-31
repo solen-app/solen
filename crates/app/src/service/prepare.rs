@@ -2278,8 +2278,17 @@ impl Shared {
         if let Some(secret) = ephemeral_secret {
             lock(&self.ephemeral_headers).insert(id, secret);
         }
-        if !scoped_cookies.is_empty() {
-            lock(&self.scoped_cookies).insert(id, scoped_cookies);
+        if !scoped_cookies.is_empty()
+            && let Some(site) = crate::browser::cookie_auth_site_label(&task.spec.url)
+        {
+            lock(&self.scoped_cookies).insert(
+                id,
+                super::ExtensionTaskCookies {
+                    site,
+                    authorized_https: task.spec.url.scheme() == "https",
+                    cookies: scoped_cookies,
+                },
+            );
         }
         if let Some(name) = suggested_filename {
             lock(&self.ephemeral_filenames).insert(id, name);
@@ -2545,6 +2554,7 @@ impl Shared {
                         }
                         let _ = self.persist_headers_respecting_ephemeral(&tx, id, headers)?;
                         self.commit(tx, applied)?;
+                        lock(&self.scoped_cookies).remove(&id);
                         drop(offers);
                         if lock(&self.offers).remove(&id).is_some() {
                             self.events.send(Event::Stage { id, stage: None });
@@ -3879,17 +3889,19 @@ impl Shared {
             return Ok(None);
         }
         let headers = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
-        let has_auth = headers.iter().any(|(name, value)| {
-            (name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization"))
-                && !value.trim().is_empty()
-        });
+        let has_auth = self.has_scoped_cookies(task.id)
+            || self.has_extension_cookies(task.id)
+            || headers.iter().any(|(name, value)| {
+                (name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization"))
+                    && !value.trim().is_empty()
+            });
         if !has_auth {
             return Ok(None);
         }
         let mut source = Source::new(task.spec.url.clone());
         source.preference = crate::preference::probe_preference(settings);
         source.http.headers = headers;
-        self.apply_task_cookies(task.id, &mut source);
+        let scoped_cookies = self.apply_task_cookies(task.id, &mut source);
         source.http.proxy = settings.proxy.clone();
         let identified = {
             let Some(Ok(_permit)) = flow
@@ -3902,10 +3914,26 @@ impl Shared {
             self.engine.identify(&source).await
         };
         match identified {
-            Ok(Resource::File(info)) => self
-                .file_or_torrent(flow, task, info, None, folder, settings)
-                .await
-                .map(Some),
+            Ok(Resource::File(info)) => {
+                if crate::file::is_ambiguous_mime(info.content_type.as_deref()) {
+                    match crate::file::sniff_ambiguous_html(
+                        &source,
+                        scoped_cookies.as_deref(),
+                        &info,
+                        &flow.cancel,
+                    )
+                    .await
+                    {
+                        Ok(true) => return Ok(None),
+                        Ok(false) => {}
+                        Err(_) if flow.cancel.is_cancelled() => return Err(Stop::Cancelled),
+                        Err(_) => return Ok(None),
+                    }
+                }
+                self.file_or_torrent(flow, task, info, None, folder, settings)
+                    .await
+                    .map(Some)
+            }
             Ok(Resource::Playlist(probe)) => {
                 Ok(Some(self.hls_next(task, probe, None, folder, settings)))
             }
@@ -4065,7 +4093,6 @@ impl Shared {
             // 绝不将容器链接误塞入下载队列或跌入内置网页变成「网页中未找到视频」假任务；
             // AccountRequired / Broken 等错误统一汇入下方原分支，保留多账号轮转与登录/损坏引导。
             let mut v3_outcome_override: Option<Result<PluginResolved, PluginError>> = None;
-            let mut used_v3_resolve_url = false;
             if runner.plugin().manifest.protocol >= solen_plugin::PROTOCOL_V3
                 && runner
                     .plugin()
@@ -4073,7 +4100,6 @@ impl Shared {
                     .ops
                     .contains(&solen_plugin::Op::ClaimsResolveUrl)
             {
-                used_v3_resolve_url = true;
                 let route_proxy = task.proxy.effective(settings.proxy.clone());
                 let proxy_url = super::resolve::proxy_url_for(&route_proxy, &task.spec.url)
                     .map_err(|error| Stop::Failed(Failure::of_plugin(&error)))?;
@@ -4152,6 +4178,7 @@ impl Shared {
                     }
                 }
             }
+            let used_v3_resolve_url = v3_outcome_override.is_some();
             let outcome = if let Some(v3_res) = v3_outcome_override {
                 v3_res
             } else {
@@ -4312,6 +4339,15 @@ impl Shared {
                     }
                     let failure = Failure::of_plugin(&error);
                     (task, effective) = self.login(flow, &task, settings, failure, &plugin).await?;
+                }
+                Err(
+                    error @ (PluginError::Drm(_)
+                    | PluginError::Geo(_)
+                    | PluginError::Blocked(_)
+                    | PluginError::RateLimited(_)
+                    | PluginError::Unavailable(_)),
+                ) => {
+                    return Err(Stop::Failed(Failure::of_plugin(&error)));
                 }
                 Err(error) => {
                     if used_v3_resolve_url
@@ -4673,6 +4709,7 @@ impl Shared {
         let mut source = Source::new(target.clone());
         source.preference = crate::preference::probe_preference(settings);
         source.http.headers = request_merged;
+        self.apply_task_cookies(id, &mut source);
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
             Ok(Resource::Playlist(probe)) => {
@@ -5116,10 +5153,11 @@ impl Shared {
                 >= usize::from(super::effective_limits(&settings).max_concurrent);
         // 选片后以该候选的完整请求头为准。空凭据也要替换原网页的登录信息。
         let mut sanitized = spec.clone();
+        let from_video_choices = lock(&self.video_choices).contains_key(&id);
         let private = if self.is_ephemeral(id) {
             let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
             sanitized.headers = safe;
-            let changed = lock(&self.video_choices).contains_key(&id)
+            let changed = from_video_choices
                 || (matches!(
                     spec.kind,
                     crate::Kind::Hls(_) | crate::Kind::FlvLive(_) | crate::Kind::File(_)
@@ -5130,10 +5168,13 @@ impl Shared {
                 sanitized.headers.retain(|(name, _)| {
                     !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
                 });
-                self.retain_extension_cookies_for_url(id, &sanitized.url);
             }
             None
         };
+        if from_video_choices {
+            lock(&self.scoped_cookies).remove(&id);
+        }
+        self.retain_extension_cookies_for_url(id, &sanitized.url);
         let pair = if spec.web().is_some_and(crate::WebSpec::page_tracks) {
             Some(
                 self.saved_videos(id)
@@ -5461,6 +5502,8 @@ impl Shared {
                     .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
                 {
                     self.remove_extension_cookies(id);
+                } else {
+                    lock(&self.scoped_cookies).remove(&id);
                 }
                 task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
                 return Ok(Entry::Headers);

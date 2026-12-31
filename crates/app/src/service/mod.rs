@@ -1462,7 +1462,7 @@ struct Shared {
     /// 通过已连接浏览器扩展按站点授权获取的普通窗口任务 Cookie（仅驻留内存，严禁写入 SQLite 或日志）
     extension_cookies: Mutex<HashMap<TaskId, ExtensionTaskCookies>>,
     /// 浏览器扩展交接单条下载时附带的结构化 Cookie 域信息（仅驻留内存，用于同站跨子域 302 重定向续带，严禁落盘）
-    scoped_cookies: Mutex<HashMap<TaskId, Vec<solen_plugin::Cookie>>>,
+    scoped_cookies: Mutex<HashMap<TaskId, ExtensionTaskCookies>>,
     /// 待通过 Native Messaging 投递给扩展的站点 Cookie 查询队列（仅驻留内存，最多 64 条）
     pending_cookie_queries: Mutex<BTreeMap<String, PendingCookieQuery>>,
     /// 站点 Cookie 查询请求序号
@@ -2372,6 +2372,7 @@ impl Handle {
         match &entry.target {
             CookieQueryTarget::Task(task_id) => {
                 let count = cookies.len().max(1);
+                lock(&self.shared.scoped_cookies).remove(task_id);
                 lock(&self.shared.extension_cookies).insert(
                     *task_id,
                     ExtensionTaskCookies {
@@ -2526,6 +2527,13 @@ impl Handle {
         let target = site.map(|s| s.trim().to_ascii_lowercase());
         {
             let mut map = lock(&self.shared.extension_cookies);
+            match &target {
+                Some(t) => map.retain(|_, entry| entry.site.to_ascii_lowercase() != *t),
+                None => map.clear(),
+            }
+        }
+        {
+            let mut map = lock(&self.shared.scoped_cookies);
             match &target {
                 Some(t) => map.retain(|_, entry| entry.site.to_ascii_lowercase() != *t),
                 None => map.clear(),
@@ -4140,6 +4148,7 @@ impl Handle {
                 .persist_headers_respecting_ephemeral(tx, id, headers)?;
             Ok(task)
         })?;
+        lock(&self.shared.scoped_cookies).remove(&id);
         if lock(&self.shared.unconfirmed_sources).remove(&id).is_some() {
             self.shared.events.send(Event::SourceUnconfirmed {
                 id,
@@ -4906,7 +4915,15 @@ impl Shared {
     ) -> Option<Arc<crate::browser::ScopedCookieStore>> {
         let mut combined: Vec<solen_plugin::Cookie> = lock(&self.scoped_cookies)
             .get(&id)
-            .cloned()
+            .map(|scoped| {
+                crate::browser::filter_extension_cookies_for_url(
+                    &scoped.site,
+                    scoped.authorized_https,
+                    target_url,
+                    &scoped.cookies,
+                )
+                .1
+            })
             .unwrap_or_default();
         if let Some(ext) = lock(&self.extension_cookies).get(&id) {
             let (_, ext_matched) = crate::browser::filter_extension_cookies_for_url(
@@ -4941,21 +4958,18 @@ impl Shared {
     ) -> Vec<solen_plugin::Cookie> {
         let mut cookies = web_task::cookies(url, effective_headers);
         if let Some(task_id) = id {
-            if let Some(scoped) = lock(&self.scoped_cookies).get(&task_id).cloned()
-                && !scoped.is_empty()
-                && let Some(site) = crate::browser::cookie_auth_site_label(url)
-            {
-                let (_, scoped_matched) = crate::browser::filter_extension_cookies_for_url(
-                    &site,
-                    url.scheme() == "https",
+            if let Some(scoped_matched) = lock(&self.scoped_cookies).get(&task_id).map(|scoped| {
+                crate::browser::filter_extension_cookies_for_url(
+                    &scoped.site,
+                    scoped.authorized_https,
                     url,
-                    &scoped,
-                );
-                if !scoped_matched.is_empty() {
-                    cookies
-                        .retain(|existing| !scoped_matched.iter().any(|c| c.name == existing.name));
-                    cookies.extend(scoped_matched);
-                }
+                    &scoped.cookies,
+                )
+                .1
+            }) && !scoped_matched.is_empty()
+            {
+                cookies.retain(|existing| !scoped_matched.iter().any(|c| c.name == existing.name));
+                cookies.extend(scoped_matched);
             }
             if let Some(ext_cookies) = lock(&self.extension_cookies).get(&task_id).map(|ext| {
                 crate::browser::filter_extension_cookies_for_url(
@@ -4979,6 +4993,11 @@ impl Shared {
         lock(&self.extension_cookies).contains_key(&id)
     }
 
+    /// 该任务是否在内存中持有浏览器交接附带的结构化域 Cookie。
+    pub(super) fn has_scoped_cookies(&self, id: TaskId) -> bool {
+        lock(&self.scoped_cookies).contains_key(&id)
+    }
+
     /// 移除指定任务的内存扩展 Cookie（若有）并通知浏览器状态变化。
     pub(super) fn remove_extension_cookies(&self, id: TaskId) {
         lock(&self.scoped_cookies).remove(&id);
@@ -4987,13 +5006,23 @@ impl Shared {
         }
     }
 
-    /// 任务主 URL 变更后校验内存扩展 Cookie 是否仍与新 URL 同站且未降级；不匹配时立即清除。
+    /// 任务主 URL 变更后校验内存扩展 Cookie 与域 Cookie 是否仍与新 URL 同站且未降级；不匹配时立即清除。
     pub(super) fn retain_extension_cookies_for_url(&self, id: TaskId, target_url: &Url) {
-        let mismatch = lock(&self.extension_cookies).get(&id).is_some_and(|ext| {
+        let ext_mismatch = lock(&self.extension_cookies).get(&id).is_some_and(|ext| {
             !crate::browser::extension_site_matches_url(&ext.site, ext.authorized_https, target_url)
         });
-        if mismatch {
-            self.remove_extension_cookies(id);
+        let scoped_mismatch = lock(&self.scoped_cookies).get(&id).is_some_and(|scoped| {
+            !crate::browser::extension_site_matches_url(
+                &scoped.site,
+                scoped.authorized_https,
+                target_url,
+            )
+        });
+        if ext_mismatch && lock(&self.extension_cookies).remove(&id).is_some() {
+            self.events.send(Event::BrowserChanged);
+        }
+        if scoped_mismatch {
+            lock(&self.scoped_cookies).remove(&id);
         }
     }
 
@@ -6808,6 +6837,7 @@ impl Shared {
                     Err(err) => Err(replace::reclassify_expired_file_change(
                         &engine,
                         source_for_recheck,
+                        scoped_cookies.as_deref(),
                         expect_non_html,
                         &cancel,
                         err,
@@ -8341,11 +8371,11 @@ impl Shared {
 
         // 若插件为目标流显式签发了 Cookie（且前文为守卫零落盘未写入 SQLite），本次运行在内存中保留该流 Cookie；
         // 否则按常规合并任务头与匹配目标流的扩展内存 Cookie。
-        let effective_headers = if probed
+        let probed_has_cookie = probed
             .headers
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-        {
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+        let effective_headers = if probed_has_cookie {
             probed.headers.clone()
         } else {
             self.effective_headers(id, &updated.spec.url, &updated.spec.headers)
@@ -8354,7 +8384,9 @@ impl Shared {
             Ok(req) => req,
             Err(error) => return fail_outcome(FailureKind::Other, error.to_string()),
         };
-        self.apply_task_cookies(id, &mut req.source);
+        if !probed_has_cookie {
+            self.apply_task_cookies(id, &mut req.source);
+        }
         let job = match self.engine.start(req) {
             Ok(job) => job,
             Err(error) => {

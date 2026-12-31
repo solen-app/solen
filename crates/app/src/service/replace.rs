@@ -815,10 +815,12 @@ impl Shared {
             store::get(tx, id)?.ok_or(Error::NotFound(id))
         })?;
         if let Some(secret) = ephemeral {
+            lock(&self.scoped_cookies).remove(&id);
             lock(&self.ephemeral_headers).insert(id, secret);
         } else if wrote_cookie {
             self.remove_extension_cookies(id);
         } else {
+            lock(&self.scoped_cookies).remove(&id);
             self.retain_extension_cookies_for_url(id, &updated.spec.url);
         }
         Ok(updated)
@@ -2789,6 +2791,7 @@ impl Shared {
 pub(super) async fn reclassify_expired_file_change(
     engine: &hs_m3u8_core::Engine,
     mut source: Source,
+    scoped_cookies: Option<&crate::browser::ScopedCookieStore>,
     expect_non_html: bool,
     cancel: &CancellationToken,
     original_error: CoreError,
@@ -2824,7 +2827,7 @@ pub(super) async fn reclassify_expired_file_change(
             }
             if expect_non_html
                 && file::is_ambiguous_mime(info.content_type.as_deref())
-                && file::sniff_ambiguous_html(&source, None, &info, cancel)
+                && file::sniff_ambiguous_html(&source, scoped_cookies, &info, cancel)
                     .await
                     .unwrap_or(false)
             {

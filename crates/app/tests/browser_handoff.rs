@@ -146,6 +146,29 @@ async fn serve_protected_file(method: Method, headers: HeaderMap, uri: Uri) -> R
             )
                 .into_response()
         }
+        "/private/html-login-as-bin" => {
+            let body = b"<!doctype html><html><body>Please sign in</body></html>".to_vec();
+            if method == Method::HEAD {
+                return (
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                        (header::CONTENT_LENGTH, body.len().to_string()),
+                        (header::ACCEPT_RANGES, "bytes".to_owned()),
+                    ],
+                    Vec::<u8>::new(),
+                )
+                    .into_response();
+            }
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                    (header::CONTENT_LENGTH, body.len().to_string()),
+                    (header::ACCEPT_RANGES, "bytes".to_owned()),
+                ],
+                body,
+            )
+                .into_response()
+        }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1126,6 +1149,353 @@ plugin.run()
     assert_eq!(browser_status, Status::Done);
     let out_file = service.task(browser_task.id).unwrap().spec.outputs()[0].to_path_buf();
     assert_eq!(std::fs::read(&out_file).unwrap(), PUBLIC_BODY);
+
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v3_drm_not_bypassed_and_ambiguous_html_fallback_rejected() {
+    use std::collections::BTreeMap;
+
+    let (_server_rt, base) = spawn_test_server();
+    let root = temp_dir("v3-drm-and-html");
+    let db_path = root.join("tasks.sqlite");
+    let download_dir = root.join("downloads");
+    let plugin_src = root.join("mock-v3-guard");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    std::fs::create_dir_all(&plugin_src).unwrap();
+
+    let manifest = serde_json::json!({
+        "protocol": 3,
+        "id": "mock-v3-guard",
+        "min_solen_version": "0.7.12",
+        "name": "Mock V3 Guard",
+        "version": "0.1.0",
+        "author": "test",
+        "entry": "main.py",
+        "ops": ["login", "logout", "claims.resolve_url"],
+        "runtimes": ["python"],
+        "ui": { "version": 1 },
+        "session": { "mode": "multiplex", "scope": "account" },
+        "provides": {
+            "claims": {
+                "version": 1,
+                "hosts": ["127.0.0.1"],
+                "patterns": ["^http://127\\.0\\.0\\.1:[0-9]+/private/(secret\\.bin|html-login-as-bin)$"]
+            }
+        }
+    });
+    std::fs::write(
+        plugin_src.join("plugin.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_src.join("main.py"),
+        r#"from collections.abc import Mapping
+from pathlib import Path
+from solen_plugin import Context, Plugin, fail
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+
+@plugin.on("login")
+def login(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+    return {"cancelled": True}
+
+
+@plugin.on("logout")
+def logout(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+    return {}
+
+
+@plugin.on_resolve_url
+def resolve_url(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    url = str(req.get("url", ""))
+    if url.endswith("/private/secret.bin"):
+        fail("drm", "此内容受 DRM 保护")
+    fail("account_required", "需要登录插件账号", reason="missing")
+
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+
+    let dist =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/runtime/dist");
+    let env_text = std::fs::read_to_string(dist.join("bundle.env"))
+        .expect("缺少 third_party/runtime/dist/bundle.env");
+    let get_env = |key: &str| {
+        env_text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("bundle.env 缺少 {key}"))
+            .to_owned()
+    };
+    let quickjs = get_env("QUICKJS_FILE");
+    let bundle = solen_plugin::Bundle {
+        python: solen_plugin::Bundled {
+            id: get_env("PYTHON_ID"),
+            bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+            executable: get_env("PYTHON_EXECUTABLE"),
+        },
+        quickjs: solen_plugin::Bundled {
+            id: get_env("QUICKJS_ID"),
+            bytes: std::fs::read(dist.join(&quickjs)).unwrap().into(),
+            executable: quickjs,
+        },
+    };
+
+    let store = Store::open(&db_path).unwrap();
+    let (service, mut events) = Service::new(
+        store,
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: root.join("plugins"),
+            bundle: Some(bundle),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+            repo_index_base: None,
+            official_mirror: None,
+            index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+            package_timeouts: None,
+            github: solen_app::GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
+        },
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let inspection = rt
+        .block_on(service.inspect_plugin(solen_app::InstallFrom::Local(plugin_src.clone())))
+        .unwrap()
+        .unwrap();
+    service
+        .install_plugin(
+            "mock-v3-guard",
+            solen_app::InstallFrom::Local(plugin_src),
+            solen_app::Accept {
+                permissions: inspection.permissions,
+                sites: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(info) = service
+                    .plugins()
+                    .into_iter()
+                    .find(|p| p.id == "mock-v3-guard")
+                {
+                    match info.state {
+                        solen_app::PluginState::Ready => return,
+                        solen_app::PluginState::Installing(_)
+                        | solen_app::PluginState::Updating(_) => {}
+                        other => panic!("测试插件安装失败：{other:?}"),
+                    }
+                }
+                if events.recv().await.is_none() {
+                    panic!("等待测试插件就绪时事件流关闭");
+                }
+            }
+        })
+        .await
+        .expect("等待测试插件就绪超时");
+    });
+
+    // 1. 插件返回 drm 错误时，即使浏览器携带有效 Cookie + Authorization 也绝不绕过 DRM 直接下载
+    let drm_task = rt
+        .block_on(service.add_from_browser(
+            BrowserSubmission {
+                browser: BrowserKind::Chrome,
+                url: base.join("/private/secret.bin").unwrap(),
+                headers: vec![
+                    ("Cookie".to_owned(), SECRET_COOKIE.to_owned()),
+                    ("Authorization".to_owned(), SECRET_AUTH.to_owned()),
+                ],
+                cookies: Vec::new(),
+                folder: download_dir.clone(),
+                source_page: None,
+                filename: Some("drm-blocked.bin".to_owned()),
+                incognito: false,
+                auto_categorize: false,
+            },
+            1_700_000_710,
+        ))
+        .unwrap()
+        .unwrap();
+    let drm_status = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(event) = events.recv().await {
+                if let Event::Ended { id, status, .. } = event
+                    && id == drm_task.id
+                {
+                    return status;
+                }
+            }
+            panic!("事件流提前关闭");
+        })
+        .await
+        .expect("等待 DRM 拒绝超时")
+    });
+    assert!(
+        matches!(drm_status, Status::Failed(ref f) if f.kind == solen_app::FailureKind::Unsupported),
+        "DRM 错误不应被浏览器直下绕过，实际状态：{drm_status:?}"
+    );
+
+    // 2. 直下回落嗅探到伪装为 application/octet-stream 的 HTML 登录页时，必须退回插件 AccountRequired 引导
+    let html_task = rt
+        .block_on(service.add_from_browser(
+            BrowserSubmission {
+                browser: BrowserKind::Chrome,
+                url: base.join("/private/html-login-as-bin").unwrap(),
+                headers: vec![("Cookie".to_owned(), SECRET_COOKIE.to_owned())],
+                cookies: Vec::new(),
+                folder: download_dir.clone(),
+                source_page: None,
+                filename: Some("should-not-download.bin".to_owned()),
+                incognito: false,
+                auto_categorize: false,
+            },
+            1_700_000_711,
+        ))
+        .unwrap()
+        .unwrap();
+    let html_status = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(event) = events.recv().await {
+                if let Event::Ended { id, status, .. } = event
+                    && id == html_task.id
+                {
+                    return status;
+                }
+            }
+            panic!("事件流提前关闭");
+        })
+        .await
+        .expect("等待 HTML 嗅探退回 AccountRequired 超时")
+    });
+    assert_eq!(html_status, Status::Waiting(Ask::AccountRequired));
+
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn set_headers_clears_scoped_cookies_so_stale_cookies_are_not_sent_on_resume() {
+    let (_server_rt, base) = spawn_test_server();
+    let root = temp_dir("set-headers-clears-scoped");
+    let db_path = root.join("tasks.sqlite");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+
+    let store = Store::open(&db_path).unwrap();
+    let (service, mut events) = Service::new(
+        store,
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig::without_plugins(root.join("plugins")),
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let target = base.join("/private/secret.bin").unwrap();
+    let scoped = solen_app::validate_browser_scoped_cookies(
+        &target,
+        None,
+        &[solen_app::ExtensionCookieItem {
+            name: "sid".to_owned(),
+            value: "incognito-only-secret-cookie-991".to_owned(),
+            domain: "127.0.0.1".to_owned(),
+            path: "/".to_owned(),
+            secure: false,
+            session: true,
+            expiration_date: None,
+        }],
+    );
+    assert_eq!(scoped.len(), 1);
+
+    // 首次提交仅带 scoped_cookies（无 Authorization）应因 403 失败
+    let task = rt
+        .block_on(service.add_from_browser(
+            BrowserSubmission {
+                browser: BrowserKind::Chrome,
+                url: target,
+                headers: Vec::new(),
+                cookies: scoped,
+                folder: download_dir.clone(),
+                source_page: None,
+                filename: Some("secret.bin".to_owned()),
+                incognito: true,
+                auto_categorize: false,
+            },
+            1_700_000_720,
+        ))
+        .unwrap()
+        .unwrap();
+    let first_status = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(event) = events.recv().await {
+                if let Event::Ended { id, status, .. } = event
+                    && id == task.id
+                {
+                    return status;
+                }
+            }
+            panic!("事件流提前关闭");
+        })
+        .await
+        .expect("等待首次 403 失败超时")
+    });
+    assert!(
+        matches!(first_status, Status::Failed(_)),
+        "{first_status:?}"
+    );
+
+    // 调用 set_headers 仅设置 Authorization（不含 Cookie）必须清空旧 scoped_cookies，
+    // 否则继续下载时会携带旧 Cookie + 新 Authorization 意外返回 200 Done
+    service
+        .set_headers(
+            task.id,
+            vec![("Authorization".to_owned(), SECRET_AUTH.to_owned())],
+        )
+        .unwrap();
+    service.resume(task.id).unwrap();
+    let second_status = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(event) = events.recv().await {
+                if let Event::Ended { id, status, .. } = event
+                    && id == task.id
+                {
+                    return status;
+                }
+            }
+            panic!("事件流提前关闭");
+        })
+        .await
+        .expect("等待二次续下失败超时")
+    });
+    assert!(
+        matches!(second_status, Status::Failed(_)),
+        "set_headers 未清空旧 scoped_cookies 导致续下意外成功：{second_status:?}"
+    );
 
     service.close().unwrap();
     let _ = std::fs::remove_dir_all(&root);

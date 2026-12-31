@@ -554,6 +554,120 @@ fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
     false
 }
 
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn is_exact_only_cookie_domain(domain: &str) -> bool {
+    domain == "localhost"
+        || domain.contains(':')
+        || domain.parse::<std::net::Ipv4Addr>().is_ok()
+        || psl::domain_str(domain).is_none()
+        || psl::suffix_str(domain) == Some(domain)
+}
+
+fn is_valid_cookie_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b';' | b'=' | b'\\'))
+}
+
+fn is_valid_cookie_value(s: &str) -> bool {
+    s.bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) && b != b';' && b != b'\\')
+}
+
+fn is_valid_cookie_path(s: &str) -> bool {
+    s.bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) && b != b';' && b != b'\\')
+}
+
+/// 校验服务端在重定向或响应中下发的单条 `Set-Cookie`：
+/// 拦截公共后缀超域 Cookie、非匹配域名、明文 `Secure` 以及不合法的 `__Secure-` / `__Host-` 前缀。
+fn validate_incoming_set_cookie(url: &hs_m3u8_core::Url, raw: &str) -> bool {
+    if !raw
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+    {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let req_host = raw_host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if req_host.is_empty() {
+        return false;
+    }
+    let mut parts = raw.split(';');
+    let Some(first) = parts.next().map(str::trim) else {
+        return false;
+    };
+    let Some((raw_name, _)) = first.split_once('=') else {
+        return false;
+    };
+    let name = raw_name.trim();
+    if !is_valid_cookie_name(name) {
+        return false;
+    }
+
+    let mut has_domain_attr = false;
+    let mut domain_attr: Option<String> = None;
+    let mut path_attr: Option<String> = None;
+    let mut has_secure = false;
+    for part in parts {
+        let attr = part.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = attr.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("domain") {
+                has_domain_attr = true;
+                if !v.is_empty() {
+                    domain_attr = Some(v.to_owned());
+                }
+            } else if k.eq_ignore_ascii_case("path") {
+                path_attr = Some(v.to_owned());
+            }
+        } else if attr.eq_ignore_ascii_case("secure") {
+            has_secure = true;
+        }
+    }
+
+    let is_https = url.scheme() == "https";
+    if has_secure && !is_https {
+        return false;
+    }
+    if name.starts_with("__Secure-") && (!is_https || !has_secure) {
+        return false;
+    }
+    if name.starts_with("__Host-")
+        && (!is_https || !has_secure || has_domain_attr || path_attr.as_deref() != Some("/"))
+    {
+        return false;
+    }
+    if let Some(raw_dom) = domain_attr {
+        let cookie_domain = raw_dom
+            .trim_start_matches('.')
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if cookie_domain.is_empty() || is_exact_only_cookie_domain(&cookie_domain) {
+            return false;
+        }
+        if req_host != cookie_domain && !req_host.ends_with(&format!(".{cookie_domain}")) {
+            return false;
+        }
+    }
+    true
+}
+
 /// 宿主侧二次纵深校验扩展回传的普通窗口 Cookie，并转换为 `(展示站点, Cookie 请求头, 插件结构化 Cookie 列表)`。
 ///
 /// 安全约束：
@@ -579,7 +693,7 @@ pub fn validate_and_convert_extension_cookies(
         .trim_end_matches('.')
         .to_ascii_lowercase();
     let req_path = target_url.path();
-    let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
+    let now = current_unix_secs();
 
     if result.cookies.is_empty() && result.cookie_header.trim().is_empty() {
         return Ok((site, String::new(), Vec::new()));
@@ -593,12 +707,9 @@ pub fn validate_and_convert_extension_cookies(
     for item in &result.cookies {
         let name = item.name.trim();
         let value = item.value.as_str();
-        if name.is_empty()
-            || has_ctl(name)
-            || has_ctl(value)
-            || has_ctl(&item.path)
-            || name.contains(';')
-            || name.contains('=')
+        if !is_valid_cookie_name(name)
+            || !is_valid_cookie_value(value)
+            || !is_valid_cookie_path(&item.path)
         {
             continue;
         }
@@ -631,17 +742,11 @@ pub fn validate_and_convert_extension_cookies(
             rejected_cross_domain += 1;
             continue;
         }
-        let domain_ok = if host_only {
+        let exact_only = is_exact_only_cookie_domain(&domain);
+        let domain_ok = if host_only || exact_only {
             target_host == domain
         } else {
-            let exact_only = domain == "localhost"
-                || domain.contains(':')
-                || domain.parse::<std::net::Ipv4Addr>().is_ok();
-            if exact_only || psl::suffix_str(&domain) == Some(domain.as_str()) {
-                target_host == domain
-            } else {
-                target_host == domain || target_host.ends_with(&format!(".{domain}"))
-            }
+            target_host == domain || target_host.ends_with(&format!(".{domain}"))
         };
         if !domain_ok {
             rejected_cross_domain += 1;
@@ -657,15 +762,22 @@ pub fn validate_and_convert_extension_cookies(
         }
         let expires = if item.session {
             None
+        } else if let Some(v) = item.expiration_date {
+            if !v.is_finite() {
+                continue;
+            }
+            let exp = v.trunc() as i64;
+            if exp <= now {
+                continue;
+            }
+            Some(exp)
         } else {
-            item.expiration_date
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| v.trunc() as i64)
+            None
         };
         header_pairs.push(format!("{name}={value}"));
         plugin_cookies.push(solen_plugin::Cookie {
             domain,
-            include_subdomains: !host_only,
+            include_subdomains: !host_only && !exact_only,
             path,
             secure: item.secure,
             expires,
@@ -708,7 +820,7 @@ pub fn validate_and_convert_extension_cookies(
                 };
                 let name = k.trim();
                 let value = v.trim();
-                if name.is_empty() || has_ctl(name) || has_ctl(value) {
+                if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) {
                     continue;
                 }
                 if !is_https && (name.starts_with("__Secure-") || name.starts_with("__Host-")) {
@@ -822,18 +934,16 @@ pub fn validate_browser_scoped_cookies(
         return Vec::new();
     }
     let req_path = target_url.path();
-    let is_visible_ascii = |s: &str| s.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b));
-    let is_valid_name = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| (0x21..=0x7e).contains(&b) && b != b';' && b != b'=')
-    };
+    let now = current_unix_secs();
 
     let mut out = Vec::new();
     for item in items {
         let name = item.name.trim();
         let value = item.value.as_str();
-        if !is_valid_name(name) || !is_visible_ascii(value) || !is_visible_ascii(&item.path) {
+        if !is_valid_cookie_name(name)
+            || !is_valid_cookie_value(value)
+            || !is_valid_cookie_path(&item.path)
+        {
             continue;
         }
         if (!is_https
@@ -862,10 +972,7 @@ pub fn validate_browser_scoped_cookies(
         if domain.is_empty() {
             continue;
         }
-        let exact_only = domain == "localhost"
-            || domain.contains(':')
-            || domain.parse::<std::net::Ipv4Addr>().is_ok()
-            || psl::suffix_str(&domain) == Some(domain.as_str());
+        let exact_only = is_exact_only_cookie_domain(&domain);
         let domain_ok = if host_only || exact_only {
             target_host == domain
         } else {
@@ -880,10 +987,17 @@ pub fn validate_browser_scoped_cookies(
         }
         let expires = if item.session {
             None
+        } else if let Some(v) = item.expiration_date {
+            if !v.is_finite() {
+                continue;
+            }
+            let exp = v.trunc() as i64;
+            if exp <= now {
+                continue;
+            }
+            Some(exp)
         } else {
-            item.expiration_date
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| v.trunc() as i64)
+            None
         };
         out.push(solen_plugin::Cookie {
             domain,
@@ -915,6 +1029,7 @@ impl ScopedCookieStore {
         fallback_headers: &[(String, String)],
     ) -> Self {
         let is_https = initial_url.scheme() == "https";
+        let now = current_unix_secs();
         let jar = reqwest::cookie::Jar::default();
         let mut covered = BTreeSet::new();
         let target_host = initial_url
@@ -925,13 +1040,29 @@ impl ScopedCookieStore {
             .to_ascii_lowercase();
 
         for cookie in scoped_cookies {
+            if !is_valid_cookie_name(&cookie.name)
+                || !is_valid_cookie_value(&cookie.value)
+                || !is_valid_cookie_path(&cookie.path)
+            {
+                continue;
+            }
             if cookie.secure && !is_https {
                 continue;
             }
-            let exact_only = cookie.domain == "localhost"
-                || cookie.domain.contains(':')
-                || cookie.domain.parse::<std::net::Ipv4Addr>().is_ok()
-                || psl::suffix_str(&cookie.domain) == Some(cookie.domain.as_str());
+            if (cookie.name.starts_with("__Secure-") || cookie.name.starts_with("__Host-"))
+                && (!is_https || !cookie.secure)
+            {
+                continue;
+            }
+            let exact_only = is_exact_only_cookie_domain(&cookie.domain);
+            let path = if cookie.path.starts_with('/') {
+                cookie.path.as_str()
+            } else {
+                "/"
+            };
+            if cookie.name.starts_with("__Host-") && (cookie.include_subdomains || path != "/") {
+                continue;
+            }
             let domain_ok = if cookie.include_subdomains && !exact_only {
                 target_host == cookie.domain
                     || target_host.ends_with(&format!(".{}", cookie.domain))
@@ -941,10 +1072,13 @@ impl ScopedCookieStore {
             if !domain_ok {
                 continue;
             }
-            let path = if cookie.path.starts_with('/') {
-                cookie.path.as_str()
+            let max_age_attr = if let Some(exp) = cookie.expires {
+                if exp <= now {
+                    continue;
+                }
+                format!("; Max-Age={}", exp - now)
             } else {
-                "/"
+                String::new()
             };
             let secure_attr = if cookie.secure || is_https {
                 "; Secure"
@@ -953,13 +1087,13 @@ impl ScopedCookieStore {
             };
             let line = if cookie.include_subdomains && !exact_only {
                 format!(
-                    "{}={}; Domain={}; Path={}{}",
-                    cookie.name, cookie.value, cookie.domain, path, secure_attr
+                    "{}={}; Domain={}; Path={}{}{}",
+                    cookie.name, cookie.value, cookie.domain, path, secure_attr, max_age_attr
                 )
             } else {
                 format!(
-                    "{}={}; Path={}{}",
-                    cookie.name, cookie.value, path, secure_attr
+                    "{}={}; Path={}{}{}",
+                    cookie.name, cookie.value, path, secure_attr, max_age_attr
                 )
             };
             jar.add_cookie_str(&line, initial_url);
@@ -978,10 +1112,15 @@ impl ScopedCookieStore {
                 };
                 let k_trim = k.trim();
                 let v_trim = v.trim();
-                if k_trim.is_empty() || covered.contains(&(k_trim.to_owned(), v_trim.to_owned())) {
+                if !is_valid_cookie_name(k_trim)
+                    || !is_valid_cookie_value(v_trim)
+                    || (!is_https
+                        && (k_trim.starts_with("__Secure-") || k_trim.starts_with("__Host-")))
+                    || covered.contains(&(k_trim.to_owned(), v_trim.to_owned()))
+                {
                     continue;
                 }
-                jar.add_cookie_str(&format!("{pair}; {fallback_attrs}"), initial_url);
+                jar.add_cookie_str(&format!("{k_trim}={v_trim}; {fallback_attrs}"), initial_url);
             }
         }
 
@@ -1011,7 +1150,16 @@ impl ScopedCookieStore {
         if self.authorized_https && url.scheme() != "https" {
             return;
         }
-        reqwest::cookie::CookieStore::set_cookies(&self.jar, headers, url);
+        let accepted: Vec<&reqwest::header::HeaderValue> = headers
+            .filter(|raw| {
+                raw.to_str()
+                    .ok()
+                    .is_some_and(|text| validate_incoming_set_cookie(url, text))
+            })
+            .collect();
+        if !accepted.is_empty() {
+            reqwest::cookie::CookieStore::set_cookies(&self.jar, &mut accepted.into_iter(), url);
+        }
     }
 }
 
@@ -1028,6 +1176,7 @@ impl hs_m3u8_core::CookieStore for ScopedCookieStore {
         }
         let values: Vec<reqwest::header::HeaderValue> = set_cookie
             .iter()
+            .filter(|raw| validate_incoming_set_cookie(url, raw))
             .filter_map(|raw| reqwest::header::HeaderValue::from_str(raw).ok())
             .collect();
         if !values.is_empty() {
@@ -1979,5 +2128,114 @@ mod tests {
             .to_owned();
         assert!(after_set.contains("sid=domain-token"), "{after_set}");
         assert!(after_set.contains("dl_ticket=step2"), "{after_set}");
+    }
+
+    #[test]
+    fn scoped_cookie_store_blocks_injection_psl_supercookie_and_expired() {
+        use hs_m3u8_core::CookieStore as _;
+
+        let target = hs_m3u8_core::Url::parse("https://a.example.co.uk/download").unwrap();
+        let source = hs_m3u8_core::Url::parse("https://a.example.co.uk/page").unwrap();
+
+        // 1. 分号 / 反斜杠属性注入与已过期 Cookie 在校验入口与构造器两层均被拦截
+        let poisoned_items = vec![
+            ExtensionCookieItem {
+                name: "__Host-sid".to_owned(),
+                value: "tok; Domain=.co.uk; Path=/".to_owned(),
+                domain: "a.example.co.uk".to_owned(),
+                path: "/".to_owned(),
+                secure: true,
+                session: true,
+                expiration_date: None,
+            },
+            ExtensionCookieItem {
+                name: "path_inject".to_owned(),
+                value: "v".to_owned(),
+                domain: "a.example.co.uk".to_owned(),
+                path: "/; Domain=.co.uk".to_owned(),
+                secure: true,
+                session: true,
+                expiration_date: None,
+            },
+            ExtensionCookieItem {
+                name: "expired_tok".to_owned(),
+                value: "old".to_owned(),
+                domain: "a.example.co.uk".to_owned(),
+                path: "/".to_owned(),
+                secure: true,
+                session: false,
+                expiration_date: Some(1_000.0),
+            },
+        ];
+        assert!(
+            validate_browser_scoped_cookies(&target, Some(&source), &poisoned_items).is_empty()
+        );
+
+        let direct_poisoned = vec![
+            solen_plugin::Cookie {
+                domain: "a.example.co.uk".to_owned(),
+                include_subdomains: false,
+                path: "/".to_owned(),
+                secure: true,
+                expires: None,
+                name: "__Host-sid".to_owned(),
+                value: "tok; Domain=.co.uk; Path=/".to_owned(),
+            },
+            solen_plugin::Cookie {
+                domain: "a.example.co.uk".to_owned(),
+                include_subdomains: false,
+                path: "/".to_owned(),
+                secure: true,
+                expires: Some(1_000),
+                name: "expired_tok".to_owned(),
+                value: "old".to_owned(),
+            },
+        ];
+        let store = ScopedCookieStore::from_browser_cookies(&target, &direct_poisoned, &[]);
+        assert!(store.cookie_header_value(&target).is_none());
+        assert!(
+            store
+                .cookie_header_value(
+                    &hs_m3u8_core::Url::parse("https://b.other.co.uk/download").unwrap()
+                )
+                .is_none()
+        );
+
+        // 2. 服务端 Set-Cookie 注入公共后缀 Domain=.co.uk、跨站 Domain、非法 __Host- 均被拒绝
+        store.set_cookies(
+            &target,
+            &[
+                "super=bad; Domain=.co.uk; Path=/; Secure",
+                "cross=bad; Domain=.other.co.uk; Path=/; Secure",
+                "__Host-bad1=1; Domain=a.example.co.uk; Path=/; Secure",
+                "__Host-bad2=1; Path=/download; Secure",
+                "__Host-bad3=1; Path=/",
+                "__Host-ok=good; Path=/; Secure",
+            ],
+        );
+        let on_a = store
+            .cookie_header_value(&target)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(on_a.contains("__Host-ok=good"), "{on_a}");
+        assert!(!on_a.contains("super="), "{on_a}");
+        assert!(!on_a.contains("cross="), "{on_a}");
+        assert!(!on_a.contains("__Host-bad"), "{on_a}");
+        assert!(
+            store
+                .cookie_header_value(
+                    &hs_m3u8_core::Url::parse("https://b.other.co.uk/download").unwrap()
+                )
+                .is_none()
+        );
+        assert!(
+            store
+                .cookie_header_value(
+                    &hs_m3u8_core::Url::parse("https://sub.example.co.uk/download").unwrap()
+                )
+                .is_none()
+        );
     }
 }
