@@ -564,7 +564,7 @@ impl VideoState {
                             .text_color(theme::ink())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_instances_modal(InstanceContractKind::Video, true, cx);
+                                this.open_instances_modal(InstanceContractKind::Video, false, cx);
                             }))
                             .child(tr!("片源管理", "片源管理", "Sources")),
                     ),
@@ -912,7 +912,7 @@ impl VideoState {
                             .justify_between()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_instances_modal(InstanceContractKind::Video, true, cx);
+                                this.open_instances_modal(InstanceContractKind::Video, false, cx);
                             }))
                             .child(
                                 div()
@@ -1829,7 +1829,7 @@ impl VideoState {
                         )
                         .size(Size::Regular)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_instances_modal(InstanceContractKind::Video, true, cx);
+                            this.open_instances_modal(InstanceContractKind::Video, false, cx);
                         })),
                     ),
             )

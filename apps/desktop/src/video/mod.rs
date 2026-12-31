@@ -93,17 +93,38 @@ pub struct WorkMagnetState {
     pub spec_filter: Option<String>,
 }
 
+/// 片源管理弹窗的工作视图（与 100+ 片源列表完全解耦，零滚动直达导入与新增）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstancesModalView {
+    #[default]
+    List,
+    AddBatch,
+    AddSingle,
+}
+
+/// 片源管理列表的健康状态筛选胶囊。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstancesStatusFilter {
+    #[default]
+    All,
+    Online,
+    Unhealthy,
+    Disabled,
+}
+
 /// 同构片源管理与真多行批量导入弹窗状态（`video` 与 `torrent` 100% 复用）。
 pub struct InstancesModalState {
     pub open: bool,
     pub tab: InstanceContractKind,
+    pub view: InstancesModalView,
     pub selected_plugin_id: Option<String>,
-    pub batch_open: bool,
+    pub filter_input: Entity<InputState>,
+    pub filter_query: String,
+    pub status_filter: InstancesStatusFilter,
     pub batch_input: Entity<TextareaState>,
     pub batch_probing: bool,
     pub batch_preview: Option<BatchImportPreview>,
     pub batch_error: Option<String>,
-    pub single_open: bool,
     /// 按所选插件 `instances.fields` 动态构建的单条文本/密码输入实体（key -> InputState）。
     pub single_text_inputs: BTreeMap<String, Entity<InputState>>,
     /// 按所选插件 `instances.fields` 动态构建的开关字段值（key -> bool）。
@@ -287,6 +308,16 @@ impl VideoState {
             })
         });
 
+        let modal_filter_input = cx.new(|cx| {
+            i18n::input(window, cx, || {
+                tr!(
+                    "搜索已添加片源名称或地址…",
+                    "搜尋已新增片源名稱或位址…",
+                    "Search configured sources by name or URL…"
+                )
+            })
+        });
+
         let batch_input = cx.new(|cx| {
             let state = TextareaState::new(window, cx)
                 .rows(6)
@@ -345,6 +376,17 @@ impl VideoState {
             |this: &mut Self, input, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.source_filter_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+
+        let modal_filter_sub = cx.subscribe_in(
+            &modal_filter_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.modal.filter_query = input.read(cx).value().to_string();
                     cx.notify();
                 }
             },
@@ -442,13 +484,15 @@ impl VideoState {
             modal: InstancesModalState {
                 open: false,
                 tab: InstanceContractKind::Video,
+                view: InstancesModalView::List,
                 selected_plugin_id: None,
-                batch_open: true,
+                filter_input: modal_filter_input,
+                filter_query: String::new(),
+                status_filter: InstancesStatusFilter::All,
                 batch_input,
                 batch_probing: false,
                 batch_preview: None,
                 batch_error: None,
-                single_open: false,
                 single_text_inputs: BTreeMap::new(),
                 single_toggle_values: BTreeMap::new(),
                 single_fields_owner: None,
@@ -463,7 +507,7 @@ impl VideoState {
             magnet_req_seq: 0,
             play_req_seq: 0,
             batch_req_seq: 0,
-            _subscriptions: vec![search_sub, source_filter_sub, tasks_sub],
+            _subscriptions: vec![search_sub, source_filter_sub, modal_filter_sub, tasks_sub],
         };
         let _ = state.reload_local_state(cx);
         state
@@ -613,6 +657,15 @@ impl VideoState {
         }
         if !self.modal.open {
             return false;
+        }
+        if self
+            .modal
+            .filter_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return true;
         }
         if self
             .modal
@@ -875,7 +928,7 @@ impl VideoState {
     pub fn open_instances_modal(
         &mut self,
         tab: InstanceContractKind,
-        open_batch: bool,
+        prefer_add: bool,
         cx: &mut Context<Self>,
     ) {
         let _ = self.reload_local_state(cx);
@@ -883,13 +936,22 @@ impl VideoState {
         self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
         self.modal.open = true;
         self.modal.tab = tab;
-        self.modal.batch_open = open_batch;
+        let has_existing = match tab {
+            InstanceContractKind::Video => !self.video_instances.is_empty(),
+            InstanceContractKind::Torrent => !self.torrent_instances.is_empty(),
+        };
+        let plugins = self.contract_plugins(tab, cx);
+        self.modal.view = if (!has_existing || prefer_add) && !plugins.is_empty() {
+            InstancesModalView::AddBatch
+        } else {
+            InstancesModalView::List
+        };
+        self.modal.status_filter = InstancesStatusFilter::All;
         self.modal.batch_probing = false;
         self.modal.batch_preview = None;
         self.modal.batch_error = None;
         self.modal.single_error = None;
         self.modal.probe_feedback = None;
-        let plugins = self.contract_plugins(tab, cx);
         self.modal.selected_plugin_id = plugins.first().map(|p| p.id.clone());
         self.modal.single_fields_owner = None;
         cx.notify();
@@ -902,12 +964,52 @@ impl VideoState {
         self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
         self.modal.tab = tab;
         let plugins = self.contract_plugins(tab, cx);
+        let has_existing = match tab {
+            InstanceContractKind::Video => !self.video_instances.is_empty(),
+            InstanceContractKind::Torrent => !self.torrent_instances.is_empty(),
+        };
+        self.modal.view = if !has_existing && !plugins.is_empty() {
+            InstancesModalView::AddBatch
+        } else {
+            InstancesModalView::List
+        };
+        self.modal.status_filter = InstancesStatusFilter::All;
         self.modal.selected_plugin_id = plugins.first().map(|p| p.id.clone());
         self.modal.single_fields_owner = None;
         self.modal.batch_probing = false;
         self.modal.batch_preview = None;
         self.modal.batch_error = None;
         self.modal.single_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn set_modal_view(&mut self, view: InstancesModalView, cx: &mut Context<Self>) {
+        if self.modal.view == view {
+            return;
+        }
+        self.modal.view = view;
+        self.modal.batch_error = None;
+        self.modal.single_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn set_modal_status_filter(
+        &mut self,
+        filter: InstancesStatusFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.status_filter == filter {
+            return;
+        }
+        self.modal.status_filter = filter;
+        cx.notify();
+    }
+
+    pub(super) fn clear_modal_filter_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal.filter_query.clear();
+        self.modal
+            .filter_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
         cx.notify();
     }
 
@@ -2341,6 +2443,8 @@ impl VideoState {
                 self.modal
                     .batch_input
                     .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                self.modal.view = InstancesModalView::List;
+                self.modal.status_filter = InstancesStatusFilter::All;
                 let _ = self.reload_local_state(cx);
                 if self.modal.tab == InstanceContractKind::Video
                     && self.has_visible_video_sources(cx)
@@ -2421,7 +2525,8 @@ impl VideoState {
                 for val in self.modal.single_toggle_values.values_mut() {
                     *val = false;
                 }
-                self.modal.single_open = false;
+                self.modal.view = InstancesModalView::List;
+                self.modal.status_filter = InstancesStatusFilter::All;
                 self.modal.single_error = None;
                 let _ = self.reload_local_state(cx);
                 if self.modal.tab == InstanceContractKind::Video
@@ -2588,7 +2693,7 @@ impl VideoState {
         }
         if let Some(open) = instances_modal {
             if open {
-                self.open_instances_modal(self.modal.tab, true, cx);
+                self.open_instances_modal(self.modal.tab, false, cx);
             } else {
                 self.close_instances_modal(cx);
             }
