@@ -943,16 +943,22 @@ fn auto_cookie_push_prefetches_on_paste_handles_multi_browser_and_exits_on_close
     rt.spawn(async move {
         if let Ok(Some(queries)) = poller_empty.await {
             for q in queries {
-                let _ = svc_empty.complete_extension_cookie_query(ExtensionCookieResult {
-                    request_id: q.request_id,
-                    ok: true,
-                    status: "granted".to_owned(),
-                    code: None,
-                    site: Some(q.site),
-                    url: Some(q.url.to_string()),
-                    cookies: Vec::new(),
-                    cookie_header: String::new(),
-                });
+                // 故意重复发两次同一 poller 的空回传，验证按 poller_id 去重不会提前短路另一浏览器
+                for _ in 0..2 {
+                    let _ = svc_empty.complete_extension_cookie_query_from_poller(
+                        ExtensionCookieResult {
+                            request_id: q.request_id.clone(),
+                            ok: true,
+                            status: "granted".to_owned(),
+                            code: None,
+                            site: Some(q.site.clone()),
+                            url: Some(q.url.to_string()),
+                            cookies: Vec::new(),
+                            cookie_header: String::new(),
+                        },
+                        Some("browser-empty"),
+                    );
+                }
             }
         }
     });
@@ -961,24 +967,27 @@ fn auto_cookie_push_prefetches_on_paste_handles_multi_browser_and_exits_on_close
             // 故意略晚于 browser-empty 回传，验证多浏览器场景不会被首个空回传提前短路
             tokio::time::sleep(Duration::from_millis(30)).await;
             for q in queries {
-                let _ = svc_auth.complete_extension_cookie_query(ExtensionCookieResult {
-                    request_id: q.request_id,
-                    ok: true,
-                    status: "granted".to_owned(),
-                    code: None,
-                    site: Some(q.site),
-                    url: Some(q.url.to_string()),
-                    cookies: vec![ExtensionCookieItem {
-                        name: "sid".to_owned(),
-                        value: AUTO_SECRET.to_owned(),
-                        domain: "127.0.0.1".to_owned(),
-                        path: "/".to_owned(),
-                        secure: false,
-                        session: true,
-                        expiration_date: None,
-                    }],
-                    cookie_header: format!("sid={AUTO_SECRET}"),
-                });
+                let _ = svc_auth.complete_extension_cookie_query_from_poller(
+                    ExtensionCookieResult {
+                        request_id: q.request_id,
+                        ok: true,
+                        status: "granted".to_owned(),
+                        code: None,
+                        site: Some(q.site),
+                        url: Some(q.url.to_string()),
+                        cookies: vec![ExtensionCookieItem {
+                            name: "sid".to_owned(),
+                            value: AUTO_SECRET.to_owned(),
+                            domain: "127.0.0.1".to_owned(),
+                            path: "/".to_owned(),
+                            secure: false,
+                            session: true,
+                            expiration_date: None,
+                        }],
+                        cookie_header: format!("sid={AUTO_SECRET}"),
+                    },
+                    Some("browser-auth"),
+                );
             }
         }
     });
@@ -1005,6 +1014,86 @@ fn auto_cookie_push_prefetches_on_paste_handles_multi_browser_and_exits_on_close
     );
     let out_file = service.task(task.id).unwrap().spec.outputs()[0].to_path_buf();
     assert_eq!(std::fs::read(&out_file).unwrap(), PAYLOAD);
+
+    // 验证多浏览器并发下手动 request_extension_cookies 也不会被首个未登录浏览器的空回传短路
+    service.record_browser_connection_with_capabilities(
+        solen_app::BrowserKind::Chrome,
+        "1.0.6".to_owned(),
+        Some(2),
+        Some(true),
+        1_700_000_810,
+    );
+    // 先注销并建一个手动 403 任务（无 poller 状态下失败），再挂两个 poller 走手动 request_extension_cookies
+    service.unregister_cookie_poller("browser-empty");
+    service.unregister_cookie_poller("browser-auth");
+    let manual_task = rt
+        .block_on(service.add(
+            Intake {
+                url: Url::parse(&format!("http://{addr}/protected/manual.bin")).unwrap(),
+                headers: Vec::new(),
+                post_body: None,
+                folder: downloads.clone(),
+            },
+            1_700_000_811,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        wait_ended(&rt, &mut events, manual_task.id),
+        Status::Failed(_)
+    ));
+    let mp_empty =
+        service.poll_extension_cookie_queries("manual-empty".to_owned(), Duration::from_secs(5));
+    let mp_auth =
+        service.poll_extension_cookie_queries("manual-auth".to_owned(), Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(40));
+    let manual_q = service.request_extension_cookies(manual_task.id).unwrap();
+    let q_empty = rt.block_on(mp_empty).unwrap().unwrap();
+    let q_auth = rt.block_on(mp_auth).unwrap().unwrap();
+    assert_eq!(q_empty.len(), 1);
+    assert_eq!(q_auth.len(), 1);
+    assert_eq!(q_empty[0].request_id, manual_q.request_id);
+    // 浏览器 A 回传空：绝不短路、不删除 pending_cookie_queries
+    service
+        .complete_extension_cookie_query_from_poller(
+            ExtensionCookieResult {
+                request_id: manual_q.request_id.clone(),
+                ok: true,
+                status: "granted".to_owned(),
+                code: None,
+                site: Some(manual_q.site.clone()),
+                url: Some(manual_q.url.to_string()),
+                cookies: Vec::new(),
+                cookie_header: String::new(),
+            },
+            Some("manual-empty"),
+        )
+        .unwrap();
+    // 随后浏览器 B 回传有效 Cookie：必须成功注入并自动恢复任务至 Done
+    service
+        .complete_extension_cookie_query_from_poller(
+            ExtensionCookieResult {
+                request_id: manual_q.request_id,
+                ok: true,
+                status: "granted".to_owned(),
+                code: None,
+                site: Some(manual_q.site),
+                url: Some(manual_q.url.to_string()),
+                cookies: vec![ExtensionCookieItem {
+                    name: "sid".to_owned(),
+                    value: AUTO_SECRET.to_owned(),
+                    domain: "127.0.0.1".to_owned(),
+                    path: "/".to_owned(),
+                    secure: false,
+                    session: true,
+                    expiration_date: None,
+                }],
+                cookie_header: format!("sid={AUTO_SECRET}"),
+            },
+            Some("manual-auth"),
+        )
+        .unwrap();
+    assert_eq!(wait_ended(&rt, &mut events, manual_task.id), Status::Done);
 
     // 验证服务关闭时正在等待的长轮询 poller 在极短时间内立即唤醒返回 None（绝不阻塞 Windows 更新）
     let idle_poller =

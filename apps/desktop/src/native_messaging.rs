@@ -226,15 +226,26 @@ fn run_push_listener_loop<W: io::Write>(
             }));
             return 0;
         }
-        match frames.try_recv() {
-            Ok(Ok(None)) | Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                let _ = forward(json!({
-                    "type": "unregister_cookie_poller",
-                    "pollerId": poller_id,
-                }));
-                return 0;
+        // 排空滞留帧：遇到迟到或异步到达的 site_cookies_result 原样附加 pollerId 转发，绝不静默丢弃
+        loop {
+            match frames.try_recv() {
+                Ok(Ok(Some(mut msg))) => {
+                    if msg.get("type").and_then(Value::as_str) == Some("site_cookies_result") {
+                        if let Some(obj) = msg.as_object_mut() {
+                            obj.insert("pollerId".to_owned(), Value::String(poller_id.clone()));
+                        }
+                        let _ = forward(msg);
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = forward(json!({
+                        "type": "unregister_cookie_poller",
+                        "pollerId": poller_id,
+                    }));
+                    return 0;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
-            Ok(Ok(Some(_))) | Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
 
         let poll_req = json!({
@@ -245,7 +256,14 @@ fn run_push_listener_loop<W: io::Write>(
             "protocolVersion": proto_version,
             "capabilities": capabilities,
         });
-        match run_push_poll_cycle(poll_req, &mut seq, writer, &mut forward, &mut recv_reply) {
+        match run_push_poll_cycle(
+            poll_req,
+            &poller_id,
+            &mut seq,
+            writer,
+            &mut forward,
+            &mut recv_reply,
+        ) {
             Ok(true) => {}
             Ok(false) => return 0,
             Err(_) => {
@@ -262,6 +280,7 @@ fn run_push_listener_loop<W: io::Write>(
 /// 执行单轮 `poll_host_queries` 推送循环：返回 `Ok(true)` 继续下一轮，`Ok(false)` 表示主实例已关闭须立即退出。
 fn run_push_poll_cycle<W: io::Write>(
     poll_req: Value,
+    poller_id: &str,
     seq: &mut u64,
     writer: &mut W,
     forward: &mut dyn FnMut(Value) -> Value,
@@ -306,10 +325,30 @@ fn run_push_poll_cycle<W: io::Write>(
             "incognito": false,
         });
         write_native_frame(writer, &frame)?;
-        if let Some(reply) = recv_reply(INLINE_COOKIE_QUERY_TIMEOUT)
-            && reply.get("type").and_then(Value::as_str) == Some("site_cookies_result")
-        {
+        // 在当前查询剩余超时窗口内循环读取回包：迟到的旧 requestId 顺手转发，继续等待匹配当前 request_id 的回包
+        let deadline = std::time::Instant::now() + INLINE_COOKIE_QUERY_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Some(mut reply) = recv_reply(remaining) else {
+                break;
+            };
+            if reply.get("type").and_then(Value::as_str) != Some("site_cookies_result") {
+                continue;
+            }
+            let matches_current = reply
+                .get("requestId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id == request_id);
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("pollerId".to_owned(), Value::String(poller_id.to_owned()));
+            }
             let _ = forward(reply);
+            if matches_current {
+                break;
+            }
         }
     }
     Ok(true)
@@ -825,8 +864,15 @@ async fn handle_bridge_request(
                     None,
                 )
             } else {
+                let poller_id = payload
+                    .get("pollerId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 match serde_json::from_value::<ExtensionCookieResult>(payload.clone()) {
-                    Ok(result) => match service.complete_extension_cookie_query(result) {
+                    Ok(result) => match service
+                        .complete_extension_cookie_query_from_poller(result, poller_id)
+                    {
                         Ok(()) => (
                             json!({
                                 "ok": true,
@@ -1877,21 +1923,36 @@ mod tests {
                 json!({ "ok": true, "appRunning": true })
             }
         };
-        let mut replies = std::collections::VecDeque::from([json!({
-            "id": "host-push-1",
-            "requestId": "solen-auto-cookie-1",
-            "type": "site_cookies_result",
-            "ok": true,
-            "status": "granted",
-            "site": "example.com",
-            "url": "https://video.example.com/vip",
-            "cookies": [],
-            "cookieHeader": "sid=push-ok",
-        })]);
+        let mut replies = std::collections::VecDeque::from([
+            // 模拟上一轮迟到的旧 requestId 回包：应顺手转发并继续等待当前 solen-auto-cookie-1 回包
+            json!({
+                "id": "host-push-0",
+                "requestId": "solen-auto-cookie-stale",
+                "type": "site_cookies_result",
+                "ok": true,
+                "status": "granted",
+                "site": "example.com",
+                "url": "https://video.example.com/old",
+                "cookies": [],
+                "cookieHeader": "",
+            }),
+            json!({
+                "id": "host-push-1",
+                "requestId": "solen-auto-cookie-1",
+                "type": "site_cookies_result",
+                "ok": true,
+                "status": "granted",
+                "site": "example.com",
+                "url": "https://video.example.com/vip",
+                "cookies": [],
+                "cookieHeader": "sid=push-ok",
+            }),
+        ]);
         let mut recv_reply = |_| replies.pop_front();
 
         let keep_going = run_push_poll_cycle(
             json!({ "type": "poll_host_queries", "pollerId": "stdio-1" }),
+            "stdio-1",
             &mut seq,
             &mut out,
             &mut forward,
@@ -1899,8 +1960,11 @@ mod tests {
         )
         .unwrap();
         assert!(keep_going);
-        assert_eq!(forwarded.len(), 2);
-        assert_eq!(forwarded[1]["requestId"], json!("solen-auto-cookie-1"));
+        assert_eq!(forwarded.len(), 3);
+        assert_eq!(forwarded[1]["requestId"], json!("solen-auto-cookie-stale"));
+        assert_eq!(forwarded[1]["pollerId"], json!("stdio-1"));
+        assert_eq!(forwarded[2]["requestId"], json!("solen-auto-cookie-1"));
+        assert_eq!(forwarded[2]["pollerId"], json!("stdio-1"));
 
         let mut cursor = io::Cursor::new(out);
         let pushed = read_native_frame(&mut cursor).unwrap().unwrap();
@@ -1913,6 +1977,7 @@ mod tests {
         let mut recv_none = |_| None;
         let keep_going = run_push_poll_cycle(
             json!({ "type": "poll_host_queries", "pollerId": "stdio-1" }),
+            "stdio-1",
             &mut seq,
             &mut close_out,
             &mut forward_closed,

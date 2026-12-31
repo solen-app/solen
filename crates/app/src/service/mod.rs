@@ -1543,8 +1543,6 @@ enum CookieQueryTarget {
     AutoTask {
         task_id: TaskId,
         waiter: Option<oneshot::Sender<bool>>,
-        expected_pollers: usize,
-        empty_replies: usize,
     },
     Plugin {
         plugin_id: String,
@@ -1559,6 +1557,22 @@ struct PendingCookieQuery {
     target: CookieQueryTarget,
     dispatched_at: Option<Instant>,
     dispatched_pollers: HashSet<String>,
+    expected_pollers: usize,
+    responded_empty_pollers: HashSet<String>,
+    anonymous_empty_replies: usize,
+}
+
+impl PendingCookieQuery {
+    /// 记录一次空/未命中回传（按 `poller_id` 去重），返回是否仍有其他活跃浏览器尚未回报。
+    fn record_miss_and_should_wait(&mut self, poller_id: Option<&str>) -> bool {
+        if let Some(pid) = poller_id.filter(|s| !s.is_empty()) {
+            self.responded_empty_pollers.insert(pid.to_owned());
+        } else {
+            self.anonymous_empty_replies += 1;
+        }
+        let distinct = self.responded_empty_pollers.len() + self.anonymous_empty_replies;
+        self.expected_pollers > 1 && distinct < self.expected_pollers
+    }
 }
 
 /// 内存中最多保留的待查扩展 Cookie 请求数量。
@@ -2242,6 +2256,7 @@ impl Handle {
                 };
                 pending.remove(&oldest_key);
             }
+            let expected_pollers = self.shared.live_cookie_poller_count();
             pending.insert(
                 request_id.clone(),
                 PendingCookieQuery {
@@ -2249,6 +2264,9 @@ impl Handle {
                     target: CookieQueryTarget::Task(id),
                     dispatched_at: None,
                     dispatched_pollers: HashSet::new(),
+                    expected_pollers,
+                    responded_empty_pollers: HashSet::new(),
+                    anonymous_empty_replies: 0,
                 },
             );
         }
@@ -2335,6 +2353,16 @@ impl Handle {
         &self,
         result: crate::ExtensionCookieResult,
     ) -> Result<(), Error> {
+        self.complete_extension_cookie_query_from_poller(result, None)
+    }
+
+    /// 带来源监听者标识 `poller_id` 处理扩展回传的站点 Cookie 读取结果：
+    /// 在多浏览器并发广播场景下按 `poller_id` 去重空回传，绝不因首个未登录浏览器的空/失败回传提前短路已登录浏览器。
+    pub fn complete_extension_cookie_query_from_poller(
+        &self,
+        result: crate::ExtensionCookieResult,
+        poller_id: Option<&str>,
+    ) -> Result<(), Error> {
         // 先处理准备/解析阶段发起的静默自动预取：首个非空有效结果立即落入内存并唤醒；全空/失败达活跃浏览器数后立即放行。
         let auto_query_info = {
             let pending = lock(&self.shared.pending_cookie_queries);
@@ -2361,41 +2389,37 @@ impl Handle {
                     None
                 };
             if let Some((site, _, cookies)) = validated {
+                let still_alive = !self.shared.is_ephemeral(task_id)
+                    && !lock(&self.shared.discarding).contains(&task_id)
+                    && self.task(task_id).is_ok();
                 let removed = lock(&self.shared.pending_cookie_queries).remove(&result.request_id);
-                if let Some(mut entry) = removed
-                    && !self.shared.is_ephemeral(task_id)
-                {
-                    lock(&self.shared.extension_cookies).insert(
-                        task_id,
-                        ExtensionTaskCookies {
-                            site,
-                            authorized_https: query.url.scheme() == "https",
-                            cookies,
-                        },
-                    );
-                    self.shared.events.send(Event::BrowserChanged);
+                if let Some(mut entry) = removed {
+                    let applied = if still_alive {
+                        lock(&self.shared.extension_cookies).insert(
+                            task_id,
+                            ExtensionTaskCookies {
+                                site,
+                                authorized_https: query.url.scheme() == "https",
+                                cookies,
+                            },
+                        );
+                        self.shared.events.send(Event::BrowserChanged);
+                        true
+                    } else {
+                        false
+                    };
                     if let CookieQueryTarget::AutoTask { waiter, .. } = &mut entry.target
                         && let Some(tx) = waiter.take()
                     {
-                        let _ = tx.send(true);
+                        let _ = tx.send(applied);
                     }
                 }
             } else {
                 let mut pending = lock(&self.shared.pending_cookie_queries);
-                let finished = pending.get_mut(&result.request_id).is_some_and(|entry| {
-                    match &mut entry.target {
-                        CookieQueryTarget::AutoTask {
-                            expected_pollers,
-                            empty_replies,
-                            ..
-                        } => {
-                            *empty_replies += 1;
-                            *empty_replies >= (*expected_pollers).max(1)
-                        }
-                        _ => false,
-                    }
-                });
-                if finished
+                let should_wait = pending
+                    .get_mut(&result.request_id)
+                    .is_some_and(|entry| entry.record_miss_and_should_wait(poller_id));
+                if !should_wait
                     && let Some(mut entry) = pending.remove(&result.request_id)
                     && let CookieQueryTarget::AutoTask { waiter, .. } = &mut entry.target
                     && let Some(tx) = waiter.take()
@@ -2443,6 +2467,64 @@ impl Handle {
                 }
             }
             return Ok(());
+        }
+        // 多浏览器广播下，手动 Task / Plugin 查询收到空或非致命未命中结果时先记录去重计数，仍有活跃浏览器未回报时不提前短路
+        let peeked = {
+            let pending = lock(&self.shared.pending_cookie_queries);
+            pending.get(&result.request_id).map(|entry| {
+                let hosts = match &entry.target {
+                    CookieQueryTarget::Plugin { hosts, .. } => Some(hosts.clone()),
+                    _ => None,
+                };
+                let task_ephemeral = match &entry.target {
+                    CookieQueryTarget::Task(id) => self.shared.is_ephemeral(*id),
+                    _ => false,
+                };
+                (
+                    entry.query.clone(),
+                    hosts,
+                    task_ephemeral,
+                    entry.expected_pollers > 1,
+                )
+            })
+        };
+        let Some((peek_query, peek_hosts, peek_ephemeral, multi_poller)) = peeked else {
+            return Ok(());
+        };
+        if multi_poller && !peek_ephemeral && result.code.as_deref() != Some("site-revoked") {
+            let has_usable_cookies = result.ok
+                && result.status == "granted"
+                && crate::browser::validate_and_convert_extension_cookies(
+                    &peek_query.url,
+                    peek_query.source_url.as_ref(),
+                    &result,
+                )
+                .ok()
+                .is_some_and(|(_, header, cookies)| match &peek_hosts {
+                    Some(hosts) => {
+                        let filtered: Vec<solen_plugin::Cookie> = cookies
+                            .into_iter()
+                            .filter(|c| {
+                                let domain = if c.include_subdomains {
+                                    format!(".{}", c.domain)
+                                } else {
+                                    c.domain.clone()
+                                };
+                                crate::local_cookies::host_matches_patterns(&domain, hosts)
+                            })
+                            .collect();
+                        !places::sanitize_browser_cookies(filtered).is_empty()
+                    }
+                    None => !cookies.is_empty() || !header.is_empty(),
+                });
+            if !has_usable_cookies {
+                let should_wait = lock(&self.shared.pending_cookie_queries)
+                    .get_mut(&result.request_id)
+                    .is_some_and(|entry| entry.record_miss_and_should_wait(poller_id));
+                if should_wait {
+                    return Ok(());
+                }
+            }
         }
         let Some(entry) = lock(&self.shared.pending_cookie_queries).remove(&result.request_id)
         else {
@@ -5273,11 +5355,12 @@ impl Shared {
                     target: CookieQueryTarget::AutoTask {
                         task_id: id,
                         waiter: Some(tx),
-                        expected_pollers,
-                        empty_replies: 0,
                     },
                     dispatched_at: None,
                     dispatched_pollers: HashSet::new(),
+                    expected_pollers,
+                    responded_empty_pollers: HashSet::new(),
+                    anonymous_empty_replies: 0,
                 },
             );
         }

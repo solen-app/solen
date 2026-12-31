@@ -3469,9 +3469,10 @@ impl Shared {
                 crate::FailureDetail::DrmProtected,
             )));
         }
-        // 非无痕 HTTP(S) 任务若尚未携带显式 Cookie 且本机扩展推送通道在线，准备/解析前静默预取普通窗口对应站点 Cookie
+        // 非无痕 HTTP(S) 任务若尚未携带显式 Cookie / 内存 Cookie 且本机扩展推送通道在线，准备/解析前静默预取普通窗口对应站点 Cookie
         if !self.is_ephemeral(task.id)
             && !self.has_scoped_cookies(task.id)
+            && !self.has_extension_cookies(task.id)
             && !task
                 .spec
                 .headers
