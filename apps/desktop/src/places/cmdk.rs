@@ -2282,22 +2282,22 @@ impl PlacesState {
                     )
                     .into_any_element()
                 } else {
-                    render_glyph("VOD").into_any_element()
+                    render_glyph(tr!("影视", "影視", "Film")).into_any_element()
                 };
                 let src_n = work.sources.len().max(1);
                 let mut badges = vec![tr_format!(
                     "{src_n} 源可用",
                     "{src_n} 源可用",
-                    "{src_n} src"
+                    "{src_n} source(s)"
                 )];
                 if work.is_fuzzy_match {
-                    badges.push(tr!("可能是同一部", "可能是同一部", "Fuzzy").to_owned());
+                    badges.push(tr!("可能是同一部", "可能是同一部", "Possible match").to_owned());
                 }
                 let mut parts = Vec::new();
                 if let Some(y) = work.year {
                     parts.push(y.to_string());
                 }
-                parts.push(work.kind.clone());
+                parts.push(crate::video::localize_kind_code(&work.kind));
                 if let Some(r) = &work.region {
                     parts.push(r.clone());
                 }
@@ -2323,7 +2323,7 @@ impl PlacesState {
                 let badges = vec![tr_format!(
                     "{} 个磁力源",
                     "{} 個磁力源",
-                    "{} src",
+                    "{} source(s)",
                     item.hit_sources.len()
                 )];
                 let src_names: String = item
@@ -2333,10 +2333,11 @@ impl PlacesState {
                     .map(|s| s.instance_name.as_str())
                     .collect::<Vec<_>>()
                     .join(" · ");
+                let seeds_label = tr_format!("{} 做种", "{} 做種", "{} seeds", item.seeders);
                 let sub = format!(
-                    "{} · S: {} · {}",
+                    "{} · {} · {}",
                     format::bytes(item.size),
-                    item.seeders,
+                    seeds_label,
                     src_names
                 );
                 (
@@ -2345,16 +2346,16 @@ impl PlacesState {
                         .h(px(34.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(theme::alpha(gpui_kit::rgb(0x4AE3A7).into(), 0.36))
-                        .bg(theme::alpha(gpui_kit::rgb(0x4AE3A7).into(), 0.10))
+                        .border_color(theme::alpha(theme::accent(), 0.36))
+                        .bg(theme::alpha(theme::accent(), 0.10))
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(gpui_kit::rgb(0x4AE3A7))
-                        .child("BT")
+                        .text_color(theme::accent())
+                        .child(tr!("磁力", "磁力", "Magnet"))
                         .into_any_element(),
                     item.name.clone(),
                     badges,

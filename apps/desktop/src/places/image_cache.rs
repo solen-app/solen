@@ -44,11 +44,14 @@ pub enum ImageSlotState {
     Failed,
 }
 
+/// 临时网络抖动导致图片拉取失败后的冷却重试间隔。
+const FAILED_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Clone)]
 enum CachedSlot {
     Loading,
     Ready(Arc<RenderImage>),
-    Failed,
+    Failed(std::time::Instant),
 }
 
 /// 受控契约图片的缓存与拉取键（公网 URL 全局共享，`cache://` 按 `(plugin_id, account_id)` 隔离，`icon://manifest` 按 `plugin_id` 隔离）。
@@ -124,8 +127,11 @@ impl ContractImageCache {
                 ImageSlotState::Ready(image)
             }
             Some(CachedSlot::Loading) => ImageSlotState::Loading,
-            Some(CachedSlot::Failed) => ImageSlotState::Failed,
-            None => {
+            Some(CachedSlot::Failed(failed_at)) if failed_at.elapsed() < FAILED_RETRY_COOLDOWN => {
+                ImageSlotState::Failed
+            }
+            Some(CachedSlot::Failed(_)) | None => {
+                self.slots.remove(&key);
                 let order = self.frame_order;
                 self.frame_order = self.frame_order.wrapping_add(1);
                 let frame = self.frame_seq;
@@ -207,7 +213,8 @@ impl ContractImageCache {
             }
             None => {
                 self.last_used.remove(&key);
-                self.slots.insert(key, CachedSlot::Failed);
+                self.slots
+                    .insert(key, CachedSlot::Failed(std::time::Instant::now()));
             }
         }
     }

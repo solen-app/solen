@@ -22,8 +22,9 @@ use crate::manifest::{
 };
 use crate::protocol::{CookieReason, HelloAck, PluginError, WireError};
 use crate::runner::{
-    HELLO_TIMEOUT, QUICKJS_MEMORY_LIMIT_KB, REPLY_LIMIT, STDERR_TAIL, STDERR_WAIT, STOP_WAIT,
-    classify_spawn_error, clean_spawn_spec, materialize_qjs_sdk, materialize_sdk,
+    HELLO_TIMEOUT, QUICKJS_MEMORY_LIMIT_KB, QUICKJS_STACK_SIZE_KB, REPLY_LIMIT, STDERR_TAIL,
+    STDERR_WAIT, STOP_WAIT, classify_spawn_error, clean_spawn_spec, materialize_qjs_sdk,
+    materialize_sdk,
 };
 
 /// `login` / `browse` 打开会话（`event: "open"`）的单次请求终态限时（30 秒）。
@@ -698,6 +699,8 @@ impl MultiplexProc {
                 .runtimes
                 .get(&RuntimeKind::QuickJs)
                 .expect("上方已核对 QuickJS 运行时存在");
+            let plugin_root =
+                std::fs::canonicalize(&spec.plugin.dir).unwrap_or_else(|_| spec.plugin.dir.clone());
             let mut cmd = clean_spawn_spec(qjs);
             cmd.current_dir(&slot_data_dir)
                 .env("TMPDIR", &tmp_dir)
@@ -706,6 +709,10 @@ impl MultiplexProc {
                 .arg("--std")
                 .arg("--memory-limit")
                 .arg(QUICKJS_MEMORY_LIMIT_KB)
+                .arg("--stack-size")
+                .arg(QUICKJS_STACK_SIZE_KB)
+                .arg("--plugin-root")
+                .arg(plugin_root)
                 .arg("-I")
                 .arg(&qjs_sdk)
                 .arg("-m")

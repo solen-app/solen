@@ -519,6 +519,7 @@ impl FailureKind {
             | CoreError::ClipLive
             | CoreError::InvalidInput(_)
             | CoreError::LiveNotEnabled
+            | CoreError::BaseFileMismatch { .. }
             | CoreError::Hook { .. } => FailureKind::Unrecoverable,
             CoreError::HttpClientInit(_) | CoreError::Cancelled => FailureKind::Other,
         }

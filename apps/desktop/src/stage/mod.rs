@@ -171,8 +171,10 @@ pub struct Around<'a> {
     pub unix: i64,
     /// 用户的主目录：路径里的它缩写成 `~`
     pub home: Option<&'a Path>,
-    /// PikPak 登录着
+    /// 存在已就绪的云离线插件
     pub pikpak: bool,
+    /// 当前已启用且声明 `provides.cloud` 的全部云离线插件及其账号就绪态
+    pub cloud_plugins: Vec<solen_app::CloudPluginOption>,
     /// 定下的网页视频任务所需的插件此刻可安装或重装
     pub plugin_installable: bool,
     /// 定下的网页视频任务所需的插件已装、声明了 `browser-cookies` 权限且带有设置项
@@ -476,6 +478,7 @@ mod testing {
             unix: 0,
             home: None,
             pikpak: false,
+            cloud_plugins: Vec::new(),
             plugin_installable: false,
             plugin_cookie_settings: false,
             seeding: Some(Seeding::default()),

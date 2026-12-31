@@ -1,6 +1,8 @@
 //! 方向 A · 自适应全宽剧场导轨 + 单片源原生分类导轨（层级树 & 40+ 平铺矩阵）+
 //! 按行视口虚拟化严格 `2:3` 海报墙（三态封面）+ 跨源流式搜索结果舞台。
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::Input;
@@ -101,7 +103,7 @@ impl VideoState {
         let top_bar = self.render_theater_bar(mode_switcher, viewport_width, cx);
         let source_dropdown = self
             .source_dropdown_open
-            .then(|| self.render_source_dropdown(cx));
+            .then(|| self.render_source_dropdown(viewport_width, cx));
         let flat_cat_popover = self
             .flat_categories_open
             .then(|| self.render_flat_categories_popover(cx))
@@ -309,7 +311,16 @@ impl VideoState {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::ink())
                             .cursor_pointer()
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_key_down(cx.listener(|this, event, window, cx| {
+                                if widgets::is_keyboard_activate(event) {
+                                    cx.stop_propagation();
+                                    this.toggle_source_dropdown(window, cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_source_dropdown(window, cx);
                             }))
@@ -392,6 +403,15 @@ impl VideoState {
                                         .text_size(px(11.))
                                         .text_color(theme::ink_2())
                                         .cursor_pointer()
+                                        .key_context(widgets::CONTROL_CONTEXT)
+                                        .tab_index(0)
+                                        .focus_visible(widgets::focus_ring_style)
+                                        .on_key_down(cx.listener(|this, event, window, cx| {
+                                            if widgets::is_keyboard_activate(event) {
+                                                cx.stop_propagation();
+                                                this.clear_inpage_search(window, cx);
+                                            }
+                                        }))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clear_inpage_search(window, cx);
                                         }))
@@ -428,6 +448,15 @@ impl VideoState {
                                             theme::ink_2()
                                         })
                                         .cursor_pointer()
+                                        .key_context(widgets::CONTROL_CONTEXT)
+                                        .tab_index(0)
+                                        .focus_visible(widgets::focus_ring_style)
+                                        .on_key_down(cx.listener(|this, event, _, cx| {
+                                            if widgets::is_keyboard_activate(event) {
+                                                cx.stop_propagation();
+                                                this.toggle_search_scope(cx);
+                                            }
+                                        }))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_search_scope(cx);
                                         }))
@@ -473,6 +502,15 @@ impl VideoState {
                                     theme::ink_3()
                                 })
                                 .cursor_pointer()
+                                .key_context(widgets::CONTROL_CONTEXT)
+                                .tab_index(0)
+                                .focus_visible(widgets::focus_ring_style)
+                                .on_key_down(cx.listener(|this, event, _, cx| {
+                                    if widgets::is_keyboard_activate(event) {
+                                        cx.stop_propagation();
+                                        this.toggle_show_adult(cx);
+                                    }
+                                }))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_show_adult(cx);
                                 }))
@@ -516,6 +554,15 @@ impl VideoState {
                                 theme::ink_2()
                             })
                             .cursor_pointer()
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
+                            .on_key_down(cx.listener(|this, event, _, cx| {
+                                if widgets::is_keyboard_activate(event) {
+                                    cx.stop_propagation();
+                                    this.toggle_follow_view(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_follow_view(cx);
                             }))
@@ -563,6 +610,19 @@ impl VideoState {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::ink())
                             .cursor_pointer()
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
+                            .on_key_down(cx.listener(|this, event, _, cx| {
+                                if widgets::is_keyboard_activate(event) {
+                                    cx.stop_propagation();
+                                    this.open_instances_modal(
+                                        InstanceContractKind::Video,
+                                        false,
+                                        cx,
+                                    );
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_instances_modal(InstanceContractKind::Video, false, cx);
                             }))
@@ -572,7 +632,7 @@ impl VideoState {
     }
 
     /// 30–100 片源工业级切换浮层：顶部实时快筛 + 固定最大高度独立滚动列表 + 吸底「管理与批量导入片源」。
-    fn render_source_dropdown(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_source_dropdown(&self, viewport_width: f32, cx: &Context<Self>) -> AnyElement {
         let now_ms = unix_now_ms();
         let needle = self.source_filter_query.trim().to_lowercase();
         let visible = self.visible_video_instances();
@@ -768,17 +828,25 @@ impl VideoState {
             }
         };
 
+        let switcher_w = if matches!(crate::i18n::current(), solen_app::Language::English) {
+            236.
+        } else {
+            216.
+        };
+        let dd_left = (STAGE_PAD_X + switcher_w + 21.)
+            .min((viewport_width - 348. - STAGE_PAD_X).max(STAGE_PAD_X));
+
         div()
             .id("vid-source-dropdown-panel")
             .occlude()
             .absolute()
             .top(px(50.))
-            .left(px(STAGE_PAD_X + 228.))
+            .left(px(dd_left))
             .w(px(348.))
             .rounded(px(CONTAINER_RADIUS + 2.))
             .border_1()
             .border_color(theme::outline())
-            .bg(theme::alpha(theme::bg(), 0.98))
+            .bg(theme::bg())
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1243,7 +1311,15 @@ impl VideoState {
             return self.render_adult_hidden_stage(cx);
         }
 
-        let filter_deck = (has_visible && !has_query && self.active_primary_id != "follow")
+        // 仅当片源已具备真实分类（`> 1`，排除孤零零的「全部」占位）或动态筛选器时渲染分类导轨，
+        // 彻底根绝未探测/断流源加载期闪现单「全部」标签与 48px 纵向跳动。
+        let has_catalog_controls =
+            self.catalog_tree.primaries.len() > 1 || self.catalog_tree.filters.is_some();
+
+        let filter_deck = (has_visible
+            && !has_query
+            && self.active_primary_id != "follow"
+            && has_catalog_controls)
             .then(|| self.render_filter_deck(viewport_width, cx));
 
         let follow_header =
@@ -1449,7 +1525,19 @@ impl VideoState {
                     theme::ink_2()
                 })
                 .cursor_pointer()
+                .key_context(widgets::CONTROL_CONTEXT)
+                .tab_index(0)
+                .focus_visible(widgets::focus_ring_style)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, event, _, cx| {
+                    if widgets::is_keyboard_activate(event) {
+                        cx.stop_propagation();
+                        this.source_dropdown_open = false;
+                        this.open_filter_menu = None;
+                        this.flat_categories_open = !this.flat_categories_open;
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.source_dropdown_open = false;
                     this.open_filter_menu = None;
@@ -1568,6 +1656,15 @@ impl VideoState {
                         theme::ink_3()
                     })
                     .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_key_down(cx.listener(|this, event, _, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.select_sub_category(None, cx);
+                        }
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.select_sub_category(None, cx);
                     }))
@@ -1578,6 +1675,7 @@ impl VideoState {
             for (idx, sub) in sub_children.iter().enumerate() {
                 let on = self.active_sub_id.as_deref() == Some(sub.id.as_str());
                 let sid = sub.id.clone();
+                let sid_key = sub.id.clone();
                 pills.push(
                     div()
                         .id(SharedString::from(format!("vid-sub-{idx}")))
@@ -1600,6 +1698,15 @@ impl VideoState {
                         })
                         .text_color(if on { theme::accent() } else { theme::ink_3() })
                         .cursor_pointer()
+                        .key_context(widgets::CONTROL_CONTEXT)
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
+                        .on_key_down(cx.listener(move |this, event, _, cx| {
+                            if widgets::is_keyboard_activate(event) {
+                                cx.stop_propagation();
+                                this.select_sub_category(Some(sid_key.clone()), cx);
+                            }
+                        }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_sub_category(Some(sid.clone()), cx);
                         }))
@@ -1662,6 +1769,7 @@ impl VideoState {
         cx: &Context<Self>,
     ) -> AnyElement {
         let click_id = id.clone();
+        let key_id = id.clone();
         div()
             .id(SharedString::from(format!("vid-pcat-{id}")))
             .h(px(30.))
@@ -1690,6 +1798,15 @@ impl VideoState {
             })
             .text_color(if active { theme::ink() } else { theme::ink_2() })
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.select_primary_category(key_id.clone(), cx);
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_primary_category(click_id.clone(), cx);
             }))
@@ -1989,7 +2106,7 @@ impl VideoState {
         cx: &mut Context<Self>,
     ) -> Div {
         let q = self.search_query.trim().to_owned();
-        let works = self.search_works.clone();
+        let works = Arc::clone(&self.search_works_arc);
         let magnets = self.search_magnets.clone();
         let total = self.search_total_video_sources;
         let done = self.search_completed_video_sources;
@@ -2004,21 +2121,17 @@ impl VideoState {
         let headline = if self.search_loading {
             if total > 0 {
                 tr_format!(
-                    "正在流式检索「{q}」· 已响应 {done}/{total} 个片源",
-                    "正在串流檢索「{q}」· 已回應 {done}/{total} 個片源",
-                    "Searching \"{q}\" · {done}/{total} sources"
+                    "正在搜索「{q}」· 已检查 {done}/{total} 个片源",
+                    "正在搜尋「{q}」· 已檢查 {done}/{total} 個片源",
+                    "Searching \"{q}\" · checked {done}/{total} sources"
                 )
             } else {
-                tr_format!(
-                    "正在流式检索「{q}」…",
-                    "正在串流檢索「{q}」…",
-                    "Searching \"{q}\"…"
-                )
+                tr_format!("正在搜索「{q}」…", "正在搜尋「{q}」…", "Searching \"{q}\"…")
             }
         } else {
             tr_format!(
-                "「{q}」找到 {} 部作品",
-                "「{q}」找到 {} 部作品",
+                "「{q}」共找到 {} 部作品",
+                "「{q}」共找到 {} 部作品",
                 "{} result(s) for \"{q}\"",
                 works.len()
             )
@@ -2028,17 +2141,10 @@ impl VideoState {
         if self.search_loading {
             if !works.is_empty() {
                 meta_parts.push(tr_format!(
-                    "已汇总 {} 部",
-                    "已彙整 {} 部",
+                    "已找到 {} 部",
+                    "已找到 {} 部",
                     "{} found",
                     works.len()
-                ));
-            }
-            if let Some(first_ms) = self.search_fastest_ms {
-                meta_parts.push(tr_format!(
-                    "首屏 {first_ms} ms",
-                    "首屏 {first_ms} ms",
-                    "First hit {first_ms} ms"
                 ));
             }
         } else {
@@ -2047,23 +2153,26 @@ impl VideoState {
                 .iter()
                 .filter(|s| matches!(s.state, SourceQueryState::Ok { .. }))
                 .count();
-            let failed_cnt = self
+            let timed_out_cnt = self
+                .search_statuses
+                .iter()
+                .filter(|s| matches!(s.state, SourceQueryState::TimedOut { .. }))
+                .count();
+            let unavailable_cnt = self
                 .search_statuses
                 .iter()
                 .filter(|s| {
                     matches!(
                         s.state,
-                        SourceQueryState::TimedOut { .. }
-                            | SourceQueryState::CircuitOpen { .. }
-                            | SourceQueryState::Failed { .. }
+                        SourceQueryState::CircuitOpen { .. } | SourceQueryState::Failed { .. }
                     )
                 })
                 .count();
             if total > 0 {
                 meta_parts.push(tr_format!(
-                    "已响应 {ok_cnt}/{total} 个片源",
-                    "已回應 {ok_cnt}/{total} 個片源",
-                    "{ok_cnt}/{total} source(s) responded"
+                    "已检查 {total} 个片源（{ok_cnt} 个可用）",
+                    "已檢查 {total} 個片源（{ok_cnt} 個可用）",
+                    "Checked {total} source(s) ({ok_cnt} available)"
                 ));
             }
             if let Some(elapsed) = self.search_elapsed_ms {
@@ -2074,11 +2183,18 @@ impl VideoState {
                     format!("{elapsed} ms")
                 });
             }
-            if failed_cnt > 0 {
+            if timed_out_cnt > 0 {
                 meta_parts.push(tr_format!(
-                    "{failed_cnt} 个慢源超时跳过",
-                    "{failed_cnt} 個慢源逾時略過",
-                    "{failed_cnt} timed out"
+                    "{timed_out_cnt} 个超时跳过",
+                    "{timed_out_cnt} 個逾時略過",
+                    "{timed_out_cnt} timed out"
+                ));
+            }
+            if unavailable_cnt > 0 {
+                meta_parts.push(tr_format!(
+                    "{unavailable_cnt} 个不可用",
+                    "{unavailable_cnt} 個無法使用",
+                    "{unavailable_cnt} unavailable"
                 ));
             }
         }
@@ -2190,7 +2306,7 @@ impl VideoState {
                 VirtualGridLayout {
                     cols,
                     poster_h,
-                    meta_h: 80.,
+                    meta_h: 90.,
                     is_search_mode: true,
                     viewport_height,
                     header_offset_px: 64.,
@@ -2244,7 +2360,7 @@ impl VideoState {
                                         .text_size(px(11.8))
                                         .text_color(theme::ink_3())
                                         .child(format::bytes(item.size))
-                                        .child(div().text_color(rgb(0x4AE3A7)).child(tr_format!(
+                                        .child(div().text_color(theme::ink_2()).child(tr_format!(
                                             "{} 做种",
                                             "{} 做種",
                                             "{} seeds",
@@ -2378,7 +2494,7 @@ impl VideoState {
             VirtualGridLayout {
                 cols,
                 poster_h,
-                meta_h: 58.,
+                meta_h: 62.,
                 is_search_mode: false,
                 viewport_height,
                 header_offset_px: 0.,
@@ -2396,7 +2512,7 @@ impl VideoState {
         places: &mut PlacesState,
         cx: &mut Context<Self>,
     ) -> Div {
-        let works = self.wall_works.clone();
+        let works = Arc::clone(&self.wall_works_arc);
         let cols = grid_cols_for_width(viewport_width);
         let poster_h = poster_height_for(viewport_width, cols);
 
@@ -2414,7 +2530,7 @@ impl VideoState {
                 .flex_col()
                 .items_center()
                 .gap(px(12.))
-                .child(widgets::error_text(err).text_size(px(13.)))
+                .child(widgets::error_text(localize_source_failure_reason(&err)).text_size(px(13.)))
                 .child(
                     Button::new(
                         "vid-wall-retry",
@@ -2436,9 +2552,10 @@ impl VideoState {
                 .any(|s| matches!(s.state, SourceQueryState::Ok { .. }));
             let first_failure = (!any_ok).then(|| {
                 self.wall_statuses.iter().find_map(|s| match &s.state {
-                    SourceQueryState::Failed { message } => {
-                        Some((s.source_name.clone(), message.clone()))
-                    }
+                    SourceQueryState::Failed { message } => Some((
+                        s.source_name.clone(),
+                        localize_source_failure_reason(message),
+                    )),
                     SourceQueryState::TimedOut { timeout_ms } => Some((
                         s.source_name.clone(),
                         tr_format!(
@@ -2679,7 +2796,7 @@ impl VideoState {
             VirtualGridLayout {
                 cols,
                 poster_h,
-                meta_h: 58.,
+                meta_h: 62.,
                 is_search_mode: false,
                 viewport_height,
                 header_offset_px: 0.,
@@ -3003,6 +3120,7 @@ impl VideoState {
         });
 
         let work_click = work.clone();
+        let work_key = work.clone();
         div()
             .id(SharedString::from(format!("vid-poster-card-{idx}")))
             .flex_1()
@@ -3011,6 +3129,15 @@ impl VideoState {
             .flex_col()
             .gap(px(8.))
             .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.open_work(work_key.clone(), WorkDetailTab::Online, cx);
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_work(work_click.clone(), WorkDetailTab::Online, cx);
             }))
@@ -3066,11 +3193,12 @@ impl VideoState {
                     .px(px(2.))
                     .child(
                         div()
-                            .h(px(35.))
+                            .flex_none()
+                            .h(px(37.))
                             .overflow_hidden()
                             .line_clamp(2)
                             .text_size(px(13.2))
-                            .line_height(px(17.5))
+                            .line_height(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::ink())
                             .child(work.title.clone()),
@@ -3202,20 +3330,21 @@ pub(super) fn render_film_poster_placeholder(
         hash = hash.wrapping_mul(16_777_619);
     }
     const PALETTES: [(u32, u32); 6] = [
-        (0x101827, 0x1E2F45),
-        (0x1B1426, 0x2F1F3E),
-        (0x0E1F21, 0x1A3538),
-        (0x211712, 0x38251A),
-        (0x13192B, 0x222D4A),
-        (0x1E151B, 0x33202A),
+        (0x131720, 0x1D2432),
+        (0x17151C, 0x24202C),
+        (0x12191C, 0x1B262B),
+        (0x1B1714, 0x2A231E),
+        (0x141722, 0x202636),
+        (0x191518, 0x272025),
     ];
     let (top_hex, bot_hex) = PALETTES[(hash as usize) % PALETTES.len()];
-    let emblem_char = title
-        .trim()
+    let trimmed_title = title.trim();
+    let emblem_char = trimmed_title
         .chars()
-        .find(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .find(|c| c.is_alphabetic())
+        .or_else(|| trimmed_title.chars().find(|c| c.is_alphanumeric()))
         .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "影".to_owned());
+        .unwrap_or_else(|| tr!("影", "影", "V").to_owned());
     let meta = match year {
         Some(y) => format!("{y} · {kind_label}"),
         None => kind_label.to_owned(),
@@ -3309,6 +3438,105 @@ pub(super) fn render_film_poster_placeholder(
         )
         .child(make_sprocket_rail())
         .into_any_element()
+}
+
+fn localize_source_failure_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return tr!(
+            "片源服务器暂时无法连接，请稍后重试或切换其他片源",
+            "片源伺服器暫時無法連線，請稍後重試或切換其他片源",
+            "Source server is currently unreachable; retry later or switch sources"
+        )
+        .to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("被对端断开")
+        || trimmed.contains("被重置")
+        || lower.contains("eof occurred")
+        || lower.contains("ssleoferror")
+        || lower.contains("connection reset")
+    {
+        return tr!(
+            "片源连接被远端服务器断开（站点可能已停服或拒绝访问）",
+            "片源連線被遠端伺服器中斷（站點可能已停服或拒絕存取）",
+            "Connection closed by remote server (the source may be offline or blocking requests)"
+        )
+        .to_owned();
+    }
+    if trimmed.contains("超时") || lower.contains("timed out") || lower.contains("timeout") {
+        return tr!(
+            "连接片源服务器超时，请稍后重试或切换其他片源",
+            "連線片源伺服器逾時，請稍後重試或切換其他片源",
+            "Connection to source server timed out; retry later or switch sources"
+        )
+        .to_owned();
+    }
+    if trimmed.contains("无法解析")
+        || lower.contains("nodename nor servname")
+        || lower.contains("name or service not known")
+        || lower.contains("getaddrinfo")
+    {
+        return tr!(
+            "无法解析该片源域名（域名可能已失效或当前网络不可达）",
+            "無法解析該片源網域（網域可能已失效或目前網路無法連線）",
+            "Could not resolve source domain (domain may have expired or network is offline)"
+        )
+        .to_owned();
+    }
+    if lower.contains("certificate_verify_failed")
+        || lower.contains("_ssl.c")
+        || lower.contains("ssl:")
+        || lower.contains("tls")
+    {
+        return tr!(
+            "片源 HTTPS 证书校验失败或加密连接异常",
+            "片源 HTTPS 憑證校驗失敗或加密連線異常",
+            "HTTPS certificate verification or TLS handshake failed for this source"
+        )
+        .to_owned();
+    }
+    if lower.contains("http 403") || lower.contains("status 403") || lower.contains(" 403") {
+        return tr!(
+            "片源服务器拒绝访问（HTTP 403）",
+            "片源伺服器拒絕存取（HTTP 403）",
+            "Access denied by source server (HTTP 403)"
+        )
+        .to_owned();
+    }
+    if lower.contains("http 404") || lower.contains("status 404") || lower.contains(" 404") {
+        return tr!(
+            "片源接口地址不存在（HTTP 404）",
+            "片源介面位址不存在（HTTP 404）",
+            "Source endpoint not found (HTTP 404)"
+        )
+        .to_owned();
+    }
+    if lower.contains("http 5")
+        || lower.contains(" 500")
+        || lower.contains(" 502")
+        || lower.contains(" 503")
+        || lower.contains(" 504")
+    {
+        return tr!(
+            "片源服务器暂时故障（HTTP 5xx）",
+            "片源伺服器暫時故障（HTTP 5xx）",
+            "Source server error (HTTP 5xx)"
+        )
+        .to_owned();
+    }
+    if trimmed.contains("不是有效 JSON")
+        || trimmed.contains("不是合法 XML")
+        || trimmed.contains("解析失败")
+    {
+        return tr!(
+            "片源返回内容格式异常（接口可能已失效或被网页验证拦截）",
+            "片源回傳內容格式異常（介面可能已失效或被網頁驗證攔截）",
+            "Invalid response format from source (endpoint may be defunct or behind a challenge page)"
+        )
+        .to_owned();
+    }
+    trimmed.to_owned()
 }
 
 fn followed_to_merged_work(fw: &FollowedWork) -> MergedVideoWork {

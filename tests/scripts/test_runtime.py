@@ -21,8 +21,5 @@ def test_runtime_targets_cover_all_five_release_platforms() -> None:
         assert all(c in "0123456789abcdef" for c in target.python_sha256)
         assert len(target.quickjs_sha256) == SHA256_HEX_LEN, f"{triple} quickjs_sha256 长度无效"
         assert all(c in "0123456789abcdef" for c in target.quickjs_sha256)
-        if triple == "aarch64-pc-windows-msvc":
-            assert target.quickjs_asset is None
-            assert target.quickjs_sha256 == runtime.QUICKJS_SOURCE_SHA256
-        else:
-            assert target.quickjs_asset is not None
+        assert target.quickjs_asset is None
+        assert target.quickjs_sha256 == runtime.QUICKJS_SOURCE_SHA256

@@ -1384,6 +1384,94 @@ fn dict_rect(dict: &CFDictionary, key: &CFString) -> Option<Rect> {
     })
 }
 
+/// 将主应用窗口泊位至主屏幕右下角极边缘（仅保留 12×12 pt 可见角），使用 `orderFrontRegardless`
+/// 且绝不调用 `makeKeyWindow` 或 `NSApp.activate`，实现 100% 零焦点抢占、零视野遮挡。
+pub fn park_background_test_window() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(screen) = NSScreen::mainScreen(mtm).or_else(|| NSScreen::screens(mtm).firstObject())
+    else {
+        return;
+    };
+    let visible = screen.visibleFrame();
+    let top_left = NSPoint::new(
+        visible.origin.x + visible.size.width - 12.0,
+        visible.origin.y + 12.0,
+    );
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let windows = app.windows();
+    for idx in 0..windows.count() {
+        let win = windows.objectAtIndex(idx);
+        let w_frame = win.frame();
+        if w_frame.size.width >= 300.0 && w_frame.size.height >= 300.0 {
+            win.setFrameTopLeftPoint(top_left);
+            win.setLevel(FLOATING_WINDOW_LEVEL);
+            win.orderFrontRegardless();
+        }
+    }
+}
+
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
+}
+
+unsafe extern "C" fn flush_background_frame_trampoline(context: *mut c_void) {
+    park_background_test_window();
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        let windows = app.windows();
+        let target_cls = NSString::from_str("GPUIView");
+        for idx in 0..windows.count() {
+            let win = windows.objectAtIndex(idx);
+            let w_frame = win.frame();
+            if w_frame.size.width < 300.0 || w_frame.size.height < 300.0 {
+                continue;
+            }
+            if let Some(content) = win.contentView() {
+                let subs = content.subviews();
+                for s_idx in 0..subs.count() {
+                    let sub = subs.objectAtIndex(s_idx);
+                    let sub_ptr: *const AnyObject = Retained::as_ptr(&sub).cast();
+                    // SAFETY: `sub` 来自主线程当前有效 `NSView.subviews()`，发送无副作用只读 `className` 选择子返回有效 `NSString`。
+                    let cls_name: Retained<NSString> = unsafe { msg_send![sub_ptr, className] };
+                    if cls_name.isEqualToString(&target_cls) {
+                        // SAFETY: `sub_ptr` 为主线程存活的 `GPUIView`（`NSView` 子类），读取其关联 `CALayer` 指针。
+                        let layer: *mut AnyObject = unsafe { msg_send![sub_ptr, layer] };
+                        if !layer.is_null() {
+                            // SAFETY: 此时处于 GCD 主队列异步周期，GPUI `AppCell` 无任何外层借用；调用 `GPUIView` 已注册的 `displayLayer:` 同步提交当前帧。
+                            let _: () = unsafe { msg_send![sub_ptr, displayLayer: layer] };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: `context` 由 `flush_background_frame_then` 通过 `Box::into_raw` 构造且仅在此单次 GCD 回调中还原一次。
+    let done = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce() + Send>>()) };
+    done();
+}
+
+/// 在 GPUI 释放当前 `AppCell` 借用后的下一主队列周期同步驱动 `GPUIView` 提交最新 Metal 帧并触发完成回调，
+/// 确保跨桌面空间或后台静默态下 `screencapture -l` 始终捕获到最新渲染帧。
+pub fn flush_background_frame_then(done: impl FnOnce() + Send + 'static) {
+    let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(done));
+    let raw = Box::into_raw(boxed).cast::<c_void>();
+    // SAFETY: `_dispatch_main_q` 为 macOS `libSystem` 全局主队列静态符号，`raw` 为合法堆指针并移交 `flush_background_frame_trampoline` 消费。
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of!(_dispatch_main_q),
+            raw,
+            flush_background_frame_trampoline,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

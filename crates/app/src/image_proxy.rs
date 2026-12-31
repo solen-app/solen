@@ -137,19 +137,30 @@ fn build_proxy_image_client(proxy_url: &str, http1_only: bool) -> Result<reqwest
         .map_err(|err| Error::InvalidInput(format!("初始化图片代理客户端失败：{err}")))
 }
 
-/// 原因链是否包含 HTTP/2 协议错误（例如反代在 HTTP/2 响应中违规发送 `keep-alive` 头）。
+/// 原因链是否包含 HTTP/2 协议错误（例如反代在 HTTP/2 响应头或 DATA 帧阶段违规触发 `PROTOCOL_ERROR`）。
 fn is_http2_protocol_error(error: &reqwest::Error) -> bool {
     let mut saw_h2 = false;
     let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(layer) = next {
         let lower = layer.to_string().to_ascii_lowercase();
-        if lower.contains("http2 error") {
+        if lower.contains("http2 error")
+            || lower.starts_with("stream error received:")
+            || lower.starts_with("stream error detected:")
+            || lower.starts_with("connection error received:")
+            || lower.starts_with("connection error detected:")
+        {
             saw_h2 = true;
         }
         if saw_h2
+            && !lower.contains("refused stream")
             && (lower.contains("protocol error")
                 || lower.contains("compression error")
+                || lower.contains("unable to maintain the header compression context")
                 || lower.contains("frame size error")
+                || lower.contains("frame with invalid size")
+                || lower.contains("endpoint requires http/1.1")
+                || lower.contains("http_1_1_required")
+                || lower.contains("inadequate security")
                 || lower.contains("malformed")
                 || lower.contains("invalid header"))
         {
@@ -325,12 +336,18 @@ impl ImageProxy {
             if proxy_url.is_some()
                 && let Some(host) = current.host_str()
             {
-                // 代理模式下对目标主机执行本地 DNS 预检：一旦本机可解析且命中任意非公网 IP，立即拦截防 SSRF
+                // 代理模式下执行 2s 有界本地 DNS 预检：一旦解析到回环/私网/链路本地/元数据地址立即拦截（允许 TUN Fake-IP 198.18.0.0/15）
                 let port = current.port_or_known_default().unwrap_or(443);
                 let lookup_host = host.trim_matches(['[', ']']);
-                if let Ok(addrs) = tokio::net::lookup_host((lookup_host, port)).await {
+                if lookup_host.parse::<IpAddr>().is_err()
+                    && let Ok(Ok(addrs)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::net::lookup_host((lookup_host, port)),
+                    )
+                    .await
+                {
                     for addr in addrs {
-                        if !is_public_ip(addr.ip()) {
+                        if !is_dns_resolved_public_ip(addr.ip()) {
                             return Err(Error::InvalidInput(format!(
                                 "图片主机 {host} 解析到受限地址 {}，已阻止经代理请求",
                                 addr.ip()
@@ -349,9 +366,11 @@ impl ImageProxy {
                     )
                     .send()
             };
+            let mut used_http1 = false;
             let mut response = match send_with(&client).await {
                 Ok(resp) => resp,
                 Err(err) if is_http2_protocol_error(&err) => {
+                    used_http1 = true;
                     let h1 = self.client_for(proxy_url.as_ref(), true)?;
                     send_with(&h1)
                         .await
@@ -388,33 +407,26 @@ impl ImageProxy {
                 )));
             }
 
-            if let Some(len) = response.content_length()
-                && len > MAX_IMAGE_BYTES as u64
-            {
-                return Err(Error::InvalidInput(format!(
-                    "图片体积 {len} 字节超过上限 {MAX_IMAGE_BYTES} 字节"
-                )));
-            }
-
-            let header_ct = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-
-            let mut buf = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|err| Error::InvalidInput(format!("读取图片数据失败：{err}")))?
-            {
-                if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                    return Err(Error::InvalidInput(format!(
-                        "图片响应超过上限 {MAX_IMAGE_BYTES} 字节"
-                    )));
+            let is_h2 = !used_http1 && response.version() == reqwest::Version::HTTP_2;
+            let (buf, header_ct) = match read_bounded_image_body(&mut response).await {
+                Ok(ok) => ok,
+                Err(ReadBodyFailure::Reqwest(err)) if is_h2 && is_http2_protocol_error(&err) => {
+                    let h1 = self.client_for(proxy_url.as_ref(), true)?;
+                    let mut retry_resp = send_with(&h1)
+                        .await
+                        .map_err(|e2| Error::InvalidInput(format!("拉取图片失败：{e2}")))?;
+                    if !retry_resp.status().is_success() {
+                        return Err(Error::InvalidInput(format!(
+                            "拉取图片返回异常状态码：HTTP {}",
+                            retry_resp.status().as_u16()
+                        )));
+                    }
+                    read_bounded_image_body(&mut retry_resp)
+                        .await
+                        .map_err(ReadBodyFailure::into_error)?
                 }
-                buf.extend_from_slice(&chunk);
-            }
+                Err(fail) => return Err(fail.into_error()),
+            };
 
             let ct = detect_safe_image_type(header_ct.as_deref(), &buf)?;
             return Ok((buf, ct));
@@ -564,6 +576,46 @@ impl ImageProxy {
     }
 }
 
+enum ReadBodyFailure {
+    Reqwest(reqwest::Error),
+    TooLarge(u64),
+}
+
+impl ReadBodyFailure {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Reqwest(err) => Error::InvalidInput(format!("读取图片数据失败：{err}")),
+            Self::TooLarge(len) => Error::InvalidInput(format!(
+                "图片体积 {len} 字节超过上限 {MAX_IMAGE_BYTES} 字节"
+            )),
+        }
+    }
+}
+
+async fn read_bounded_image_body(
+    response: &mut reqwest::Response,
+) -> Result<(Vec<u8>, Option<String>), ReadBodyFailure> {
+    if let Some(len) = response.content_length()
+        && len > MAX_IMAGE_BYTES as u64
+    {
+        return Err(ReadBodyFailure::TooLarge(len));
+    }
+    let header_ct = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(ReadBodyFailure::Reqwest)? {
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > MAX_IMAGE_BYTES {
+            return Err(ReadBodyFailure::TooLarge(next_len as u64));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, header_ct))
+}
+
 fn validate_public_host_of(url: Url) -> Result<Url, Error> {
     let host = url
         .host_str()
@@ -608,8 +660,26 @@ fn is_restricted_hostname(lower_host: &str) -> bool {
         || lower_host.ends_with(".metadata.goog")
         || lower_host.ends_with(".local")
         || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".lan")
         || lower_host.ends_with(".home.arpa")
         || lower_host.ends_with(".localdomain")
+        || lower_host.ends_with(".nip.io")
+        || lower_host.ends_with(".sslip.io")
+        || lower_host.ends_with(".xip.io")
+        || lower_host.ends_with(".lvh.me")
+        || lower_host == "localtest.me"
+        || lower_host.ends_with(".localtest.me")
+}
+
+/// 域名经本地 DNS 解析后的公网检查：与 [`is_public_ip`] 相同，但放行 `198.18.0.0/15`（Clash/Surge/Sing-box TUN Fake-IP 段；字面 IP 仍由 `is_public_ip` 拦截）。
+fn is_dns_resolved_public_ip(ip: IpAddr) -> bool {
+    if let IpAddr::V4(v4) = ip {
+        let [a, b, ..] = v4.octets();
+        if a == 198 && (b == 18 || b == 19) {
+            return true;
+        }
+    }
+    is_public_ip(ip)
 }
 
 /// 判断给定 IP 是否为允许图片代理访问的公网单播地址（严格拦截回环、私网、链路本地、CGNAT、ULA、多播与保留段）。

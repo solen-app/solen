@@ -4,7 +4,6 @@
 
 mod breaks;
 mod operations;
-mod pikpak;
 mod quit;
 mod row;
 
@@ -19,7 +18,6 @@ use solen_instance::{Handoff, Handoffs, Received};
 
 pub use self::breaks::{hour_share, this_hour};
 pub use self::operations::{Pasted, Refusal, Submitted, resume_label};
-pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
 pub(crate) use self::row::hls_summary;
 pub use self::row::{
@@ -307,7 +305,6 @@ pub struct Tasks {
     probing_live_reservations: std::collections::HashSet<solen_app::LiveReservationId>,
     /// 已在本次会话触发过离线媒体摘要回填探测的已完成直链任务集合
     probed_file_summaries: std::collections::HashSet<TaskId>,
-    pikpak: PikPak,
     /// 收得了后打开的实例转交来的（再次打开应用会回到窗口）；macOS 上总能点程序坞回到窗口，用不到
     #[cfg(not(target_os = "macos"))]
     receives_handoffs: bool,
@@ -473,7 +470,6 @@ impl Tasks {
             live_reservations,
             probing_live_reservations,
             probed_file_summaries: std::collections::HashSet::new(),
-            pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
             receives_handoffs,
             _events: receiving,
@@ -485,7 +481,6 @@ impl Tasks {
         for problem in problems {
             tasks.add_notice(problem);
         }
-        tasks.reload_pikpak();
         let ids: Vec<TaskId> = tasks.rows.iter().map(|r| r.task.id).collect();
         for id in ids {
             tasks.after_stop(id, cx);

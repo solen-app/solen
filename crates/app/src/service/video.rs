@@ -28,9 +28,8 @@ use crate::video::{
     ResolvedEpisodePlayable, SearchHistoryItem, SourceQueryState, SourceQueryStatus,
     TorrentFilesResult, TorrentSearchAggregate, TorrentSourceHit, UpdatePluginInstance,
     VIDEO_CATALOG_CACHE_TTL_SECS, VideoBrowseResult, VideoSearchPageResult, VideoSourceLineGroup,
-    VideoUiPrefs, WorkSourceRef, build_clean_magnet_uri, collect_episode_names_from_detail,
-    merge_torrent_hits, merge_video_works, normalize_instance_url, parse_batch_import_input,
-    video_source_key,
+    VideoUiPrefs, WorkSourceRef, build_clean_magnet_uri, merge_torrent_hits, merge_video_works,
+    normalize_instance_url, parse_batch_import_input, video_source_key,
 };
 use crate::{Error, TaskId, video_store};
 
@@ -138,11 +137,25 @@ impl Handle {
         Ok(inst)
     }
 
-    /// 更新指定实例的名称、字段、启停或成人标记。
+    /// 更新指定实例的名称、字段、启停或成人标记（同步校验字段契约并清除该实例的持久化分类缓存）。
     pub fn update_plugin_instance(
         &self,
         input: UpdatePluginInstance,
     ) -> Result<PluginInstance, Error> {
+        if let Some(ref new_fields) = input.fields {
+            let existing = self
+                .shared
+                .write(|tx| video_store::get_instance(tx, &input.id))?
+                .ok_or_else(|| Error::InvalidInput(format!("实例 {} 不存在", input.id)))?;
+            if let Ok(runner) = self
+                .shared
+                .ensure_contract_plugin(&existing.plugin_id, existing.contract)
+            {
+                let spec = Shared::instances_spec_for(&runner, existing.contract);
+                crate::video::validate_instance_fields_against_spec(new_fields, spec.as_ref())
+                    .map_err(Error::InvalidInput)?;
+            }
+        }
         let now = unix_now();
         let inst = self
             .shared
@@ -544,6 +557,17 @@ impl Handle {
         Ok(following)
     }
 
+    /// 将指定追更作品的新集提醒计数清零（用户打开详情页查看后调用）。
+    pub fn mark_followed_work_seen(&self, merge_key: &str) -> Result<bool, Error> {
+        let changed = self
+            .shared
+            .write(|tx| video_store::mark_followed_work_seen(tx, merge_key))?;
+        if changed {
+            self.shared.events.send(Event::VideoStateChanged);
+        }
+        Ok(changed)
+    }
+
     /// 巡检全部追更作品的最新剧集，增量比对新集并可选自动入队。
     pub fn check_followed_works_updates(
         &self,
@@ -652,7 +676,7 @@ impl Handle {
     // `⌘K` 跨源并发流式聚合搜索（影视 + 磁力）
     // -----------------------------------------------------------------------
 
-    /// 启动跨源流式并发搜索（默认不含成人源、跨全部片源）。
+    /// 启动跨源流式并发搜索（`18+` 过滤与持久化影视界面偏好 `video_ui_prefs.show_adult` 严格对齐）。
     pub fn start_cross_source_search(
         &self,
         query: String,
@@ -662,7 +686,18 @@ impl Handle {
         mpsc::UnboundedReceiver<CrossSourceSearchChunk>,
         CancellationToken,
     ) {
-        self.start_cross_source_search_scoped(query, include_video, include_torrent, false, None)
+        let show_adult = self
+            .shared
+            .write(video_store::get_video_ui_prefs)
+            .map(|p| p.show_adult)
+            .unwrap_or(false);
+        self.start_cross_source_search_scoped(
+            query,
+            include_video,
+            include_torrent,
+            show_adult,
+            None,
+        )
     }
 
     /// 启动带 `include_adult` 与可选单片源限定范围的跨源流式并发搜索（随到随显，取消旧词立停）。
@@ -1007,10 +1042,20 @@ impl Shared {
                         },
                     };
                 };
-                let proxy = shared
-                    .proxy_for_video_plugin(&inst.plugin_id)
-                    .ok()
-                    .flatten();
+                let proxy = match shared.proxy_for_video_plugin(&inst.plugin_id) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return SourceQueryStatus {
+                            plugin_id: inst.plugin_id,
+                            instance_id: Some(inst.id),
+                            source_name: inst.name,
+                            contract: inst.contract,
+                            state: SourceQueryState::Failed {
+                                message: format!("代理配置无效：{err}"),
+                            },
+                        };
+                    }
+                };
                 let started = Instant::now();
                 let res = match inst.contract {
                     InstanceContractKind::Video => {
@@ -1383,6 +1428,7 @@ impl Shared {
             .ensure_runtimes()
             .await
             .map_err(plugin_err_to_app)?;
+        let epoch_before = self.video_catalog_cache.lock().map_or(0, |guard| guard.0);
         let proxy = self.proxy_for_video_plugin(&inst.plugin_id)?;
         let payload = inst.to_call_payload();
         let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS);
@@ -1395,16 +1441,22 @@ impl Shared {
             Ok(output) => {
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 let updated_at = unix_now();
-                let _ = self.write(|tx| {
-                    video_store::record_instance_success(tx, &inst.id, elapsed, updated_at)?;
-                    video_store::upsert_catalog_cache(
-                        tx,
-                        &inst.id,
-                        &output.categories,
-                        output.filters.as_ref(),
-                        updated_at,
-                    )
-                });
+                let epoch_unchanged = self
+                    .video_catalog_cache
+                    .lock()
+                    .is_ok_and(|guard| guard.0 == epoch_before);
+                if epoch_unchanged {
+                    let _ = self.write(|tx| {
+                        video_store::record_instance_success(tx, &inst.id, elapsed, updated_at)?;
+                        video_store::upsert_catalog_cache(
+                            tx,
+                            &inst.id,
+                            &output.categories,
+                            output.filters.as_ref(),
+                            updated_at,
+                        )
+                    });
+                }
                 let meta = InstanceCatalogMeta {
                     plugin_id: inst.plugin_id.clone(),
                     instance_id: Some(inst.id.clone()),
@@ -1412,7 +1464,9 @@ impl Shared {
                     categories: output.categories,
                     filters: output.filters,
                 };
-                if let Ok(mut guard) = self.video_catalog_cache.lock() {
+                if let Ok(mut guard) = self.video_catalog_cache.lock()
+                    && guard.0 == epoch_before
+                {
                     guard.1.insert(meta.source_key(), meta.clone());
                 }
                 Ok(Some(meta))
@@ -2037,7 +2091,20 @@ impl Shared {
                         );
                     }
                 };
-                let proxy = shared.proxy_for_video_plugin(&src.plugin_id).ok().flatten();
+                let proxy = match shared.proxy_for_video_plugin(&src.plugin_id) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return (
+                            idx,
+                            None,
+                            VideoSourceLineGroup {
+                                source: src,
+                                lines: Vec::new(),
+                                error: Some(format!("代理配置无效：{err}")),
+                            },
+                        );
+                    }
+                };
                 let payload = inst_opt.as_ref().map(PluginInstance::to_call_payload);
                 let started = Instant::now();
                 let res = runner
@@ -2098,38 +2165,53 @@ impl Shared {
             });
         }
 
-        let mut ordered: Vec<Option<VideoSourceLineGroup>> = vec![None; work.sources.len()];
+        let mut ordered: Vec<Option<(Option<solen_plugin::VideoWork>, VideoSourceLineGroup)>> =
+            vec![None; work.sources.len()];
         while let Some(joined) = set.join_next().await {
             if let Ok((idx, enriched_work, group)) = joined {
-                if let Some(ew) = enriched_work {
-                    if work.summary.is_none() && ew.summary.is_some() {
-                        work.summary = ew.summary;
-                    }
-                    if work.poster.is_none() && ew.poster.is_some() {
-                        work.poster = ew.poster;
-                    }
-                    if work.region.is_none() && ew.region.is_some() {
-                        work.region = ew.region;
-                    }
-                    if work.rating.is_none() && ew.rating.is_some() {
-                        work.rating = ew.rating;
-                    }
-                    if let Some(ids) = ew.identities {
-                        if work.identities.tmdb.is_none() {
-                            work.identities.tmdb = ids.tmdb;
-                        }
-                        if work.identities.douban.is_none() {
-                            work.identities.douban = ids.douban;
-                        }
-                        if work.identities.imdb.is_none() {
-                            work.identities.imdb = ids.imdb;
-                        }
-                    }
-                }
-                ordered[idx] = Some(group);
+                ordered[idx] = Some((enriched_work, group));
             }
         }
-        let source_groups: Vec<VideoSourceLineGroup> = ordered.into_iter().flatten().collect();
+        let mut source_groups: Vec<VideoSourceLineGroup> = Vec::with_capacity(work.sources.len());
+        for (enriched_work, group) in ordered.into_iter().flatten() {
+            if let Some(ew) = enriched_work {
+                if let Some(ew_sum) = ew.summary.filter(|s| !s.trim().is_empty()) {
+                    let replace_summary = match work.summary.as_deref() {
+                        None => true,
+                        Some(cur) => {
+                            let cur_trunc = cur.ends_with("...") || cur.ends_with('…');
+                            let new_trunc = ew_sum.ends_with("...") || ew_sum.ends_with('…');
+                            (cur_trunc && !new_trunc)
+                                || ew_sum.chars().count() > cur.chars().count() + 12
+                        }
+                    };
+                    if replace_summary {
+                        work.summary = Some(ew_sum);
+                    }
+                }
+                if work.poster.is_none() && ew.poster.is_some() {
+                    work.poster = ew.poster;
+                }
+                if work.region.is_none() && ew.region.is_some() {
+                    work.region = ew.region;
+                }
+                if work.rating.is_none() && ew.rating.is_some() {
+                    work.rating = ew.rating;
+                }
+                if let Some(ids) = ew.identities {
+                    if work.identities.tmdb.is_none() {
+                        work.identities.tmdb = ids.tmdb;
+                    }
+                    if work.identities.douban.is_none() {
+                        work.identities.douban = ids.douban;
+                    }
+                    if work.identities.imdb.is_none() {
+                        work.identities.imdb = ids.imdb;
+                    }
+                }
+            }
+            source_groups.push(group);
+        }
         Ok(MergedWorkDetail {
             work,
             source_groups,
@@ -2171,12 +2253,17 @@ impl Shared {
         let mut plan: Vec<Candidate<'_>> = Vec::new();
         let target_norm = normalize_ep_match(episode_name);
 
-        // 1. 首选实例首选线路
+        // 1. 首选实例首选线路（按 (plugin_id, instance_id) 配对排除，防止无实例插件 instance_id == "" 误伤其他无实例插件）
+        let mut preferred_pair: Option<(&str, &str)> = None;
         if let Some(pref_group) = detail
             .source_groups
             .iter()
             .find(|g| g.source.instance_id == preferred_instance_id)
         {
+            preferred_pair = Some((
+                pref_group.source.plugin_id.as_str(),
+                pref_group.source.instance_id.as_str(),
+            ));
             if let Some(pref_line) = pref_group.lines.iter().find(|l| l.id == preferred_line_id) {
                 plan.push(Candidate {
                     group: pref_group,
@@ -2207,7 +2294,10 @@ impl Shared {
 
         // 3. 其他已合并实例按延迟排序匹配同一集
         for group in &detail.source_groups {
-            if group.source.instance_id == preferred_instance_id || group.source.circuit_open {
+            let is_preferred = preferred_pair.is_some_and(|(pid, iid)| {
+                group.source.plugin_id == pid && group.source.instance_id == iid
+            });
+            if is_preferred || group.source.circuit_open {
                 continue;
             }
             for line in &group.lines {
@@ -2275,10 +2365,19 @@ impl Shared {
                     continue;
                 }
             };
-            let proxy = self
-                .proxy_for_video_plugin(&cand.group.source.plugin_id)
-                .ok()
-                .flatten();
+            let proxy = match self.proxy_for_video_plugin(&cand.group.source.plugin_id) {
+                Ok(p) => p,
+                Err(err) => {
+                    last_error = format!("代理配置无效：{err}");
+                    if attempt_idx == 0 {
+                        first_failure = Some(format!(
+                            "{} / {}",
+                            cand.group.source.instance_name, cand.line.name
+                        ));
+                    }
+                    continue;
+                }
+            };
             let payload = inst_opt.as_ref().map(PluginInstance::to_call_payload);
             let started = Instant::now();
             match runner
@@ -2342,16 +2441,20 @@ impl Shared {
         )))
     }
 
-    async fn check_followed_works_updates(
+    pub(super) async fn check_followed_works_updates(
         self: &Arc<Self>,
         folder: Option<PathBuf>,
     ) -> Result<Vec<FollowUpdateItem>, Error> {
+        let _guard = self.follow_check_gate.lock().await;
         let followed = self.write(video_store::list_followed_works)?;
         if followed.is_empty() {
             return Ok(Vec::new());
         }
         let mut updates = Vec::new();
         for mut fw in followed {
+            if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             let synthetic_work = MergedVideoWork {
                 merge_key: fw.merge_key.clone(),
                 title: fw.title.clone(),
@@ -2373,36 +2476,21 @@ impl Shared {
             let Ok(detail) = self.video_work_detail(synthetic_work).await else {
                 continue;
             };
-            let known_set: BTreeSet<String> = fw.known_episodes.iter().cloned().collect();
-            let mut new_eps: Vec<(String, String, String, String)> = Vec::new();
-            let mut all_names: Vec<String> = fw.known_episodes.clone();
-            let mut seen_names: BTreeSet<String> = known_set.clone();
+            let mut seen_norm: BTreeSet<String> = fw
+                .known_episodes
+                .iter()
+                .map(|s| normalize_ep_match(s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut candidate_new_eps: Vec<(String, String, String, String)> = Vec::new();
 
             for group in &detail.source_groups {
                 if let Some(first_line) = group.lines.first() {
-                    let fake_detail = solen_plugin::VideoDetail {
-                        work: solen_plugin::VideoWork {
-                            id: group.source.work_id.clone(),
-                            title: fw.title.clone(),
-                            year: fw.year,
-                            kind: fw.kind.clone(),
-                            region: None,
-                            language: None,
-                            poster: None,
-                            summary: None,
-                            episodes_total: None,
-                            rating: None,
-                            update_badge: None,
-                            identities: None,
-                        },
-                        lines: group.lines.clone(),
-                    };
-                    let _ = collect_episode_names_from_detail(&fake_detail);
                     for ep in &first_line.episodes {
                         let clean = ep.name.trim().to_owned();
-                        if !clean.is_empty() && seen_names.insert(clean.clone()) {
-                            all_names.push(clean.clone());
-                            new_eps.push((
+                        let norm = normalize_ep_match(&clean);
+                        if !clean.is_empty() && !norm.is_empty() && seen_norm.insert(norm) {
+                            candidate_new_eps.push((
                                 group.source.instance_id.clone(),
                                 first_line.id.clone(),
                                 ep.id.clone(),
@@ -2414,10 +2502,13 @@ impl Shared {
             }
 
             let mut enqueued_count = 0usize;
+            let mut recorded_new_eps: Vec<(String, String)> = Vec::new();
+            let mut all_names: Vec<String> = fw.known_episodes.clone();
             if fw.auto_enqueue {
-                for (inst_id, line_id, ep_id, ep_name) in &new_eps {
+                for (inst_id, line_id, ep_id, ep_name) in candidate_new_eps {
+                    // 仅当解析与入队均成功时才记入 known_episodes，防止临时网络波动或磁盘未就绪导致静默永久漏集
                     if let Ok(resolved) = self
-                        .video_resolve_with_failover(&detail, inst_id, line_id, ep_id, ep_name)
+                        .video_resolve_with_failover(&detail, &inst_id, &line_id, &ep_id, &ep_name)
                         .await
                     {
                         let safe_headers =
@@ -2434,21 +2525,38 @@ impl Shared {
                             .is_ok()
                         {
                             enqueued_count += 1;
+                            all_names.push(ep_name.clone());
+                            recorded_new_eps.push((ep_id, ep_name));
                         }
                     }
                 }
+            } else {
+                for (_, _, ep_id, ep_name) in candidate_new_eps {
+                    all_names.push(ep_name.clone());
+                    recorded_new_eps.push((ep_id, ep_name));
+                }
             }
 
-            let added_count = u32::try_from(new_eps.len()).unwrap_or(u32::MAX);
+            let added_count = u32::try_from(recorded_new_eps.len()).unwrap_or(u32::MAX);
             fw.known_episodes = all_names;
             fw.new_episodes_count = fw.new_episodes_count.saturating_add(added_count);
             fw.last_checked_at = Some(unix_now());
-            let _ = self.write(|tx| video_store::upsert_followed_work(tx, &fw));
-            if !new_eps.is_empty() {
+            // 写回前核对该作品仍处于追更表（防止巡检中途用户取消追更却被末尾写回意外复活）
+            let saved = self
+                .write(|tx| {
+                    if video_store::list_followed_keys(tx)?.contains(&fw.merge_key) {
+                        video_store::upsert_followed_work(tx, &fw)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })
+                .unwrap_or(false);
+            if saved && !recorded_new_eps.is_empty() {
                 updates.push(FollowUpdateItem {
                     merge_key: fw.merge_key,
                     title: fw.title,
-                    new_episodes: new_eps.into_iter().map(|(_, _, id, n)| (id, n)).collect(),
+                    new_episodes: recorded_new_eps,
                     enqueued_count,
                 });
             }
@@ -2622,7 +2730,7 @@ impl Shared {
                 continue;
             };
             let payload = inst_opt.as_ref().map(PluginInstance::to_call_payload);
-            let proxy = self.proxy_for_video_plugin(&hit.plugin_id).ok().flatten();
+            let proxy = self.proxy_for_video_plugin(&hit.plugin_id)?;
             if let Ok(files) = runner
                 .torrent_files(
                     payload.as_ref(),

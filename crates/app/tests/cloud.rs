@@ -101,6 +101,7 @@ fn gcid_hex(body: &[u8]) -> String {
     g.finish()
 }
 
+#[derive(Clone)]
 struct RemoteFile {
     id: String,
     path: String,
@@ -184,6 +185,11 @@ async fn api_files(State(state): State<ApiState>) -> Response {
 async fn api_link(State(state): State<ApiState>, Json(req): Json<Value>) -> Response {
     let mut s = state.lock().unwrap();
     let file_id = req["file_id"].as_str().unwrap_or("").to_owned();
+    match s.files.iter().find(|f| f.id == file_id) {
+        None => return Json(json!({ "gone": true })).into_response(),
+        Some(f) if f.trashed => return Json(json!({ "trashed": true })).into_response(),
+        Some(_) => {}
+    }
     let count = s.links.entry(file_id.clone()).or_insert(0);
     *count += 1;
     let seq = *count;
@@ -774,6 +780,10 @@ fn legacy_pikpak_tasks_migrate_zero_loss_zero_credential_leak_and_resume_without
     .unwrap();
     drop(conn);
 
+    // 模拟升级备份 tasks.sqlite.bak-v44 中同样留有旧 PikPak 凭据，验证清除动作同步擦除备份文件
+    let bak_path = dir.join("tasks.sqlite.bak-v44");
+    std::fs::copy(&db_path, &bak_path).unwrap();
+
     // 重新打开服务验证零数据丢失、零凭据自动移交与清晰引导
     let (service, mut events) = Service::new(
         Store::open(&db_path).unwrap(),
@@ -804,7 +814,7 @@ fn legacy_pikpak_tasks_migrate_zero_loss_zero_credential_leak_and_resume_without
     match s102 {
         Status::Failed(f) => {
             assert_eq!(f.kind, FailureKind::CloudLogin);
-            assert!(f.message.contains("provides.cloud"));
+            assert!(f.message.contains("云离线插件"));
             assert!(!f.message.contains("SECRET_ACCESS_TOKEN"));
         }
         other => panic!("预期未绑定插件返回 CloudLogin 引导，实得 {other:?}"),
@@ -818,12 +828,42 @@ fn legacy_pikpak_tasks_migrate_zero_loss_zero_credential_leak_and_resume_without
     );
     assert!(partial_root.join("a.bin").is_file());
 
-    // 用户主动彻底清除历史旧凭据
+    // 用户主动彻底清除历史旧凭据（主库与 .bak-v44 升级备份均须彻底清空）
     assert!(service.clear_legacy_pikpak_credentials().unwrap());
     assert!(!service.has_legacy_pikpak_credentials().unwrap());
+    {
+        let bak_conn = rusqlite::Connection::open(&bak_path).unwrap();
+        let remaining: i64 = bak_conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_account WHERE provider = 'pikpak'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "升级备份中的历史 PikPak 明文凭据必须同步清除");
+    }
 
     // 安装通用 provides.cloud 插件并显式绑定旧任务 B 与 C，无缝续传完成
     install_demo_cloud(&rt, &service, &mut events, &plugin_src, &base);
+
+    // 验证旧任务 C 若误绑到找不到 f-b（gone）的账号/插件时，必须硬失败且绝不删光已有本地分片 sentinel.part！
+    let saved_files = api.lock().unwrap().files.clone();
+    api.lock().unwrap().files.retain(|f| f.id != "f-b");
+    service
+        .bind_cloud_plugin(TaskId(103), "demo-cloud", None)
+        .unwrap();
+    service.resume(TaskId(103)).unwrap();
+    let mismatch_status = wait_ended(&rt, &mut events, TaskId(103));
+    assert!(
+        matches!(mismatch_status, Status::Failed(ref f) if f.kind == FailureKind::CloudLogin),
+        "旧任务已下分片遇到云端 gone 必须按账号/插件不匹配失败而非清空分片，实得 {mismatch_status:?}"
+    );
+    assert!(
+        sentinel_dir.join("sentinel.part").is_file(),
+        "误绑账号/插件触发 gone 时严禁清空本地已下载分片目录"
+    );
+    api.lock().unwrap().files = saved_files;
+
     service
         .bind_cloud_plugin(TaskId(102), "demo-cloud", None)
         .unwrap();
@@ -909,6 +949,18 @@ fn mcp_create_download_is_idempotent_by_key_and_normalized_url() {
     assert_eq!(second.deduplication_reason, Some("idempotency_key"));
     assert_eq!(second.task.id, first.task.id);
 
+    // 1b. 相同 idempotency_key 传入不同下载链接必须明确报错拦截，且数据库中不得存放明文带参 URL
+    let conflict = rt
+        .block_on(service.mcp_create_download(
+            "https://example.test/archive/other-pkg.zip?token=TOP_SECRET_123".to_owned(),
+            Some(out.clone()),
+            None,
+            Some("req-idem-001".to_owned()),
+            true,
+        ))
+        .unwrap();
+    assert!(conflict.is_err(), "相同幂等键对应不同 URL 必须被拒绝");
+
     // 2. 更换 key（或省略 key）但归一化 URL 相同，命中在途任务防重下
     let third = rt
         .block_on(service.mcp_create_download(
@@ -936,6 +988,9 @@ fn mcp_create_download_is_idempotent_by_key_and_normalized_url() {
         "http://169.254.169.254.nip.io/latest",
         "http://metadata.google.internal/v1",
         "http://db.internal/dump",
+        "http://192.168.1.25/nas.iso",
+        "http://10.0.0.8/private.zip",
+        "http://[64:ff9b::c0a8:0101]/nat64.zip",
     ] {
         assert!(
             rt.block_on(service.mcp_create_download(bad_url.to_owned(), None, None, None, true,))
@@ -993,11 +1048,15 @@ fn mcp_create_download_is_idempotent_by_key_and_normalized_url() {
         );
     }
 
-    // 4. 验证 MCP 设置项持久化往返
+    // 4. 验证 MCP 设置项（含 mcp_allow_lan 与 mcp_storage_grants）持久化往返及局域网开关放行语义
     service.set_mcp_enabled(true).unwrap();
     service.set_mcp_allow_query(true).unwrap();
     service.set_mcp_allow_search(true).unwrap();
     service.set_mcp_allow_create(true).unwrap();
+    service.set_mcp_allow_lan(true).unwrap();
+    service
+        .set_mcp_storage_grants(vec!["demo-storage:acc1".to_owned()])
+        .unwrap();
     let mcp_port = std::num::NonZeroU16::new(27688).unwrap();
     service.set_mcp_port(mcp_port).unwrap();
     let cfg = service.settings().unwrap();
@@ -1005,5 +1064,37 @@ fn mcp_create_download_is_idempotent_by_key_and_normalized_url() {
     assert!(cfg.mcp_allow_query);
     assert!(cfg.mcp_allow_search);
     assert!(cfg.mcp_allow_create);
+    assert!(cfg.mcp_allow_lan);
+    assert_eq!(cfg.mcp_storage_grants, vec!["demo-storage:acc1".to_owned()]);
     assert_eq!(cfg.mcp_port, mcp_port);
+
+    // 开启 mcp_allow_lan 后允许私有局域网 IP，但回环与云元数据仍永久阻断
+    let lan_ok = rt
+        .block_on(service.mcp_create_download(
+            "http://192.168.1.25/nas.iso".to_owned(),
+            Some(out.clone()),
+            None,
+            Some("req-lan-001".to_owned()),
+            true,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(!lan_ok.deduplicated);
+    for still_blocked in [
+        "http://127.0.0.1:8080/a.bin",
+        "http://169.254.169.254/latest/meta-data/",
+    ] {
+        assert!(
+            rt.block_on(service.mcp_create_download(
+                still_blocked.to_owned(),
+                None,
+                None,
+                None,
+                true,
+            ))
+            .unwrap()
+            .is_err(),
+            "即使开启 mcp_allow_lan，回环与云元数据仍须永久阻断：{still_blocked}"
+        );
+    }
 }

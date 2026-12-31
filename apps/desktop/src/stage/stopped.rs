@@ -415,6 +415,18 @@ fn trouble(
                 "No mergeable segments were recorded yet. Retry to fetch a fresh live stream URL from the source page."
             ))
         }
+        (Kind::Cloud(cloud), FailureKind::CloudLogin) if cloud.plugin.is_none() => Some(tr!(
+            "内置云离线已迁出为独立插件，所有已下载分片与进度均已保留。在下方绑定已登录的云离线插件即可继续下载，或前往插件页安装云离线插件",
+            "內建雲離線已遷出為獨立外掛，所有已下載分片與進度均已保留。在下方綁定已登入的雲離線外掛即可繼續下載，或前往外掛頁安裝雲離線外掛",
+            "Built-in cloud offload moved to a standalone plugin. All downloaded shards and progress are preserved. Bind a signed-in cloud plugin below to resume, or open Plugins to install one."
+        )),
+        (Kind::Cloud(_), FailureKind::CloudLogin) if failure.message.contains("原离线文件") => {
+            Some(tr!(
+                "云端未找到该任务的原离线文件，可能绑定的云离线插件或账号与原任务不一致；本地已下载分片已完整保留，请核对绑定的插件与账号后重试",
+                "雲端找不到該任務的原離線檔案，可能綁定的雲離線外掛或帳號與原任務不一致；本機已下載分片已完整保留，請核對綁定的外掛與帳號後重試",
+                "The original cloud file was not found (the bound plugin or account may differ from the original task). Local downloaded shards are preserved; verify the plugin and account, then retry."
+            ))
+        }
         _ => text.advice,
     };
     let macos_cookies_denied =
@@ -637,15 +649,15 @@ fn kept(row: &Row) -> Kept {
         Kind::Cloud(cloud) if matches!(&row.disk, Disk::Cloud(files) if files.is_empty()) => {
             Kept::nothing(if cloud.job.is_some() {
                 tr!(
-                    "PikPak 尚未下载完成",
-                    "PikPak 尚未下載完成",
-                    "PikPak download incomplete"
+                    "云端离线尚未完成",
+                    "雲端離線尚未完成",
+                    "Cloud download incomplete"
                 )
             } else {
                 tr!(
-                    "尚未提交到 PikPak",
-                    "尚未提交到 PikPak",
-                    "Not yet sent to PikPak"
+                    "尚未提交到云端离线",
+                    "尚未提交到雲端離線",
+                    "Not yet submitted to cloud"
                 )
             })
         }

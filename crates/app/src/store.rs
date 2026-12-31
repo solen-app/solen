@@ -32,7 +32,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 47] = [
+const MIGRATIONS: [Migration; 48] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -80,7 +80,28 @@ const MIGRATIONS: [Migration; 47] = [
     crate::video_store::migrate_v45,
     migrate_v46_cloud_and_mcp,
     crate::video_store::migrate_v47,
+    migrate_v48_mcp_grants_and_lan,
 ];
+
+/// 第 48 版：新增 MCP 局域网下载开关（`mcp_allow_lan`）、私有存储与账号显式授权白名单（`mcp_storage_grants`），
+/// 并将 `mcp_idempotency` 升级为仅存归一化 URL 的 SHA-256 摘要且关联 `task(id) ON DELETE CASCADE`。
+fn migrate_v48_mcp_grants_and_lan(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN mcp_allow_lan INTEGER NOT NULL DEFAULT 0
+             CHECK (mcp_allow_lan IN (0, 1));
+         ALTER TABLE settings ADD COLUMN mcp_storage_grants TEXT NOT NULL DEFAULT '[]'
+             CHECK (json_valid(mcp_storage_grants) AND json_type(mcp_storage_grants) = 'array');
+
+         DROP TABLE IF EXISTS mcp_idempotency;
+         CREATE TABLE mcp_idempotency (
+             key TEXT PRIMARY KEY CHECK (length(key) >= 1 AND length(key) <= 128),
+             url_sha256 TEXT NOT NULL CHECK (length(url_sha256) = 64 AND url_sha256 NOT GLOB '*[^0-9a-f]*'),
+             task_id INTEGER NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+             created_at INTEGER NOT NULL
+         ) STRICT;",
+    )?;
+    Ok(())
+}
 
 /// 第 46 版：开放通用云离线协议（`provides.cloud`）任务列与多算法文件摘要、以及默认关闭的分权本机 MCP 设置与幂等表。
 fn migrate_v46_cloud_and_mcp(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -2168,7 +2189,12 @@ impl Store {
             migration(&tx)?;
         }
         if version == 0 {
-            set_proxy(&tx, &Settings::default().proxy)?;
+            let initial_proxy = if desktop_defaults {
+                Proxy::System
+            } else {
+                Settings::default().proxy
+            };
+            set_proxy(&tx, &initial_proxy)?;
         }
         if version == 0 && desktop_defaults {
             set_max_height(&tx, std::num::NonZeroU32::new(1080))?;
@@ -4474,6 +4500,35 @@ pub fn clear_legacy_pikpak_account(tx: &Transaction<'_>) -> Result<bool, Error> 
     Ok(deleted > 0)
 }
 
+/// 同步清理同一数据库目录下所有升级备份文件（`tasks.sqlite.bak-v*`）中残留的旧 `cloud_account` 明文令牌。
+pub fn scrub_legacy_pikpak_in_migration_backups(db_path: &Path) -> bool {
+    let mut scrubbed_any = false;
+    for (_, bak_path) in list_migration_backups(db_path) {
+        let Ok(conn) = Connection::open(&bak_path) else {
+            continue;
+        };
+        let _ = conn.pragma_update(None, "secure_delete", true);
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cloud_account')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        if !has_table {
+            continue;
+        }
+        if let Ok(deleted) = conn.execute("DELETE FROM cloud_account WHERE provider = 'pikpak'", [])
+            && deleted > 0
+        {
+            let _ = conn.execute_batch("VACUUM;");
+            scrubbed_any = true;
+        }
+    }
+    scrubbed_any
+}
+
 /// 记下云离线任务提交到网盘后网盘给的离线任务编号 `job`（不能为空），清掉提交中的标记；没有这个还没提交过的云离线
 /// 任务时报 [`Error::NotFound`]。
 pub fn set_cloud_job(tx: &Transaction<'_>, id: TaskId, job: &str) -> Result<(), Error> {
@@ -5355,6 +5410,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         mcp_allow_query: bool,
         mcp_allow_search: bool,
         mcp_allow_create: bool,
+        mcp_allow_lan: bool,
+        mcp_storage_grants: String,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
@@ -5363,7 +5420,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 categorize, categories, on_duplicate, checksum, max_height, browser_settings,
                 clipboard_monitor, system_notifications, schedule, aria2_enabled, aria2_port, stream_player,
                 update_mode, required_audio_languages, required_subtitle_languages,
-                mcp_enabled, mcp_port, mcp_allow_query, mcp_allow_search, mcp_allow_create
+                mcp_enabled, mcp_port, mcp_allow_query, mcp_allow_search, mcp_allow_create,
+                mcp_allow_lan, mcp_storage_grants
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -5407,6 +5465,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 mcp_allow_query: row.get(36)?,
                 mcp_allow_search: row.get(37)?,
                 mcp_allow_create: row.get(38)?,
+                mcp_allow_lan: row.get(39)?,
+                mcp_storage_grants: row.get(40)?,
             })
         },
     )?;
@@ -5450,7 +5510,15 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         mcp_allow_query,
         mcp_allow_search,
         mcp_allow_create,
+        mcp_allow_lan,
+        mcp_storage_grants,
     } = row;
+    let mcp_storage_grants = {
+        let parsed: Vec<String> = serde_json::from_str(&mcp_storage_grants)
+            .map_err(|_| Error::Corrupt("设置里的 MCP 存储授权列表".to_owned()))?;
+        crate::settings::normalize_mcp_storage_grants(&parsed)
+            .map_err(|_| Error::Corrupt("设置里的 MCP 存储授权列表".to_owned()))?
+    };
     let parse_lang_list = |raw: &str, what: &str| -> Result<Vec<String>, Error> {
         let parsed: Vec<String> =
             serde_json::from_str(raw).map_err(|_| Error::Corrupt(format!("设置里的{what}")))?;
@@ -5557,6 +5625,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         mcp_allow_query,
         mcp_allow_search,
         mcp_allow_create,
+        mcp_allow_lan,
+        mcp_storage_grants,
         max_concurrent,
         download_limit: download_limit
             .map(|v| {
@@ -5885,6 +5955,28 @@ pub fn set_mcp_allow_create(tx: &Transaction<'_>, allow: bool) -> Result<(), Err
     Ok(())
 }
 
+/// 记下 MCP 是否允许下载私有局域网地址（默认关闭）。
+pub fn set_mcp_allow_lan(tx: &Transaction<'_>, allow: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET mcp_allow_lan = ?1 WHERE id = 1",
+        params![allow],
+    )?;
+    Ok(())
+}
+
+/// 记下 MCP 显式授权访问的私有存储/账号白名单。
+pub fn set_mcp_storage_grants(tx: &Transaction<'_>, grants: &[String]) -> Result<(), Error> {
+    let normalized =
+        crate::settings::normalize_mcp_storage_grants(grants).map_err(Error::InvalidInput)?;
+    let encoded =
+        serde_json::to_string(&normalized).map_err(|e| Error::InvalidInput(e.to_string()))?;
+    tx.execute(
+        "UPDATE settings SET mcp_storage_grants = ?1 WHERE id = 1",
+        params![encoded],
+    )?;
+    Ok(())
+}
+
 /// 读取本机分权 MCP Server 独立高熵 Bearer 令牌；尚未生成时为 None。
 pub fn mcp_token(tx: &Transaction<'_>) -> Result<Option<String>, Error> {
     Ok(
@@ -5908,32 +6000,39 @@ pub fn set_mcp_token(tx: &Transaction<'_>, token: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// 查询 MCP 幂等键是否已对应现存任务。
-pub fn mcp_idempotency_lookup(tx: &Transaction<'_>, key: &str) -> Result<Option<TaskId>, Error> {
-    let found: Option<i64> = tx
+/// 查询 MCP 幂等键是否已对应记录（返回关联任务 ID、归一化 URL 的 SHA-256 摘要，以及任务是否仍在 `task` 表中）。
+pub fn mcp_idempotency_lookup(
+    tx: &Transaction<'_>,
+    key: &str,
+) -> Result<Option<(TaskId, String, bool)>, Error> {
+    let found: Option<(i64, String, Option<i64>)> = tx
         .query_row(
-            "SELECT m.task_id FROM mcp_idempotency m
-             INNER JOIN task t ON t.id = m.task_id
+            "SELECT m.task_id, m.url_sha256, t.id
+             FROM mcp_idempotency m
+             LEFT JOIN task t ON t.id = m.task_id
              WHERE m.key = ?1",
             [key],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    Ok(found.map(TaskId))
+    Ok(
+        found
+            .map(|(task_id, url_sha256, present)| (TaskId(task_id), url_sha256, present.is_some())),
+    )
 }
 
-/// 写入或刷新 MCP 幂等键映射。
+/// 写入或刷新 MCP 幂等键映射（仅存储归一化 URL 的 64 位小写 SHA-256 摘要，绝不落库明文带参链接）。
 pub fn mcp_idempotency_record(
     tx: &Transaction<'_>,
     key: &str,
-    normalized_url: &str,
+    url_sha256: &str,
     task_id: TaskId,
     created_at: i64,
 ) -> Result<(), Error> {
     tx.execute(
-        "INSERT OR REPLACE INTO mcp_idempotency (key, normalized_url, task_id, created_at)
+        "INSERT OR REPLACE INTO mcp_idempotency (key, url_sha256, task_id, created_at)
          VALUES (?1, ?2, ?3, ?4)",
-        params![key, normalized_url, task_id.0, created_at],
+        params![key, url_sha256, task_id.0, created_at],
     )?;
     Ok(())
 }
@@ -7401,6 +7500,7 @@ mod tests {
             let mut store = Store::open_for_desktop(&path).unwrap();
             let tx = store.transaction().unwrap();
             let initial = settings(&tx).unwrap();
+            assert!(matches!(initial.proxy, Proxy::System));
             assert!(!initial.confirm_before_start);
             assert_eq!(initial.max_height, std::num::NonZeroU32::new(1080));
             assert_eq!(initial.on_duplicate, crate::DuplicatePolicy::Ask);

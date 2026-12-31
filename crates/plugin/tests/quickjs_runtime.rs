@@ -1035,3 +1035,271 @@ io.onLine((line) => {{
     server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn quickjs_hardened_sandbox_stateless_concurrency_large_payload_and_surrogate() {
+    let qjs = bundled_qjs_path();
+    let big_body = "A".repeat(1_536 * 1024) + "你好Solen";
+    let big_body_srv = big_body.clone();
+
+    let app = Router::new()
+        .route(
+            "/delayed-a",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                "resp-a"
+            }),
+        )
+        .route(
+            "/delayed-b",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                "resp-b"
+            }),
+        )
+        .route(
+            "/big",
+            get(move || {
+                let payload = big_body_srv.clone();
+                async move { payload }
+            }),
+        );
+
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let base_url = format!("http://{addr1}");
+    let server1 = tokio::spawn(async move {
+        let _ = axum::serve(listener1, app).await;
+    });
+
+    // 第二个同主机不同端口的监听器，验证精确 (scheme, host, port) 豁免边界
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let wrong_port_url = format!("http://{addr2}/delayed-a");
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener2,
+            Router::new().route("/delayed-a", get(|| async { "leak" })),
+        )
+        .await;
+    });
+
+    let root = temp_dir("qjs-hardened");
+    std::fs::write(root.join("outside.mjs"), "export const secret = 42;\n").unwrap();
+    let plugin_dir = root.join("plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("evil.so"), b"\x7fELFfake").unwrap();
+
+    let manifest = serde_json::json!({
+        "protocol": 3,
+        "id": "qjs-hardened",
+        "min_solen_version": "0.9.0",
+        "name": "QuickJS Hardened Stateless",
+        "version": "1.0.0",
+        "entry": "main.mjs",
+        "runtimes": ["quickjs"],
+        "settings": [
+            { "key": "endpoint", "title": "Endpoint", "type": "string", "default": "" }
+        ],
+        "ops": ["claims.resolve_url"],
+        "session": { "mode": "stateless" },
+        "provides": {
+            "claims": {
+                "version": 1,
+                "hosts": ["hardened.example.test"],
+                "patterns": ["^https://hardened\\.example\\.test/"]
+            }
+        }
+    });
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let script = format!(
+        r#"
+const BASE = {base_url:?};
+const WRONG_PORT = {wrong_port_url:?};
+
+globalThis.solen.meta({{
+  id: "qjs-hardened",
+  version: "1.0.0",
+  protocol: 3,
+  session: "stateless",
+  ops: ["claims.resolve_url"],
+  contracts: {{ claims: 1 }}
+}});
+
+globalThis.solen.on("claims.resolve_url", async (ctx, req) => {{
+  const u = String(req.url || "");
+
+  if (u.includes("/redteam-escape")) {{
+    const AsyncFn = (async () => {{}}).constructor;
+    for (const spec of ["q" + "js:os", "q" + "js:std", "o" + "s", "../outside.mjs", "./evil.so"]) {{
+      let blocked = false;
+      try {{
+        const fn = AsyncFn("s", "return await imp" + "ort(s)");
+        await fn(spec);
+      }} catch (_err) {{
+        blocked = true;
+      }}
+      if (!blocked) {{
+        globalThis.solen.fail("other", "sandbox escape succeeded for: " + spec);
+      }}
+    }}
+
+    // 同主机不同端口不得继承私网豁免
+    let wrongPortBlocked = false;
+    try {{
+      await ctx.host.http.get(WRONG_PORT);
+    }} catch (e) {{
+      wrongPortBlocked = e.kind === "forbidden";
+    }}
+    if (!wrongPortBlocked) {{
+      globalThis.solen.fail("other", "cross-port localhost access was not blocked");
+    }}
+
+    // 禁止覆盖 Host 头
+    let hostHeaderBlocked = false;
+    try {{
+      await ctx.host.http.get(BASE + "/delayed-a", {{ headers: {{ "Host": "evil.internal" }} }});
+    }} catch (e) {{
+      hostHeaderBlocked = e.kind === "invalid_input";
+    }}
+    if (!hostHeaderBlocked) {{
+      globalThis.solen.fail("other", "Host header override was not blocked");
+    }}
+
+    return {{
+      download: [{{
+        title: "escape-blocked",
+        url: BASE + "/delayed-a"
+      }}]
+    }};
+  }}
+
+  if (u.includes("/stateless-concurrent-progress")) {{
+    const p1 = ctx.host.http.get(BASE + "/delayed-a");
+    const p2 = ctx.host.http.get(BASE + "/delayed-b");
+    ctx.stage("resolving");
+    await new Promise((r) => setTimeout(r, 40));
+    ctx.progress({{ downloaded: 1, total: 2 }});
+    const [r1, r2] = await Promise.all([p1, p2]);
+    if (r1.text !== "resp-a" || r2.text !== "resp-b") {{
+      globalThis.solen.fail("other", "unexpected concurrent responses: " + r1.text + "," + r2.text);
+    }}
+    return {{
+      download: [{{
+        title: "surrogate-\ud83d-safe",
+        url: BASE + "/delayed-a"
+      }}]
+    }};
+  }}
+
+  if (u.includes("/large-payload")) {{
+    const r = await ctx.host.http.get(BASE + "/big");
+    await ctx.host.kv.set("big", r.text.slice(0, 200000));
+    const kvBack = await ctx.host.kv.get("big");
+    if (typeof kvBack !== "string" || kvBack.length !== 200000) {{
+      globalThis.solen.fail("other", "kv large roundtrip mismatch");
+    }}
+    return {{
+      download: [{{
+        title: "len-" + r.text.length,
+        url: BASE + "/big"
+      }}]
+    }};
+  }}
+
+  globalThis.solen.fail("unsupported", "unknown url");
+}});
+
+globalThis.solen.run();
+"#
+    );
+    std::fs::write(plugin_dir.join("main.mjs"), script).unwrap();
+
+    let mut runtimes = BTreeMap::new();
+    runtimes.insert(RuntimeKind::QuickJs, qjs);
+    let mut user_settings = BTreeMap::new();
+    user_settings.insert("endpoint".to_owned(), serde_json::json!(base_url));
+    let plugin = LoadedPlugin::load(&plugin_dir).unwrap();
+    let runner = Runner::new(RunnerConfig {
+        plugin,
+        runtimes,
+        site_dir: None,
+        data_dir: root.join("data"),
+        cache_dir: root.join("cache"),
+        sdk_dir: root.join("sdk"),
+        settings: user_settings,
+        timeout: Duration::from_secs(15),
+        slot_gates: Arc::new(SlotGateRegistry::new()),
+        initial_proxy: String::new(),
+        initial_speed_limit: None,
+    });
+    let cancel = CancellationToken::new();
+
+    // 1. 红队逃逸拦截 + 同主机跨端口拦截 + Host 头伪造拦截
+    let res1 = runner
+        .resolve_url(
+            &Url::parse("https://hardened.example.test/redteam-escape").unwrap(),
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("沙盒加固自检应通过");
+    match res1 {
+        solen_plugin::ResolveUrlOutput::Download(items) => {
+            assert_eq!(items[0].title.as_deref(), Some("escape-blocked"));
+        }
+        other => panic!("预期 Download，实际 {other:?}"),
+    }
+
+    // 2. stateless 模式并发 host.http 穿插 progress/stage 不腰斩 + 孤立 UTF-16 代理项安全替换
+    let res2 = runner
+        .resolve_url(
+            &Url::parse("https://hardened.example.test/stateless-concurrent-progress").unwrap(),
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("stateless 并发 host.http 穿插 progress 应成功");
+    match res2 {
+        solen_plugin::ResolveUrlOutput::Download(items) => {
+            assert_eq!(items[0].title.as_deref(), Some("surrogate-\u{FFFD}-safe"));
+        }
+        other => panic!("预期 Download，实际 {other:?}"),
+    }
+
+    // 3. > 1.5 MiB 大响应与 KV 读写线性耗时无死锁
+    let started = std::time::Instant::now();
+    let res3 = runner
+        .resolve_url(
+            &Url::parse("https://hardened.example.test/large-payload").unwrap(),
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("1.5 MiB 大响应不应超时或死锁");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "1.5 MiB 编解码应在 5s 内完成，实际 {:?}",
+        started.elapsed()
+    );
+    match res3 {
+        solen_plugin::ResolveUrlOutput::Download(items) => {
+            let expected = format!("len-{}", big_body.encode_utf16().count());
+            assert_eq!(items[0].title.as_deref(), Some(expected.as_str()));
+        }
+        other => panic!("预期 Download，实际 {other:?}"),
+    }
+
+    runner.stop_workers().await;
+    server1.abort();
+    server2.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -593,22 +593,22 @@ pub fn failure(kind: FailureKind) -> FailureText {
         FailureKind::CloudLogin => (
             tr!("登录", "登入", "Sign in"),
             tr!(
-                "PikPak 的登录已失效",
-                "PikPak 的登入已失效",
-                "Your PikPak session expired"
+                "云离线插件尚未绑定或登录已失效",
+                "雲離線外掛尚未綁定或登入已失效",
+                "Cloud plugin not bound or session expired"
             ),
             Some(tr!(
-                "重新登录后重试",
-                "重新登入後重試",
-                "Sign in again and retry."
+                "绑定已登录的云离线插件或重新登录后继续",
+                "綁定已登入的雲離線外掛或重新登入後繼續",
+                "Bind a signed-in cloud plugin or sign in again to resume."
             )),
         ),
         FailureKind::CloudQuota => (
             tr!("额度", "額度", "Quota"),
             tr!(
-                "PikPak 的额度已用完",
-                "PikPak 的額度已用完",
-                "PikPak quota exhausted"
+                "云离线账号额度已用完",
+                "雲離線帳號額度已用完",
+                "Cloud offload quota exhausted"
             ),
             Some(tr!(
                 "离线次数、空间或流量恢复后重试，或改用本机 BT",
@@ -619,23 +619,23 @@ pub fn failure(kind: FailureKind) -> FailureText {
         FailureKind::CloudFailed => (
             tr!("云端", "雲端", "Cloud"),
             tr!(
-                "PikPak 离线下载未完成",
-                "PikPak 離線下載未完成",
-                "PikPak did not finish the download"
+                "云端离线下载未完成",
+                "雲端離線下載未完成",
+                "Cloud offload did not finish"
             ),
             None,
         ),
         FailureKind::CloudApi => (
             tr!("接口", "介面", "API"),
             tr!(
-                "无法识别 PikPak 返回的内容",
-                "無法識別 PikPak 回傳的內容",
-                "Unexpected response from PikPak"
+                "无法识别云离线服务返回的内容",
+                "無法識別雲離線服務回傳的內容",
+                "Unexpected response from cloud service"
             ),
             Some(tr!(
-                "请升级应用，或改用本机 BT",
-                "請升級應用程式，或改用本機 BT",
-                "Update Solen or use local BitTorrent."
+                "请更新云离线插件，或改用本机 BT",
+                "請更新雲離線外掛，或改用本機 BT",
+                "Update the cloud plugin or use local BitTorrent."
             )),
         ),
         FailureKind::Integrity => (

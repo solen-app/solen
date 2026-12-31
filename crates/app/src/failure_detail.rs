@@ -445,6 +445,9 @@ impl FailureDetail {
             CoreError::InvalidInput(detail) => Self::InvalidInput {
                 detail: redact(detail),
             },
+            CoreError::BaseFileMismatch { .. } => Self::Raw {
+                text: redact(&error.to_string()),
+            },
             CoreError::Hook { cause, .. } => Self::Raw {
                 text: redact(&cause.to_string()),
             },

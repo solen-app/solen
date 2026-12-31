@@ -772,7 +772,7 @@ fn output_label(spec: &TaskSpec) -> &'static str {
         Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
         Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
-        Kind::Cloud(_) => tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download"),
+        Kind::Cloud(_) => tr!("云离线", "雲離線", "Cloud offload"),
         Kind::Web(_) => tr!("网页视频", "網頁影片", "Web video"),
     }
 }

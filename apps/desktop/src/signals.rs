@@ -250,27 +250,27 @@ impl Message {
             )
             .to_owned(),
             Self::CloudQueued => tr!(
-                "PikPak 已接受，正在排队",
-                "PikPak 已接受，正在排隊",
-                "Queued on PikPak"
+                "云端已接受，正在排队",
+                "雲端已接受，正在排隊",
+                "Queued in cloud"
             )
             .to_owned(),
             Self::CloudRunning => tr!(
-                "PikPak 正在下载，完成后取回本机",
-                "PikPak 正在下載，完成後取回本機",
-                "Downloading on PikPak before transfer"
+                "云端正在离线下载，完成后取回本机",
+                "雲端正在離線下載，完成後取回本機",
+                "Downloading in cloud before transfer"
             )
             .to_owned(),
             Self::CloudPaused => tr!(
-                "离线下载已在 PikPak 中暂停，恢复后继续",
-                "離線下載已在 PikPak 中暫停，恢復後繼續",
-                "Paused on PikPak. Resume there to continue."
+                "离线下载已在云端暂停，恢复后继续",
+                "離線下載已在雲端暫停，恢復後繼續",
+                "Paused in cloud. Resume there to continue."
             )
             .to_owned(),
             Self::CloudListing => tr!(
-                "PikPak 下载完成，读取文件列表",
-                "PikPak 下載完成，讀取檔案清單",
-                "PikPak download complete. Listing files…"
+                "云端离线完成，读取文件列表",
+                "雲端離線完成，讀取檔案清單",
+                "Cloud download complete. Listing files…"
             )
             .to_owned(),
             Self::CloudFile(number, count) => tr_format!(

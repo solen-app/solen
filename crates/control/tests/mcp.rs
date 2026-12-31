@@ -581,7 +581,7 @@ fn mcp_security_least_privilege_redaction_adult_exclusion_idempotency_and_stdio_
             assert_eq!(denied["error"]["code"], ERR_PERMISSION_DENIED, "{name} 访问 adult 源必须拒绝");
         }
 
-        // 正常插件 solen_detail 正常工作
+        // 正常公开无账号插件 solen_detail 正常工作；但传入任何 account_id 或访问 storage_roots 默认必须被硬拒绝（除非用户显式授权）
         let (_, det) = mcp_call(
             port,
             &token,
@@ -594,6 +594,52 @@ fn mcp_security_least_privilege_redaction_adult_exclusion_idempotency_and_stdio_
         )
         .await;
         assert_eq!(det["result"]["structuredContent"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(det["result"]["structuredContent"]["untrustedExternalData"], true);
+
+        let (_, unauth_acc) = mcp_call(
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 141,
+                "method": "tools/call",
+                "params": {
+                    "name": "solen_list",
+                    "arguments": { "plugin_id": "safe-search", "kind": "storage_roots" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            unauth_acc["error"]["code"], ERR_PERMISSION_DENIED,
+            "未在桌面端显式授权的 storage_roots 访问必须返回 -32003：{unauth_acc}"
+        );
+
+        let (_, unauth_detail_acc) = mcp_call(
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 142,
+                "method": "tools/call",
+                "params": {
+                    "name": "solen_detail",
+                    "arguments": { "plugin_id": "safe-search", "target": "home", "account_id": "private-acc" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            unauth_detail_acc["error"]["code"], ERR_PERMISSION_DENIED,
+            "未显式授权的 account_id 访问必须硬拒绝：{unauth_detail_acc}"
+        );
+
+        // 批量请求超过 32 条必须明确返回 -32600 错误而非静默截断丢弃
+        let oversized_batch: Vec<Value> = (0..33)
+            .map(|i| json!({"jsonrpc": "2.0", "id": 1000 + i, "method": "ping", "params": {}}))
+            .collect();
+        let (_, batch_err) = mcp_call(port, &token, Value::Array(oversized_batch)).await;
+        assert_eq!(batch_err["error"]["code"], -32600, "超限批量请求应返回 -32600：{batch_err}");
     });
 
     // 5. 验收场景 L：高危越权操作（即使全权限开启也全部硬拒绝）

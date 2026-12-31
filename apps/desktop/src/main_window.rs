@@ -544,6 +544,22 @@ pub fn show(
     ensure_open(link, true, cx, on_ready)
 }
 
+/// 是否启用后台静默无抢焦实测模式（`SOLEN_NO_ACTIVATE=1`）。
+pub fn is_background_no_activate() -> bool {
+    std::env::var_os("SOLEN_NO_ACTIVATE")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// 冷启动建主窗口：`activate` 为 `false`（如控制协议后台静默实测 `SOLEN_NO_ACTIVATE=1`）时不调用系统激活且不抢占前台焦点。
+pub fn open_initial(
+    link: Option<String>,
+    activate: bool,
+    cx: &mut App,
+    on_ready: impl FnOnce(Result<(AnyWindowHandle, Entity<Shell>), String>, &mut App) + 'static,
+) -> bool {
+    ensure_open(link, activate, cx, on_ready)
+}
+
 fn ensure_open(
     link: Option<String>,
     activate: bool,
@@ -601,7 +617,11 @@ fn ensure_open(
         return true;
     }
     let updates_for_build = updates.clone();
-    let open_task = gpui_kit::open_window(options(cx), cx, move |window, cx| {
+    let win_opts = WindowOptions {
+        focus: activate,
+        ..options(cx)
+    };
+    let open_task = gpui_kit::open_window(win_opts, cx, move |window, cx| {
         #[cfg(target_os = "linux")]
         solen_webview::apply_dark_window_theme(window);
         let shell = cx.new(|cx| {
@@ -651,6 +671,9 @@ fn finish_open(opened: gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>, cx: &
             if activate {
                 cx.activate(true);
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
+            } else if is_background_no_activate() {
+                #[cfg(target_os = "macos")]
+                solen_macos::park_background_test_window();
             }
             Ok((handle, shell))
         }
@@ -681,6 +704,13 @@ pub fn handle_navigate_control(
                 })
                 .map_err(|err| err.to_string())?
         });
+        #[cfg(target_os = "macos")]
+        if is_background_no_activate() {
+            solen_macos::flush_background_frame_then(move || {
+                let _gone = reply.send(outcome);
+            });
+            return;
+        }
         let _gone = reply.send(outcome);
     });
 }

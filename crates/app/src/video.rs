@@ -466,13 +466,70 @@ pub fn is_sensitive_field_key(key: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
-/// 剥离跨源视频解析返回中的敏感凭据头（Cookie / Authorization / API Key 等），仅保留必要防盗链头。
+/// 剥离跨源视频解析返回中的受控逐跳头、Host 伪造头、控制字符与私有凭据头（Cookie / Authorization / API Key），
+/// 保留合法防盗链头（Referer / User-Agent / Origin / Accept 等），避免对普通自定义头产生误杀。
 pub fn sanitize_video_resolve_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
-        .filter(|(k, _)| !is_sensitive_field_key(k))
-        .cloned()
+        .filter(|(k, v)| {
+            let name = k.trim();
+            if name.is_empty()
+                || name.chars().any(char::is_control)
+                || v.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+            {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            !matches!(
+                lower.as_str(),
+                "host"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "content-length"
+                    | "cookie"
+                    | "cookie2"
+                    | "set-cookie"
+                    | "authorization"
+                    | "api-key"
+                    | "x-api-key"
+                    | "x-auth-token"
+            )
+        })
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         .collect()
+}
+
+/// 统一从显式 `is_adult` 参数与 `fields` 中的 `adult` / `is_adult` / `nsfw` 字段推导并同步成人标记，消除双写漂移。
+pub fn sync_instance_adult_state(
+    explicit_is_adult: Option<bool>,
+    fallback_is_adult: bool,
+    fields: &mut BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let field_truthy = ["adult", "is_adult", "nsfw"].iter().find_map(|key| {
+        fields.get(*key).and_then(|v| match v {
+            serde_json::Value::Bool(b) => Some(*b),
+            serde_json::Value::Number(n) => Some(n.as_i64() == Some(1)),
+            serde_json::Value::String(s) => Some(matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "adult" | "nsfw" | "18+"
+            )),
+            _ => None,
+        })
+    });
+    let effective = match explicit_is_adult {
+        Some(flag) => flag || (field_truthy.unwrap_or(false) && fallback_is_adult == flag),
+        None => field_truthy.unwrap_or(fallback_is_adult),
+    };
+    if fields.contains_key("adult") {
+        fields.insert("adult".to_owned(), serde_json::Value::Bool(effective));
+    }
+    effective
 }
 
 /// 供界面与错误消息展示的安全 URL：剥离 userinfo（账号口令）、query 参数（如 `?apikey=...`）与 fragment。
@@ -865,184 +922,354 @@ fn is_generic_work_kind(kind: &str) -> bool {
     )
 }
 
-/// 将来自多个影视实例的作品按强身份（TMDB/IMDb/豆瓣）或弱身份（名称+年份+类型）跨源合并，
-/// 并尊重用户已持久化的拆开集合 `split_keys` 与追更集合 `followed_keys`。
+fn coarse_media_bucket(kind: &str, episodes_total: Option<u32>) -> Option<&'static str> {
+    if episodes_total.is_some_and(|n| n > 1) {
+        return Some("series");
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "movie" | "film" | "电影" | "電影" => Some("movie"),
+        "series" | "tv" | "anime" | "variety" | "剧集" | "劇集" | "电视剧" | "連續劇" | "动漫"
+        | "動漫" | "番剧" | "综艺" | "綜藝" => Some("series"),
+        _ => None,
+    }
+}
+
+fn clean_identity_val(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// 将来自多个影视实例的作品按强身份（TMDB/IMDb/豆瓣并查集传递归组，区分电影/剧集编号空间）
+/// 或弱身份（规范化名称 + 年份 + 非冲突类型）确定性跨源合并，结果与网络返回先后顺序无关。
 pub fn merge_video_works(
     entries: Vec<(WorkSourceRef, VideoWork)>,
     split_keys: &BTreeSet<String>,
     followed_keys: &BTreeSet<String>,
 ) -> Vec<MergedVideoWork> {
-    let mut order: Vec<String> = Vec::new();
-    let mut map: BTreeMap<String, MergedVideoWork> = BTreeMap::new();
+    struct Item {
+        source: WorkSourceRef,
+        work: VideoWork,
+        is_split: bool,
+        split_key: String,
+        tmdb: Option<String>,
+        imdb: Option<String>,
+        douban: Option<String>,
+        norm_title: String,
+        bucket: Option<&'static str>,
+    }
 
-    for (source, work) in entries {
-        let (merge_key, is_fuzzy, is_split) = compute_work_merge_key(&source, &work, split_keys);
-        if let Some(existing) = map.get_mut(&merge_key) {
-            // 优先保留有封面（且同等条件下优先 https://）、更具体分类与更完整信息的元数据
-            let incoming_better_poster = match (existing.poster.as_deref(), work.poster.as_deref())
-            {
-                (None, Some(_)) => true,
-                (Some(cur), Some(inc)) => cur.starts_with("http://") && inc.starts_with("https://"),
-                _ => false,
+    let items: Vec<Item> = entries
+        .into_iter()
+        .map(|(source, work)| {
+            let sk = source.split_key();
+            let is_split = split_keys.contains(&sk);
+            let (tmdb, imdb, douban) = match &work.identities {
+                Some(ids) => (
+                    clean_identity_val(ids.tmdb.as_deref()),
+                    clean_identity_val(ids.imdb.as_deref()),
+                    clean_identity_val(ids.douban.as_deref()),
+                ),
+                None => (None, None, None),
             };
-            if incoming_better_poster {
-                existing.poster = work.poster;
+            let norm_title = normalize_work_title(&work.title);
+            let bucket = coarse_media_bucket(&work.kind, work.episodes_total);
+            Item {
+                source,
+                work,
+                is_split,
+                split_key: sk,
+                tmdb,
+                imdb,
+                douban,
+                norm_title,
+                bucket,
             }
-            if is_generic_work_kind(&existing.kind) && !is_generic_work_kind(&work.kind) {
-                existing.kind = work.kind;
-            }
-            if existing.summary.is_none() && work.summary.is_some() {
-                existing.summary = work.summary;
-            }
-            if existing.region.is_none() && work.region.is_some() {
-                existing.region = work.region;
-            }
-            if existing.language.is_none() && work.language.is_some() {
-                existing.language = work.language;
-            }
-            if existing.rating.is_none() && work.rating.is_some() {
-                existing.rating = work.rating;
-            }
-            if existing.update_badge.is_none() && work.update_badge.is_some() {
-                existing.update_badge = work.update_badge;
-            }
-            if let Some(ep) = work.episodes_total {
-                existing.episodes_total =
-                    Some(existing.episodes_total.map_or(ep, |cur| cur.max(ep)));
-            }
-            if let Some(ids) = work.identities {
-                if existing.identities.tmdb.is_none() {
-                    existing.identities.tmdb = ids.tmdb;
-                }
-                if existing.identities.douban.is_none() {
-                    existing.identities.douban = ids.douban;
-                }
-                if existing.identities.imdb.is_none() {
-                    existing.identities.imdb = ids.imdb;
-                }
-            }
-            let dup_source = existing.sources.iter().any(|s| {
-                s.plugin_id == source.plugin_id
-                    && s.instance_id == source.instance_id
-                    && s.work_id == source.work_id
-            });
-            if !dup_source {
-                existing.sources.push(source);
-            }
-        } else {
-            let is_following = followed_keys.contains(&merge_key);
-            order.push(merge_key.clone());
-            map.insert(
-                merge_key.clone(),
-                MergedVideoWork {
-                    merge_key,
-                    title: work.title,
-                    year: work.year,
-                    kind: work.kind,
-                    region: work.region,
-                    language: work.language,
-                    poster: work.poster,
-                    summary: work.summary,
-                    episodes_total: work.episodes_total,
-                    rating: work.rating,
-                    update_badge: work.update_badge,
-                    identities: work.identities.unwrap_or_default(),
-                    is_fuzzy_match: is_fuzzy,
-                    is_split,
-                    is_following,
-                    sources: vec![source],
-                },
-            );
+        })
+        .collect();
+
+    let n = items.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut cluster_has_strong: Vec<bool> = items
+        .iter()
+        .map(|it| !it.is_split && (it.tmdb.is_some() || it.imdb.is_some() || it.douban.is_some()))
+        .collect();
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
         }
+        x
     }
 
-    // 确定性无年份归并：若同一规范化标题同时存在无年份组（`fuzzy:<norm>:0`）与带年份组，
-    // 将无年份组合并至来源最多（平票取最新年份）的带年份主组，消除跨 30 源因缺失年份导致的重复卡片。
-    let mut dated_by_norm: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for key in &order {
-        if let Some(rest) = key.strip_prefix("fuzzy:")
-            && let Some((norm, year_str)) = rest.rsplit_once(':')
-            && year_str != "0"
-            && map.contains_key(key)
-        {
-            dated_by_norm
-                .entry(norm.to_owned())
-                .or_default()
-                .push(key.clone());
-        }
-    }
-    for (norm, candidates) in dated_by_norm {
-        let zero_key = format!("fuzzy:{norm}:0");
-        let Some(zero_item) = map.remove(&zero_key) else {
+    let buckets_conflict = |a: Option<&str>, b: Option<&str>| {
+        matches!(
+            (a, b),
+            (Some("movie"), Some("series")) | (Some("series"), Some("movie"))
+        )
+    };
+    let ids_conflict = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(va), Some(vb)) => va != vb,
+        _ => false,
+    };
+
+    // 第一轮：强身份并查集传递合并（电影 #100 与剧集 #100 不误合）
+    for i in 0..n {
+        if items[i].is_split {
             continue;
-        };
-        let target_key = candidates.into_iter().max_by_key(|k| {
-            map.get(k)
-                .map(|w| (w.sources.len(), w.year.unwrap_or(0), k.clone()))
-        });
-        if let Some(tk) = target_key
-            && let Some(existing) = map.get_mut(&tk)
-        {
-            let incoming_better_poster =
-                match (existing.poster.as_deref(), zero_item.poster.as_deref()) {
-                    (None, Some(_)) => true,
-                    (Some(cur), Some(inc)) => {
-                        cur.starts_with("http://") && inc.starts_with("https://")
-                    }
-                    _ => false,
-                };
-            if incoming_better_poster {
-                existing.poster = zero_item.poster;
+        }
+        for j in (i + 1)..n {
+            if items[j].is_split || buckets_conflict(items[i].bucket, items[j].bucket) {
+                continue;
             }
-            if is_generic_work_kind(&existing.kind) && !is_generic_work_kind(&zero_item.kind) {
-                existing.kind = zero_item.kind;
-            }
-            if existing.summary.is_none() && zero_item.summary.is_some() {
-                existing.summary = zero_item.summary;
-            }
-            if existing.region.is_none() && zero_item.region.is_some() {
-                existing.region = zero_item.region;
-            }
-            if existing.rating.is_none() && zero_item.rating.is_some() {
-                existing.rating = zero_item.rating;
-            }
-            if existing.update_badge.is_none() && zero_item.update_badge.is_some() {
-                existing.update_badge = zero_item.update_badge;
-            }
-            for src in zero_item.sources {
-                let dup = existing.sources.iter().any(|s| {
-                    s.plugin_id == src.plugin_id
-                        && s.instance_id == src.instance_id
-                        && s.work_id == src.work_id
-                });
-                if !dup {
-                    existing.sources.push(src);
+            let same_tmdb = items[i].tmdb.is_some() && items[i].tmdb == items[j].tmdb;
+            let same_imdb = items[i].imdb.is_some() && items[i].imdb == items[j].imdb;
+            let same_douban = items[i].douban.is_some() && items[i].douban == items[j].douban;
+            if same_tmdb || same_imdb || same_douban {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    let root = ri.min(rj);
+                    let child = ri.max(rj);
+                    parent[child] = root;
+                    cluster_has_strong[root] |= cluster_has_strong[child];
                 }
             }
-            if existing.sources.len() >= 2 {
-                existing.is_fuzzy_match = true;
-            }
-        } else {
-            map.insert(zero_key, zero_item);
         }
     }
 
-    let mut out = Vec::with_capacity(order.len());
-    for key in order {
-        if let Some(mut item) = map.remove(&key) {
-            item.sources.sort_by_key(|s| {
-                (
-                    s.circuit_open,
-                    s.latency_ms.unwrap_or(i64::MAX),
-                    s.instance_name.clone(),
-                )
-            });
-            // 仅当存在 >= 2 个来源时弱身份才需要标注「可能是同一部」
-            if item.sources.len() < 2 {
-                item.is_fuzzy_match = false;
-            }
-            out.push(item);
+    // 第二轮：弱身份合并（规范化片名 + 年份一致，或无歧义唯一年份补齐，无具体类型冲突且同命名空间强身份不冲突）
+    let mut dated_years_by_norm: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for it in &items {
+        if !it.is_split
+            && !it.norm_title.is_empty()
+            && let Some(y) = it.work.year.filter(|&y| y > 0)
+        {
+            dated_years_by_norm
+                .entry(it.norm_title.as_str())
+                .or_default()
+                .insert(y);
         }
+    }
+
+    let mut fuzzy_joined: Vec<bool> = vec![false; n];
+    for i in 0..n {
+        if items[i].is_split || items[i].norm_title.is_empty() {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if items[j].is_split
+                || items[i].norm_title != items[j].norm_title
+                || buckets_conflict(items[i].bucket, items[j].bucket)
+                || ids_conflict(&items[i].tmdb, &items[j].tmdb)
+                || ids_conflict(&items[i].imdb, &items[j].imdb)
+                || ids_conflict(&items[i].douban, &items[j].douban)
+            {
+                continue;
+            }
+            let yi = items[i].work.year.filter(|&y| y > 0);
+            let yj = items[j].work.year.filter(|&y| y > 0);
+            let years_compatible = match (yi, yj) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => dated_years_by_norm
+                    .get(items[i].norm_title.as_str())
+                    .is_some_and(|ys| ys.len() == 1),
+            };
+            if !years_compatible {
+                continue;
+            }
+            let ri = find(&mut parent, i);
+            let rj = find(&mut parent, j);
+            if ri != rj {
+                let root = ri.min(rj);
+                let child = ri.max(rj);
+                parent[child] = root;
+                if !cluster_has_strong[ri] || !cluster_has_strong[rj] {
+                    fuzzy_joined[root] = true;
+                }
+                cluster_has_strong[root] |= cluster_has_strong[child];
+            }
+        }
+    }
+
+    let mut groups_order: Vec<usize> = Vec::new();
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..n {
+        let r = find(&mut parent, idx);
+        if !groups.contains_key(&r) {
+            groups_order.push(r);
+        }
+        groups.entry(r).or_default().push(idx);
+    }
+
+    let mut used_keys: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(groups_order.len());
+    for root in groups_order {
+        let member_indices = groups.remove(&root).unwrap_or_default();
+        let first = &items[member_indices[0]];
+        if first.is_split {
+            let merge_key = format!("split:{}", first.split_key);
+            let is_following = followed_keys.contains(&merge_key);
+            used_keys.insert(merge_key.clone());
+            out.push(MergedVideoWork {
+                merge_key,
+                title: first.work.title.clone(),
+                year: first.work.year,
+                kind: first.work.kind.clone(),
+                region: first.work.region.clone(),
+                language: first.work.language.clone(),
+                poster: first.work.poster.clone(),
+                summary: first.work.summary.clone(),
+                episodes_total: first.work.episodes_total,
+                rating: first.work.rating.clone(),
+                update_badge: first.work.update_badge.clone(),
+                identities: first.work.identities.clone().unwrap_or_default(),
+                is_fuzzy_match: false,
+                is_split: true,
+                is_following,
+                sources: vec![first.source.clone()],
+            });
+            continue;
+        }
+
+        let best_tmdb = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].tmdb.clone())
+            .min();
+        let best_imdb = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].imdb.clone())
+            .min();
+        let best_douban = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].douban.clone())
+            .min();
+        let best_year = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.year.filter(|&y| y > 0))
+            .max();
+        let concrete_bucket = member_indices.iter().find_map(|&idx| items[idx].bucket);
+        let base_key = if let Some(ref t) = best_tmdb {
+            format!("tmdb:{t}")
+        } else if let Some(ref im) = best_imdb {
+            format!("imdb:{im}")
+        } else if let Some(ref db) = best_douban {
+            format!("douban:{db}")
+        } else {
+            let yp = best_year.map_or_else(|| "0".to_owned(), |y| y.to_string());
+            format!("fuzzy:{}:{yp}", first.norm_title)
+        };
+        let merge_key = if used_keys.contains(&base_key) {
+            if let Some(b) = concrete_bucket {
+                format!("{base_key}:{b}")
+            } else {
+                format!("{base_key}:{root}")
+            }
+        } else {
+            base_key
+        };
+        used_keys.insert(merge_key.clone());
+
+        let poster = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.poster.as_deref())
+            .max_by(|a, b| {
+                let a_https = a.starts_with("https://");
+                let b_https = b.starts_with("https://");
+                a_https.cmp(&b_https).then_with(|| b.cmp(a))
+            })
+            .map(str::to_owned);
+        let kind = member_indices
+            .iter()
+            .map(|&idx| items[idx].work.kind.as_str())
+            .find(|k| !is_generic_work_kind(k))
+            .unwrap_or(first.work.kind.as_str())
+            .to_owned();
+        let summary = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.summary.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| b.cmp(a)))
+            .map(str::to_owned);
+        let region = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.region.as_deref())
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let language = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.language.as_deref())
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let rating = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.rating.as_deref())
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let update_badge = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.update_badge.as_deref())
+            .find(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let episodes_total = member_indices
+            .iter()
+            .filter_map(|&idx| items[idx].work.episodes_total)
+            .max();
+
+        let mut sources: Vec<WorkSourceRef> = Vec::new();
+        for &idx in &member_indices {
+            let src = &items[idx].source;
+            let dup = sources.iter().any(|s| {
+                s.plugin_id == src.plugin_id
+                    && s.instance_id == src.instance_id
+                    && s.work_id == src.work_id
+            });
+            if !dup {
+                sources.push(src.clone());
+            }
+        }
+        sources.sort_by(|a, b| {
+            a.circuit_open
+                .cmp(&b.circuit_open)
+                .then_with(|| {
+                    a.latency_ms
+                        .unwrap_or(i64::MAX)
+                        .cmp(&b.latency_ms.unwrap_or(i64::MAX))
+                })
+                .then_with(|| a.instance_name.cmp(&b.instance_name))
+                .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+                .then_with(|| a.instance_id.cmp(&b.instance_id))
+                .then_with(|| a.work_id.cmp(&b.work_id))
+        });
+
+        let is_fuzzy_match = sources.len() >= 2
+            && (fuzzy_joined[root]
+                || (best_tmdb.is_none() && best_imdb.is_none() && best_douban.is_none()));
+        let is_following = followed_keys.contains(&merge_key);
+        out.push(MergedVideoWork {
+            merge_key,
+            title: first.work.title.clone(),
+            year: best_year.or(first.work.year),
+            kind,
+            region,
+            language,
+            poster,
+            summary,
+            episodes_total,
+            rating,
+            update_badge,
+            identities: VideoIdentities {
+                tmdb: best_tmdb,
+                douban: best_douban,
+                imdb: best_imdb,
+            },
+            is_fuzzy_match,
+            is_split: false,
+            is_following,
+            sources,
+        });
     }
     out
 }

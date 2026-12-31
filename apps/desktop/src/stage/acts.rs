@@ -39,8 +39,19 @@ pub enum Act {
     RetryDirectProxy,
     /// 放不下的其余操作，点开后在按钮上方列出
     More(Vec<MoreItem>),
-    /// 把还没定下的磁力任务交给 PikPak 云离线
+    /// 把还没定下的磁力 / eD2k / 种子任务交给已就绪的云离线插件
     Offload,
+    /// 将未绑定或登录失效的云离线任务（含历史内置 PikPak 迁出旧任务）绑定至指定云离线插件并立即继续
+    BindCloudPlugin {
+        plugin_id: String,
+        account_id: Option<String>,
+        name: String,
+        primary: bool,
+    },
+    /// 无可用云离线插件时：打开插件页引导安装云离线插件
+    OpenCloudPlugins {
+        primary: bool,
+    },
     /// 照舞台上的选择开始（主操作）：`label` 写在按钮上，`detail` 为按钮上的小字；`ready` 为 false 时不可用
     Start {
         label: String,
@@ -250,6 +261,61 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         }
         _ => None,
     };
+
+    // 云离线任务（含历史内置 PikPak 迁出后未绑定插件的旧任务，或云离线账号/插件需重新绑定的失败任务）：
+    // 直接在底部舞台操作栏给出「绑定至 <插件名> 并继续」「登录 <插件名>」或「前往插件页安装云离线插件」真实闭环入口
+    if let solen_app::Kind::Cloud(cloud) = &row.task.spec.kind {
+        let needs_cloud_bind = cloud.plugin.is_none()
+            || matches!(
+                &row.task.status,
+                Status::Failed(f) if matches!(f.kind, FailureKind::CloudLogin | FailureKind::Plugin)
+            );
+        if needs_cloud_bind {
+            let scheme = match row.task.spec.url.scheme() {
+                "ed2k" => solen_app::plugin::CloudScheme::Ed2k,
+                "file" => solen_app::plugin::CloudScheme::Torrent,
+                _ => solen_app::plugin::CloudScheme::Magnet,
+            };
+            let matching: Vec<&solen_app::CloudPluginOption> = around
+                .cloud_plugins
+                .iter()
+                .filter(|opt| opt.schemes.contains(&scheme))
+                .collect();
+            let ready_opts: Vec<&solen_app::CloudPluginOption> =
+                matching.iter().copied().filter(|opt| opt.ready).collect();
+            let mut acts = vec![Act::Do(last, Rank::Minor)];
+            if row.task.spec.url.scheme() == "magnet" {
+                acts.push(Act::Do(Action::LocalTorrent, Rank::Secondary));
+            }
+            if !ready_opts.is_empty() {
+                for (idx, opt) in ready_opts.iter().rev().enumerate() {
+                    let is_primary = idx + 1 == ready_opts.len();
+                    acts.push(Act::BindCloudPlugin {
+                        plugin_id: opt.plugin_id.clone(),
+                        account_id: opt.account_id.clone(),
+                        name: opt.name.clone(),
+                        primary: is_primary,
+                    });
+                }
+                return acts;
+            }
+            if let Some(unlogged) = matching.first() {
+                if unlogged.requires_account {
+                    acts.push(Act::PluginLogin {
+                        plugin: unlogged.plugin_id.clone(),
+                    });
+                } else {
+                    acts.push(Act::ViewPlugin {
+                        id: unlogged.plugin_id.clone(),
+                        settings: true,
+                    });
+                }
+                return acts;
+            }
+            acts.push(Act::OpenCloudPlugins { primary: true });
+            return acts;
+        }
+    }
     if actions.is_empty() {
         let mut acts = vec![Act::Do(
             last,

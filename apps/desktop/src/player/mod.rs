@@ -21,7 +21,10 @@ use self::ipc::{
     IpcSession, MpvEvent, RawCommand, SessionFiles, StartupFailure, StderrTail, encode_command,
     encode_observe, poll_child_exit,
 };
-use self::locate::{ExternalPlayer, detect_external_player, launch_external, locate_builtin};
+use self::locate::{
+    ExternalPlayer, detect_external_player, launch_external, launch_external_with_headers,
+    locate_builtin,
+};
 
 /// 嵌入编译器的 Solen 双主题无边框播放器皮肤脚本。
 const SOLEN_OSC_LUA: &str = include_str!("solen_osc.lua");
@@ -324,7 +327,8 @@ impl Player {
             language,
         } = req;
         let validated_url = validate_remote_stream_url(&stream_url)?;
-        let sanitized_headers = sanitize_remote_headers(&headers);
+        let safe_header_pairs = solen_app::sanitize_video_resolve_headers(&headers);
+        let sanitized_headers = sanitize_remote_headers(&safe_header_pairs);
         self.last_theme = theme;
         self.last_language = language;
         self.reap_exited(cx);
@@ -341,7 +345,7 @@ impl Player {
                 )
                 .to_owned());
             };
-            launch_external(&external, &validated_url)?;
+            launch_external_with_headers(&external, &validated_url, &safe_header_pairs)?;
             return Ok(Some(external.name.to_owned()));
         }
 

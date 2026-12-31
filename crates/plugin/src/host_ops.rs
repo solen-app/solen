@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -397,15 +397,31 @@ pub(crate) struct HostOpsContext {
     pub op_permits: Arc<tokio::sync::Semaphore>,
 }
 
+fn global_kv_lock_for(slot_data_dir: &Path) -> Arc<Mutex<()>> {
+    static GLOBAL_KV_LOCKS: OnceLock<std::sync::Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> =
+        OnceLock::new();
+    let canonical =
+        std::fs::canonicalize(slot_data_dir).unwrap_or_else(|_| slot_data_dir.to_path_buf());
+    let map = GLOBAL_KV_LOCKS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .entry(canonical)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 impl HostOpsContext {
     /// 从清单、**用户实际保存的设置**（绝不含 `manifest.settings[*].default`）及槽数据目录构造执行上下文，
-    /// 并复用外部按槽共享的 `kv_lock` 消除无状态多 Worker 并发丢写竞态。
+    /// 并按规范化槽数据目录共享进程级全局 `kv_lock`，消除无状态多 Worker 或插件热更新切换期并发丢写竞态。
     pub fn new_with_kv_lock(
         manifest: &Manifest,
         user_settings: &BTreeMap<String, serde_json::Value>,
         slot_data_dir: PathBuf,
-        kv_lock: Arc<Mutex<()>>,
+        _kv_lock: Arc<Mutex<()>>,
     ) -> Self {
+        let kv_lock = global_kv_lock_for(&slot_data_dir);
         let mut configured_hosts = BTreeSet::new();
         for value in user_settings.values() {
             collect_hosts_from_json(value, &mut configured_hosts);
@@ -650,15 +666,21 @@ impl HostOpsContext {
                 let same_origin = url_origin(&current_url) == initial_origin;
                 let mut req_builder = client.request(current_method.clone(), current_url.clone());
                 for (name, value) in &req.headers {
+                    let trimmed_name = name.trim();
+                    if is_forbidden_http_header(trimmed_name) {
+                        return Err(HostOpError::new(
+                            "invalid_input",
+                            format!("host.http 禁止插件覆盖受控请求头：{trimmed_name}"),
+                        ));
+                    }
                     if !same_origin
-                        && (name.eq_ignore_ascii_case("authorization")
-                            || name.eq_ignore_ascii_case("cookie")
-                            || name.eq_ignore_ascii_case("proxy-authorization"))
+                        && (trimmed_name.eq_ignore_ascii_case("authorization")
+                            || trimmed_name.eq_ignore_ascii_case("cookie"))
                     {
                         continue;
                     }
                     let header_name = reqwest::header::HeaderName::from_bytes(
-                        name.trim().as_bytes(),
+                        trimmed_name.as_bytes(),
                     )
                     .map_err(|_| {
                         HostOpError::new("invalid_input", format!("不合法的请求头名称：{name}"))
@@ -792,8 +814,8 @@ impl HostOpsContext {
         }
         let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
 
-        // 仅用户亲自配置的实例主机与设置主机可豁免回环/私网段；插件自声明 manifest.network 绝不获得豁免
-        let explicit_user_host = self.is_user_configured_host(&host, request_hosts);
+        // 仅当用户显式配置了本机/局域网私网实例地址，且当前请求精确匹配该 (scheme, host, port) 时才豁免私网/回环段
+        let explicit_local_origin = self.is_user_configured_local_origin(url, request_hosts);
         if !self.allow_any_host && !self.is_host_allowed(&host, request_hosts) {
             return Err(HostOpError::new(
                 "forbidden",
@@ -803,9 +825,9 @@ impl HostOpsContext {
 
         // 字面 IP 地址立即做 SSRF 核验
         if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-            check_ip_ssrf(ip, explicit_user_host)?;
+            check_ip_ssrf(ip, explicit_local_origin)?;
             let port = url.port_or_known_default().unwrap_or(80);
-            return Ok(Some((host, vec![SocketAddr::new(ip, port)])));
+            return Ok((!using_proxy).then(|| (host, vec![SocketAddr::new(ip, port)])));
         }
 
         // 永久拦截已知云元数据主机名
@@ -816,26 +838,34 @@ impl HostOpsContext {
             ));
         }
 
-        // 禁止未显式放行的 localhost / *.localhost
-        if (host == "localhost" || host.ends_with(".localhost")) && !explicit_user_host {
+        // 禁止未显式放行的 localhost / *.localhost 及内网重绑定域名
+        if (host == "localhost"
+            || host.ends_with(".localhost")
+            || is_proxy_internal_hostname(&host))
+            && !explicit_local_origin
+        {
             return Err(HostOpError::new(
                 "forbidden",
-                format!("已拦截未显式授权的本机回环主机：{host}"),
+                format!("已拦截未显式授权的本机回环或内网主机：{host}"),
             ));
         }
 
-        if using_proxy {
-            // 代理模式下跳过本机 DNS 但仍拦截常见内网/重绑定域名（未由用户亲自配置时）
-            if !explicit_user_host && is_proxy_internal_hostname(&host) {
-                return Err(HostOpError::new(
-                    "forbidden",
-                    format!("代理模式下已拦截未授权内网或保留主机：{host}"),
-                ));
+        let port = url.port_or_known_default().unwrap_or(80);
+        if is_rfc2606_reserved_host(&host) {
+            if using_proxy {
+                return Ok(None);
             }
-            return Ok(None);
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|err| HostOpError::new("network", format!("解析主机 {host} 失败：{err}")))?
+                .collect();
+            for addr in &addrs {
+                check_ip_ssrf(addr.ip(), explicit_local_origin)?;
+            }
+            return Ok(Some((host, addrs)));
         }
 
-        let port = url.port_or_known_default().unwrap_or(80);
+        // 无论直连或走系统/自定义代理，均强制执行本地 DNS 解析与全地址 SSRF 核验（fail-closed）
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
             .await
             .map_err(|err| HostOpError::new("network", format!("解析主机 {host} 失败：{err}")))?
@@ -847,9 +877,13 @@ impl HostOpsContext {
             ));
         }
         for addr in &addrs {
-            check_ip_ssrf(addr.ip(), explicit_user_host)?;
+            check_ip_ssrf(addr.ip(), explicit_local_origin)?;
         }
-        Ok(Some((host, addrs)))
+        if using_proxy {
+            Ok(None)
+        } else {
+            Ok(Some((host, addrs)))
+        }
     }
 
     fn is_host_allowed(&self, host: &str, request_hosts: &BTreeSet<String>) -> bool {
@@ -863,9 +897,12 @@ impl HostOpsContext {
         self.configured_hosts.contains(host) || request_hosts.contains(host)
     }
 
-    /// 严格仅认可用户亲自配置的设置/实例主机，绝不将插件作者自声明的 `manifest.network` 视作内网/回环豁免。
-    fn is_user_configured_host(&self, host: &str, request_hosts: &BTreeSet<String>) -> bool {
-        self.configured_hosts.contains(host) || request_hosts.contains(host)
+    /// 严格仅认可用户亲自配置的本机/局域网私网实例 `(scheme, host, port)`，绝不跨端口豁免，亦绝不把公网域名视作内网豁免。
+    fn is_user_configured_local_origin(&self, url: &Url, request_hosts: &BTreeSet<String>) -> bool {
+        let Some(token) = local_origin_token(url) else {
+            return false;
+        };
+        self.configured_hosts.contains(&token) || request_hosts.contains(&token)
     }
 
     fn kv_file_path(&self) -> PathBuf {
@@ -1003,9 +1040,13 @@ fn collect_hosts_from_json(val: &serde_json::Value, out: &mut BTreeSet<String>) 
             let trimmed = s.trim();
             if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
                 && let Ok(parsed) = Url::parse(trimmed)
-                && let Some(host) = parsed.host_str()
+                && let Some(raw_host) = parsed.host_str()
             {
-                out.insert(host.to_ascii_lowercase());
+                let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+                out.insert(host);
+                if let Some(origin_tok) = local_origin_token(&parsed) {
+                    out.insert(origin_tok);
+                }
             }
         }
         serde_json::Value::Array(arr) => {
@@ -1020,6 +1061,62 @@ fn collect_hosts_from_json(val: &serde_json::Value, out: &mut BTreeSet<String>) 
         }
         _ => {}
     }
+}
+
+fn is_explicit_local_host_str(host: &str) -> bool {
+    if host.is_empty() || is_cloud_metadata_hostname(host) {
+        return false;
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return check_ip_ssrf(ip, false).is_err() && check_ip_ssrf(ip, true).is_ok();
+    }
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+}
+
+fn local_origin_token(url: &Url) -> Option<String> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if !is_explicit_local_host_str(&host) {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some(format!("origin://{scheme}://{host}:{port}"))
+}
+
+fn is_forbidden_http_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+    )
+}
+
+fn is_rfc2606_reserved_host(host: &str) -> bool {
+    matches!(
+        host,
+        "test" | "example" | "invalid" | "example.com" | "example.org" | "example.net"
+    ) || host.ends_with(".test")
+        || host.ends_with(".example")
+        || host.ends_with(".invalid")
+        || host.ends_with(".example.com")
+        || host.ends_with(".example.org")
+        || host.ends_with(".example.net")
 }
 
 struct HostOpError {
@@ -1044,10 +1141,55 @@ fn url_origin(url: &Url) -> (String, Option<String>, Option<u16>) {
     )
 }
 
+fn unwrap_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    // 6to4 2002::/16
+    if segs[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        ));
+    }
+    // Teredo 2001:0000::/32 (client IPv4 is bitwise NOT of last 32 bits)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let client = Ipv4Addr::new(
+            ((segs[6] >> 8) as u8) ^ 0xff,
+            (segs[6] as u8) ^ 0xff,
+            ((segs[7] >> 8) as u8) ^ 0xff,
+            (segs[7] as u8) ^ 0xff,
+        );
+        return Some(client);
+    }
+    // Deprecated IPv4-compatible ::a.b.c.d (excluding :: and ::1)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    None
+}
+
 /// 检查目标 IP 是否属于云元数据/链路本地/未授权回环/未授权私网段。
 fn check_ip_ssrf(ip: IpAddr, explicit_exact: bool) -> Result<(), HostOpError> {
     let normalized = match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+        IpAddr::V6(v6) => match unwrap_embedded_ipv4(v6) {
             Some(v4) => IpAddr::V4(v4),
             None => IpAddr::V6(v6),
         },

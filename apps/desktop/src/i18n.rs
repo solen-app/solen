@@ -355,9 +355,9 @@ pub fn error(err: &solen_app::Error) -> String {
         }
         E::NotLoggedIn => {
             return tr!(
-                "请先登录 PikPak",
-                "請先登入 PikPak",
-                "Sign in to PikPak first."
+                "请先登录云离线插件账号",
+                "請先登入雲離線外掛帳號",
+                "Sign in to a cloud offload plugin first."
             )
             .to_owned();
         }

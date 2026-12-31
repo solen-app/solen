@@ -428,6 +428,15 @@ impl Shared {
                             .map_err(Stop::store)?;
                     }
                     None => {
+                        // 若该文件目录已存在本地已下载分片（如历史 PikPak 旧任务或部分取回任务误绑到不同账号/插件），
+                        // 严禁清空本地分片目录，立即按账号或插件不匹配硬失败并完整保留本地分片！
+                        if exists(&file_dir).await.unwrap_or(false) {
+                            return Err(Stop::failed(
+                                FailureKind::CloudLogin,
+                                "云端未找到原离线文件，可能绑定的云离线插件或账号与原任务不一致；已完整保留本地已下载分片，请核对绑定的插件与账号后重试"
+                                    .to_owned(),
+                            ));
+                        }
                         self.reset_file_dir(&file_dir, &output, ctx.cancel).await?;
                         self.write(|tx| store::set_cloud_file_skipped(tx, id, index))
                             .map_err(Stop::store)?;
@@ -452,8 +461,8 @@ impl Shared {
         }
         if kept == 0 {
             return Err(Stop::failed(
-                FailureKind::Unrecoverable,
-                "云端离线文件已被全部删除，没有可取回的内容".to_owned(),
+                FailureKind::CloudLogin,
+                "云端未找到原离线文件（可能已被删除，或当前绑定的云离线插件与账号非原任务所属账号）".to_owned(),
             ));
         }
 
@@ -1146,10 +1155,10 @@ impl Shared {
 /// 生成历史内置 PikPak 迁出后的书面迁移引导说明（绝不自动移交旧凭据）。
 pub(crate) fn legacy_pikpak_migration_guidance(has_local_files: bool) -> String {
     if has_local_files {
-        "内置 PikPak 已迁出为独立云离线插件，已完整保留所有已下载分片与进度（旧账号凭据不会自动移交）。请安装并登录支持云离线协议（provides.cloud）的插件后，将此任务绑定至该插件继续下载，无需重新下载。"
+        "内置 PikPak 已迁出为独立云离线插件，所有已下载分片与进度均已完整保留（旧账号凭据不会自动移交）。请在下方选择已登录的云离线插件绑定并继续下载，或前往插件页安装云离线插件。"
             .to_owned()
     } else {
-        "内置 PikPak 已迁出为独立云离线插件，原云端任务进度已完整保留（旧账号凭据不会自动移交）。请安装并登录支持云离线协议（provides.cloud）的插件后，将此任务绑定至该插件继续取回。"
+        "内置 PikPak 已迁出为独立云离线插件，原云端任务记录已完整保留（旧账号凭据不会自动移交）。请在下方选择已登录的云离线插件绑定并继续取回，或前往插件页安装云离线插件。"
             .to_owned()
     }
 }

@@ -1622,11 +1622,14 @@ impl Shell {
         let site_cookie_extension = tasks.has_site_cookie_extension()
             && !tasks.service().is_ephemeral_task(row.task.id)
             && matches!(row.task.spec.url.scheme(), "http" | "https");
+        let cloud_plugins = tasks.service().cloud_plugins();
+        let has_ready_cloud_plugin = cloud_plugins.iter().any(|p| p.ready);
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
             home: self.home.as_deref(),
-            pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
+            pikpak: has_ready_cloud_plugin,
+            cloud_plugins,
             plugin_installable,
             plugin_cookie_settings,
             seeding: settings_ref.map(|settings| settings.seeding),
@@ -2922,7 +2925,9 @@ impl Shell {
                 "browse" | "places" => WorkspaceSection::Places,
                 other => return Err(format!("未知的 section: {other}")),
             };
-            self.switch_workspace_section(target, window, cx);
+            if self.section != target || self.overlay.is_some() {
+                self.switch_workspace_section(target, window, cx);
+            }
             if target == WorkspaceSection::Places {
                 if let Some(pid) = action.plugin_id.clone() {
                     let aid = action.account_id.clone();
@@ -3202,6 +3207,10 @@ impl Shell {
             && let Some(id) = self.selected(cx)
         {
             self.set_subtitle_append_panel_open(id, sub_open, cx);
+        }
+        #[cfg(target_os = "macos")]
+        if crate::main_window::is_background_no_activate() {
+            solen_macos::park_background_test_window();
         }
         cx.notify();
 

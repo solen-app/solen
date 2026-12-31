@@ -1018,9 +1018,9 @@ impl VideoState {
             tr!("连接超时 · 冷却中", "連線逾時 · 冷卻中", "Cooldown").to_owned()
         } else if inst.consecutive_failures > 0 {
             tr_format!(
-                "连接异常 ({})",
-                "連線異常 ({})",
-                "Failed ({})",
+                "不可用 ({})",
+                "無法使用 ({})",
+                "Unavailable ({})",
                 inst.consecutive_failures
             )
         } else if let Some(ms) = inst.last_latency_ms.filter(|&m| m > 0) {
@@ -1195,27 +1195,53 @@ impl VideoState {
                         )
                     })
                     .child(switch_btn)
-                    .child(
+                    .child({
+                        let confirming_del =
+                            self.modal.confirm_delete_id.as_deref() == Some(inst.id.as_str());
                         div()
                             .id(SharedString::from(format!("vid-inst-del-{}", inst.id)))
-                            .w(px(26.))
                             .h(px(26.))
-                            .rounded(px(7.))
-                            .hover(|s| {
-                                s.bg(theme::alpha(theme::danger(), 0.14))
+                            .when(confirming_del, |el| {
+                                el.px(px(9.))
+                                    .bg(theme::alpha(theme::danger(), 0.18))
+                                    .border_1()
+                                    .border_color(theme::alpha(theme::danger(), 0.55))
+                                    .text_size(px(11.8))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::danger())
                             })
+                            .when(!confirming_del, |el| {
+                                el.w(px(26.))
+                                    .text_size(px(12.5))
+                                    .text_color(theme::ink_3())
+                                    .hover(|s| {
+                                        s.bg(theme::alpha(theme::danger(), 0.14))
+                                            .text_color(theme::danger())
+                                    })
+                            })
+                            .rounded(px(7.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.5))
-                            .text_color(theme::ink_3())
                             .cursor_pointer()
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_instance(id_del.clone(), cx);
+                                if this.modal.confirm_delete_id.as_deref() == Some(id_del.as_str())
+                                {
+                                    this.delete_instance(id_del.clone(), cx);
+                                } else {
+                                    this.modal.confirm_delete_id = Some(id_del.clone());
+                                    cx.notify();
+                                }
                             }))
-                            .child("✕"),
-                    ),
+                            .child(if confirming_del {
+                                tr!("确认删除", "確認刪除", "Delete?")
+                            } else {
+                                "✕"
+                            })
+                    }),
             )
             .into_any_element()
     }

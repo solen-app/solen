@@ -80,7 +80,7 @@ impl VideoState {
         let tabs_bar = self.render_detail_tabs_bar(total_episodes, magnet_count, cx);
         let tab_body = match self.work_tab {
             WorkDetailTab::Online => self.render_online_episodes_section(
-                detail.as_ref(),
+                detail.as_deref(),
                 viewport_width,
                 playing_remote_key,
                 cx,
@@ -323,16 +323,10 @@ impl VideoState {
                                     .children(meta_items),
                             )
                             .when_some(work.summary.clone(), |col, summary| {
-                                let mut chars = summary.chars();
-                                let clipped: String = chars.by_ref().take(150).collect();
-                                let display_summary = if chars.next().is_some() {
-                                    format!("{}…", clipped.trim_end())
-                                } else {
-                                    summary
-                                };
+                                let display_summary = truncate_summary_cleanly(&summary, 280);
                                 col.child(
                                     div()
-                                        .max_w(px(760.))
+                                        .max_w(px(960.))
                                         .line_clamp(3)
                                         .text_size(px(13.2))
                                         .line_height(px(21.))
@@ -733,7 +727,8 @@ impl VideoState {
                         let on = active_line.is_some_and(|al| al.id == line.id);
                         let lid = line.id.clone();
                         let fmt_badge = line.format.map(format_line_protocol);
-                        let name_lower = line.name.to_ascii_lowercase();
+                        let clean_name = prettify_line_name(&line.name, idx, line.format);
+                        let name_lower = clean_name.to_ascii_lowercase();
                         let mut suffix_parts: Vec<&str> = Vec::new();
                         if let Some(q) = line.quality.as_deref()
                             && !q.is_empty()
@@ -747,9 +742,9 @@ impl VideoState {
                             suffix_parts.push(f);
                         }
                         let label = if suffix_parts.is_empty() {
-                            line.name.clone()
+                            clean_name
                         } else {
-                            format!("{} · {}", line.name, suffix_parts.join(" "))
+                            format!("{clean_name} · {}", suffix_parts.join(" "))
                         };
                         div()
                             .id(SharedString::from(format!("vid-dline-{idx}")))
@@ -862,12 +857,22 @@ impl VideoState {
         let visible_eps = &ordered_eps[slice_start..slice_end];
 
         let show_controls_row = total_eps > 1 || self.batch_mode;
+        let ascending = self.detail_ep_ascending;
         let controls_row = show_controls_row.then(|| {
             let range_pills: Vec<AnyElement> = if page_count > 1 {
                 (0..page_count)
                     .map(|p_idx| {
-                        let s = p_idx * DETAIL_EPISODE_PAGE_SIZE + 1;
-                        let e = ((p_idx + 1) * DETAIL_EPISODE_PAGE_SIZE).min(total_eps);
+                        let range_label = if ascending {
+                            let s = p_idx * DETAIL_EPISODE_PAGE_SIZE + 1;
+                            let e = ((p_idx + 1) * DETAIL_EPISODE_PAGE_SIZE).min(total_eps);
+                            format!("{s}–{e}")
+                        } else {
+                            let high = total_eps.saturating_sub(p_idx * DETAIL_EPISODE_PAGE_SIZE);
+                            let low = total_eps
+                                .saturating_sub((p_idx + 1) * DETAIL_EPISODE_PAGE_SIZE)
+                                .saturating_add(1);
+                            format!("{high}–{low}")
+                        };
                         let on = p_idx == cur_page;
                         div()
                             .id(SharedString::from(format!("vid-ep-range-{p_idx}")))
@@ -896,11 +901,21 @@ impl VideoState {
                             })
                             .text_color(if on { theme::accent() } else { theme::ink_2() })
                             .cursor_pointer()
+                            .key_context(widgets::CONTROL_CONTEXT)
+                            .tab_index(0)
+                            .focus_visible(widgets::focus_ring_style)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.detail_ep_range_idx = p_idx;
                                 cx.notify();
                             }))
-                            .child(format!("{s}–{e}"))
+                            .on_key_down(cx.listener(move |this, event, _, cx| {
+                                if widgets::is_keyboard_activate(event) {
+                                    cx.stop_propagation();
+                                    this.detail_ep_range_idx = p_idx;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(range_label)
                             .into_any_element()
                     })
                     .collect()
@@ -927,9 +942,9 @@ impl VideoState {
                         .when(page_count <= 1 && self.batch_mode, |row| {
                             row.child(div().text_size(px(12.)).text_color(theme::ink_3()).child(
                                 tr!(
-                                    "点选要离线缓存的集数",
-                                    "點選要離線快取的集數",
-                                    "Pick episodes to queue"
+                                    "点选要下载的集数",
+                                    "點選要下載的集數",
+                                    "Select episodes to download"
                                 ),
                             ))
                         }),
@@ -949,6 +964,7 @@ impl VideoState {
                                 .size(Size::Small)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
+                                        this.confirm_batch_enqueue = false;
                                         for id in &slice_ids {
                                             this.selected_episodes.insert(id.clone());
                                         }
@@ -971,6 +987,7 @@ impl VideoState {
                                 .size(Size::Small)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
+                                        this.confirm_batch_enqueue = false;
                                         for id in &all_ep_ids {
                                             this.selected_episodes.insert(id.clone());
                                         }
@@ -987,6 +1004,7 @@ impl VideoState {
                                 .size(Size::Small)
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
+                                        this.confirm_batch_enqueue = false;
                                         this.selected_episodes.clear();
                                         cx.notify();
                                     },
@@ -1049,6 +1067,7 @@ impl VideoState {
                 let is_playing = playing_remote_key == Some(skey.as_str());
                 let is_resolving = self.resolving_episode_key.as_deref() == Some(skey.as_str());
                 let is_selected = self.selected_episodes.contains(&ep.id);
+                let is_queueing = self.queueing_episodes.contains(&skey);
                 let is_queued = self.queued_episodes.contains(&skey);
 
                 let inst_play = group.source.instance_id.clone();
@@ -1099,8 +1118,12 @@ impl VideoState {
                         .justify_between()
                         .gap(px(6.))
                         .cursor_pointer()
+                        .key_context(widgets::CONTROL_CONTEXT)
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if batch_mode {
+                                this.confirm_batch_enqueue = false;
                                 if !this.selected_episodes.remove(&ep_id_sel) {
                                     this.selected_episodes.insert(ep_id_sel.clone());
                                 }
@@ -1181,41 +1204,60 @@ impl VideoState {
                         .when(!batch_mode, |tile| {
                             tile.child(
                                 div()
-                                    .id(SharedString::from(format!("vid-ep-dl-{idx}")))
                                     .flex_none()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .rounded(px(6.))
-                                    .bg(if is_queued {
-                                        theme::alpha(rgb(0x4AE3A7).into(), 0.14)
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(theme::sunken()).text_color(theme::accent()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.5))
-                                    .text_color(if is_queued {
-                                        rgb(0x4AE3A7).into()
-                                    } else {
-                                        theme::ink_3()
-                                    })
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.enqueue_single_episode_silently(
-                                            inst_dl.clone(),
-                                            line_dl.clone(),
-                                            ep_id_dl.clone(),
-                                            ep_name_dl.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                    .child(if is_queued { "✓" } else { "↓" }),
+                                    .pl(px(5.))
+                                    .border_l_1()
+                                    .border_color(theme::rule())
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("vid-ep-dl-{idx}")))
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .rounded(px(6.))
+                                            .bg(if is_queued {
+                                                theme::alpha(rgb(0x4AE3A7).into(), 0.14)
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            })
+                                            .when(!is_queueing && !is_queued, |btn| {
+                                                btn.hover(|s| {
+                                                    s.bg(theme::sunken())
+                                                        .text_color(theme::accent())
+                                                })
+                                                .cursor_pointer()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.5))
+                                            .text_color(if is_queued {
+                                                rgb(0x4AE3A7).into()
+                                            } else if is_queueing {
+                                                theme::accent()
+                                            } else {
+                                                theme::ink_3()
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.enqueue_single_episode_silently(
+                                                    inst_dl.clone(),
+                                                    line_dl.clone(),
+                                                    ep_id_dl.clone(),
+                                                    ep_name_dl.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(if is_queued {
+                                                "✓"
+                                            } else if is_queueing {
+                                                "…"
+                                            } else {
+                                                "↓"
+                                            }),
+                                    ),
                             )
                         })
                         .into_any_element(),
@@ -1330,6 +1372,7 @@ impl VideoState {
                         .size(Size::Small)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.batch_mode = false;
+                            this.confirm_batch_enqueue = false;
                             this.selected_episodes.clear();
                             cx.notify();
                         })),
@@ -1351,12 +1394,24 @@ impl VideoState {
                     .child(
                         Button::new(
                             "vid-batch-enqueue-btn",
-                            tr_format!(
-                                "↓ 加入下载队列 ({count})",
-                                "↓ 加入下載佇列 ({count})",
-                                "↓ Queue ({count})"
-                            ),
-                            Kind::Primary,
+                            if self.confirm_batch_enqueue {
+                                tr_format!(
+                                    "确认加入队列（共 {count} 集）",
+                                    "確認加入佇列（共 {count} 集）",
+                                    "Confirm queue ({count} eps)"
+                                )
+                            } else {
+                                tr_format!(
+                                    "↓ 加入下载队列 ({count})",
+                                    "↓ 加入下載佇列 ({count})",
+                                    "↓ Queue ({count})"
+                                )
+                            },
+                            if self.confirm_batch_enqueue {
+                                Kind::Warn
+                            } else {
+                                Kind::Primary
+                            },
                         )
                         .size(Size::Regular)
                         .disabled(count == 0)
@@ -1767,6 +1822,87 @@ fn format_line_protocol(fmt: VideoLineFormat) -> &'static str {
         VideoLineFormat::M3u8 => "HLS",
         VideoLineFormat::Mp4 => "MP4",
     }
+}
+
+/// 将采集站内部裸英文线路代号（如 `gsm3u8`、`lzm3u8`、`ffm3u8`）美化为清晰的三语线路名称；已有可读名称保持不变。
+fn prettify_line_name(raw: &str, idx: usize, fmt: Option<VideoLineFormat>) -> String {
+    let trimmed = raw.trim();
+    let is_ascii_slug = !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && !trimmed.chars().any(char::is_uppercase);
+    if is_ascii_slug {
+        let lower = trimmed.to_ascii_lowercase();
+        let n = idx + 1;
+        if lower.contains("m3u8") || fmt == Some(VideoLineFormat::M3u8) {
+            return tr_format!("HLS 线路 {n}", "HLS 線路 {n}", "HLS Line {n}");
+        }
+        if lower.contains("mp4") || fmt == Some(VideoLineFormat::Mp4) {
+            return tr_format!("MP4 线路 {n}", "MP4 線路 {n}", "MP4 Line {n}");
+        }
+        return tr_format!("线路 {n}", "線路 {n}", "Line {n}");
+    }
+    trimmed.to_owned()
+}
+
+/// 按字符上限与自然分句边界整理简介：
+/// 1. 拉丁语系自动回退至最近词边界，杜绝在英文/西语单词中间截断；
+/// 2. 中文及上游预截断简介（如结尾带 `，重新...` 残词）自动回退至最近标点分句处并补规范省略号 `…`。
+fn truncate_summary_cleanly(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    fn strip_dangling_cjk_fragment(s: &str) -> &str {
+        if let Some((idx, _)) = s
+            .char_indices()
+            .rev()
+            .find(|(_, c)| matches!(c, '，' | '、' | '；' | '。' | '！' | '？'))
+        {
+            let tail = &s[idx + s[idx..].chars().next().map_or(0, char::len_utf8)..];
+            let tail_chars = tail.chars().count();
+            if (1..=4).contains(&tail_chars) {
+                return &s[..idx];
+            }
+        }
+        s
+    }
+
+    if let Some(stem) = trimmed
+        .strip_suffix("...")
+        .or_else(|| trimmed.strip_suffix('…'))
+    {
+        let clean_stem =
+            strip_dangling_cjk_fragment(stem.trim_end()).trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '，' | '、' | '；' | ';')
+            });
+        return format!("{clean_stem}…");
+    }
+
+    let mut iter = trimmed.char_indices();
+    let Some((cut_byte, _)) = iter.nth(max_chars) else {
+        return trimmed.to_owned();
+    };
+    let head = &trimmed[..cut_byte];
+    let next_char = trimmed[cut_byte..].chars().next();
+    let snapped = if next_char.is_some_and(|c| c.is_ascii_alphabetic())
+        && head.chars().last().is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        match head.rfind(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '—'))
+        {
+            Some(pos) if pos > cut_byte / 2 => &head[..pos],
+            _ => head,
+        }
+    } else {
+        strip_dangling_cjk_fragment(head)
+    };
+    format!(
+        "{}…",
+        snapped.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | '，' | '、' | '；' | ';')
+        })
+    )
 }
 
 /// 从磁力种子名称提炼最多 3 个可读规格徽章。

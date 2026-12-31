@@ -157,6 +157,10 @@ pub struct Settings {
     pub mcp_allow_search: bool,
     /// MCP 分权开关 3：允许创建下载任务（强制幂等键与归一化 URL 在途查重；默认关闭）
     pub mcp_allow_create: bool,
+    /// MCP 创建下载附加开关：允许下载私有局域网（RFC1918 / CGNAT / ULA）地址（默认关闭；回环与云元数据始终拦截）
+    pub mcp_allow_lan: bool,
+    /// MCP 显式授权可访问的私有存储/已登录账号白名单（格式为 `<plugin_id>` 或 `<plugin_id>:<account_id>`；默认空）
+    pub mcp_storage_grants: Vec<String>,
     /// 同时下载任务数上限（1 到 10，默认 3）；超出上限的任务进入排队
     pub max_concurrent: u8,
     /// 全局下载限速，字节每秒；None 为不限（直播录制不受此限速约束，但计入总速度）
@@ -241,6 +245,8 @@ impl Default for Settings {
             mcp_allow_query: false,
             mcp_allow_search: false,
             mcp_allow_create: false,
+            mcp_allow_lan: false,
+            mcp_storage_grants: Vec::new(),
             max_concurrent: 3,
             download_limit: None,
             categorize: false,
@@ -356,6 +362,31 @@ pub fn parse_dht_bootstrap_text(text: &str) -> Result<Vec<String>, DhtBootstrapE
         .filter(|s| !s.is_empty())
         .collect();
     normalize_dht_bootstrap_nodes(&raw)
+}
+
+/// 校验并规范化 MCP 显式授权访问的私有存储/账号条目（`<plugin_id>` 或 `<plugin_id>:<account_id>`）：
+/// 去首尾空白、禁止空段与控制字符、按字典序排序去重。
+pub fn normalize_mcp_storage_grants<S: AsRef<str>>(grants: &[S]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in grants {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 192 || trimmed.chars().any(char::is_control) {
+            return Err(format!("无效的 MCP 存储授权项：{trimmed}"));
+        }
+        if let Some((plugin_id, account_id)) = trimmed.split_once(':') {
+            if plugin_id.is_empty() || account_id.is_empty() || account_id.contains(':') {
+                return Err(format!("无效的 MCP 账号授权格式：{trimmed}"));
+            }
+            solen_plugin::validate_account_id(account_id)?;
+        }
+        out.push(trimmed.to_owned());
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// 解析单个 DHT 引导节点（`主机:端口` 或 `[IPv6]:端口`），返回 `(host, port)`。

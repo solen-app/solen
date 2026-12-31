@@ -202,6 +202,27 @@ pub(crate) fn upsert_catalog_cache(
     Ok(())
 }
 
+/// 删除单个影视实例的持久化分类目录缓存（更新实例字段或停用时调用，避免旧站分类残留）。
+pub(crate) fn delete_catalog_cache(tx: &Transaction<'_>, instance_id: &str) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM video_catalog_cache WHERE instance_id = ?1",
+        params![instance_id],
+    )?;
+    Ok(())
+}
+
+/// 将指定追更作品的新集提醒计数清零（用户打开详情查阅后调用）。
+pub(crate) fn mark_followed_work_seen(
+    tx: &Transaction<'_>,
+    merge_key: &str,
+) -> Result<bool, Error> {
+    let changed = tx.execute(
+        "UPDATE followed_work SET new_episodes_count = 0 WHERE merge_key = ?1 AND new_episodes_count > 0",
+        params![merge_key],
+    )?;
+    Ok(changed > 0)
+}
+
 /// 读取持久化的影视功能区界面偏好（上次选中主片源与 18+ 显隐开关）。
 pub(crate) fn get_video_ui_prefs(tx: &Transaction<'_>) -> Result<VideoUiPrefs, Error> {
     let row: Option<(Option<String>, i64)> = tx
@@ -345,7 +366,13 @@ pub(crate) fn insert_instance(
             "实例名称不能为空或包含控制字符".to_owned(),
         ));
     }
-    let fields_json = serde_json::to_string(&input.fields)
+    let mut synced_fields = input.fields.clone();
+    let effective_adult = crate::video::sync_instance_adult_state(
+        Some(input.is_adult),
+        input.is_adult,
+        &mut synced_fields,
+    );
+    let fields_json = serde_json::to_string(&synced_fields)
         .map_err(|err| Error::InvalidInput(format!("实例字段序列化失败：{err}")))?;
     let next_order: i64 = tx.query_row(
         "SELECT coalesce(max(sort_order) + 1, 0) FROM plugin_instance WHERE contract = ?1",
@@ -365,7 +392,7 @@ pub(crate) fn insert_instance(
             name,
             fields_json,
             i64::from(input.enabled),
-            i64::from(input.is_adult),
+            i64::from(effective_adult),
             next_order,
             now,
         ],
@@ -392,15 +419,16 @@ pub(crate) fn update_instance(
         }
         cur.name = trimmed.to_owned();
     }
+    let invalidate_catalog =
+        input.fields.is_some() || input.is_adult.is_some() || input.enabled == Some(false);
     if let Some(fields) = &input.fields {
         cur.fields = fields.clone();
     }
     if let Some(enabled) = input.enabled {
         cur.enabled = enabled;
     }
-    if let Some(is_adult) = input.is_adult {
-        cur.is_adult = is_adult;
-    }
+    cur.is_adult =
+        crate::video::sync_instance_adult_state(input.is_adult, cur.is_adult, &mut cur.fields);
     let fields_json = serde_json::to_string(&cur.fields)
         .map_err(|err| Error::InvalidInput(format!("实例字段序列化失败：{err}")))?;
     tx.execute(
@@ -416,6 +444,9 @@ pub(crate) fn update_instance(
             now,
         ],
     )?;
+    if invalidate_catalog {
+        delete_catalog_cache(tx, &cur.id)?;
+    }
     get_instance(tx, &cur.id)?
         .ok_or_else(|| Error::Corrupt(format!("更新后的 plugin_instance {} 未能读回", cur.id)))
 }

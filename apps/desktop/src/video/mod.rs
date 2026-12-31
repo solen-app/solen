@@ -18,6 +18,7 @@ pub use wall::VideoStageProps;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -136,6 +137,7 @@ pub struct InstancesModalState {
     pub single_error: Option<String>,
     pub probing_all: bool,
     pub probe_feedback: Option<String>,
+    pub confirm_delete_id: Option<String>,
 }
 
 /// 影视功能区与同构片源管理器的实体状态。
@@ -144,6 +146,7 @@ pub struct VideoState {
     pub(super) video_instances: Vec<PluginInstance>,
     pub(super) torrent_instances: Vec<PluginInstance>,
     pub(super) followed_works: Vec<FollowedWork>,
+    merge_splits: BTreeSet<String>,
     /// 是否显示已标记 `is_adult` 的片源（持久化至 SQLite `video_ui_prefs`）。
     pub(super) show_adult: bool,
     prefs_loaded: bool,
@@ -174,6 +177,9 @@ pub struct VideoState {
     pub(super) search_scope_all: bool,
     pub(super) search_loading: bool,
     pub(super) search_works: Vec<MergedVideoWork>,
+    pub(super) search_works_arc: Arc<[MergedVideoWork]>,
+    search_merge_pending: bool,
+    search_merge_running: bool,
     pub(super) search_statuses: Vec<SourceQueryStatus>,
     pub(super) search_magnets: Vec<MergedTorrentItem>,
     pub(super) search_error: Option<String>,
@@ -196,6 +202,7 @@ pub struct VideoState {
     pub(super) wall_prefetch_paused: bool,
     pub(super) last_grid_cols: usize,
     pub(super) wall_works: Vec<MergedVideoWork>,
+    pub(super) wall_works_arc: Arc<[MergedVideoWork]>,
     pub(super) wall_statuses: Vec<SourceQueryStatus>,
     pub(super) wall_next_cursors: BTreeMap<String, String>,
     pub(super) wall_has_more: bool,
@@ -204,7 +211,7 @@ pub struct VideoState {
     /// 作品详情页、分段选集、内置 mpv 秒播与批量静默下载状态。
     pub(super) active_work: Option<MergedVideoWork>,
     pub(super) detail_loading: bool,
-    pub(super) detail_data: Option<MergedWorkDetail>,
+    pub(super) detail_data: Option<Arc<MergedWorkDetail>>,
     pub(super) detail_error: Option<String>,
     pub(super) work_tab: WorkDetailTab,
     pub(super) active_source_instance_id: Option<String>,
@@ -212,7 +219,9 @@ pub struct VideoState {
     pub(super) detail_ep_range_idx: usize,
     pub(super) detail_ep_ascending: bool,
     pub(super) batch_mode: bool,
+    pub(super) confirm_batch_enqueue: bool,
     pub(super) selected_episodes: BTreeSet<String>,
+    pub(super) queueing_episodes: BTreeSet<String>,
     pub(super) queued_episodes: BTreeSet<String>,
     pub(super) resolving_episode_key: Option<String>,
     pub(super) batch_folder: Option<PathBuf>,
@@ -237,14 +246,14 @@ pub(super) fn unix_now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// 过滤采集站常见的无效默认低分（如 `0.0` / `2.0` / `3.0`），仅展示可信有效评分（`> 5.0`）。
+/// 过滤采集站常见的无效默认低分（`<= 5.0`）与虚假满分占位（`10.0`），仅展示可信有效评分。
 pub(super) fn display_rating(raw: Option<&str>) -> Option<&str> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
         return None;
     }
     let val: f32 = trimmed.parse().ok()?;
-    (val.is_finite() && val > 5.0 && val <= 10.0).then_some(trimmed)
+    (val.is_finite() && val > 5.0 && val < 9.95).then_some(trimmed)
 }
 
 /// 将插件返回的作品类型（英文语义代码或片源原生分类名）规范化：
@@ -423,6 +432,7 @@ impl VideoState {
             video_instances: Vec::new(),
             torrent_instances: Vec::new(),
             followed_works: Vec::new(),
+            merge_splits: BTreeSet::new(),
             show_adult: false,
             prefs_loaded: false,
             catalog_metas: Vec::new(),
@@ -444,6 +454,9 @@ impl VideoState {
             search_scope_all: true,
             search_loading: false,
             search_works: Vec::new(),
+            search_works_arc: Arc::from([]),
+            search_merge_pending: false,
+            search_merge_running: false,
             search_statuses: Vec::new(),
             search_magnets: Vec::new(),
             search_error: None,
@@ -464,6 +477,7 @@ impl VideoState {
             wall_prefetch_paused: false,
             last_grid_cols: 6,
             wall_works: Vec::new(),
+            wall_works_arc: Arc::from([]),
             wall_statuses: Vec::new(),
             wall_next_cursors: BTreeMap::new(),
             wall_has_more: false,
@@ -478,7 +492,9 @@ impl VideoState {
             detail_ep_range_idx: 0,
             detail_ep_ascending: true,
             batch_mode: false,
+            confirm_batch_enqueue: false,
             selected_episodes: BTreeSet::new(),
+            queueing_episodes: BTreeSet::new(),
             queued_episodes: BTreeSet::new(),
             resolving_episode_key: None,
             batch_folder: None,
@@ -501,6 +517,7 @@ impl VideoState {
                 single_error: None,
                 probing_all: false,
                 probe_feedback: None,
+                confirm_delete_id: None,
             },
             catalog_req_seq: 0,
             wall_req_seq: 0,
@@ -550,6 +567,9 @@ impl VideoState {
         if let Ok(list) = service.list_followed_works() {
             self.followed_works = list;
         }
+        if let Ok(splits) = service.list_video_merge_splits() {
+            self.merge_splits = splits;
+        }
         if let Ok(cached) = service.cached_video_catalog_metas(self.show_adult) {
             let mut next_metas: Vec<InstanceCatalogMeta> = self
                 .catalog_metas
@@ -567,23 +587,80 @@ impl VideoState {
         source_changed
     }
 
+    fn sync_wall_works_arc(&mut self) {
+        self.wall_works_arc = Arc::from(self.wall_works.as_slice());
+    }
+
+    fn sync_search_works_arc(&mut self) {
+        self.search_works_arc = Arc::from(self.search_works.as_slice());
+    }
+
+    fn sync_instance_latencies_from_statuses(&mut self, statuses: &[SourceQueryStatus]) {
+        for st in statuses {
+            let Some(inst_id) = st.instance_id.as_deref() else {
+                continue;
+            };
+            let Some(slot) = self.video_instances.iter_mut().find(|i| i.id == inst_id) else {
+                continue;
+            };
+            match &st.state {
+                SourceQueryState::Ok { latency_ms, .. } => {
+                    if let Some(ms) = i64::try_from(*latency_ms).ok().filter(|&m| m > 0) {
+                        slot.last_latency_ms = Some(ms);
+                    }
+                    slot.consecutive_failures = 0;
+                    slot.circuit_until_ms = None;
+                }
+                SourceQueryState::CircuitOpen { until_ms } => {
+                    slot.circuit_until_ms = Some(*until_ms);
+                }
+                SourceQueryState::TimedOut { .. } | SourceQueryState::Failed { .. } => {
+                    slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+                }
+                SourceQueryState::Pending => {}
+            }
+        }
+    }
+
     fn sync_followed_flags(&mut self) {
-        let followed_keys: BTreeSet<&str> = self
-            .followed_works
-            .iter()
-            .map(|f| f.merge_key.as_str())
-            .collect();
-        for w in &mut self.wall_works {
-            w.is_following = followed_keys.contains(w.merge_key.as_str());
+        let (wall_changed, search_changed) = {
+            let followed_keys: BTreeSet<&str> = self
+                .followed_works
+                .iter()
+                .map(|f| f.merge_key.as_str())
+                .collect();
+            let mut wc = false;
+            for w in &mut self.wall_works {
+                let want = followed_keys.contains(w.merge_key.as_str());
+                if w.is_following != want {
+                    w.is_following = want;
+                    wc = true;
+                }
+            }
+            let mut sc = false;
+            for w in &mut self.search_works {
+                let want = followed_keys.contains(w.merge_key.as_str());
+                if w.is_following != want {
+                    w.is_following = want;
+                    sc = true;
+                }
+            }
+            if let Some(w) = &mut self.active_work {
+                w.is_following = followed_keys.contains(w.merge_key.as_str());
+            }
+            if let Some(d) = &mut self.detail_data {
+                let want = followed_keys.contains(d.work.merge_key.as_str());
+                if d.work.is_following != want {
+                    Arc::make_mut(d).work.is_following = want;
+                }
+            }
+            (wc, sc)
+        };
+        if wall_changed {
+            self.sync_wall_works_arc();
         }
-        for w in &mut self.search_works {
-            w.is_following = followed_keys.contains(w.merge_key.as_str());
-        }
-        if let Some(w) = &mut self.active_work {
-            w.is_following = followed_keys.contains(w.merge_key.as_str());
-        }
-        if let Some(d) = &mut self.detail_data {
-            d.work.is_following = followed_keys.contains(d.work.merge_key.as_str());
+        if search_changed {
+            self.sync_search_works_arc();
         }
     }
 
@@ -730,12 +807,16 @@ impl VideoState {
         }
     }
 
-    /// 进入影视功能区时：毫秒级同步载入 SQLite 分类缓存并仅对当前单片源刷新目录与首屏海报墙。
+    /// 进入影视功能区时：毫秒级同步载入 SQLite 分类缓存并仅对首次尚未请求过的单片源触发首屏拉取。
     pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
         let _ = self.reload_local_state(cx);
         if self.has_visible_video_sources(cx) {
             self.refresh_active_source_catalog(false, cx);
-            if self.wall_works.is_empty() && !self.wall_loading {
+            if self.wall_works.is_empty()
+                && self.wall_statuses.is_empty()
+                && self.wall_error.is_none()
+                && !self.wall_loading
+            {
                 self.refresh_wall(cx);
             }
         }
@@ -954,6 +1035,7 @@ impl VideoState {
         self.modal.batch_error = None;
         self.modal.single_error = None;
         self.modal.probe_feedback = None;
+        self.modal.confirm_delete_id = None;
         self.modal.selected_plugin_id = plugins.first().map(|p| p.id.clone());
         self.modal.single_fields_owner = None;
         cx.notify();
@@ -982,6 +1064,7 @@ impl VideoState {
         self.modal.batch_preview = None;
         self.modal.batch_error = None;
         self.modal.single_error = None;
+        self.modal.confirm_delete_id = None;
         cx.notify();
     }
 
@@ -992,6 +1075,7 @@ impl VideoState {
         self.modal.view = view;
         self.modal.batch_error = None;
         self.modal.single_error = None;
+        self.modal.confirm_delete_id = None;
         cx.notify();
     }
 
@@ -1004,6 +1088,7 @@ impl VideoState {
             return;
         }
         self.modal.status_filter = filter;
+        self.modal.confirm_delete_id = None;
         cx.notify();
     }
 
@@ -1034,6 +1119,7 @@ impl VideoState {
             self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
             self.modal.open = false;
             self.modal.batch_probing = false;
+            self.modal.confirm_delete_id = None;
             cx.notify();
         }
     }
@@ -1086,6 +1172,7 @@ impl VideoState {
             self.run_inpage_search_stream(cx);
         } else if !self.has_visible_video_sources(cx) {
             self.wall_works.clear();
+            self.sync_wall_works_arc();
             self.wall_has_more = false;
         } else if source_changed || self.wall_works.is_empty() {
             self.refresh_active_source_catalog(false, cx);
@@ -1215,7 +1302,9 @@ impl VideoState {
         self.detail_ep_range_idx = 0;
         self.detail_ep_ascending = true;
         self.batch_mode = false;
+        self.confirm_batch_enqueue = false;
         self.selected_episodes.clear();
+        self.queueing_episodes.clear();
         self.queued_episodes.clear();
         self.magnet_state = WorkMagnetState::default();
     }
@@ -1441,6 +1530,7 @@ impl VideoState {
                 self.refresh_wall(cx);
             } else if !self.has_visible_video_sources(cx) {
                 self.wall_works.clear();
+                self.sync_wall_works_arc();
             }
         }
         self.modal.probe_feedback = Some(tr_format!(
@@ -1524,9 +1614,11 @@ impl VideoState {
         if append {
             self.wall_loading_more = true;
         } else {
+            self.wall_scroll.set_offset(point(px(0.), px(0.)));
             self.wall_loading = true;
             self.wall_loading_more = false;
             self.wall_works.clear();
+            self.sync_wall_works_arc();
             self.wall_error = None;
             self.wall_next_cursors.clear();
             self.wall_has_more = false;
@@ -1591,10 +1683,15 @@ impl VideoState {
                         } else {
                             this.wall_works = result.works;
                         }
+                        this.sync_instance_latencies_from_statuses(&result.statuses);
                         this.wall_statuses = result.statuses;
                         this.wall_next_cursors = result.next_cursors;
                         this.wall_has_more = result.has_more;
-                        let _ = this.reload_local_state(cx);
+                        this.sync_followed_flags();
+                        this.sync_wall_works_arc();
+                        if !append {
+                            let _ = this.reload_local_state(cx);
+                        }
 
                         // 首屏满行自动补齐：若第 1 页条数在当前列数下出现右下角残行黑洞（如 20 条 @ 6 列）
                         // 且存在下一页游标，静默连拉第 2 页一次补齐满行。
@@ -1655,10 +1752,10 @@ impl VideoState {
     }
 
     fn on_inpage_search_changed(&mut self, next_text: String, cx: &mut Context<Self>) {
+        self.cancel_active_search_stream();
         self.search_query = next_text;
         let trimmed = self.search_query.trim().to_owned();
         if trimmed.is_empty() {
-            self.cancel_active_search_stream();
             self.clear_search_results_state();
             cx.notify();
             return;
@@ -1682,6 +1779,9 @@ impl VideoState {
     fn clear_search_results_state(&mut self) {
         self.search_loading = false;
         self.search_works.clear();
+        self.search_works_arc = Arc::from([]);
+        self.search_merge_pending = false;
+        self.search_merge_running = false;
         self.search_statuses.clear();
         self.search_magnets.clear();
         self.search_error = None;
@@ -1768,20 +1868,7 @@ impl VideoState {
                             this.search_statuses.push(status);
                             if !works.is_empty() {
                                 this.search_raw_video_hits.extend(works);
-                                let svc = this.tasks.read(cx).service();
-                                let followed: BTreeSet<String> = this
-                                    .followed_works
-                                    .iter()
-                                    .map(|f| f.merge_key.clone())
-                                    .collect();
-                                let splits = svc.list_video_merge_splits().unwrap_or_default();
-                                let mut merged = merge_video_works(
-                                    this.search_raw_video_hits.clone(),
-                                    &splits,
-                                    &followed,
-                                );
-                                sort_video_works_by_relevance(&mut merged, &q_chunk);
-                                this.search_works = merged;
+                                this.schedule_background_search_merge(seq, q_chunk, cx);
                             }
                         }
                         CrossSourceSearchChunk::TorrentHits { status, items } => {
@@ -1824,6 +1911,53 @@ impl VideoState {
         cx.notify();
     }
 
+    /// 将跨源流式搜索的 Union-Find 合并与相关性排序卸载至后台线程池，合并高频微批，保持 UI 线程零卡顿。
+    fn schedule_background_search_merge(
+        &mut self,
+        seq: u64,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_merge_running {
+            self.search_merge_pending = true;
+            return;
+        }
+        self.search_merge_running = true;
+        self.search_merge_pending = false;
+        let raw_hits = self.search_raw_video_hits.clone();
+        let splits = self.merge_splits.clone();
+        let followed: BTreeSet<String> = self
+            .followed_works
+            .iter()
+            .map(|f| f.merge_key.clone())
+            .collect();
+        let query_bg = query.clone();
+        let compute = cx.background_executor().spawn(async move {
+            let mut merged = merge_video_works(raw_hits, &splits, &followed);
+            sort_video_works_by_relevance(&mut merged, &query_bg);
+            let arc: Arc<[MergedVideoWork]> = Arc::from(merged.as_slice());
+            (merged, arc)
+        });
+        cx.spawn(async move |this, cx| {
+            let (merged, arc) = compute.await;
+            let _ = this.update(cx, move |this, cx| {
+                if this.search_req_seq != seq {
+                    this.search_merge_running = false;
+                    this.search_merge_pending = false;
+                    return;
+                }
+                this.search_works = merged;
+                this.search_works_arc = arc;
+                this.search_merge_running = false;
+                if this.search_merge_pending {
+                    this.schedule_background_search_merge(seq, query, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // -----------------------------------------------------------------------
     // 作品详情、内置 mpv 秒播、静默单集/批量入队与磁力联动
     // -----------------------------------------------------------------------
@@ -1840,6 +1974,12 @@ impl VideoState {
 
         let seq = self.detail_req_seq;
         let service = self.tasks.read(cx).service().clone();
+        if work.is_following {
+            let _ = service.mark_followed_work_seen(&work.merge_key);
+            if let Ok(list) = service.list_followed_works() {
+                self.followed_works = list;
+            }
+        }
         let handle = service.video_work_detail(work.clone());
         cx.spawn(async move |this, cx| {
             let res = handle.await;
@@ -1850,6 +1990,21 @@ impl VideoState {
                 this.detail_loading = false;
                 match res {
                     Ok(Ok(detail)) => {
+                        for grp in &detail.source_groups {
+                            if let Some(slot) = this
+                                .video_instances
+                                .iter_mut()
+                                .find(|i| i.id == grp.source.instance_id)
+                            {
+                                if let Some(ms) = grp.source.latency_ms.filter(|&m| m > 0) {
+                                    slot.last_latency_ms = Some(ms);
+                                }
+                                if !grp.source.circuit_open && !grp.lines.is_empty() {
+                                    slot.consecutive_failures = 0;
+                                    slot.circuit_until_ms = None;
+                                }
+                            }
+                        }
                         if let Some(first_ok) = detail
                             .source_groups
                             .iter()
@@ -1862,7 +2017,7 @@ impl VideoState {
                         }
                         this.detail_ep_range_idx = 0;
                         this.active_work = Some(detail.work.clone());
-                        this.detail_data = Some(detail);
+                        this.detail_data = Some(Arc::new(detail));
                     }
                     Ok(Err(err)) => {
                         this.detail_error = Some(i18n::error(&err));
@@ -2012,6 +2167,9 @@ impl VideoState {
         let service = self.tasks.read(cx).service();
         match service.split_merged_video_work(&work.sources) {
             Ok(()) => {
+                if let Ok(splits) = service.list_video_merge_splits() {
+                    self.merge_splits = splits;
+                }
                 cx.emit(VideoEvent::Toast(
                     tr!(
                         "已拆分为各片源独立条目",
@@ -2084,7 +2242,13 @@ impl VideoState {
         self.resolving_episode_key = Some(stream_key.clone());
         let work_title = detail.work.title.clone();
         let service = self.tasks.read(cx).service().clone();
-        let handle = service.video_resolve_with_failover(detail, inst_id, line_id, ep_id, ep_name);
+        let handle = service.video_resolve_with_failover(
+            (*detail).clone(),
+            inst_id,
+            line_id,
+            ep_id,
+            ep_name,
+        );
         cx.spawn(async move |this, cx| {
             let res = handle.await;
             let _ = this.update(cx, move |this, cx| {
@@ -2132,7 +2296,7 @@ impl VideoState {
         cx.notify();
     }
 
-    /// 单集静默加入下载队列（绝不踢离当前影视详情页）。
+    /// 单集静默加入下载队列（绝不踢离当前影视详情页，防连点重复入队）。
     pub(super) fn enqueue_single_episode_silently(
         &mut self,
         inst_id: String,
@@ -2146,31 +2310,46 @@ impl VideoState {
         };
         let work_title = detail.work.title.clone();
         let queued_key = episode_stream_key(&detail.work.merge_key, &inst_id, &line_id, &ep_id);
+        if self.queued_episodes.contains(&queued_key)
+            || !self.queueing_episodes.insert(queued_key.clone())
+        {
+            return;
+        }
         let ep_name_msg = ep_name.clone();
         let folder = self.batch_folder.clone();
         let service = self.tasks.read(cx).service().clone();
-        let handle =
-            service.enqueue_video_episode(detail, inst_id, line_id, ep_id, ep_name, folder);
+        let handle = service.enqueue_video_episode(
+            (*detail).clone(),
+            inst_id,
+            line_id,
+            ep_id,
+            ep_name,
+            folder,
+        );
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let res = handle.await;
-            let _ = this.update(cx, move |this, cx| match res {
-                Ok(Ok((_task_id, _resolved))) => {
-                    this.queued_episodes.insert(queued_key);
-                    cx.emit(VideoEvent::QueuedSilently(tr_format!(
-                        "已将「{work_title} · {ep_name_msg}」加入下载队列",
-                        "已將「{work_title} · {ep_name_msg}」加入下載佇列",
-                        "Queued \"{work_title} · {ep_name_msg}\""
-                    )));
-                    cx.notify();
+            let _ = this.update(cx, move |this, cx| {
+                this.queueing_episodes.remove(&queued_key);
+                match res {
+                    Ok(Ok((_task_id, _resolved))) => {
+                        this.queued_episodes.insert(queued_key);
+                        cx.emit(VideoEvent::QueuedSilently(tr_format!(
+                            "已将「{work_title} · {ep_name_msg}」加入下载队列",
+                            "已將「{work_title} · {ep_name_msg}」加入下載佇列",
+                            "Queued \"{work_title} · {ep_name_msg}\""
+                        )));
+                    }
+                    Ok(Err(err)) => cx.emit(VideoEvent::Tell(i18n::error(&err))),
+                    Err(err) => cx.emit(VideoEvent::Tell(err.to_string())),
                 }
-                Ok(Err(err)) => cx.emit(VideoEvent::Tell(i18n::error(&err))),
-                Err(err) => cx.emit(VideoEvent::Tell(err.to_string())),
+                cx.notify();
             });
         })
         .detach();
     }
 
-    /// 批量多选静默加入下载队列（支持自选保存目录与云离线，绝不踢离影视详情页）。
+    /// 批量多选静默加入下载队列（`>= 10` 集二次确认防误触，支持自选保存目录与云离线，绝不踢离影视详情页）。
     pub(super) fn enqueue_batch_episodes_silently(
         &mut self,
         cloud_offload: bool,
@@ -2202,10 +2381,16 @@ impl VideoState {
         if chosen.is_empty() {
             return;
         }
+        if chosen.len() >= 10 && !self.confirm_batch_enqueue {
+            self.confirm_batch_enqueue = true;
+            cx.notify();
+            return;
+        }
         let total = chosen.len();
         let work_merge_key = detail.work.merge_key.clone();
         let folder = self.batch_folder.clone();
         let service = self.tasks.read(cx).service().clone();
+        self.confirm_batch_enqueue = false;
         self.batch_mode = false;
         self.selected_episodes.clear();
         cx.notify();
@@ -2216,7 +2401,7 @@ impl VideoState {
             let mut last_err: Option<String> = None;
             for (ep_id, ep_name) in chosen {
                 let handle = service.enqueue_video_episode(
-                    detail.clone(),
+                    (*detail).clone(),
                     inst_id.clone(),
                     line_id.clone(),
                     ep_id.clone(),
@@ -2567,6 +2752,7 @@ impl VideoState {
                 self.refresh_wall(cx);
             } else if !self.has_visible_video_sources(cx) {
                 self.wall_works.clear();
+                self.sync_wall_works_arc();
             }
         }
     }
@@ -2592,6 +2778,7 @@ impl VideoState {
     }
 
     pub(super) fn delete_instance(&mut self, id: String, cx: &mut Context<Self>) {
+        self.modal.confirm_delete_id = None;
         let service = self.tasks.read(cx).service();
         if let Err(err) = service.delete_plugin_instance(&id) {
             cx.emit(VideoEvent::Tell(i18n::error(&err)));
@@ -2604,6 +2791,7 @@ impl VideoState {
                 }
             } else {
                 self.wall_works.clear();
+                self.sync_wall_works_arc();
             }
         }
     }

@@ -56,6 +56,8 @@ pub const PYTHON_SDK: &str = include_str!("solen_plugin.py");
 pub const QUICKJS_SDK: &str = include_str!("solen_plugin_qjs.js");
 /// QuickJS-NG 单个插件进程的内存上限（KiB，128 MiB）。
 pub(crate) const QUICKJS_MEMORY_LIMIT_KB: &str = "131072";
+/// QuickJS-NG 单个插件进程的调用栈上限（KiB，1 MiB）。
+pub(crate) const QUICKJS_STACK_SIZE_KB: &str = "1024";
 
 /// 单个无状态插件同时运行的最大常驻 `resolve` 进程数。
 pub const WORKERS: usize = 2;
@@ -126,9 +128,11 @@ struct Worker {
     suppress_stderr: bool,
     host_ops: HostOpsContext,
     request_hosts: BTreeSet<String>,
+    req_host_cancel: CancellationToken,
     child: Option<Child>,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    stdin: Option<ChildStdin>,
+    stdin_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    stdin_writer: Option<tokio::task::JoinHandle<Result<ChildStdin, String>>>,
     stdout: Option<BufReader<ChildStdout>>,
     stderr: Arc<Mutex<String>>,
     reading: Option<tokio::task::JoinHandle<()>>,
@@ -145,22 +149,34 @@ impl Worker {
         Ok(reply)
     }
 
+    async fn reclaim_stdin(&mut self) -> Option<ChildStdin> {
+        drop(self.stdin_tx.take());
+        let writer = self.stdin_writer.take()?;
+        tokio::time::timeout(STOP_WAIT, writer)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(Result::ok)
+    }
+
     /// 停止进程（协议 >= 2 先发 3 秒 `op: "shutdown"`，逾时再强杀进程组并等待至多 [`STOP_WAIT`]）。
     async fn stop(mut self) {
+        self.req_host_cancel.cancel();
         let dir_guard = self.shared_dir_guard.take();
+        let mut stdin = self.reclaim_stdin().await;
         let Some(mut child) = self.child.take() else {
             drop(dir_guard);
             return;
         };
         if self.protocol >= PROTOCOL_V2
-            && let (Some(stdin), Some(stdout)) = (self.stdin.take(), self.stdout.take())
+            && let (Some(stdin), Some(stdout)) = (stdin.take(), self.stdout.take())
         {
             let _ =
                 shutdown_single_process(stdin, stdout, &mut child, self.next_id, Vec::new()).await;
             drop(dir_guard);
             return;
         }
-        drop(self.stdin.take());
+        drop(stdin);
         drop(self.stdout.take());
         force_kill_child(&mut child).await;
         drop(dir_guard);
@@ -168,17 +184,19 @@ impl Worker {
 
     /// 供协议 >= 2 的 `hello_check` / `plugin-check` 使用：严格校验 `shutdown` 收到 `ok` 且子进程以退出码 0 正常结束。
     async fn stop_strict(mut self) -> Result<(), String> {
+        self.req_host_cancel.cancel();
         let dir_guard = self.shared_dir_guard.take();
+        let stdin = self.reclaim_stdin().await;
         let Some(mut child) = self.child.take() else {
             drop(dir_guard);
             return Ok(());
         };
         let res = if self.protocol >= PROTOCOL_V2 {
-            let stdin = self.stdin.take().expect("worker stdin 存在");
+            let stdin = stdin.ok_or_else(|| "子进程标准输入写入任务已异常关闭".to_owned())?;
             let stdout = self.stdout.take().expect("worker stdout 存在");
             shutdown_single_process(stdin, stdout, &mut child, self.next_id, Vec::new()).await
         } else {
-            drop(self.stdin.take());
+            drop(stdin);
             drop(self.stdout.take());
             force_kill_child(&mut child).await;
             Ok(())
@@ -196,6 +214,11 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.req_host_cancel.cancel();
+        drop(self.stdin_tx.take());
+        if let Some(writer) = self.stdin_writer.take() {
+            writer.abort();
+        }
         let dir_guard = self.shared_dir_guard.take();
         let Some(mut child) = self.child.take() else {
             drop(dir_guard);
@@ -948,6 +971,7 @@ impl Runner {
 
     /// 归还一个可复用的无状态 `Worker` 到 `idle` 池：若已退役、正在关闭或超出 [`WORKERS`] 上限则立即停止。
     async fn park_idle_worker(&self, worker: Worker) {
+        worker.req_host_cancel.cancel();
         if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
             worker.stop().await;
             return;
@@ -3570,6 +3594,8 @@ impl Runner {
                 .runtimes
                 .get(&RuntimeKind::QuickJs)
                 .expect("上方已核对 QuickJS 运行时在列");
+            let plugin_root = std::fs::canonicalize(&self.config.plugin.dir)
+                .unwrap_or_else(|_| self.config.plugin.dir.clone());
             let mut cmd = clean_spawn_spec(qjs);
             cmd.current_dir(&proc_data_dir)
                 .env("TMPDIR", &tmp_dir)
@@ -3578,6 +3604,10 @@ impl Runner {
                 .arg("--std")
                 .arg("--memory-limit")
                 .arg(QUICKJS_MEMORY_LIMIT_KB)
+                .arg("--stack-size")
+                .arg(QUICKJS_STACK_SIZE_KB)
+                .arg("--plugin-root")
+                .arg(plugin_root)
                 .arg("-I")
                 .arg(&sdk_path)
                 .arg("-m")
@@ -3652,7 +3682,24 @@ impl Runner {
                 SpawnError::Sandbox(sbx) => PluginError::Broken(format!("配置插件沙盒失败：{sbx}")),
                 SpawnError::Process(io_err) => classify_spawn_error(io_err),
             })?;
-        let stdin = child.stdin.take().expect("stdin 已设为 piped");
+        let mut stdin = child.stdin.take().expect("stdin 已设为 piped");
+        let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let stdin_writer = tokio::spawn(async move {
+            while let Some(mut line) = stdin_rx.recv().await {
+                if !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(|e| format!("写入子进程标准输入失败：{e}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|e| format!("刷新子进程标准输入失败：{e}"))?;
+            }
+            Ok(stdin)
+        });
         let stdout = BufReader::new(child.stdout.take().expect("stdout 已设为 piped"));
         let stderr = Arc::new(Mutex::new(String::new()));
         let reading = if suppress_stderr {
@@ -3691,9 +3738,11 @@ impl Runner {
             suppress_stderr,
             host_ops,
             request_hosts: BTreeSet::new(),
+            req_host_cancel: CancellationToken::new(),
             child: Some(child),
             dying: dying.clone(),
-            stdin: Some(stdin),
+            stdin_tx: Some(stdin_tx),
+            stdin_writer: Some(stdin_writer),
             stdout: Some(stdout),
             stderr,
             reading,
@@ -5041,6 +5090,8 @@ enum Waited {
 }
 
 async fn send_line(worker: &mut Worker, request: &serde_json::Value) -> Result<(), String> {
+    worker.req_host_cancel.cancel();
+    worker.req_host_cancel = CancellationToken::new();
     worker.request_hosts = extract_request_instance_hosts(request);
     if let Some(proxy) = request.get("proxy").and_then(serde_json::Value::as_str) {
         if worker.proxy != proxy {
@@ -5050,58 +5101,62 @@ async fn send_line(worker: &mut Worker, request: &serde_json::Value) -> Result<(
         // 有凭据的请求不能拼接可能被截断的标准错误。
         worker.suppress_stderr |= proxy.contains('@');
     }
-    let stdin = worker
-        .stdin
-        .as_mut()
+    let encoded =
+        serde_json::to_string(request).map_err(|error| format!("编码请求失败：{error}"))?;
+    let tx = worker
+        .stdin_tx
+        .as_ref()
         .ok_or_else(|| "子进程标准输入已关闭".to_owned())?;
-    stdin
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .map_err(|error| format!("写入请求失败：{error}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|error| format!("刷新请求失败：{error}"))
+    tx.send(encoded)
+        .map_err(|_| "写入请求失败：子进程标准输入通道已关闭".to_owned())
 }
 
 async fn wait_line(worker: &mut Worker, limit: Duration, cancel: &CancellationToken) -> Waited {
     let deadline = tokio::time::Instant::now() + limit;
-    let host_cancel = cancel.child_token();
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
     let mut partial = Vec::new();
-    let outcome = loop {
+    loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         tokio::select! {
             biased;
-            () = cancel.cancelled() => break Waited::Cancelled,
-            Some(reply) = reply_rx.recv() => {
-                let Some(stdin) = worker.stdin.as_mut() else {
-                    break Waited::Line(Err("子进程标准输入已关闭".to_owned()));
-                };
-                let text = format!("{reply}\n");
-                if let Err(err) = stdin.write_all(text.as_bytes()).await {
-                    break Waited::Line(Err(format!("写入 host_op 响应失败：{err}")));
-                }
-                if let Err(err) = stdin.flush().await {
-                    break Waited::Line(Err(format!("刷新 host_op 响应失败：{err}")));
-                }
+            () = cancel.cancelled() => {
+                worker.req_host_cancel.cancel();
+                return Waited::Cancelled;
             }
             line = tokio::time::timeout(remaining, read_line_buffered(worker, &mut partial)) => {
                 match line {
-                    Err(_elapsed) => break Waited::TimedOut,
-                    Ok(Err(err)) => break Waited::Line(Err(err)),
+                    Err(_elapsed) => {
+                        worker.req_host_cancel.cancel();
+                        return Waited::TimedOut;
+                    }
+                    Ok(Err(err)) => {
+                        worker.req_host_cancel.cancel();
+                        return Waited::Line(Err(err));
+                    }
                     Ok(Ok(text)) => {
                         if let Ok(host_frame) = serde_json::from_str::<HostOpFrame>(&text) {
+                            let Some(stdin_tx) = worker.stdin_tx.clone() else {
+                                return Waited::Line(Err("子进程标准输入已关闭".to_owned()));
+                            };
                             let Some(permit) = worker.host_ops.try_acquire_permit() else {
-                                let _ = reply_tx.send(HostOpsContext::busy_reply(host_frame.host_id));
+                                let _ = stdin_tx.send(
+                                    HostOpsContext::busy_reply(host_frame.host_id).to_string(),
+                                );
                                 continue;
                             };
                             let host_ops = worker.host_ops.clone();
                             let proxy = worker.proxy.clone();
                             let req_hosts = worker.request_hosts.clone();
-                            let op_cancel = host_cancel.child_token();
-                            let tx = reply_tx.clone();
+                            let req_cancel = worker.req_host_cancel.child_token();
+                            let caller_cancel = cancel.clone();
                             tokio::spawn(async move {
+                                let op_cancel = CancellationToken::new();
+                                let op_cancel_child = op_cancel.clone();
+                                let bridge = tokio::spawn(async move {
+                                    tokio::select! {
+                                        () = req_cancel.cancelled() => op_cancel_child.cancel(),
+                                        () = caller_cancel.cancelled() => op_cancel_child.cancel(),
+                                    }
+                                });
                                 let reply = host_ops
                                     .execute_with_permit(
                                         permit,
@@ -5111,18 +5166,17 @@ async fn wait_line(worker: &mut Worker, limit: Duration, cancel: &CancellationTo
                                         op_cancel,
                                     )
                                     .await;
-                                let _ = tx.send(reply);
+                                bridge.abort();
+                                let _ = stdin_tx.send(reply.to_string());
                             });
                             continue;
                         }
-                        break Waited::Line(Ok(text));
+                        return Waited::Line(Ok(text));
                     }
                 }
             }
         }
-    };
-    host_cancel.cancel();
-    outcome
+    }
 }
 
 async fn read_line_buffered(worker: &mut Worker, partial: &mut Vec<u8>) -> Result<String, String> {
