@@ -117,6 +117,7 @@ impl super::super::Handle {
                         expected_checksum: None,
                         redownload_preset: None,
                         postprocess: None,
+                        scoped_cookies: Vec::new(),
                     },
                     Entry::Browser(videos),
                 )

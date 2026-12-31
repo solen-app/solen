@@ -1657,6 +1657,7 @@ impl Shared {
                 expect_non_html: true,
                 verify_ctx: crate::file::VerifyContext::default(),
                 ticket: ticket.as_ref(),
+                scoped_cookies: None,
             },
             || self.speed.enter_relay(),
             ctx.speed_limit,

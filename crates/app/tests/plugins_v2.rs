@@ -4634,6 +4634,7 @@ plugin.run()
                 browser: BrowserKind::Chrome,
                 url: Url::parse("https://hub.test/org/incognito").unwrap(),
                 headers: vec![("Cookie".to_owned(), "sid=secret-126".to_owned())],
+                cookies: Vec::new(),
                 folder: out_dir.clone(),
                 auto_categorize: false,
                 source_page: Some(custom_page.clone()),

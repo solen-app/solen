@@ -79,7 +79,7 @@ fn is_chromium_origin(arg: &str) -> bool {
 const NATIVE_PROTOCOL_VERSION: u32 = 2;
 
 /// 宿主对外宣告的稳定能力集合（暂不宣告 `stream_manifest`，由后续版本按需开启）。
-const HOST_CAPABILITIES: &[&str] = &["choose_video", "site_cookies"];
+const HOST_CAPABILITIES: &[&str] = &["choose_video", "site_cookies", "scoped_cookies"];
 
 /// 单次 `hello`/`ping` 内联 `query_site_cookies` 反查等待扩展回传的超时上限（须小于扩展 3s 请求超时）。
 const INLINE_COOKIE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(850);
@@ -302,6 +302,7 @@ fn offline_reply(req_type: &str) -> Value {
             "capabilities": HOST_CAPABILITIES,
             "chooseVideo": true,
             "siteCookies": true,
+            "scopedCookies": true,
         }),
         "get_rules" => json!({
             "ok": true,
@@ -517,6 +518,7 @@ async fn handle_bridge_request(
                     "capabilities": HOST_CAPABILITIES,
                     "chooseVideo": true,
                     "siteCookies": true,
+                    "scopedCookies": true,
                     "rules": rules_json(&settings.browser),
                 });
                 if trusted_extension && peer_supports_site_cookies {
@@ -821,6 +823,15 @@ async fn handle_download_request(
     } else {
         Vec::new()
     };
+    let cookies = if matches!(parsed_url.scheme(), "http" | "https")
+        && let Some(raw_cookies) = payload.get("cookies")
+        && let Ok(items) =
+            serde_json::from_value::<Vec<solen_app::ExtensionCookieItem>>(raw_cookies.clone())
+    {
+        solen_app::validate_browser_scoped_cookies(&parsed_url, page_url.as_ref(), &items)
+    } else {
+        Vec::new()
+    };
     let filename = payload
         .get("filename")
         .and_then(Value::as_str)
@@ -838,6 +849,7 @@ async fn handle_download_request(
         browser,
         url: parsed_url,
         headers,
+        cookies,
         folder,
         source_page: page_url,
         filename,
@@ -992,6 +1004,7 @@ async fn handle_video_request(
         browser,
         url,
         headers: Vec::new(),
+        cookies: Vec::new(),
         folder: settings
             .folder
             .unwrap_or_else(|| default_folder.to_path_buf()),
@@ -1275,6 +1288,7 @@ async fn handle_download_batch_request(
             browser,
             url,
             headers,
+            cookies: Vec::new(),
             folder,
             source_page: page_url,
             filename,

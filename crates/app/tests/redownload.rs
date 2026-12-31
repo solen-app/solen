@@ -341,6 +341,7 @@ fn failed_task_discards_old_and_inherits_ephemeral_headers_without_persisting() 
                     ("Cookie".to_owned(), "sid=secret123".to_owned()),
                     ("X-Trace".to_owned(), "keep-me".to_owned()),
                 ],
+                cookies: Vec::new(),
                 folder: out_dir.clone(),
                 source_page: Some(Url::parse("https://portal.example/item").unwrap()),
                 filename: Some("private.bin".to_owned()),

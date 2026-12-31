@@ -2107,6 +2107,7 @@ fn desktop_defaults_auto_start_unambiguous_and_pause_ambiguous() {
                 browser: solen_app::BrowserKind::Chrome,
                 url: server.base.join("report.pdf").unwrap(),
                 headers: Vec::new(),
+                cookies: Vec::new(),
                 folder: folder.join("ext"),
                 source_page: None,
                 filename: Some("from-ext.pdf".to_owned()),

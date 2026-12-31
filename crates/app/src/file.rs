@@ -485,27 +485,31 @@ fn map_reqwest_error(url: &Url, err: reqwest::Error) -> CoreError {
 
 async fn send_controlled_get_once(
     source: &Source,
+    scoped_cookies: Option<&crate::browser::ScopedCookieStore>,
     range: Option<(u64, u64)>,
     if_range: Option<&str>,
     navigate: bool,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, CoreError> {
-    let jar = reqwest::cookie::Jar::default();
-    let cookie_attrs = if source.url.scheme() == "https" {
-        "Path=/; Secure"
-    } else {
-        "Path=/"
-    };
-    for (name, value) in &source.http.headers {
-        if name.eq_ignore_ascii_case("cookie") {
-            for raw_pair in value.split(';') {
-                let pair = raw_pair.trim();
-                if !pair.is_empty() && pair.contains('=') {
-                    jar.add_cookie_str(&format!("{pair}; {cookie_attrs}"), &source.url);
+    let fallback_jar = scoped_cookies.is_none().then(|| {
+        let jar = reqwest::cookie::Jar::default();
+        let cookie_attrs = if source.url.scheme() == "https" {
+            "Path=/; Secure"
+        } else {
+            "Path=/"
+        };
+        for (name, value) in &source.http.headers {
+            if name.eq_ignore_ascii_case("cookie") {
+                for raw_pair in value.split(';') {
+                    let pair = raw_pair.trim();
+                    if !pair.is_empty() && pair.contains('=') {
+                        jar.add_cookie_str(&format!("{pair}; {cookie_attrs}"), &source.url);
+                    }
                 }
             }
         }
-    }
+        jar
+    });
 
     let client = controlled_client(source)?;
     let initial_url = source.url.clone();
@@ -544,7 +548,13 @@ async fn send_controlled_get_once(
                 .map_err(|_| CoreError::InvalidInput(format!("非法请求头值：{name}")))?;
             req = req.header(h_name, h_val);
         }
-        if let Some(cookie_val) = jar.cookies(&current_url) {
+        let cookie_val = match scoped_cookies {
+            Some(store) => store.cookie_header_value(&current_url),
+            None => fallback_jar
+                .as_ref()
+                .and_then(|jar| jar.cookies(&current_url)),
+        };
+        if let Some(cookie_val) = cookie_val {
             req = req.header(COOKIE, cookie_val);
         }
         if let Some((start, end_inclusive)) = range {
@@ -579,7 +589,14 @@ async fn send_controlled_get_once(
         let code = resp.status().as_u16();
         if matches!(code, 301 | 302 | 303 | 307 | 308) {
             let mut set_cookies = resp.headers().get_all(SET_COOKIE).iter();
-            jar.set_cookies(&mut set_cookies, &current_url);
+            match scoped_cookies {
+                Some(store) => store.absorb_set_cookies(&current_url, &mut set_cookies),
+                None => {
+                    if let Some(jar) = &fallback_jar {
+                        jar.set_cookies(&mut set_cookies, &current_url);
+                    }
+                }
+            }
             if hop == MAX_CONTROLLED_REDIRECTS {
                 return Err(CoreError::Http {
                     url: Box::new(current_url),
@@ -619,23 +636,27 @@ async fn send_controlled_get_once(
 
 async fn send_controlled_get(
     source: &Source,
+    scoped_cookies: Option<&crate::browser::ScopedCookieStore>,
     range: Option<(u64, u64)>,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, CoreError> {
-    send_controlled_get_with_if_range(source, range, None, cancel).await
+    send_controlled_get_with_if_range(source, scoped_cookies, range, None, cancel).await
 }
 
 async fn send_controlled_get_with_if_range(
     source: &Source,
+    scoped_cookies: Option<&crate::browser::ScopedCookieStore>,
     range: Option<(u64, u64)>,
     if_range: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, CoreError> {
     let can_retry_406 = !has_accept_header(&source.http.headers);
-    let resp = send_controlled_get_once(source, range, if_range, false, cancel).await?;
+    let resp =
+        send_controlled_get_once(source, scoped_cookies, range, if_range, false, cancel).await?;
     if resp.status().as_u16() == 406 && can_retry_406 {
         drop(resp);
-        return send_controlled_get_once(source, range, if_range, true, cancel).await;
+        return send_controlled_get_once(source, scoped_cookies, range, if_range, true, cancel)
+            .await;
     }
     Ok(resp)
 }
@@ -726,6 +747,7 @@ pub(crate) async fn media_bytes(
     let cancel = CancellationToken::new();
     let response = send_controlled_get(
         source,
+        None,
         info.accepts_ranges.then_some((start, end - 1)),
         &cancel,
     )
@@ -781,6 +803,7 @@ pub(crate) async fn media_bytes(
 /// 拦截未声明 `text/html` 的任意大小或 `Transfer-Encoding: chunked` HTML 登录页/拦截页。
 pub(crate) async fn sniff_ambiguous_html(
     source: &Source,
+    scoped_cookies: Option<&crate::browser::ScopedCookieStore>,
     info: &FileInfo,
     cancel: &CancellationToken,
 ) -> Result<bool, CoreError> {
@@ -796,11 +819,11 @@ pub(crate) async fn sniff_ambiguous_html(
             });
         (0, end)
     });
-    let mut resp = send_controlled_get(source, range, cancel).await?;
+    let mut resp = send_controlled_get(source, scoped_cookies, range, cancel).await?;
     let mut code = resp.status().as_u16();
     if range.is_some() && matches!(code, 400 | 416 | 501) {
         drop(resp);
-        resp = send_controlled_get(source, None, cancel).await?;
+        resp = send_controlled_get(source, scoped_cookies, None, cancel).await?;
         code = resp.status().as_u16();
     }
     if !matches!(code, 200 | 206) {
@@ -935,6 +958,7 @@ pub(crate) struct VerifyRequest<'a> {
     pub work_dir: &'a Path,
     pub local: &'a LocalFileState,
     pub source: &'a Source,
+    pub scoped_cookies: Option<&'a crate::browser::ScopedCookieStore>,
     pub info: &'a FileInfo,
     pub ctx: VerifyContext<'a>,
     pub chunk_size: Option<NonZeroU64>,
@@ -951,6 +975,7 @@ pub(crate) async fn verify_saved_ranges(req: VerifyRequest<'_>) -> Result<RangeC
         work_dir,
         local,
         source,
+        scoped_cookies,
         info,
         ctx,
         chunk_size,
@@ -1022,9 +1047,14 @@ pub(crate) async fn verify_saved_ranges(req: VerifyRequest<'_>) -> Result<RangeC
         data.seek(SeekFrom::Start(start)).await.map_err(disk)?;
         while start < range.end {
             let end = start + (range.end - start).min(window) - 1;
-            let resp =
-                send_controlled_get_with_if_range(source, Some((start, end)), if_range, cancel)
-                    .await?;
+            let resp = send_controlled_get_with_if_range(
+                source,
+                scoped_cookies,
+                Some((start, end)),
+                if_range,
+                cancel,
+            )
+            .await?;
             let status = resp.status().as_u16();
             if !matches!(status, 200 | 206) {
                 return Err(CoreError::Http {
@@ -1319,6 +1349,7 @@ pub(crate) struct PreflightOptions<'a> {
     pub expect_non_html: bool,
     pub verify_ctx: VerifyContext<'a>,
     pub ticket: Option<&'a VerifiedResumeTicket>,
+    pub scoped_cookies: Option<&'a crate::browser::ScopedCookieStore>,
 }
 
 /// 在文件下载或续传正式启动前执行防 HTML 登录页/错误页伪装预检（同时支持 `406` 网页导航请求头自动回退）。
@@ -1337,6 +1368,7 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
         expect_non_html,
         verify_ctx,
         ticket,
+        scoped_cookies,
     } = options;
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
@@ -1370,7 +1402,7 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
             }
             if expect_non_html
                 && is_ambiguous_mime(info.content_type.as_deref())
-                && sniff_ambiguous_html(&request.source, &info, cancel).await?
+                && sniff_ambiguous_html(&request.source, scoped_cookies, &info, cancel).await?
             {
                 return Err(not_expected());
             }
@@ -1414,6 +1446,7 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
                             work_dir,
                             local: &local,
                             source: &request.source,
+                            scoped_cookies,
                             info: &info,
                             ctx: verify_ctx,
                             chunk_size: request.chunk_size,

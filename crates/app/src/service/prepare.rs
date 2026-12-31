@@ -1559,6 +1559,7 @@ pub(super) struct AddMeta {
     pub start_paused: bool,
     pub redownload_preset: Option<super::replace::RedownloadPreset>,
     pub postprocess: Option<crate::TaskPostprocessBinding>,
+    pub scoped_cookies: Vec<solen_plugin::Cookie>,
 }
 
 fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
@@ -1777,6 +1778,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: None,
                 postprocess: options.postprocess,
+                scoped_cookies: Vec::new(),
             },
         )
         .await
@@ -1818,6 +1820,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: None,
                 postprocess,
+                scoped_cookies: Vec::new(),
             },
         )
         .await
@@ -1851,6 +1854,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: None,
                 postprocess: None,
+                scoped_cookies: Vec::new(),
             },
             entry,
         )
@@ -1893,6 +1897,7 @@ impl Shared {
                 expected_checksum: None,
                 redownload_preset: None,
                 postprocess: None,
+                scoped_cookies: submission.cookies,
             },
         )
         .await
@@ -2109,6 +2114,7 @@ impl Shared {
             speed_limit,
             start_paused,
             postprocess,
+            scoped_cookies,
         } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
@@ -2271,6 +2277,18 @@ impl Shared {
         }
         if let Some(secret) = ephemeral_secret {
             lock(&self.ephemeral_headers).insert(id, secret);
+        }
+        if !scoped_cookies.is_empty()
+            && let Some(site) = crate::browser::cookie_auth_site_label(&task.spec.url)
+        {
+            lock(&self.scoped_cookies).insert(
+                id,
+                super::ExtensionTaskCookies {
+                    site,
+                    authorized_https: task.spec.url.scheme() == "https",
+                    cookies: scoped_cookies,
+                },
+            );
         }
         if let Some(name) = suggested_filename {
             lock(&self.ephemeral_filenames).insert(id, name);
@@ -2536,6 +2554,7 @@ impl Shared {
                         }
                         let _ = self.persist_headers_respecting_ephemeral(&tx, id, headers)?;
                         self.commit(tx, applied)?;
+                        lock(&self.scoped_cookies).remove(&id);
                         drop(offers);
                         if lock(&self.offers).remove(&id).is_some() {
                             self.events.send(Event::Stage { id, stage: None });
@@ -3484,6 +3503,18 @@ impl Shared {
                                 )));
                             }
                             Suggest::Plugin(offer) => {
+                                if task.spec.source_browser.is_some()
+                                    && let Some(direct_next) = self
+                                        .try_direct_browser_auth_fallback(
+                                            flow,
+                                            &task,
+                                            folder.clone(),
+                                            &settings,
+                                        )
+                                        .await?
+                                {
+                                    return Ok(direct_next);
+                                }
                                 if self.plugins.state(&offer.id).is_some_and(|s| s.busy()) {
                                     self.wait_plugin(flow, &offer.id).await;
                                     if self.plugins.runner(&offer.id).is_some() {
@@ -3528,6 +3559,7 @@ impl Shared {
         let mut source = Source::new(task.spec.url.clone());
         source.preference = crate::preference::probe_preference(&settings);
         source.http.headers = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
+        self.apply_task_cookies(task.id, &mut source);
         source.http.proxy = settings.proxy.clone();
         let identified = {
             let Some(Ok(_permit)) = flow
@@ -3646,6 +3678,7 @@ impl Shared {
             Some(o) => self.effective_headers(task.id, &source.url, &o.headers),
             None => self.effective_headers(task.id, &source.url, &task.spec.headers),
         };
+        self.apply_task_cookies(task.id, &mut source);
         source.http.proxy = settings.proxy.clone();
         let fetched = match self.engine.fetch(&source, TORRENT_LIMIT).await {
             Ok(fetched) => fetched,
@@ -3841,6 +3874,73 @@ impl Shared {
                 origin.as_ref(),
             )))
         })
+    }
+
+    /// 当浏览器交接且自带鉴权凭据（Cookie / Authorization）的直接下载被 v3 插件匿名认领失败或建议装插件时，
+    /// 尝试使用浏览器自带凭据直接识别并下载文件/流；识别不到具体文件或流时返回 `Ok(None)` 交回原插件流程。
+    async fn try_direct_browser_auth_fallback(
+        self: &Arc<Self>,
+        flow: &Flow,
+        task: &Task,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Option<Next>, Stop> {
+        if task.spec.source_browser.is_none() || self.saved_videos(flow.id).is_some() {
+            return Ok(None);
+        }
+        let headers = self.effective_headers(task.id, &task.spec.url, &task.spec.headers);
+        let has_auth = self.has_scoped_cookies(task.id)
+            || self.has_extension_cookies(task.id)
+            || headers.iter().any(|(name, value)| {
+                (name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization"))
+                    && !value.trim().is_empty()
+            });
+        if !has_auth {
+            return Ok(None);
+        }
+        let mut source = Source::new(task.spec.url.clone());
+        source.preference = crate::preference::probe_preference(settings);
+        source.http.headers = headers;
+        let scoped_cookies = self.apply_task_cookies(task.id, &mut source);
+        source.http.proxy = settings.proxy.clone();
+        let identified = {
+            let Some(Ok(_permit)) = flow
+                .cancel
+                .run_until_cancelled(self.prepare_permits.acquire())
+                .await
+            else {
+                return Err(Stop::Cancelled);
+            };
+            self.engine.identify(&source).await
+        };
+        match identified {
+            Ok(Resource::File(info)) => {
+                if crate::file::is_ambiguous_mime(info.content_type.as_deref()) {
+                    match crate::file::sniff_ambiguous_html(
+                        &source,
+                        scoped_cookies.as_deref(),
+                        &info,
+                        &flow.cancel,
+                    )
+                    .await
+                    {
+                        Ok(true) => return Ok(None),
+                        Ok(false) => {}
+                        Err(_) if flow.cancel.is_cancelled() => return Err(Stop::Cancelled),
+                        Err(_) => return Ok(None),
+                    }
+                }
+                self.file_or_torrent(flow, task, info, None, folder, settings)
+                    .await
+                    .map(Some)
+            }
+            Ok(Resource::Playlist(probe)) => {
+                Ok(Some(self.hls_next(task, probe, None, folder, settings)))
+            }
+            Ok(Resource::Page { .. }) => Ok(None),
+            Err(_) if flow.cancel.is_cancelled() => Err(Stop::Cancelled),
+            Err(_) => Ok(None),
+        }
     }
 
     /// 交给插件 `plugin` 解析网页（各分支见模块说明）：插件在装或更新的等它完成，已损坏的停下等用户同意重装；给出
@@ -4078,6 +4178,7 @@ impl Shared {
                     }
                 }
             }
+            let used_v3_resolve_url = v3_outcome_override.is_some();
             let outcome = if let Some(v3_res) = v3_outcome_override {
                 v3_res
             } else {
@@ -4125,7 +4226,8 @@ impl Shared {
                 }) => {
                     // 严格以宿主本轮实际传入的 attempt_account 为准，禁止不可信插件返回的 account_id 破坏轮转收敛性
                     let used = attempt_account;
-                    if used.is_none() {
+                    let used_was_anonymous = used.is_none();
+                    if used_was_anonymous {
                         tried_anonymous = true;
                     }
                     if let Some(ref acc) = used {
@@ -4208,6 +4310,14 @@ impl Shared {
                             crate::AccountWaitPrompt::SignInRequired
                         }
                     });
+                    if used_v3_resolve_url
+                        && used_was_anonymous
+                        && let Some(direct_next) = self
+                            .try_direct_browser_auth_fallback(flow, &task, folder.clone(), settings)
+                            .await?
+                    {
+                        return Ok(direct_next);
+                    }
                     let wait = AccountWait {
                         plugin: plugin.clone(),
                         reason,
@@ -4219,10 +4329,35 @@ impl Shared {
                     return Ok(Next::ask(Asked::account_required(offer, wait)));
                 }
                 Err(error @ PluginError::Login(_)) => {
+                    if used_v3_resolve_url
+                        && attempt_account.is_none()
+                        && let Some(direct_next) = self
+                            .try_direct_browser_auth_fallback(flow, &task, folder.clone(), settings)
+                            .await?
+                    {
+                        return Ok(direct_next);
+                    }
                     let failure = Failure::of_plugin(&error);
                     (task, effective) = self.login(flow, &task, settings, failure, &plugin).await?;
                 }
+                Err(
+                    error @ (PluginError::Drm(_)
+                    | PluginError::Geo(_)
+                    | PluginError::Blocked(_)
+                    | PluginError::RateLimited(_)
+                    | PluginError::Unavailable(_)),
+                ) => {
+                    return Err(Stop::Failed(Failure::of_plugin(&error)));
+                }
                 Err(error) => {
+                    if used_v3_resolve_url
+                        && attempt_account.is_none()
+                        && let Some(direct_next) = self
+                            .try_direct_browser_auth_fallback(flow, &task, folder.clone(), settings)
+                            .await?
+                    {
+                        return Ok(direct_next);
+                    }
                     return Err(Stop::Failed(Failure::of_plugin(&error)));
                 }
             }
@@ -4574,6 +4709,7 @@ impl Shared {
         let mut source = Source::new(target.clone());
         source.preference = crate::preference::probe_preference(settings);
         source.http.headers = request_merged;
+        self.apply_task_cookies(id, &mut source);
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
             Ok(Resource::Playlist(probe)) => {
@@ -5017,10 +5153,11 @@ impl Shared {
                 >= usize::from(super::effective_limits(&settings).max_concurrent);
         // 选片后以该候选的完整请求头为准。空凭据也要替换原网页的登录信息。
         let mut sanitized = spec.clone();
+        let from_video_choices = lock(&self.video_choices).contains_key(&id);
         let private = if self.is_ephemeral(id) {
             let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
             sanitized.headers = safe;
-            let changed = lock(&self.video_choices).contains_key(&id)
+            let changed = from_video_choices
                 || (matches!(
                     spec.kind,
                     crate::Kind::Hls(_) | crate::Kind::FlvLive(_) | crate::Kind::File(_)
@@ -5031,10 +5168,13 @@ impl Shared {
                 sanitized.headers.retain(|(name, _)| {
                     !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("cookie2")
                 });
-                self.retain_extension_cookies_for_url(id, &sanitized.url);
             }
             None
         };
+        if from_video_choices {
+            lock(&self.scoped_cookies).remove(&id);
+        }
+        self.retain_extension_cookies_for_url(id, &sanitized.url);
         let pair = if spec.web().is_some_and(crate::WebSpec::page_tracks) {
             Some(
                 self.saved_videos(id)
@@ -5362,6 +5502,8 @@ impl Shared {
                     .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
                 {
                     self.remove_extension_cookies(id);
+                } else {
+                    lock(&self.scoped_cookies).remove(&id);
                 }
                 task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
                 return Ok(Entry::Headers);
@@ -5936,6 +6078,7 @@ impl Shared {
                 expected_checksum,
                 redownload_preset: None,
                 postprocess: None,
+                scoped_cookies: Vec::new(),
             },
             Entry::Settle(Box::new(draft)),
         )
