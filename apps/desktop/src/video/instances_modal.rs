@@ -849,6 +849,9 @@ impl VideoState {
         cx: &Context<Self>,
     ) -> AnyElement {
         if list.is_empty() {
+            if !has_plugin {
+                return div().into_any_element();
+            }
             return div()
                 .py(px(56.))
                 .flex()

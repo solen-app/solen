@@ -427,6 +427,9 @@ impl Shell {
                 VideoEvent::Tell(msg) => {
                     this.tell(msg.clone(), cx);
                 }
+                VideoEvent::Toast(msg) => {
+                    this.toast(msg.clone(), cx);
+                }
                 VideoEvent::PlayRemoteEpisode {
                     stream_key,
                     title,
@@ -449,7 +452,7 @@ impl Shell {
                         .update(cx, |p, cx| p.play_remote_stream(req, cx))
                     {
                         Ok(Some(ext_name)) => {
-                            this.tell(
+                            this.toast(
                                 tr_format!(
                                     "已在 {ext_name} 中打开播放：{title}",
                                     "已在 {ext_name} 中開啟播放：{title}",
@@ -466,8 +469,8 @@ impl Shell {
                     cx.notify();
                 }
                 VideoEvent::QueuedSilently(msg) => {
-                    // 静默加入下载队列：绝不踢离当前影视页，导航徽章实时更新
-                    this.tell(msg.clone(), cx);
+                    // 静默加入下载队列：绝不踢离当前影视页，导航徽章实时更新，轻提示 3.5 秒后自动消失
+                    this.toast(msg.clone(), cx);
                     cx.notify();
                 }
                 VideoEvent::StartStreamTask { task_id, title } => {
@@ -475,7 +478,7 @@ impl Shell {
                     let title_owned = title.clone();
                     this.pending_stream_watch_seq = this.pending_stream_watch_seq.wrapping_add(1);
                     let watch_seq = this.pending_stream_watch_seq;
-                    this.tell(
+                    this.toast(
                         tr_format!(
                             "已为「{title_owned}」开启顺序下载，数据就绪后将自动唤起内置播放器边下边播",
                             "已為「{title_owned}」開啟順序下載，資料就緒後將自動喚起內建播放器邊下邊播",
@@ -561,7 +564,7 @@ impl Shell {
                                             .update(cx, |p, cx| p.play_stream(req, cx))
                                         {
                                             Ok(Some(ext_name)) => {
-                                                this.tell(
+                                                this.toast(
                                                     tr_format!(
                                                         "已在 {ext_name} 中打开播放：{title_owned}",
                                                         "已在 {ext_name} 中開啟播放：{title_owned}",
@@ -2121,9 +2124,14 @@ impl Shell {
         cx.notify();
     }
 
-    /// 加一条要用户关掉的提示。
+    /// 加一条要用户关掉的提示（错误与重要告警）。
     fn tell(&mut self, text: String, cx: &mut Context<Self>) {
         self.tasks.update(cx, |tasks, cx| tasks.tell(text, cx));
+    }
+
+    /// 发出一条 3.5 秒自动消失的轻量成功反馈。
+    fn toast(&mut self, text: String, cx: &mut Context<Self>) {
+        self.tasks.update(cx, |tasks, cx| tasks.toast(text, cx));
     }
 
     /// 开启时已有的下载地址只提供入口，绝不自动提交。
@@ -3605,7 +3613,12 @@ impl Render for Shell {
             .children(single_multi_bar)
             .children(stage_menu)
             .children(popover)
-            .child(self.render_notices(tasks, column, standby_empty, cx))
+            .child(self.render_notices(
+                tasks,
+                column,
+                standby_empty || self.section == WorkspaceSection::Video,
+                cx,
+            ))
             .children(undo_toast)
             .children(video_instances_modal)
             .children(cmdk_overlay)

@@ -50,8 +50,10 @@ pub(super) const DETAIL_EPISODE_PAGE_SIZE: usize = 50;
 pub enum VideoEvent {
     /// 打开插件管理页（供用户安装或管理连接器插件）。
     OpenPlugins,
-    /// 在主窗口底部发送非阻断提示消息。
+    /// 在主窗口底部发送非阻断错误/告警提示（需手动关闭）。
     Tell(String),
+    /// 在主窗口底部发送轻量成功反馈（3.5 秒后自动消失）。
+    Toast(String),
     /// 直接唤起内置无边框 `mpv` 播放窗在线秒播远端流（绝不踢离当前影视页）。
     PlayRemoteEpisode {
         stream_key: String,
@@ -1391,7 +1393,7 @@ impl VideoState {
             .map(|i| i.name.clone())
             .unwrap_or_else(|| inst_id.clone());
         self.toggle_instance_enabled(inst_id, false, cx);
-        cx.emit(VideoEvent::Tell(tr_format!(
+        cx.emit(VideoEvent::Toast(tr_format!(
             "已停用「{inst_name}」，可在片源管理中随时重新开启",
             "已停用「{inst_name}」，可在片源管理中隨時重新開啟",
             "Disabled \"{inst_name}\". You can re-enable it anytime in Sources."
@@ -1994,7 +1996,7 @@ impl VideoState {
                 } else {
                     tr!("已取消追更", "已取消追更", "Unfollowed").to_owned()
                 };
-                cx.emit(VideoEvent::Tell(msg));
+                cx.emit(VideoEvent::Toast(msg));
             }
             Err(err) => cx.emit(VideoEvent::Tell(i18n::error(&err))),
         }
@@ -2010,7 +2012,7 @@ impl VideoState {
         let service = self.tasks.read(cx).service();
         match service.split_merged_video_work(&work.sources) {
             Ok(()) => {
-                cx.emit(VideoEvent::Tell(
+                cx.emit(VideoEvent::Toast(
                     tr!(
                         "已拆分为各片源独立条目",
                         "已拆分為各片源獨立項目",
@@ -2053,7 +2055,7 @@ impl VideoState {
                             )
                             .to_owned()
                         };
-                        cx.emit(VideoEvent::Tell(msg));
+                        cx.emit(VideoEvent::Toast(msg));
                     }
                     Ok(Err(err)) => cx.emit(VideoEvent::Tell(i18n::error(&err))),
                     Err(err) => cx.emit(VideoEvent::Tell(err.to_string())),
@@ -2096,7 +2098,7 @@ impl VideoState {
                 match res {
                     Ok(Ok(resolved)) => {
                         if let Some(prev) = resolved.switched_from {
-                            cx.emit(VideoEvent::Tell(tr_format!(
+                            cx.emit(VideoEvent::Toast(tr_format!(
                                 "原线路 {prev} 不可用，已自动切换至 {} · {}",
                                 "原線路 {prev} 不可用，已自動切換至 {} · {}",
                                 "Auto-switched from {prev} to {} · {}",
@@ -2452,7 +2454,7 @@ impl VideoState {
                     self.refresh_active_source_catalog(false, cx);
                     self.refresh_wall(cx);
                 }
-                cx.emit(VideoEvent::Tell(tr_format!(
+                cx.emit(VideoEvent::Toast(tr_format!(
                     "已导入 {count} 个可用片源",
                     "已匯入 {count} 個可用片源",
                     "Imported {count} verified source(s)"
@@ -2578,7 +2580,7 @@ impl VideoState {
             if self.source_filter.as_deref() == Some(id.as_str()) {
                 self.refresh_active_source_catalog(true, cx);
             }
-            cx.emit(VideoEvent::Tell(
+            cx.emit(VideoEvent::Toast(
                 tr!(
                     "已恢复该片源连接状态",
                     "已恢復該片源連線狀態",
