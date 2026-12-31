@@ -1159,8 +1159,20 @@ struct HlsDraftMode {
     live_options: crate::LiveRecordOptions,
 }
 
+/// 去除建议文件名末尾已有的常见容器/播放列表扩展名，避免拼装 HLS 输出路径时产生双扩展名（如 `.mp4.mp4`）。
+fn strip_hls_suggested_ext(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for ext in [".mp4", ".mkv", ".m4a", ".mka", ".m3u8", ".mpd", ".ts"] {
+        if lower.ends_with(ext) && trimmed.len() > ext.len() {
+            return trimmed[..trimmed.len() - ext.len()].trim_end().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// 把还没定下的任务 `task` 定下为 HLS 任务的草稿：地址、请求头照 `origin`（网页里找到的流；任务照网页的标题取名），
-/// 没有时照任务自己的。
+/// 没有时照任务自己的；若任务附带 `suggested_title`（如影视/位置静默入队的作品分集标题）则在无网页标题时沿用。
 fn hls_draft(
     task: &Task,
     probe: &Probe,
@@ -1168,6 +1180,7 @@ fn hls_draft(
     mode: HlsDraftMode,
     folder: PathBuf,
     origin: Option<&Origin>,
+    suggested_title: Option<&str>,
 ) -> Draft {
     Draft {
         url: origin.map_or_else(|| task.spec.url.clone(), |origin| origin.url.clone()),
@@ -1184,7 +1197,9 @@ fn hls_draft(
         custom_name: None,
         plugin_account: None,
         kind: DraftKind::Hls {
-            title: origin.and_then(|origin| origin.title.clone()),
+            title: origin
+                .and_then(|origin| origin.title.clone())
+                .or_else(|| suggested_title.map(strip_hls_suggested_ext)),
             preference,
             output: mode.output,
             subtitles: mode.subtitles,
@@ -1267,6 +1282,7 @@ fn hls_next_with_rule(
     folder: PathBuf,
     settings: &Settings,
     batch_rule: Option<&crate::BatchTaskRule>,
+    suggested_title: Option<&str>,
 ) -> Next {
     if let Some(rule) = batch_rule {
         let preference = default_preference(&probe);
@@ -1289,6 +1305,7 @@ fn hls_next_with_rule(
             },
             folder,
             origin.as_ref(),
+            suggested_title,
         )));
     }
     let req_check = if probe.live {
@@ -1354,6 +1371,7 @@ fn hls_next_with_rule(
             },
             folder,
             origin.as_ref(),
+            suggested_title,
         )));
     };
     Next::ask(Asked {
@@ -3144,6 +3162,7 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Next {
+        let suggested = self.ephemeral_filename(task.id);
         let rule = if task.batch_id.is_some() {
             self.batch_rule(task.id).ok().flatten()
         } else {
@@ -3154,7 +3173,15 @@ impl Shared {
         if force_confirm {
             let mut effective = settings.clone();
             effective.confirm_before_start = true;
-            return hls_next_with_rule(task, probe, origin, folder, &effective, None);
+            return hls_next_with_rule(
+                task,
+                probe,
+                origin,
+                folder,
+                &effective,
+                None,
+                suggested.as_deref(),
+            );
         }
         if rule.is_none()
             && !settings.confirm_before_start
@@ -3203,10 +3230,19 @@ impl Shared {
                     },
                     folder,
                     origin.as_ref(),
+                    suggested.as_deref(),
                 )));
             }
         }
-        hls_next_with_rule(task, probe, origin, folder, settings, rule.as_ref())
+        hls_next_with_rule(
+            task,
+            probe,
+            origin,
+            folder,
+            settings,
+            rule.as_ref(),
+            suggested.as_deref(),
+        )
     }
 
     /// 把这一轮的任务的标题换成 `title`（已整理成文件主名），发 [`Event::Changed`]；这一轮已被取消或顶掉时不改，为
@@ -5352,6 +5388,7 @@ impl Shared {
                         "仅保存本地 HLS 时不支持另存外挂 .srt 字幕".to_owned(),
                     ));
                 }
+                let suggested = self.ephemeral_filename(id);
                 hls_draft(
                     task,
                     probe,
@@ -5365,6 +5402,7 @@ impl Shared {
                     },
                     folder,
                     origin,
+                    suggested.as_deref(),
                 )
             }
             (
@@ -6290,5 +6328,90 @@ mod live_tests {
             default_preference(&multi_probe).variant,
             VariantChoice::Matching(v1.key)
         );
+    }
+
+    #[test]
+    fn hls_draft_inherits_suggested_title_and_strips_media_ext() {
+        let task = Task {
+            id: TaskId(7),
+            spec: crate::TaskSpec {
+                title: "演示剧集 - 第 1 集".into(),
+                url: "https://cdn.example/aQilHr1V/index.m3u8".parse().unwrap(),
+                headers: Vec::new(),
+                source_page: None,
+                source_browser: None,
+                kind: crate::Kind::Pending(crate::PendingSpec {
+                    folder: PathBuf::from("/tmp/dl"),
+                    auto_categorize: true,
+                    torrent_info_hash: None,
+                }),
+            },
+            status: Status::Preparing,
+            work_dir: None,
+            created_at: 0,
+            total: None,
+            result: None,
+            write_only: false,
+            seeding: false,
+            finished_at: None,
+            active: std::time::Duration::ZERO,
+            queue_pos: 1024,
+            speed_limit: None,
+            overwrite: false,
+            renamed_from: None,
+            checksums: crate::Checksums::default(),
+            expected_checksum: None,
+            batch_id: None,
+            plugin_account: None,
+            account_wait: None,
+            proxy: Default::default(),
+            web_saved_bytes: 0,
+            recording: Default::default(),
+            flv_segments: Vec::new(),
+            scheduled_at: None,
+        };
+        let probe = Probe {
+            live: false,
+            tracks: Vec::new(),
+            master: None,
+        };
+        let mk_mode = || HlsDraftMode {
+            output: OutputKind::Mp4,
+            subtitles: crate::SubtitleDelivery::default(),
+            audio_only: false,
+            clip: None,
+            live_options: crate::LiveRecordOptions::default(),
+        };
+
+        let draft = hls_draft(
+            &task,
+            &probe,
+            Preference::default(),
+            mk_mode(),
+            PathBuf::from("/tmp/dl"),
+            None,
+            Some("演示剧集 - 第 1 集"),
+        );
+        match draft.kind {
+            DraftKind::Hls { title, .. } => {
+                assert_eq!(title.as_deref(), Some("演示剧集 - 第 1 集"))
+            }
+            other => panic!("预期 HLS 草稿，得到 {other:?}"),
+        }
+
+        let stripped = hls_draft(
+            &task,
+            &probe,
+            Preference::default(),
+            mk_mode(),
+            PathBuf::from("/tmp/dl"),
+            None,
+            Some("演示电影.mp4"),
+        );
+        match stripped.kind {
+            DraftKind::Hls { title, .. } => assert_eq!(title.as_deref(), Some("演示电影")),
+            other => panic!("预期 HLS 草稿，得到 {other:?}"),
+        }
+        assert_eq!(strip_hls_suggested_ext("S01E01.720p"), "S01E01.720p");
     }
 }

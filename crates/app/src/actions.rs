@@ -434,10 +434,37 @@ fn effective_done_target(task: &Task, hint: DoneTarget) -> DoneTarget {
 enum Instead {
     /// HLS 任务：优先改存 MKV（零重下复用分片），次选改存本地 HLS
     MatroskaAndHls,
+    /// HLS 跨组参数或流结构不可合并（MP4 与 MKV 均不支持）：直接改存本地 HLS
+    HlsOnly,
     /// 合并或转封装成 MP4 的网页视频任务或仅音频 HLS：改用 MKV
     Matroska,
     /// 别的任务（保持原样的网页视频或已是 MKV / 本地 HLS）：没有
     Nothing,
+}
+
+/// 跨组变参、布局或时间戳不可合并类错误在 MKV 中同样无法封装，避免向用户提供无效的「改用 MKV」按钮。
+fn merge_failure_blocks_matroska(task: &Task) -> bool {
+    let Status::Failed(failure) = &task.status else {
+        return false;
+    };
+    let Some(crate::FailureDetail::UnsupportedMerge { detail }) = failure.detail.as_deref() else {
+        return false;
+    };
+    matches!(
+        detail.as_str(),
+        "params-changed"
+            | "layout-changed"
+            | "config-changed"
+            | "params-unknown"
+            | "stream-changed"
+            | "params-changed-in-group"
+            | "format-changed-in-group"
+            | "dts-not-increasing"
+            | "timestamp-jump"
+            | "no-keyframe"
+            | "untimed-packed-audio"
+            | "no-streams"
+    )
 }
 
 /// 暂停（`failure` 为 None）或失败的任务 `task` 的操作；`headers` 为任务有请求头。
@@ -446,7 +473,13 @@ fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, head
     let instead = match &task.spec.kind {
         Kind::Hls(hls) if matches!(hls.output, OutputSpec::Mp4(_) | OutputSpec::Both { .. }) => {
             if hls.audio_only {
-                Instead::Matroska
+                if merge_failure_blocks_matroska(task) {
+                    Instead::Nothing
+                } else {
+                    Instead::Matroska
+                }
+            } else if merge_failure_blocks_matroska(task) {
+                Instead::HlsOnly
             } else {
                 Instead::MatroskaAndHls
             }
@@ -568,6 +601,7 @@ fn stopped_plan(
                 add(Action::SwitchToMatroska);
                 add(Action::SwitchToHls);
             }
+            Instead::HlsOnly => add(Action::SwitchToHls),
             Instead::Matroska => add(Action::SwitchToMatroska),
             Instead::Nothing => {}
         }
@@ -673,6 +707,15 @@ mod tests {
         );
         assert_eq!(mp4.actions, [SwitchToMatroska, SwitchToHls, EditHeaders]);
         assert!(!mp4.resume_after_headers);
+        // 跨组参数变化（MP4 与 MKV 均不可合并）：直接引导改存本地 HLS，不给无效的改用 MKV 按钮
+        let hls_only = stopped_plan(
+            Some(FailureKind::Mp4Unsupported),
+            false,
+            false,
+            true,
+            Instead::HlsOnly,
+        );
+        assert_eq!(hls_only.actions, [SwitchToHls, EditHeaders]);
         // 网页视频合并放不进 MP4：改用 MKV；只有一路的没有可改的
         let web = |instead| {
             stopped_plan(
