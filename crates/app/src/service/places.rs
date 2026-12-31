@@ -369,9 +369,11 @@ impl Handle {
                         hosts: plugin.hosts,
                     },
                     dispatched_at: None,
+                    dispatched_pollers: std::collections::HashSet::new(),
                 },
             );
         }
+        self.shared.cookie_query_notify.notify_waiters();
         self.shared
             .events
             .send(super::Event::PluginExtensionCookieState {

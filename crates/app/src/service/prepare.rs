@@ -3469,6 +3469,27 @@ impl Shared {
                 crate::FailureDetail::DrmProtected,
             )));
         }
+        // 非无痕 HTTP(S) 任务若尚未携带显式 Cookie 且本机扩展推送通道在线，准备/解析前静默预取普通窗口对应站点 Cookie
+        if !self.is_ephemeral(task.id)
+            && !self.has_scoped_cookies(task.id)
+            && !task
+                .spec
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            && self.live_cookie_poller_count() > 0
+        {
+            self.prefetch_extension_cookies_for_task(
+                task.id,
+                &task.spec.url,
+                task.spec.source_page.as_ref(),
+                &flow.cancel,
+            )
+            .await;
+            if flow.cancel.is_cancelled() {
+                return Err(Stop::Cancelled);
+            }
+        }
         if claiming {
             loop {
                 self.step(flow, Step::Identifying);

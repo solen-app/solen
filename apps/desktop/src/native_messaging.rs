@@ -79,11 +79,18 @@ fn is_chromium_origin(arg: &str) -> bool {
 const NATIVE_PROTOCOL_VERSION: u32 = 2;
 
 /// 宿主对外宣告的稳定能力集合（暂不宣告 `stream_manifest`，由后续版本按需开启）。
-const HOST_CAPABILITIES: &[&str] = &["choose_video", "site_cookies", "scoped_cookies"];
+const HOST_CAPABILITIES: &[&str] = &[
+    "choose_video",
+    "site_cookies",
+    "scoped_cookies",
+    "cookie_push",
+];
 
 /// 单次 `hello`/`ping` 内联 `query_site_cookies` 反查等待扩展回传的超时上限（须小于扩展 3s 请求超时）。
 const INLINE_COOKIE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(850);
 const INLINE_COOKIE_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1800);
+/// `poll_host_queries` 单轮长轮询上限（须小于 `solen_instance` 10s 处理超时，且在主实例退出时立即唤醒退出）。
+const POLL_HOST_QUERIES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 浏览器关闭管道或主实例退出后，空闲的宿主也退出，释放安装目录中的程序文件。
 /// 严禁向 `stdout` 输出任何非协议帧字节。
@@ -95,11 +102,16 @@ pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
     // 浏览器可长期不关闭标准输入。只有主线程转发和答复请求，等下一帧时才检查退出，
     // 避免提交了下载却来不及把结果发回浏览器。返回后入口直接退出进程，无需等待阻塞的读线程。
     let (sender, frames) = std::sync::mpsc::sync_channel(0);
+    let stdin_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdin_closed_bg = std::sync::Arc::clone(&stdin_closed);
     let _input = std::thread::spawn(move || {
         let mut reader = io::BufReader::new(io::stdin().lock());
         loop {
             let frame = read_native_frame(&mut reader);
             let end = !matches!(frame, Ok(Some(_)));
+            if end {
+                stdin_closed_bg.store(true, std::sync::atomic::Ordering::Release);
+            }
             if sender.send(frame).is_err() || end {
                 break;
             }
@@ -128,6 +140,16 @@ pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
                 Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return 1,
             }
         };
+        if message.get("type").and_then(Value::as_str) == Some("listen_host_queries") {
+            return run_push_listener_loop(
+                &bridge_file,
+                &caller,
+                &message,
+                &mut writer,
+                &frames,
+                &stdin_closed,
+            );
+        }
         let mut forward = |msg: Value| forward_stdio_message(&bridge_file, &caller, msg);
         let mut recv_inline = |timeout: std::time::Duration| -> Option<Value> {
             match frames.recv_timeout(timeout) {
@@ -148,6 +170,149 @@ pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
         }
         idle_since = std::time::Instant::now();
     }
+}
+
+/// 扩展通过独立 `connectNative` 端口发起的持久化推送监听循环：
+/// 主实例有新 Cookie 查询时毫秒级下发 `query_site_cookies` 并回传结果；主实例退出或管道断开时立即退出，不阻塞更新。
+fn run_push_listener_loop<W: io::Write>(
+    bridge_file: &Path,
+    caller: &NativeCaller,
+    handshake: &Value,
+    writer: &mut W,
+    frames: &std::sync::mpsc::Receiver<io::Result<Option<Value>>>,
+    stdin_closed: &std::sync::atomic::AtomicBool,
+) -> i32 {
+    if !is_trusted_extension_caller(caller) {
+        let _ = write_native_frame(
+            writer,
+            &json!({
+                "type": "host_closing",
+                "ok": false,
+                "code": "invalid-caller",
+                "appRunning": false,
+            }),
+        );
+        return 0;
+    }
+    let poller_id = format!("stdio-{}", std::process::id());
+    let browser = handshake.get("browser").cloned().unwrap_or(Value::Null);
+    let ext_version = handshake
+        .get("extensionVersion")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let proto_version = handshake
+        .get("protocolVersion")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let capabilities = handshake
+        .get("capabilities")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut seq: u64 = 0;
+
+    let mut forward = |msg: Value| forward_stdio_message(bridge_file, caller, msg);
+    let mut recv_reply = |timeout: std::time::Duration| -> Option<Value> {
+        match frames.recv_timeout(timeout) {
+            Ok(Ok(Some(msg))) => Some(msg),
+            _ => None,
+        }
+    };
+
+    loop {
+        if stdin_closed.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = forward(json!({
+                "type": "unregister_cookie_poller",
+                "pollerId": poller_id,
+            }));
+            return 0;
+        }
+        match frames.try_recv() {
+            Ok(Ok(None)) | Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let _ = forward(json!({
+                    "type": "unregister_cookie_poller",
+                    "pollerId": poller_id,
+                }));
+                return 0;
+            }
+            Ok(Ok(Some(_))) | Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+
+        let poll_req = json!({
+            "type": "poll_host_queries",
+            "pollerId": poller_id,
+            "browser": browser,
+            "extensionVersion": ext_version,
+            "protocolVersion": proto_version,
+            "capabilities": capabilities,
+        });
+        match run_push_poll_cycle(poll_req, &mut seq, writer, &mut forward, &mut recv_reply) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(_) => {
+                let _ = forward(json!({
+                    "type": "unregister_cookie_poller",
+                    "pollerId": poller_id,
+                }));
+                return 0;
+            }
+        }
+    }
+}
+
+/// 执行单轮 `poll_host_queries` 推送循环：返回 `Ok(true)` 继续下一轮，`Ok(false)` 表示主实例已关闭须立即退出。
+fn run_push_poll_cycle<W: io::Write>(
+    poll_req: Value,
+    seq: &mut u64,
+    writer: &mut W,
+    forward: &mut dyn FnMut(Value) -> Value,
+    recv_reply: &mut dyn FnMut(std::time::Duration) -> Option<Value>,
+) -> io::Result<bool> {
+    let response = forward(poll_req);
+    let app_running = response
+        .get("appRunning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if !app_running || !ok {
+        let _ = write_native_frame(
+            writer,
+            &json!({
+                "type": "host_closing",
+                "appRunning": false,
+            }),
+        );
+        return Ok(false);
+    }
+    let queries = response
+        .get("queries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for query in queries {
+        let Some(request_id) = query.get("requestId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(url) = query.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let source_url = query.get("sourceUrl").and_then(Value::as_str).unwrap_or("");
+        *seq += 1;
+        let frame = json!({
+            "id": format!("host-push-{seq}"),
+            "type": "query_site_cookies",
+            "requestId": request_id,
+            "url": url,
+            "sourceUrl": source_url,
+            "incognito": false,
+        });
+        write_native_frame(writer, &frame)?;
+        if let Some(reply) = recv_reply(INLINE_COOKIE_QUERY_TIMEOUT)
+            && reply.get("type").and_then(Value::as_str) == Some("site_cookies_result")
+        {
+            let _ = forward(reply);
+        }
+    }
+    Ok(true)
 }
 
 /// 处理单条来自扩展的 Native Messaging 请求帧：若主实例在 `hello`/`ping` 应答中附带 `_inlineCookieQueries`，
@@ -259,7 +424,15 @@ fn forward_stdio_message(bridge_file: &Path, caller: &NativeCaller, mut payload:
         .unwrap_or("")
         .to_owned();
     let trusted = is_trusted_extension_caller(caller);
-    if matches!(req_type.as_str(), "choose_video" | "site_cookies_result") && !trusted {
+    if matches!(
+        req_type.as_str(),
+        "choose_video"
+            | "site_cookies_result"
+            | "listen_host_queries"
+            | "poll_host_queries"
+            | "unregister_cookie_poller"
+    ) && !trusted
+    {
         return json!({"id":req_id,"ok":false,"accepted":false,"code":"invalid-caller"});
     }
     // 附上宿主识别的调用方类型与来源可信标记供主实例核对
@@ -303,6 +476,7 @@ fn offline_reply(req_type: &str) -> Value {
             "chooseVideo": true,
             "siteCookies": true,
             "scopedCookies": true,
+            "cookiePush": true,
         }),
         "get_rules" => json!({
             "ok": true,
@@ -519,6 +693,7 @@ async fn handle_bridge_request(
                     "chooseVideo": true,
                     "siteCookies": true,
                     "scopedCookies": true,
+                    "cookiePush": true,
                     "rules": rules_json(&settings.browser),
                 });
                 if trusted_extension && peer_supports_site_cookies {
@@ -557,6 +732,87 @@ async fn handle_bridge_request(
                 None,
             ),
         },
+        "poll_host_queries" => {
+            if !trusted_extension || via_loopback {
+                (
+                    json!({
+                        "ok": false,
+                        "appRunning": true,
+                        "code": "invalid-caller",
+                    }),
+                    None,
+                )
+            } else {
+                let poller_id = payload
+                    .get("pollerId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                let handle =
+                    service.poll_extension_cookie_queries(poller_id, POLL_HOST_QUERIES_WAIT);
+                let polled = cx.background_executor().spawn(handle).await;
+                match polled {
+                    Ok(Some(queries)) => {
+                        let list: Vec<Value> = queries
+                            .into_iter()
+                            .map(|q| {
+                                json!({
+                                    "requestId": q.request_id,
+                                    "url": q.url.as_str(),
+                                    "sourceUrl": q.source_url.as_ref().map_or("", |u| u.as_str()),
+                                    "incognito": false,
+                                })
+                            })
+                            .collect();
+                        (
+                            json!({
+                                "ok": true,
+                                "appRunning": true,
+                                "queries": list,
+                            }),
+                            None,
+                        )
+                    }
+                    _ => (
+                        json!({
+                            "ok": false,
+                            "appRunning": false,
+                        }),
+                        None,
+                    ),
+                }
+            }
+        }
+        "unregister_cookie_poller" => {
+            if !trusted_extension || via_loopback {
+                (
+                    json!({
+                        "ok": false,
+                        "appRunning": true,
+                        "code": "invalid-caller",
+                    }),
+                    None,
+                )
+            } else {
+                if let Some(poller_id) = payload
+                    .get("pollerId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    service.unregister_cookie_poller(poller_id);
+                }
+                (
+                    json!({
+                        "ok": true,
+                        "appRunning": true,
+                    }),
+                    None,
+                )
+            }
+        }
         "site_cookies_result" => {
             if !trusted_extension {
                 (
@@ -1588,10 +1844,86 @@ mod tests {
         assert_eq!(second["siteCookies"], json!(true));
         assert!(second.get("_inlineCookieQueries").is_none());
 
-        assert_eq!(forwarded.len(), 2);
+        assert!(forwarded.len() == 2);
         assert_eq!(forwarded[1]["type"], json!("site_cookies_result"));
         assert_eq!(forwarded[1]["requestId"], json!("solen-cookie-1"));
         assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn push_poll_cycle_delivers_queries_and_emits_host_closing_when_stopped() {
+        let mut out = Vec::new();
+        let mut forwarded = Vec::new();
+        let mut seq = 0u64;
+        let mut forward = |msg: Value| -> Value {
+            let ty = msg
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            forwarded.push(msg);
+            if ty == "poll_host_queries" {
+                json!({
+                    "ok": true,
+                    "appRunning": true,
+                    "queries": [{
+                        "requestId": "solen-auto-cookie-1",
+                        "url": "https://video.example.com/vip",
+                        "sourceUrl": "",
+                        "incognito": false,
+                    }],
+                })
+            } else {
+                json!({ "ok": true, "appRunning": true })
+            }
+        };
+        let mut replies = std::collections::VecDeque::from([json!({
+            "id": "host-push-1",
+            "requestId": "solen-auto-cookie-1",
+            "type": "site_cookies_result",
+            "ok": true,
+            "status": "granted",
+            "site": "example.com",
+            "url": "https://video.example.com/vip",
+            "cookies": [],
+            "cookieHeader": "sid=push-ok",
+        })]);
+        let mut recv_reply = |_| replies.pop_front();
+
+        let keep_going = run_push_poll_cycle(
+            json!({ "type": "poll_host_queries", "pollerId": "stdio-1" }),
+            &mut seq,
+            &mut out,
+            &mut forward,
+            &mut recv_reply,
+        )
+        .unwrap();
+        assert!(keep_going);
+        assert_eq!(forwarded.len(), 2);
+        assert_eq!(forwarded[1]["requestId"], json!("solen-auto-cookie-1"));
+
+        let mut cursor = io::Cursor::new(out);
+        let pushed = read_native_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(pushed["type"], json!("query_site_cookies"));
+        assert_eq!(pushed["requestId"], json!("solen-auto-cookie-1"));
+
+        // 主实例退出时立刻写出 host_closing 并返回 Ok(false) 结束进程
+        let mut close_out = Vec::new();
+        let mut forward_closed = |_msg: Value| json!({ "ok": false, "appRunning": false });
+        let mut recv_none = |_| None;
+        let keep_going = run_push_poll_cycle(
+            json!({ "type": "poll_host_queries", "pollerId": "stdio-1" }),
+            &mut seq,
+            &mut close_out,
+            &mut forward_closed,
+            &mut recv_none,
+        )
+        .unwrap();
+        assert!(!keep_going);
+        let mut close_cursor = io::Cursor::new(close_out);
+        let closing = read_native_frame(&mut close_cursor).unwrap().unwrap();
+        assert_eq!(closing["type"], json!("host_closing"));
+        assert_eq!(closing["appRunning"], json!(false));
     }
 
     #[test]

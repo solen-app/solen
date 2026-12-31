@@ -870,3 +870,169 @@ fn extension_cookies_never_persist_on_batch_curl_and_ping_inherits_capabilities(
         }
     }
 }
+
+#[test]
+fn auto_cookie_push_prefetches_on_paste_handles_multi_browser_and_exits_on_close() {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse as _;
+    use solen_app::Intake;
+
+    const AUTO_SECRET: &str = "AUTO_PUSH_COOKIE_NEVER_DISK_7788";
+    const PAYLOAD: &[u8] = b"solen-auto-cookie-push-payload-ok-1234567890";
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let addr = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| async move {
+            let cookie = headers
+                .get(header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !cookie.contains(&format!("sid={AUTO_SECRET}")) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            (
+                [
+                    (header::CONTENT_LENGTH, PAYLOAD.len().to_string()),
+                    (header::ACCEPT_RANGES, "bytes".to_owned()),
+                    (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                ],
+                PAYLOAD.to_vec(),
+            )
+                .into_response()
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let root = test_dir("auto-cookie-push");
+    let db_path = root.join("tasks.sqlite");
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    let store = Store::open(&db_path).unwrap();
+    let (service, mut events) = Service::new(
+        store,
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig::without_plugins(root.join("plugins")),
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+
+    // 模拟双浏览器同时保持 cookie_push 推送通道：browser-empty 未登录返回空，browser-auth 返回有效 Cookie
+    let poller_empty =
+        service.poll_extension_cookie_queries("browser-empty".to_owned(), Duration::from_secs(5));
+    let poller_auth =
+        service.poll_extension_cookie_queries("browser-auth".to_owned(), Duration::from_secs(5));
+    // 等待两个 poller 在 Tokio 运行时完成初始注册
+    std::thread::sleep(Duration::from_millis(40));
+
+    let svc_empty = (*service).clone();
+    let svc_auth = (*service).clone();
+    rt.spawn(async move {
+        if let Ok(Some(queries)) = poller_empty.await {
+            for q in queries {
+                let _ = svc_empty.complete_extension_cookie_query(ExtensionCookieResult {
+                    request_id: q.request_id,
+                    ok: true,
+                    status: "granted".to_owned(),
+                    code: None,
+                    site: Some(q.site),
+                    url: Some(q.url.to_string()),
+                    cookies: Vec::new(),
+                    cookie_header: String::new(),
+                });
+            }
+        }
+    });
+    rt.spawn(async move {
+        if let Ok(Some(queries)) = poller_auth.await {
+            // 故意略晚于 browser-empty 回传，验证多浏览器场景不会被首个空回传提前短路
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            for q in queries {
+                let _ = svc_auth.complete_extension_cookie_query(ExtensionCookieResult {
+                    request_id: q.request_id,
+                    ok: true,
+                    status: "granted".to_owned(),
+                    code: None,
+                    site: Some(q.site),
+                    url: Some(q.url.to_string()),
+                    cookies: vec![ExtensionCookieItem {
+                        name: "sid".to_owned(),
+                        value: AUTO_SECRET.to_owned(),
+                        domain: "127.0.0.1".to_owned(),
+                        path: "/".to_owned(),
+                        secure: false,
+                        session: true,
+                        expiration_date: None,
+                    }],
+                    cookie_header: format!("sid={AUTO_SECRET}"),
+                });
+            }
+        }
+    });
+
+    // 直接粘贴受保护直链（零手动授权、零人工点击），应静默预取 Cookie 并一步到位下载成功
+    let target = Url::parse(&format!("http://{addr}/protected/pack.bin")).unwrap();
+    let task = rt
+        .block_on(service.add(
+            Intake {
+                url: target,
+                headers: Vec::new(),
+                post_body: None,
+                folder: downloads.clone(),
+            },
+            1_700_000_800,
+        ))
+        .unwrap()
+        .unwrap();
+    let status = wait_ended(&rt, &mut events, task.id);
+    assert_eq!(
+        status,
+        Status::Done,
+        "粘贴受保护直链应经自动推送通道一步到位完成"
+    );
+    let out_file = service.task(task.id).unwrap().spec.outputs()[0].to_path_buf();
+    assert_eq!(std::fs::read(&out_file).unwrap(), PAYLOAD);
+
+    // 验证服务关闭时正在等待的长轮询 poller 在极短时间内立即唤醒返回 None（绝不阻塞 Windows 更新）
+    let idle_poller =
+        service.poll_extension_cookie_queries("browser-idle".to_owned(), Duration::from_secs(10));
+    std::thread::sleep(Duration::from_millis(30));
+    let close_started = std::time::Instant::now();
+    service.close().unwrap();
+    let idle_res = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), idle_poller)
+                .await
+                .expect("close 后长轮询 poller 必须立即唤醒退出")
+        })
+        .unwrap();
+    assert!(idle_res.is_none());
+    assert!(close_started.elapsed() < Duration::from_secs(3));
+
+    // 确认自动预取的 Cookie 绝未写入 SQLite 或 WAL
+    for suffix in ["", "-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if p.is_file() {
+            let raw = std::fs::read(&p).unwrap();
+            let hay = String::from_utf8_lossy(&raw);
+            assert!(
+                !hay.contains(AUTO_SECRET),
+                "自动预取的扩展 Cookie 严禁写入数据库文件：{}",
+                p.display()
+            );
+        }
+    }
+}
