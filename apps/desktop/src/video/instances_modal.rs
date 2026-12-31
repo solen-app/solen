@@ -445,22 +445,32 @@ impl VideoState {
                 let id_del = inst.id.clone();
                 let enabled = inst.enabled;
                 let circuit = inst.is_circuit_open(now_ms);
+                let unhealthy = circuit || inst.consecutive_failures > 0;
                 let dot_color = if !enabled {
                     theme::alpha(theme::ink(), 0.24)
-                } else if circuit {
+                } else if unhealthy {
                     theme::warn()
-                } else {
+                } else if inst.last_latency_ms.is_some_and(|m| m > 0) {
                     gpui_kit::rgb(0x4AE3A7).into()
+                } else {
+                    theme::ink_3()
                 };
-                // 过滤虚假 0 ms 读数：仅展示正数实测延迟，未测速展示「就绪」
+                // 严格三态呈现：避免已连续失败的源在 60s 冷却结束后伪装成健康就绪
                 let latency_badge = if !enabled {
                     tr!("已停用", "已停用", "Paused").to_owned()
                 } else if circuit {
-                    tr!("连接超时", "連線逾時", "Timed out").to_owned()
+                    tr!("连接超时 · 冷却中", "連線逾時 · 冷卻中", "Cooldown").to_owned()
+                } else if inst.consecutive_failures > 0 {
+                    tr_format!(
+                        "连接异常 ({})",
+                        "連線異常 ({})",
+                        "Failed ({})",
+                        inst.consecutive_failures
+                    )
                 } else if let Some(ms) = inst.last_latency_ms.filter(|&m| m > 0) {
                     format!("{ms} ms")
                 } else {
-                    tr!("就绪", "就緒", "Ready").to_owned()
+                    tr!("未探测", "未探測", "Untested").to_owned()
                 };
                 let url_display = inst
                     .display_url()
@@ -559,10 +569,10 @@ impl VideoState {
                                     .child(
                                         widgets::mono(div())
                                             .text_size(px(11.5))
-                                            .text_color(if circuit {
+                                            .text_color(if enabled && unhealthy {
                                                 theme::warn()
-                                            } else if inst.last_latency_ms.is_some_and(|m| m > 0)
-                                                && enabled
+                                            } else if enabled
+                                                && inst.last_latency_ms.is_some_and(|m| m > 0)
                                             {
                                                 gpui_kit::rgb(0x4AE3A7).into()
                                             } else {
@@ -614,7 +624,7 @@ impl VideoState {
                                         .child(tr!("浏览此源", "瀏覽此源", "Browse")),
                                 )
                             })
-                            .when(circuit, |row| {
+                            .when(enabled && unhealthy, |row| {
                                 row.child(
                                     div()
                                         .id(SharedString::from(format!(
@@ -665,6 +675,11 @@ impl VideoState {
             })
             .collect();
 
+        let unhealthy_enabled_cnt = list
+            .iter()
+            .filter(|i| i.enabled && (i.is_circuit_open(now_ms) || i.consecutive_failures > 0))
+            .count();
+
         Some(
             div()
                 .flex()
@@ -672,10 +687,44 @@ impl VideoState {
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::ink_2())
-                        .child(section_title),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::ink_2())
+                                .child(section_title),
+                        )
+                        .when(unhealthy_enabled_cnt > 0, |row| {
+                            row.child(
+                                div()
+                                    .id("vid-inst-disable-unhealthy")
+                                    .h(px(24.))
+                                    .px(px(9.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(theme::alpha(theme::warn(), 0.42))
+                                    .bg(theme::alpha(theme::warn(), 0.10))
+                                    .hover(|s| s.bg(theme::alpha(theme::warn(), 0.18)))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.4))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::warn())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.disable_unhealthy_instances(tab, cx);
+                                    }))
+                                    .child(tr_format!(
+                                        "一键停用失效源 ({unhealthy_enabled_cnt})",
+                                        "一鍵停用失效源 ({unhealthy_enabled_cnt})",
+                                        "Disable {unhealthy_enabled_cnt} failing"
+                                    )),
+                            )
+                        }),
                 )
                 .children(rows)
                 .into_any_element(),

@@ -555,11 +555,13 @@ impl VideoState {
             .iter()
             .min_by_key(|inst| {
                 let circuit = inst.is_circuit_open(now_ms);
+                let unhealthy = circuit || inst.consecutive_failures > 0;
+                let unprobed = !unhealthy && inst.last_latency_ms.is_none();
                 let lat = inst
                     .last_latency_ms
                     .filter(|&m| m > 0)
                     .unwrap_or(i64::MAX / 2);
-                (circuit, inst.is_adult, lat, inst.name.as_str())
+                (unhealthy, unprobed, inst.is_adult, lat, inst.name.as_str())
             })
             .map(|inst| inst.id.clone());
 
@@ -1232,6 +1234,117 @@ impl VideoState {
         } else {
             self.refresh_wall(cx);
         }
+    }
+
+    /// 返回当前选中的分类或筛选可读名称；若停留在「全部」且无任何筛选条件则返回 `None`。
+    pub(super) fn active_category_display_label(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if self.active_primary_id != "all"
+            && self.active_primary_id != "follow"
+            && let Some(primary) = self
+                .catalog_tree
+                .primaries
+                .iter()
+                .find(|p| p.id == self.active_primary_id)
+        {
+            parts.push(primary.label.clone());
+            if let Some(sub_id) = self.active_sub_id.as_deref()
+                && let Some(sub) = primary.children.iter().find(|c| c.id == sub_id)
+            {
+                parts.push(sub.label.clone());
+            }
+        }
+        if let Some(r) = &self.active_region {
+            parts.push(r.clone());
+        }
+        if let Some(y) = &self.active_year {
+            parts.push(y.clone());
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// 重置当前选中片源的冷却状态并立即重新探测其目录与首屏海报墙。
+    pub(super) fn retry_current_source(&mut self, cx: &mut Context<Self>) {
+        if let Some(inst_id) = self.source_filter.clone() {
+            let _ = self
+                .tasks
+                .read(cx)
+                .service()
+                .reset_plugin_instance_circuit(&inst_id);
+            let _ = self.reload_local_state(cx);
+        }
+        self.refresh_active_source_catalog(true, cx);
+        self.refresh_wall(cx);
+    }
+
+    /// 一键停用当前异常片源并自动切换至下一个健康片源（可在片源管理中随时重新开启）。
+    pub(super) fn disable_current_source(&mut self, cx: &mut Context<Self>) {
+        let Some(inst_id) = self.source_filter.clone() else {
+            return;
+        };
+        let inst_name = self
+            .video_instances
+            .iter()
+            .find(|i| i.id == inst_id)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| inst_id.clone());
+        self.toggle_instance_enabled(inst_id, false, cx);
+        cx.emit(VideoEvent::Tell(tr_format!(
+            "已停用「{inst_name}」，可在片源管理中随时重新开启",
+            "已停用「{inst_name}」，可在片源管理中隨時重新開啟",
+            "Disabled \"{inst_name}\". You can re-enable it anytime in Sources."
+        )));
+    }
+
+    /// 批量停用指定契约下所有已启用但近期连接失败或冷却中的异常片源。
+    pub(super) fn disable_unhealthy_instances(
+        &mut self,
+        tab: InstanceContractKind,
+        cx: &mut Context<Self>,
+    ) {
+        let now_ms = unix_now_ms();
+        let target_ids: Vec<String> = match tab {
+            InstanceContractKind::Video => &self.video_instances,
+            InstanceContractKind::Torrent => &self.torrent_instances,
+        }
+        .iter()
+        .filter(|i| i.enabled && (i.is_circuit_open(now_ms) || i.consecutive_failures > 0))
+        .map(|i| i.id.clone())
+        .collect();
+        if target_ids.is_empty() {
+            return;
+        }
+        let service = self.tasks.read(cx).service().clone();
+        let mut disabled_cnt = 0usize;
+        for id in target_ids {
+            if service
+                .update_plugin_instance(UpdatePluginInstance {
+                    id,
+                    name: None,
+                    fields: None,
+                    enabled: Some(false),
+                    is_adult: None,
+                })
+                .is_ok()
+            {
+                disabled_cnt += 1;
+            }
+        }
+        let source_changed = self.reload_local_state(cx);
+        if tab == InstanceContractKind::Video {
+            if self.has_visible_video_sources(cx) && source_changed {
+                self.refresh_active_source_catalog(false, cx);
+                self.refresh_wall(cx);
+            } else if !self.has_visible_video_sources(cx) {
+                self.wall_works.clear();
+            }
+        }
+        self.modal.probe_feedback = Some(tr_format!(
+            "已停用 {disabled_cnt} 个异常片源，可随时在列表中重新开启",
+            "已停用 {disabled_cnt} 個異常片源，可隨時在列表中重新開啟",
+            "Disabled {disabled_cnt} unhealthy source(s). Re-enable them anytime below."
+        ));
+        cx.notify();
     }
 
     fn current_per_source_categories(&self) -> (Option<String>, BTreeMap<String, String>) {

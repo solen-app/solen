@@ -323,6 +323,13 @@ impl VideoState {
                                     .children(meta_items),
                             )
                             .when_some(work.summary.clone(), |col, summary| {
+                                let mut chars = summary.chars();
+                                let clipped: String = chars.by_ref().take(150).collect();
+                                let display_summary = if chars.next().is_some() {
+                                    format!("{}…", clipped.trim_end())
+                                } else {
+                                    summary
+                                };
                                 col.child(
                                     div()
                                         .max_w(px(760.))
@@ -330,7 +337,7 @@ impl VideoState {
                                         .text_size(px(13.2))
                                         .line_height(px(21.))
                                         .text_color(theme::ink_2())
-                                        .child(summary),
+                                        .child(display_summary),
                                 )
                             })
                             .child(
