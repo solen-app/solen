@@ -81,7 +81,7 @@ impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
                 .into());
             }
             for addr in &resolved {
-                if !is_public_ip(addr.ip()) {
+                if !is_dns_resolved_public_ip(addr.ip()) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!("图片主机 {host} 解析到受限地址 {}，已阻止请求", addr.ip()),

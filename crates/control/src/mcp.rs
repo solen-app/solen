@@ -530,7 +530,7 @@ async fn handle_tools_call(ctx: &McpContext, params: Value) -> Result<Value, (i6
                     "Permission denied: mcp_allow_search is disabled".to_owned(),
                 ));
             }
-            tool_search(&ctx.handle, &args).await?
+            tool_search(&ctx.handle, &settings, &args).await?
         }
         "solen_list" => {
             if !settings.mcp_allow_search {
@@ -557,7 +557,7 @@ async fn handle_tools_call(ctx: &McpContext, params: Value) -> Result<Value, (i6
                     "Permission denied: mcp_allow_search is disabled".to_owned(),
                 ));
             }
-            tool_resolve_url(&ctx.handle, &args).await?
+            tool_resolve_url(&ctx.handle, &settings, &args).await?
         }
 
         // 权限组 3：幂等创建下载任务
@@ -620,7 +620,12 @@ fn tool_summary(handle: &Handle, settings: &solen_app::Settings) -> Result<Value
     let plugins = handle.plugins();
     let searchable_plugins: Vec<String> = plugins
         .iter()
-        .filter(|p| p.enabled && !is_plugin_marked_adult(p) && p.ops.contains(&Op::GenericSearch))
+        .filter(|p| {
+            p.enabled
+                && !is_plugin_marked_adult(p)
+                && p.ops.contains(&Op::GenericSearch)
+                && is_plugin_mcp_granted(p, settings, false, None)
+        })
         .map(|p| p.id.clone())
         .collect();
     Ok(json!({
@@ -701,7 +706,11 @@ fn tool_get_task(handle: &Handle, args: &Value) -> Result<Value, (i64, String)> 
     Ok(detail)
 }
 
-async fn tool_search(handle: &Handle, args: &Value) -> Result<Value, (i64, String)> {
+async fn tool_search(
+    handle: &Handle,
+    settings: &solen_app::Settings,
+    args: &Value,
+) -> Result<Value, (i64, String)> {
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -750,11 +759,15 @@ async fn tool_search(handle: &Handle, args: &Value) -> Result<Value, (i64, Strin
                     format!("Plugin '{wanted}' does not support generic.search"),
                 ));
             }
+            ensure_mcp_storage_or_account_granted(handle, settings, wanted, false, None)?;
             targets.push(plugin);
             break;
         }
         if adult {
             excluded_adult_count += 1;
+            continue;
+        }
+        if !is_plugin_mcp_granted(&plugin, settings, false, None) {
             continue;
         }
         if plugin.ops.contains(&Op::GenericSearch) {
@@ -845,16 +858,12 @@ async fn tool_search(handle: &Handle, args: &Value) -> Result<Value, (i64, Strin
     }))
 }
 
-fn ensure_mcp_storage_or_account_granted(
-    handle: &Handle,
+fn is_plugin_mcp_granted(
+    plugin: &PluginInfo,
     settings: &solen_app::Settings,
-    plugin_id: &str,
     is_storage_op: bool,
     account_id: Option<&str>,
-) -> Result<(), (i64, String)> {
-    let Some(plugin) = handle.plugins().into_iter().find(|p| p.id == plugin_id) else {
-        return Err((-32602, format!("Plugin '{plugin_id}' not found")));
-    };
+) -> bool {
     let clean_acc = account_id.map(str::trim).filter(|s| !s.is_empty());
     let has_secret_setting = plugin.settings.iter().any(|s| {
         matches!(s.def.kind, solen_app::plugin::SettingKind::Secret)
@@ -875,24 +884,36 @@ fn ensure_mcp_storage_or_account_granted(
         || !plugin.accounts.is_empty()
         || has_secret_setting;
     if !requires_grant {
-        return Ok(());
+        return true;
     }
     let grants = &settings.mcp_storage_grants;
-    let granted = if let Some(acc) = clean_acc {
-        let exact = format!("{plugin_id}:{acc}");
-        grants.iter().any(|g| g == &exact || g == plugin_id)
+    if let Some(acc) = clean_acc {
+        let exact = format!("{}:{acc}", plugin.id);
+        grants.iter().any(|g| g == &exact || g == &plugin.id)
     } else if let Some(default_acc) = plugin
         .accounts
         .iter()
         .find(|a| a.is_default)
         .or_else(|| plugin.accounts.first())
     {
-        let exact = format!("{plugin_id}:{}", default_acc.account_id);
-        grants.iter().any(|g| g == &exact || g == plugin_id)
+        let exact = format!("{}:{}", plugin.id, default_acc.account_id);
+        grants.iter().any(|g| g == &exact || g == &plugin.id)
     } else {
-        grants.iter().any(|g| g == plugin_id)
+        grants.iter().any(|g| g == &plugin.id)
+    }
+}
+
+fn ensure_mcp_storage_or_account_granted(
+    handle: &Handle,
+    settings: &solen_app::Settings,
+    plugin_id: &str,
+    is_storage_op: bool,
+    account_id: Option<&str>,
+) -> Result<(), (i64, String)> {
+    let Some(plugin) = handle.plugins().into_iter().find(|p| p.id == plugin_id) else {
+        return Err((-32602, format!("Plugin '{plugin_id}' not found")));
     };
-    if !granted {
+    if !is_plugin_mcp_granted(&plugin, settings, is_storage_op, account_id) {
         return Err((
             ERR_PERMISSION_DENIED,
             format!(
@@ -1074,7 +1095,11 @@ async fn tool_detail(
     }))
 }
 
-async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, String)> {
+async fn tool_resolve_url(
+    handle: &Handle,
+    settings: &solen_app::Settings,
+    args: &Value,
+) -> Result<Value, (i64, String)> {
     let url = args
         .get("url")
         .and_then(Value::as_str)
@@ -1088,16 +1113,24 @@ async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, 
         .filter(|s| !s.is_empty());
     if let Some(pid) = preferred {
         ensure_non_adult_enabled_plugin(handle, pid)?;
+        ensure_mcp_storage_or_account_granted(handle, settings, pid, false, None)?;
     }
 
-    let adult_plugins: HashSet<String> = handle
-        .plugins()
-        .into_iter()
-        .filter(is_plugin_marked_adult)
-        .map(|p| p.id)
+    let all_plugins = handle.plugins();
+    let adult_plugins: HashSet<String> = all_plugins
+        .iter()
+        .filter(|p| is_plugin_marked_adult(p))
+        .map(|p| p.id.clone())
         .collect();
+    let ungranted_plugins: HashSet<String> = all_plugins
+        .iter()
+        .filter(|p| !is_plugin_mcp_granted(p, settings, false, None))
+        .map(|p| p.id.clone())
+        .collect();
+    let mut excluded_plugins = adult_plugins.clone();
+    excluded_plugins.extend(ungranted_plugins.iter().cloned());
 
-    // 在启动任何插件进程前前置预检 URL 归属：若命中的已安装插件均为 adult，直接硬拒绝，绝不先执行再过滤
+    // 在启动任何插件进程前前置预检 URL 归属：若命中的已安装插件均为 adult 或均未获私有账号/存储授权，直接硬拒绝
     if preferred.is_none()
         && let Ok(parsed_url) = hs_m3u8_core::Url::parse(url)
     {
@@ -1113,13 +1146,36 @@ async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, 
                 "Permission denied: matched adult-flagged plugin is excluded from MCP".to_owned(),
             ));
         }
+        if !matched.installed.is_empty()
+            && matched
+                .installed
+                .iter()
+                .all(|pid| excluded_plugins.contains(pid))
+        {
+            let blocked_id = matched
+                .installed
+                .iter()
+                .find(|pid| ungranted_plugins.contains(*pid))
+                .unwrap_or(&matched.installed[0]);
+            ensure_mcp_storage_or_account_granted(handle, settings, blocked_id, false, None)?;
+        }
     }
 
     let resolved = handle
-        .inspect_paste_excluding(url, preferred.map(str::to_owned), adult_plugins.clone())
+        .inspect_paste_excluding(url, preferred.map(str::to_owned), excluded_plugins.clone())
         .await
         .map_err(|e| (-32603, format!("task join error: {e}")))?
         .map_err(|e| (-32603, redact_text(&e.to_string())))?;
+
+    let check_resolved_plugin = |pid: &str| -> Result<(), (i64, String)> {
+        if adult_plugins.contains(pid) {
+            return Err((
+                ERR_PERMISSION_DENIED,
+                "Permission denied: matched adult-flagged plugin is excluded from MCP".to_owned(),
+            ));
+        }
+        ensure_mcp_storage_or_account_granted(handle, settings, pid, false, None)
+    };
 
     match resolved {
         PasteResolution::PlainUrl { url } => Ok(json!({
@@ -1127,13 +1183,7 @@ async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, 
             "url": redact_url_str(&url)
         })),
         PasteResolution::Drm { url, plugin_id } => {
-            if adult_plugins.contains(&plugin_id) {
-                return Err((
-                    ERR_PERMISSION_DENIED,
-                    "Permission denied: matched adult-flagged plugin is excluded from MCP"
-                        .to_owned(),
-                ));
-            }
+            check_resolved_plugin(&plugin_id)?;
             Ok(json!({
                 "kind": "drm",
                 "pluginId": plugin_id,
@@ -1143,13 +1193,7 @@ async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, 
         PasteResolution::DirectDownload {
             plugin_id, item, ..
         } => {
-            if adult_plugins.contains(&plugin_id) {
-                return Err((
-                    ERR_PERMISSION_DENIED,
-                    "Permission denied: matched adult-flagged plugin is excluded from MCP"
-                        .to_owned(),
-                ));
-            }
+            check_resolved_plugin(&plugin_id)?;
             Ok(json!({
                 "kind": "direct_download",
                 "pluginId": plugin_id,
@@ -1162,13 +1206,7 @@ async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, 
         PasteResolution::DownloadBatch {
             plugin_id, items, ..
         } => {
-            if adult_plugins.contains(&plugin_id) {
-                return Err((
-                    ERR_PERMISSION_DENIED,
-                    "Permission denied: matched adult-flagged plugin is excluded from MCP"
-                        .to_owned(),
-                ));
-            }
+            check_resolved_plugin(&plugin_id)?;
             let safe_items: Vec<Value> = items
                 .into_iter()
                 .map(|item| {
@@ -1191,13 +1229,7 @@ async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, 
             container,
             ..
         } => {
-            if adult_plugins.contains(&plugin_id) {
-                return Err((
-                    ERR_PERMISSION_DENIED,
-                    "Permission denied: matched adult-flagged plugin is excluded from MCP"
-                        .to_owned(),
-                ));
-            }
+            check_resolved_plugin(&plugin_id)?;
             let safe_container = match container {
                 ContainerRef::Storage(s) => json!({
                     "kind": "storage",
@@ -1227,7 +1259,7 @@ async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, 
         } => {
             let safe: Vec<Value> = candidates
                 .into_iter()
-                .filter(|c| !adult_plugins.contains(&c.plugin_id))
+                .filter(|c| !excluded_plugins.contains(&c.plugin_id))
                 .map(|c| {
                     json!({
                         "pluginId": c.plugin_id,
@@ -1245,13 +1277,7 @@ async fn tool_resolve_url(handle: &Handle, args: &Value) -> Result<Value, (i64, 
             }))
         }
         PasteResolution::LegacyPlugin { url, plugin_id } => {
-            if adult_plugins.contains(&plugin_id) {
-                return Err((
-                    ERR_PERMISSION_DENIED,
-                    "Permission denied: matched adult-flagged plugin is excluded from MCP"
-                        .to_owned(),
-                ));
-            }
+            check_resolved_plugin(&plugin_id)?;
             Ok(json!({
                 "kind": "legacy_plugin",
                 "pluginId": plugin_id,

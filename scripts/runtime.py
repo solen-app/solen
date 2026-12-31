@@ -313,11 +313,30 @@ static int solen_qjs_interrupt_handler(JSContext *ctx, void *opaque) {
 
 static int solen_qjs_canonicalize_path(const char *in_path, char *out_buf, size_t out_size) {
 #if defined(_WIN32)
-    if (!_fullpath(out_buf, in_path, out_size))
+    wchar_t w_in[4096];
+    wchar_t w_out[4096];
+    if (!in_path || MultiByteToWideChar(CP_UTF8, 0, in_path, -1, w_in, 4096) <= 0)
         return -1;
-    for (size_t i = 0; out_buf[i]; i++) {
-        if (out_buf[i] == '/')
-            out_buf[i] = '\\\\';
+    HANDLE h = CreateFileW(
+        w_in,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return -1;
+    DWORD n = GetFinalPathNameByHandleW(h, w_out, 4096, VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0 || n >= 4096)
+        return -1;
+    int utf8_len = WideCharToMultiByte(CP_UTF8, 0, w_out, -1, out_buf, (int)out_size, NULL, NULL);
+    if (utf8_len <= 0)
+        return -1;
+    size_t slen = strlen(out_buf);
+    while (slen > 1 && (out_buf[slen - 1] == '\\\\' || out_buf[slen - 1] == '/') && out_buf[slen - 2] != ':') {
+        out_buf[--slen] = '\\0';
     }
     return 0;
 #else
@@ -344,10 +363,17 @@ static int solen_qjs_is_forbidden_specifier(const char *spec) {
 
 static int solen_qjs_has_allowed_js_ext(const char *path) {
     size_t len = strlen(path);
+#if defined(_WIN32)
+    if (len >= 3 && !_stricmp(path + len - 3, ".js"))
+        return 1;
+    if (len >= 4 && !_stricmp(path + len - 4, ".mjs"))
+        return 1;
+#else
     if (len >= 3 && !strcmp(path + len - 3, ".js"))
         return 1;
     if (len >= 4 && !strcmp(path + len - 4, ".mjs"))
         return 1;
+#endif
     return 0;
 }
 """
@@ -483,8 +509,12 @@ static char *solen_qjs_module_normalize(JSContext *ctx, const char *base_name,
             return NULL;
         }
         size_t root_len = strlen(solen_qjs_plugin_root);
-        int inside = !strncmp(real_mod, solen_qjs_plugin_root, root_len) &&
-                     (real_mod[root_len] == '/' || real_mod[root_len] == '\\\\');
+#if defined(_WIN32)
+        int prefix_eq = !_strnicmp(real_mod, solen_qjs_plugin_root, root_len);
+#else
+        int prefix_eq = !strncmp(real_mod, solen_qjs_plugin_root, root_len);
+#endif
+        int inside = prefix_eq && (real_mod[root_len] == '/' || real_mod[root_len] == '\\\\');
         if (!inside || !solen_qjs_has_allowed_js_ext(real_mod)) {
             JS_ThrowReferenceError(ctx, "module '%s' escapes plugin sandbox or is not a JS module", name);
             js_free(ctx, filename);

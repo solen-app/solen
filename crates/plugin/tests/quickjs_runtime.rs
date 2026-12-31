@@ -136,9 +136,15 @@ async fn quickjs_sandbox_host_http_crypto_kv_cancel_and_conformance() {
         serde_json::to_string_pretty(&manifest).unwrap(),
     )
     .unwrap();
+    std::fs::write(
+        plugin_dir.join("helper.mjs"),
+        "export const INTRA_PKG_TAG = \"sandbox-ok\";\n",
+    )
+    .unwrap();
 
     let script = format!(
         r#"
+import {{ INTRA_PKG_TAG }} from "./helper.mjs";
 const BASE = {base_url:?};
 
 globalThis.solen.meta({{
@@ -169,7 +175,7 @@ globalThis.solen.on("claims.resolve_url", async (ctx, req) => {{
     }}
     return {{
       download: [{{
-        title: "sandbox-ok",
+        title: INTRA_PKG_TAG,
         url: BASE + "/json"
       }}]
     }};

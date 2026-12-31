@@ -394,31 +394,9 @@ fn is_url_claimed_by_adult_plugin(shared: &Shared, url: &Url) -> bool {
     false
 }
 
-/// 校验 MCP 指定的保存目录严格落在用户默认下载目录 `base_folder` 之内（防止经 MCP 写任意系统或插件目录，含悬空符号链接逃逸）。
-fn validate_mcp_target_folder(base_folder: &Path, requested: &Path) -> Result<PathBuf, Error> {
-    if !requested.is_absolute() {
-        return Err(Error::RelativeFolder(requested.to_path_buf()));
-    }
-    if requested.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::CurDir
-        )
-    }) {
-        return Err(Error::InvalidInput(
-            "MCP 保存目录不允许包含 '..' 或 '.' 路径段".to_owned(),
-        ));
-    }
-    let canonical_base = std::fs::canonicalize(base_folder)
-        .or_else(|_| std::path::absolute(base_folder))
-        .map_err(|cause| Error::Io {
-            action: crate::IoAction::Normalize,
-            path: base_folder.to_path_buf(),
-            cause,
-        })?;
+fn resolve_mcp_folder_via_existing_ancestor(target: &Path) -> Result<PathBuf, Error> {
     // 先将路径重组为无尾斜杠的标准 PathBuf，防止 POSIX 尾斜杠触发悬空符号链接返回 NotFound
-    let normalized_req: PathBuf = requested.components().collect();
-    let mut existing = normalized_req.clone();
+    let mut existing: PathBuf = target.components().collect();
     let mut suffix = Vec::new();
     loop {
         match std::fs::symlink_metadata(&existing) {
@@ -459,6 +437,26 @@ fn validate_mcp_target_folder(base_folder: &Path, requested: &Path) -> Result<Pa
     for seg in suffix.into_iter().rev() {
         resolved.push(seg);
     }
+    Ok(resolved)
+}
+
+/// 校验 MCP 指定的保存目录严格落在用户默认下载目录 `base_folder` 之内（防止经 MCP 写任意系统或插件目录，含悬空符号链接逃逸）。
+fn validate_mcp_target_folder(base_folder: &Path, requested: &Path) -> Result<PathBuf, Error> {
+    if !requested.is_absolute() {
+        return Err(Error::RelativeFolder(requested.to_path_buf()));
+    }
+    if requested.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(Error::InvalidInput(
+            "MCP 保存目录不允许包含 '..' 或 '.' 路径段".to_owned(),
+        ));
+    }
+    let canonical_base = resolve_mcp_folder_via_existing_ancestor(base_folder)?;
+    let resolved = resolve_mcp_folder_via_existing_ancestor(requested)?;
     if !resolved.starts_with(&canonical_base) {
         return Err(Error::InvalidInput(format!(
             "MCP 保存目录必须位于默认下载目录（{}）或其子目录内",

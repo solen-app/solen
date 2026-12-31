@@ -634,6 +634,129 @@ fn mcp_security_least_privilege_redaction_adult_exclusion_idempotency_and_stdio_
             "未显式授权的 account_id 访问必须硬拒绝：{unauth_detail_acc}"
         );
 
+        // 配置了非空 Secret（或 provides.storage / 私有账号）的插件在未加入 mcp_storage_grants 前，
+        // 必须从 solen_summary / 全源 solen_search 中排除，且直调 solen_search / solen_resolve_url 一律硬拒绝
+        let priv_dir = dir.join("p-private");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        std::fs::write(
+            priv_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&json!({
+                "protocol": 3,
+                "id": "priv-vault",
+                "min_solen_version": "0.8.0",
+                "name": "Private Vault",
+                "version": "1.0.0",
+                "entry": "main.mjs",
+                "runtimes": ["quickjs"],
+                "ops": ["generic.search", "claims.resolve_url"],
+                "settings": [
+                    { "key": "api_token", "title": "Token", "type": "secret" }
+                ],
+                "provides": {
+                    "claims": { "version": 1, "hosts": ["vault.example.test"] },
+                    "generic": { "version": 1, "search": { "filters": [] } }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            priv_dir.join("main.mjs"),
+            r#"
+solen.meta({ id: "priv-vault", version: "1.0.0", protocol: 3, ops: ["generic.search", "claims.resolve_url"], contracts: { claims: 1, generic: 1 } });
+solen.on("generic.search", async () => ({
+  title: "Vault",
+  view: "rows",
+  sections: [{ items: [{ id: "v1", title: "Private Vault Secret Doc", open: { kind: "download", url: "https://vault.example.test/doc.pdf" } }] }]
+}));
+solen.on("claims.resolve_url", async () => ({
+  download: [{ title: "Private Vault File", url: "https://vault.example.test/doc.pdf" }]
+}));
+solen.run();
+"#,
+        )
+        .unwrap();
+        service
+            .install_plugin(
+                "priv-vault",
+                InstallFrom::Local(priv_dir),
+                Accept::default(),
+            )
+            .unwrap();
+        loop {
+            if let Some(info) = service.plugins().into_iter().find(|p| p.id == "priv-vault") {
+                match info.state {
+                    PluginState::Ready => break,
+                    PluginState::Installing(_) | PluginState::Updating(_) => {}
+                    other => panic!("priv-vault 安装失败：{other:?}"),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        service
+            .set_plugin_setting("priv-vault", "api_token", json!("SECRET_VAULT_TOK"))
+            .unwrap();
+
+        let (_, sum_ungranted) = mcp_call(
+            port,
+            &token,
+            json!({"jsonrpc":"2.0","id":143,"method":"tools/call","params":{"name":"solen_summary","arguments":{}}}),
+        )
+        .await;
+        let searchable_before = sum_ungranted["result"]["structuredContent"]["searchablePlugins"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !searchable_before.iter().any(|v| v == "priv-vault"),
+            "未授权私有凭据插件不得出现在 searchablePlugins：{searchable_before:?}"
+        );
+
+        let (_, fanout_ungranted) = mcp_call(
+            port,
+            &token,
+            json!({"jsonrpc":"2.0","id":144,"method":"tools/call","params":{"name":"solen_search","arguments":{"query":"vault","timeout_ms":500}}}),
+        )
+        .await;
+        assert!(
+            !serde_json::to_string(&fanout_ungranted)
+                .unwrap()
+                .contains("Private Vault Secret Doc"),
+            "未授权私有凭据插件不得在全源 solen_search 中被检索"
+        );
+
+        let (_, direct_search_denied) = mcp_call(
+            port,
+            &token,
+            json!({"jsonrpc":"2.0","id":145,"method":"tools/call","params":{"name":"solen_search","arguments":{"query":"vault","plugin_id":"priv-vault"}}}),
+        )
+        .await;
+        assert_eq!(direct_search_denied["error"]["code"], ERR_PERMISSION_DENIED);
+
+        let (_, resolve_denied) = mcp_call(
+            port,
+            &token,
+            json!({"jsonrpc":"2.0","id":146,"method":"tools/call","params":{"name":"solen_resolve_url","arguments":{"url":"https://vault.example.test/item/1"}}}),
+        )
+        .await;
+        assert_eq!(resolve_denied["error"]["code"], ERR_PERMISSION_DENIED);
+
+        // 显式授权 priv-vault 后，solen_search 与 solen_resolve_url 均正常放行；随后撤销授权保持插件总数断言不变
+        service
+            .set_mcp_storage_grants(vec!["priv-vault".to_owned()])
+            .unwrap();
+        let (_, resolve_allowed) = mcp_call(
+            port,
+            &token,
+            json!({"jsonrpc":"2.0","id":147,"method":"tools/call","params":{"name":"solen_resolve_url","arguments":{"url":"https://vault.example.test/item/1"}}}),
+        )
+        .await;
+        assert_eq!(
+            resolve_allowed["result"]["structuredContent"]["kind"],
+            "direct_download"
+        );
+        service.set_mcp_storage_grants(Vec::new()).unwrap();
+        service.uninstall_plugin("priv-vault").unwrap();
+
         // 批量请求超过 32 条必须明确返回 -32600 错误而非静默截断丢弃
         let oversized_batch: Vec<Value> = (0..33)
             .map(|i| json!({"jsonrpc": "2.0", "id": 1000 + i, "method": "ping", "params": {}}))
@@ -700,6 +823,38 @@ fn mcp_security_least_privilege_redaction_adult_exclusion_idempotency_and_stdio_
             bad_folder.get("error").is_some(),
             "越出默认下载目录的 folder 必须被硬拒绝：{bad_folder}"
         );
+
+        // 当默认下载目录本身尚未在磁盘创建（如 macOS /var/folders 符号链接根下未落盘新目录）时，合法子目录必须正常通过
+        let uncreated_base = dir.join("uncreated-default-dl");
+        service.set_folder(&uncreated_base).unwrap();
+        let valid_sub = uncreated_base.join("Movies");
+        let (_, sub_ok) = mcp_call(
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 160,
+                "method": "tools/call",
+                "params": {
+                    "name": "solen_create_download",
+                    "arguments": {
+                        "url": "https://files.example.test/uncreated-sub-ok.mkv",
+                        "folder": valid_sub.to_string_lossy(),
+                        "paused": true
+                    }
+                }
+            }),
+        )
+        .await;
+        let sub_task_id = sub_ok["result"]["structuredContent"]["taskId"]
+            .as_i64()
+            .expect("未落盘默认下载目录的合法子目录应创建成功");
+        service
+            .discard(solen_app::TaskId(sub_task_id))
+            .await
+            .unwrap()
+            .unwrap();
+        service.set_folder(&downloads).unwrap();
 
         #[cfg(unix)]
         {
