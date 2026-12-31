@@ -10659,11 +10659,33 @@ async fn finished_result(
         })
         .unwrap_or_default();
     let unrecorded_subtitle_tails = live_tails.len();
-    if missing_segments > 0 || unrecorded_subtitle_tails > 0 {
-        unpreserved.push(crate::UnpreservedItem::LiveGap {
-            missing_segments,
-            unrecorded_subtitle_tails,
-        });
+    if output.live.is_some() {
+        if missing_segments > 0 || unrecorded_subtitle_tails > 0 {
+            unpreserved.push(crate::UnpreservedItem::LiveGap {
+                missing_segments,
+                unrecorded_subtitle_tails,
+            });
+        }
+    } else if missing_segments > 0 {
+        let unmergeable_count: usize = output
+            .missed
+            .iter()
+            .filter(|m| matches!(m.reason, hs_m3u8_core::MissReason::Unmergeable))
+            .map(|m| m.count())
+            .sum();
+        let other_missing = missing_segments.saturating_sub(unmergeable_count);
+        if unmergeable_count > 0 {
+            unpreserved.push(crate::UnpreservedItem::SkippedSegments {
+                count: unmergeable_count,
+                unmergeable: true,
+            });
+        }
+        if other_missing > 0 {
+            unpreserved.push(crate::UnpreservedItem::SkippedSegments {
+                count: other_missing,
+                unmergeable: false,
+            });
+        }
     }
 
     let media = crate::MediaSummary {
