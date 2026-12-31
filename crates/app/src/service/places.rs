@@ -360,6 +360,7 @@ impl Handle {
                 };
                 pending.remove(&oldest_key);
             }
+            let expected_pollers = self.shared.live_cookie_poller_count();
             pending.insert(
                 request_id.clone(),
                 super::PendingCookieQuery {
@@ -369,9 +370,14 @@ impl Handle {
                         hosts: plugin.hosts,
                     },
                     dispatched_at: None,
+                    dispatched_pollers: std::collections::HashSet::new(),
+                    expected_pollers,
+                    responded_empty_pollers: std::collections::HashSet::new(),
+                    anonymous_empty_replies: 0,
                 },
             );
         }
+        self.shared.cookie_query_notify.notify_waiters();
         self.shared
             .events
             .send(super::Event::PluginExtensionCookieState {

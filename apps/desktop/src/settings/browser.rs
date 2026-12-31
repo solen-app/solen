@@ -440,9 +440,9 @@ impl SettingsView {
                 "Loaded site sign-ins (session)"
             ),
             Some(tr!(
-                "仅驻留内存，关闭 Solen 后自动清除；持久化站点授权可在浏览器扩展弹窗中撤销",
-                "僅駐留記憶體，關閉 Solen 後自動清除；持久化網站授權可在瀏覽器擴充功能彈窗中撤銷",
-                "Kept in memory only and cleared on quit. Revoke remembered site approvals in the browser extension popup."
+                "仅驻留内存，关闭 Solen 后自动清除",
+                "僅駐留記憶體，關閉 Solen 後自動清除",
+                "Kept in memory only and cleared on quit."
             )),
             body,
         ))
@@ -1038,9 +1038,9 @@ impl SettingsView {
             "Downloads from private windows do not save sign-in data."
         );
         let cookie_auth = tr!(
-            "普通窗口站点登录信息需在浏览器扩展弹窗中按站点授权，仅驻留内存不落盘，可随时撤销。",
-            "一般視窗網站登入資訊需在瀏覽器擴充功能彈窗中按網站授權，僅駐留記憶體不寫入磁碟，可隨時撤銷。",
-            "Normal-window site cookies require per-site approval in the browser extension, stay in memory only, and can be revoked anytime."
+            "连接浏览器扩展后，粘贴链接会自动读取普通窗口对应站点登录信息，仅驻留内存不落盘。",
+            "連線瀏覽器擴充功能後，貼上連結會自動讀取一般視窗對應網站登入資訊，僅駐留記憶體不寫入磁碟。",
+            "When the browser extension is connected, pasted links automatically read matching normal-window site cookies in memory only."
         );
         div()
             .py(px(16.))
