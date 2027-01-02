@@ -99,6 +99,7 @@ struct ActiveSession {
 pub struct PlayerStartupFailure {
     pub seq: u64,
     pub task_id: Option<TaskId>,
+    pub remote_stream_key: Option<String>,
     pub failure: StartupFailure,
     /// 启动失败发生时探测缓存的首个可用外部播放器（避免 `render` 热路径每帧同步遍历 `PATH`）
     pub fallback_external: Option<ExternalPlayer>,
@@ -942,12 +943,18 @@ impl Player {
         Ok(())
     }
 
-    fn record_failure(&mut self, task_id: Option<TaskId>, failure: StartupFailure) {
+    fn record_failure(
+        &mut self,
+        task_id: Option<TaskId>,
+        remote_stream_key: Option<String>,
+        failure: StartupFailure,
+    ) {
         let seq = self.next_failure_seq;
         self.next_failure_seq = self.next_failure_seq.wrapping_add(1);
         self.last_failure = Some(PlayerStartupFailure {
             seq,
             task_id,
+            remote_stream_key,
             failure,
             fallback_external: detect_external_player(),
         });
@@ -978,11 +985,13 @@ impl Player {
                 stderr_tail,
             } => {
                 let task_id = active.snapshot.task_id;
+                let remote_stream_key = active.snapshot.remote_stream_key.clone();
                 if let Some(session) = self.active.take() {
                     self.retire_session(session);
                 }
                 self.record_failure(
                     task_id,
+                    remote_stream_key,
                     StartupFailure {
                         exit_code: None,
                         signal: None,
@@ -1005,10 +1014,11 @@ impl Player {
             }
             MpvEvent::StartupFailed(failure) => {
                 let task_id = active.snapshot.task_id;
+                let remote_stream_key = active.snapshot.remote_stream_key.clone();
                 if let Some(session) = self.active.take() {
                     self.retire_session(session);
                 }
-                self.record_failure(task_id, failure);
+                self.record_failure(task_id, remote_stream_key, failure);
                 cx.notify();
                 return false;
             }

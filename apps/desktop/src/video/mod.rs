@@ -258,6 +258,7 @@ pub struct VideoState {
     pub(super) queueing_episodes: BTreeSet<String>,
     pub(super) queued_episodes: BTreeSet<String>,
     pub(super) resolving_episode_key: Option<String>,
+    pub(super) play_failover: Option<OnlinePlayFailoverState>,
     pub(super) batch_folder: Option<PathBuf>,
     pub(super) magnet_state: WorkMagnetState,
 
@@ -271,6 +272,21 @@ pub struct VideoState {
     batch_req_seq: u64,
     single_req_seq: u64,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 单次点击在线秒播遇到远端流加载失败时最多连续自动切源的次数。
+const MAX_STREAM_LOAD_FAILOVERS: usize = 3;
+
+/// 在线秒播会话的跨线路/跨片源自动故障切换上下文。
+#[derive(Debug, Clone)]
+pub(super) struct OnlinePlayFailoverState {
+    pub detail: Arc<MergedWorkDetail>,
+    pub target: solen_app::EpisodeResolveTarget,
+    pub current_stream_key: String,
+    pub current_triple: (String, String, String),
+    pub current_label: String,
+    pub initial_failed_label: Option<String>,
+    pub excluded_lines: BTreeSet<(String, String, String)>,
 }
 
 impl EventEmitter<VideoEvent> for VideoState {}
@@ -659,6 +675,7 @@ impl VideoState {
             queueing_episodes: BTreeSet::new(),
             queued_episodes: BTreeSet::new(),
             resolving_episode_key: None,
+            play_failover: None,
             batch_folder: None,
             magnet_state: WorkMagnetState::default(),
             modal: InstancesModalState {
@@ -2622,19 +2639,91 @@ impl VideoState {
         let Some(detail) = self.detail_data.clone() else {
             return;
         };
+        self.play_failover = None;
+        self.launch_episode_resolve_attempt(
+            detail,
+            solen_app::EpisodeResolveTarget {
+                preferred_instance_id: inst_id,
+                preferred_line_id: line_id,
+                episode_id: ep_id,
+                episode_name: ep_name,
+            },
+            BTreeSet::new(),
+            None,
+            None,
+            cx,
+        );
+    }
+
+    /// 当内置 `mpv` 打开远端流报 `StreamLoadFailed` 时，若当前作品同一集仍有未尝试的备用线路或合并片源，自动无缝切往下一候选。
+    pub fn try_failover_on_stream_load_failed(
+        &mut self,
+        failed_stream_key: &str,
+        fallback_failure_msg: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut st) = self.play_failover.take() else {
+            return false;
+        };
+        let still_on_work = self
+            .active_work
+            .as_ref()
+            .is_some_and(|w| w.merge_key == st.detail.work.merge_key);
+        if !still_on_work
+            || st.current_stream_key != failed_stream_key
+            || st.excluded_lines.len() >= MAX_STREAM_LOAD_FAILOVERS
+        {
+            return false;
+        }
+        st.excluded_lines.insert(st.current_triple);
+        if !solen_app::has_untried_video_episode_candidate(
+            &st.detail,
+            &st.target,
+            &st.excluded_lines,
+        ) {
+            return false;
+        }
+        let initial_label = st.initial_failed_label.or(Some(st.current_label));
+        self.launch_episode_resolve_attempt(
+            st.detail,
+            st.target,
+            st.excluded_lines,
+            initial_label,
+            Some(fallback_failure_msg),
+            cx,
+        );
+        true
+    }
+
+    fn launch_episode_resolve_attempt(
+        &mut self,
+        detail: Arc<MergedWorkDetail>,
+        target: solen_app::EpisodeResolveTarget,
+        excluded_lines: BTreeSet<(String, String, String)>,
+        initial_failed_label: Option<String>,
+        fallback_failure_msg: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.play_req_seq = self.play_req_seq.wrapping_add(1);
         let seq = self.play_req_seq;
         let work_merge_key = detail.work.merge_key.clone();
-        let stream_key = episode_stream_key(&work_merge_key, &inst_id, &line_id, &ep_id);
+        let stream_key = episode_stream_key(
+            &work_merge_key,
+            &target.preferred_instance_id,
+            &target.preferred_line_id,
+            &target.episode_id,
+        );
         self.resolving_episode_key = Some(stream_key.clone());
         let work_title = detail.work.title.clone();
+        let detail_for_state = detail.clone();
+        let target_for_state = target.clone();
+        let excluded_for_state = excluded_lines.clone();
         let service = self.tasks.read(cx).service().clone();
-        let handle = service.video_resolve_with_failover(
+        let handle = service.video_resolve_with_failover_excluding(
             (*detail).clone(),
-            inst_id,
-            line_id,
-            ep_id,
-            ep_name,
+            target,
+            excluded_lines,
+            initial_failed_label,
         );
         cx.spawn(async move |this, cx| {
             let res = handle.await;
@@ -2648,7 +2737,8 @@ impl VideoState {
                 }
                 match res {
                     Ok(Ok(resolved)) => {
-                        if let Some(prev) = resolved.switched_from {
+                        let switched_from = resolved.switched_from.clone();
+                        if let Some(prev) = &switched_from {
                             cx.emit(VideoEvent::Toast(tr_format!(
                                 "原线路 {prev} 不可用，已自动切换至 {} · {}",
                                 "原線路 {prev} 不可用，已自動切換至 {} · {}",
@@ -2663,6 +2753,22 @@ impl VideoState {
                             &resolved.line_id,
                             &resolved.episode_id,
                         );
+                        this.play_failover = Some(OnlinePlayFailoverState {
+                            detail: detail_for_state,
+                            target: target_for_state,
+                            current_stream_key: final_key.clone(),
+                            current_triple: (
+                                resolved.plugin_id.clone(),
+                                resolved.instance_id.clone(),
+                                resolved.line_id.clone(),
+                            ),
+                            current_label: format!(
+                                "{} / {}",
+                                resolved.instance_name, resolved.line_name
+                            ),
+                            initial_failed_label: switched_from,
+                            excluded_lines: excluded_for_state,
+                        });
                         let title = format!("{work_title} · {}", resolved.episode_name);
                         let safe_headers =
                             solen_app::sanitize_video_resolve_headers(&resolved.headers);
@@ -2673,8 +2779,18 @@ impl VideoState {
                             headers: safe_headers,
                         });
                     }
-                    Ok(Err(err)) => cx.emit(VideoEvent::Tell(i18n::error(&err))),
-                    Err(err) => cx.emit(VideoEvent::Tell(err.to_string())),
+                    Ok(Err(err)) => {
+                        let msg = if let Some(primary) = fallback_failure_msg {
+                            format!("{primary}（{}）", i18n::error(&err))
+                        } else {
+                            i18n::error(&err)
+                        };
+                        cx.emit(VideoEvent::Tell(msg));
+                    }
+                    Err(err) => {
+                        let msg = fallback_failure_msg.unwrap_or_else(|| err.to_string());
+                        cx.emit(VideoEvent::Tell(msg));
+                    }
                 }
                 cx.notify();
             });

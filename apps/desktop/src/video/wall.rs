@@ -3976,7 +3976,7 @@ fn localize_source_failure_reason(raw: &str) -> String {
         )
         .to_owned();
     }
-    trimmed.to_owned()
+    crate::i18n::backend_text(trimmed)
 }
 
 fn followed_to_merged_work(fw: &FollowedWork) -> MergedVideoWork {

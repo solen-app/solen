@@ -1321,9 +1321,12 @@ impl VideoState {
                             .to_owned(),
                             theme::ink_3(),
                         ),
-                        BatchImportItemStatus::Failed { reason } => {
-                            ("✕", item.raw_input.clone(), reason.clone(), theme::warn())
-                        }
+                        BatchImportItemStatus::Failed { reason } => (
+                            "✕",
+                            item.raw_input.clone(),
+                            crate::i18n::backend_text(reason),
+                            theme::warn(),
+                        ),
                     };
                     div()
                         .px(px(12.))

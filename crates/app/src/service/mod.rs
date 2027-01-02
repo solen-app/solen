@@ -66,6 +66,7 @@ pub use subtitles::{
     AppendSubtitles, AppendSubtitlesOutcome, AppendableSubtitleTrack, can_append_subtitles,
     subtitle_format_label,
 };
+pub use video::{EpisodeResolveTarget, has_untried_video_episode_candidate};
 pub use web_task::WebProgress;
 
 use crate::intake::{self, Intake, Rejected};

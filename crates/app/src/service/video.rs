@@ -480,15 +480,35 @@ impl Handle {
         episode_id: String,
         episode_name: String,
     ) -> JoinHandle<Result<ResolvedEpisodePlayable, Error>> {
+        self.video_resolve_with_failover_excluding(
+            detail,
+            EpisodeResolveTarget {
+                preferred_instance_id,
+                preferred_line_id,
+                episode_id,
+                episode_name,
+            },
+            BTreeSet::new(),
+            None,
+        )
+    }
+
+    /// 排除播放期已失败的 `(plugin_id, instance_id, line_id)` 三元组后继续按序故障切换解析影视分集。
+    pub fn video_resolve_with_failover_excluding(
+        &self,
+        detail: MergedWorkDetail,
+        target: EpisodeResolveTarget,
+        excluded_lines: BTreeSet<(String, String, String)>,
+        initial_failed_label: Option<String>,
+    ) -> JoinHandle<Result<ResolvedEpisodePlayable, Error>> {
         let shared = self.shared.clone();
         self.runtime().spawn(async move {
             shared
                 .video_resolve_with_failover(
                     &detail,
-                    &preferred_instance_id,
-                    &preferred_line_id,
-                    &episode_id,
-                    &episode_name,
+                    &target,
+                    &excluded_lines,
+                    initial_failed_label,
                 )
                 .await
         })
@@ -506,14 +526,15 @@ impl Handle {
     ) -> JoinHandle<Result<(TaskId, ResolvedEpisodePlayable), Error>> {
         let shared = self.shared.clone();
         self.runtime().spawn(async move {
+            let target = EpisodeResolveTarget {
+                preferred_instance_id,
+                preferred_line_id,
+                episode_id,
+                episode_name,
+            };
+            let excluded = BTreeSet::new();
             let resolved = shared
-                .video_resolve_with_failover(
-                    &detail,
-                    &preferred_instance_id,
-                    &preferred_line_id,
-                    &episode_id,
-                    &episode_name,
-                )
+                .video_resolve_with_failover(&detail, &target, &excluded, None)
                 .await?;
             let title = format!("{} - {}", detail.work.title, resolved.episode_name);
             // 严格跨源隔离：剥离任何私有凭据头（Cookie / Authorization / API Key 等），仅保留必要防盗链头
@@ -2471,10 +2492,9 @@ impl Shared {
     async fn video_resolve_with_failover(
         self: &Arc<Self>,
         detail: &MergedWorkDetail,
-        preferred_instance_id: &str,
-        preferred_line_id: &str,
-        episode_id: &str,
-        episode_name: &str,
+        target: &EpisodeResolveTarget,
+        excluded_lines: &BTreeSet<(String, String, String)>,
+        initial_failed_label: Option<String>,
     ) -> Result<ResolvedEpisodePlayable, Error> {
         self.plugins
             .ensure_runtimes()
@@ -2492,78 +2512,7 @@ impl Shared {
             ))
         })?;
 
-        // 构造候选尝试序列：1) 首选实例首选线路；2) 同实例其他线路同集名；3) 其他实例同集名
-        struct Candidate<'a> {
-            group: &'a VideoSourceLineGroup,
-            line: &'a VideoLine,
-            ep_id: String,
-            ep_name: String,
-        }
-        let mut plan: Vec<Candidate<'_>> = Vec::new();
-        let target_norm = normalize_episode_key(episode_name);
-
-        // 1. 首选实例首选线路（按 (plugin_id, instance_id) 配对排除，防止无实例插件 instance_id == "" 误伤其他无实例插件）
-        let mut preferred_pair: Option<(&str, &str)> = None;
-        if let Some(pref_group) = detail
-            .source_groups
-            .iter()
-            .find(|g| g.source.instance_id == preferred_instance_id)
-        {
-            preferred_pair = Some((
-                pref_group.source.plugin_id.as_str(),
-                pref_group.source.instance_id.as_str(),
-            ));
-            if let Some(pref_line) = pref_group.lines.iter().find(|l| l.id == preferred_line_id) {
-                plan.push(Candidate {
-                    group: pref_group,
-                    line: pref_line,
-                    ep_id: episode_id.to_owned(),
-                    ep_name: episode_name.to_owned(),
-                });
-            }
-            // 2. 同实例其他线路匹配同一集
-            for line in &pref_group.lines {
-                if line.id == preferred_line_id {
-                    continue;
-                }
-                if let Some(ep) = line
-                    .episodes
-                    .iter()
-                    .find(|e| e.id == episode_id || normalize_episode_key(&e.name) == target_norm)
-                {
-                    plan.push(Candidate {
-                        group: pref_group,
-                        line,
-                        ep_id: ep.id.clone(),
-                        ep_name: ep.name.clone(),
-                    });
-                }
-            }
-        }
-
-        // 3. 其他已合并实例按延迟排序匹配同一集
-        for group in &detail.source_groups {
-            let is_preferred = preferred_pair.is_some_and(|(pid, iid)| {
-                group.source.plugin_id == pid && group.source.instance_id == iid
-            });
-            if is_preferred || group.source.circuit_open {
-                continue;
-            }
-            for line in &group.lines {
-                if let Some(ep) = line
-                    .episodes
-                    .iter()
-                    .find(|e| normalize_episode_key(&e.name) == target_norm)
-                {
-                    plan.push(Candidate {
-                        group,
-                        line,
-                        ep_id: ep.id.clone(),
-                        ep_name: ep.name.clone(),
-                    });
-                }
-            }
-        }
+        let plan = build_episode_failover_plan(detail, target, excluded_lines);
 
         if plan.is_empty() {
             return Err(Error::InvalidInput("未找到可解析的分集线路".to_owned()));
@@ -2571,7 +2520,7 @@ impl Shared {
 
         let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS * 2);
         let cancel = CancellationToken::new();
-        let mut first_failure: Option<String> = None;
+        let mut first_failure: Option<String> = initial_failed_label;
         let mut last_error = String::new();
 
         for (attempt_idx, cand) in plan.into_iter().enumerate() {
@@ -2581,7 +2530,7 @@ impl Shared {
                 Ok(r) => r,
                 Err(e) => {
                     last_error = e.to_string();
-                    if attempt_idx == 0 {
+                    if attempt_idx == 0 && first_failure.is_none() {
                         first_failure = Some(format!(
                             "{} / {}",
                             cand.group.source.instance_name, cand.line.name
@@ -2605,7 +2554,7 @@ impl Shared {
                 Ok(v) => v,
                 Err(reason) => {
                     last_error = reason;
-                    if attempt_idx == 0 {
+                    if attempt_idx == 0 && first_failure.is_none() {
                         first_failure = Some(format!(
                             "{} / {}",
                             cand.group.source.instance_name, cand.line.name
@@ -2618,7 +2567,7 @@ impl Shared {
                 Ok(p) => p,
                 Err(err) => {
                     last_error = format!("代理配置无效：{err}");
-                    if attempt_idx == 0 {
+                    if attempt_idx == 0 && first_failure.is_none() {
                         first_failure = Some(format!(
                             "{} / {}",
                             cand.group.source.instance_name, cand.line.name
@@ -2675,7 +2624,7 @@ impl Shared {
                         });
                     }
                     last_error = err.to_string();
-                    if attempt_idx == 0 {
+                    if attempt_idx == 0 && first_failure.is_none() {
                         first_failure = Some(format!(
                             "{} / {}",
                             cand.group.source.instance_name, cand.line.name
@@ -2758,7 +2707,17 @@ impl Shared {
                 for (inst_id, line_id, ep_id, ep_name) in candidate_new_eps {
                     // 仅当解析与入队均成功时才记入 known_episodes，防止临时网络波动或磁盘未就绪导致静默永久漏集
                     if let Ok(resolved) = self
-                        .video_resolve_with_failover(&detail, &inst_id, &line_id, &ep_id, &ep_name)
+                        .video_resolve_with_failover(
+                            &detail,
+                            &EpisodeResolveTarget {
+                                preferred_instance_id: inst_id.clone(),
+                                preferred_line_id: line_id.clone(),
+                                episode_id: ep_id.clone(),
+                                episode_name: ep_name.clone(),
+                            },
+                            &BTreeSet::new(),
+                            None,
+                        )
                         .await
                     {
                         let safe_headers =
@@ -3461,6 +3420,124 @@ async fn prepare_existing_torrent_for_stream(
         });
     }
     Ok(())
+}
+
+/// 分集在线解析与自动故障切换的目标定位参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeResolveTarget {
+    pub preferred_instance_id: String,
+    pub preferred_line_id: String,
+    pub episode_id: String,
+    pub episode_name: String,
+}
+
+/// 判断排除已尝试的 `(plugin_id, instance_id, line_id)` 三元组后是否仍存在可切换的候选分集线路。
+pub fn has_untried_video_episode_candidate(
+    detail: &MergedWorkDetail,
+    target: &EpisodeResolveTarget,
+    excluded_lines: &BTreeSet<(String, String, String)>,
+) -> bool {
+    !build_episode_failover_plan(detail, target, excluded_lines).is_empty()
+}
+
+struct EpisodeFailoverCandidate<'a> {
+    group: &'a VideoSourceLineGroup,
+    line: &'a VideoLine,
+    ep_id: String,
+    ep_name: String,
+}
+
+fn build_episode_failover_plan<'a>(
+    detail: &'a MergedWorkDetail,
+    target: &EpisodeResolveTarget,
+    excluded_lines: &BTreeSet<(String, String, String)>,
+) -> Vec<EpisodeFailoverCandidate<'a>> {
+    let preferred_instance_id = target.preferred_instance_id.as_str();
+    let preferred_line_id = target.preferred_line_id.as_str();
+    let episode_id = target.episode_id.as_str();
+    let episode_name = target.episode_name.as_str();
+    let is_excluded = |group: &VideoSourceLineGroup, line: &VideoLine| {
+        excluded_lines.contains(&(
+            group.source.plugin_id.clone(),
+            group.source.instance_id.clone(),
+            line.id.clone(),
+        ))
+    };
+
+    let mut plan: Vec<EpisodeFailoverCandidate<'a>> = Vec::new();
+    let target_norm = normalize_episode_key(episode_name);
+
+    // 1. 首选实例首选线路（按 (plugin_id, instance_id) 配对排除，防止无实例插件 instance_id == "" 误伤其他无实例插件）
+    let mut preferred_pair: Option<(&str, &str)> = None;
+    if let Some(pref_group) = detail
+        .source_groups
+        .iter()
+        .find(|g| g.source.instance_id == preferred_instance_id)
+    {
+        preferred_pair = Some((
+            pref_group.source.plugin_id.as_str(),
+            pref_group.source.instance_id.as_str(),
+        ));
+        if let Some(pref_line) = pref_group
+            .lines
+            .iter()
+            .find(|l| l.id == preferred_line_id && !is_excluded(pref_group, l))
+        {
+            plan.push(EpisodeFailoverCandidate {
+                group: pref_group,
+                line: pref_line,
+                ep_id: episode_id.to_owned(),
+                ep_name: episode_name.to_owned(),
+            });
+        }
+        // 2. 同实例其他线路匹配同一集
+        for line in &pref_group.lines {
+            if line.id == preferred_line_id || is_excluded(pref_group, line) {
+                continue;
+            }
+            if let Some(ep) = line
+                .episodes
+                .iter()
+                .find(|e| e.id == episode_id || normalize_episode_key(&e.name) == target_norm)
+            {
+                plan.push(EpisodeFailoverCandidate {
+                    group: pref_group,
+                    line,
+                    ep_id: ep.id.clone(),
+                    ep_name: ep.name.clone(),
+                });
+            }
+        }
+    }
+
+    // 3. 其他已合并实例按延迟排序匹配同一集
+    for group in &detail.source_groups {
+        let is_preferred = preferred_pair.is_some_and(|(pid, iid)| {
+            group.source.plugin_id == pid && group.source.instance_id == iid
+        });
+        if is_preferred || group.source.circuit_open {
+            continue;
+        }
+        for line in &group.lines {
+            if is_excluded(group, line) {
+                continue;
+            }
+            if let Some(ep) = line
+                .episodes
+                .iter()
+                .find(|e| normalize_episode_key(&e.name) == target_norm)
+            {
+                plan.push(EpisodeFailoverCandidate {
+                    group,
+                    line,
+                    ep_id: ep.id.clone(),
+                    ep_name: ep.name.clone(),
+                });
+            }
+        }
+    }
+
+    plan
 }
 
 #[cfg(test)]
@@ -4303,5 +4380,89 @@ if __name__ == "__main__":
 
         drop(service);
         drop(seeder);
+    }
+
+    #[test]
+    fn episode_failover_plan_skips_tried_triples_and_circuit_open_sources() {
+        use solen_plugin::{VideoEpisode, VideoIdentities, VideoLine};
+
+        let make_group =
+            |inst_id: &str, circuit_open: bool, lines: Vec<(&str, &str)>| VideoSourceLineGroup {
+                source: WorkSourceRef {
+                    plugin_id: "vod-api".to_owned(),
+                    instance_id: inst_id.to_owned(),
+                    instance_name: inst_id.to_owned(),
+                    work_id: "1".to_owned(),
+                    latency_ms: Some(100),
+                    circuit_open,
+                },
+                lines: lines
+                    .into_iter()
+                    .map(|(lid, ep_name)| VideoLine {
+                        id: lid.to_owned(),
+                        name: lid.to_owned(),
+                        quality: None,
+                        format: None,
+                        episodes: vec![VideoEpisode {
+                            id: format!("{inst_id}-{lid}-ep1"),
+                            name: ep_name.to_owned(),
+                        }],
+                    })
+                    .collect(),
+                error: None,
+            };
+
+        let detail = MergedWorkDetail {
+            work: MergedVideoWork {
+                merge_key: "tmdb:1".to_owned(),
+                title: "Test".to_owned(),
+                year: Some(2026),
+                kind: "series".to_owned(),
+                region: None,
+                language: None,
+                poster: None,
+                summary: None,
+                episodes_total: Some(1),
+                rating: None,
+                update_badge: None,
+                identities: VideoIdentities::default(),
+                is_fuzzy_match: false,
+                is_split: false,
+                is_following: false,
+                sources: Vec::new(),
+            },
+            source_groups: vec![
+                make_group("inst-a", false, vec![("l1", "第01集"), ("l2", "第1集")]),
+                make_group("inst-b", false, vec![("m3u8", "EP01")]),
+                make_group("inst-c", true, vec![("m3u8", "第01集")]),
+            ],
+        };
+
+        let target = EpisodeResolveTarget {
+            preferred_instance_id: "inst-a".to_owned(),
+            preferred_line_id: "l1".to_owned(),
+            episode_id: "inst-a-l1-ep1".to_owned(),
+            episode_name: "第01集".to_owned(),
+        };
+        let mut excluded = BTreeSet::new();
+        assert!(has_untried_video_episode_candidate(
+            &detail, &target, &excluded
+        ));
+
+        excluded.insert(("vod-api".to_owned(), "inst-a".to_owned(), "l1".to_owned()));
+        assert!(has_untried_video_episode_candidate(
+            &detail, &target, &excluded
+        ));
+
+        excluded.insert(("vod-api".to_owned(), "inst-a".to_owned(), "l2".to_owned()));
+        assert!(has_untried_video_episode_candidate(
+            &detail, &target, &excluded
+        ));
+
+        excluded.insert(("vod-api".to_owned(), "inst-b".to_owned(), "m3u8".to_owned()));
+        assert!(
+            !has_untried_video_episode_candidate(&detail, &target, &excluded),
+            "熔断中的 inst-c 不应计入可切换候选"
+        );
     }
 }
