@@ -12,12 +12,13 @@ use gpui_kit::{
     StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, rgb,
 };
 use solen_app::plugin::{VideoLine, VideoLineFormat};
-use solen_app::{InstanceContractKind, MergedTorrentItem, MergedVideoWork, MergedWorkDetail};
+use solen_app::{InstanceContractKind, MergedVideoWork, MergedWorkDetail};
 
 use super::wall::{render_film_poster_placeholder, render_poster_loading_skeleton};
 use super::{
-    DETAIL_EPISODE_PAGE_SIZE, VideoState, WorkDetailTab, display_rating, episode_stream_key,
-    localize_kind_code,
+    DEFAULT_MAGNET_RENDER_LIMIT, DETAIL_EPISODE_PAGE_SIZE, MAGNET_RENDER_PAGE_STEP,
+    MagnetSortOrder, VideoState, WorkDetailTab, display_rating, episode_stream_key,
+    filter_and_sort_magnets, localize_kind_code, magnet_has_chinese_sub_tag,
 };
 use crate::format;
 use crate::places::PlacesState;
@@ -467,14 +468,20 @@ impl VideoState {
         cx: &Context<Self>,
     ) -> Div {
         let right_slot = (self.work_tab == WorkDetailTab::Magnet).then(|| {
-            let specs: [(Option<&'static str>, &'static str); 4] = [
+            let specs: [(Option<&'static str>, &'static str); 5] = [
                 (None, tr!("全部规格", "全部規格", "All")),
                 (Some("4K"), "4K UHD"),
                 (Some("1080P"), "1080P"),
                 (Some("REMUX"), tr!("原盘 REMUX", "原盤 REMUX", "REMUX")),
+                (Some("SUB"), tr!("中字", "中字", "Chinese Sub")),
             ];
-            div().pb(px(8.)).flex().items_center().gap(px(6.)).children(
-                specs.into_iter().enumerate().map(|(idx, (code, label))| {
+            div()
+                .pb(px(8.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .children(specs.into_iter().enumerate().map(|(idx, (code, label))| {
                     let on = self.magnet_state.spec_filter.as_deref() == code;
                     let code_owned = code.map(str::to_owned);
                     div()
@@ -501,11 +508,11 @@ impl VideoState {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.magnet_state.spec_filter = code_owned.clone();
+                            this.magnet_state.visible_limit = DEFAULT_MAGNET_RENDER_LIMIT;
                             cx.notify();
                         }))
                         .child(label)
-                }),
-            )
+                }))
         });
 
         div()
@@ -1491,43 +1498,128 @@ impl VideoState {
         }
 
         let spec_filter = self.magnet_state.spec_filter.as_deref();
-        let filtered: Vec<&MergedTorrentItem> = self
-            .magnet_state
-            .items
-            .iter()
-            .filter(|item| match spec_filter {
-                None => true,
-                Some("4K") => {
-                    let u = item.name.to_ascii_uppercase();
-                    u.contains("2160P") || u.contains("4K") || u.contains("UHD")
-                }
-                Some("1080P") => item.name.to_ascii_uppercase().contains("1080P"),
-                Some("REMUX") => {
-                    let u = item.name.to_ascii_uppercase();
-                    u.contains("REMUX") || u.contains("BLURAY") || u.contains("BDMV")
-                }
-                _ => true,
-            })
-            .collect();
+        let active_sort = self.magnet_state.sort;
+        let filtered = filter_and_sort_magnets(&self.magnet_state.items, spec_filter, active_sort);
+        let total_filtered = filtered.len();
+        let total_all = self.magnet_state.items.len();
+
+        let sort_options: [(MagnetSortOrder, &'static str); 3] = [
+            (
+                MagnetSortOrder::Seeders,
+                tr!("做种健康度", "做種健康度", "Seeders"),
+            ),
+            (MagnetSortOrder::Size, tr!("文件体积", "檔案大小", "Size")),
+            (
+                MagnetSortOrder::Published,
+                tr!("发布时间", "發佈時間", "Published"),
+            ),
+        ];
+        let sort_toolbar = (total_all > 0).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    widgets::mono(div())
+                        .text_size(px(12.))
+                        .text_color(theme::ink_3())
+                        .child(if spec_filter.is_some() {
+                            tr_format!(
+                                "匹配 {total_filtered} / {total_all} 条磁力资源",
+                                "符合 {total_filtered} / {total_all} 條磁力資源",
+                                "Showing {total_filtered} of {total_all} releases"
+                            )
+                        } else {
+                            tr_format!(
+                                "共 {total_all} 条去重磁力资源",
+                                "共 {total_all} 條去重磁力資源",
+                                "{total_all} deduplicated magnet releases"
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.8))
+                                .text_color(theme::ink_3())
+                                .child(tr!("排序：", "排序：", "Sort:")),
+                        )
+                        .children(sort_options.into_iter().enumerate().map(
+                            |(s_idx, (order, label))| {
+                                let on = active_sort == order;
+                                div()
+                                    .id(SharedString::from(format!("vid-mag-sort-{s_idx}")))
+                                    .h(px(25.))
+                                    .px(px(9.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(if on {
+                                        theme::alpha(theme::accent(), 0.48)
+                                    } else {
+                                        theme::rule()
+                                    })
+                                    .bg(if on {
+                                        theme::alpha(theme::accent(), 0.14)
+                                    } else {
+                                        theme::wash()
+                                    })
+                                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .text_color(if on { theme::accent() } else { theme::ink_2() })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.magnet_state.sort = order;
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            },
+                        )),
+                )
+        });
 
         if filtered.is_empty() {
             return div()
-                .py(px(44.))
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(theme::ink_3())
-                .child(tr!(
-                    "当前规格筛选下未检索到磁力资源",
-                    "目前規格篩選下未檢索到磁力資源",
-                    "No matching magnet releases for this filter"
-                ));
+                .flex_col()
+                .gap(px(10.))
+                .children(sort_toolbar)
+                .child(
+                    div()
+                        .py(px(44.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(theme::ink_3())
+                        .child(tr!(
+                            "当前规格筛选下未检索到磁力资源",
+                            "目前規格篩選下未檢索到磁力資源",
+                            "No matching magnet releases for this filter"
+                        )),
+                );
         }
+
+        let limit = if self.magnet_state.visible_limit == 0 {
+            DEFAULT_MAGNET_RENDER_LIMIT
+        } else {
+            self.magnet_state.visible_limit
+        };
+        let shown_count = total_filtered.min(limit);
+        let remaining = total_filtered.saturating_sub(shown_count);
 
         let has_cloud = self.has_cloud_offload_plugin(cx);
         let rows: Vec<AnyElement> = filtered
             .into_iter()
+            .take(limit)
             .enumerate()
             .map(|(idx, item)| {
                 let tags = extract_release_tags(&item.name);
@@ -1535,9 +1627,20 @@ impl VideoState {
                 let stream_item = item.clone();
                 let cloud_item = item.clone();
                 let files_item = item.clone();
+                let hash_for_all = item.infohash.clone();
                 let expanded = self.magnet_state.expanded_files.get(&item.infohash);
+                let show_all_files = self
+                    .magnet_state
+                    .expanded_all_files
+                    .contains(&item.infohash);
                 let loading_files =
                     self.magnet_state.loading_files_hash.as_deref() == Some(item.infohash.as_str());
+                let pub_date = item
+                    .published_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(16).collect::<String>());
 
                 div()
                     .p(px(14.))
@@ -1622,6 +1725,14 @@ impl VideoState {
                                                         item.hit_sources.len()
                                                     )),
                                             )
+                                            .when_some(pub_date, |meta, dt| {
+                                                meta.child(
+                                                    widgets::mono(div())
+                                                        .text_size(px(11.4))
+                                                        .text_color(theme::ink_3())
+                                                        .child(dt),
+                                                )
+                                            })
                                             .when(
                                                 item.files_count.is_some_and(|c| c > 0),
                                                 |meta| {
@@ -1726,6 +1837,8 @@ impl VideoState {
                             ),
                     )
                     .when_some(expanded, |card, files| {
+                        let file_cap = if show_all_files { files.len() } else { 16 };
+                        let hidden_files = files.len().saturating_sub(file_cap);
                         card.child(
                             div()
                                 .pt(px(8.))
@@ -1734,7 +1847,7 @@ impl VideoState {
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.))
-                                .children(files.iter().take(8).map(|f| {
+                                .children(files.iter().take(file_cap).map(|f| {
                                     div()
                                         .flex()
                                         .items_center()
@@ -1748,14 +1861,95 @@ impl VideoState {
                                                 .flex_none()
                                                 .child(format::bytes(f.size)),
                                         )
-                                })),
+                                }))
+                                .when(hidden_files > 0, |col| {
+                                    let total_f = files.len();
+                                    col.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "vid-mag-files-all-{idx}"
+                                            )))
+                                            .pt(px(2.))
+                                            .text_size(px(11.5))
+                                            .text_color(theme::accent())
+                                            .hover(|s| s.underline())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.magnet_state
+                                                    .expanded_all_files
+                                                    .insert(hash_for_all.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(tr_format!(
+                                                "展开全部 {total_f} 个文件（还有 {hidden_files} 个）",
+                                                "展開全部 {total_f} 個檔案（還有 {hidden_files} 個）",
+                                                "Show all {total_f} files ({hidden_files} more)"
+                                            )),
+                                    )
+                                }),
                         )
                     })
                     .into_any_element()
             })
             .collect();
 
-        div().flex().flex_col().gap(px(10.)).children(rows)
+        let more_footer = (remaining > 0).then(|| {
+            div()
+                .pt(px(4.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .when(remaining > MAGNET_RENDER_PAGE_STEP, |row| {
+                    let step = MAGNET_RENDER_PAGE_STEP;
+                    row.child(
+                        Button::new(
+                            "vid-detail-mag-more",
+                            tr_format!(
+                                "显示更多 (+{step})",
+                                "顯示更多 (+{step})",
+                                "Show more (+{step})"
+                            ),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let cur = if this.magnet_state.visible_limit == 0 {
+                                DEFAULT_MAGNET_RENDER_LIMIT
+                            } else {
+                                this.magnet_state.visible_limit
+                            };
+                            this.magnet_state.visible_limit = cur.saturating_add(step);
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    Button::new(
+                        "vid-detail-mag-expand-all",
+                        tr_format!(
+                            "展开全部 {total_filtered} 条（剩余 {remaining} 条）",
+                            "展開全部 {total_filtered} 條（剩餘 {remaining} 條）",
+                            "Show all {total_filtered} ({remaining} more)"
+                        ),
+                        Kind::Secondary,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.magnet_state.visible_limit = total_filtered;
+                        cx.notify();
+                    })),
+                )
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .children(sort_toolbar)
+            .children(rows)
+            .children(more_footer)
     }
 }
 
@@ -1905,8 +2099,8 @@ fn truncate_summary_cleanly(raw: &str, max_chars: usize) -> String {
     )
 }
 
-/// 从磁力种子名称提炼最多 3 个可读规格徽章。
-fn extract_release_tags(name: &str) -> Vec<&'static str> {
+/// 从磁力种子名称提炼最多 4 个可读规格徽章。
+pub(super) fn extract_release_tags(name: &str) -> Vec<&'static str> {
     let up = name.to_ascii_uppercase();
     let mut tags = Vec::new();
     if up.contains("REMUX") {
@@ -1927,12 +2121,15 @@ fn extract_release_tags(name: &str) -> Vec<&'static str> {
     if up.contains("ATMOS") || up.contains("TRUEHD") {
         tags.push(tr!("全景声", "全景聲", "Atmos"));
     }
-    tags.truncate(3);
+    if magnet_has_chinese_sub_tag(name) {
+        tags.push(tr!("中字", "中字", "Chinese Sub"));
+    }
+    tags.truncate(4);
     tags
 }
 
 /// 翠绿色四格健康信号条 + 做种人数。
-fn render_seeder_signal(seeders: u64) -> AnyElement {
+pub(super) fn render_seeder_signal(seeders: u64) -> AnyElement {
     let level: usize = if seeders >= 200 {
         4
     } else if seeders >= 60 {

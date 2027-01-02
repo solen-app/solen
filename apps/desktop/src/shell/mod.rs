@@ -347,15 +347,27 @@ impl Shell {
                 && report.seq > this.reported_player_failure
             {
                 this.reported_player_failure = report.seq;
-                let viewing_task = this.section == WorkspaceSection::Download
-                    && report
-                        .task_id
-                        .is_some_and(|tid| this.list.read(cx).selected() == Some(tid))
-                    && this.overlay.is_none();
-                if !viewing_task {
-                    this.tasks.update(cx, |tasks, cx| {
-                        tasks.tell_player_startup_failed(report.failure, cx);
+                let failed_over = report.failure.stream_load_failed
+                    && report.remote_stream_key.as_deref().is_some_and(|key| {
+                        let fallback_detail = crate::player::format_startup_failure(
+                            &report.failure,
+                            crate::i18n::current(),
+                        );
+                        this.video.update(cx, |video, cx| {
+                            video.try_failover_on_stream_load_failed(key, fallback_detail, cx)
+                        })
                     });
+                if !failed_over {
+                    let viewing_task = this.section == WorkspaceSection::Download
+                        && report
+                            .task_id
+                            .is_some_and(|tid| this.list.read(cx).selected() == Some(tid))
+                        && this.overlay.is_none();
+                    if !viewing_task {
+                        this.tasks.update(cx, |tasks, cx| {
+                            tasks.tell_player_startup_failed(report.failure, cx);
+                        });
+                    }
                 }
             }
             cx.notify();

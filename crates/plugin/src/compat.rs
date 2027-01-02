@@ -15,6 +15,8 @@ use crate::manifest::{
 pub const MIN_CAPABILITY_SOLEN_VERSION: SolenVersion = SolenVersion::new(0, 7, 0);
 /// 插件协议第 3 版与 `provides` 契约引入的最低 Solen 版本。
 pub const MIN_PROTOCOL_V3_SOLEN_VERSION: SolenVersion = SolenVersion::new(0, 7, 12);
+/// `instances.presets` 预置默认实例能力引入的最低 Solen 版本。
+pub const MIN_INSTANCE_PRESETS_SOLEN_VERSION: SolenVersion = SolenVersion::new(0, 9, 0);
 
 /// Solen 的三段非负整数版本号（`主.次.修订`），用于比较 `min_solen_version`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,7 +77,7 @@ impl SolenVersion {
 
     /// 当前宿主实际具备插件兼容能力对应的版本：取编译期版本号与本代码树已实现能力基线的较大值。
     pub fn host_default() -> Self {
-        Self::package_version().max(MIN_PROTOCOL_V3_SOLEN_VERSION)
+        Self::package_version().max(MIN_INSTANCE_PRESETS_SOLEN_VERSION)
     }
 }
 

@@ -243,18 +243,39 @@ impl ProvidesSpec {
         self.cloud.as_ref().is_some_and(|c| !c.schemes.is_empty())
     }
 
+    /// 该插件是否在 `video` 或 `torrent` 契约中声明了非空预置默认实例（`instances.presets`）。
+    pub fn uses_instance_presets(&self) -> bool {
+        let video_has = self
+            .video
+            .as_ref()
+            .and_then(|v| v.instances.as_ref())
+            .is_some_and(|inst| !inst.presets.is_empty());
+        let torrent_has = self
+            .torrent
+            .as_ref()
+            .and_then(|t| t.instances.as_ref())
+            .is_some_and(|inst| !inst.presets.is_empty());
+        video_has || torrent_has
+    }
+
     /// 该插件是否声明了任何译文字段（供 `min_solen_version` 检查使用）。
     pub fn uses_i18n(&self) -> bool {
         let video_i18n = self
             .video
             .as_ref()
             .and_then(|v| v.instances.as_ref())
-            .is_some_and(|inst| inst.fields.iter().any(ui_field_uses_i18n));
+            .is_some_and(|inst| {
+                inst.fields.iter().any(ui_field_uses_i18n)
+                    || inst.presets.iter().any(|p| !p.name_i18n.is_empty())
+            });
         let torrent_i18n = self
             .torrent
             .as_ref()
             .and_then(|t| t.instances.as_ref())
-            .is_some_and(|inst| inst.fields.iter().any(ui_field_uses_i18n));
+            .is_some_and(|inst| {
+                inst.fields.iter().any(ui_field_uses_i18n)
+                    || inst.presets.iter().any(|p| !p.name_i18n.is_empty())
+            });
         let generic_i18n = self.generic.as_ref().is_some_and(|g| {
             g.lists.iter().any(|entry| !entry.title_i18n.is_empty())
                 || g.search.as_ref().is_some_and(|s| {
@@ -406,6 +427,20 @@ pub enum InstanceImportMode {
     Json,
 }
 
+/// 插件声明的开箱即用预置默认实例。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstancePresetSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub name_i18n: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+
 /// 多实例站点配置表单（复用 `UiField`，并兼容契约 3.1 节的 `"type": "toggle"` 与省略默认 `value` 写法）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -414,6 +449,8 @@ pub struct InstancesSpec {
     pub import: Option<InstanceImportMode>,
     #[serde(deserialize_with = "deserialize_instance_fields")]
     pub fields: Vec<UiField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<InstancePresetSpec>,
 }
 
 fn deserialize_instance_fields<'de, D: Deserializer<'de>>(
@@ -470,15 +507,92 @@ fn validate_instances_spec(instances: &InstancesSpec, path: &str) -> Result<(), 
     if instances.fields.is_empty() {
         return Err(ManifestError(format!("{path}.fields 不能为空")));
     }
-    let mut keys = BTreeSet::new();
+    let mut field_by_key = BTreeMap::new();
     for field in &instances.fields {
         let key = field.key();
         validate_identifier(key, &format!("{path}.fields[].key"))?;
-        if !keys.insert(key) {
+        if field_by_key.insert(key, field).is_some() {
             return Err(ManifestError(format!("{path}.fields 中 key 重复：{key}")));
         }
         if matches!(field, UiField::Otp { .. }) {
             return Err(ManifestError(format!("{path}.fields 不允许使用 otp 字段")));
+        }
+    }
+    let mut preset_ids = BTreeSet::new();
+    for (idx, preset) in instances.presets.iter().enumerate() {
+        validate_identifier(&preset.id, &format!("{path}.presets[{idx}].id"))?;
+        if !preset_ids.insert(preset.id.as_str()) {
+            return Err(ManifestError(format!(
+                "{path}.presets 中 id 重复：{}",
+                preset.id
+            )));
+        }
+        if preset.name.trim().is_empty()
+            || preset.name.len() > 128
+            || preset.name.chars().any(char::is_control)
+        {
+            return Err(ManifestError(format!(
+                "{path}.presets[{idx}].name 须非空、不含控制字符且不超过 128 字节"
+            )));
+        }
+        for (locale, text) in &preset.name_i18n {
+            if locale.trim().is_empty()
+                || text.trim().is_empty()
+                || text.len() > 128
+                || text.chars().any(char::is_control)
+            {
+                return Err(ManifestError(format!(
+                    "{path}.presets[{idx}].name_i18n[{locale}] 须非空、不含控制字符且不超过 128 字节"
+                )));
+            }
+        }
+        for (fkey, fval) in &preset.fields {
+            let Some(declared_field) = field_by_key.get(fkey.as_str()) else {
+                return Err(ManifestError(format!(
+                    "{path}.presets[{idx}].fields 包含未在 {path}.fields 中声明的键：{fkey}"
+                )));
+            };
+            match declared_field {
+                UiField::Password { .. } => {
+                    let is_empty_pw = match fval {
+                        serde_json::Value::Null => true,
+                        serde_json::Value::String(s) => s.is_empty(),
+                        _ => false,
+                    };
+                    if !is_empty_pw {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 禁止为 password 字段提供非空预置值"
+                        )));
+                    }
+                }
+                UiField::Enum { options, .. } => {
+                    let Some(s) = fval.as_str() else {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 须为字符串枚举值"
+                        )));
+                    };
+                    if !options.iter().any(|opt| opt.value == s) {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 的预置值 {s:?} 不在声明的 enum options 中"
+                        )));
+                    }
+                }
+                UiField::Text { .. } => {
+                    if !fval.is_string() {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 须为字符串"
+                        )));
+                    }
+                }
+                UiField::Bool { .. } => {
+                    if !fval.is_boolean() {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 须为布尔值"
+                        )));
+                    }
+                }
+                UiField::Otp { .. } => {}
+            }
         }
     }
     Ok(())
@@ -2956,7 +3070,7 @@ fn default_true_bool() -> bool {
 pub struct CloudContractSpec {
     #[serde(default = "default_contract_version")]
     pub version: u32,
-    #[serde(default = "default_cloud_schemes")]
+    #[serde(default = "default_cloud_schemes", alias = "offload_schemes")]
     pub schemes: Vec<CloudScheme>,
     #[serde(default = "default_true_bool")]
     pub accounts: bool,
@@ -3977,5 +4091,181 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn instance_presets_validate_ids_names_fields_and_forbid_password_values() {
+        let valid: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [
+                        { "key": "kind", "type": "text", "label": "类型" },
+                        { "key": "api", "type": "text", "label": "接口地址", "required": true },
+                        { "key": "api_key", "type": "password", "label": "密钥" }
+                    ],
+                    "presets": [
+                        {
+                            "id": "knaben",
+                            "name": "Knaben 综合聚合",
+                            "name_i18n": {
+                                "zh-Hans": "Knaben 综合聚合",
+                                "zh-Hant": "Knaben 綜合聚合",
+                                "en": "Knaben"
+                            },
+                            "enabled": true,
+                            "fields": {
+                                "kind": "knaben",
+                                "api": "https://api.knaben.org/v1",
+                                "api_key": ""
+                            }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(valid.validate().is_ok());
+        assert!(valid.uses_i18n());
+
+        // 重复 preset.id 被拒绝
+        let dup_id: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [{ "key": "api", "type": "text", "label": "API" }],
+                    "presets": [
+                        { "id": "knaben", "name": "A", "fields": { "api": "https://a.example" } },
+                        { "id": "knaben", "name": "B", "fields": { "api": "https://b.example" } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(dup_id.validate().is_err());
+
+        // 未声明的 fields 键被拒绝
+        let unknown_key: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [{ "key": "api", "type": "text", "label": "API" }],
+                    "presets": [
+                        { "id": "knaben", "name": "A", "fields": { "undeclared": "1" } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(unknown_key.validate().is_err());
+
+        // password 字段非空预置值被拒绝
+        let non_empty_pw: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [
+                        { "key": "api", "type": "text", "label": "API" },
+                        { "key": "api_key", "type": "password", "label": "Key" }
+                    ],
+                    "presets": [
+                        {
+                            "id": "jackett",
+                            "name": "Jackett",
+                            "fields": { "api": "https://j.example", "api_key": "secret-123" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(non_empty_pw.validate().is_err());
+
+        // 非法或超长 name 被拒绝
+        let bad_name: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [{ "key": "api", "type": "text", "label": "API" }],
+                    "presets": [
+                        { "id": "knaben", "name": "Bad\nName", "fields": { "api": "https://a.example" } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(bad_name.validate().is_err());
+
+        // enum 字段合法预置值通过，非法选项或非字符串值被拒绝
+        let valid_enum: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [{
+                        "key": "kind",
+                        "type": "enum",
+                        "label": "协议",
+                        "value": "auto",
+                        "options": [
+                            { "value": "auto", "label": "自动" },
+                            { "value": "knaben", "label": "Knaben" }
+                        ]
+                    }],
+                    "presets": [
+                        { "id": "knaben", "name": "Knaben", "fields": { "kind": "knaben" } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(valid_enum.validate().is_ok());
+        assert!(valid_enum.uses_instance_presets());
+
+        let invalid_enum: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [{
+                        "key": "kind",
+                        "type": "enum",
+                        "label": "协议",
+                        "value": "auto",
+                        "options": [
+                            { "value": "auto", "label": "自动" },
+                            { "value": "knaben", "label": "Knaben" }
+                        ]
+                    }],
+                    "presets": [
+                        { "id": "knaben", "name": "Knaben", "fields": { "kind": "unknown_kind" } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(invalid_enum.validate().is_err());
+    }
+
+    #[test]
+    fn cloud_contract_spec_accepts_schemes_and_offload_schemes_alias() {
+        let by_schemes: CloudContractSpec = serde_json::from_value(json!({
+            "version": 1,
+            "schemes": ["magnet", "torrent"]
+        }))
+        .unwrap();
+        assert_eq!(
+            by_schemes.schemes,
+            vec![CloudScheme::Magnet, CloudScheme::Torrent]
+        );
+
+        let by_alias: CloudContractSpec = serde_json::from_value(json!({
+            "version": 1,
+            "offload_schemes": ["magnet", "ed2k"]
+        }))
+        .unwrap();
+        assert_eq!(
+            by_alias.schemes,
+            vec![CloudScheme::Magnet, CloudScheme::Ed2k]
+        );
+        assert!(by_alias.validate().is_ok());
     }
 }

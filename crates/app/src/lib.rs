@@ -155,13 +155,14 @@ pub use schedule::{
 pub use service::{
     AddOptions, Answer, AppendSubtitles, AppendSubtitlesOutcome, AppendableSubtitleTrack,
     BrowserVideo, CloudPhase, CloudPluginOption, CloudProgress, Downloaded, DuplicateChoice,
-    DuplicateOffer, Event, Events, GitHub, Handle, McpCreateOutcome, MediaStreamKind,
-    MediaStreamOrigin, MediaWarning, MismatchItem, Offer, OutputEntries, OutputPreview,
-    PasteProbeHandle, PasteVideoPreview, PasteVideoProbe, PikPakLogin, PluginConfig, Recognized,
-    ReplaceInput, ReplaceOutcome, RequiredTracksCheck, Resolved, Service, Setting, Snapshot, Stage,
-    Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload,
-    WebProgress, can_append_subtitles, default_web_subtitles, normalize_mcp_url,
-    resolve_required_hls_tracks, resolve_required_web_tracks, subtitle_format_label,
+    DuplicateOffer, EpisodeResolveTarget, Event, Events, GitHub, Handle, McpCreateOutcome,
+    MediaStreamKind, MediaStreamOrigin, MediaWarning, MismatchItem, Offer, OutputEntries,
+    OutputPreview, PasteProbeHandle, PasteVideoPreview, PasteVideoProbe, PikPakLogin, PluginConfig,
+    Recognized, ReplaceInput, ReplaceOutcome, RequiredTracksCheck, Resolved, Service, Setting,
+    Snapshot, Stage, Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource,
+    UpdateDownload, WebProgress, can_append_subtitles, default_web_subtitles,
+    has_untried_video_episode_candidate, normalize_mcp_url, resolve_required_hls_tracks,
+    resolve_required_web_tracks, subtitle_format_label,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, StreamPlayerMode, Theme,

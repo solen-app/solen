@@ -11,8 +11,10 @@ use solen_plugin::{
     VideoResolveKind, VideoSortOption, VideoSubCategory, VideoWork, normalize_infohash,
 };
 
-/// 跨源并发请求单实例默认超时时长（毫秒）。
+/// 跨源并发请求影视单实例默认超时时长（毫秒）。
 pub const DEFAULT_INSTANCE_TIMEOUT_MS: u64 = 6_000;
+/// 跨源并发请求磁力单实例默认超时时长（毫秒，聚合索引源响应较慢放宽至 15 秒）。
+pub const DEFAULT_TORRENT_INSTANCE_TIMEOUT_MS: u64 = 15_000;
 /// 连续失败达到此次数后进入短期熔断冷却。
 pub const CIRCUIT_FAILURE_THRESHOLD: u32 = 4;
 /// 熔断冷却持续时长（毫秒，默认 60 秒）。
@@ -282,6 +284,20 @@ pub struct FollowedWork {
     pub created_at: i64,
 }
 
+impl FollowedWork {
+    /// 按规范化分集标识去重统计已知有效集数（兼容净化多源合并与尾集后缀差异）。
+    pub fn unique_episode_count(&self) -> usize {
+        let mut seen = BTreeSet::new();
+        for ep in &self.known_episodes {
+            let norm = normalize_episode_key(ep);
+            if !norm.is_empty() {
+                seen.insert(norm);
+            }
+        }
+        seen.len()
+    }
+}
+
 /// 追更单部作品增量检查结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowUpdateItem {
@@ -505,6 +521,48 @@ pub fn sanitize_video_resolve_headers(headers: &[(String, String)]) -> Vec<(Stri
         .collect()
 }
 
+/// 构造预置默认实例的确定性主键（长度恒不超过 `plugin_instance.id` 的 128 字节上限）。
+pub fn preset_instance_id(
+    plugin_id: &str,
+    contract: InstanceContractKind,
+    preset_id: &str,
+) -> String {
+    let raw = format!("preset:{plugin_id}:{}:{preset_id}", contract.as_str());
+    if raw.len() <= 128 {
+        raw
+    } else {
+        let digest = crate::sha256_hex(raw.as_bytes());
+        format!("preset:{}:{}", contract.as_str(), &digest[..48])
+    }
+}
+
+/// 结合插件 `InstancesSpec` 的字段默认值与 `InstancePresetSpec` 的预置值构建完整实例字段及 `is_adult` 标记。
+pub fn build_preset_instance_fields(
+    spec: &InstancesSpec,
+    preset: &solen_plugin::InstancePresetSpec,
+) -> (BTreeMap<String, serde_json::Value>, bool) {
+    let mut fields = BTreeMap::new();
+    for field in &spec.fields {
+        match field {
+            UiField::Text { key, value, .. } if !value.trim().is_empty() => {
+                fields.insert(key.clone(), serde_json::Value::String(value.clone()));
+            }
+            UiField::Bool { key, value, .. } => {
+                fields.insert(key.clone(), serde_json::Value::Bool(*value));
+            }
+            UiField::Enum { key, value, .. } if !value.trim().is_empty() => {
+                fields.insert(key.clone(), serde_json::Value::String(value.clone()));
+            }
+            _ => {}
+        }
+    }
+    for (k, v) in &preset.fields {
+        fields.insert(k.clone(), v.clone());
+    }
+    let is_adult = sync_instance_adult_state(None, false, &mut fields);
+    (fields, is_adult)
+}
+
 /// 统一从显式 `is_adult` 参数与 `fields` 中的 `adult` / `is_adult` / `nsfw` 字段推导并同步成人标记，消除双写漂移。
 pub fn sync_instance_adult_state(
     explicit_is_adult: Option<bool>,
@@ -526,10 +584,42 @@ pub fn sync_instance_adult_state(
         Some(flag) => flag || (field_truthy.unwrap_or(false) && fallback_is_adult == flag),
         None => field_truthy.unwrap_or(fallback_is_adult),
     };
-    if fields.contains_key("adult") {
-        fields.insert("adult".to_owned(), serde_json::Value::Bool(effective));
+    for key in ["adult", "is_adult", "nsfw"] {
+        if fields.contains_key(key) {
+            fields.insert(key.to_owned(), serde_json::Value::Bool(effective));
+        }
     }
     effective
+}
+
+/// 批量覆盖批量导入预览列表中全部条目的 `is_adult` 标记（同步维护条目内已有成人字段）。
+pub fn set_batch_preview_adult_all(preview: &mut BatchImportPreview, is_adult: bool) {
+    for item in &mut preview.items {
+        item.is_adult = is_adult;
+        for key in ["adult", "is_adult", "nsfw"] {
+            if item.fields.contains_key(key) {
+                item.fields
+                    .insert(key.to_owned(), serde_json::Value::Bool(is_adult));
+            }
+        }
+    }
+}
+
+/// 单独切换批量导入预览列表中指定位置条目的 `is_adult` 标记。
+pub fn set_batch_preview_item_adult(
+    preview: &mut BatchImportPreview,
+    slot_index: usize,
+    is_adult: bool,
+) {
+    if let Some(item) = preview.items.get_mut(slot_index) {
+        item.is_adult = is_adult;
+        for key in ["adult", "is_adult", "nsfw"] {
+            if item.fields.contains_key(key) {
+                item.fields
+                    .insert(key.to_owned(), serde_json::Value::Bool(is_adult));
+            }
+        }
+    }
 }
 
 /// 供界面与错误消息展示的安全 URL：剥离 userinfo（账号口令）、query 参数（如 `?apikey=...`）与 fragment。
@@ -580,7 +670,7 @@ pub fn validate_instance_fields_against_spec(
     }
     if let Some(s) = spec {
         for field in &s.fields {
-            let (key, required, label) = match field {
+            match field {
                 UiField::Text {
                     key,
                     required,
@@ -592,17 +682,46 @@ pub fn validate_instance_fields_against_spec(
                     required,
                     label,
                     ..
-                } => (key.as_str(), *required, label.as_str()),
-                _ => continue,
-            };
-            if required {
-                let present = fields
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| !v.trim().is_empty());
-                if !present {
-                    return Err(format!("缺少必填字段「{label}」({key})"));
+                } => {
+                    if *required {
+                        let present = fields
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|v| !v.trim().is_empty());
+                        if !present {
+                            return Err(format!("缺少必填字段「{label}」({key})"));
+                        }
+                    }
                 }
+                UiField::Enum {
+                    key,
+                    required,
+                    label,
+                    options,
+                    ..
+                } => match fields.get(key) {
+                    Some(serde_json::Value::Null) | None => {
+                        if *required {
+                            return Err(format!("缺少必填字段「{label}」({key})"));
+                        }
+                    }
+                    Some(serde_json::Value::String(val)) => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            if *required {
+                                return Err(format!("缺少必填字段「{label}」({key})"));
+                            }
+                        } else if !options.iter().any(|opt| opt.value == trimmed) {
+                            return Err(format!(
+                                "字段「{label}」({key}) 的取值 {trimmed:?} 不受支持"
+                            ));
+                        }
+                    }
+                    Some(_) => {
+                        return Err(format!("字段「{label}」({key}) 须为字符串枚举值"));
+                    }
+                },
+                _ => {}
             }
         }
     }
@@ -1806,19 +1925,579 @@ pub fn build_catalog_tree(
     }
 }
 
-/// 从 `VideoDetail` 集合中提取去重后的全部分集标识（用于追更增量比对）。
+/// 规范化分集标识用于跨源切流对齐与追更增量差集比对：
+/// - 自动剥离尾随的 `完结` / `(完)` / `[END]` / `大结局` 等装饰后缀，消除 `第36集` 与 `第36集完结` 假更新；
+/// - 统一去前导零（`第036集`、`EP36`、`36` -> `ep:36`），同时保留小数集（`12.5`）与上下篇（`上`/`下`/`a`/`b`）；
+/// - 严格隔离 `SP` / `番外` / `特别篇` / `OVA` / `花絮` / `彩蛋` / `预告`，绝不与正片集号误合并。
+pub fn normalize_episode_key(raw: &str) -> String {
+    let mut s = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            '０'..='９' => {
+                char::from_u32(u32::from(ch) - u32::from('０') + u32::from('0')).unwrap_or(ch)
+            }
+            'Ａ'..='Ｚ' => {
+                char::from_u32(u32::from(ch) - u32::from('Ａ') + u32::from('a')).unwrap_or(ch)
+            }
+            'ａ'..='ｚ' => {
+                char::from_u32(u32::from(ch) - u32::from('ａ') + u32::from('a')).unwrap_or(ch)
+            }
+            '（' | '【' | '［' | '〔' | '[' => '(',
+            '）' | '】' | '］' | '〕' | ']' => ')',
+            '。' | '．' => '.',
+            _ => ch,
+        };
+        for lc in mapped.to_lowercase() {
+            s.push(lc);
+        }
+    }
+    let mut cur = s.trim().to_owned();
+    if cur.is_empty() {
+        return String::new();
+    }
+
+    // 循环剥离尾随完结装饰词与尾随连接标点（方括号已在上方统一映射为圆括号）
+    const BRACKETED_FINALES: &[&str] = &[
+        "(完)",
+        "(完结)",
+        "(完結)",
+        "(完结篇)",
+        "(完結篇)",
+        "(大结局)",
+        "(大結局)",
+        "(结局)",
+        "(結局)",
+        "(全)",
+        "(全集)",
+        "(end)",
+        "(final)",
+        "(finale)",
+    ];
+    const PLAIN_FINALES: &[&str] = &[
+        "大结局",
+        "大結局",
+        "完结篇",
+        "完結篇",
+        "完结",
+        "完結",
+        "全集",
+        "finale",
+        "final",
+        "end",
+    ];
+    loop {
+        let trimmed = cur
+            .trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '-' | '_' | '·' | ':' | '：' | '/' | '|')
+            })
+            .to_owned();
+        if trimmed.is_empty() {
+            break;
+        }
+        cur = trimmed;
+        let mut stripped_any = false;
+        for pat in BRACKETED_FINALES {
+            if let Some(stem) = cur.strip_suffix(pat)
+                && !stem.trim().is_empty()
+            {
+                cur = stem.trim().to_owned();
+                stripped_any = true;
+                break;
+            }
+        }
+        if stripped_any {
+            continue;
+        }
+        for pat in PLAIN_FINALES {
+            if let Some(stem) = cur.strip_suffix(pat) {
+                let stem_t = stem.trim();
+                let ascii_boundary_ok = !pat.is_ascii()
+                    || stem_t
+                        .chars()
+                        .last()
+                        .is_none_or(|c| !c.is_ascii_alphabetic());
+                if !stem_t.is_empty() && ascii_boundary_ok {
+                    cur = stem_t.to_owned();
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if stripped_any {
+            continue;
+        }
+        // 紧跟在数字或「集/话/期/回」后的单字「完」
+        if let Some(stem) = cur.strip_suffix('完') {
+            let stem_t = stem.trim();
+            if stem_t.chars().last().is_some_and(|c| {
+                c.is_ascii_digit() || matches!(c, '集' | '话' | '話' | '期' | '回')
+            }) {
+                cur = stem_t.to_owned();
+                continue;
+            }
+        }
+        break;
+    }
+
+    if is_special_episode_label(&cur) {
+        return format!("special:{}", compact_alnum_strip_leading_zeros(&cur));
+    }
+
+    if let Some((season, ep_num, part)) = parse_season_episode_token(&cur) {
+        return if part.is_empty() {
+            format!("s{season}e{ep_num}")
+        } else {
+            format!("s{season}e{ep_num}:{part}")
+        };
+    }
+
+    if let Some((ep_num, part)) = parse_single_episode_token(&cur) {
+        return if part.is_empty() {
+            format!("ep:{ep_num}")
+        } else {
+            format!("ep:{ep_num}:{part}")
+        };
+    }
+
+    let fallback = compact_alnum_strip_leading_zeros(&cur);
+    if fallback.is_empty() {
+        cur
+    } else {
+        format!("raw:{fallback}")
+    }
+}
+
+fn is_special_episode_label(s: &str) -> bool {
+    const CJK_SPECIALS: &[&str] = &[
+        "番外",
+        "特别篇",
+        "特別篇",
+        "特别企划",
+        "特別企劃",
+        "剧场版",
+        "劇場版",
+        "总集篇",
+        "總集篇",
+        "花絮",
+        "彩蛋",
+        "预告",
+        "預告",
+        "先导",
+        "先導",
+        "幕后",
+        "幕後",
+    ];
+    if CJK_SPECIALS.iter().any(|kw| s.contains(kw)) {
+        return true;
+    }
+    // 检查独立英文特殊标识词（sp / ova / oad / pv / special / extra）
+    let mut token = String::new();
+    let mut tokens = Vec::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphabetic() {
+            token.push(ch);
+        } else if !token.is_empty() {
+            tokens.push(std::mem::take(&mut token));
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "sp" | "ova" | "oad" | "pv" | "special" | "extra" | "trailer" | "teaser"
+        )
+    })
+}
+
+fn compact_alnum_strip_leading_zeros(s: &str) -> String {
+    let mut out = String::new();
+    let mut digits = String::new();
+    let mut pending_sep = false;
+    let flush_digits = |digits: &mut String, out: &mut String, pending_sep: &mut bool| {
+        if !digits.is_empty() {
+            if *pending_sep && !out.is_empty() {
+                out.push('_');
+            }
+            *pending_sep = false;
+            let stripped = digits.trim_start_matches('0');
+            out.push_str(if stripped.is_empty() { "0" } else { stripped });
+            digits.clear();
+        }
+    };
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_digits(&mut digits, &mut out, &mut pending_sep);
+            if pending_sep && !out.is_empty() {
+                out.push('_');
+            }
+            pending_sep = false;
+            out.push(ch);
+        } else {
+            flush_digits(&mut digits, &mut out, &mut pending_sep);
+            if !out.is_empty() {
+                pending_sep = true;
+            }
+        }
+    }
+    flush_digits(&mut digits, &mut out, &mut pending_sep);
+    out
+}
+
+fn normalize_decimal_number_str(raw_num: &str) -> Option<String> {
+    if raw_num.is_empty() {
+        return None;
+    }
+    if let Some((int_part, frac_part)) = raw_num.split_once('.') {
+        if int_part.is_empty()
+            || frac_part.is_empty()
+            || !int_part.chars().all(|c| c.is_ascii_digit())
+            || !frac_part.chars().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let int_clean = int_part.trim_start_matches('0');
+        let int_norm = if int_clean.is_empty() { "0" } else { int_clean };
+        Some(format!("{int_norm}.{frac_part}"))
+    } else {
+        if !raw_num.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let clean = raw_num.trim_start_matches('0');
+        Some((if clean.is_empty() { "0" } else { clean }).to_owned())
+    }
+}
+
+fn parse_chinese_numeral(raw: &str) -> Option<u32> {
+    if raw.is_empty() {
+        return None;
+    }
+    enum Token {
+        Digit(u32),
+        Unit(u32),
+    }
+    let mut tokens = Vec::with_capacity(raw.chars().count());
+    let mut has_unit = false;
+    for ch in raw.chars() {
+        let tok = match ch {
+            '零' | '〇' => Token::Digit(0),
+            '一' | '壹' => Token::Digit(1),
+            '二' | '两' | '贰' => Token::Digit(2),
+            '三' | '叁' => Token::Digit(3),
+            '四' | '肆' => Token::Digit(4),
+            '五' | '伍' => Token::Digit(5),
+            '六' | '陆' => Token::Digit(6),
+            '七' | '柒' => Token::Digit(7),
+            '八' | '捌' => Token::Digit(8),
+            '九' | '玖' => Token::Digit(9),
+            '十' | '拾' => {
+                has_unit = true;
+                Token::Unit(10)
+            }
+            '百' | '佰' => {
+                has_unit = true;
+                Token::Unit(100)
+            }
+            '千' | '仟' => {
+                has_unit = true;
+                Token::Unit(1000)
+            }
+            _ => return None,
+        };
+        tokens.push(tok);
+    }
+    if !has_unit {
+        let mut acc = 0u32;
+        for tok in tokens {
+            if let Token::Digit(d) = tok {
+                acc = acc.checked_mul(10)?.checked_add(d)?;
+            }
+        }
+        return Some(acc);
+    }
+    let mut total = 0u32;
+    let mut pending_digit: Option<u32> = None;
+    let mut last_unit = u32::MAX;
+    let mut after_zero = false;
+    for tok in tokens {
+        match tok {
+            Token::Digit(0) => {
+                if pending_digit.is_some() {
+                    return None;
+                }
+                after_zero = true;
+            }
+            Token::Digit(d) => {
+                if pending_digit.is_some() {
+                    return None;
+                }
+                pending_digit = Some(d);
+            }
+            Token::Unit(unit) => {
+                if unit >= last_unit {
+                    return None;
+                }
+                let mult = match pending_digit.take() {
+                    Some(d) => d,
+                    None if unit == 10 => 1,
+                    None => return None,
+                };
+                total = total.checked_add(mult.checked_mul(unit)?)?;
+                last_unit = unit;
+                after_zero = false;
+            }
+        }
+    }
+    if let Some(d) = pending_digit {
+        if after_zero || last_unit == 10 {
+            total = total.checked_add(d)?;
+        } else if matches!(last_unit, 100 | 1000) {
+            total = total.checked_add(d.checked_mul(last_unit / 10)?)?;
+        } else {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn extract_episode_part_suffix(tail: &str) -> Option<&'static str> {
+    let clean = tail
+        .trim()
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '-' | '_'));
+    match clean {
+        "" => Some(""),
+        "a" | "part1" => Some("a"),
+        "b" | "part2" => Some("b"),
+        "c" | "part3" => Some("c"),
+        "上" | "上集" | "上篇" => Some("上"),
+        "中" | "中集" | "中篇" => Some("中"),
+        "下" | "下集" | "下篇" => Some("下"),
+        _ => None,
+    }
+}
+
+fn parse_season_episode_token(s: &str) -> Option<(String, String, &'static str)> {
+    let rest = s.strip_prefix('s')?.trim_start();
+    let season_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if season_len == 0 {
+        return None;
+    }
+    let season_norm = normalize_decimal_number_str(&rest[..season_len])?;
+    let after_season = rest[season_len..]
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '-' | '_'));
+    let after_e = after_season
+        .strip_prefix("ep")
+        .or_else(|| after_season.strip_prefix('e'))?
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+    let num_byte_len: usize = after_e
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .map(char::len_utf8)
+        .sum();
+    if num_byte_len == 0 {
+        return None;
+    }
+    let ep_norm = normalize_decimal_number_str(&after_e[..num_byte_len])?;
+    let part = extract_episode_part_suffix(&after_e[num_byte_len..])?;
+    Some((season_norm, ep_norm, part))
+}
+
+fn parse_single_episode_token(s: &str) -> Option<(String, &'static str)> {
+    let trimmed = s.trim();
+    // 1. 「第36集」/「第三十六集」/「第12.5话」
+    if let Some(after_di) = trimmed.strip_prefix('第') {
+        let after_di = after_di.trim_start();
+        let unit_chars = ['集', '话', '話', '期', '回', '幕', '章'];
+        if let Some(unit_pos) = after_di.find(|c: char| unit_chars.contains(&c)) {
+            let num_raw = after_di[..unit_pos].trim();
+            let unit_ch = after_di[unit_pos..].chars().next()?;
+            let tail = &after_di[unit_pos + unit_ch.len_utf8()..];
+            let ep_norm = normalize_decimal_number_str(num_raw)
+                .or_else(|| parse_chinese_numeral(num_raw).map(|n| n.to_string()))?;
+            let part = extract_episode_part_suffix(tail)?;
+            return Some((ep_norm, part));
+        }
+    }
+    // 2. 「episode 36」/「ep.36」/「ep36」/「e36」
+    if let Some(after_ep) = trimmed
+        .strip_prefix("episode")
+        .or_else(|| trimmed.strip_prefix("ep."))
+        .or_else(|| trimmed.strip_prefix("ep"))
+        .or_else(|| trimmed.strip_prefix('e'))
+    {
+        let after_ep = after_ep.trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+        let num_byte_len: usize = after_ep
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .map(char::len_utf8)
+            .sum();
+        if num_byte_len > 0 {
+            let ep_norm = normalize_decimal_number_str(&after_ep[..num_byte_len])?;
+            let tail = after_ep[num_byte_len..]
+                .trim_start()
+                .trim_start_matches(['集', '话', '話', '期', '回']);
+            let part = extract_episode_part_suffix(tail)?;
+            return Some((ep_norm, part));
+        }
+    }
+    // 3. 「36」/「036」/「36集」/「36上」
+    let num_byte_len: usize = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .map(char::len_utf8)
+        .sum();
+    if num_byte_len > 0 {
+        let ep_norm = normalize_decimal_number_str(&trimmed[..num_byte_len])?;
+        let tail = trimmed[num_byte_len..]
+            .trim_start()
+            .trim_start_matches(['集', '话', '話', '期', '回']);
+        let part = extract_episode_part_suffix(tail)?;
+        return Some((ep_norm, part));
+    }
+    None
+}
+
+/// 按规范化分集标识对分集名列表去重（保持原首次出现顺序）。
+pub fn dedup_episode_names(episodes: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(episodes.len());
+    for ep in episodes {
+        let clean = ep.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let norm = normalize_episode_key(clean);
+        if !norm.is_empty() && seen.insert(norm) {
+            out.push(clean.to_owned());
+        }
+    }
+    out
+}
+
+/// 跨合并作品的多个来源实例收集去重后的分集名（取各源首个非空主线路并按规范化集号去重，绝不将多源集数相加）。
+pub fn collect_unique_episodes_across_sources(groups: &[VideoSourceLineGroup]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for group in groups {
+        if let Some(primary_line) = group.lines.iter().find(|l| !l.episodes.is_empty()) {
+            for ep in &primary_line.episodes {
+                let clean = ep.name.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                let norm = normalize_episode_key(clean);
+                if !norm.is_empty() && seen.insert(norm) {
+                    out.push(clean.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 从 `VideoDetail` 集合中提取按规范化分集标识去重后的全部分集名称（用于追更增量比对）。
 pub fn collect_episode_names_from_detail(detail: &VideoDetail) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for line in &detail.lines {
         for ep in &line.episodes {
-            let key = ep.name.trim().to_owned();
-            if !key.is_empty() && seen.insert(key.clone()) {
-                out.push(key);
+            let clean = ep.name.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let norm = normalize_episode_key(clean);
+            if !norm.is_empty() && seen.insert(norm) {
+                out.push(clean.to_owned());
             }
         }
     }
     out
+}
+
+/// 为磁力「边下边播」自动挑选要下载的文件索引集合：
+/// - 优先挑出体积最大的主视频文件（排除极小 sample 干扰：同为视频时按字节数最大优先）；
+/// - 自动附带同一目录下与主视频同名前缀的外挂字幕文件（`.srt` / `.ass` / `.ssa` / `.vtt`）。
+pub fn pick_stream_wanted_files(files: &[crate::TorrentFile]) -> Vec<i32> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    fn split_dir_stem_ext(raw_path: &str) -> (String, String, String) {
+        let normalized = raw_path.replace('\\', "/");
+        let (dir, filename) = match normalized.rsplit_once('/') {
+            Some((d, f)) => (d.to_lowercase(), f),
+            None => (String::new(), normalized.as_str()),
+        };
+        match filename.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (dir, stem.to_lowercase(), ext.to_lowercase()),
+            _ => (dir, filename.to_lowercase(), String::new()),
+        }
+    }
+    fn is_primary_video_ext(ext: &str) -> bool {
+        matches!(
+            ext,
+            "mp4"
+                | "mkv"
+                | "webm"
+                | "m4v"
+                | "mov"
+                | "avi"
+                | "ts"
+                | "m2ts"
+                | "flv"
+                | "wmv"
+                | "mpg"
+                | "mpeg"
+                | "ogv"
+        )
+    }
+    fn is_sidecar_subtitle_ext(ext: &str) -> bool {
+        matches!(ext, "srt" | "ass" | "ssa" | "vtt")
+    }
+
+    let Some(main_file) = files
+        .iter()
+        .filter(|f| {
+            let (_, _, ext) = split_dir_stem_ext(&f.path);
+            f.size > 0 && is_primary_video_ext(&ext)
+        })
+        .max_by_key(|f| {
+            let (_, stem, _) = split_dir_stem_ext(&f.path);
+            let not_sample = !stem.contains("sample");
+            (f.size, not_sample)
+        })
+        .or_else(|| {
+            files
+                .iter()
+                .filter(|f| f.size > 0 && crate::is_streamable_media(&f.path))
+                .max_by_key(|f| f.size)
+        })
+    else {
+        return Vec::new();
+    };
+
+    let mut wanted = BTreeSet::from([main_file.index]);
+    let (main_dir, main_stem, _) = split_dir_stem_ext(&main_file.path);
+    if !main_stem.is_empty() {
+        for f in files {
+            if f.index == main_file.index {
+                continue;
+            }
+            let (dir, stem, ext) = split_dir_stem_ext(&f.path);
+            if dir == main_dir && is_sidecar_subtitle_ext(&ext) {
+                let matches_stem = stem == main_stem
+                    || stem
+                        .strip_prefix(&main_stem)
+                        .is_some_and(|rest| rest.starts_with(['.', '_', '-']));
+                if matches_stem {
+                    wanted.insert(f.index);
+                }
+            }
+        }
+    }
+    wanted.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -2224,5 +2903,240 @@ mod tests {
         );
         assert_eq!(merged[0].kind, "科幻片");
         assert_eq!(merged[0].sources.len(), 2);
+    }
+
+    #[test]
+    fn episode_key_normalization_strips_finale_suffixes_and_preserves_specials() {
+        let base = normalize_episode_key("第36集");
+        assert_eq!(base, "ep:36");
+        for variant in [
+            "第36集完结",
+            "第36集(完)",
+            "第36集（完结）",
+            "第36集(完结篇)",
+            "第36集（完結篇）",
+            "第36集[全]",
+            "第36集[全集]",
+            "第036集 [END]",
+            "第36集 大结局",
+            "第36话 Final",
+            "第三十六集",
+            "EP36",
+            "Ep.036",
+            "36",
+            "036",
+        ] {
+            assert_eq!(
+                normalize_episode_key(variant),
+                base,
+                "变体 {variant} 应与 第36集 规范化为同一标识"
+            );
+        }
+
+        // 按位中文数字与带数位单位的中文数字必须精确解析，绝不发生碰撞丢位
+        assert_eq!(normalize_episode_key("第一集"), "ep:1");
+        assert_eq!(normalize_episode_key("第一〇一集"), "ep:101");
+        assert_eq!(normalize_episode_key("第一百零一集"), "ep:101");
+        assert_ne!(
+            normalize_episode_key("第一〇一集"),
+            normalize_episode_key("第一集")
+        );
+        assert_eq!(normalize_episode_key("第一一〇集"), "ep:110");
+        assert_eq!(normalize_episode_key("第一二〇集"), "ep:120");
+        assert_ne!(
+            normalize_episode_key("第一一〇集"),
+            normalize_episode_key("第一二〇集")
+        );
+        assert_eq!(normalize_episode_key("第二十一集"), "ep:21");
+        assert_eq!(normalize_episode_key("第二〇二六期"), "ep:2026");
+
+        // 含分隔符的日期期号与跨段数字必须保留分段边界，绝不粘连碰撞
+        assert_ne!(
+            normalize_episode_key("2026-1-11期"),
+            normalize_episode_key("2026-11-1期")
+        );
+        assert_eq!(
+            normalize_episode_key("2026-01-11期"),
+            normalize_episode_key("2026-1-11期")
+        );
+        assert_ne!(normalize_episode_key("1-11"), normalize_episode_key("11-1"));
+        assert_ne!(
+            normalize_episode_key("先导片 2026-01-11"),
+            normalize_episode_key("先导片 2026-11-01")
+        );
+
+        // 上下篇、小数集号与特殊篇（SP / 番外 / 特别篇）绝不误合并
+        assert_ne!(
+            normalize_episode_key("第36集上"),
+            normalize_episode_key("第36集下")
+        );
+        assert_ne!(
+            normalize_episode_key("第12.5集"),
+            normalize_episode_key("第12集")
+        );
+        for special in ["SP01", "SP1", "番外1", "第1集特别篇", "OVA1", "花絮1"] {
+            assert_ne!(
+                normalize_episode_key(special),
+                normalize_episode_key("第1集"),
+                "特殊分集 {special} 绝不能与正片第1集混同"
+            );
+        }
+        assert_eq!(normalize_episode_key("SP01"), normalize_episode_key("SP1"));
+    }
+
+    #[test]
+    fn cross_source_episode_collection_and_followed_count_never_multiply() {
+        use solen_plugin::VideoEpisode;
+        let mk_group = |inst: &str, names: Vec<String>| VideoSourceLineGroup {
+            source: mk_src(inst, "w-qyn2", Some(50)),
+            lines: vec![VideoLine {
+                id: "l1".to_owned(),
+                name: "主线".to_owned(),
+                format: None,
+                quality: None,
+                episodes: names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| VideoEpisode {
+                        id: format!("e{}", i + 1),
+                        name,
+                    })
+                    .collect(),
+            }],
+            error: None,
+        };
+
+        let s1_eps: Vec<String> = (1..=36).map(|n| format!("第{n:02}集")).collect();
+        let mut s2_eps: Vec<String> = (1..=35).map(|n| format!("第{n}集")).collect();
+        s2_eps.push("第36集完结".to_owned());
+        let s3_eps: Vec<String> = (1..=36).map(|n| format!("EP{n:02}")).collect();
+
+        let groups = vec![
+            mk_group("s1", s1_eps.clone()),
+            mk_group("s2", s2_eps.clone()),
+            mk_group("s3", s3_eps.clone()),
+        ];
+        let unique = collect_unique_episodes_across_sources(&groups);
+        assert_eq!(unique.len(), 36);
+
+        // 即使历史脏数据把 3 个源的 108 条分集名拼进 FollowedWork，unique_episode_count 依然准确返回 36
+        let mut dirty_all = Vec::new();
+        dirty_all.extend(s1_eps);
+        dirty_all.extend(s2_eps);
+        dirty_all.extend(s3_eps);
+        assert_eq!(dirty_all.len(), 108);
+        let fw = FollowedWork {
+            merge_key: "tmdb:qyn2".to_owned(),
+            title: "庆余年 第二季".to_owned(),
+            year: Some(2024),
+            kind: "series".to_owned(),
+            poster: None,
+            identities: VideoIdentities::default(),
+            sources: Vec::new(),
+            known_episodes: dirty_all,
+            new_episodes_count: 0,
+            auto_enqueue: false,
+            last_checked_at: None,
+            created_at: 100,
+        };
+        assert_eq!(fw.unique_episode_count(), 36);
+    }
+
+    #[test]
+    fn batch_preview_adult_override_updates_all_and_individual_items() {
+        let mut preview = BatchImportPreview {
+            plugin_id: "vod".to_owned(),
+            contract: Some(InstanceContractKind::Video),
+            items: vec![
+                BatchImportPreviewItem {
+                    index: 0,
+                    raw_input: "https://a.example.org".to_owned(),
+                    normalized_url: Some("https://a.example.org".to_owned()),
+                    fields: BTreeMap::from([
+                        ("api".to_owned(), serde_json::json!("https://a.example.org")),
+                        ("adult".to_owned(), serde_json::json!(false)),
+                    ]),
+                    is_adult: false,
+                    status: BatchImportItemStatus::Ok {
+                        name: "A".to_owned(),
+                        latency_ms: 30,
+                    },
+                },
+                BatchImportPreviewItem {
+                    index: 1,
+                    raw_input: "https://b.example.org".to_owned(),
+                    normalized_url: Some("https://b.example.org".to_owned()),
+                    fields: BTreeMap::from([(
+                        "api".to_owned(),
+                        serde_json::json!("https://b.example.org"),
+                    )]),
+                    is_adult: false,
+                    status: BatchImportItemStatus::Ok {
+                        name: "B".to_owned(),
+                        latency_ms: 45,
+                    },
+                },
+            ],
+            ok_count: 2,
+            duplicate_count: 0,
+            failed_count: 0,
+        };
+
+        set_batch_preview_adult_all(&mut preview, true);
+        assert!(preview.items.iter().all(|i| i.is_adult));
+        assert_eq!(
+            preview.items[0].fields.get("adult"),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        set_batch_preview_item_adult(&mut preview, 0, false);
+        assert!(!preview.items[0].is_adult);
+        assert!(preview.items[1].is_adult);
+        assert_eq!(
+            preview.items[0].fields.get("adult"),
+            Some(&serde_json::Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn pick_stream_wanted_files_selects_main_video_and_matching_sidecar_subtitles() {
+        let mk_tf = |index: i32, path: &str, size: u64| crate::TorrentFile {
+            index,
+            path: path.to_owned(),
+            size,
+            done: 0,
+            wanted: true,
+            shares_previous_piece: false,
+        };
+        let files = vec![
+            mk_tf(0, "Dune.Part.Two.2024/RARBG.txt", 128),
+            mk_tf(1, "Dune.Part.Two.2024/Sample/sample.mp4", 35_000_000),
+            mk_tf(
+                2,
+                "Dune.Part.Two.2024/Dune.Part.Two.2024.2160p.mkv",
+                18_000_000_000,
+            ),
+            mk_tf(
+                3,
+                "Dune.Part.Two.2024/Dune.Part.Two.2024.2160p.chs.srt",
+                84_000,
+            ),
+            mk_tf(
+                4,
+                "Dune.Part.Two.2024/Dune.Part.Two.2024.2160p.eng.ass",
+                112_000,
+            ),
+            mk_tf(5, "Dune.Part.Two.2024/OtherEpisode.chs.srt", 70_000),
+            mk_tf(6, "Dune.Part.Two.2024/poster.jpg", 450_000),
+        ];
+        assert_eq!(pick_stream_wanted_files(&files), vec![2, 3, 4]);
+
+        // 仅含压缩包/镜像/文本、无任何可流式播放音视频文件时返回空列表，绝不兜底勾选大压缩包
+        let non_media = vec![
+            mk_tf(0, "Release/Archive.rar", 10_000_000_000),
+            mk_tf(1, "Release/Disc.iso", 4_700_000_000),
+            mk_tf(2, "Release/readme.txt", 512),
+        ];
+        assert!(pick_stream_wanted_files(&non_media).is_empty());
     }
 }
