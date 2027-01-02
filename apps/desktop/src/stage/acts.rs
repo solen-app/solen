@@ -52,6 +52,11 @@ pub enum Act {
     OpenCloudPlugins {
         primary: bool,
     },
+    /// 云离线插件尚未登录有效账号时：打开插件管理定位到该插件完成账号登录
+    CloudPluginSignIn {
+        plugin_id: String,
+        name: String,
+    },
     /// 照舞台上的选择开始（主操作）：`label` 写在按钮上，`detail` 为按钮上的小字；`ready` 为 false 时不可用
     Start {
         label: String,
@@ -262,14 +267,16 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
         _ => None,
     };
 
-    // 云离线任务（含历史内置 PikPak 迁出后未绑定插件的旧任务，或云离线账号/插件需重新绑定的失败任务）：
-    // 直接在底部舞台操作栏给出「绑定至 <插件名> 并继续」「登录 <插件名>」或「前往插件页安装云离线插件」真实闭环入口
+    // 云离线任务（含历史内置 PikPak 迁出后未绑定插件的未完成旧任务，或云离线账号/插件需重新绑定的失败任务）：
+    // 已下载完成的任务（Status::Done）及放弃未完成（Status::DiscardUnfinished）直接走下方通用成品/清理操作栏；
+    // 未完成且缺绑定时才在底部舞台操作栏给出「绑定至 <插件名> 并继续」「登录 <插件名>」或「前往插件页安装云离线插件」入口
     if let solen_app::Kind::Cloud(cloud) = &row.task.spec.kind {
-        let needs_cloud_bind = cloud.plugin.is_none()
-            || matches!(
-                &row.task.status,
-                Status::Failed(f) if matches!(f.kind, FailureKind::CloudLogin | FailureKind::Plugin)
-            );
+        let needs_cloud_bind = !matches!(row.task.status, Status::Done | Status::DiscardUnfinished)
+            && (cloud.plugin.is_none()
+                || matches!(
+                    &row.task.status,
+                    Status::Failed(f) if matches!(f.kind, FailureKind::CloudLogin | FailureKind::Plugin)
+                ));
         if needs_cloud_bind {
             let scheme = match row.task.spec.url.scheme() {
                 "ed2k" => solen_app::plugin::CloudScheme::Ed2k,
@@ -301,8 +308,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
             }
             if let Some(unlogged) = matching.first() {
                 if unlogged.requires_account {
-                    acts.push(Act::PluginLogin {
-                        plugin: unlogged.plugin_id.clone(),
+                    acts.push(Act::CloudPluginSignIn {
+                        plugin_id: unlogged.plugin_id.clone(),
+                        name: unlogged.name.clone(),
                     });
                 } else {
                     acts.push(Act::ViewPlugin {
@@ -989,6 +997,106 @@ mod tests {
                 Act::MediaProcess,
                 Act::Do(Action::Reveal, Rank::Secondary),
                 Act::Do(Action::Play, Rank::Primary),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_unbound_cloud_task_keeps_playback_and_reveal_when_done_and_binds_when_unfinished() {
+        let mut a = around();
+        let legacy_cloud_spec = solen_app::Kind::Cloud(solen_app::CloudSpec {
+            provider: solen_app::CloudProvider::PikPak,
+            plugin: None,
+            user: "legacy-user".into(),
+            job: Some("job-1".into()),
+            before: None,
+            folder: "/m".into(),
+            root: Some("/m/legacy_movie.mp4".into()),
+        });
+
+        // 1. 已下载完成的历史未绑定插件云离线任务：必须完整恢复播放、在文件夹中显示、媒体处理与删除文件
+        let mut done_cloud = row(Status::Done, false, None);
+        done_cloud.task.spec.url = hs_m3u8_core::Url::parse(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap();
+        done_cloud.task.spec.kind = legacy_cloud_spec.clone();
+        done_cloud.present = Some(Present {
+            playable: true,
+            playable_path: Some("/m/legacy_movie.mp4".into()),
+            openable: false,
+            open_risky: false,
+            shown: Some("/m/legacy_movie.mp4".into()),
+            has_sidecars: false,
+            issue: None,
+        });
+        assert_eq!(
+            planned(&done_cloud, &a),
+            [
+                Act::Do(Action::DeleteFiles, Rank::Minor),
+                Act::More(vec![MoreItem::Action(Action::Forget)]),
+                Act::MediaProcess,
+                Act::Do(Action::Reveal, Rank::Secondary),
+                Act::Do(Action::Play, Rank::Primary),
+            ]
+        );
+
+        // 2. 未完成的未绑定插件云离线任务：无可用云插件时引导安装，有已就绪云插件时引导绑定继续
+        let mut unfinished_cloud = row(
+            Status::Failed(Failure {
+                kind: FailureKind::CloudLogin,
+                message: "需绑定云离线插件".into(),
+                detail: None,
+            }),
+            false,
+            None,
+        );
+        unfinished_cloud.task.spec.url = done_cloud.task.spec.url.clone();
+        unfinished_cloud.task.spec.kind = legacy_cloud_spec;
+        assert_eq!(
+            planned(&unfinished_cloud, &a),
+            [
+                DISCARD,
+                Act::Do(Action::LocalTorrent, Rank::Secondary),
+                Act::OpenCloudPlugins { primary: true },
+            ]
+        );
+
+        // 3. 已安装但尚未登录的云离线插件：生成专用 CloudPluginSignIn（跳转插件详情页登录，绝不误走舞台等待态 PluginLogin）
+        a.cloud_plugins = vec![solen_app::CloudPluginOption {
+            plugin_id: "pikpak-cloud".into(),
+            name: "PikPak".into(),
+            schemes: vec![solen_app::plugin::CloudScheme::Magnet],
+            requires_account: true,
+            account_id: None,
+            ready: false,
+        }];
+        assert_eq!(
+            planned(&unfinished_cloud, &a),
+            [
+                DISCARD,
+                Act::Do(Action::LocalTorrent, Rank::Secondary),
+                Act::CloudPluginSignIn {
+                    plugin_id: "pikpak-cloud".into(),
+                    name: "PikPak".into(),
+                },
+            ]
+        );
+
+        // 4. 已登录就绪的云离线插件：一键绑定并继续
+        a.cloud_plugins[0].account_id = Some("acc-1".into());
+        a.cloud_plugins[0].ready = true;
+        assert_eq!(
+            planned(&unfinished_cloud, &a),
+            [
+                DISCARD,
+                Act::Do(Action::LocalTorrent, Rank::Secondary),
+                Act::BindCloudPlugin {
+                    plugin_id: "pikpak-cloud".into(),
+                    account_id: Some("acc-1".into()),
+                    name: "PikPak".into(),
+                    primary: true,
+                },
             ]
         );
     }

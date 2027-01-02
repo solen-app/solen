@@ -201,6 +201,13 @@ impl Shell {
                 },
             )
             .when(*primary, |button| button.size(Size::Large)),
+            Act::CloudPluginSignIn { plugin_id, name } => Button::new(
+                SharedString::from(format!("signin-cloud-{plugin_id}")),
+                tr_format!("登录 {name}", "登入 {name}", "Sign in to {name}"),
+                Kind::Primary,
+            )
+            .max_w(px(320.))
+            .size(Size::Large),
             Act::Start {
                 label,
                 detail,
@@ -441,6 +448,9 @@ impl Shell {
                 });
             }
             Act::OpenCloudPlugins { .. } => self.open_plugins(None, window, cx),
+            Act::CloudPluginSignIn { plugin_id, .. } => {
+                self.open_plugins_at(plugin_id, false, window, cx);
+            }
             Act::Start { .. } => self.request_start(id, window, cx),
             Act::SkipInstall => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示

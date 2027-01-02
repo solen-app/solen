@@ -449,7 +449,7 @@ fn trouble(
         }
     };
     let warning = if macos_cookies_denied {
-        let localized_fail = failure.text(crate::i18n::current());
+        let localized_fail = localized_failure_text(failure, crate::i18n::current());
         around
             .disk_access
             .recheck_denied
@@ -488,7 +488,7 @@ fn trouble(
             )
             .to_owned()
         } else {
-            let localized = failure.text(crate::i18n::current());
+            let localized = localized_failure_text(failure, crate::i18n::current());
             match failure.kind {
                 FailureKind::WebCookies(Some(reason)) => cookie_help(reason, &localized),
                 FailureKind::WebCookiesDenied => {
@@ -500,6 +500,23 @@ fn trouble(
         warning,
         plugin,
     }
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+}
+
+fn localized_failure_text(failure: &Failure, lang: solen_app::Language) -> String {
+    if failure.detail.is_none() && !failure.message.trim().is_empty() {
+        let mapped = crate::i18n::backend_text_for(&failure.message, lang);
+        if !mapped.trim().is_empty()
+            && (lang != solen_app::Language::English || !contains_cjk(&mapped))
+        {
+            return mapped;
+        }
+    }
+    failure.text(lang)
 }
 
 fn cookie_help(reason: solen_app::plugin::CookieReason, raw: &str) -> String {
@@ -928,6 +945,29 @@ mod tests {
         assert_eq!(
             seen_live.acts.last(),
             Some(&crate::stage::Act::ReconfigureClip { adjust_clip: false })
+        );
+    }
+
+    #[test]
+    fn plain_message_failures_use_backend_text_before_generic_fallback() {
+        let mapped_fail = Failure::new(
+            FailureKind::Plugin,
+            "插件无法运行：hello 自检超过 10 秒未响应",
+        );
+        assert_eq!(
+            localized_failure_text(&mapped_fail, solen_app::Language::Hant),
+            "外掛無法執行：hello 自我檢查超過 10 秒未回應"
+        );
+        assert_eq!(
+            localized_failure_text(&mapped_fail, solen_app::Language::English),
+            "Plugin cannot run: hello self-check timed out after 10 s"
+        );
+
+        // 未命中翻译的纯中文第三方插件错误在英文界面仍安全回退到类型标准英文文案
+        let unmapped_cjk = Failure::new(FailureKind::Plugin, "第三方脚本自定义中文报错");
+        assert_eq!(
+            localized_failure_text(&unmapped_cjk, solen_app::Language::English),
+            unmapped_cjk.text(solen_app::Language::English)
         );
     }
 }

@@ -264,6 +264,7 @@ pub struct PlacesState {
     pub(super) cmdk_vod: Option<cmdk::CmdKVodState>,
     pub(super) cmdk_recent_folders: Vec<PathBuf>,
     pub(super) stage_filter_input: Entity<InputState>,
+    pub(super) anchors: widgets::AnchorStore,
     pub(super) images: ContractImageCache,
     image_pump_scheduled: bool,
     pub(super) bulk_modal: Option<BulkModalState>,
@@ -667,6 +668,7 @@ impl PlacesState {
             cmdk_vod: None,
             cmdk_recent_folders: Vec::new(),
             stage_filter_input,
+            anchors: widgets::AnchorStore::new(),
             images: ContractImageCache::default(),
             image_pump_scheduled: false,
             bulk_modal: None,
@@ -4487,11 +4489,20 @@ impl PlacesState {
         }
         cx.notify();
 
-        let title = tr_format!(
-            "已将 {count} 项加入下载队列",
-            "已將 {count} 項加入下載佇列",
-            "Added {count} items to queue"
-        );
+        let title = if count == 1 {
+            tr!(
+                "已将 1 项加入下载队列",
+                "已將 1 項加入下載佇列",
+                "Added 1 item to queue"
+            )
+            .to_owned()
+        } else {
+            tr_format!(
+                "已将 {count} 项加入下载队列",
+                "已將 {count} 項加入下載佇列",
+                "Added {count} items to queue"
+            )
+        };
         let detail = if total_bytes > 0 {
             format!("{} · {dest_label}", format::bytes(total_bytes))
         } else {
@@ -4653,10 +4664,25 @@ impl PlacesState {
                         if outcome.enqueued_count > 0 {
                             let n = outcome.enqueued_count;
                             let title = if outcome.cancelled {
+                                if n == 1 {
+                                    tr!(
+                                        "已入队前 1 个文件（后续批次已停止）",
+                                        "已入隊前 1 個檔案（後續批次已停止）",
+                                        "Enqueued first 1 file (stopped remaining)"
+                                    )
+                                    .to_owned()
+                                } else {
+                                    tr_format!(
+                                        "已入队前 {n} 个文件（后续批次已停止）",
+                                        "已入隊前 {n} 個檔案（後續批次已停止）",
+                                        "Enqueued first {n} files (stopped remaining)"
+                                    )
+                                }
+                            } else if n == 1 {
                                 tr_format!(
-                                    "已入队前 {n} 个文件（后续批次已停止）",
-                                    "已入隊前 {n} 個檔案（後續批次已停止）",
-                                    "Enqueued first {n} files (stopped remaining)"
+                                    "已加入队列 · {source_title}（1 项）",
+                                    "已加入佇列 · {source_title}（1 項）",
+                                    "Added {source_title} · 1 file"
                                 )
                             } else {
                                 tr_format!(

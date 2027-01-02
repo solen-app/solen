@@ -324,11 +324,18 @@ impl Shell {
                                 .text_size(px(12.))
                                 .line_height(px(18.))
                                 .text_color(theme::ink_3())
-                                .child(tr!(
-                                    "在右侧粘贴链接开始下载，或按 ⌘K 跨源搜索影视、磁力与位置。",
-                                    "在右側貼上連結開始下載，或按 ⌘K 跨源搜尋影視、磁力與位置。",
-                                    "Paste a link on the right, or press ⌘K to search across sources."
-                                )),
+                                .child({
+                                    let cmdk_shortcut = if cfg!(target_os = "macos") {
+                                        "⌘K"
+                                    } else {
+                                        "Ctrl+K"
+                                    };
+                                    tr_format!(
+                                        "在右侧粘贴链接开始下载，或按 {cmdk_shortcut} 跨源搜索影视、磁力与位置。",
+                                        "在右側貼上連結開始下載，或按 {cmdk_shortcut} 跨源搜尋影視、磁力與位置。",
+                                        "Paste a link on the right, or press {cmdk_shortcut} to search across sources."
+                                    )
+                                }),
                         ),
                 )
             })
@@ -413,10 +420,10 @@ impl Shell {
             .relative()
             .flex_none()
             .h(px(32.))
-            .px(px(10.))
+            .px(px(8.))
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(4.))
             .rounded(px(CONTROL_RADIUS))
             .border_1()
             .border_color(if filter_open || filter_active {
@@ -467,16 +474,16 @@ impl Shell {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h(px(32.))
-                    .px(px(10.))
+                    .px(px(8.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .rounded(px(CONTROL_RADIUS))
                     .bg(theme::sunken())
                     .when(search_focused, |d| {
@@ -506,7 +513,7 @@ impl Shell {
                         .id("select-visible")
                         .flex_none()
                         .h(px(32.))
-                        .px(px(9.))
+                        .px(px(8.))
                         .rounded(px(CONTROL_RADIUS))
                         .border_1()
                         .border_color(if selecting {
@@ -570,7 +577,7 @@ impl Shell {
                     .id("toggle-row-density")
                     .flex_none()
                     .h(px(32.))
-                    .px(px(9.))
+                    .px(px(8.))
                     .rounded(px(CONTROL_RADIUS))
                     .border_1()
                     .border_color(if compact {
@@ -618,7 +625,7 @@ impl Shell {
                     .id("new-task-home")
                     .flex_none()
                     .h(px(32.))
-                    .px(px(11.))
+                    .px(px(9.))
                     .rounded(px(CONTROL_RADIUS))
                     .border_1()
                     .border_color(if at_home {

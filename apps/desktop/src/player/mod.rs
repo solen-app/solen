@@ -56,6 +56,8 @@ pub struct RemotePlayRequest {
     pub title: String,
     pub stream_url: String,
     pub headers: Vec<(String, String)>,
+    /// 对该远端流地址生效的 HTTP/SOCKS 代理地址（可带认证信息，仅经私有 IPC 下发，绝不写入 `argv`）。
+    pub proxy_url: Option<String>,
     pub mode: StreamPlayerMode,
     pub theme: Theme,
     pub language: Language,
@@ -163,6 +165,111 @@ fn sanitize_remote_headers(headers: &[(String, String)]) -> SanitizedRemoteHeade
     out
 }
 
+/// 按当前应用代理设置计算对远端在线播放地址 `stream_url` 生效的代理 URL：
+/// - 目标本身是回环地址（`127.0.0.1` / `localhost` / `::1` 等）时恒返回 `None`，绝不经代理；
+/// - `Proxy::Direct` 返回 `None`；
+/// - `Proxy::Url(u)` 校验有效主机与非 0 端口后返回；
+/// - `Proxy::System` 调用 `hs_m3u8_core::system_proxy()` 按目标协议与系统 `bypass` 规则匹配，并过滤无有效主机或端口为 `0` 的空壳 URL。
+pub fn resolve_remote_stream_proxy(
+    proxy: &hs_m3u8_core::Proxy,
+    stream_url: &str,
+) -> Option<String> {
+    resolve_remote_stream_proxy_with(proxy, stream_url, || {
+        hs_m3u8_core::system_proxy().ok().flatten()
+    })
+}
+
+fn resolve_remote_stream_proxy_with(
+    proxy: &hs_m3u8_core::Proxy,
+    stream_url: &str,
+    system_lookup: impl FnOnce() -> Option<hs_m3u8_core::SystemProxy>,
+) -> Option<String> {
+    let target = hs_m3u8_core::Url::parse(stream_url.trim()).ok()?;
+    if !matches!(target.scheme(), "http" | "https") || is_loopback_target(&target) {
+        return None;
+    }
+    match proxy {
+        hs_m3u8_core::Proxy::Direct => None,
+        hs_m3u8_core::Proxy::Url(custom) => sanitize_proxy_url(custom),
+        hs_m3u8_core::Proxy::System => {
+            let sys = system_lookup()?;
+            let matched = sys.proxy_for(&target)?;
+            sanitize_proxy_url(matched)
+        }
+    }
+}
+
+fn is_loopback_target(url: &hs_m3u8_core::Url) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return true;
+    };
+    let trimmed = raw_host.trim().trim_end_matches('.');
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.is_empty()
+        || bare.eq_ignore_ascii_case("localhost")
+        || bare.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_unspecified(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn sanitize_proxy_url(candidate: &hs_m3u8_core::Url) -> Option<String> {
+    if !matches!(
+        candidate.scheme(),
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+    ) {
+        return None;
+    }
+    let raw = candidate.as_str();
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let host = candidate.host_str()?.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim();
+    if bare.is_empty() || candidate.port() == Some(0) {
+        return None;
+    }
+    Some(raw.trim_end_matches('/').to_owned())
+}
+
+fn sanitize_proxy_for_target(stream_url: &str, proxy_url: Option<&str>) -> Option<String> {
+    let target = hs_m3u8_core::Url::parse(stream_url.trim()).ok()?;
+    if is_loopback_target(&target) {
+        return None;
+    }
+    let raw = proxy_url?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = hs_m3u8_core::Url::parse(raw).ok()?;
+    sanitize_proxy_url(&parsed)
+}
+
+/// 构造经私有 IPC 设置（或清空）`mpv` `http-proxy` 属性的指令（绝不经命令行 `argv` 传递代理地址）。
+pub fn mpv_proxy_property_command(proxy_url: Option<&str>) -> RawCommand {
+    encode_command(json!([
+        "set_property",
+        "http-proxy",
+        proxy_url.unwrap_or("")
+    ]))
+}
+
 fn mpv_header_property_commands(headers: Option<&SanitizedRemoteHeaders>) -> Vec<RawCommand> {
     match headers {
         Some(h) => vec![
@@ -192,7 +299,41 @@ fn mpv_header_property_commands(headers: Option<&SanitizedRemoteHeaders>) -> Vec
 
 /// 将内置播放器启动失败或播放期间异常退出格式化为面向用户的三语说明（保留退出码/信号与截断后的干净 stderr）。
 pub fn format_startup_failure(failure: &StartupFailure, language: Language) -> String {
-    let reason = if let Some(sig) = failure.signal {
+    let reason = if failure.stream_load_failed {
+        match failure.file_error.as_deref() {
+            Some("unrecognized file format") => match language {
+                Language::Hans => {
+                    "媒体流加载失败：返回内容不是有效的音视频流（请尝试切换其他线路或重试）"
+                        .to_owned()
+                }
+                Language::Hant => {
+                    "媒體串流載入失敗：回傳內容不是有效的音訊或視訊串流（請嘗試切換其他線路或重試）"
+                        .to_owned()
+                }
+                Language::English => {
+                    "Failed to load stream: response is not a valid media stream (try another source or retry)"
+                        .to_owned()
+                }
+            },
+            Some("unsupported file format") => match language {
+                Language::Hans => "媒体流加载失败：不支持的媒体格式".to_owned(),
+                Language::Hant => "媒體串流載入失敗：不支援的媒體格式".to_owned(),
+                Language::English => "Failed to load stream: unsupported media format".to_owned(),
+            },
+            _ => match language {
+                Language::Hans => {
+                    "媒体流加载失败，连接超时或线路已失效（请尝试切换其他线路或重试）".to_owned()
+                }
+                Language::Hant => {
+                    "媒體串流載入失敗，連線逾時或線路已失效（請嘗試切換其他線路或重試）".to_owned()
+                }
+                Language::English => {
+                    "Failed to load media stream: connection timed out or source unavailable (try another source or retry)"
+                        .to_owned()
+                }
+            },
+        }
+    } else if let Some(sig) = failure.signal {
         match language {
             Language::Hans => format!("内置播放器意外中止（信号 {sig}）"),
             Language::Hant => format!("內建播放器意外中止（訊號 {sig}）"),
@@ -322,11 +463,13 @@ impl Player {
             title,
             stream_url,
             headers,
+            proxy_url,
             mode,
             theme,
             language,
         } = req;
         let validated_url = validate_remote_stream_url(&stream_url)?;
+        let effective_proxy = sanitize_proxy_for_target(&validated_url, proxy_url.as_deref());
         let safe_header_pairs = solen_app::sanitize_video_resolve_headers(&headers);
         let sanitized_headers = sanitize_remote_headers(&safe_header_pairs);
         self.last_theme = theme;
@@ -369,6 +512,7 @@ impl Player {
                     encode_command(json!(["script-message", "solen-lang", language.tag()])),
                     encode_command(json!(["script-message", "solen-title", title])),
                     encode_command(json!(["script-message", "solen-resume-at", "0"])),
+                    mpv_proxy_property_command(effective_proxy.as_deref()),
                 ];
                 cmds.extend(mpv_header_property_commands(Some(&sanitized_headers)));
                 cmds.push(encode_command(json!([
@@ -413,6 +557,7 @@ impl Player {
                 title,
                 stream_url: validated_url,
                 remote_headers: Some(sanitized_headers),
+                proxy_url: effective_proxy,
                 is_dynamic_hls: false,
                 uses_stream_token: false,
                 theme,
@@ -491,6 +636,7 @@ impl Player {
                     encode_command(json!(["script-message", "solen-lang", language.tag()])),
                     encode_command(json!(["script-message", "solen-title", title])),
                     encode_command(json!(["script-message", "solen-resume-at", "0"])),
+                    mpv_proxy_property_command(None),
                 ];
                 cmds.extend(mpv_header_property_commands(None));
                 cmds.push(encode_command(json!(["loadfile", stream_url, "replace"])));
@@ -531,6 +677,7 @@ impl Player {
                 title,
                 stream_url,
                 remote_headers: None,
+                proxy_url: None,
                 is_dynamic_hls,
                 uses_stream_token,
                 theme,
@@ -594,6 +741,7 @@ impl Player {
             title,
             stream_url,
             remote_headers,
+            proxy_url,
             is_dynamic_hls,
             uses_stream_token,
             theme,
@@ -603,6 +751,17 @@ impl Player {
         let files = SessionFiles::create(&self.runtime_base, SOLEN_OSC_LUA)?;
 
         let mut cmd = Command::new(&builtin.executable);
+        // 剥离宿主进程继承的代理环境变量，统一由私有 IPC `http-proxy` 属性精确控制（防止本机 127.0.0.1 StreamServer 流被外部环境代理劫持）
+        for key in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ] {
+            cmd.env_remove(key);
+        }
         if let Some(icd) = &builtin.vulkan_icd {
             cmd.env("VK_ICD_FILENAMES", icd);
         }
@@ -671,8 +830,9 @@ impl Player {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RawCommand>();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<MpvEvent>();
 
-        // 握手后首批次通过私有 IPC 推送属性订阅、标题、脱敏请求头与流地址（零命令行泄露）
+        // 握手后首批次通过私有 IPC 推送错误日志订阅、属性订阅、标题、代理、脱敏请求头与流地址（零命令行泄露）
         let mut initial_commands = vec![
+            encode_command(json!(["request_log_messages", "error"])),
             encode_observe(1, "pause"),
             encode_observe(2, "time-pos"),
             encode_observe(3, "duration"),
@@ -681,6 +841,7 @@ impl Player {
             encode_observe(6, "speed"),
             encode_observe(7, "eof-reached"),
             encode_command(json!(["script-message", "solen-title", title])),
+            mpv_proxy_property_command(proxy_url.as_deref()),
         ];
         if let Some(headers) = &remote_headers {
             initial_commands.extend(mpv_header_property_commands(Some(headers)));
@@ -708,6 +869,8 @@ impl Player {
                         signal: None,
                         timed_out: false,
                         after_connect: false,
+                        stream_load_failed: false,
+                        file_error: None,
                         stderr_tail: String::new(),
                     }));
                     return;
@@ -809,6 +972,29 @@ impl Player {
                     active.snapshot.paused = true;
                     active.snapshot.buffering = false;
                 }
+            }
+            MpvEvent::StreamLoadFailed {
+                file_error,
+                stderr_tail,
+            } => {
+                let task_id = active.snapshot.task_id;
+                if let Some(session) = self.active.take() {
+                    self.retire_session(session);
+                }
+                self.record_failure(
+                    task_id,
+                    StartupFailure {
+                        exit_code: None,
+                        signal: None,
+                        timed_out: false,
+                        after_connect: true,
+                        stream_load_failed: true,
+                        file_error,
+                        stderr_tail,
+                    },
+                );
+                cx.notify();
+                return false;
             }
             MpvEvent::Closed => {
                 if let Some(session) = self.active.take() {
@@ -1014,6 +1200,7 @@ struct BuiltinSpawnParams {
     title: String,
     stream_url: String,
     remote_headers: Option<SanitizedRemoteHeaders>,
+    proxy_url: Option<String>,
     is_dynamic_hls: bool,
     uses_stream_token: bool,
     theme: Theme,
@@ -1050,5 +1237,119 @@ mod tests {
         assert_eq!(sanitized.referrer.as_deref(), Some("https://site.example/"));
         assert_eq!(sanitized.user_agent.as_deref(), Some("Solen/0.9"));
         assert_eq!(sanitized.extra_fields, vec!["X-Good: ok-value".to_owned()]);
+    }
+
+    #[test]
+    fn remote_stream_proxy_resolution_and_ipc_command_respect_loopback_and_credentials() {
+        use hs_m3u8_core::{Bypass, Proxy, ProxySource, SystemProxy, Url};
+
+        let custom = Proxy::Url(Url::parse("http://user:s3cr3t@127.0.0.1:7890").unwrap());
+        assert_eq!(
+            resolve_remote_stream_proxy_with(
+                &custom,
+                "https://vod.example.org/play/index.m3u8",
+                || None
+            )
+            .as_deref(),
+            Some("http://user:s3cr3t@127.0.0.1:7890")
+        );
+        // 本机回环目标绝不走代理
+        for local in [
+            "http://127.0.0.1:19876/stream/tok/a.mp4",
+            "http://localhost:8080/live.m3u8",
+            "http://[::1]:8080/live.m3u8",
+        ] {
+            assert_eq!(
+                resolve_remote_stream_proxy_with(&custom, local, || None),
+                None,
+                "loopback must never be proxied: {local}"
+            );
+        }
+
+        // Direct 模式恒为 None
+        assert_eq!(
+            resolve_remote_stream_proxy_with(
+                &Proxy::Direct,
+                "https://vod.example.org/play/index.m3u8",
+                || None
+            ),
+            None
+        );
+
+        // System 模式：遵守协议匹配、bypass 规则，并拒绝端口为 0 的空壳代理
+        let sys_ok = || {
+            Some(SystemProxy {
+                source: ProxySource::MacOs,
+                http: Some(Url::parse("http://127.0.0.1:7890").unwrap()),
+                https: Some(Url::parse("socks5h://127.0.0.1:7891").unwrap()),
+                bypass: vec![Bypass::Domain("intranet.example".to_owned())],
+            })
+        };
+        assert_eq!(
+            resolve_remote_stream_proxy_with(
+                &Proxy::System,
+                "https://vod.example.org/a.m3u8",
+                sys_ok
+            )
+            .as_deref(),
+            Some("socks5h://127.0.0.1:7891")
+        );
+        assert_eq!(
+            resolve_remote_stream_proxy_with(
+                &Proxy::System,
+                "https://sub.intranet.example/a.m3u8",
+                sys_ok
+            ),
+            None
+        );
+        let sys_zero_port = || {
+            Some(SystemProxy {
+                source: ProxySource::Environment,
+                http: Some(Url::parse("http://127.0.0.1:0").unwrap()),
+                https: Some(Url::parse("http://127.0.0.1:0").unwrap()),
+                bypass: Vec::new(),
+            })
+        };
+        assert_eq!(
+            resolve_remote_stream_proxy_with(
+                &Proxy::System,
+                "https://vod.example.org/a.m3u8",
+                sys_zero_port
+            ),
+            None
+        );
+
+        // IPC 代理属性编码校验
+        let cmd_set = mpv_proxy_property_command(Some("http://u:p@127.0.0.1:7890"));
+        let parsed_set: serde_json::Value = serde_json::from_str(cmd_set.trim()).unwrap();
+        assert_eq!(
+            parsed_set,
+            json!({ "command": ["set_property", "http-proxy", "http://u:p@127.0.0.1:7890"] })
+        );
+        let cmd_clear = mpv_proxy_property_command(None);
+        let parsed_clear: serde_json::Value = serde_json::from_str(cmd_clear.trim()).unwrap();
+        assert_eq!(
+            parsed_clear,
+            json!({ "command": ["set_property", "http-proxy", ""] })
+        );
+    }
+
+    #[test]
+    fn format_startup_failure_renders_stream_load_error_in_three_languages() {
+        let fail = StartupFailure {
+            exit_code: None,
+            signal: None,
+            timed_out: false,
+            after_connect: true,
+            stream_load_failed: true,
+            file_error: Some("loading failed".to_owned()),
+            stderr_tail: "HTTP error 404".to_owned(),
+        };
+        let hans = format_startup_failure(&fail, Language::Hans);
+        let hant = format_startup_failure(&fail, Language::Hant);
+        let en = format_startup_failure(&fail, Language::English);
+        assert!(hans.contains("媒体流加载失败") && hans.contains("HTTP error 404"));
+        assert!(hant.contains("媒體串流載入失敗") && hant.contains("HTTP error 404"));
+        assert!(en.contains("Failed to load media stream") && en.contains("HTTP error 404"));
     }
 }

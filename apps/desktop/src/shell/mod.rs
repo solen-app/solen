@@ -323,6 +323,9 @@ pub struct Shell {
     return_to_batch: Option<BatchId>,
     /// 舞台当前挂载的单飞插件 `login` 交互状态（稿 `L4`）
     stage_login: Option<plugin_login::StageLoginState>,
+    /// 缓存的可用云离线插件列表与上次选中任务状态戳（避免 `render` 热路径每帧查询 SQLite）
+    cloud_plugins: Vec<solen_app::CloudPluginOption>,
+    cloud_plugins_task_stamp: Option<(TaskId, u64)>,
     _flow_listener: gpui_kit::Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -344,9 +347,10 @@ impl Shell {
                 && report.seq > this.reported_player_failure
             {
                 this.reported_player_failure = report.seq;
-                let viewing_task = report
-                    .task_id
-                    .is_some_and(|tid| this.list.read(cx).selected() == Some(tid))
+                let viewing_task = this.section == WorkspaceSection::Download
+                    && report
+                        .task_id
+                        .is_some_and(|tid| this.list.read(cx).selected() == Some(tid))
                     && this.overlay.is_none();
                 if !viewing_task {
                     this.tasks.update(cx, |tasks, cx| {
@@ -389,9 +393,8 @@ impl Shell {
             },
         );
         let list = cx.new(|cx| TaskList::new(tasks.clone(), anchors.clone(), cx));
-        let search_input = cx.new(|cx| {
-            crate::i18n::input(window, cx, || tr!("搜索任务", "搜尋任務", "Search tasks"))
-        });
+        let search_input =
+            cx.new(|cx| crate::i18n::input(window, cx, || tr!("搜索…", "搜尋…", "Search…")));
         let searched = cx.subscribe_in(
             &search_input,
             window,
@@ -437,12 +440,19 @@ impl Shell {
                     headers,
                 } => {
                     this.pending_stream_watch_seq = this.pending_stream_watch_seq.wrapping_add(1);
-                    let mode = this.tasks.read(cx).settings().stream_player;
+                    let (mode, proxy_url) = {
+                        let settings = this.tasks.read(cx).settings();
+                        (
+                            settings.stream_player,
+                            crate::player::resolve_remote_stream_proxy(&settings.proxy, url),
+                        )
+                    };
                     let req = crate::player::RemotePlayRequest {
                         stream_key: stream_key.clone(),
                         title: title.clone(),
                         stream_url: url.clone(),
                         headers: headers.clone(),
+                        proxy_url,
                         mode,
                         theme: crate::theme::current(),
                         language: crate::i18n::current(),
@@ -716,6 +726,7 @@ impl Shell {
         let changed = cx.observe(&tasks, |this: &mut Self, _, cx| {
             this.drop_used_clipboard(cx);
             this.drop_stale_picks(cx);
+            this.refresh_cloud_plugins_if_task_state_changed(cx);
             cx.notify();
         });
         let reconfigured = cx.subscribe_in(
@@ -724,6 +735,7 @@ impl Shell {
             |this: &mut Self, _, event: &TasksEvent, window, cx| match event {
                 TasksEvent::Configured(settings) => {
                     this.configured = Ok((**settings).clone());
+                    this.refresh_cloud_plugins(cx);
                     this.paste.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 }
@@ -778,10 +790,13 @@ impl Shell {
                 | TasksEvent::VideoStateChanged => {
                     cx.notify();
                 }
-                TasksEvent::HandedOver(_)
-                | TasksEvent::PluginsChanged
+                TasksEvent::PluginsChanged
                 | TasksEvent::PluginBrowserCookiesApplied { .. }
-                | TasksEvent::PluginReposChanged
+                | TasksEvent::PluginReposChanged => {
+                    this.refresh_cloud_plugins(cx);
+                    cx.notify();
+                }
+                TasksEvent::HandedOver(_)
                 | TasksEvent::BrowserChanged
                 | TasksEvent::BrowserUi(_) => {}
             },
@@ -799,6 +814,7 @@ impl Shell {
         let flow_listener = cx.spawn_in(window, async move |this, cx| {
             while flow_gen.changed().await.is_ok() {
                 let alive = this.update_in(cx, |this, window, cx| {
+                    this.refresh_cloud_plugins(cx);
                     this.sync_stage_plugin_login(window, cx);
                     cx.notify();
                 });
@@ -808,6 +824,7 @@ impl Shell {
             }
         });
         let configured = read_settings(&tasks, cx);
+        let initial_cloud_plugins = tasks.read(cx).service().cloud_plugins();
         let mut shell = Shell {
             tasks,
             pages,
@@ -880,6 +897,8 @@ impl Shell {
             batch_stage: None,
             return_to_batch: None,
             stage_login: None,
+            cloud_plugins: initial_cloud_plugins,
+            cloud_plugins_task_stamp: None,
             _flow_listener: flow_listener,
             _subscriptions: {
                 let mut subs = vec![
@@ -1622,7 +1641,7 @@ impl Shell {
         let site_cookie_extension = tasks.has_site_cookie_extension()
             && !tasks.service().is_ephemeral_task(row.task.id)
             && matches!(row.task.spec.url.scheme(), "http" | "https");
-        let cloud_plugins = tasks.service().cloud_plugins();
+        let cloud_plugins = self.cloud_plugins.clone();
         let has_ready_cloud_plugin = cloud_plugins.iter().any(|p| p.ready);
         let around = stage::Around {
             now,
@@ -2068,6 +2087,7 @@ impl Shell {
             _ => None,
         };
         self.replace_error = None;
+        self.refresh_cloud_plugins_if_task_state_changed(cx);
         if had_aux {
             self.sync_clipboard_baseline_if_enabled(cx);
         }
@@ -2533,12 +2553,30 @@ impl Shell {
         });
     }
 
+    /// 刷新内存缓存的可用云离线插件列表（仅在初始化、插件/账号变更、打开或关闭插件页及任务离散状态变化时调用）。
+    fn refresh_cloud_plugins(&mut self, cx: &gpui_kit::App) {
+        self.cloud_plugins = self.tasks.read(cx).service().cloud_plugins();
+    }
+
+    fn refresh_cloud_plugins_if_task_state_changed(&mut self, cx: &gpui_kit::App) {
+        let stamp = {
+            let tasks = self.tasks.read(cx);
+            self.selected_row(tasks, cx)
+                .map(|row| (row.task.id, row.since))
+        };
+        if stamp != self.cloud_plugins_task_stamp {
+            self.cloud_plugins_task_stamp = stamp;
+            self.refresh_cloud_plugins(cx);
+        }
+    }
+
     /// 关上设置页或插件页，焦点回到打开之前的地方；没开着时什么也不做。
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.overlay.take() else {
             return;
         };
         self.cleanup_closing_overlay(&open, window, cx);
+        self.refresh_cloud_plugins(cx);
         let browse_now = self.question.is_none() && self.section == WorkspaceSection::Places;
         self.places.update(cx, |places, cx| {
             places.set_browse_visible(browse_now, None, window, cx);
@@ -2637,6 +2675,7 @@ impl Shell {
         if self.question.is_some() {
             return;
         }
+        self.refresh_cloud_plugins(cx);
         self.popover = None;
         self.speed_popover = None;
         self.more = None;

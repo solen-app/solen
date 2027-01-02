@@ -571,9 +571,17 @@ windows-registry 0.6.1  MIT OR Apache-2.0  https://github.com/microsoft/windows-
 windows-result 0.4.1  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows-strings 0.5.1  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows-sys 0.101.0  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows-sys 0.48.0  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows-sys 0.52.0  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows-sys 0.61.2  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows-targets 0.48.5  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows-targets 0.52.6  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows-threading 0.2.1  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 windows-version 0.1.7  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows_aarch64_msvc 0.48.5  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows_aarch64_msvc 0.52.6  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows_x86_64_msvc 0.48.5  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
+windows_x86_64_msvc 0.52.6  MIT OR Apache-2.0  https://github.com/microsoft/windows-rs
 winnow 1.0.4  MIT  https://github.com/winnow-rs/winnow
 winreg 0.56.0  MIT  https://github.com/gentoo90/winreg-rs
 writeable 0.6.4  Unicode-3.0  https://github.com/unicode-org/icu4x
@@ -591,11 +599,11 @@ xxhash-rust 0.8.21  BSL-1.0  https://github.com/DoumanAsh/xxhash-rust
 yazi 0.2.2  Apache-2.0 OR MIT  https://github.com/dfrg/yazi
 yeslogic-fontconfig-sys 6.0.1  MIT  https://github.com/yeslogic/fontconfig-rs
 yoke 0.8.4  Unicode-3.0  https://github.com/unicode-org/icu4x
-zbus 5.19.2  MIT  https://github.com/z-galaxy/zbus/
-zbus 6.11.0  MIT  https://github.com/z-galaxy/zbus/
+zbus 5.19.3  MIT  https://github.com/z-galaxy/zbus/
+zbus 6.12.0  MIT  https://github.com/z-galaxy/zbus/
 zbus-lockstep 0.5.2  MIT  https://github.com/luukvanderduim/zbus-lockstep
 zbus_names 4.3.5  MIT  https://github.com/z-galaxy/zbus/
-zbus_utils 6.2.1  MIT  https://github.com/z-galaxy/zbus/
+zbus_utils 6.3.0  MIT  https://github.com/z-galaxy/zbus/
 zbus_xml 5.2.1  MIT  https://github.com/z-galaxy/zbus/
 zcheapstr 1.4.0  MIT  https://github.com/z-galaxy/zcheapstr/
 zed-font-kit 0.14.1-zed  MIT OR Apache-2.0  https://github.com/servo/font-kit
@@ -608,7 +616,7 @@ zerofrom 0.1.8  Unicode-3.0  https://github.com/unicode-org/icu4x
 zeroize 1.9.1  Apache-2.0 OR MIT  https://github.com/RustCrypto/utils
 zerotrie 0.2.5  Unicode-3.0  https://github.com/unicode-org/icu4x
 zerovec 0.11.9  Unicode-3.0  https://github.com/unicode-org/icu4x
-zgvariant 2.0.0  MIT  https://github.com/z-galaxy/zgvariant/
+zgvariant 2.1.0  MIT  https://github.com/z-galaxy/zgvariant/
 zip 9.9.0  MIT  https://github.com/zip-rs/zip2
 zlib-rs 0.6.8  Zlib  https://github.com/trifectatechfoundation/zlib-rs
 zmij 1.0.23  MIT  https://github.com/dtolnay/zmij
@@ -22080,9 +22088,17 @@ windows-registry 0.6.1：license-apache-2.0
 windows-result 0.4.1：license-apache-2.0
 windows-strings 0.5.1：license-apache-2.0
 windows-sys 0.101.0：license-apache-2.0
+windows-sys 0.48.0：license-apache-2.0
+windows-sys 0.52.0：license-apache-2.0
 windows-sys 0.61.2：license-apache-2.0
+windows-targets 0.48.5：license-apache-2.0
+windows-targets 0.52.6：license-apache-2.0
 windows-threading 0.2.1：license-apache-2.0
 windows-version 0.1.7：license-apache-2.0
+windows_aarch64_msvc 0.48.5：license-apache-2.0
+windows_aarch64_msvc 0.52.6：license-apache-2.0
+windows_x86_64_msvc 0.48.5：license-apache-2.0
+windows_x86_64_msvc 0.52.6：license-apache-2.0
 --------------------------------------------------------------------------------
 
                                  Apache License
@@ -22299,9 +22315,17 @@ windows-registry 0.6.1：license-mit
 windows-result 0.4.1：license-mit
 windows-strings 0.5.1：license-mit
 windows-sys 0.101.0：license-mit
+windows-sys 0.48.0：license-mit
+windows-sys 0.52.0：license-mit
 windows-sys 0.61.2：license-mit
+windows-targets 0.48.5：license-mit
+windows-targets 0.52.6：license-mit
 windows-threading 0.2.1：license-mit
 windows-version 0.1.7：license-mit
+windows_aarch64_msvc 0.48.5：license-mit
+windows_aarch64_msvc 0.52.6：license-mit
+windows_x86_64_msvc 0.48.5：license-mit
+windows_x86_64_msvc 0.52.6：license-mit
 --------------------------------------------------------------------------------
 
     MIT License
@@ -22838,10 +22862,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
-zbus 5.19.2：LICENSE
-zbus 6.11.0：LICENSE
+zbus 5.19.3：LICENSE
+zbus 6.12.0：LICENSE
 zbus_names 4.3.5：LICENSE
-zbus_utils 6.2.1：LICENSE
+zbus_utils 6.3.0：LICENSE
 zbus_xml 5.2.1：LICENSE
 zvariant 5.15.2：LICENSE
 --------------------------------------------------------------------------------
@@ -23226,7 +23250,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-zgvariant 2.0.0：LICENSE
+zgvariant 2.1.0：LICENSE
 --------------------------------------------------------------------------------
 
 Copyright (c) 2026 Zeeshan Ali Khan & zgvariant contributors

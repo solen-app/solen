@@ -169,7 +169,11 @@ pub struct StartupFailure {
     pub timed_out: bool,
     /// `true` 表示 IPC 已建连后（如加载媒体或初始化视频输出时）子进程异常崩溃/非零退出
     pub after_connect: bool,
-    /// 清洗并截断后的尾部 `stderr` 诊断摘要（无输出时为空字符串）
+    /// `true` 表示 `mpv` 在 `--idle=yes --keep-open=yes` 下上报 `end-file` (`reason: "error"`) 媒体流加载失败
+    pub stream_load_failed: bool,
+    /// `mpv` `end-file` 事件携带的 `file_error` 摘要（如 `"loading failed"`、`"unrecognized file format"`）
+    pub file_error: Option<String>,
+    /// 清洗并截断后的尾部 `stderr` 或 IPC 错误日志摘要（无输出时为空字符串）
     pub stderr_tail: String,
 }
 
@@ -220,12 +224,24 @@ impl StderrTail {
         {
             let _ = rx.recv_timeout(wait);
         }
+        self.peek_clean()
+    }
+
+    /// 非阻塞读取当前已捕获的尾部 `stderr` 诊断文本（不消费 `eof_rx`，供进程仍存活在 `--idle` 态时即时采样）。
+    pub fn peek_clean(&self) -> String {
         let bytes: Vec<u8> = self
             .buf
             .lock()
             .map(|guard| guard.iter().copied().collect())
             .unwrap_or_default();
         clean_stderr_tail(&bytes)
+    }
+
+    /// 清空已捕获的 `stderr` 环形缓冲（供窗口复用切换新流时丢弃上一条流的旧输出）。
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.buf.lock() {
+            guard.clear();
+        }
     }
 }
 
@@ -242,11 +258,12 @@ fn push_ring_bytes(ring: &mut VecDeque<u8>, slice: &[u8], limit: usize) {
     ring.extend(slice);
 }
 
-/// 剥离 ANSI 转义序列与控制字符，仅保留干净的尾部诊断行供界面展示。
+/// 剥离 ANSI 转义序列、控制字符与任何内嵌 URL，仅保留干净脱敏的尾部诊断行供界面展示。
 pub fn clean_stderr_tail(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let stripped = strip_ansi_and_controls(&text);
-    let mut lines: Vec<&str> = stripped
+    let redacted = redact_urls_in_text(&stripped);
+    let mut lines: Vec<&str> = redacted
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -298,6 +315,11 @@ pub enum MpvEvent {
     Buffering(bool),
     Speed(f64),
     Eof(bool),
+    /// `mpv` 在加载或读取媒体流时发生致命错误（`{"event":"end-file","reason":"error"}`）
+    StreamLoadFailed {
+        file_error: Option<String>,
+        stderr_tail: String,
+    },
     /// IPC 建立后正常关闭，或上层主动取消本次会话
     Closed,
     /// 子进程启动失败（IPC 建立前早退/超时）或建连后异常崩溃/非零退出
@@ -385,6 +407,8 @@ pub async fn run_ipc_session(session: IpcSession) {
                     signal: None,
                     timed_out: true,
                     after_connect: false,
+                    stream_load_failed: false,
+                    file_error: None,
                     stderr_tail: stderr.snapshot_clean(Duration::from_millis(20)),
                 }
             };
@@ -395,7 +419,7 @@ pub async fn run_ipc_session(session: IpcSession) {
     connected.store(true, Ordering::Release);
     let mut commands = initial_commands;
     commands.extend(queued);
-    let host_requested_stop = pump_stream(stream, commands, &mut cmd_rx, &event_tx).await;
+    let host_requested_stop = pump_stream(stream, commands, &stderr, &mut cmd_rx, &event_tx).await;
     if !host_requested_stop
         && !host_stopping.load(Ordering::Acquire)
         && let Some(status) = wait_post_ipc_exit(&child, &cached_exit, &host_stopping).await
@@ -481,6 +505,8 @@ pub fn startup_failure_from_status(
         signal,
         timed_out: false,
         after_connect,
+        stream_load_failed: false,
+        file_error: None,
         stderr_tail,
     }
 }
@@ -575,6 +601,7 @@ async fn connect_with_retry(
 async fn pump_stream<S>(
     stream: S,
     initial_commands: Vec<RawCommand>,
+    stderr: &Arc<StderrTail>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RawCommand>,
     event_tx: &mpsc::UnboundedSender<MpvEvent>,
 ) -> bool
@@ -597,6 +624,7 @@ where
 
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
+    let mut recent_log_errors: VecDeque<String> = VecDeque::with_capacity(MAX_DIAG_LINES);
     loop {
         line.clear();
         tokio::select! {
@@ -604,11 +632,36 @@ where
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        if let Some(ev) = parse_ipc_line(&line)
-                            && event_tx.send(ev).is_err()
+                        if let Some(log_err) = extract_ipc_log_error(&line)
+                            && recent_log_errors.back() != Some(&log_err)
                         {
-                            host_requested_stop = true;
-                            break;
+                            if recent_log_errors.len() >= MAX_DIAG_LINES {
+                                recent_log_errors.pop_front();
+                            }
+                            recent_log_errors.push_back(log_err);
+                        }
+                        if let Some(mut ev) = parse_ipc_line(&line) {
+                            if let MpvEvent::StreamLoadFailed { stderr_tail, .. } = &mut ev {
+                                let mut combined = String::new();
+                                for msg in recent_log_errors.drain(..) {
+                                    if !combined.is_empty() {
+                                        combined.push('\n');
+                                    }
+                                    combined.push_str(&msg);
+                                }
+                                let raw_stderr = stderr.peek_clean();
+                                if !raw_stderr.is_empty() {
+                                    if !combined.is_empty() {
+                                        combined.push('\n');
+                                    }
+                                    combined.push_str(&raw_stderr);
+                                }
+                                *stderr_tail = clean_stderr_tail(combined.as_bytes());
+                            }
+                            if event_tx.send(ev).is_err() {
+                                host_requested_stop = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -616,6 +669,10 @@ where
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
                     Some(cmd) => {
+                        if cmd.contains(r#""loadfile""#) {
+                            recent_log_errors.clear();
+                            stderr.clear();
+                        }
                         if cmd.contains(r#"["quit"]"#) {
                             host_requested_stop = true;
                         }
@@ -636,10 +693,122 @@ where
     host_requested_stop
 }
 
+/// 从 `mpv` IPC `log-message` 事件提取脱敏后的单行错误诊断（抹除任何 URL，防止本机流令牌或签名参数出现在提示中）。
+pub fn extract_ipc_log_error(line: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(line.trim()).ok()?;
+    if val.get("event")?.as_str()? != "log-message" {
+        return None;
+    }
+    let level = val.get("level")?.as_str()?;
+    if !matches!(level, "error" | "fatal") {
+        return None;
+    }
+    let raw_text = val.get("text")?.as_str()?.trim();
+    if raw_text.is_empty() {
+        return None;
+    }
+    let redacted = redact_urls_in_text(raw_text);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty()
+        || trimmed == "Failed to open [url]."
+        || trimmed == "Failed to open [url]"
+        || trimmed == "avformat_open_input() failed"
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn redact_urls_in_text(input: &str) -> String {
+    const SCHEMES: [&str; 6] = [
+        "https://",
+        "http://",
+        "socks5h://",
+        "socks5://",
+        "socks4a://",
+        "socks4://",
+    ];
+    let mut rest = input;
+    let mut out = String::with_capacity(input.len());
+    while !rest.is_empty() {
+        let next_match = find_next_url_scheme(rest, &SCHEMES);
+        let Some((idx, scheme_len)) = next_match else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        let after_scheme = &rest[idx + scheme_len..];
+        let hard_end = after_scheme
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>'))
+            .unwrap_or(after_scheme.len());
+        let mut token = &rest[idx..idx + scheme_len + hard_end];
+        while token.len() > scheme_len {
+            if token.ends_with(['.', ',', ';', ':']) {
+                token = &token[..token.len() - 1];
+                continue;
+            }
+            if token.ends_with(')') {
+                let body = &token[scheme_len..];
+                let opens = body.bytes().filter(|&b| b == b'(').count();
+                let closes = body.bytes().filter(|&b| b == b')').count();
+                if closes > opens {
+                    token = &token[..token.len() - 1];
+                    continue;
+                }
+            }
+            if token.ends_with(']') {
+                let body = &token[scheme_len..];
+                let opens = body.bytes().filter(|&b| b == b'[').count();
+                let closes = body.bytes().filter(|&b| b == b']').count();
+                if closes > opens {
+                    token = &token[..token.len() - 1];
+                    continue;
+                }
+            }
+            break;
+        }
+        out.push_str("[url]");
+        rest = &rest[idx + token.len()..];
+    }
+    out
+}
+
+fn find_next_url_scheme(text: &str, schemes: &[&str]) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.char_indices() {
+        let tail = &bytes[idx..];
+        for scheme in schemes {
+            let slen = scheme.len();
+            if tail
+                .get(..slen)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme.as_bytes()))
+            {
+                return Some((idx, slen));
+            }
+        }
+    }
+    None
+}
+
 /// 解析 `mpv` IPC 返回的单行 JSON 事件。
 pub fn parse_ipc_line(line: &str) -> Option<MpvEvent> {
     let val: Value = serde_json::from_str(line.trim()).ok()?;
     let event = val.get("event")?.as_str()?;
+    if event == "end-file" {
+        if val.get("reason").and_then(Value::as_str) != Some("error") {
+            return None;
+        }
+        let file_error = val
+            .get("file_error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some(MpvEvent::StreamLoadFailed {
+            file_error,
+            stderr_tail: String::new(),
+        });
+    }
     if event != "property-change" {
         return None;
     }
@@ -693,6 +862,59 @@ mod tests {
             Some(MpvEvent::Ontop(true))
         ));
         assert!(parse_ipc_line(r#"{"event":"start-file"}"#).is_none());
+        assert!(
+            parse_ipc_line(r#"{"event":"end-file","reason":"redirect","playlist_entry_id":1}"#)
+                .is_none()
+        );
+        assert!(parse_ipc_line(r#"{"event":"end-file","reason":"stop"}"#).is_none());
+        assert!(parse_ipc_line(r#"{"event":"end-file","reason":"eof"}"#).is_none());
+        assert_eq!(
+            parse_ipc_line(
+                r#"{"event":"end-file","reason":"error","playlist_entry_id":1,"file_error":"loading failed"}"#
+            ),
+            Some(MpvEvent::StreamLoadFailed {
+                file_error: Some("loading failed".to_owned()),
+                stderr_tail: String::new(),
+            })
+        );
+        assert_eq!(
+            parse_ipc_line(r#"{"event":"end-file","reason":"error"}"#),
+            Some(MpvEvent::StreamLoadFailed {
+                file_error: None,
+                stderr_tail: String::new(),
+            })
+        );
+        assert_eq!(
+            extract_ipc_log_error(
+                r#"{"event":"log-message","prefix":"curl","level":"error","text":"HTTP error 404\n"}"#
+            ),
+            Some("HTTP error 404".to_owned())
+        );
+        assert_eq!(
+            extract_ipc_log_error(
+                r#"{"event":"log-message","prefix":"stream","level":"error","text":"Failed to open http://127.0.0.1:9/stream/secret_token/a.mp4.\n"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_ipc_log_error(
+                r#"{"event":"log-message","prefix":"ffmpeg","level":"error","text":"hls: Error loading segment 'https://vod.example/seg.ts?sig=topsecret'\n"}"#
+            ),
+            Some("hls: Error loading segment '[url]'".to_owned())
+        );
+        // 路径含平衡圆括号或大写协议头时同样彻底抹除后续查询参数，保留外层未配对括号
+        assert_eq!(
+            extract_ipc_log_error(
+                r#"{"event":"log-message","prefix":"ffmpeg","level":"error","text":"hls: failed (HTTPS://vod.example/Movie_(2026)/index.m3u8?sig=topsecret).\n"}"#
+            ),
+            Some("hls: failed ([url]).".to_owned())
+        );
+        assert_eq!(
+            clean_stderr_tail(
+                b"error opening HTTP://127.0.0.1:9/stream/secret_tok/Movie_(2026).mp4?k=v\n"
+            ),
+            "error opening [url]"
+        );
     }
 
     #[test]
@@ -923,6 +1145,74 @@ mod tests {
 
             assert!(connected.load(Ordering::Acquire));
             assert_eq!(event_rx.try_recv().unwrap(), MpvEvent::Closed);
+        });
+
+        // 4. mpv 在 --idle=yes --keep-open=yes 下遇到死链发出 end-file(reason=error)：立即推送带脱敏日志摘要的 StreamLoadFailed
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("endfile_err.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let server_task = tokio::spawn(async move {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                conn.write_all(
+                    br#"{"event":"log-message","prefix":"curl","level":"error","text":"HTTP error 502\n"}
+{"event":"log-message","prefix":"stream","level":"error","text":"Failed to open https://vod.example/live.m3u8?token=secret123.\n"}
+{"event":"end-file","reason":"error","playlist_entry_id":1,"file_error":"loading failed"}
+"#,
+                )
+                .await
+                .unwrap();
+                conn.flush().await.unwrap();
+            });
+
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 2"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stderr = Arc::new(StderrTail::spawn(child.stderr.take()));
+            let child_arc = Arc::new(Mutex::new(child));
+            let cached_exit = Arc::new(Mutex::new(None));
+            let connected = Arc::new(AtomicBool::new(false));
+            let host_stopping = Arc::new(AtomicBool::new(false));
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+            let ipc_fut = tokio::spawn(run_ipc_session(IpcSession {
+                endpoint: sock.to_string_lossy().into_owned(),
+                initial_commands: Vec::new(),
+                child: child_arc.clone(),
+                cached_exit,
+                stderr,
+                connected: connected.clone(),
+                host_stopping: host_stopping.clone(),
+                cmd_rx,
+                event_tx,
+            }));
+
+            let first = event_rx.recv().await.unwrap();
+            match first {
+                MpvEvent::StreamLoadFailed {
+                    file_error,
+                    stderr_tail,
+                } => {
+                    assert_eq!(file_error.as_deref(), Some("loading failed"));
+                    assert_eq!(stderr_tail, "HTTP error 502");
+                    assert!(!stderr_tail.contains("secret123"));
+                }
+                other => panic!("expected StreamLoadFailed, got {other:?}"),
+            }
+
+            host_stopping.store(true, Ordering::Release);
+            drop(cmd_tx);
+            if let Ok(mut c) = child_arc.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            server_task.await.unwrap();
+            ipc_fut.await.unwrap();
         });
     }
 }

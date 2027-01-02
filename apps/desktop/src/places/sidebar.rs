@@ -89,26 +89,34 @@ impl PlacesState {
             "Ctrl+K"
         };
 
+        let bar_px = if single { 14. } else { 22. };
+        let scope_max_w = if single { 136. } else { 180. };
+        let search_min_w = if single { 150. } else { 180. };
+
         let top_bar = div()
             .flex_none()
-            .px(px(22.))
+            .px(px(bar_px))
             .pt(px(10.))
             .pb(px(10.))
             .border_b_1()
             .border_color(theme::rule())
             .bg(theme::alpha(theme::bg(), 0.42))
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(12.))
+            .gap_x(px(10.))
+            .gap_y(px(8.))
             .child(mode_switcher)
-            .child(div().flex_none().w(px(1.)).h(px(18.)).bg(theme::rule()))
+            .when(!single, |bar| {
+                bar.child(div().flex_none().w(px(1.)).h(px(18.)).bg(theme::rule()))
+            })
             // 位置范围快切 / 速切弹窗触发
             .child(
                 div()
                     .id("browse-adaptive-scope-btn")
                     .flex_none()
                     .h(px(34.))
-                    .px(px(12.))
+                    .px(px(11.))
                     .rounded(px(10.))
                     .border_1()
                     .border_color(theme::outline())
@@ -119,7 +127,7 @@ impl PlacesState {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(7.))
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::ink())
@@ -139,7 +147,7 @@ impl PlacesState {
                         },
                         7.,
                     ))
-                    .child(div().max_w(px(180.)).truncate().child(scope_label))
+                    .child(div().max_w(px(scope_max_w)).truncate().child(scope_label))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -152,7 +160,7 @@ impl PlacesState {
                 div()
                     .id("browse-adaptive-search-trigger")
                     .flex_1()
-                    .min_w(px(180.))
+                    .min_w(px(search_min_w))
                     .max_w(px(460.))
                     .h(px(34.))
                     .px(px(11.))
@@ -191,10 +199,10 @@ impl PlacesState {
                     )
                     .child(widgets::kbd(cmdk_shortcut)),
             )
-            .child(div().flex_1())
             .child(
                 div()
                     .flex_none()
+                    .ml_auto()
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2126,6 +2134,10 @@ impl PlacesState {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                .child(widgets::anchor_probe(
+                    &self.anchors,
+                    "plugin-exclusive-root",
+                ))
                 .child(header_bar)
                 .when_some(self.inline_login_error.clone(), |col, err| {
                     col.child(widgets::error_text(err))
@@ -2171,6 +2183,10 @@ impl PlacesState {
                 .min_w_0()
                 .min_h_0()
                 .flex()
+                .child(widgets::anchor_probe(
+                    &self.anchors,
+                    "plugin-exclusive-root",
+                ))
                 .child(middle_col)
                 .child(
                     div()
@@ -2239,6 +2255,10 @@ impl PlacesState {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(widgets::anchor_probe(
+                &self.anchors,
+                "plugin-exclusive-root",
+            ))
             .child(header_bar)
             .when_some(self.inline_login_error.clone(), |col, err| {
                 col.child(widgets::error_text(err))
@@ -2551,6 +2571,7 @@ impl PlacesState {
                                 head.child(
                                     div()
                                         .id("rail-account-trigger")
+                                        .relative()
                                         .occlude()
                                         .px(px(8.))
                                         .py(px(3.))
@@ -2578,7 +2599,11 @@ impl PlacesState {
                                             this.account_menu_open = opening;
                                             cx.notify();
                                         }))
-                                        .child(format!("{acc_label} ▾")),
+                                        .child(format!("{acc_label} ▾"))
+                                        .child(widgets::anchor_probe(
+                                            &self.anchors,
+                                            "plugin-account-trigger",
+                                        )),
                                 )
                             })
                             .when(has_settings && accounts.is_empty(), |head| {
@@ -2662,6 +2687,8 @@ impl PlacesState {
         };
 
         let right_controls = div()
+            .flex_none()
+            .ml_auto()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -2677,6 +2704,7 @@ impl PlacesState {
                 row.child(
                     div()
                         .id("plugin-page-account-trigger")
+                        .relative()
                         .occlude()
                         .h(px(32.))
                         .px(px(11.))
@@ -2730,7 +2758,11 @@ impl PlacesState {
                                 .text_size(px(11.))
                                 .text_color(theme::ink_3())
                                 .child(if account_open { "▴" } else { "▾" }),
-                        ),
+                        )
+                        .child(widgets::anchor_probe(
+                            &self.anchors,
+                            "plugin-account-trigger",
+                        )),
                 )
             })
             .when(
@@ -2747,6 +2779,7 @@ impl PlacesState {
                     row.child(
                         div()
                             .id("plugin-page-auth-trigger")
+                            .relative()
                             .occlude()
                             .h(px(30.))
                             .px(px(11.))
@@ -2789,7 +2822,11 @@ impl PlacesState {
                                     .text_size(px(11.))
                                     .text_color(theme::ink_3())
                                     .child(if account_open { "▴" } else { "▾" }),
-                            ),
+                            )
+                            .child(widgets::anchor_probe(
+                                &self.anchors,
+                                "plugin-account-trigger",
+                            )),
                     )
                 },
             )
@@ -2894,9 +2931,10 @@ impl PlacesState {
             .border_b_1()
             .border_color(theme::rule())
             .flex()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(14.))
+            .gap_x(px(12.))
+            .gap_y(px(8.))
             .child(
                 div()
                     .flex_none()
@@ -2915,7 +2953,6 @@ impl PlacesState {
                     ),
             )
             .children(inline_search)
-            .when(!ctx.has_search, |row| row.child(div().flex_1()))
             .child(right_controls)
     }
 
@@ -3260,17 +3297,44 @@ impl PlacesState {
             );
         }
 
-        // 滚动组件会把原元素包在相对定位的容器内，绝对坐标必须设置在滚动区外。
-        div()
+        // 按触发按钮实测局部坐标动态锚定（无论宽窗单行还是 560px–760px 窄窗折行到第 2 行，均紧贴触发按钮下沿且在最顶层绘制）。
+        let measured = self
+            .anchors
+            .get_local("plugin-account-trigger", "plugin-exclusive-root")
+            .map(|(trigger_rect, (root_w, root_h))| {
+                let align = if align_left_px.is_some() {
+                    widgets::DropdownAlign::Start
+                } else {
+                    widgets::DropdownAlign::End
+                };
+                crate::widgets::dropdown::compute_dropdown_placement(
+                    trigger_rect,
+                    root_w,
+                    root_h,
+                    250.0,
+                    280.0,
+                    align,
+                    0.0,
+                )
+            });
+        let scroll_max_h = measured
+            .map(|p| (p.max_height - 12.0).clamp(120.0, 320.0))
+            .unwrap_or(320.0);
+
+        let panel = div()
             .id("plugin-page-account-panel")
             .occlude()
-            .absolute()
-            .top(px(if align_left_px.is_some() { 46. } else { 52. }))
-            .map(|el| match align_left_px {
-                Some(left) => el.left(px(left)),
-                None => el.right(px(pad_x)),
+            .map(|el| match measured {
+                Some(placement) => widgets::apply_dropdown_placement(el, placement),
+                None => el
+                    .absolute()
+                    .top(px(if align_left_px.is_some() { 46. } else { 52. }))
+                    .map(|el| match align_left_px {
+                        Some(left) => el.left(px(left)),
+                        None => el.right(px(pad_x)),
+                    })
+                    .w(px(250.)),
             })
-            .w(px(250.))
             .rounded(px(CONTAINER_RADIUS))
             .border_1()
             .border_color(theme::outline())
@@ -3282,7 +3346,7 @@ impl PlacesState {
                 div()
                     .w_full()
                     .h_auto()
-                    .max_h(px(320.))
+                    .max_h(px(scroll_max_h))
                     .p(px(6.))
                     .flex()
                     .flex_col()
@@ -3290,8 +3354,8 @@ impl PlacesState {
                     .children(rows)
                     .overflow_y_scrollbar()
                     .id("plugin-page-account-menu"),
-            )
-            .into_any_element()
+            );
+        panel.into_any_element()
     }
 
     fn render_plugin_shortcuts_bar(
