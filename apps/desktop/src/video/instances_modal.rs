@@ -1736,7 +1736,118 @@ impl VideoState {
                                 .into_any_element(),
                         );
                     }
-                    _ => {}
+                    UiField::Enum {
+                        key,
+                        label,
+                        label_i18n,
+                        options,
+                        value,
+                        ..
+                    } => {
+                        let current_val = self
+                            .modal
+                            .single_enum_values
+                            .get(key)
+                            .map(String::as_str)
+                            .unwrap_or(value.as_str());
+                        let text_label = i18n::plugin(label, label_i18n).to_owned();
+                        let submitting = self.modal.single_submitting;
+                        let pills: Vec<AnyElement> = options
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, opt)| {
+                                let selected = current_val == opt.value;
+                                let opt_label =
+                                    i18n::plugin(&opt.label, &opt.label_i18n).to_owned();
+                                let key_click = key.clone();
+                                let val_click = opt.value.clone();
+                                let key_kbd = key.clone();
+                                let val_kbd = opt.value.clone();
+                                div()
+                                    .id(SharedString::from(format!("vid-single-enum-{key}-{idx}")))
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme::alpha(theme::accent(), 0.55)
+                                    } else {
+                                        theme::outline()
+                                    })
+                                    .bg(if selected {
+                                        theme::alpha(theme::accent(), 0.16)
+                                    } else {
+                                        theme::sunken()
+                                    })
+                                    .when(!submitting, |el| {
+                                        el.hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                            .cursor_pointer()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::ink_2()
+                                    })
+                                    .key_context(widgets::CONTROL_CONTEXT)
+                                    .tab_index(0)
+                                    .focus_visible(widgets::focus_ring_style)
+                                    .on_key_down(cx.listener(move |this, event, _, cx| {
+                                        if !this.modal.single_submitting
+                                            && widgets::is_keyboard_activate(event)
+                                        {
+                                            cx.stop_propagation();
+                                            this.modal
+                                                .single_enum_values
+                                                .insert(key_kbd.clone(), val_kbd.clone());
+                                            this.modal.single_error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.modal.single_submitting {
+                                            this.modal
+                                                .single_enum_values
+                                                .insert(key_click.clone(), val_click.clone());
+                                            this.modal.single_error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(opt_label)
+                                    .into_any_element()
+                            })
+                            .collect();
+                        field_rows.push(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::ink_2())
+                                        .child(text_label),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .children(pills),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    UiField::Otp { .. } => {}
                 }
             }
         }

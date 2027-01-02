@@ -21,8 +21,8 @@ pub use crate::claims::{
     PasteClaimScan, PluginClaims, RuleTrace,
 };
 pub use crate::compat::{
-    HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, MIN_PROTOCOL_V3_SOLEN_VERSION,
-    SolenVersion,
+    HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, MIN_INSTANCE_PRESETS_SOLEN_VERSION,
+    MIN_PROTOCOL_V3_SOLEN_VERSION, SolenVersion,
 };
 pub use crate::contracts::{
     AttrKey, AttrValue, CONTRACT_VERSION_1, ClaimsContractSpec, CloudChecksum, CloudChecksumAlgo,

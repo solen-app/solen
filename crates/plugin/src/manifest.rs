@@ -8,8 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
 use crate::compat::{
-    HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, MIN_PROTOCOL_V3_SOLEN_VERSION,
-    SolenVersion,
+    HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, MIN_INSTANCE_PRESETS_SOLEN_VERSION,
+    MIN_PROTOCOL_V3_SOLEN_VERSION, SolenVersion,
 };
 use crate::contracts::{CONTRACT_VERSION_1, ProvidesSpec};
 
@@ -912,6 +912,13 @@ impl Manifest {
 
     /// 此清单实际用到的能力要求的最低 Solen 版本；纯 0.6.x 兼容的协议 1 清单返回 `None`。
     pub fn required_min_solen_version(&self) -> Option<SolenVersion> {
+        if self
+            .provides
+            .as_ref()
+            .is_some_and(ProvidesSpec::uses_instance_presets)
+        {
+            return Some(MIN_INSTANCE_PRESETS_SOLEN_VERSION);
+        }
         if self.protocol >= PROTOCOL_V3
             || self.provides.is_some()
             || !self.network.is_empty()
@@ -2291,6 +2298,29 @@ mod tests {
                 required: 2,
                 supported: vec![1],
             }))
+        );
+
+        let presets_below_090 = r#"{
+            "protocol": 3, "id": "torznab", "min_solen_version": "0.8.2",
+            "name": "Torznab", "version": "0.2.0", "entry": "main.py",
+            "ops": ["torrent.search", "torrent.validate_instance"],
+            "provides": {
+                "torrent": {
+                    "version": 1,
+                    "instances": {
+                        "fields": [{ "key": "api", "type": "text", "label": "API", "value": "" }],
+                        "presets": [{ "id": "knaben", "name": "Knaben", "fields": { "api": "https://api.knaben.org/v1" } }]
+                    }
+                }
+            }
+        }"#;
+        assert!(Manifest::parse_json(presets_below_090).is_err());
+
+        let presets_090 = presets_below_090.replace("\"0.8.2\"", "\"0.9.0\"");
+        let parsed_presets = Manifest::parse_json(&presets_090).unwrap();
+        assert_eq!(
+            parsed_presets.required_min_solen_version(),
+            Some(SolenVersion::new(0, 9, 0))
         );
     }
 }

@@ -6430,7 +6430,7 @@ impl Shared {
     }
 
     /// 见 [`Handle::stop_seeding`]；在做种时返回它停下的信号。
-    fn stop_seeding(&self, id: TaskId) -> Result<Option<watch::Receiver<bool>>, Error> {
+    pub(super) fn stop_seeding(&self, id: TaskId) -> Result<Option<watch::Receiver<bool>>, Error> {
         let mut store = lock(&self.store);
         let tx = store.transaction()?;
         let applied = self.apply_unsaved(&tx)?;

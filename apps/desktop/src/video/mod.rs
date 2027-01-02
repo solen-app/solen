@@ -151,8 +151,14 @@ pub struct InstancesModalState {
     pub single_custom_name_input: Entity<InputState>,
     /// 按所选插件 `instances.fields` 动态构建的开关字段值（key -> bool）。
     pub single_toggle_values: BTreeMap<String, bool>,
+    /// 按所选插件 `instances.fields` 动态构建的枚举字段当前值（key -> value）。
+    pub single_enum_values: BTreeMap<String, String>,
+    /// 按所选插件 `instances.fields` 动态构建的枚举字段默认值（key -> default_value）。
+    pub single_enum_defaults: BTreeMap<String, String>,
     /// 当前单条表单已同步对应的 `(contract, plugin_id)`。
     pub single_fields_owner: Option<(InstanceContractKind, String)>,
+    /// 单条手动添加探活在途取消令牌。
+    pub single_cancel: Option<CancellationToken>,
     pub single_submitting: bool,
     pub single_error: Option<String>,
     pub probing_all: bool,
@@ -671,7 +677,10 @@ impl VideoState {
                 single_text_inputs: BTreeMap::new(),
                 single_custom_name_input,
                 single_toggle_values: BTreeMap::new(),
+                single_enum_values: BTreeMap::new(),
+                single_enum_defaults: BTreeMap::new(),
                 single_fields_owner: None,
+                single_cancel: None,
                 single_submitting: false,
                 single_error: None,
                 probing_all: false,
@@ -1181,6 +1190,8 @@ impl VideoState {
         self.modal.single_fields_owner = Some(owner);
         self.modal.single_text_inputs.clear();
         self.modal.single_toggle_values.clear();
+        self.modal.single_enum_values.clear();
+        self.modal.single_enum_defaults.clear();
 
         let fields = self
             .selected_modal_spec(cx)
@@ -1220,20 +1231,34 @@ impl VideoState {
                 UiField::Text {
                     key,
                     label,
+                    label_i18n,
                     placeholder,
+                    placeholder_i18n,
+                    value,
                     ..
                 } => {
-                    let ph = placeholder.unwrap_or(label);
+                    let ph = match placeholder {
+                        Some(p) => i18n::plugin(&p, &placeholder_i18n).to_owned(),
+                        None => i18n::plugin(&label, &label_i18n).to_owned(),
+                    };
                     let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+                    if !value.is_empty() {
+                        input.update(cx, |st, cx| st.set_value(value, window, cx));
+                    }
                     self.modal.single_text_inputs.insert(key, input);
                 }
                 UiField::Password {
                     key,
                     label,
+                    label_i18n,
                     placeholder,
+                    placeholder_i18n,
                     ..
                 } => {
-                    let ph = placeholder.unwrap_or(label);
+                    let ph = match placeholder {
+                        Some(p) => i18n::plugin(&p, &placeholder_i18n).to_owned(),
+                        None => i18n::plugin(&label, &label_i18n).to_owned(),
+                    };
                     let input =
                         cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(true));
                     self.modal.single_text_inputs.insert(key, input);
@@ -1241,9 +1266,33 @@ impl VideoState {
                 UiField::Bool { key, value, .. } => {
                     self.modal.single_toggle_values.insert(key, value);
                 }
-                _ => {}
+                UiField::Enum {
+                    key,
+                    options,
+                    value,
+                    ..
+                } => {
+                    let default_val = if options.iter().any(|o| o.value == value) {
+                        value
+                    } else {
+                        options.first().map(|o| o.value.clone()).unwrap_or(value)
+                    };
+                    self.modal
+                        .single_enum_defaults
+                        .insert(key.clone(), default_val.clone());
+                    self.modal.single_enum_values.insert(key, default_val);
+                }
+                UiField::Otp { .. } => {}
             }
         }
+    }
+
+    fn cancel_single_add_inflight(&mut self) {
+        self.single_req_seq = self.single_req_seq.wrapping_add(1);
+        if let Some(tok) = self.modal.single_cancel.take() {
+            tok.cancel();
+        }
+        self.modal.single_submitting = false;
     }
 
     pub fn open_instances_modal(
@@ -1255,7 +1304,7 @@ impl VideoState {
         let _ = self.reload_local_state(cx);
         self.close_popups(cx);
         self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
-        self.single_req_seq = self.single_req_seq.wrapping_add(1);
+        self.cancel_single_add_inflight();
         self.modal.open = true;
         self.modal.tab = tab;
         let has_existing = match tab {
@@ -1287,7 +1336,7 @@ impl VideoState {
             return;
         }
         self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
-        self.single_req_seq = self.single_req_seq.wrapping_add(1);
+        self.cancel_single_add_inflight();
         self.modal.tab = tab;
         let plugins = self.contract_plugins(tab, cx);
         let has_existing = match tab {
@@ -1315,6 +1364,9 @@ impl VideoState {
     pub(super) fn set_modal_view(&mut self, view: InstancesModalView, cx: &mut Context<Self>) {
         if self.modal.view == view {
             return;
+        }
+        if self.modal.view == InstancesModalView::AddSingle {
+            self.cancel_single_add_inflight();
         }
         self.modal.view = view;
         self.modal.batch_error = None;
@@ -1349,7 +1401,7 @@ impl VideoState {
             return;
         }
         self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
-        self.single_req_seq = self.single_req_seq.wrapping_add(1);
+        self.cancel_single_add_inflight();
         self.modal.selected_plugin_id = Some(plugin_id);
         self.modal.single_fields_owner = None;
         self.modal.batch_mark_adult = false;
@@ -1364,10 +1416,9 @@ impl VideoState {
     pub fn close_instances_modal(&mut self, cx: &mut Context<Self>) {
         if self.modal.open {
             self.batch_req_seq = self.batch_req_seq.wrapping_add(1);
-            self.single_req_seq = self.single_req_seq.wrapping_add(1);
+            self.cancel_single_add_inflight();
             self.modal.open = false;
             self.modal.batch_probing = false;
-            self.modal.single_submitting = false;
             self.modal.confirm_delete_id = None;
             cx.notify();
         }
@@ -2075,7 +2126,8 @@ impl VideoState {
 
         let seq = self.search_req_seq;
         let has_video = self.has_visible_video_sources(cx);
-        let has_torrent = self.has_configured_torrent_sources(cx);
+        let scope_all = self.search_scope_all || !has_video;
+        let has_torrent = scope_all && self.has_configured_torrent_sources(cx);
         if !has_video && !has_torrent {
             cx.notify();
             return;
@@ -2084,7 +2136,7 @@ impl VideoState {
         self.search_loading = true;
         self.search_started_at = Some(Instant::now());
 
-        let only_inst = if self.search_scope_all {
+        let only_inst = if scope_all {
             None
         } else {
             self.source_filter.clone()
@@ -3112,6 +3164,12 @@ impl VideoState {
         };
 
         let mut fields = BTreeMap::new();
+        for (key, val) in &self.modal.single_enum_values {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                fields.insert(key.clone(), serde_json::Value::String(trimmed.to_owned()));
+            }
+        }
         for (key, input) in &self.modal.single_text_inputs {
             let val = input.read(cx).value().trim().to_owned();
             if !val.is_empty() {
@@ -3151,8 +3209,10 @@ impl VideoState {
             }
         });
 
-        self.single_req_seq = self.single_req_seq.wrapping_add(1);
+        self.cancel_single_add_inflight();
         let seq = self.single_req_seq;
+        let cancel = CancellationToken::new();
+        self.modal.single_cancel = Some(cancel.clone());
         self.modal.single_submitting = true;
         self.modal.single_error = None;
         let tab = self.modal.tab;
@@ -3167,6 +3227,7 @@ impl VideoState {
                 is_adult,
             },
             explicit_name,
+            cancel,
         );
         cx.notify();
 
@@ -3176,6 +3237,7 @@ impl VideoState {
                 if this.single_req_seq != seq {
                     return;
                 }
+                this.modal.single_cancel = None;
                 this.modal.single_submitting = false;
                 match res {
                     Ok(Ok(inst)) => {
@@ -3188,6 +3250,7 @@ impl VideoState {
                         for val in this.modal.single_toggle_values.values_mut() {
                             *val = false;
                         }
+                        this.modal.single_enum_values = this.modal.single_enum_defaults.clone();
                         this.modal.view = InstancesModalView::List;
                         this.modal.status_filter = InstancesStatusFilter::All;
                         this.modal.single_error = None;

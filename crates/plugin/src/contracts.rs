@@ -243,6 +243,21 @@ impl ProvidesSpec {
         self.cloud.as_ref().is_some_and(|c| !c.schemes.is_empty())
     }
 
+    /// 该插件是否在 `video` 或 `torrent` 契约中声明了非空预置默认实例（`instances.presets`）。
+    pub fn uses_instance_presets(&self) -> bool {
+        let video_has = self
+            .video
+            .as_ref()
+            .and_then(|v| v.instances.as_ref())
+            .is_some_and(|inst| !inst.presets.is_empty());
+        let torrent_has = self
+            .torrent
+            .as_ref()
+            .and_then(|t| t.instances.as_ref())
+            .is_some_and(|inst| !inst.presets.is_empty());
+        video_has || torrent_has
+    }
+
     /// 该插件是否声明了任何译文字段（供 `min_solen_version` 检查使用）。
     pub fn uses_i18n(&self) -> bool {
         let video_i18n = self
@@ -537,17 +552,46 @@ fn validate_instances_spec(instances: &InstancesSpec, path: &str) -> Result<(), 
                     "{path}.presets[{idx}].fields 包含未在 {path}.fields 中声明的键：{fkey}"
                 )));
             };
-            if matches!(declared_field, UiField::Password { .. }) {
-                let is_empty_pw = match fval {
-                    serde_json::Value::Null => true,
-                    serde_json::Value::String(s) => s.is_empty(),
-                    _ => false,
-                };
-                if !is_empty_pw {
-                    return Err(ManifestError(format!(
-                        "{path}.presets[{idx}].fields.{fkey} 禁止为 password 字段提供非空预置值"
-                    )));
+            match declared_field {
+                UiField::Password { .. } => {
+                    let is_empty_pw = match fval {
+                        serde_json::Value::Null => true,
+                        serde_json::Value::String(s) => s.is_empty(),
+                        _ => false,
+                    };
+                    if !is_empty_pw {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 禁止为 password 字段提供非空预置值"
+                        )));
+                    }
                 }
+                UiField::Enum { options, .. } => {
+                    let Some(s) = fval.as_str() else {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 须为字符串枚举值"
+                        )));
+                    };
+                    if !options.iter().any(|opt| opt.value == s) {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 的预置值 {s:?} 不在声明的 enum options 中"
+                        )));
+                    }
+                }
+                UiField::Text { .. } => {
+                    if !fval.is_string() {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 须为字符串"
+                        )));
+                    }
+                }
+                UiField::Bool { .. } => {
+                    if !fval.is_boolean() {
+                        return Err(ManifestError(format!(
+                            "{path}.presets[{idx}].fields.{fkey} 须为布尔值"
+                        )));
+                    }
+                }
+                UiField::Otp { .. } => {}
             }
         }
     }
@@ -3026,7 +3070,7 @@ fn default_true_bool() -> bool {
 pub struct CloudContractSpec {
     #[serde(default = "default_contract_version")]
     pub version: u32,
-    #[serde(default = "default_cloud_schemes")]
+    #[serde(default = "default_cloud_schemes", alias = "offload_schemes")]
     pub schemes: Vec<CloudScheme>,
     #[serde(default = "default_true_bool")]
     pub accounts: bool,
@@ -4151,5 +4195,77 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_name.validate().is_err());
+
+        // enum 字段合法预置值通过，非法选项或非字符串值被拒绝
+        let valid_enum: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [{
+                        "key": "kind",
+                        "type": "enum",
+                        "label": "协议",
+                        "value": "auto",
+                        "options": [
+                            { "value": "auto", "label": "自动" },
+                            { "value": "knaben", "label": "Knaben" }
+                        ]
+                    }],
+                    "presets": [
+                        { "id": "knaben", "name": "Knaben", "fields": { "kind": "knaben" } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(valid_enum.validate().is_ok());
+        assert!(valid_enum.uses_instance_presets());
+
+        let invalid_enum: ProvidesSpec = serde_json::from_value(json!({
+            "torrent": {
+                "version": 1,
+                "instances": {
+                    "fields": [{
+                        "key": "kind",
+                        "type": "enum",
+                        "label": "协议",
+                        "value": "auto",
+                        "options": [
+                            { "value": "auto", "label": "自动" },
+                            { "value": "knaben", "label": "Knaben" }
+                        ]
+                    }],
+                    "presets": [
+                        { "id": "knaben", "name": "Knaben", "fields": { "kind": "unknown_kind" } }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(invalid_enum.validate().is_err());
+    }
+
+    #[test]
+    fn cloud_contract_spec_accepts_schemes_and_offload_schemes_alias() {
+        let by_schemes: CloudContractSpec = serde_json::from_value(json!({
+            "version": 1,
+            "schemes": ["magnet", "torrent"]
+        }))
+        .unwrap();
+        assert_eq!(
+            by_schemes.schemes,
+            vec![CloudScheme::Magnet, CloudScheme::Torrent]
+        );
+
+        let by_alias: CloudContractSpec = serde_json::from_value(json!({
+            "version": 1,
+            "offload_schemes": ["magnet", "ed2k"]
+        }))
+        .unwrap();
+        assert_eq!(
+            by_alias.schemes,
+            vec![CloudScheme::Magnet, CloudScheme::Ed2k]
+        );
+        assert!(by_alias.validate().is_ok());
     }
 }

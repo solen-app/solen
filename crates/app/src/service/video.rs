@@ -149,16 +149,18 @@ impl Handle {
         Ok(restored)
     }
 
-    /// 异步调用插件 `validate_instance` 探活校验连通性与凭据，通过后落库并自动回填站点名称与实测延迟。
+    /// 异步调用插件 `validate_instance` 探活校验连通性与凭据，通过后落库并自动回填站点名称与实测延迟；
+    /// 若 `cancel` 在落库前被取消则立即中止且绝不写入数据库。
     pub fn validate_and_add_plugin_instance(
         &self,
         input: NewPluginInstance,
         explicit_name: Option<String>,
+        cancel: CancellationToken,
     ) -> JoinHandle<Result<PluginInstance, Error>> {
         let shared = self.shared.clone();
         self.runtime().spawn(async move {
             shared
-                .validate_and_add_plugin_instance(input, explicit_name)
+                .validate_and_add_plugin_instance(input, explicit_name, cancel)
                 .await
         })
     }
@@ -1037,7 +1039,11 @@ impl Shared {
         self: &Arc<Self>,
         mut input: NewPluginInstance,
         explicit_name: Option<String>,
+        cancel: CancellationToken,
     ) -> Result<PluginInstance, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::InvalidInput("已取消添加片源".to_owned()));
+        }
         let runner = self.ensure_contract_plugin(&input.plugin_id, input.contract)?;
         let spec = Shared::instances_spec_for(&runner, input.contract);
         crate::video::validate_instance_fields_against_spec(&input.fields, spec.as_ref())
@@ -1056,13 +1062,15 @@ impl Shared {
             .ensure_runtimes()
             .await
             .map_err(plugin_err_to_app)?;
+        if cancel.is_cancelled() {
+            return Err(Error::InvalidInput("已取消添加片源".to_owned()));
+        }
         let proxy = self.proxy_for_video_plugin(&input.plugin_id)?;
         let timeout_ms = match input.contract {
             InstanceContractKind::Video => DEFAULT_INSTANCE_TIMEOUT_MS,
             InstanceContractKind::Torrent => DEFAULT_TORRENT_INSTANCE_TIMEOUT_MS,
         };
         let timeout = Duration::from_millis(timeout_ms);
-        let cancel = CancellationToken::new();
         let started = Instant::now();
         let res = match input.contract {
             InstanceContractKind::Video => {
@@ -1081,6 +1089,9 @@ impl Shared {
                     .await
             }
         };
+        if cancel.is_cancelled() {
+            return Err(Error::InvalidInput("已取消添加片源".to_owned()));
+        }
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         let probed_name = match res {
             Ok(ValidateInstanceOutput::Ok { name }) => name,
@@ -1112,6 +1123,9 @@ impl Shared {
         let id = next_instance_id(input.contract);
         let now = unix_now();
         let inst = self.write(|tx| {
+            if cancel.is_cancelled() {
+                return Err(Error::InvalidInput("已取消添加片源".to_owned()));
+            }
             let created = video_store::insert_instance(tx, &id, &input, now)?;
             video_store::record_instance_success(tx, &created.id, elapsed, now)?;
             Ok(video_store::get_instance(tx, &created.id)?.unwrap_or(created))
@@ -3284,15 +3298,16 @@ fn try_advance_stream_torrent_step(
         Ok(Some(Stage::Asking(Offer::Files { info, .. })))
         | Ok(Some(Stage::Asking(Offer::Confirm(Recognized::Torrent(info))))) => {
             let wanted = pick_stream_wanted_files(&info.files);
-            if !wanted.is_empty() {
-                let _ = handle.choose(
-                    task_id,
-                    Answer::Files {
-                        wanted,
-                        folder: folder.to_path_buf(),
-                    },
-                );
+            if wanted.is_empty() {
+                return StreamDriveState::Abort;
             }
+            let _ = handle.choose(
+                task_id,
+                Answer::Files {
+                    wanted,
+                    folder: folder.to_path_buf(),
+                },
+            );
         }
         Ok(Some(Stage::Asking(Offer::Duplicate(_)))) => {
             let _ = handle.choose(task_id, Answer::Duplicate(DuplicateChoice::AutoNumber));
@@ -3369,34 +3384,72 @@ async fn prepare_existing_torrent_for_stream(
     }
 
     if cur.spec.torrent().is_some() {
-        if let Ok(Ok(files)) = handle.torrent_files(existing_id).await {
-            let stream_wanted = pick_stream_wanted_files(&files);
-            let main_already_wanted = stream_wanted
-                .first()
-                .is_none_or(|&main_idx| files.iter().any(|f| f.index == main_idx && f.wanted));
-            if !main_already_wanted {
-                let mut merged: BTreeSet<i32> =
-                    files.iter().filter(|f| f.wanted).map(|f| f.index).collect();
-                merged.extend(stream_wanted);
-                let wanted_vec: Vec<i32> = merged.into_iter().collect();
-                if !wanted_vec.is_empty() {
-                    let _ = handle.set_torrent_files(existing_id, wanted_vec).await;
-                }
+        let files = handle.torrent_files(existing_id).await.map_err(|err| {
+            if err.is_cancelled() {
+                Error::Closed
+            } else {
+                std::panic::resume_unwind(err.into_panic())
             }
+        })??;
+        let stream_wanted = pick_stream_wanted_files(&files);
+        if stream_wanted.is_empty() {
+            return Err(Error::InvalidInput(
+                "该种子不包含可边下边播的音视频文件".to_owned(),
+            ));
         }
-        let _ = handle.set_torrent_options(existing_id, Some(true), Some(true));
-        if let Ok(latest) = handle.task(existing_id) {
-            if latest.status == Status::Queued {
-                let _ = handle.start_now(existing_id);
-            } else if matches!(latest.status, Status::Paused | Status::Failed(_)) {
-                let _ = handle.resume(existing_id);
+        let all_stream_wanted = stream_wanted
+            .iter()
+            .all(|&idx| files.iter().any(|f| f.index == idx && f.wanted));
+        if !all_stream_wanted {
+            if let Some(mut ended) = handle.shared.stop_seeding(existing_id)? {
+                let _ended = ended.wait_for(|done| *done).await;
+            }
+            let mut merged: BTreeSet<i32> =
+                files.iter().filter(|f| f.wanted).map(|f| f.index).collect();
+            merged.extend(stream_wanted);
+            let wanted_vec: Vec<i32> = merged.into_iter().collect();
+            handle
+                .set_torrent_files(existing_id, wanted_vec)
+                .await
+                .map_err(|err| {
+                    if err.is_cancelled() {
+                        Error::Closed
+                    } else {
+                        std::panic::resume_unwind(err.into_panic())
+                    }
+                })??;
+        }
+        handle.set_torrent_options(existing_id, Some(true), Some(true))?;
+        let latest = handle.task(existing_id)?;
+        if latest.status == Status::Queued {
+            match handle.start_now(existing_id) {
+                Ok(_) | Err(Error::Running(_)) => {}
+                Err(err) => return Err(err),
+            }
+        } else if matches!(latest.status, Status::Paused | Status::Failed(_)) {
+            match handle.resume(existing_id) {
+                Ok(_) | Err(Error::Running(_) | Error::AlreadyDone(_)) => {}
+                Err(err) => return Err(err),
             }
         }
         return Ok(());
     }
 
     if matches!(cur.status, Status::Paused | Status::Failed(_)) {
-        let _ = handle.resume(existing_id);
+        match handle.resume(existing_id) {
+            Ok(_) | Err(Error::Running(_) | Error::AlreadyDone(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if let Ok(Some(
+        Stage::Asking(Offer::Files { info, .. })
+        | Stage::Asking(Offer::Confirm(Recognized::Torrent(info))),
+    )) = handle.stage(existing_id)
+        && pick_stream_wanted_files(&info.files).is_empty()
+    {
+        return Err(Error::InvalidInput(
+            "该种子不包含可边下边播的音视频文件".to_owned(),
+        ));
     }
     if matches!(
         try_advance_stream_torrent_step(handle, existing_id, &base_folder),
@@ -3458,7 +3511,7 @@ mod tests {
             plug_dir.join("plugin.json"),
             r#"{
                 "protocol": 3,
-                "min_solen_version": "0.7.12",
+                "min_solen_version": "0.9.0",
                 "id": "ux-hub",
                 "name": "体验联调连接器",
                 "version": "1.0.0",
@@ -3489,7 +3542,17 @@ mod tests {
                         "search": true,
                         "instances": {
                             "fields": [
-                                { "key": "kind", "type": "text", "label": "类型" },
+                                {
+                                    "key": "kind",
+                                    "type": "enum",
+                                    "label": "源协议类型",
+                                    "value": "auto",
+                                    "options": [
+                                        { "value": "auto", "label": "自动识别" },
+                                        { "value": "torznab", "label": "Torznab" },
+                                        { "value": "knaben", "label": "Knaben" }
+                                    ]
+                                },
                                 { "key": "api", "type": "text", "label": "接口地址", "required": true },
                                 { "key": "api_key", "type": "password", "label": "API Key" }
                             ],
@@ -3692,7 +3755,7 @@ if __name__ == "__main__":
             1
         );
 
-        // 3. 单条手动添加强制探活校验：错 Key 拒绝入库，正确配置自动回填探活站点名
+        // 3. 单条手动添加强制探活校验：错 Key 拒绝入库，已取消请求绝不写库，正确配置自动回填探活站点名
         let bad_add = rt
             .block_on(service.validate_and_add_plugin_instance(
                 NewPluginInstance {
@@ -3700,6 +3763,7 @@ if __name__ == "__main__":
                     contract: InstanceContractKind::Torrent,
                     name: "Fallback".to_owned(),
                     fields: BTreeMap::from([
+                        ("kind".to_owned(), serde_json::json!("torznab")),
                         (
                             "api".to_owned(),
                             serde_json::json!("http://127.0.0.1:9117/api"),
@@ -3710,6 +3774,7 @@ if __name__ == "__main__":
                     is_adult: false,
                 },
                 None,
+                CancellationToken::new(),
             ))
             .unwrap();
         assert!(bad_add.is_err());
@@ -3722,13 +3787,16 @@ if __name__ == "__main__":
             "探活失败的坏源绝不能写入数据库"
         );
 
-        let ok_add = rt
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let cancelled_add = rt
             .block_on(service.validate_and_add_plugin_instance(
                 NewPluginInstance {
                     plugin_id: "ux-hub".to_owned(),
                     contract: InstanceContractKind::Torrent,
-                    name: "127.0.0.1".to_owned(),
+                    name: "Cancelled".to_owned(),
                     fields: BTreeMap::from([
+                        ("kind".to_owned(), serde_json::json!("torznab")),
                         (
                             "api".to_owned(),
                             serde_json::json!("http://127.0.0.1:9117/api"),
@@ -3739,6 +3807,38 @@ if __name__ == "__main__":
                     is_adult: false,
                 },
                 None,
+                pre_cancelled,
+            ))
+            .unwrap();
+        assert!(cancelled_add.is_err());
+        assert_eq!(
+            service
+                .list_plugin_instances(Some(InstanceContractKind::Torrent))
+                .unwrap()
+                .len(),
+            1,
+            "已取消的单条探活请求绝不能静默落库"
+        );
+
+        let ok_add = rt
+            .block_on(service.validate_and_add_plugin_instance(
+                NewPluginInstance {
+                    plugin_id: "ux-hub".to_owned(),
+                    contract: InstanceContractKind::Torrent,
+                    name: "127.0.0.1".to_owned(),
+                    fields: BTreeMap::from([
+                        ("kind".to_owned(), serde_json::json!("torznab")),
+                        (
+                            "api".to_owned(),
+                            serde_json::json!("http://127.0.0.1:9117/api"),
+                        ),
+                        ("api_key".to_owned(), serde_json::json!("good-key")),
+                    ]),
+                    enabled: true,
+                    is_adult: false,
+                },
+                None,
+                CancellationToken::new(),
             ))
             .unwrap()
             .unwrap();
@@ -3888,5 +3988,320 @@ if __name__ == "__main__":
             .block_on(service.enqueue_merged_torrent(bt_item, None, false))
             .unwrap();
         assert!(matches!(dup_non_stream, Err(Error::TorrentTaken(id)) if id == tid_first));
+    }
+
+    #[test]
+    fn stream_reuse_selects_main_video_and_stops_seeding_cleanly() {
+        use solen_torrent::{
+            AddOptions, CreateOptions, Session, SessionConfig, State, create_torrent, describe,
+            resume_from_torrent_file,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        // 构造真实多文件种子：index=0 为 .srt 字幕，index=1 为 sample.mp4，index=2 为正片 Movie.mkv
+        let seed_root = dir.path().join("seed_media");
+        let pack = seed_root.join("MoviePack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            pack.join("00_Movie.chs.srt"),
+            b"1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+        )
+        .unwrap();
+        std::fs::write(pack.join("01_sample.mp4"), vec![0x11u8; 32 * 1024]).unwrap();
+        std::fs::write(pack.join("02_Movie.mkv"), vec![0x22u8; 96 * 1024]).unwrap();
+
+        let create_opts = CreateOptions {
+            piece_size: 16 << 10,
+            v1_only: false,
+            private_torrent: false,
+            tracker: String::new(),
+        };
+        let torrent_bytes = create_torrent(pack.to_str().unwrap(), &create_opts).unwrap();
+        let resume = resume_from_torrent_file(&torrent_bytes).unwrap();
+        let info_id = describe(&resume).unwrap().id;
+
+        // 同时构造一个无任何音视频的纯压缩包种子（Archive.rar + readme.txt）
+        let rar_root = dir.path().join("seed_rar");
+        let rar_pack = rar_root.join("ArchivePack");
+        std::fs::create_dir_all(&rar_pack).unwrap();
+        std::fs::write(rar_pack.join("Archive.rar"), vec![0x55u8; 48 * 1024]).unwrap();
+        std::fs::write(rar_pack.join("readme.txt"), b"no video here").unwrap();
+        let rar_torrent = create_torrent(rar_pack.to_str().unwrap(), &create_opts).unwrap();
+        let rar_resume = resume_from_torrent_file(&rar_torrent).unwrap();
+        let rar_id = describe(&rar_resume).unwrap().id;
+
+        let seeder = Session::new(&SessionConfig {
+            listen_interfaces: "127.0.0.1:0".into(),
+            dht: false,
+            dht_bootstrap_nodes: String::new(),
+            upnp: false,
+            natpmp: false,
+            lsd: false,
+            user_agent: "solen-test-seeder".into(),
+            peer_fingerprint: "-SL0000-".into(),
+            upload_limit: 0,
+            download_limit: 0,
+            proxy: Default::default(),
+            outgoing_utp: true,
+            state: Vec::new(),
+        })
+        .unwrap();
+        let add_opts = AddOptions {
+            trust_pieces: false,
+            paused: false,
+            upload_only: false,
+            sequential: false,
+            prioritize_first_last: false,
+        };
+        seeder
+            .add_resume(&resume, &info_id, seed_root.to_str().unwrap(), add_opts)
+            .unwrap();
+        seeder
+            .add_resume(
+                &rar_resume,
+                &rar_id,
+                rar_root.to_str().unwrap(),
+                AddOptions {
+                    trust_pieces: false,
+                    paused: false,
+                    upload_only: false,
+                    sequential: false,
+                    prioritize_first_last: false,
+                },
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let s1 = seeder.status(&info_id).unwrap().state();
+            let s2 = seeder.status(&rar_id).unwrap().state();
+            if matches!(s1, Some(State::Seeding | State::Downloading))
+                && matches!(s2, Some(State::Seeding | State::Downloading))
+                && seeder.listen_port() != 0
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "做种会话未就绪");
+            seeder.pop_alerts(100).unwrap();
+        }
+        let port = seeder.listen_port();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (service, mut events) = Service::new(
+            Store::open(&dir.path().join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_cloud::pikpak::Endpoints::official(),
+            PluginConfig::without_plugins(dir.path().join("no-plugins")),
+        )
+        .unwrap();
+        service.set_proxy(&Proxy::Direct).unwrap();
+        service.set_folder(&downloads).unwrap();
+        service.set_confirm_before_start(false).unwrap();
+        service.set_seeding(crate::Seeding::Off).unwrap();
+
+        // 1. 先以普通任务添加多文件种子，并只勾选 index 0 (.srt) 与 index 1 (sample.mp4)，不勾正片 index 2 (Movie.mkv)
+        let media_magnet = format!("magnet:?xt=urn:btih:{info_id}&x.pe=127.0.0.1:{port}");
+        let tid = rt
+            .block_on(service.add(
+                crate::Intake {
+                    url: Url::parse(&media_magnet).unwrap(),
+                    headers: Vec::new(),
+                    post_body: None,
+                    folder: downloads.clone(),
+                },
+                1,
+            ))
+            .unwrap()
+            .unwrap()
+            .id;
+        rt.block_on(async {
+            let wait_until = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Ok(Some(Stage::Asking(Offer::Files { info, .. }))) = service.stage(tid) {
+                    let non_main: Vec<i32> = info
+                        .files
+                        .iter()
+                        .filter(|f| !f.path.ends_with("02_Movie.mkv"))
+                        .map(|f| f.index)
+                        .collect();
+                    assert_eq!(non_main.len(), 2);
+                    service
+                        .choose(
+                            tid,
+                            Answer::Files {
+                                wanted: non_main,
+                                folder: downloads.clone(),
+                            },
+                        )
+                        .unwrap();
+                    break;
+                }
+                let ev = tokio::time::timeout_at(wait_until, events.recv())
+                    .await
+                    .expect("等待种子文件列表超时")
+                    .unwrap();
+                let _ = ev;
+            }
+            loop {
+                if service.task(tid).unwrap().status == Status::Done {
+                    break;
+                }
+                tokio::time::timeout_at(wait_until, events.recv())
+                    .await
+                    .expect("等待部分文件下载完成超时")
+                    .unwrap();
+            }
+        });
+
+        // 手动启动做种，复现「index=0 的 .srt 已勾 + 任务处于 Done & Seeding + 正片 Movie.mkv 未勾」双重边界
+        service.set_seeding(crate::Seeding::default()).unwrap();
+        service.seed(tid).unwrap();
+        rt.block_on(async {
+            let wait_until = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !service.task(tid).unwrap().seeding {
+                tokio::time::timeout_at(wait_until, events.recv())
+                    .await
+                    .expect("等待做种启动超时")
+                    .unwrap();
+            }
+        });
+
+        let media_item = MergedTorrentItem {
+            infohash: info_id.to_string(),
+            magnet_uri: media_magnet,
+            name: "MoviePack".to_owned(),
+            size: 130_000,
+            seeders: 1,
+            leechers: 0,
+            files_count: Some(3),
+            published_at: None,
+            category: None,
+            hit_sources: Vec::new(),
+        };
+        let reused_tid = rt
+            .block_on(service.enqueue_merged_torrent(media_item, None, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused_tid, tid);
+
+        let updated_files = rt.block_on(service.torrent_files(tid)).unwrap().unwrap();
+        let main_mkv = updated_files
+            .iter()
+            .find(|f| f.path.ends_with("02_Movie.mkv"))
+            .expect("应存在 02_Movie.mkv");
+        assert!(
+            main_mkv.wanted,
+            "即使 index=0 的 .srt 已勾选且原任务正在做种，边下边播复用也必须停种并补勾正片 Movie.mkv"
+        );
+        let updated_task = service.task(tid).unwrap();
+        let tspec = updated_task.spec.torrent().unwrap();
+        assert!(tspec.sequential && tspec.prioritize_first_last);
+
+        // 等待补勾的正片 Movie.mkv 也完整下载完成
+        service.set_seeding(crate::Seeding::Off).unwrap();
+        rt.block_on(async {
+            let wait_until = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if service.task(tid).unwrap().status == Status::Done {
+                    break;
+                }
+                tokio::time::timeout_at(wait_until, events.recv())
+                    .await
+                    .expect("等待补勾正片下载完成超时")
+                    .unwrap();
+            }
+        });
+        assert!(downloads.join("MoviePack").join("02_Movie.mkv").is_file());
+
+        // 2. 纯压缩包种子（无任何音视频文件）点「边下边播」：在 Offer::Files 时不自动勾选 .rar；已落定任务时明确返回 InvalidInput
+        let rar_magnet = format!("magnet:?xt=urn:btih:{rar_id}&x.pe=127.0.0.1:{port}");
+        let rar_tid = rt
+            .block_on(service.add(
+                crate::Intake {
+                    url: Url::parse(&rar_magnet).unwrap(),
+                    headers: Vec::new(),
+                    post_body: None,
+                    folder: downloads.clone(),
+                },
+                2,
+            ))
+            .unwrap()
+            .unwrap()
+            .id;
+        rt.block_on(async {
+            let wait_until = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if matches!(
+                    service.stage(rar_tid),
+                    Ok(Some(Stage::Asking(Offer::Files { .. })))
+                ) {
+                    break;
+                }
+                tokio::time::timeout_at(wait_until, events.recv())
+                    .await
+                    .expect("等待压缩包种子进入选文件阶段超时")
+                    .unwrap();
+            }
+        });
+        let rar_item = MergedTorrentItem {
+            infohash: rar_id.to_string(),
+            magnet_uri: rar_magnet,
+            name: "ArchivePack".to_owned(),
+            size: 50_000,
+            seeders: 1,
+            leechers: 0,
+            files_count: Some(2),
+            published_at: None,
+            category: None,
+            hit_sources: Vec::new(),
+        };
+        let offer_rar_res = rt
+            .block_on(service.enqueue_merged_torrent(rar_item.clone(), None, true))
+            .unwrap();
+        assert!(
+            matches!(offer_rar_res, Err(Error::InvalidInput(_))),
+            "处于 Offer::Files 且无音视频文件的种子点边下边播应明确拒绝且保持停留在选文件阶段"
+        );
+        assert!(
+            matches!(
+                service.stage(rar_tid),
+                Ok(Some(Stage::Asking(Offer::Files { .. })))
+            ),
+            "无音视频的纯压缩包种子必须停留在 Offer::Files 待用户手动选择，绝不自动开下 .rar"
+        );
+
+        // 用户手动选完 .rar 落定为 BT 任务后，再次对该无音视频任务发起边下边播复用同样明确报错 InvalidInput
+        if let Ok(Some(Stage::Asking(Offer::Files { info, .. }))) = service.stage(rar_tid) {
+            service
+                .choose(
+                    rar_tid,
+                    Answer::Files {
+                        wanted: vec![info.files[0].index],
+                        folder: downloads.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        rt.block_on(async {
+            let wait_until = tokio::time::Instant::now() + Duration::from_secs(10);
+            while service.task(rar_tid).unwrap().spec.torrent().is_none() {
+                tokio::time::timeout_at(wait_until, events.recv())
+                    .await
+                    .expect("等待压缩包种子落定超时")
+                    .unwrap();
+            }
+        });
+        let reuse_rar_err = rt
+            .block_on(service.enqueue_merged_torrent(rar_item, None, true))
+            .unwrap();
+        assert!(matches!(reuse_rar_err, Err(Error::InvalidInput(_))));
+
+        drop(service);
+        drop(seeder);
     }
 }

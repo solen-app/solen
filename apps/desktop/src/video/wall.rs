@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, rgb,
+    StyledImage as _, Window, deferred, div, img, linear_color_stop, linear_gradient, px, rgb,
 };
 use solen_app::{
     FollowedWork, InstanceContractKind, MergedVideoWork, PluginInstance, SourceQueryState,
@@ -112,9 +112,6 @@ impl VideoState {
             .flat_categories_open
             .then(|| self.render_flat_categories_popover(viewport_width, cx))
             .flatten();
-        let filter_dropdown = self
-            .open_filter_menu
-            .and_then(|menu| self.render_filter_dropdown(menu, viewport_width, cx));
 
         let body: AnyElement = if self.active_work.is_some() {
             self.render_work_detail_stage(viewport_width, playing_remote_key, places, window, cx)
@@ -156,7 +153,6 @@ impl VideoState {
             })
             .children(source_dropdown)
             .children(flat_cat_popover)
-            .children(filter_dropdown)
     }
 
     /// 洗练剧场顶控条：
@@ -1217,7 +1213,6 @@ impl VideoState {
     fn render_filter_dropdown(
         &self,
         menu: VideoFilterMenu,
-        viewport_width: f32,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let filters = self.catalog_tree.filters.as_ref()?;
@@ -1271,27 +1266,6 @@ impl VideoState {
             }
         };
 
-        let right_offset = match menu {
-            VideoFilterMenu::Sort => STAGE_PAD_X,
-            VideoFilterMenu::Year => {
-                if filters.sorts.is_empty() {
-                    STAGE_PAD_X
-                } else {
-                    STAGE_PAD_X + 108.
-                }
-            }
-            VideoFilterMenu::Region => {
-                let mut off = STAGE_PAD_X;
-                if !filters.sorts.is_empty() {
-                    off += 108.;
-                }
-                if !filters.years.is_empty() {
-                    off += 108.;
-                }
-                off
-            }
-        };
-
         let rows: Vec<AnyElement> = options
             .into_iter()
             .enumerate()
@@ -1327,35 +1301,29 @@ impl VideoState {
             })
             .collect();
 
-        let pop_top = if viewport_width < NARROW_THEATER_BREAKPOINT {
-            142.
-        } else {
-            100.
-        };
+        let panel = div()
+            .id("vid-filter-dropdown-panel")
+            .occlude()
+            .absolute()
+            .top_full()
+            .mt(px(6.))
+            .right_0()
+            .w(px(164.))
+            .max_h(px(300.))
+            .p(px(5.))
+            .rounded(px(CONTROL_RADIUS + 4.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::alpha(theme::bg(), 0.98))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .overflow_y_scrollbar()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(rows);
 
-        Some(
-            div()
-                .id("vid-filter-dropdown-panel")
-                .occlude()
-                .absolute()
-                .top(px(pop_top))
-                .right(px(right_offset))
-                .w(px(164.))
-                .max_h(px(300.))
-                .p(px(5.))
-                .rounded(px(CONTROL_RADIUS + 4.))
-                .border_1()
-                .border_color(theme::outline())
-                .bg(theme::alpha(theme::bg(), 0.98))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .overflow_y_scrollbar()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(rows)
-                .into_any_element(),
-        )
+        Some(deferred(panel).with_priority(1).into_any_element())
     }
 
     fn render_catalog_or_empty(
@@ -1904,7 +1872,7 @@ impl VideoState {
         menu: VideoFilterMenu,
         cx: &Context<Self>,
     ) -> AnyElement {
-        div()
+        let trigger = div()
             .id(id)
             .h(px(30.))
             .px(px(10.))
@@ -1948,7 +1916,15 @@ impl VideoState {
                     .text_size(px(10.))
                     .text_color(theme::ink_3())
                     .child(if open { "▴" } else { "▾" }),
-            )
+            );
+
+        div()
+            .relative()
+            .flex_none()
+            .child(trigger)
+            .when(open, |wrap| {
+                wrap.children(self.render_filter_dropdown(menu, cx))
+            })
             .into_any_element()
     }
 

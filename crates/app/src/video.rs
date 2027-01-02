@@ -670,7 +670,7 @@ pub fn validate_instance_fields_against_spec(
     }
     if let Some(s) = spec {
         for field in &s.fields {
-            let (key, required, label) = match field {
+            match field {
                 UiField::Text {
                     key,
                     required,
@@ -682,17 +682,46 @@ pub fn validate_instance_fields_against_spec(
                     required,
                     label,
                     ..
-                } => (key.as_str(), *required, label.as_str()),
-                _ => continue,
-            };
-            if required {
-                let present = fields
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| !v.trim().is_empty());
-                if !present {
-                    return Err(format!("缺少必填字段「{label}」({key})"));
+                } => {
+                    if *required {
+                        let present = fields
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|v| !v.trim().is_empty());
+                        if !present {
+                            return Err(format!("缺少必填字段「{label}」({key})"));
+                        }
+                    }
                 }
+                UiField::Enum {
+                    key,
+                    required,
+                    label,
+                    options,
+                    ..
+                } => match fields.get(key) {
+                    Some(serde_json::Value::Null) | None => {
+                        if *required {
+                            return Err(format!("缺少必填字段「{label}」({key})"));
+                        }
+                    }
+                    Some(serde_json::Value::String(val)) => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            if *required {
+                                return Err(format!("缺少必填字段「{label}」({key})"));
+                            }
+                        } else if !options.iter().any(|opt| opt.value == trimmed) {
+                            return Err(format!(
+                                "字段「{label}」({key}) 的取值 {trimmed:?} 不受支持"
+                            ));
+                        }
+                    }
+                    Some(_) => {
+                        return Err(format!("字段「{label}」({key}) 须为字符串枚举值"));
+                    }
+                },
+                _ => {}
             }
         }
     }
@@ -1913,8 +1942,8 @@ pub fn normalize_episode_key(raw: &str) -> String {
             'ａ'..='ｚ' => {
                 char::from_u32(u32::from(ch) - u32::from('ａ') + u32::from('a')).unwrap_or(ch)
             }
-            '（' | '【' | '［' | '〔' => '(',
-            '）' | '】' | '］' | '〕' => ')',
+            '（' | '【' | '［' | '〔' | '[' => '(',
+            '）' | '】' | '］' | '〕' | ']' => ')',
             '。' | '．' => '.',
             _ => ch,
         };
@@ -1927,11 +1956,13 @@ pub fn normalize_episode_key(raw: &str) -> String {
         return String::new();
     }
 
-    // 循环剥离尾随完结装饰词与尾随连接标点
+    // 循环剥离尾随完结装饰词与尾随连接标点（方括号已在上方统一映射为圆括号）
     const BRACKETED_FINALES: &[&str] = &[
         "(完)",
         "(完结)",
         "(完結)",
+        "(完结篇)",
+        "(完結篇)",
         "(大结局)",
         "(大結局)",
         "(结局)",
@@ -1941,14 +1972,6 @@ pub fn normalize_episode_key(raw: &str) -> String {
         "(end)",
         "(final)",
         "(finale)",
-        "[完]",
-        "[完结]",
-        "[完結]",
-        "[大结局]",
-        "[大結局]",
-        "[end]",
-        "[final]",
-        "[finale]",
     ];
     const PLAIN_FINALES: &[&str] = &[
         "大结局",
@@ -2036,7 +2059,7 @@ pub fn normalize_episode_key(raw: &str) -> String {
         };
     }
 
-    let fallback: String = cur.chars().filter(|c| c.is_alphanumeric()).collect();
+    let fallback = compact_alnum_strip_leading_zeros(&cur);
     if fallback.is_empty() {
         cur
     } else {
@@ -2091,8 +2114,13 @@ fn is_special_episode_label(s: &str) -> bool {
 fn compact_alnum_strip_leading_zeros(s: &str) -> String {
     let mut out = String::new();
     let mut digits = String::new();
-    let flush_digits = |digits: &mut String, out: &mut String| {
+    let mut pending_sep = false;
+    let flush_digits = |digits: &mut String, out: &mut String, pending_sep: &mut bool| {
         if !digits.is_empty() {
+            if *pending_sep && !out.is_empty() {
+                out.push('_');
+            }
+            *pending_sep = false;
             let stripped = digits.trim_start_matches('0');
             out.push_str(if stripped.is_empty() { "0" } else { stripped });
             digits.clear();
@@ -2102,13 +2130,20 @@ fn compact_alnum_strip_leading_zeros(s: &str) -> String {
         if ch.is_ascii_digit() {
             digits.push(ch);
         } else if ch.is_alphanumeric() {
-            flush_digits(&mut digits, &mut out);
+            flush_digits(&mut digits, &mut out, &mut pending_sep);
+            if pending_sep && !out.is_empty() {
+                out.push('_');
+            }
+            pending_sep = false;
             out.push(ch);
         } else {
-            flush_digits(&mut digits, &mut out);
+            flush_digits(&mut digits, &mut out, &mut pending_sep);
+            if !out.is_empty() {
+                pending_sep = true;
+            }
         }
     }
-    flush_digits(&mut digits, &mut out);
+    flush_digits(&mut digits, &mut out, &mut pending_sep);
     out
 }
 
@@ -2136,49 +2171,96 @@ fn normalize_decimal_number_str(raw_num: &str) -> Option<String> {
     }
 }
 
-fn parse_chinese_numeral_under_1000(raw: &str) -> Option<u32> {
+fn parse_chinese_numeral(raw: &str) -> Option<u32> {
     if raw.is_empty() {
         return None;
     }
-    let digit_of = |c: char| -> Option<u32> {
-        match c {
-            '零' | '〇' => Some(0),
-            '一' | '壹' => Some(1),
-            '二' | '两' | '贰' => Some(2),
-            '三' | '叁' => Some(3),
-            '四' | '肆' => Some(4),
-            '五' | '伍' => Some(5),
-            '六' | '陆' => Some(6),
-            '七' | '柒' => Some(7),
-            '八' | '捌' => Some(8),
-            '九' | '玖' => Some(9),
-            _ => None,
-        }
-    };
-    let mut total = 0u32;
-    let mut current = 0u32;
-    let mut saw_any = false;
+    enum Token {
+        Digit(u32),
+        Unit(u32),
+    }
+    let mut tokens = Vec::with_capacity(raw.chars().count());
+    let mut has_unit = false;
     for ch in raw.chars() {
-        match ch {
-            '百' | '佰' => {
-                let mult = if current == 0 { 1 } else { current };
-                total = total.checked_add(mult.checked_mul(100)?)?;
-                current = 0;
-                saw_any = true;
-            }
+        let tok = match ch {
+            '零' | '〇' => Token::Digit(0),
+            '一' | '壹' => Token::Digit(1),
+            '二' | '两' | '贰' => Token::Digit(2),
+            '三' | '叁' => Token::Digit(3),
+            '四' | '肆' => Token::Digit(4),
+            '五' | '伍' => Token::Digit(5),
+            '六' | '陆' => Token::Digit(6),
+            '七' | '柒' => Token::Digit(7),
+            '八' | '捌' => Token::Digit(8),
+            '九' | '玖' => Token::Digit(9),
             '十' | '拾' => {
-                let mult = if current == 0 { 1 } else { current };
-                total = total.checked_add(mult.checked_mul(10)?)?;
-                current = 0;
-                saw_any = true;
+                has_unit = true;
+                Token::Unit(10)
             }
-            other => {
-                current = digit_of(other)?;
-                saw_any = true;
+            '百' | '佰' => {
+                has_unit = true;
+                Token::Unit(100)
+            }
+            '千' | '仟' => {
+                has_unit = true;
+                Token::Unit(1000)
+            }
+            _ => return None,
+        };
+        tokens.push(tok);
+    }
+    if !has_unit {
+        let mut acc = 0u32;
+        for tok in tokens {
+            if let Token::Digit(d) = tok {
+                acc = acc.checked_mul(10)?.checked_add(d)?;
+            }
+        }
+        return Some(acc);
+    }
+    let mut total = 0u32;
+    let mut pending_digit: Option<u32> = None;
+    let mut last_unit = u32::MAX;
+    let mut after_zero = false;
+    for tok in tokens {
+        match tok {
+            Token::Digit(0) => {
+                if pending_digit.is_some() {
+                    return None;
+                }
+                after_zero = true;
+            }
+            Token::Digit(d) => {
+                if pending_digit.is_some() {
+                    return None;
+                }
+                pending_digit = Some(d);
+            }
+            Token::Unit(unit) => {
+                if unit >= last_unit {
+                    return None;
+                }
+                let mult = match pending_digit.take() {
+                    Some(d) => d,
+                    None if unit == 10 => 1,
+                    None => return None,
+                };
+                total = total.checked_add(mult.checked_mul(unit)?)?;
+                last_unit = unit;
+                after_zero = false;
             }
         }
     }
-    saw_any.then_some(total + current)
+    if let Some(d) = pending_digit {
+        if after_zero || last_unit == 10 {
+            total = total.checked_add(d)?;
+        } else if matches!(last_unit, 100 | 1000) {
+            total = total.checked_add(d.checked_mul(last_unit / 10)?)?;
+        } else {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 fn extract_episode_part_suffix(tail: &str) -> Option<&'static str> {
@@ -2234,7 +2316,7 @@ fn parse_single_episode_token(s: &str) -> Option<(String, &'static str)> {
             let unit_ch = after_di[unit_pos..].chars().next()?;
             let tail = &after_di[unit_pos + unit_ch.len_utf8()..];
             let ep_norm = normalize_decimal_number_str(num_raw)
-                .or_else(|| parse_chinese_numeral_under_1000(num_raw).map(|n| n.to_string()))?;
+                .or_else(|| parse_chinese_numeral(num_raw).map(|n| n.to_string()))?;
             let part = extract_episode_part_suffix(tail)?;
             return Some((ep_norm, part));
         }
@@ -2375,7 +2457,7 @@ pub fn pick_stream_wanted_files(files: &[crate::TorrentFile]) -> Vec<i32> {
         matches!(ext, "srt" | "ass" | "ssa" | "vtt")
     }
 
-    let main_file = files
+    let Some(main_file) = files
         .iter()
         .filter(|f| {
             let (_, _, ext) = split_dir_stem_ext(&f.path);
@@ -2392,8 +2474,9 @@ pub fn pick_stream_wanted_files(files: &[crate::TorrentFile]) -> Vec<i32> {
                 .filter(|f| f.size > 0 && crate::is_streamable_media(&f.path))
                 .max_by_key(|f| f.size)
         })
-        .or_else(|| files.iter().filter(|f| f.size > 0).max_by_key(|f| f.size))
-        .unwrap_or(&files[0]);
+    else {
+        return Vec::new();
+    };
 
     let mut wanted = BTreeSet::from([main_file.index]);
     let (main_dir, main_stem, _) = split_dir_stem_ext(&main_file.path);
@@ -2830,6 +2913,10 @@ mod tests {
             "第36集完结",
             "第36集(完)",
             "第36集（完结）",
+            "第36集(完结篇)",
+            "第36集（完結篇）",
+            "第36集[全]",
+            "第36集[全集]",
             "第036集 [END]",
             "第36集 大结局",
             "第36话 Final",
@@ -2845,6 +2932,38 @@ mod tests {
                 "变体 {variant} 应与 第36集 规范化为同一标识"
             );
         }
+
+        // 按位中文数字与带数位单位的中文数字必须精确解析，绝不发生碰撞丢位
+        assert_eq!(normalize_episode_key("第一集"), "ep:1");
+        assert_eq!(normalize_episode_key("第一〇一集"), "ep:101");
+        assert_eq!(normalize_episode_key("第一百零一集"), "ep:101");
+        assert_ne!(
+            normalize_episode_key("第一〇一集"),
+            normalize_episode_key("第一集")
+        );
+        assert_eq!(normalize_episode_key("第一一〇集"), "ep:110");
+        assert_eq!(normalize_episode_key("第一二〇集"), "ep:120");
+        assert_ne!(
+            normalize_episode_key("第一一〇集"),
+            normalize_episode_key("第一二〇集")
+        );
+        assert_eq!(normalize_episode_key("第二十一集"), "ep:21");
+        assert_eq!(normalize_episode_key("第二〇二六期"), "ep:2026");
+
+        // 含分隔符的日期期号与跨段数字必须保留分段边界，绝不粘连碰撞
+        assert_ne!(
+            normalize_episode_key("2026-1-11期"),
+            normalize_episode_key("2026-11-1期")
+        );
+        assert_eq!(
+            normalize_episode_key("2026-01-11期"),
+            normalize_episode_key("2026-1-11期")
+        );
+        assert_ne!(normalize_episode_key("1-11"), normalize_episode_key("11-1"));
+        assert_ne!(
+            normalize_episode_key("先导片 2026-01-11"),
+            normalize_episode_key("先导片 2026-11-01")
+        );
 
         // 上下篇、小数集号与特殊篇（SP / 番外 / 特别篇）绝不误合并
         assert_ne!(
@@ -3011,5 +3130,13 @@ mod tests {
             mk_tf(6, "Dune.Part.Two.2024/poster.jpg", 450_000),
         ];
         assert_eq!(pick_stream_wanted_files(&files), vec![2, 3, 4]);
+
+        // 仅含压缩包/镜像/文本、无任何可流式播放音视频文件时返回空列表，绝不兜底勾选大压缩包
+        let non_media = vec![
+            mk_tf(0, "Release/Archive.rar", 10_000_000_000),
+            mk_tf(1, "Release/Disc.iso", 4_700_000_000),
+            mk_tf(2, "Release/readme.txt", 512),
+        ];
+        assert!(pick_stream_wanted_files(&non_media).is_empty());
     }
 }
