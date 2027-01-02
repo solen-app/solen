@@ -87,11 +87,9 @@ impl VideoState {
         let modal_h = (height - 64.).clamp(480., 760.);
 
         let header = self.render_modal_header(
-            view,
             counts.total,
             !plugins.is_empty(),
-            video_count,
-            torrent_count,
+            self.has_contract_presets(tab, cx),
             cx,
         );
         let tab_bar =
@@ -200,13 +198,14 @@ impl VideoState {
     /// 固定顶栏：无论片源数量多少，右上角主按钮 `+ 添加片源` / `‹ 返回列表` 始终 0 滚动直达。
     fn render_modal_header(
         &self,
-        view: InstancesModalView,
         current_count: usize,
         has_plugin: bool,
-        video_count: usize,
-        torrent_count: usize,
+        has_presets: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let view = self.modal.view;
+        let video_count = self.video_instances.len();
+        let torrent_count = self.torrent_instances.len();
         let title = match view {
             InstancesModalView::List => tr!("片源管理", "片源管理", "Sources"),
             InstancesModalView::AddBatch | InstancesModalView::AddSingle => {
@@ -255,6 +254,19 @@ impl VideoState {
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .when(has_presets && (is_list || current_count == 0), |row| {
+                        row.child(
+                            Button::new(
+                                "vid-modal-restore-presets",
+                                tr!("恢复默认源", "恢復預設源", "Restore defaults"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.restore_default_instances(cx);
+                            })),
+                        )
+                    })
                     .when(is_list && current_count > 0, |row| {
                         row.child(
                             Button::new(
@@ -997,10 +1009,14 @@ impl VideoState {
         cx: &Context<Self>,
     ) -> AnyElement {
         let id_toggle = inst.id.clone();
+        let id_adult = inst.id.clone();
         let id_browse = inst.id.clone();
         let id_reset = inst.id.clone();
         let id_del = inst.id.clone();
         let enabled = inst.enabled;
+        let is_adult = inst.is_adult;
+        let supports_adult = self.instance_supports_adult_flag(inst, cx);
+        let rose: gpui_kit::Hsla = gpui_kit::rgb(0xE87A8D).into();
         let circuit = inst.is_circuit_open(now_ms);
         let unhealthy = circuit || inst.consecutive_failures > 0;
         let dot_color = if !enabled {
@@ -1099,25 +1115,6 @@ impl VideoState {
                                     })
                                     .child(inst.name.clone()),
                             )
-                            .when(inst.is_adult, |row| {
-                                row.child(
-                                    widgets::mono(div())
-                                        .flex_none()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(theme::alpha(
-                                            gpui_kit::rgb(0xE87A8D).into(),
-                                            0.38,
-                                        ))
-                                        .bg(theme::alpha(gpui_kit::rgb(0xE87A8D).into(), 0.12))
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(gpui_kit::rgb(0xE87A8D))
-                                        .child("18+"),
-                                )
-                            })
                             .child(
                                 widgets::mono(div())
                                     .flex_none()
@@ -1171,6 +1168,44 @@ impl VideoState {
                                     this.select_source(Some(id_browse.clone()), cx);
                                 }))
                                 .child(tr!("浏览此源", "瀏覽此源", "Browse")),
+                        )
+                    })
+                    .when(supports_adult, |row| {
+                        row.child(
+                            widgets::mono(div())
+                                .id(SharedString::from(format!("vid-inst-adult-{}", inst.id)))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(if is_adult {
+                                    theme::alpha(rose, 0.52)
+                                } else {
+                                    theme::rule()
+                                })
+                                .bg(if is_adult {
+                                    theme::alpha(rose, 0.14)
+                                } else {
+                                    theme::wash()
+                                })
+                                .hover(|s| {
+                                    s.border_color(theme::alpha(rose, 0.48))
+                                        .text_color(if is_adult { rose } else { theme::ink() })
+                                })
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.2))
+                                .font_weight(if is_adult {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_adult { rose } else { theme::ink_3() })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_instance_adult(id_adult.clone(), !is_adult, cx);
+                                }))
+                                .child("18+"),
                         )
                     })
                     .when(enabled && unhealthy, |row| {
@@ -1248,11 +1283,18 @@ impl VideoState {
 
     /// 独立全屏宽敞的真多行 `Textarea` 批量导入与并发测速预览台。
     fn render_batch_import_section(&self, cx: &Context<Self>) -> AnyElement {
+        let supports_adult = self.modal_supports_adult_flag(cx);
+        let batch_mark_adult = self.modal.batch_mark_adult;
+        let rose: gpui_kit::Hsla = gpui_kit::rgb(0xE87A8D).into();
+
         let preview_block = self.modal.batch_preview.as_ref().map(|prev| {
             let rows: Vec<AnyElement> = prev
                 .items
                 .iter()
-                .map(|item| {
+                .enumerate()
+                .map(|(slot_idx, item)| {
+                    let is_ok = matches!(item.status, BatchImportItemStatus::Ok { .. });
+                    let item_adult = item.is_adult;
                     let (icon, title, right_text, tone) = match &item.status {
                         BatchImportItemStatus::Ok { name, latency_ms } => (
                             "✓",
@@ -1333,11 +1375,62 @@ impl VideoState {
                         .child(
                             div()
                                 .flex_none()
-                                .max_w(px(240.))
-                                .truncate()
-                                .text_size(px(11.8))
-                                .text_color(tone)
-                                .child(right_text),
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .when(supports_adult && is_ok, |row| {
+                                    row.child(
+                                        widgets::mono(div())
+                                            .id(SharedString::from(format!(
+                                                "vid-batch-item-adult-{slot_idx}"
+                                            )))
+                                            .h(px(22.))
+                                            .px(px(6.5))
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(if item_adult {
+                                                theme::alpha(rose, 0.52)
+                                            } else {
+                                                theme::rule()
+                                            })
+                                            .bg(if item_adult {
+                                                theme::alpha(rose, 0.14)
+                                            } else {
+                                                theme::wash()
+                                            })
+                                            .hover(|s| {
+                                                s.border_color(theme::alpha(rose, 0.48)).text_color(
+                                                    if item_adult { rose } else { theme::ink() },
+                                                )
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .font_weight(if item_adult {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if item_adult {
+                                                rose
+                                            } else {
+                                                theme::ink_3()
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_batch_preview_item_adult(slot_idx, cx);
+                                            }))
+                                            .child("18+"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .max_w(px(220.))
+                                        .truncate()
+                                        .text_size(px(11.8))
+                                        .text_color(tone)
+                                        .child(right_text),
+                                ),
                         )
                         .into_any_element()
                 })
@@ -1368,6 +1461,98 @@ impl VideoState {
                             .h(px(184.)),
                     ),
             )
+            .when(supports_adult, |col| {
+                col.child(
+                    div()
+                        .id("vid-batch-mark-adult-toggle")
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(if batch_mark_adult {
+                            theme::alpha(rose, 0.45)
+                        } else {
+                            theme::rule()
+                        })
+                        .bg(if batch_mark_adult {
+                            theme::alpha(rose, 0.08)
+                        } else {
+                            theme::wash()
+                        })
+                        .hover(|s| s.border_color(theme::alpha(rose, 0.42)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_batch_mark_adult(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    widgets::mono(div())
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(theme::alpha(rose, 0.4))
+                                        .bg(theme::alpha(rose, 0.12))
+                                        .text_size(px(10.2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rose)
+                                        .child("18+"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if batch_mark_adult {
+                                            theme::ink()
+                                        } else {
+                                            theme::ink_2()
+                                        })
+                                        .child(tr!(
+                                            "整批标记为成人内容（18+）",
+                                            "整批標記為成人內容（18+）",
+                                            "Mark entire batch as adult content (18+)"
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(20.))
+                                .px(px(2.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if batch_mark_adult {
+                                    theme::alpha(rose, 0.6)
+                                } else {
+                                    theme::outline()
+                                })
+                                .bg(if batch_mark_adult {
+                                    theme::alpha(rose, 0.28)
+                                } else {
+                                    theme::sunken()
+                                })
+                                .flex()
+                                .items_center()
+                                .when(batch_mark_adult, |s| s.justify_end())
+                                .when(!batch_mark_adult, |s| s.justify_start())
+                                .child(div().size(px(14.)).rounded_full().bg(
+                                    if batch_mark_adult {
+                                        rose
+                                    } else {
+                                        theme::ink_3()
+                                    },
+                                )),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1556,6 +1741,19 @@ impl VideoState {
             }
         }
 
+        let has_declared_name_field = fields.iter().any(|f| f.key() == "name");
+        if !fields.is_empty() && !has_declared_name_field {
+            field_rows.push(render_dynamic_text_field(
+                tr!(
+                    "自定义名称（可选，留空自动采用探活站点名）",
+                    "自訂名稱（可選，留空自動採用探活站點名）",
+                    "Custom name (optional, leave blank to use verified site name)"
+                )
+                .to_owned(),
+                &self.modal.single_custom_name_input,
+            ));
+        }
+
         div()
             .p(px(16.))
             .rounded(px(CONTAINER_RADIUS))
@@ -1573,10 +1771,15 @@ impl VideoState {
                 div().pt(px(4.)).flex().justify_end().child(
                     Button::new(
                         "vid-single-save-btn",
-                        tr!("保存片源", "儲存片源", "Save source"),
+                        if self.modal.single_submitting {
+                            tr!("校验中…", "校驗中…", "Verifying…")
+                        } else {
+                            tr!("校验并保存片源", "校驗並儲存片源", "Verify & save")
+                        },
                         Kind::Primary,
                     )
                     .size(Size::Small)
+                    .disabled(self.modal.single_submitting)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.submit_single_instance(window, cx);
                     })),

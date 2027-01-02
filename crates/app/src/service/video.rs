@@ -22,16 +22,19 @@ use super::{Event, Handle, Shared, unix_now};
 use crate::places::PlaceDownloadItem;
 use crate::video::{
     BatchImportFormat, BatchImportItemStatus, BatchImportPreview, BatchImportPreviewItem,
-    CrossSourceSearchChunk, DEFAULT_INSTANCE_TIMEOUT_MS, FollowUpdateItem, FollowedWork,
-    InstanceCatalogMeta, InstanceContractKind, IsolatedFavorite, MergedTorrentItem,
-    MergedVideoWork, MergedWorkDetail, NewIsolatedFavorite, NewPluginInstance, PluginInstance,
-    ResolvedEpisodePlayable, SearchHistoryItem, SourceQueryState, SourceQueryStatus,
-    TorrentFilesResult, TorrentSearchAggregate, TorrentSourceHit, UpdatePluginInstance,
-    VIDEO_CATALOG_CACHE_TTL_SECS, VideoBrowseResult, VideoSearchPageResult, VideoSourceLineGroup,
-    VideoUiPrefs, WorkSourceRef, build_clean_magnet_uri, merge_torrent_hits, merge_video_works,
-    normalize_instance_url, parse_batch_import_input, video_source_key,
+    CrossSourceSearchChunk, DEFAULT_INSTANCE_TIMEOUT_MS, DEFAULT_TORRENT_INSTANCE_TIMEOUT_MS,
+    FollowUpdateItem, FollowedWork, InstanceCatalogMeta, InstanceContractKind, IsolatedFavorite,
+    MergedTorrentItem, MergedVideoWork, MergedWorkDetail, NewIsolatedFavorite, NewPluginInstance,
+    PluginInstance, ResolvedEpisodePlayable, SearchHistoryItem, SourceQueryState,
+    SourceQueryStatus, TorrentFilesResult, TorrentSearchAggregate, TorrentSourceHit,
+    UpdatePluginInstance, VIDEO_CATALOG_CACHE_TTL_SECS, VideoBrowseResult, VideoSearchPageResult,
+    VideoSourceLineGroup, VideoUiPrefs, WorkSourceRef, build_clean_magnet_uri, dedup_episode_names,
+    merge_torrent_hits, merge_video_works, normalize_episode_key, normalize_instance_url,
+    parse_batch_import_input, pick_stream_wanted_files, video_source_key,
 };
-use crate::{Error, TaskId, video_store};
+use crate::{
+    Answer, DuplicateChoice, Error, Offer, Recognized, Stage, Status, TaskId, video_store,
+};
 
 static INSTANCE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -105,13 +108,59 @@ impl Handle {
     // 同构多源实例管理（video 与 torrent 100% 共用）
     // -----------------------------------------------------------------------
 
-    /// 列出已保存的同构多源实例（`contract` 为 `None` 时返回 `video` + `torrent` 全部）。
+    /// 列出已保存的同构多源实例（`contract` 为 `None` 时返回 `video` + `torrent` 全部；首次发现带 `presets` 的已启用插件时自动幂等播种）。
     pub fn list_plugin_instances(
         &self,
         contract: Option<InstanceContractKind>,
     ) -> Result<Vec<PluginInstance>, Error> {
+        let _ = self.shared.ensure_preset_instances_seeded(contract);
         self.shared
             .write(|tx| video_store::list_instances(tx, contract))
+    }
+
+    /// 恢复指定插件在给定契约下声明的全部默认预置实例（补回被删预置源并恢复默认配置，不删除用户自建源）。
+    pub fn restore_preset_instances(
+        &self,
+        plugin_id: &str,
+        contract: InstanceContractKind,
+    ) -> Result<Vec<PluginInstance>, Error> {
+        let runner = self.shared.ensure_contract_plugin(plugin_id, contract)?;
+        let Some(spec) = Shared::instances_spec_for(&runner, contract) else {
+            return Ok(Vec::new());
+        };
+        if spec.presets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lang_tag = self
+            .shared
+            .settings()
+            .ok()
+            .and_then(|s| s.language)
+            .unwrap_or_else(crate::Language::system)
+            .tag();
+        let now = unix_now();
+        let restored = self.shared.write(|tx| {
+            video_store::restore_plugin_presets(tx, plugin_id, contract, &spec, lang_tag, now)
+        })?;
+        if !restored.is_empty() {
+            self.shared.invalidate_video_catalog_cache();
+            self.shared.events.send(Event::VideoStateChanged);
+        }
+        Ok(restored)
+    }
+
+    /// 异步调用插件 `validate_instance` 探活校验连通性与凭据，通过后落库并自动回填站点名称与实测延迟。
+    pub fn validate_and_add_plugin_instance(
+        &self,
+        input: NewPluginInstance,
+        explicit_name: Option<String>,
+    ) -> JoinHandle<Result<PluginInstance, Error>> {
+        let shared = self.shared.clone();
+        self.runtime().spawn(async move {
+            shared
+                .validate_and_add_plugin_instance(input, explicit_name)
+                .await
+        })
     }
 
     /// 手动添加单条同构多源实例。
@@ -527,6 +576,7 @@ impl Handle {
         auto_enqueue: bool,
     ) -> Result<bool, Error> {
         let now = unix_now();
+        let deduped_episodes = dedup_episode_names(&known_episodes);
         let following = self.shared.write(|tx| {
             let existing = video_store::list_followed_keys(tx)?;
             if existing.contains(&work.merge_key) {
@@ -543,7 +593,7 @@ impl Handle {
                         poster: work.poster.clone(),
                         identities: work.identities.clone(),
                         sources: work.sources.clone(),
-                        known_episodes,
+                        known_episodes: deduped_episodes,
                         new_episodes_count: 0,
                         auto_enqueue,
                         last_checked_at: Some(now),
@@ -633,7 +683,10 @@ impl Handle {
             .spawn(async move { shared.torrent_source_files(item).await })
     }
 
-    /// 将去重后的磁力条目以严格隔离的标准磁力 URI 加入本地 BT 队列（零私有凭据透传）。
+    /// 将去重后的磁力条目以严格隔离的标准磁力 URI 加入本地 BT 队列（零私有凭据透传）：
+    /// - 当 `sequential_for_stream == true`（磁力「边下边播」）时：
+    ///   ① 若队列中已存在相同 `infohash` 的任务，直接复用已有任务（自动选定主视频、开启顺序+首尾块优先并按需恢复运行）；
+    ///   ② 若为新建任务，一旦拉到种子文件清单即自动选中最大主视频与同名外挂字幕并自动确认开始顺序下载。
     pub fn enqueue_merged_torrent(
         &self,
         item: MergedTorrentItem,
@@ -656,19 +709,33 @@ impl Handle {
                     .folder
                     .ok_or_else(|| Error::InvalidInput("未配置默认保存目录".to_owned()))?,
             };
+            let mut events_opt = sequential_for_stream.then(|| handle.subscribe());
             let now = unix_now();
             let intake = crate::Intake {
                 url,
                 headers: Vec::new(),
                 post_body: None,
-                folder: base_folder,
+                folder: base_folder.clone(),
             };
-            let task = handle.shared.add(intake, now).await?;
-            let task_id = task.id;
-            if sequential_for_stream {
-                let _ = handle.set_torrent_options(task_id, Some(true), Some(true));
+            match handle.shared.add(intake, now).await {
+                Ok(task) => {
+                    let task_id = task.id;
+                    if let Some(events) = events_opt.take() {
+                        let h_bg = handle.clone();
+                        handle.runtime().spawn(async move {
+                            drive_stream_torrent_task(h_bg, task_id, base_folder, events).await;
+                        });
+                    }
+                    Ok(task_id)
+                }
+                Err(Error::TorrentTaken(existing_id)) if sequential_for_stream => {
+                    let events = events_opt.unwrap_or_else(|| handle.subscribe());
+                    prepare_existing_torrent_for_stream(&handle, existing_id, base_folder, events)
+                        .await?;
+                    Ok(existing_id)
+                }
+                Err(err) => Err(err),
             }
-            Ok(task_id)
         })
     }
 
@@ -912,6 +979,148 @@ impl Shared {
         proxy_url_for(&proxy, &probe).map_err(plugin_err_to_app)
     }
 
+    /// 检查所有已启用且健康的协议第 3 版插件，若声明了非空 `instances.presets` 则自动幂等播种默认实例。
+    pub(super) fn ensure_preset_instances_seeded(
+        &self,
+        contract: Option<InstanceContractKind>,
+    ) -> Result<usize, Error> {
+        let mut candidates: Vec<(String, InstanceContractKind, solen_plugin::InstancesSpec)> =
+            Vec::new();
+        for info in self.plugins_list() {
+            if !info.enabled || matches!(info.state, crate::PluginState::Broken(_)) {
+                continue;
+            }
+            let Some(provides) = &info.provides else {
+                continue;
+            };
+            if matches!(contract, None | Some(InstanceContractKind::Video))
+                && let Some(spec) = provides.video.as_ref().and_then(|v| v.instances.as_ref())
+                && !spec.presets.is_empty()
+            {
+                candidates.push((info.id.clone(), InstanceContractKind::Video, spec.clone()));
+            }
+            if matches!(contract, None | Some(InstanceContractKind::Torrent))
+                && let Some(spec) = provides.torrent.as_ref().and_then(|t| t.instances.as_ref())
+                && !spec.presets.is_empty()
+            {
+                candidates.push((info.id.clone(), InstanceContractKind::Torrent, spec.clone()));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let lang_tag = self
+            .settings()
+            .ok()
+            .and_then(|s| s.language)
+            .unwrap_or_else(crate::Language::system)
+            .tag();
+        let now = unix_now();
+        let inserted_total = self.write(|tx| {
+            let mut count = 0usize;
+            for (plugin_id, kind, spec) in &candidates {
+                let created =
+                    video_store::seed_plugin_presets(tx, plugin_id, *kind, spec, lang_tag, now)?;
+                count += created.len();
+            }
+            Ok(count)
+        })?;
+        if inserted_total > 0 {
+            self.invalidate_video_catalog_cache();
+            self.events.send(Event::VideoStateChanged);
+        }
+        Ok(inserted_total)
+    }
+
+    async fn validate_and_add_plugin_instance(
+        self: &Arc<Self>,
+        mut input: NewPluginInstance,
+        explicit_name: Option<String>,
+    ) -> Result<PluginInstance, Error> {
+        let runner = self.ensure_contract_plugin(&input.plugin_id, input.contract)?;
+        let spec = Shared::instances_spec_for(&runner, input.contract);
+        crate::video::validate_instance_fields_against_spec(&input.fields, spec.as_ref())
+            .map_err(Error::InvalidInput)?;
+        let custom_name = explicit_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(cname) = custom_name
+            && cname.chars().any(char::is_control)
+        {
+            return Err(Error::InvalidInput("实例名称不可包含控制字符".to_owned()));
+        }
+
+        self.plugins
+            .ensure_runtimes()
+            .await
+            .map_err(plugin_err_to_app)?;
+        let proxy = self.proxy_for_video_plugin(&input.plugin_id)?;
+        let timeout_ms = match input.contract {
+            InstanceContractKind::Video => DEFAULT_INSTANCE_TIMEOUT_MS,
+            InstanceContractKind::Torrent => DEFAULT_TORRENT_INSTANCE_TIMEOUT_MS,
+        };
+        let timeout = Duration::from_millis(timeout_ms);
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let res = match input.contract {
+            InstanceContractKind::Video => {
+                runner
+                    .video_validate_instance(&input.fields, proxy.as_ref(), Some(timeout), &cancel)
+                    .await
+            }
+            InstanceContractKind::Torrent => {
+                runner
+                    .torrent_validate_instance(
+                        &input.fields,
+                        proxy.as_ref(),
+                        Some(timeout),
+                        &cancel,
+                    )
+                    .await
+            }
+        };
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+        let probed_name = match res {
+            Ok(ValidateInstanceOutput::Ok { name }) => name,
+            Ok(ValidateInstanceOutput::Failed { reason }) => {
+                return Err(Error::InvalidInput(reason));
+            }
+            Err(PluginError::TimedOut(_)) => {
+                return Err(Error::InvalidInput(format!(
+                    "探活校验超时（>{timeout_ms}ms），请检查接口地址、网络或代理配置"
+                )));
+            }
+            Err(err) => return Err(plugin_err_to_app(err)),
+        };
+
+        let resolved_name = custom_name
+            .map(str::to_owned)
+            .or_else(|| {
+                let t = probed_name.trim();
+                (!t.is_empty() && !t.chars().any(char::is_control)).then(|| t.to_owned())
+            })
+            .unwrap_or_else(|| input.name.trim().to_owned());
+        if resolved_name.is_empty() || resolved_name.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(
+                "实例名称不能为空且不可包含控制字符".to_owned(),
+            ));
+        }
+        input.name = resolved_name;
+
+        let id = next_instance_id(input.contract);
+        let now = unix_now();
+        let inst = self.write(|tx| {
+            let created = video_store::insert_instance(tx, &id, &input, now)?;
+            video_store::record_instance_success(tx, &created.id, elapsed, now)?;
+            Ok(video_store::get_instance(tx, &created.id)?.unwrap_or(created))
+        })?;
+        self.invalidate_video_catalog_cache();
+        self.events.send(Event::VideoStateChanged);
+        Ok(inst)
+    }
+
     /// 收集指定契约类型的活跃目标：
     /// - `include_adult`: 是否包含标记为 `is_adult` 的实例；
     /// - 当显式指定 `only_instance_id` 时，允许对冷却中节点执行半开探测恢复（成功后自动清零熔断）。
@@ -922,6 +1131,7 @@ impl Shared {
         only_instance_id: Option<&str>,
         include_adult: bool,
     ) -> Result<(Vec<ResolvedTarget>, Vec<SourceQueryStatus>), Error> {
+        let _ = self.ensure_preset_instances_seeded(Some(contract));
         let now_ms = unix_now_ms();
         let all_instances = self.write(|tx| video_store::list_instances(tx, Some(contract)))?;
         let mut by_plugin: BTreeMap<String, Vec<PluginInstance>> = BTreeMap::new();
@@ -1012,6 +1222,7 @@ impl Shared {
         self: &Arc<Self>,
         contract: Option<InstanceContractKind>,
     ) -> Result<Vec<SourceQueryStatus>, Error> {
+        let _ = self.ensure_preset_instances_seeded(contract);
         let instances = self.write(|tx| video_store::list_instances(tx, contract))?;
         let active: Vec<PluginInstance> = instances.into_iter().filter(|i| i.enabled).collect();
         if active.is_empty() {
@@ -2173,8 +2384,18 @@ impl Shared {
             }
         }
         let mut source_groups: Vec<VideoSourceLineGroup> = Vec::with_capacity(work.sources.len());
+        let mut max_upstream_eps: Option<u32> = None;
+        let mut first_upstream_badge: Option<String> = None;
         for (enriched_work, group) in ordered.into_iter().flatten() {
             if let Some(ew) = enriched_work {
+                if let Some(ep_tot) = ew.episodes_total.filter(|&n| n > 0) {
+                    max_upstream_eps = Some(max_upstream_eps.map_or(ep_tot, |cur| cur.max(ep_tot)));
+                }
+                if first_upstream_badge.is_none()
+                    && let Some(badge) = ew.update_badge.filter(|s| !s.trim().is_empty())
+                {
+                    first_upstream_badge = Some(badge);
+                }
                 if let Some(ew_sum) = ew.summary.filter(|s| !s.trim().is_empty()) {
                     let replace_summary = match work.summary.as_deref() {
                         None => true,
@@ -2211,6 +2432,20 @@ impl Shared {
                 }
             }
             source_groups.push(group);
+        }
+        // 以跨源去重后的真实分集数与各源声明总集数的最大值校准，杜绝跨源相加（如 36×3=108）污染详情页
+        let unique_line_eps = u32::try_from(
+            crate::video::collect_unique_episodes_across_sources(&source_groups).len(),
+        )
+        .unwrap_or(0);
+        if unique_line_eps > 0 || max_upstream_eps.is_some() {
+            let calibrated = max_upstream_eps.unwrap_or(0).max(unique_line_eps);
+            if calibrated > 0 {
+                work.episodes_total = Some(calibrated);
+            }
+        }
+        if let Some(badge) = first_upstream_badge {
+            work.update_badge = Some(badge);
         }
         Ok(MergedWorkDetail {
             work,
@@ -2251,7 +2486,7 @@ impl Shared {
             ep_name: String,
         }
         let mut plan: Vec<Candidate<'_>> = Vec::new();
-        let target_norm = normalize_ep_match(episode_name);
+        let target_norm = normalize_episode_key(episode_name);
 
         // 1. 首选实例首选线路（按 (plugin_id, instance_id) 配对排除，防止无实例插件 instance_id == "" 误伤其他无实例插件）
         let mut preferred_pair: Option<(&str, &str)> = None;
@@ -2280,7 +2515,7 @@ impl Shared {
                 if let Some(ep) = line
                     .episodes
                     .iter()
-                    .find(|e| e.id == episode_id || normalize_ep_match(&e.name) == target_norm)
+                    .find(|e| e.id == episode_id || normalize_episode_key(&e.name) == target_norm)
                 {
                     plan.push(Candidate {
                         group: pref_group,
@@ -2304,7 +2539,7 @@ impl Shared {
                 if let Some(ep) = line
                     .episodes
                     .iter()
-                    .find(|e| normalize_ep_match(&e.name) == target_norm)
+                    .find(|e| normalize_episode_key(&e.name) == target_norm)
                 {
                     plan.push(Candidate {
                         group,
@@ -2476,19 +2711,20 @@ impl Shared {
             let Ok(detail) = self.video_work_detail(synthetic_work).await else {
                 continue;
             };
+            fw.known_episodes = dedup_episode_names(&fw.known_episodes);
             let mut seen_norm: BTreeSet<String> = fw
                 .known_episodes
                 .iter()
-                .map(|s| normalize_ep_match(s))
+                .map(|s| normalize_episode_key(s))
                 .filter(|s| !s.is_empty())
                 .collect();
             let mut candidate_new_eps: Vec<(String, String, String, String)> = Vec::new();
 
             for group in &detail.source_groups {
-                if let Some(first_line) = group.lines.first() {
+                if let Some(first_line) = group.lines.iter().find(|l| !l.episodes.is_empty()) {
                     for ep in &first_line.episodes {
                         let clean = ep.name.trim().to_owned();
-                        let norm = normalize_ep_match(&clean);
+                        let norm = normalize_episode_key(&clean);
                         if !clean.is_empty() && !norm.is_empty() && seen_norm.insert(norm) {
                             candidate_new_eps.push((
                                 group.source.instance_id.clone(),
@@ -2585,7 +2821,7 @@ impl Shared {
             .ensure_runtimes()
             .await
             .map_err(plugin_err_to_app)?;
-        let timeout = Duration::from_millis(DEFAULT_INSTANCE_TIMEOUT_MS);
+        let timeout = Duration::from_millis(DEFAULT_TORRENT_INSTANCE_TIMEOUT_MS);
         let cancel = CancellationToken::new();
         let mut set = tokio::task::JoinSet::new();
 
@@ -2669,7 +2905,10 @@ impl Shared {
                                 instance_id: target.instance.map(|i| i.id),
                                 source_name: target.source_name,
                                 contract: InstanceContractKind::Torrent,
-                                state: sanitize_timeout_reason(&err, DEFAULT_INSTANCE_TIMEOUT_MS),
+                                state: sanitize_timeout_reason(
+                                    &err,
+                                    DEFAULT_TORRENT_INSTANCE_TIMEOUT_MS,
+                                ),
                             },
                             Vec::new(),
                         )
@@ -2928,6 +3167,8 @@ impl Shared {
                         }
                     }
                     InstanceContractKind::Torrent => {
+                        let torrent_timeout =
+                            Duration::from_millis(DEFAULT_TORRENT_INSTANCE_TIMEOUT_MS);
                         let res = target
                             .runner
                             .torrent_search(
@@ -2939,7 +3180,7 @@ impl Shared {
                                     cursor: None,
                                 },
                                 target.proxy.as_ref(),
-                                Some(timeout),
+                                Some(torrent_timeout),
                                 &cancel_item,
                             )
                             .await;
@@ -3010,7 +3251,7 @@ impl Shared {
                                         contract: InstanceContractKind::Torrent,
                                         state: sanitize_timeout_reason(
                                             &err,
-                                            DEFAULT_INSTANCE_TIMEOUT_MS,
+                                            DEFAULT_TORRENT_INSTANCE_TIMEOUT_MS,
                                         ),
                                     },
                                     items: Vec::new(),
@@ -3027,10 +3268,625 @@ impl Shared {
     }
 }
 
-fn normalize_ep_match(name: &str) -> String {
-    name.trim()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamDriveState {
+    KeepWaiting,
+    Done,
+    Abort,
+}
+
+fn try_advance_stream_torrent_step(
+    handle: &Handle,
+    task_id: TaskId,
+    folder: &std::path::Path,
+) -> StreamDriveState {
+    match handle.stage(task_id) {
+        Ok(Some(Stage::Asking(Offer::Files { info, .. })))
+        | Ok(Some(Stage::Asking(Offer::Confirm(Recognized::Torrent(info))))) => {
+            let wanted = pick_stream_wanted_files(&info.files);
+            if !wanted.is_empty() {
+                let _ = handle.choose(
+                    task_id,
+                    Answer::Files {
+                        wanted,
+                        folder: folder.to_path_buf(),
+                    },
+                );
+            }
+        }
+        Ok(Some(Stage::Asking(Offer::Duplicate(_)))) => {
+            let _ = handle.choose(task_id, Answer::Duplicate(DuplicateChoice::AutoNumber));
+        }
+        Err(Error::NotFound(_) | Error::Discarding(_) | Error::Closed) => {
+            return StreamDriveState::Abort;
+        }
+        _ => {}
+    }
+
+    let Ok(task) = handle.task(task_id) else {
+        return StreamDriveState::Abort;
+    };
+    if task.spec.torrent().is_some() {
+        let _ = handle.set_torrent_options(task_id, Some(true), Some(true));
+        if task.status == Status::Queued {
+            let _ = handle.start_now(task_id);
+        } else if matches!(task.status, Status::Paused | Status::Failed(_)) {
+            let _ = handle.resume(task_id);
+        }
+        return StreamDriveState::Done;
+    }
+    if matches!(
+        task.status,
+        Status::Failed(_) | Status::Paused | Status::DiscardUnfinished
+    ) {
+        return StreamDriveState::Abort;
+    }
+    StreamDriveState::KeepWaiting
+}
+
+async fn drive_stream_torrent_task(
+    handle: Handle,
+    task_id: TaskId,
+    folder: PathBuf,
+    mut events: super::Events,
+) {
+    if !matches!(
+        try_advance_stream_torrent_step(&handle, task_id, &folder),
+        StreamDriveState::KeepWaiting
+    ) {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, events.recv()).await {
+        let matches_task = match &ev {
+            Event::Added { task } | Event::Changed { task } => task.id == task_id,
+            Event::Stage { id, .. }
+            | Event::Ended { id, .. }
+            | Event::Removed { id }
+            | Event::Discarding { id } => *id == task_id,
+            _ => false,
+        };
+        if matches_task
+            && !matches!(
+                try_advance_stream_torrent_step(&handle, task_id, &folder),
+                StreamDriveState::KeepWaiting
+            )
+        {
+            break;
+        }
+    }
+}
+
+async fn prepare_existing_torrent_for_stream(
+    handle: &Handle,
+    existing_id: TaskId,
+    base_folder: PathBuf,
+    events: super::Events,
+) -> Result<(), Error> {
+    let cur = handle.task(existing_id)?;
+    if matches!(cur.status, Status::DiscardUnfinished) {
+        return Err(Error::DiscardUnfinished(existing_id));
+    }
+
+    if cur.spec.torrent().is_some() {
+        if let Ok(Ok(files)) = handle.torrent_files(existing_id).await {
+            let stream_wanted = pick_stream_wanted_files(&files);
+            let main_already_wanted = stream_wanted
+                .first()
+                .is_none_or(|&main_idx| files.iter().any(|f| f.index == main_idx && f.wanted));
+            if !main_already_wanted {
+                let mut merged: BTreeSet<i32> =
+                    files.iter().filter(|f| f.wanted).map(|f| f.index).collect();
+                merged.extend(stream_wanted);
+                let wanted_vec: Vec<i32> = merged.into_iter().collect();
+                if !wanted_vec.is_empty() {
+                    let _ = handle.set_torrent_files(existing_id, wanted_vec).await;
+                }
+            }
+        }
+        let _ = handle.set_torrent_options(existing_id, Some(true), Some(true));
+        if let Ok(latest) = handle.task(existing_id) {
+            if latest.status == Status::Queued {
+                let _ = handle.start_now(existing_id);
+            } else if matches!(latest.status, Status::Paused | Status::Failed(_)) {
+                let _ = handle.resume(existing_id);
+            }
+        }
+        return Ok(());
+    }
+
+    if matches!(cur.status, Status::Paused | Status::Failed(_)) {
+        let _ = handle.resume(existing_id);
+    }
+    if matches!(
+        try_advance_stream_torrent_step(handle, existing_id, &base_folder),
+        StreamDriveState::KeepWaiting
+    ) {
+        let h_bg = handle.clone();
+        handle.runtime().spawn(async move {
+            drive_stream_torrent_task(h_bg, existing_id, base_folder, events).await;
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Accept, GitHub, InstallFrom, PluginConfig, PluginState, Service, Store, TorrentNetwork,
+    };
+    use hs_m3u8_core::Proxy;
+    use solen_plugin::{Bundle, Bundled, HostCompat, LoadedPlugin, VideoIdentities};
+    use std::num::NonZeroUsize;
+    use std::path::Path;
+
+    fn test_runtime_bundle() -> Bundle {
+        let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/runtime/dist");
+        let env = std::fs::read_to_string(dist.join("bundle.env"))
+            .expect("缺少 third_party/runtime/dist/bundle.env");
+        let get = |key: &str| {
+            env.lines()
+                .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                .unwrap_or_else(|| panic!("bundle.env 缺少 {key}"))
+                .to_owned()
+        };
+        let quickjs = get("QUICKJS_FILE");
+        Bundle {
+            python: Bundled {
+                id: get("PYTHON_ID"),
+                bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+                executable: get("PYTHON_EXECUTABLE"),
+            },
+            quickjs: Bundled {
+                id: get("QUICKJS_ID"),
+                bytes: std::fs::read(dist.join(&quickjs)).unwrap().into(),
+                executable: quickjs,
+            },
+        }
+    }
+
+    #[test]
+    fn presets_validated_add_follow_dedup_and_stream_torrent_reuse_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let plug_dir = dir.path().join("pkg-ux");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+
+        std::fs::write(
+            plug_dir.join("plugin.json"),
+            r#"{
+                "protocol": 3,
+                "min_solen_version": "0.7.12",
+                "id": "ux-hub",
+                "name": "体验联调连接器",
+                "version": "1.0.0",
+                "entry": "main.py",
+                "ops": [
+                    "video.detail",
+                    "video.resolve",
+                    "video.validate_instance",
+                    "torrent.search",
+                    "torrent.validate_instance"
+                ],
+                "runtimes": ["python"],
+                "session": { "mode": "multiplex", "scope": "plugin" },
+                "provides": {
+                    "video": {
+                        "version": 1,
+                        "search": false,
+                        "browse": false,
+                        "instances": {
+                            "fields": [
+                                { "key": "api", "type": "text", "label": "API", "required": true },
+                                { "key": "adult", "type": "bool", "label": "18+" }
+                            ]
+                        }
+                    },
+                    "torrent": {
+                        "version": 1,
+                        "search": true,
+                        "instances": {
+                            "fields": [
+                                { "key": "kind", "type": "text", "label": "类型" },
+                                { "key": "api", "type": "text", "label": "接口地址", "required": true },
+                                { "key": "api_key", "type": "password", "label": "API Key" }
+                            ],
+                            "presets": [
+                                {
+                                    "id": "knaben",
+                                    "name": "Knaben 综合聚合",
+                                    "name_i18n": {
+                                        "zh-Hans": "Knaben 综合聚合",
+                                        "zh-Hant": "Knaben 綜合聚合",
+                                        "en": "Knaben"
+                                    },
+                                    "enabled": true,
+                                    "fields": {
+                                        "kind": "knaben",
+                                        "api": "https://api.knaben.org/v1"
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            plug_dir.join("main.py"),
+            r#"from collections.abc import Mapping
+from pathlib import Path
+from solen_plugin import (
+    Context,
+    Plugin,
+    validate_instance_failed,
+    validate_instance_ok,
+)
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+_detail_calls = 0
+
+
+@plugin.on_video_validate_instance
+def v_val(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    fields = req.get("fields")
+    api = str(fields.get("api") or "") if isinstance(fields, Mapping) else ""
+    if "bad" in api:
+        return validate_instance_failed("站点连接失败")
+    return validate_instance_ok("极光影视站")
+
+
+@plugin.on_torrent_validate_instance
+def t_val(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    fields = req.get("fields")
+    key = str(fields.get("api_key") or "") if isinstance(fields, Mapping) else ""
+    if key == "wrong-key":
+        return validate_instance_failed("Jackett API Key 无效")
+    return validate_instance_ok("Jackett 私有索引")
+
+
+@plugin.on_video_detail
+def v_detail(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    global _detail_calls
+    _detail_calls += 1
+    inst = req.get("instance")
+    api = ""
+    if isinstance(inst, Mapping):
+        f = inst.get("fields")
+        if isinstance(f, Mapping):
+            api = str(f.get("api") or "")
+    eps = []
+    if "src-a" in api:
+        for i in range(1, 37):
+            eps.append({"id": f"a-{i}", "name": f"第{i:02d}集"})
+    else:
+        for i in range(1, 36):
+            eps.append({"id": f"b-{i}", "name": f"第{i}集"})
+        eps.append({"id": "b-36", "name": "第36集完结"})
+        if _detail_calls >= 5:
+            eps.append({"id": "b-37", "name": "第37集"})
+    return {
+        "work": {
+            "id": str(req.get("work_id") or "qyn2"),
+            "title": "庆余年 第二季",
+            "kind": "series",
+            "episodes_total": 36,
+        },
+        "lines": [{"id": "main", "name": "主线", "format": "m3u8", "episodes": eps}],
+    }
+
+
+@plugin.on_video_resolve
+def v_resolve(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+    return {"url": "https://cdn.example.org/ep.m3u8", "kind": "hls"}
+
+
+@plugin.on_torrent_search
+def t_search(_ctx: Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+    return {"torrents": []}
+
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+        )
+        .unwrap();
+
+        // 1. LoadedPlugin 静态校验带 presets 的清单通过
+        let loaded = LoadedPlugin::load(&plug_dir).expect("带 presets 的插件清单应通过校验");
+        assert_eq!(
+            loaded
+                .manifest
+                .provides
+                .as_ref()
+                .unwrap()
+                .torrent
+                .as_ref()
+                .unwrap()
+                .instances
+                .as_ref()
+                .unwrap()
+                .presets
+                .len(),
+            1
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (service, mut events) = Service::new(
+            Store::open(&dir.path().join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_cloud::pikpak::Endpoints::official(),
+            PluginConfig {
+                root: dir.path().join("plugins"),
+                bundle: Some(test_runtime_bundle()),
+                repository: "solen-app/plugins".to_owned(),
+                index: Url::parse("http://127.0.0.1:9/index-v2.json").unwrap(),
+                repo_index_base: None,
+                official_mirror: None,
+                index_timeouts: PluginConfig::DEFAULT_INDEX_TIMEOUTS,
+                package_timeouts: None,
+                github: GitHub {
+                    api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                    archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+                },
+                legacy: None,
+                update_every: None,
+                host_compat: HostCompat::current(),
+            },
+        )
+        .unwrap();
+        service.set_proxy(&Proxy::Direct).unwrap();
+        service.set_folder(&downloads).unwrap();
+        service.set_confirm_before_start(false).unwrap();
+
+        service
+            .install_plugin("ux-hub", InstallFrom::Local(plug_dir), Accept::default())
+            .unwrap();
+        rt.block_on(async {
+            loop {
+                if let Some(info) = service.plugins().into_iter().find(|p| p.id == "ux-hub") {
+                    match info.state {
+                        PluginState::Ready => break,
+                        PluginState::Installing(_) | PluginState::Updating(_) => {}
+                        other => panic!("插件安装失败：{other:?}"),
+                    }
+                }
+                events.recv().await.unwrap();
+            }
+        });
+
+        // 2. 自动幂等播种预置源 + 删除后不复活 + restore_preset_instances 恢复默认源
+        let seeded_torrents = service
+            .list_plugin_instances(Some(InstanceContractKind::Torrent))
+            .unwrap();
+        assert_eq!(seeded_torrents.len(), 1);
+        assert_eq!(seeded_torrents[0].id, "preset:ux-hub:torrent:knaben");
+        assert!(
+            service
+                .delete_plugin_instance(&seeded_torrents[0].id)
+                .unwrap()
+        );
+        assert!(
+            service
+                .list_plugin_instances(Some(InstanceContractKind::Torrent))
+                .unwrap()
+                .is_empty(),
+            "用户删除预置源后再次查询绝不能自动复活"
+        );
+        let restored = service
+            .restore_preset_instances("ux-hub", InstanceContractKind::Torrent)
+            .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            service
+                .list_plugin_instances(Some(InstanceContractKind::Torrent))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3. 单条手动添加强制探活校验：错 Key 拒绝入库，正确配置自动回填探活站点名
+        let bad_add = rt
+            .block_on(service.validate_and_add_plugin_instance(
+                NewPluginInstance {
+                    plugin_id: "ux-hub".to_owned(),
+                    contract: InstanceContractKind::Torrent,
+                    name: "Fallback".to_owned(),
+                    fields: BTreeMap::from([
+                        (
+                            "api".to_owned(),
+                            serde_json::json!("http://127.0.0.1:9117/api"),
+                        ),
+                        ("api_key".to_owned(), serde_json::json!("wrong-key")),
+                    ]),
+                    enabled: true,
+                    is_adult: false,
+                },
+                None,
+            ))
+            .unwrap();
+        assert!(bad_add.is_err());
+        assert_eq!(
+            service
+                .list_plugin_instances(Some(InstanceContractKind::Torrent))
+                .unwrap()
+                .len(),
+            1,
+            "探活失败的坏源绝不能写入数据库"
+        );
+
+        let ok_add = rt
+            .block_on(service.validate_and_add_plugin_instance(
+                NewPluginInstance {
+                    plugin_id: "ux-hub".to_owned(),
+                    contract: InstanceContractKind::Torrent,
+                    name: "127.0.0.1".to_owned(),
+                    fields: BTreeMap::from([
+                        (
+                            "api".to_owned(),
+                            serde_json::json!("http://127.0.0.1:9117/api"),
+                        ),
+                        ("api_key".to_owned(), serde_json::json!("good-key")),
+                    ]),
+                    enabled: true,
+                    is_adult: false,
+                },
+                None,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_add.name, "Jackett 私有索引");
+        assert!(ok_add.last_latency_ms.is_some());
+
+        // 4. 跨源合并集数不相加（36 != 72）、第36集 vs 第36集完结 零假更新、新集清零真实生效
+        let src_a = service
+            .add_plugin_instance(NewPluginInstance {
+                plugin_id: "ux-hub".to_owned(),
+                contract: InstanceContractKind::Video,
+                name: "源A".to_owned(),
+                fields: BTreeMap::from([(
+                    "api".to_owned(),
+                    serde_json::json!("https://src-a.example.org/vod"),
+                )]),
+                enabled: true,
+                is_adult: false,
+            })
+            .unwrap();
+        let src_b = service
+            .add_plugin_instance(NewPluginInstance {
+                plugin_id: "ux-hub".to_owned(),
+                contract: InstanceContractKind::Video,
+                name: "源B".to_owned(),
+                fields: BTreeMap::from([(
+                    "api".to_owned(),
+                    serde_json::json!("https://src-b.example.org/vod"),
+                )]),
+                enabled: true,
+                is_adult: false,
+            })
+            .unwrap();
+
+        let merged_qyn = MergedVideoWork {
+            merge_key: "tmdb:qyn2".to_owned(),
+            title: "庆余年 第二季".to_owned(),
+            year: Some(2024),
+            kind: "series".to_owned(),
+            region: None,
+            language: None,
+            poster: None,
+            summary: None,
+            episodes_total: Some(72),
+            rating: None,
+            update_badge: None,
+            identities: VideoIdentities::default(),
+            is_fuzzy_match: false,
+            is_split: false,
+            is_following: false,
+            sources: vec![
+                WorkSourceRef {
+                    plugin_id: "ux-hub".to_owned(),
+                    instance_id: src_a.id,
+                    instance_name: "源A".to_owned(),
+                    work_id: "qyn2-a".to_owned(),
+                    latency_ms: Some(20),
+                    circuit_open: false,
+                },
+                WorkSourceRef {
+                    plugin_id: "ux-hub".to_owned(),
+                    instance_id: src_b.id,
+                    instance_name: "源B".to_owned(),
+                    work_id: "qyn2-b".to_owned(),
+                    latency_ms: Some(30),
+                    circuit_open: false,
+                },
+            ],
+        };
+
+        // 第 1–2 次 detail 调用
+        let detail = rt
+            .block_on(service.video_work_detail(merged_qyn.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.work.episodes_total, Some(36));
+        let unique_eps =
+            crate::video::collect_unique_episodes_across_sources(&detail.source_groups);
+        assert_eq!(unique_eps.len(), 36);
+
+        assert!(
+            service
+                .toggle_follow_work(&detail.work, unique_eps, false)
+                .unwrap()
+        );
+        assert_eq!(
+            service.list_followed_works().unwrap()[0]
+                .known_episodes
+                .len(),
+            36
+        );
+
+        // 第 3–4 次 detail 调用：源 A 为「第36集」，源 B 为「第36集完结」，应返回 0 条假更新
+        let first_check = rt
+            .block_on(service.check_followed_works_updates(None))
+            .unwrap()
+            .unwrap();
+        assert!(
+            first_check.is_empty(),
+            "第36集 与 第36集完结 绝不能误报新集更新"
+        );
+
+        // 第 5–6 次 detail 调用：源 B 新增「第37集」，应准确检测出 1 集新更新，且 mark_followed_work_seen 真实清零
+        let second_check = rt
+            .block_on(service.check_followed_works_updates(None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_check.len(), 1);
+        assert_eq!(second_check[0].new_episodes.len(), 1);
+        assert_eq!(
+            service.list_followed_works().unwrap()[0].new_episodes_count,
+            1
+        );
+        assert!(service.mark_followed_work_seen("tmdb:qyn2").unwrap());
+        assert_eq!(
+            service.list_followed_works().unwrap()[0].new_episodes_count,
+            0
+        );
+
+        // 5. 磁力「边下边播」对已在队列中的相同 infohash 任务直接复用返回同一 TaskId，不报 TorrentTaken
+        let bt_item = MergedTorrentItem {
+            infohash: "11223344556677889900aabbccddeeff00112233".to_owned(),
+            magnet_uri: "magnet:?xt=urn:btih:11223344556677889900aabbccddeeff00112233".to_owned(),
+            name: "Sintel.2010.2160p.mkv".to_owned(),
+            size: 1_024_000,
+            seeders: 50,
+            leechers: 3,
+            files_count: Some(1),
+            published_at: None,
+            category: None,
+            hit_sources: Vec::new(),
+        };
+        let tid_first = rt
+            .block_on(service.enqueue_merged_torrent(bt_item.clone(), None, true))
+            .unwrap()
+            .unwrap();
+        let tid_reused = rt
+            .block_on(service.enqueue_merged_torrent(bt_item.clone(), None, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tid_reused, tid_first,
+            "边下边播应无缝复用已有同 infohash 任务"
+        );
+
+        let dup_non_stream = rt
+            .block_on(service.enqueue_merged_torrent(bt_item, None, false))
+            .unwrap();
+        assert!(matches!(dup_non_stream, Err(Error::TorrentTaken(id)) if id == tid_first));
+    }
 }

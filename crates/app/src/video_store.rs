@@ -16,6 +16,8 @@ use solen_plugin::{VideoCatalogFilters, VideoCategory};
 
 /// 最多保留的搜索历史条数。
 const MAX_SEARCH_HISTORY_ITEMS: i64 = 100;
+/// 复用 `video_merge_split` 表存储已自动播种预置实例记录的隔离键前缀（免新增 SQLite 迁移）。
+const SEEDED_PRESET_KEY_PREFIX: &str = "preset_seed:";
 
 /// 第 45 版迁移：新增同构多源实例表、影视拆开记录表、影视追更表、搜索历史表及隔离收藏表。
 pub(crate) fn migrate_v45(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -217,7 +219,7 @@ pub(crate) fn mark_followed_work_seen(
     merge_key: &str,
 ) -> Result<bool, Error> {
     let changed = tx.execute(
-        "UPDATE followed_work SET new_episodes_count = 0 WHERE merge_key = ?1 AND new_episodes_count > 0",
+        "UPDATE video_follow SET new_episodes_count = 0 WHERE merge_key = ?1 AND new_episodes_count > 0",
         params![merge_key],
     )?;
     Ok(changed > 0)
@@ -467,13 +469,14 @@ pub(crate) fn delete_instance(tx: &Transaction<'_>, id: &str) -> Result<bool, Er
     Ok(changed > 0)
 }
 
-/// 卸载插件时清理不走表级外键级联的拆开记忆与追更来源引用（`plugin_instance` 与 `isolated_favorite` 已由外键级联清理）。
+/// 卸载插件时清理不走表级外键级联的拆开记忆、预置播种标记与追更来源引用（`plugin_instance` 与 `isolated_favorite` 已由外键级联清理）。
 pub(crate) fn cleanup_plugin_video_data(
     tx: &Transaction<'_>,
     plugin_id: &str,
 ) -> Result<(), Error> {
     let split_prefix = format!("{plugin_id}::");
     cleanup_splits_with_prefix(tx, &split_prefix)?;
+    cleanup_seeded_presets_for_plugin(tx, plugin_id)?;
     prune_follow_sources(tx, |src| src.plugin_id != plugin_id)?;
     Ok(())
 }
@@ -569,15 +572,252 @@ pub(crate) fn reset_instance_circuit(
 }
 
 // ---------------------------------------------------------------------------
-// 影视跨源手动拆开记录
+// 影视跨源手动拆开记录与预置实例幂等播种记录
 // ---------------------------------------------------------------------------
+
+pub(crate) fn seeded_preset_token(
+    plugin_id: &str,
+    contract: InstanceContractKind,
+    preset_id: &str,
+) -> String {
+    format!("{plugin_id}:{}:{preset_id}", contract.as_str())
+}
+
+pub(crate) fn list_seeded_presets(tx: &Transaction<'_>) -> Result<BTreeSet<String>, Error> {
+    let mut stmt = tx.prepare("SELECT work_ref_key FROM video_merge_split")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut out = BTreeSet::new();
+    for r in rows {
+        let key = r?;
+        if let Some(token) = key.strip_prefix(SEEDED_PRESET_KEY_PREFIX) {
+            out.insert(token.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn mark_preset_seeded(
+    tx: &Transaction<'_>,
+    plugin_id: &str,
+    contract: InstanceContractKind,
+    preset_id: &str,
+    now: i64,
+) -> Result<bool, Error> {
+    let key = format!(
+        "{SEEDED_PRESET_KEY_PREFIX}{}",
+        seeded_preset_token(plugin_id, contract, preset_id)
+    );
+    let changed = tx.execute(
+        "INSERT INTO video_merge_split (work_ref_key, created_at)
+         VALUES (?1, ?2)
+         ON CONFLICT (work_ref_key) DO NOTHING",
+        params![key, now],
+    )?;
+    Ok(changed > 0)
+}
+
+fn cleanup_seeded_presets_for_plugin(tx: &Transaction<'_>, plugin_id: &str) -> Result<(), Error> {
+    let prefix = format!("{plugin_id}:");
+    let tokens: Vec<String> = list_seeded_presets(tx)?
+        .into_iter()
+        .filter(|t| t.starts_with(&prefix))
+        .collect();
+    for token in tokens {
+        let key = format!("{SEEDED_PRESET_KEY_PREFIX}{token}");
+        tx.execute(
+            "DELETE FROM video_merge_split WHERE work_ref_key = ?1",
+            params![key],
+        )?;
+    }
+    Ok(())
+}
+
+fn localized_preset_name(preset: &solen_plugin::InstancePresetSpec, lang_tag: &str) -> String {
+    preset
+        .name_i18n
+        .get(lang_tag)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .unwrap_or_else(|| preset.name.trim())
+        .to_owned()
+}
+
+fn instance_matches_preset_endpoint(
+    inst: &PluginInstance,
+    target_fields: &BTreeMap<String, serde_json::Value>,
+) -> bool {
+    if &inst.fields == target_fields {
+        return true;
+    }
+    let inst_url = inst
+        .primary_url()
+        .and_then(|u| crate::video::normalize_instance_url(&u));
+    let target_url = crate::video::extract_primary_url_from_fields(target_fields)
+        .and_then(|u| crate::video::normalize_instance_url(&u));
+    inst_url.is_some()
+        && inst_url == target_url
+        && inst.fields.get("kind") == target_fields.get("kind")
+}
+
+/// 幂等自动播种单个插件在指定契约下声明的 `presets`：
+/// - 仅对首次出现的新 `preset.id` 插入实例表并记入已播种集合；
+/// - 已播种过的预置项绝不重复插入或覆盖用户的停用、改名与删除决定。
+pub(crate) fn seed_plugin_presets(
+    tx: &Transaction<'_>,
+    plugin_id: &str,
+    contract: InstanceContractKind,
+    spec: &solen_plugin::InstancesSpec,
+    lang_tag: &str,
+    now: i64,
+) -> Result<Vec<PluginInstance>, Error> {
+    if spec.presets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let seeded = list_seeded_presets(tx)?;
+    let has_unseeded = spec
+        .presets
+        .iter()
+        .any(|p| !seeded.contains(&seeded_preset_token(plugin_id, contract, &p.id)));
+    if !has_unseeded {
+        return Ok(Vec::new());
+    }
+
+    let mut existing: Vec<PluginInstance> = list_instances(tx, Some(contract))?
+        .into_iter()
+        .filter(|i| i.plugin_id == plugin_id)
+        .collect();
+    let mut created = Vec::new();
+
+    for preset in &spec.presets {
+        let token = seeded_preset_token(plugin_id, contract, &preset.id);
+        if seeded.contains(&token) {
+            continue;
+        }
+        mark_preset_seeded(tx, plugin_id, contract, &preset.id, now)?;
+        let det_id = crate::video::preset_instance_id(plugin_id, contract, &preset.id);
+        let (fields, is_adult) = crate::video::build_preset_instance_fields(spec, preset);
+        if existing
+            .iter()
+            .any(|i| i.id == det_id || instance_matches_preset_endpoint(i, &fields))
+        {
+            continue;
+        }
+        let name = localized_preset_name(preset, lang_tag);
+        if name.is_empty() {
+            continue;
+        }
+        let inst = insert_instance(
+            tx,
+            &det_id,
+            &NewPluginInstance {
+                plugin_id: plugin_id.to_owned(),
+                contract,
+                name,
+                fields,
+                enabled: preset.enabled,
+                is_adult,
+            },
+            now,
+        )?;
+        existing.push(inst.clone());
+        created.push(inst);
+    }
+    Ok(created)
+}
+
+/// 显式恢复单个插件在指定契约下声明的全部默认预置实例（补回已删除预置源、恢复默认配置并保留用户自建自定义源）。
+pub(crate) fn restore_plugin_presets(
+    tx: &Transaction<'_>,
+    plugin_id: &str,
+    contract: InstanceContractKind,
+    spec: &solen_plugin::InstancesSpec,
+    lang_tag: &str,
+    now: i64,
+) -> Result<Vec<PluginInstance>, Error> {
+    if spec.presets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut existing: Vec<PluginInstance> = list_instances(tx, Some(contract))?
+        .into_iter()
+        .filter(|i| i.plugin_id == plugin_id)
+        .collect();
+    let mut restored = Vec::new();
+
+    for preset in &spec.presets {
+        mark_preset_seeded(tx, plugin_id, contract, &preset.id, now)?;
+        let det_id = crate::video::preset_instance_id(plugin_id, contract, &preset.id);
+        let name = localized_preset_name(preset, lang_tag);
+        if name.is_empty() {
+            continue;
+        }
+        let (fields, is_adult) = crate::video::build_preset_instance_fields(spec, preset);
+        if get_instance(tx, &det_id)?.is_some() {
+            let _ = update_instance(
+                tx,
+                &UpdatePluginInstance {
+                    id: det_id.clone(),
+                    name: Some(name),
+                    fields: Some(fields),
+                    enabled: Some(preset.enabled),
+                    is_adult: Some(is_adult),
+                },
+                now,
+            )?;
+            let _ = reset_instance_circuit(tx, &det_id, now)?;
+            if let Some(reloaded) = get_instance(tx, &det_id)? {
+                restored.push(reloaded);
+            }
+        } else if let Some(dup_id) = existing
+            .iter()
+            .find(|i| instance_matches_preset_endpoint(i, &fields))
+            .map(|i| i.id.clone())
+        {
+            let _ = update_instance(
+                tx,
+                &UpdatePluginInstance {
+                    id: dup_id.clone(),
+                    name: None,
+                    fields: None,
+                    enabled: Some(preset.enabled),
+                    is_adult: Some(is_adult),
+                },
+                now,
+            )?;
+            let _ = reset_instance_circuit(tx, &dup_id, now)?;
+            if let Some(reloaded) = get_instance(tx, &dup_id)? {
+                restored.push(reloaded);
+            }
+        } else {
+            let inst = insert_instance(
+                tx,
+                &det_id,
+                &NewPluginInstance {
+                    plugin_id: plugin_id.to_owned(),
+                    contract,
+                    name,
+                    fields,
+                    enabled: preset.enabled,
+                    is_adult,
+                },
+                now,
+            )?;
+            existing.push(inst.clone());
+            restored.push(inst);
+        }
+    }
+    Ok(restored)
+}
 
 pub(crate) fn list_merge_splits(tx: &Transaction<'_>) -> Result<BTreeSet<String>, Error> {
     let mut stmt = tx.prepare("SELECT work_ref_key FROM video_merge_split")?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut out = BTreeSet::new();
     for r in rows {
-        out.insert(r?);
+        let key = r?;
+        if !key.starts_with(SEEDED_PRESET_KEY_PREFIX) {
+            out.insert(key);
+        }
     }
     Ok(out)
 }
@@ -587,8 +827,8 @@ pub(crate) fn add_merge_split(
     work_ref_key: &str,
     now: i64,
 ) -> Result<(), Error> {
-    if work_ref_key.trim().is_empty() {
-        return Err(Error::InvalidInput("拆分作品键不能为空".to_owned()));
+    if work_ref_key.trim().is_empty() || work_ref_key.starts_with(SEEDED_PRESET_KEY_PREFIX) {
+        return Err(Error::InvalidInput("拆分作品键不合法".to_owned()));
     }
     tx.execute(
         "INSERT INTO video_merge_split (work_ref_key, created_at)
@@ -1105,6 +1345,10 @@ mod tests {
         };
         upsert_followed_work(&tx, &fw).unwrap();
         assert_eq!(list_followed_works(&tx).unwrap().len(), 1);
+        assert!(mark_followed_work_seen(&tx, "tmdb:284910").unwrap());
+        assert_eq!(list_followed_works(&tx).unwrap()[0].new_episodes_count, 0);
+        // 再次调用清零因 new_episodes_count 已为 0 返回 false
+        assert!(!mark_followed_work_seen(&tx, "tmdb:284910").unwrap());
         assert!(delete_followed_work(&tx, "tmdb:284910").unwrap());
 
         // 搜索历史开关与清空
@@ -1242,6 +1486,172 @@ mod tests {
             list_followed_works(&tx).unwrap().is_empty(),
             "追更作品的全部来源被删除后应清理空追更记录"
         );
+
+        // 预置实例播种记录与拆开合并记忆严格隔离，删除实例仍保留已播种标记，卸载插件才清理
+        assert!(
+            mark_preset_seeded(&tx, "mag-hub", InstanceContractKind::Torrent, "knaben", 300)
+                .unwrap()
+        );
+        assert!(
+            !mark_preset_seeded(&tx, "mag-hub", InstanceContractKind::Torrent, "knaben", 301)
+                .unwrap()
+        );
+        add_merge_split(&tx, "vod::i1::w9", 302).unwrap();
+        assert_eq!(
+            list_merge_splits(&tx).unwrap(),
+            BTreeSet::from(["vod::i1::w9".to_owned()])
+        );
+        assert!(
+            list_seeded_presets(&tx)
+                .unwrap()
+                .contains("mag-hub:torrent:knaben")
+        );
+        cleanup_plugin_video_data(&tx, "mag-hub").unwrap();
+        assert!(list_seeded_presets(&tx).unwrap().is_empty());
+        assert!(list_merge_splits(&tx).unwrap().contains("vod::i1::w9"));
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn preset_seeding_is_idempotent_respects_user_deletion_and_supports_restore() {
+        let (mut store, _dir) = temp_store();
+        let tx = store.transaction().unwrap();
+        seed_plugin(&tx, "magnet-hub");
+
+        let spec: solen_plugin::InstancesSpec = serde_json::from_value(serde_json::json!({
+            "fields": [
+                { "key": "kind", "type": "text", "label": "Kind" },
+                { "key": "api", "type": "text", "label": "API", "required": true },
+                { "key": "adult", "type": "bool", "label": "18+" }
+            ],
+            "presets": [
+                {
+                    "id": "knaben",
+                    "name": "Knaben 综合聚合",
+                    "name_i18n": {
+                        "zh-Hans": "Knaben 综合聚合",
+                        "zh-Hant": "Knaben 綜合聚合",
+                        "en": "Knaben"
+                    },
+                    "enabled": true,
+                    "fields": {
+                        "kind": "knaben",
+                        "api": "https://api.knaben.org/v1"
+                    }
+                },
+                {
+                    "id": "sukebei",
+                    "name": "Sukebei",
+                    "enabled": false,
+                    "fields": {
+                        "kind": "nyaa",
+                        "api": "https://sukebei.nyaa.si",
+                        "adult": true
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+
+        // 1. 首次自动播种：按语言本地化名称，推导 adult 标记与默认启停
+        let created = seed_plugin_presets(
+            &tx,
+            "magnet-hub",
+            InstanceContractKind::Torrent,
+            &spec,
+            "en",
+            1000,
+        )
+        .unwrap();
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0].id, "preset:magnet-hub:torrent:knaben");
+        assert_eq!(created[0].name, "Knaben");
+        assert!(created[0].enabled);
+        assert!(!created[0].is_adult);
+        assert_eq!(created[1].id, "preset:magnet-hub:torrent:sukebei");
+        assert!(!created[1].enabled);
+        assert!(created[1].is_adult);
+
+        // 2. 用户改名一个预置源、删除另一个预置源，并手建一个自定义源
+        update_instance(
+            &tx,
+            &UpdatePluginInstance {
+                id: "preset:magnet-hub:torrent:knaben".to_owned(),
+                name: Some("我的 Knaben".to_owned()),
+                fields: None,
+                enabled: Some(false),
+                is_adult: None,
+            },
+            1010,
+        )
+        .unwrap();
+        assert!(delete_instance(&tx, "preset:magnet-hub:torrent:sukebei").unwrap());
+        insert_instance(
+            &tx,
+            "custom-1",
+            &NewPluginInstance {
+                plugin_id: "magnet-hub".to_owned(),
+                contract: InstanceContractKind::Torrent,
+                name: "自建 Jackett".to_owned(),
+                fields: BTreeMap::from([(
+                    "api".to_owned(),
+                    serde_json::json!("http://127.0.0.1:9117"),
+                )]),
+                enabled: true,
+                is_adult: false,
+            },
+            1020,
+        )
+        .unwrap();
+
+        // 3. 再次自动播种：幂等跳过，绝不覆盖用户改名/停用，也绝不复活已删除的预置源
+        let reseeded = seed_plugin_presets(
+            &tx,
+            "magnet-hub",
+            InstanceContractKind::Torrent,
+            &spec,
+            "zh-Hans",
+            1030,
+        )
+        .unwrap();
+        assert!(reseeded.is_empty());
+        let after_reseed = list_instances(&tx, Some(InstanceContractKind::Torrent)).unwrap();
+        assert_eq!(after_reseed.len(), 2); // knaben + custom-1
+        let knaben_cur = get_instance(&tx, "preset:magnet-hub:torrent:knaben")
+            .unwrap()
+            .unwrap();
+        assert_eq!(knaben_cur.name, "我的 Knaben");
+        assert!(!knaben_cur.enabled);
+        assert!(
+            get_instance(&tx, "preset:magnet-hub:torrent:sukebei")
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. 用户点击「恢复默认源」：补回已删预置源并恢复默认配置，同时保留用户自建的 custom-1
+        let restored = restore_plugin_presets(
+            &tx,
+            "magnet-hub",
+            InstanceContractKind::Torrent,
+            &spec,
+            "zh-Hans",
+            1040,
+        )
+        .unwrap();
+        assert_eq!(restored.len(), 2);
+        let all = list_instances(&tx, Some(InstanceContractKind::Torrent)).unwrap();
+        assert_eq!(all.len(), 3); // knaben + custom-1 + sukebei
+        let knaben_restored = get_instance(&tx, "preset:magnet-hub:torrent:knaben")
+            .unwrap()
+            .unwrap();
+        assert_eq!(knaben_restored.name, "Knaben 综合聚合");
+        assert!(knaben_restored.enabled);
+        assert!(
+            get_instance(&tx, "preset:magnet-hub:torrent:sukebei")
+                .unwrap()
+                .is_some()
+        );
+        assert!(get_instance(&tx, "custom-1").unwrap().is_some());
         tx.commit().unwrap();
     }
 }

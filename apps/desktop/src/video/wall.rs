@@ -17,9 +17,11 @@ use solen_app::{
     FollowedWork, InstanceContractKind, MergedVideoWork, PluginInstance, SourceQueryState,
 };
 
+use super::detail::{extract_release_tags, render_seeder_signal};
 use super::{
-    VideoEvent, VideoFilterMenu, VideoState, WorkDetailTab, display_rating, localize_category_kind,
-    localize_kind_code, unix_now_ms,
+    DEFAULT_MAGNET_RENDER_LIMIT, MAGNET_RENDER_PAGE_STEP, MagnetSortOrder, VideoEvent,
+    VideoFilterMenu, VideoState, WorkDetailTab, display_rating, filter_and_sort_magnets,
+    localize_category_kind, localize_kind_code, unix_now_ms,
 };
 use crate::format;
 use crate::places::PlacesState;
@@ -34,6 +36,8 @@ const ROW_GAP: f32 = 20.;
 const VIRTUAL_BUFFER_ROWS: usize = 3;
 /// 平铺大站阈值：无父子层级且一级分类超过该数时启用「单行紧凑轨 + 8 列全部分类矩阵浮层」。
 const FLAT_CATEGORY_MATRIX_THRESHOLD: usize = 12;
+/// 剧场顶控条切换为上下双行响应式分区的视口宽度阈值（彻底防止 `560px–859px` 窄窗口下控件文字挤压重叠）。
+const NARROW_THEATER_BREAKPOINT: f32 = 860.;
 
 /// 传给影视全宽舞台的布局与导航锚点属性。
 pub struct VideoStageProps<'a> {
@@ -106,11 +110,11 @@ impl VideoState {
             .then(|| self.render_source_dropdown(viewport_width, cx));
         let flat_cat_popover = self
             .flat_categories_open
-            .then(|| self.render_flat_categories_popover(cx))
+            .then(|| self.render_flat_categories_popover(viewport_width, cx))
             .flatten();
         let filter_dropdown = self
             .open_filter_menu
-            .and_then(|menu| self.render_filter_dropdown(menu, cx));
+            .and_then(|menu| self.render_filter_dropdown(menu, viewport_width, cx));
 
         let body: AnyElement = if self.active_work.is_some() {
             self.render_work_detail_stage(viewport_width, playing_remote_key, places, window, cx)
@@ -165,6 +169,8 @@ impl VideoState {
         cx: &Context<Self>,
     ) -> Div {
         let now_ms = unix_now_ms();
+        let is_narrow = viewport_width < NARROW_THEATER_BREAKPOINT;
+        let is_ultra_narrow = viewport_width < 640.;
         let compact = viewport_width < 1140.;
         let visible_sources = self.visible_video_instances();
         let visible_count = visible_sources.len();
@@ -259,6 +265,388 @@ impl VideoState {
             None
         };
 
+        let source_picker_pill = div()
+            .id("vid-source-picker-btn")
+            .flex_shrink(1.)
+            .min_w(px(if is_narrow { 92. } else { 88. }))
+            .when(is_narrow, |el| el.max_w(px(168.)))
+            .h(px(34.))
+            .px(px(11.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if self.source_dropdown_open {
+                theme::alpha(theme::accent(), 0.52)
+            } else {
+                theme::outline()
+            })
+            .bg(if self.source_dropdown_open {
+                theme::alpha(theme::accent(), 0.12)
+            } else {
+                theme::wash()
+            })
+            .hover(|s| s.bg(theme::hover()).border_color(theme::outline()))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::ink())
+            .cursor_pointer()
+            .key_context(widgets::CONTROL_CONTEXT)
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_style)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if widgets::is_keyboard_activate(event) {
+                    cx.stop_propagation();
+                    this.toggle_source_dropdown(window, cx);
+                }
+            }))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_source_dropdown(window, cx);
+            }))
+            .child(widgets::dot(source_dot_color, 7.))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(if is_narrow {
+                        116.
+                    } else if compact {
+                        108.
+                    } else {
+                        140.
+                    }))
+                    .truncate()
+                    .child(source_label),
+            )
+            .when_some(source_latency, |pill, lat| {
+                pill.child(
+                    widgets::mono(div())
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(theme::ink_3())
+                        .child(lat),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .text_color(theme::ink_3())
+                    .child(if self.source_dropdown_open {
+                        "▴"
+                    } else {
+                        "▾"
+                    }),
+            );
+
+        let search_box = div()
+            .flex_1()
+            .min_w(px(if is_narrow { 148. } else { 140. }))
+            .when(!is_narrow, |el| el.max_w(px(580.)))
+            .h(px(34.))
+            .pl(px(10.))
+            .pr(px(5.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if has_query {
+                theme::alpha(theme::accent(), 0.52)
+            } else {
+                theme::outline()
+            })
+            .bg(theme::sunken())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                Icon::new(IconName::Search)
+                    .size(px(14.))
+                    .text_color(if has_query {
+                        theme::accent()
+                    } else {
+                        theme::ink_3()
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .child(Input::new(&self.search_input).appearance(false)),
+            )
+            .when(has_query, |box_el| {
+                box_el.child(
+                    div()
+                        .id("vid-inpage-search-clear")
+                        .flex_none()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded_full()
+                        .bg(theme::wash())
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .text_color(theme::ink_2())
+                        .cursor_pointer()
+                        .key_context(widgets::CONTROL_CONTEXT)
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
+                        .on_key_down(cx.listener(|this, event, window, cx| {
+                            if widgets::is_keyboard_activate(event) {
+                                cx.stop_propagation();
+                                this.clear_inpage_search(window, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_inpage_search(window, cx);
+                        }))
+                        .child("✕"),
+                )
+            })
+            .when(has_visible, |box_el| {
+                box_el.child(
+                    div()
+                        .id("vid-search-scope-pill")
+                        .flex_none()
+                        .h(px(24.))
+                        .px(px(7.5))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(if self.search_scope_all {
+                            theme::alpha(theme::accent(), 0.34)
+                        } else {
+                            theme::rule()
+                        })
+                        .bg(if self.search_scope_all {
+                            theme::alpha(theme::accent(), 0.10)
+                        } else {
+                            theme::wash()
+                        })
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if self.search_scope_all {
+                            theme::accent()
+                        } else {
+                            theme::ink_2()
+                        })
+                        .cursor_pointer()
+                        .key_context(widgets::CONTROL_CONTEXT)
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
+                        .on_key_down(cx.listener(|this, event, _, cx| {
+                            if widgets::is_keyboard_activate(event) {
+                                cx.stop_propagation();
+                                this.toggle_search_scope(cx);
+                            }
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_search_scope(cx);
+                        }))
+                        .child(scope_label),
+                )
+            });
+
+        let btn_pad_x = if is_ultra_narrow { 9. } else { 12. };
+        let right_actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(if is_ultra_narrow { 5. } else { 7. }))
+            .when(show_adult_toggle, |row| {
+                row.child(
+                    div()
+                        .id("vid-toggle-adult-btn")
+                        .h(px(34.))
+                        .px(px(if is_ultra_narrow { 8. } else { 10. }))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if self.show_adult {
+                            theme::alpha(rose, 0.55)
+                        } else {
+                            theme::rule()
+                        })
+                        .bg(if self.show_adult {
+                            theme::alpha(rose, 0.14)
+                        } else {
+                            theme::wash()
+                        })
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if self.show_adult {
+                            rose
+                        } else {
+                            theme::ink_3()
+                        })
+                        .cursor_pointer()
+                        .key_context(widgets::CONTROL_CONTEXT)
+                        .tab_index(0)
+                        .focus_visible(widgets::focus_ring_style)
+                        .on_key_down(cx.listener(|this, event, _, cx| {
+                            if widgets::is_keyboard_activate(event) {
+                                cx.stop_propagation();
+                                this.toggle_show_adult(cx);
+                            }
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_show_adult(cx);
+                        }))
+                        .child(widgets::dot(
+                            if self.show_adult {
+                                rose
+                            } else {
+                                theme::alpha(theme::ink(), 0.25)
+                            },
+                            5.5,
+                        ))
+                        .child("18+"),
+                )
+            })
+            .child(
+                div()
+                    .id("vid-open-follow-btn")
+                    .h(px(34.))
+                    .px(px(btn_pad_x))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if follow_active {
+                        theme::alpha(theme::accent(), 0.5)
+                    } else {
+                        theme::rule()
+                    })
+                    .bg(if follow_active {
+                        theme::alpha(theme::accent(), 0.14)
+                    } else {
+                        theme::wash()
+                    })
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.5))
+                    .text_size(px(12.8))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if follow_active {
+                        theme::accent()
+                    } else {
+                        theme::ink_2()
+                    })
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_key_down(cx.listener(|this, event, window, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.toggle_follow_view(window, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_follow_view(window, cx);
+                    }))
+                    .child(tr!("★ 追更", "★ 追更", "★ Follow"))
+                    .when_some(follow_badge, |btn, (badge, has_new)| {
+                        btn.child(
+                            widgets::mono(div())
+                                .px(px(5.5))
+                                .h(px(17.))
+                                .rounded_full()
+                                .bg(if has_new {
+                                    theme::alpha(theme::accent(), 0.22)
+                                } else {
+                                    theme::sunken()
+                                })
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.8))
+                                .text_color(if has_new {
+                                    theme::accent()
+                                } else {
+                                    theme::ink_3()
+                                })
+                                .child(badge),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("vid-open-source-mgr-btn")
+                    .h(px(34.))
+                    .px(px(btn_pad_x))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(theme::outline())
+                    .bg(theme::wash())
+                    .hover(|s| {
+                        s.bg(theme::hover())
+                            .border_color(theme::alpha(theme::accent(), 0.48))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.8))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink())
+                    .cursor_pointer()
+                    .key_context(widgets::CONTROL_CONTEXT)
+                    .tab_index(0)
+                    .focus_visible(widgets::focus_ring_style)
+                    .on_key_down(cx.listener(|this, event, _, cx| {
+                        if widgets::is_keyboard_activate(event) {
+                            cx.stop_propagation();
+                            this.open_instances_modal(InstanceContractKind::Video, false, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_instances_modal(InstanceContractKind::Video, false, cx);
+                    }))
+                    .child(tr!("片源管理", "片源管理", "Sources")),
+            );
+
+        if is_narrow {
+            return div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .px(px(STAGE_PAD_X))
+                .pt(px(10.))
+                .pb(px(10.))
+                .border_b_1()
+                .border_color(theme::rule())
+                .bg(theme::alpha(theme::bg(), 0.42))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(mode_switcher)
+                        .child(right_actions),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(source_picker_pill)
+                        .child(search_box),
+                );
+        }
+
         div()
             .flex_none()
             .w_full()
@@ -273,7 +661,6 @@ impl VideoState {
             .items_center()
             .justify_between()
             .gap(px(10.))
-            // 左侧主区（模式切换 + 片源胶囊 + 弹性搜索框）自动压缩，永不把右侧按钮挤出视口
             .child(
                 div()
                     .flex_1()
@@ -283,352 +670,10 @@ impl VideoState {
                     .gap(px(10.))
                     .child(mode_switcher)
                     .child(div().flex_none().w(px(1.)).h(px(18.)).bg(theme::rule()))
-                    // 单片源切换胶囊
-                    .child(
-                        div()
-                            .id("vid-source-picker-btn")
-                            .flex_shrink(1.)
-                            .min_w(px(88.))
-                            .h(px(34.))
-                            .px(px(11.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(if self.source_dropdown_open {
-                                theme::alpha(theme::accent(), 0.52)
-                            } else {
-                                theme::outline()
-                            })
-                            .bg(if self.source_dropdown_open {
-                                theme::alpha(theme::accent(), 0.12)
-                            } else {
-                                theme::wash()
-                            })
-                            .hover(|s| s.bg(theme::hover()).border_color(theme::outline()))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::ink())
-                            .cursor_pointer()
-                            .key_context(widgets::CONTROL_CONTEXT)
-                            .tab_index(0)
-                            .focus_visible(widgets::focus_ring_style)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_key_down(cx.listener(|this, event, window, cx| {
-                                if widgets::is_keyboard_activate(event) {
-                                    cx.stop_propagation();
-                                    this.toggle_source_dropdown(window, cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_source_dropdown(window, cx);
-                            }))
-                            .child(widgets::dot(source_dot_color, 7.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .max_w(px(if compact { 108. } else { 140. }))
-                                    .truncate()
-                                    .child(source_label),
-                            )
-                            .when_some(source_latency, |pill, lat| {
-                                pill.child(
-                                    widgets::mono(div())
-                                        .flex_none()
-                                        .text_size(px(11.))
-                                        .text_color(theme::ink_3())
-                                        .child(lat),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(10.5))
-                                    .text_color(theme::ink_3())
-                                    .child(if self.source_dropdown_open {
-                                        "▴"
-                                    } else {
-                                        "▾"
-                                    }),
-                            ),
-                    )
-                    // 纯净页内流式搜索框（输入框 → ✕ 清空 → 范围切换胶囊）
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(140.))
-                            .max_w(px(580.))
-                            .h(px(34.))
-                            .pl(px(10.))
-                            .pr(px(5.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(if has_query {
-                                theme::alpha(theme::accent(), 0.52)
-                            } else {
-                                theme::outline()
-                            })
-                            .bg(theme::sunken())
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(Icon::new(IconName::Search).size(px(14.)).text_color(
-                                if has_query {
-                                    theme::accent()
-                                } else {
-                                    theme::ink_3()
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(13.))
-                                    .child(Input::new(&self.search_input).appearance(false)),
-                            )
-                            .when(has_query, |box_el| {
-                                box_el.child(
-                                    div()
-                                        .id("vid-inpage-search-clear")
-                                        .flex_none()
-                                        .w(px(20.))
-                                        .h(px(20.))
-                                        .rounded_full()
-                                        .bg(theme::wash())
-                                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.))
-                                        .text_color(theme::ink_2())
-                                        .cursor_pointer()
-                                        .key_context(widgets::CONTROL_CONTEXT)
-                                        .tab_index(0)
-                                        .focus_visible(widgets::focus_ring_style)
-                                        .on_key_down(cx.listener(|this, event, window, cx| {
-                                            if widgets::is_keyboard_activate(event) {
-                                                cx.stop_propagation();
-                                                this.clear_inpage_search(window, cx);
-                                            }
-                                        }))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.clear_inpage_search(window, cx);
-                                        }))
-                                        .child("✕"),
-                                )
-                            })
-                            .when(has_visible, |box_el| {
-                                box_el.child(
-                                    div()
-                                        .id("vid-search-scope-pill")
-                                        .flex_none()
-                                        .h(px(24.))
-                                        .px(px(7.5))
-                                        .rounded(px(7.))
-                                        .border_1()
-                                        .border_color(if self.search_scope_all {
-                                            theme::alpha(theme::accent(), 0.34)
-                                        } else {
-                                            theme::rule()
-                                        })
-                                        .bg(if self.search_scope_all {
-                                            theme::alpha(theme::accent(), 0.10)
-                                        } else {
-                                            theme::wash()
-                                        })
-                                        .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.2))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if self.search_scope_all {
-                                            theme::accent()
-                                        } else {
-                                            theme::ink_2()
-                                        })
-                                        .cursor_pointer()
-                                        .key_context(widgets::CONTROL_CONTEXT)
-                                        .tab_index(0)
-                                        .focus_visible(widgets::focus_ring_style)
-                                        .on_key_down(cx.listener(|this, event, _, cx| {
-                                            if widgets::is_keyboard_activate(event) {
-                                                cx.stop_propagation();
-                                                this.toggle_search_scope(cx);
-                                            }
-                                        }))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_search_scope(cx);
-                                        }))
-                                        .child(scope_label),
-                                )
-                            }),
-                    ),
+                    .child(source_picker_pill)
+                    .child(search_box),
             )
-            // 右侧：[18+] 开关 + [★ 追更] + [片源管理]（固定完整展示，永不裁切）
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .when(show_adult_toggle, |row| {
-                        row.child(
-                            div()
-                                .id("vid-toggle-adult-btn")
-                                .h(px(34.))
-                                .px(px(10.))
-                                .rounded(px(10.))
-                                .border_1()
-                                .border_color(if self.show_adult {
-                                    theme::alpha(rose, 0.55)
-                                } else {
-                                    theme::rule()
-                                })
-                                .bg(if self.show_adult {
-                                    theme::alpha(rose, 0.14)
-                                } else {
-                                    theme::wash()
-                                })
-                                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if self.show_adult {
-                                    rose
-                                } else {
-                                    theme::ink_3()
-                                })
-                                .cursor_pointer()
-                                .key_context(widgets::CONTROL_CONTEXT)
-                                .tab_index(0)
-                                .focus_visible(widgets::focus_ring_style)
-                                .on_key_down(cx.listener(|this, event, _, cx| {
-                                    if widgets::is_keyboard_activate(event) {
-                                        cx.stop_propagation();
-                                        this.toggle_show_adult(cx);
-                                    }
-                                }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_show_adult(cx);
-                                }))
-                                .child(widgets::dot(
-                                    if self.show_adult {
-                                        rose
-                                    } else {
-                                        theme::alpha(theme::ink(), 0.25)
-                                    },
-                                    5.5,
-                                ))
-                                .child("18+"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("vid-open-follow-btn")
-                            .h(px(34.))
-                            .px(px(12.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(if follow_active {
-                                theme::alpha(theme::accent(), 0.5)
-                            } else {
-                                theme::rule()
-                            })
-                            .bg(if follow_active {
-                                theme::alpha(theme::accent(), 0.14)
-                            } else {
-                                theme::wash()
-                            })
-                            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(12.8))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if follow_active {
-                                theme::accent()
-                            } else {
-                                theme::ink_2()
-                            })
-                            .cursor_pointer()
-                            .key_context(widgets::CONTROL_CONTEXT)
-                            .tab_index(0)
-                            .focus_visible(widgets::focus_ring_style)
-                            .on_key_down(cx.listener(|this, event, _, cx| {
-                                if widgets::is_keyboard_activate(event) {
-                                    cx.stop_propagation();
-                                    this.toggle_follow_view(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_follow_view(cx);
-                            }))
-                            .child(tr!("★ 追更", "★ 追更", "★ Follow"))
-                            .when_some(follow_badge, |btn, (badge, has_new)| {
-                                btn.child(
-                                    widgets::mono(div())
-                                        .px(px(5.5))
-                                        .h(px(17.))
-                                        .rounded_full()
-                                        .bg(if has_new {
-                                            theme::alpha(theme::accent(), 0.22)
-                                        } else {
-                                            theme::sunken()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(10.8))
-                                        .text_color(if has_new {
-                                            theme::accent()
-                                        } else {
-                                            theme::ink_3()
-                                        })
-                                        .child(badge),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("vid-open-source-mgr-btn")
-                            .h(px(34.))
-                            .px(px(12.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(theme::outline())
-                            .bg(theme::wash())
-                            .hover(|s| {
-                                s.bg(theme::hover())
-                                    .border_color(theme::alpha(theme::accent(), 0.48))
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .text_size(px(12.8))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::ink())
-                            .cursor_pointer()
-                            .key_context(widgets::CONTROL_CONTEXT)
-                            .tab_index(0)
-                            .focus_visible(widgets::focus_ring_style)
-                            .on_key_down(cx.listener(|this, event, _, cx| {
-                                if widgets::is_keyboard_activate(event) {
-                                    cx.stop_propagation();
-                                    this.open_instances_modal(
-                                        InstanceContractKind::Video,
-                                        false,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_instances_modal(InstanceContractKind::Video, false, cx);
-                            }))
-                            .child(tr!("片源管理", "片源管理", "Sources")),
-                    ),
-            )
+            .child(right_actions)
     }
 
     /// 30–100 片源工业级切换浮层：顶部实时快筛 + 固定最大高度独立滚动列表 + 吸底「管理与批量导入片源」。
@@ -828,21 +873,28 @@ impl VideoState {
             }
         };
 
+        let is_narrow = viewport_width < NARROW_THEATER_BREAKPOINT;
+        let dd_w = 348.0_f32.min((viewport_width - STAGE_PAD_X * 2.).max(260.));
+        let dd_top = if is_narrow { 94. } else { 50. };
         let switcher_w = if matches!(crate::i18n::current(), solen_app::Language::English) {
             236.
         } else {
             216.
         };
-        let dd_left = (STAGE_PAD_X + switcher_w + 21.)
-            .min((viewport_width - 348. - STAGE_PAD_X).max(STAGE_PAD_X));
+        let dd_left = if is_narrow {
+            STAGE_PAD_X
+        } else {
+            (STAGE_PAD_X + switcher_w + 21.)
+                .min((viewport_width - dd_w - STAGE_PAD_X).max(STAGE_PAD_X))
+        };
 
         div()
             .id("vid-source-dropdown-panel")
             .occlude()
             .absolute()
-            .top(px(50.))
+            .top(px(dd_top))
             .left(px(dd_left))
-            .w(px(348.))
+            .w(px(dd_w))
             .rounded(px(CONTAINER_RADIUS + 2.))
             .border_1()
             .border_color(theme::outline())
@@ -1009,7 +1061,11 @@ impl VideoState {
     }
 
     /// 40+ 平铺分类大站的 8 列无边框矩阵展开浮层（左右与海报墙精确对齐）。
-    fn render_flat_categories_popover(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn render_flat_categories_popover(
+        &self,
+        viewport_width: f32,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let primaries = &self.catalog_tree.primaries;
         if primaries.len() <= 1 {
             return None;
@@ -1082,12 +1138,18 @@ impl VideoState {
             .unwrap_or_default();
         let total = primaries.len().saturating_sub(1);
 
+        let pop_top = if viewport_width < NARROW_THEATER_BREAKPOINT {
+            142.
+        } else {
+            100.
+        };
+
         Some(
             div()
                 .id("vid-flat-categories-popover")
                 .occlude()
                 .absolute()
-                .top(px(100.))
+                .top(px(pop_top))
                 .left(px(STAGE_PAD_X))
                 .right(px(STAGE_PAD_X))
                 .max_h(px(420.))
@@ -1155,6 +1217,7 @@ impl VideoState {
     fn render_filter_dropdown(
         &self,
         menu: VideoFilterMenu,
+        viewport_width: f32,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let filters = self.catalog_tree.filters.as_ref()?;
@@ -1264,12 +1327,18 @@ impl VideoState {
             })
             .collect();
 
+        let pop_top = if viewport_width < NARROW_THEATER_BREAKPOINT {
+            142.
+        } else {
+            100.
+        };
+
         Some(
             div()
                 .id("vid-filter-dropdown-panel")
                 .occlude()
                 .absolute()
-                .top(px(100.))
+                .top(px(pop_top))
                 .right(px(right_offset))
                 .w(px(164.))
                 .max_h(px(300.))
@@ -1393,8 +1462,8 @@ impl VideoState {
                             Kind::Secondary,
                         )
                         .size(Size::Small)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_follow_view(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_follow_view(window, cx);
                         })),
                     )
                     .child(
@@ -2108,8 +2177,8 @@ impl VideoState {
         let q = self.search_query.trim().to_owned();
         let works = Arc::clone(&self.search_works_arc);
         let magnets = self.search_magnets.clone();
-        let total = self.search_total_video_sources;
-        let done = self.search_completed_video_sources;
+        let total = self.search_total_sources;
+        let done = self.search_completed_sources;
         let ratio = if !self.search_loading {
             1.0_f32
         } else if total > 0 {
@@ -2128,6 +2197,13 @@ impl VideoState {
             } else {
                 tr_format!("正在搜索「{q}」…", "正在搜尋「{q}」…", "Searching \"{q}\"…")
             }
+        } else if works.is_empty() && !magnets.is_empty() {
+            tr_format!(
+                "「{q}」共找到 {} 条磁力资源",
+                "「{q}」共找到 {} 條磁力資源",
+                "{} magnet release(s) for \"{q}\"",
+                magnets.len()
+            )
         } else {
             tr_format!(
                 "「{q}」共找到 {} 部作品",
@@ -2143,11 +2219,21 @@ impl VideoState {
                 meta_parts.push(tr_format!(
                     "已找到 {} 部",
                     "已找到 {} 部",
-                    "{} found",
+                    "{} works",
                     works.len()
                 ));
             }
+            if !magnets.is_empty() {
+                meta_parts.push(tr_format!(
+                    "{} 条磁力",
+                    "{} 條磁力",
+                    "{} magnets",
+                    magnets.len()
+                ));
+            }
         } else {
+            let checked_done = self.search_statuses.len();
+            let checked_total = total.max(checked_done);
             let ok_cnt = self
                 .search_statuses
                 .iter()
@@ -2168,11 +2254,11 @@ impl VideoState {
                     )
                 })
                 .count();
-            if total > 0 {
+            if checked_total > 0 {
                 meta_parts.push(tr_format!(
-                    "已检查 {total} 个片源（{ok_cnt} 个可用）",
-                    "已檢查 {total} 個片源（{ok_cnt} 個可用）",
-                    "Checked {total} source(s) ({ok_cnt} available)"
+                    "已检查 {checked_done}/{checked_total} 个片源 · {ok_cnt} 个可用",
+                    "已檢查 {checked_done}/{checked_total} 個片源 · {ok_cnt} 個可用",
+                    "Checked {checked_done}/{checked_total} source(s) · {ok_cnt} available"
                 ));
             }
             if let Some(elapsed) = self.search_elapsed_ms {
@@ -2319,116 +2405,494 @@ impl VideoState {
         };
 
         let magnet_block = (!magnets.is_empty()).then(|| {
-            let rows: Vec<AnyElement> = magnets
-                .iter()
-                .take(8)
+            let spec_filter = self.search_magnet_spec_filter.as_deref();
+            let active_sort = self.search_magnet_sort;
+            let filtered = filter_and_sort_magnets(&magnets, spec_filter, active_sort);
+            let total_all = magnets.len();
+            let total_filtered = filtered.len();
+            let limit = self.search_magnet_limit.max(DEFAULT_MAGNET_RENDER_LIMIT);
+            let shown_count = total_filtered.min(limit);
+            let remaining = total_filtered.saturating_sub(shown_count);
+            let has_cloud = self.has_cloud_offload_plugin(cx);
+
+            let specs: [(Option<&'static str>, &'static str); 5] = [
+                (None, tr!("全部", "全部", "All")),
+                (Some("4K"), "4K UHD"),
+                (Some("1080P"), "1080P"),
+                (Some("REMUX"), tr!("原盘 REMUX", "原盤 REMUX", "REMUX")),
+                (Some("SUB"), tr!("中字", "中字", "Chinese Sub")),
+            ];
+            let sort_options: [(MagnetSortOrder, &'static str); 3] = [
+                (
+                    MagnetSortOrder::Seeders,
+                    tr!("做种健康度", "做種健康度", "Seeders"),
+                ),
+                (
+                    MagnetSortOrder::Size,
+                    tr!("文件体积", "檔案大小", "Size"),
+                ),
+                (
+                    MagnetSortOrder::Published,
+                    tr!("发布时间", "發佈時間", "Published"),
+                ),
+            ];
+
+            let header_toolbar = div()
+                .pt(px(8.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::ink())
+                                .child(if spec_filter.is_some() {
+                                    tr_format!(
+                                        "关联磁力资源 ({total_filtered}/{total_all})",
+                                        "關聯磁力資源 ({total_filtered}/{total_all})",
+                                        "Matching Magnets ({total_filtered}/{total_all})"
+                                    )
+                                } else {
+                                    tr_format!(
+                                        "关联磁力资源 ({total_all})",
+                                        "關聯磁力資源 ({total_all})",
+                                        "Matching Magnets ({total_all})"
+                                    )
+                                }),
+                        )
+                        .children(specs.into_iter().enumerate().map(|(s_idx, (code, label))| {
+                            let on = spec_filter == code;
+                            let code_owned = code.map(str::to_owned);
+                            div()
+                                .id(SharedString::from(format!("vid-qbt-spec-{s_idx}")))
+                                .h(px(25.))
+                                .px(px(9.5))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if on {
+                                    theme::alpha(theme::accent(), 0.48)
+                                } else {
+                                    theme::rule()
+                                })
+                                .bg(if on {
+                                    theme::alpha(theme::accent(), 0.14)
+                                } else {
+                                    theme::wash()
+                                })
+                                .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .text_color(if on { theme::accent() } else { theme::ink_2() })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.search_magnet_spec_filter = code_owned.clone();
+                                    this.search_magnet_limit = DEFAULT_MAGNET_RENDER_LIMIT;
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme::ink_3())
+                                .child(tr!("排序：", "排序：", "Sort:")),
+                        )
+                        .children(sort_options.into_iter().enumerate().map(
+                            |(o_idx, (order, label))| {
+                                let on = active_sort == order;
+                                div()
+                                    .id(SharedString::from(format!("vid-qbt-sort-{o_idx}")))
+                                    .h(px(25.))
+                                    .px(px(9.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(if on {
+                                        theme::alpha(theme::accent(), 0.48)
+                                    } else {
+                                        theme::rule()
+                                    })
+                                    .bg(if on {
+                                        theme::alpha(theme::accent(), 0.14)
+                                    } else {
+                                        theme::wash()
+                                    })
+                                    .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .text_color(if on { theme::accent() } else { theme::ink_2() })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.search_magnet_sort = order;
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            },
+                        )),
+                );
+
+            let rows: Vec<AnyElement> = filtered
+                .into_iter()
+                .take(limit)
                 .enumerate()
                 .map(|(idx, item)| {
+                    let tags = extract_release_tags(&item.name);
                     let dl_item = item.clone();
                     let st_item = item.clone();
+                    let cloud_item = item.clone();
+                    let files_item = item.clone();
+                    let hash_for_all = item.infohash.clone();
+                    let expanded = self.search_magnet_expanded_files.get(&item.infohash);
+                    let show_all_files = self
+                        .search_magnet_expanded_all_files
+                        .contains(&item.infohash);
+                    let loading_files = self.search_magnet_loading_files_hash.as_deref()
+                        == Some(item.infohash.as_str());
+                    let pub_date = item
+                        .published_at
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(16).collect::<String>());
+
                     div()
                         .px(px(14.))
-                        .py(px(10.))
+                        .py(px(11.))
                         .rounded(px(CONTROL_RADIUS + 2.))
                         .border_1()
                         .border_color(theme::rule())
                         .bg(theme::wash())
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
+                        .flex_col()
+                        .gap(px(9.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::ink())
-                                        .child(item.name.clone()),
-                                )
-                                .child(
-                                    widgets::mono(div())
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.))
-                                        .text_size(px(11.8))
-                                        .text_color(theme::ink_3())
-                                        .child(format::bytes(item.size))
-                                        .child(div().text_color(theme::ink_2()).child(tr_format!(
-                                            "{} 做种",
-                                            "{} 做種",
-                                            "{} seeds",
-                                            item.seeders
-                                        )))
-                                        .child(tr_format!(
-                                            "{} 个磁力源命中",
-                                            "{} 個磁力源命中",
-                                            "{} source(s)",
-                                            item.hit_sources.len()
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .justify_between()
+                                .gap(px(12.))
                                 .child(
-                                    Button::new(
-                                        SharedString::from(format!("vid-qbt-stream-{idx}")),
-                                        tr!("▶ 边下边播", "▶ 邊下邊播", "▶ Stream"),
-                                        Kind::Secondary,
-                                    )
-                                    .size(Size::Small)
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.enqueue_magnet_item(st_item.clone(), true, cx);
-                                        },
-                                    )),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.2))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::ink())
+                                                .child(item.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .children(tags.into_iter().enumerate().map(
+                                                    |(ti, t)| {
+                                                        let accent_tag = ti == 0;
+                                                        div()
+                                                            .px(px(6.5))
+                                                            .py(px(1.))
+                                                            .rounded(px(5.))
+                                                            .border_1()
+                                                            .border_color(if accent_tag {
+                                                                theme::alpha(theme::accent(), 0.42)
+                                                            } else {
+                                                                theme::rule()
+                                                            })
+                                                            .bg(if accent_tag {
+                                                                theme::alpha(theme::accent(), 0.12)
+                                                            } else {
+                                                                theme::sunken()
+                                                            })
+                                                            .text_size(px(10.8))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(if accent_tag {
+                                                                theme::accent()
+                                                            } else {
+                                                                theme::ink_2()
+                                                            })
+                                                            .child(t)
+                                                    },
+                                                ))
+                                                .child(
+                                                    widgets::mono(div())
+                                                        .text_size(px(11.8))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::ink())
+                                                        .child(format::bytes(item.size)),
+                                                )
+                                                .child(render_seeder_signal(item.seeders))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme::ink_3())
+                                                        .child(tr_format!(
+                                                            "{} 个磁力源命中",
+                                                            "{} 個磁力源命中",
+                                                            "{} source(s)",
+                                                            item.hit_sources.len()
+                                                        )),
+                                                )
+                                                .when_some(pub_date, |meta, dt| {
+                                                    meta.child(
+                                                        widgets::mono(div())
+                                                            .text_size(px(11.2))
+                                                            .text_color(theme::ink_3())
+                                                            .child(dt),
+                                                    )
+                                                })
+                                                .when(
+                                                    item.files_count.is_some_and(|c| c > 0),
+                                                    |meta| {
+                                                        meta.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "vid-qbt-files-{idx}"
+                                                                )))
+                                                                .text_size(px(11.5))
+                                                                .text_color(theme::ink_2())
+                                                                .underline()
+                                                                .hover(|s| {
+                                                                    s.text_color(theme::accent())
+                                                                })
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.load_search_magnet_files(
+                                                                            files_item.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(if loading_files {
+                                                                    tr!(
+                                                                        "读取文件中…",
+                                                                        "讀取檔案中…",
+                                                                        "Loading files…"
+                                                                    )
+                                                                    .to_owned()
+                                                                } else {
+                                                                    tr_format!(
+                                                                        "{} 个文件",
+                                                                        "{} 個檔案",
+                                                                        "{} files",
+                                                                        item.files_count
+                                                                            .unwrap_or(0)
+                                                                    )
+                                                                }),
+                                                        )
+                                                    },
+                                                ),
+                                        ),
                                 )
                                 .child(
-                                    Button::new(
-                                        SharedString::from(format!("vid-qbt-dl-{idx}")),
-                                        tr!("↓ 下载", "↓ 下載", "↓ Download"),
-                                        Kind::Primary,
-                                    )
-                                    .size(Size::Small)
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.enqueue_magnet_item(dl_item.clone(), false, cx);
-                                        },
-                                    )),
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            Button::new(
+                                                SharedString::from(format!("vid-qbt-stream-{idx}")),
+                                                tr!("▶ 边下边播", "▶ 邊下邊播", "▶ Stream"),
+                                                Kind::Secondary,
+                                            )
+                                            .size(Size::Small)
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.enqueue_magnet_item(
+                                                        st_item.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new(
+                                                SharedString::from(format!("vid-qbt-dl-{idx}")),
+                                                tr!("↓ 下载", "↓ 下載", "↓ Download"),
+                                                Kind::Primary,
+                                            )
+                                            .size(Size::Small)
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.enqueue_magnet_item(
+                                                        dl_item.clone(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .when(has_cloud, |acts| {
+                                            acts.child(
+                                                Button::new(
+                                                    SharedString::from(format!(
+                                                        "vid-qbt-cloud-{idx}"
+                                                    )),
+                                                    tr!("☁ 云离线", "☁ 雲離線", "☁ Cloud"),
+                                                    Kind::Secondary,
+                                                )
+                                                .size(Size::Small)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.offload_magnet_item(
+                                                        cloud_item.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        }),
                                 ),
                         )
+                        .when_some(expanded, |card, files| {
+                            let file_cap = if show_all_files { files.len() } else { 16 };
+                            let hidden_files = files.len().saturating_sub(file_cap);
+                            card.child(
+                                div()
+                                    .pt(px(8.))
+                                    .border_t_1()
+                                    .border_color(theme::rule())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .children(files.iter().take(file_cap).map(|f| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.))
+                                            .text_size(px(11.4))
+                                            .text_color(theme::ink_3())
+                                            .child(div().truncate().child(f.path.clone()))
+                                            .child(
+                                                widgets::mono(div())
+                                                    .flex_none()
+                                                    .child(format::bytes(f.size)),
+                                            )
+                                    }))
+                                    .when(hidden_files > 0, |col| {
+                                        let total_f = files.len();
+                                        col.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "vid-qbt-files-all-{idx}"
+                                                )))
+                                                .pt(px(2.))
+                                                .text_size(px(11.4))
+                                                .text_color(theme::accent())
+                                                .hover(|s| s.underline())
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.search_magnet_expanded_all_files
+                                                        .insert(hash_for_all.clone());
+                                                    cx.notify();
+                                                }))
+                                                .child(tr_format!(
+                                                    "展开全部 {total_f} 个文件（还有 {hidden_files} 个）",
+                                                    "展開全部 {total_f} 個檔案（還有 {hidden_files} 個）",
+                                                    "Show all {total_f} files ({hidden_files} more)"
+                                                )),
+                                        )
+                                    }),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect();
 
+            let empty_filter_hint = rows.is_empty().then(|| {
+                div()
+                    .py(px(28.))
+                    .text_center()
+                    .text_size(px(12.5))
+                    .text_color(theme::ink_3())
+                    .child(tr!(
+                        "当前规格筛选下无匹配的磁力资源",
+                        "目前規格篩選下無符合的磁力資源",
+                        "No magnet releases match the selected filter"
+                    ))
+            });
+
+            let more_footer = (remaining > 0).then(|| {
+                div()
+                    .pt(px(4.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .when(remaining > MAGNET_RENDER_PAGE_STEP, |row| {
+                        let step = MAGNET_RENDER_PAGE_STEP;
+                        row.child(
+                            Button::new(
+                                "vid-qbt-show-more",
+                                tr_format!(
+                                    "显示更多 (+{step})",
+                                    "顯示更多 (+{step})",
+                                    "Show more (+{step})"
+                                ),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.search_magnet_limit = this
+                                    .search_magnet_limit
+                                    .max(DEFAULT_MAGNET_RENDER_LIMIT)
+                                    .saturating_add(step);
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(
+                        Button::new(
+                            "vid-qbt-expand-all",
+                            tr_format!(
+                                "展开全部 {total_filtered} 条（剩余 {remaining} 条）",
+                                "展開全部 {total_filtered} 條（剩餘 {remaining} 條）",
+                                "Show all {total_filtered} ({remaining} more)"
+                            ),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.search_magnet_limit = total_filtered;
+                            cx.notify();
+                        })),
+                    )
+            });
+
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .pt(px(8.))
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::ink_2())
-                        .child(tr_format!(
-                            "关联磁力资源 ({})",
-                            "關聯磁力資源 ({})",
-                            "Matching Magnets ({})",
-                            magnets.len()
-                        )),
-                )
+                .gap(px(9.))
+                .child(header_toolbar)
+                .children(empty_filter_hint)
                 .children(rows)
+                .children(more_footer)
         });
 
         div()
@@ -3540,6 +4004,7 @@ fn localize_source_failure_reason(raw: &str) -> String {
 }
 
 fn followed_to_merged_work(fw: &FollowedWork) -> MergedVideoWork {
+    let ep_count = fw.unique_episode_count();
     let badge = if fw.new_episodes_count > 0 {
         Some(tr_format!(
             "有 {} 集新更新",
@@ -3547,12 +4012,12 @@ fn followed_to_merged_work(fw: &FollowedWork) -> MergedVideoWork {
             "{} new episode(s)",
             fw.new_episodes_count
         ))
-    } else if !fw.known_episodes.is_empty() {
+    } else if ep_count > 0 {
         Some(tr_format!(
             "已更新至 {} 集",
             "已更新至 {} 集",
             "{} episodes",
-            fw.known_episodes.len()
+            ep_count
         ))
     } else {
         None
@@ -3566,7 +4031,7 @@ fn followed_to_merged_work(fw: &FollowedWork) -> MergedVideoWork {
         language: None,
         poster: fw.poster.clone(),
         summary: None,
-        episodes_total: u32::try_from(fw.known_episodes.len()).ok(),
+        episodes_total: u32::try_from(ep_count).ok(),
         rating: None,
         update_badge: badge,
         identities: fw.identities.clone(),
