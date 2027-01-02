@@ -973,6 +973,14 @@ fn localize_exact_backend(trimmed: &str, lang: Language) -> Option<&'static str>
             "多源外掛呼叫缺少有效執行個體識別碼",
             "Multi-source plugin call is missing a valid instance ID",
         ),
+        "当前任务未等待此插件登录" => (
+            "目前任務未等待此外掛登入",
+            "This task is not waiting for sign-in on this plugin",
+        ),
+        "请先登录支持 eD2k 的云离线插件后再继续" => (
+            "請先登入支援 eD2k 的雲離線外掛後再繼續",
+            "Sign in to a cloud offload plugin supporting eD2k before continuing",
+        ),
 
         // 代理、SOCKS5 与安全拦截
         "代理地址缺少有效主机或端口" => (
@@ -1670,6 +1678,41 @@ fn localize_structured_backend(trimmed: &str, lang: Language) -> Option<String> 
             }
         });
     }
+    if let Some(id) = trimmed
+        .strip_prefix("未找到云离线插件 ")
+        .and_then(|s| s.strip_suffix("：已保留全部已下载分片与进度，请安装并启用该插件后继续"))
+    {
+        return Some(match lang {
+            Language::Hans => trimmed.to_owned(),
+            Language::Hant => {
+                format!(
+                    "找不到雲離線外掛 {id}：已保留全部已下載分片與進度，請安裝並啟用該外掛後繼續"
+                )
+            }
+            Language::English => {
+                format!(
+                    "Cloud offload plugin {id} was not found; downloaded shards and progress are preserved. Install and enable the plugin to resume."
+                )
+            }
+        });
+    }
+    if let Some(name) = trimmed.strip_prefix("云离线插件「").and_then(|s| {
+        s.strip_suffix("」尚未登录有效账号，请登录后继续（已保留全部已下载分片与进度）")
+    }) {
+        return Some(match lang {
+            Language::Hans => trimmed.to_owned(),
+            Language::Hant => {
+                format!(
+                    "雲離線外掛「{name}」尚未登入有效帳號，請登入後繼續（已保留全部已下載分片與進度）"
+                )
+            }
+            Language::English => {
+                format!(
+                    "Cloud offload plugin \"{name}\" has no signed-in account; sign in to resume (downloaded shards and progress are preserved)."
+                )
+            }
+        });
+    }
     None
 }
 
@@ -2117,6 +2160,11 @@ mod tests {
                 "插件无法运行：hello 自检超过 10 秒未响应",
                 "外掛無法執行：hello 自我檢查超過 10 秒未回應",
                 "Plugin cannot run: hello self-check timed out after 10 s",
+            ),
+            (
+                "当前任务未等待此插件登录",
+                "目前任務未等待此外掛登入",
+                "This task is not waiting for sign-in on this plugin",
             ),
         ];
 

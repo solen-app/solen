@@ -52,6 +52,11 @@ pub enum Act {
     OpenCloudPlugins {
         primary: bool,
     },
+    /// 云离线插件尚未登录有效账号时：打开插件管理定位到该插件完成账号登录
+    CloudPluginSignIn {
+        plugin_id: String,
+        name: String,
+    },
     /// 照舞台上的选择开始（主操作）：`label` 写在按钮上，`detail` 为按钮上的小字；`ready` 为 false 时不可用
     Start {
         label: String,
@@ -303,8 +308,9 @@ pub(super) fn planned(row: &Row, around: &Around<'_>) -> Vec<Act> {
             }
             if let Some(unlogged) = matching.first() {
                 if unlogged.requires_account {
-                    acts.push(Act::PluginLogin {
-                        plugin: unlogged.plugin_id.clone(),
+                    acts.push(Act::CloudPluginSignIn {
+                        plugin_id: unlogged.plugin_id.clone(),
+                        name: unlogged.name.clone(),
                     });
                 } else {
                     acts.push(Act::ViewPlugin {
@@ -1056,14 +1062,30 @@ mod tests {
             ]
         );
 
+        // 3. 已安装但尚未登录的云离线插件：生成专用 CloudPluginSignIn（跳转插件详情页登录，绝不误走舞台等待态 PluginLogin）
         a.cloud_plugins = vec![solen_app::CloudPluginOption {
             plugin_id: "pikpak-cloud".into(),
             name: "PikPak".into(),
             schemes: vec![solen_app::plugin::CloudScheme::Magnet],
             requires_account: true,
-            account_id: Some("acc-1".into()),
-            ready: true,
+            account_id: None,
+            ready: false,
         }];
+        assert_eq!(
+            planned(&unfinished_cloud, &a),
+            [
+                DISCARD,
+                Act::Do(Action::LocalTorrent, Rank::Secondary),
+                Act::CloudPluginSignIn {
+                    plugin_id: "pikpak-cloud".into(),
+                    name: "PikPak".into(),
+                },
+            ]
+        );
+
+        // 4. 已登录就绪的云离线插件：一键绑定并继续
+        a.cloud_plugins[0].account_id = Some("acc-1".into());
+        a.cloud_plugins[0].ready = true;
         assert_eq!(
             planned(&unfinished_cloud, &a),
             [

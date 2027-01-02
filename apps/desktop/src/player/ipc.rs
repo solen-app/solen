@@ -236,6 +236,13 @@ impl StderrTail {
             .unwrap_or_default();
         clean_stderr_tail(&bytes)
     }
+
+    /// 清空已捕获的 `stderr` 环形缓冲（供窗口复用切换新流时丢弃上一条流的旧输出）。
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.buf.lock() {
+            guard.clear();
+        }
+    }
 }
 
 fn push_ring_bytes(ring: &mut VecDeque<u8>, slice: &[u8], limit: usize) {
@@ -251,11 +258,12 @@ fn push_ring_bytes(ring: &mut VecDeque<u8>, slice: &[u8], limit: usize) {
     ring.extend(slice);
 }
 
-/// 剥离 ANSI 转义序列与控制字符，仅保留干净的尾部诊断行供界面展示。
+/// 剥离 ANSI 转义序列、控制字符与任何内嵌 URL，仅保留干净脱敏的尾部诊断行供界面展示。
 pub fn clean_stderr_tail(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let stripped = strip_ansi_and_controls(&text);
-    let mut lines: Vec<&str> = stripped
+    let redacted = redact_urls_in_text(&stripped);
+    let mut lines: Vec<&str> = redacted
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -663,6 +671,7 @@ where
                     Some(cmd) => {
                         if cmd.contains(r#""loadfile""#) {
                             recent_log_errors.clear();
+                            stderr.clear();
                         }
                         if cmd.contains(r#"["quit"]"#) {
                             host_requested_stop = true;
@@ -722,28 +731,63 @@ fn redact_urls_in_text(input: &str) -> String {
     let mut rest = input;
     let mut out = String::with_capacity(input.len());
     while !rest.is_empty() {
-        let next_match = SCHEMES
-            .iter()
-            .filter_map(|scheme| rest.find(scheme).map(|idx| (idx, scheme.len())))
-            .min_by_key(|(idx, _)| *idx);
+        let next_match = find_next_url_scheme(rest, &SCHEMES);
         let Some((idx, scheme_len)) = next_match else {
             out.push_str(rest);
             break;
         };
         out.push_str(&rest[..idx]);
         let after_scheme = &rest[idx + scheme_len..];
-        let url_tail_len = after_scheme
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '>' | ')'))
+        let hard_end = after_scheme
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>'))
             .unwrap_or(after_scheme.len());
-        let full_token = &rest[idx..idx + scheme_len + url_tail_len];
-        let trailing_dot = full_token.ends_with('.') && full_token.len() > scheme_len + 1;
-        out.push_str("[url]");
-        if trailing_dot {
-            out.push('.');
+        let mut token = &rest[idx..idx + scheme_len + hard_end];
+        while token.len() > scheme_len {
+            if token.ends_with(['.', ',', ';', ':']) {
+                token = &token[..token.len() - 1];
+                continue;
+            }
+            if token.ends_with(')') {
+                let body = &token[scheme_len..];
+                let opens = body.bytes().filter(|&b| b == b'(').count();
+                let closes = body.bytes().filter(|&b| b == b')').count();
+                if closes > opens {
+                    token = &token[..token.len() - 1];
+                    continue;
+                }
+            }
+            if token.ends_with(']') {
+                let body = &token[scheme_len..];
+                let opens = body.bytes().filter(|&b| b == b'[').count();
+                let closes = body.bytes().filter(|&b| b == b']').count();
+                if closes > opens {
+                    token = &token[..token.len() - 1];
+                    continue;
+                }
+            }
+            break;
         }
-        rest = &after_scheme[url_tail_len..];
+        out.push_str("[url]");
+        rest = &rest[idx + token.len()..];
     }
     out
+}
+
+fn find_next_url_scheme(text: &str, schemes: &[&str]) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.char_indices() {
+        let tail = &bytes[idx..];
+        for scheme in schemes {
+            let slen = scheme.len();
+            if tail
+                .get(..slen)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme.as_bytes()))
+            {
+                return Some((idx, slen));
+            }
+        }
+    }
+    None
 }
 
 /// 解析 `mpv` IPC 返回的单行 JSON 事件。
@@ -857,6 +901,19 @@ mod tests {
                 r#"{"event":"log-message","prefix":"ffmpeg","level":"error","text":"hls: Error loading segment 'https://vod.example/seg.ts?sig=topsecret'\n"}"#
             ),
             Some("hls: Error loading segment '[url]'".to_owned())
+        );
+        // 路径含平衡圆括号或大写协议头时同样彻底抹除后续查询参数，保留外层未配对括号
+        assert_eq!(
+            extract_ipc_log_error(
+                r#"{"event":"log-message","prefix":"ffmpeg","level":"error","text":"hls: failed (HTTPS://vod.example/Movie_(2026)/index.m3u8?sig=topsecret).\n"}"#
+            ),
+            Some("hls: failed ([url]).".to_owned())
+        );
+        assert_eq!(
+            clean_stderr_tail(
+                b"error opening HTTP://127.0.0.1:9/stream/secret_tok/Movie_(2026).mp4?k=v\n"
+            ),
+            "error opening [url]"
         );
     }
 

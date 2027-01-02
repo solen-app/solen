@@ -472,6 +472,9 @@ impl Shell {
                 Act::ShowPage
                 | Act::ReconfigureClip { .. }
                 | Act::PluginLogin { .. }
+                | Act::CloudPluginSignIn { .. }
+                | Act::BindCloudPlugin { primary: true, .. }
+                | Act::OpenCloudPlugins { primary: true }
                 | Act::OpenDiskAccessSettings { primary: true }
                 | Act::RecheckDiskAccess { primary: true }
                 | Act::RelaunchForDiskAccess { primary: true } => true,

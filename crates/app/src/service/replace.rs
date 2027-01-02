@@ -623,6 +623,14 @@ impl Shared {
                     "{id}当前状态或类型不支持重新下载"
                 )));
             }
+            if task.spec.url.scheme() == "ed2k" {
+                self.resolve_ready_cloud_plugin_in(
+                    &tx,
+                    None,
+                    None,
+                    solen_plugin::CloudScheme::Ed2k,
+                )?;
+            }
             let is_ephemeral = self.is_ephemeral(id);
             let is_bt_like = matches!(task.spec.kind, Kind::Torrent(_) | Kind::Cloud(_));
             let headers = if is_bt_like {
@@ -694,49 +702,105 @@ impl Shared {
 
         let check_url = task.spec.url.clone();
         let check_torrent = task.spec.torrent().map(|t| t.info_hash.clone());
+        let check_cloud = task.spec.cloud().is_some();
+        let cloud_cache_path =
+            check_cloud.then(|| super::cloud::cloud_torrent_cache_path(&self.data_dir, id));
         let check_title = task.spec.title.clone();
         let check_done = task.status == Status::Done;
         let check_outputs = outputs.clone();
-        let (resolved_url, outputs_exist) = tokio::task::spawn_blocking(move || {
-            let url = if check_url.scheme() == "file"
-                && let Some(info_hash) = check_torrent
-            {
-                let valid_torrent_file = check_url
-                    .to_file_path()
-                    .ok()
-                    .and_then(|p| std::fs::read(p).ok())
-                    .and_then(|bytes| crate::torrent::torrent_from_file(&bytes).ok())
-                    .and_then(|resume| crate::TorrentInfo::of(&resume).ok())
-                    .is_some();
-                if valid_torrent_file {
-                    check_url
-                } else if info_hash.len() == 40
-                    && info_hash.bytes().all(|b| b.is_ascii_hexdigit())
-                    && let Some(magnet) = crate::task::magnet_fallback_url(&info_hash, &check_title)
-                    && let Ok(parsed) = Url::parse(&magnet)
+        let (resolved_url, staged_cloud_torrent, outputs_exist) =
+            tokio::task::spawn_blocking(move || {
+                let (url, staged) = if check_url.scheme() == "file"
+                    && let Some(info_hash) = check_torrent
                 {
-                    parsed
+                    let valid_torrent_file = check_url
+                        .to_file_path()
+                        .ok()
+                        .and_then(|p| std::fs::read(p).ok())
+                        .and_then(|bytes| crate::torrent::torrent_from_file(&bytes).ok())
+                        .and_then(|resume| crate::TorrentInfo::of(&resume).ok())
+                        .is_some();
+                    if valid_torrent_file {
+                        (check_url, None)
+                    } else if info_hash.len() == 40
+                        && info_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                        && let Some(magnet) =
+                            crate::task::magnet_fallback_url(&info_hash, &check_title)
+                        && let Ok(parsed) = Url::parse(&magnet)
+                    {
+                        (parsed, None)
+                    } else {
+                        return Err(Error::InvalidInput(format!(
+                            "{id}的原种子文件已失效且缺少有效的磁力信息哈希，无法重新下载"
+                        )));
+                    }
+                } else if check_url.scheme() == "file" && check_cloud {
+                    let orig_path = check_url.to_file_path().map_err(|()| {
+                        Error::InvalidInput(format!("种子文件的地址不是本机的路径：{check_url}"))
+                    })?;
+                    match read_valid_cloud_redownload_torrent(&orig_path) {
+                        Ok(_) => (check_url, None),
+                        Err(orig_err) => {
+                            let Some(cache_path) = cloud_cache_path.as_ref() else {
+                                return Err(orig_err);
+                            };
+                            let Ok(bytes) = read_valid_cloud_redownload_torrent(cache_path) else {
+                                return Err(orig_err);
+                            };
+                            static REDOWNLOAD_TORRENT_SEQ: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(1);
+                            let seq = REDOWNLOAD_TORRENT_SEQ.fetch_add(1, Ordering::Relaxed);
+                            let staged_dir = cache_path
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(std::env::temp_dir);
+                            std::fs::create_dir_all(&staged_dir).map_err(|cause| Error::Io {
+                                action: crate::IoAction::Create,
+                                path: staged_dir.clone(),
+                                cause,
+                            })?;
+                            let staged_path = staged_dir.join(format!(
+                                "redownload-task-{}-{}-{seq}.torrent",
+                                id.0,
+                                std::process::id()
+                            ));
+                            std::fs::write(&staged_path, &bytes).map_err(|cause| Error::Io {
+                                action: crate::IoAction::Create,
+                                path: staged_path.clone(),
+                                cause,
+                            })?;
+                            let staged_url = Url::from_file_path(&staged_path).map_err(|()| {
+                                let _ = std::fs::remove_file(&staged_path);
+                                Error::InvalidInput("无法构造缓存种子文件的本地地址".to_owned())
+                            })?;
+                            (staged_url, Some(staged_path))
+                        }
+                    }
                 } else {
-                    return Err(Error::InvalidInput(format!(
-                        "{id}的原种子文件已失效且缺少有效的磁力信息哈希，无法重新下载"
-                    )));
-                }
-            } else {
-                check_url
-            };
-            let exist = check_done
-                && check_outputs
-                    .iter()
-                    .any(|p| std::fs::symlink_metadata(p).is_ok());
-            Ok((url, exist))
-        })
-        .await
-        .expect("检查本地文件与种子有效性不会 panic")?;
+                    (check_url, None)
+                };
+                let exist = check_done
+                    && check_outputs
+                        .iter()
+                        .any(|p| std::fs::symlink_metadata(p).is_ok());
+                Ok((url, staged, exist))
+            })
+            .await
+            .expect("检查本地文件与种子有效性不会 panic")?;
+
+        let cleanup_staged_on_err = |err: Error, staged: &Option<PathBuf>| {
+            if let Some(path) = staged {
+                let _ = std::fs::remove_file(path);
+            }
+            err
+        };
 
         let duplicate = match &task.status {
             Status::Done => {
-                if !outputs_exist || task.spec.torrent().is_some() {
-                    self.forget_done_for_redownload(id).await?;
+                if (!outputs_exist || task.spec.torrent().is_some())
+                    && let Err(err) = self.forget_done_for_redownload(id).await
+                {
+                    return Err(cleanup_staged_on_err(err, &staged_cloud_torrent));
                 }
                 if outputs_exist {
                     RedownloadDuplicate::ForceAsk
@@ -745,7 +809,9 @@ impl Shared {
                 }
             }
             Status::Failed(_) | Status::Paused => {
-                self.discard_stopped_for_redownload(id).await?;
+                if let Err(err) = self.discard_stopped_for_redownload(id).await {
+                    return Err(cleanup_staged_on_err(err, &staged_cloud_torrent));
+                }
                 RedownloadDuplicate::FollowSetting
             }
             _ => unreachable!("can_redownload 已拦截非重下状态"),
@@ -790,6 +856,7 @@ impl Shared {
             },
         )
         .await
+        .map_err(|err| cleanup_staged_on_err(err, &staged_cloud_torrent))
     }
 
     /// 调用方持有任务库锁。新地址提交成功后，才允许后续请求使用与它配套的私密请求头。
@@ -2897,6 +2964,28 @@ fn parse_pasted_candidate(text: &str) -> Result<Candidate, Error> {
     })
 }
 
+fn read_valid_cloud_redownload_torrent(path: &Path) -> Result<Vec<u8>, Error> {
+    let meta = std::fs::metadata(path).map_err(|cause| Error::Io {
+        action: crate::IoAction::Read,
+        path: path.to_path_buf(),
+        cause,
+    })?;
+    if meta.len() > super::cloud::MAX_CLOUD_TORRENT_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "种子文件超过 {} MiB 上限，无法重新下载",
+            super::cloud::MAX_CLOUD_TORRENT_BYTES / (1024 * 1024)
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|cause| Error::Io {
+        action: crate::IoAction::Read,
+        path: path.to_path_buf(),
+        cause,
+    })?;
+    let resume = crate::torrent::torrent_from_file(&bytes)?;
+    let _info = crate::TorrentInfo::of(&resume)?;
+    Ok(bytes)
+}
+
 fn filter_cookie_headers(headers: &[(String, String)]) -> Result<Vec<(String, String)>, Error> {
     let cookies: Vec<(String, String)> = headers
         .iter()
@@ -3020,5 +3109,143 @@ mod tests {
             .text(Language::English),
             "The new link returned a web page instead of a file"
         );
+    }
+
+    fn minimal_torrent_bytes(name: &str) -> Vec<u8> {
+        let piece = [0u8; 20];
+        let mut info = Vec::new();
+        info.extend_from_slice(b"d6:lengthi16e4:name");
+        info.extend_from_slice(format!("{}:{name}", name.len()).as_bytes());
+        info.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
+        info.extend_from_slice(&piece);
+        info.push(b'e');
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"d4:info");
+        out.extend_from_slice(&info);
+        out.push(b'e');
+        out
+    }
+
+    #[test]
+    fn cloud_redownload_preflight_preserves_task_when_torrent_or_ed2k_plugin_missing_and_falls_back_to_cache()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let missing_torrent = dir.path().join("removed.torrent");
+        let file_url = Url::from_file_path(&missing_torrent).unwrap();
+        let ed2k_url =
+            Url::parse("ed2k:|file|legacy_archive.mp4|1048576|0123456789ABCDEF0123456789ABCDEF|/")
+                .unwrap();
+
+        let db_path = dir.path().join("tasks.sqlite");
+        let (file_cloud_id, cached_cloud_id, ed2k_cloud_id) = {
+            let mut db = crate::Store::open(&db_path).unwrap();
+            let tx = db.transaction().unwrap();
+            let mk_spec = |url: Url, out_name: &str| crate::TaskSpec {
+                title: out_name.to_owned(),
+                url,
+                headers: Vec::new(),
+                source_page: None,
+                source_browser: None,
+                kind: Kind::Cloud(crate::CloudSpec {
+                    provider: crate::CloudProvider::PikPak,
+                    plugin: None,
+                    user: "legacy-u".to_owned(),
+                    job: Some("job-1".to_owned()),
+                    before: None,
+                    folder: out_dir.clone(),
+                    root: Some(out_dir.join(out_name)),
+                }),
+            };
+            let insert_done_cloud = |url: Url, out_name: &str, created_at: i64| -> TaskId {
+                let spec = mk_spec(url, out_name);
+                let id = store::insert_pending(
+                    &tx,
+                    &store::NewPending {
+                        title: &spec.title,
+                        url: &spec.url,
+                        headers: &spec.headers,
+                        folder: &out_dir,
+                        auto_categorize: false,
+                        source_page: None,
+                        source_browser: None,
+                        torrent: None,
+                        plugin_account: None,
+                    },
+                    created_at,
+                )
+                .unwrap();
+                let work_dir = out_dir.join(format!("{out_name}.hsdl"));
+                store::settle(&tx, id, &spec, Some(&work_dir), None).unwrap();
+                store::set_status(&tx, id, &Status::Done).unwrap();
+                id
+            };
+            let id1 = insert_done_cloud(file_url.clone(), "missing_src.bin", 1);
+            let id2 = insert_done_cloud(file_url, "cached_src.bin", 2);
+            let id3 = insert_done_cloud(ed2k_url, "legacy_archive.mp4", 3);
+            tx.commit().unwrap();
+            (id1, id2, id3)
+        };
+
+        let store = crate::Store::open(&db_path).unwrap();
+        let (service, _events) = crate::Service::new(
+            store,
+            std::num::NonZeroUsize::new(2).unwrap(),
+            crate::TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            crate::pikpak::Endpoints::official(),
+            crate::PluginConfig::without_plugins(dir.path().join("plugins")),
+        )
+        .unwrap();
+        service.set_proxy(&Proxy::Direct).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. 原 .torrent 与缓存种子均不存在时：前置校验直接报错，原已完成任务记录在库中完好保留
+        let err_missing = rt
+            .block_on(service.redownload(file_cloud_id, 10))
+            .unwrap()
+            .expect_err("缺失原 .torrent 且无缓存时必须拒绝重下");
+        assert!(
+            matches!(err_missing, Error::Io { .. }),
+            "unexpected error: {err_missing:?}"
+        );
+        let kept_file_task = service
+            .task(file_cloud_id)
+            .expect("前置失败时绝不能删除原云离线任务记录");
+        assert_eq!(kept_file_task.status, Status::Done);
+        assert!(kept_file_task.spec.cloud().is_some());
+
+        // 2. 无已登录就绪的 ed2k 云离线插件时：前置校验直接拦截，原 Kind::Cloud 记录不丢失、不退化为 Pending
+        let err_ed2k = rt
+            .block_on(service.redownload(ed2k_cloud_id, 11))
+            .unwrap()
+            .expect_err("无就绪 ed2k 云离线插件时必须拒绝重下");
+        assert!(
+            matches!(err_ed2k, Error::InvalidInput(_) | Error::NotLoggedIn),
+            "unexpected error: {err_ed2k:?}"
+        );
+        let kept_ed2k_task = service
+            .task(ed2k_cloud_id)
+            .expect("前置失败时绝不能删除原 ed2k 云离线任务记录");
+        assert_eq!(kept_ed2k_task.status, Status::Done);
+        assert!(kept_ed2k_task.spec.cloud().is_some());
+
+        // 3. 原 .torrent 已被移走，但 cloud_torrent_cache_path 缓存种子完好：自动保护回退到缓存种子并成功新建重下任务
+        let cache_file = super::super::cloud::cloud_torrent_cache_path(dir.path(), cached_cloud_id);
+        std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        std::fs::write(&cache_file, minimal_torrent_bytes("cached_src.bin")).unwrap();
+
+        let redownloaded = rt
+            .block_on(service.redownload(cached_cloud_id, 12))
+            .unwrap()
+            .expect("存在私有缓存种子时应成功回退并创建重下任务");
+        assert_ne!(redownloaded.id, cached_cloud_id);
+        assert_eq!(redownloaded.spec.url.scheme(), "file");
+        assert!(redownloaded.spec.url.to_file_path().unwrap().is_file());
     }
 }
