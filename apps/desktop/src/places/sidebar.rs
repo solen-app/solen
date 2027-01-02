@@ -89,26 +89,34 @@ impl PlacesState {
             "Ctrl+K"
         };
 
+        let bar_px = if single { 14. } else { 22. };
+        let scope_max_w = if single { 136. } else { 180. };
+        let search_min_w = if single { 150. } else { 180. };
+
         let top_bar = div()
             .flex_none()
-            .px(px(22.))
+            .px(px(bar_px))
             .pt(px(10.))
             .pb(px(10.))
             .border_b_1()
             .border_color(theme::rule())
             .bg(theme::alpha(theme::bg(), 0.42))
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(12.))
+            .gap_x(px(10.))
+            .gap_y(px(8.))
             .child(mode_switcher)
-            .child(div().flex_none().w(px(1.)).h(px(18.)).bg(theme::rule()))
+            .when(!single, |bar| {
+                bar.child(div().flex_none().w(px(1.)).h(px(18.)).bg(theme::rule()))
+            })
             // 位置范围快切 / 速切弹窗触发
             .child(
                 div()
                     .id("browse-adaptive-scope-btn")
                     .flex_none()
                     .h(px(34.))
-                    .px(px(12.))
+                    .px(px(11.))
                     .rounded(px(10.))
                     .border_1()
                     .border_color(theme::outline())
@@ -119,7 +127,7 @@ impl PlacesState {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(7.))
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::ink())
@@ -139,7 +147,7 @@ impl PlacesState {
                         },
                         7.,
                     ))
-                    .child(div().max_w(px(180.)).truncate().child(scope_label))
+                    .child(div().max_w(px(scope_max_w)).truncate().child(scope_label))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -152,7 +160,7 @@ impl PlacesState {
                 div()
                     .id("browse-adaptive-search-trigger")
                     .flex_1()
-                    .min_w(px(180.))
+                    .min_w(px(search_min_w))
                     .max_w(px(460.))
                     .h(px(34.))
                     .px(px(11.))
@@ -191,10 +199,10 @@ impl PlacesState {
                     )
                     .child(widgets::kbd(cmdk_shortcut)),
             )
-            .child(div().flex_1())
             .child(
                 div()
                     .flex_none()
+                    .ml_auto()
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2662,6 +2670,8 @@ impl PlacesState {
         };
 
         let right_controls = div()
+            .flex_none()
+            .ml_auto()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -2894,9 +2904,10 @@ impl PlacesState {
             .border_b_1()
             .border_color(theme::rule())
             .flex()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(14.))
+            .gap_x(px(12.))
+            .gap_y(px(8.))
             .child(
                 div()
                     .flex_none()
@@ -2915,7 +2926,6 @@ impl PlacesState {
                     ),
             )
             .children(inline_search)
-            .when(!ctx.has_search, |row| row.child(div().flex_1()))
             .child(right_controls)
     }
 
